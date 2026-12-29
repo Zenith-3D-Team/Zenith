@@ -25,6 +25,7 @@ public:
 	int version() const { return 1; }
 
 	// Terrain textures: PBR channel packing & Sobel / grain kernels
+	Ref<Image> concrete_relief(const Ref<Image> &atlas, bool refined, float depth) const;
 	PackedByteArray pack_pbr_rgba8(const PackedByteArray &p_normal, const PackedByteArray &p_height,
 			const PackedByteArray &p_roughness, int p_width, int p_height_px, bool p_flip_x = false,
 			bool p_flip_y = false) const;
@@ -44,6 +45,9 @@ public:
 	void blit_slots(const Ref<Image> &p_layer, const Ref<Image> &p_sheet, const PackedInt32Array &p_rects) const;
 	void tint_image_rgb(const Ref<Image> &p_img, const Color &p_tint) const;
 	double mean_luma(const Ref<Image> &p_img) const;
+	// A swamp's ground under its coloured water: where the picture's alpha is over `lo` it shows through (fully
+	// from `hi`), the rest is water, coloured so that the whole averages `mean`. Makes the picture opaque.
+	void swamp_layer(const Ref<Image> &p_img, const Color &p_mean, float p_lo, float p_hi) const;
 
 	// Nature looks: box blur, grain layers, and leaf spray atlas
 	PackedFloat32Array box_blur_4f(const PackedFloat32Array &p_data, int p_w, int p_h, int p_radius,

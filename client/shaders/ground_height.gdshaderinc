@@ -75,19 +75,19 @@ float ground_prev_texel(ivec2 i, ivec2 size, bool low) {
 }
 
 float ground_h_now(vec2 xz, bool low) {
-	ivec2 size = ground_size_now();
+	ivec2 texels = ground_size_now();
 	vec2 g = (xz - f3d_ground_rect.xy) / f3d_ground_rect.z - 0.5;
-	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
+	if (g.x < -0.5 || g.y < -0.5 || g.x > float(texels.x) - 0.5 || g.y > float(texels.y) - 0.5) {
 		return 0.0;
 	}
 	if (f3d_ground_hw > 0.5) {
-		vec4 t = ground_hw_now(g, size);
+		vec4 t = ground_hw_now(g, texels);
 		return low && f3d_ground_rect.w > 0.5 ? t.g : t.r;
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
-	float a = mix(ground_texel(i, size, low), ground_texel(i + ivec2(1, 0), size, low), f.x);
-	float b = mix(ground_texel(i + ivec2(0, 1), size, low), ground_texel(i + ivec2(1, 1), size, low), f.x);
+	float a = mix(ground_texel(i, texels, low), ground_texel(i + ivec2(1, 0), texels, low), f.x);
+	float b = mix(ground_texel(i + ivec2(0, 1), texels, low), ground_texel(i + ivec2(1, 1), texels, low), f.x);
 	return mix(a, b, f.y);
 }
 
@@ -95,19 +95,19 @@ float ground_h_prev(vec2 xz, bool low) {
 	if (f3d_ground_prev_rect.z <= 0.0) {
 		return 0.0;
 	}
-	ivec2 size = ground_size_prev();
+	ivec2 texels = ground_size_prev();
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
-	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
+	if (g.x < -0.5 || g.y < -0.5 || g.x > float(texels.x) - 0.5 || g.y > float(texels.y) - 0.5) {
 		return 0.0;
 	}
 	if (f3d_ground_hw > 0.5) {
-		vec4 t = ground_hw_prev(g, size);
+		vec4 t = ground_hw_prev(g, texels);
 		return low && f3d_ground_prev_rect.w > 0.5 ? t.g : t.r;
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
-	float a = mix(ground_prev_texel(i, size, low), ground_prev_texel(i + ivec2(1, 0), size, low), f.x);
-	float b = mix(ground_prev_texel(i + ivec2(0, 1), size, low), ground_prev_texel(i + ivec2(1, 1), size, low), f.x);
+	float a = mix(ground_prev_texel(i, texels, low), ground_prev_texel(i + ivec2(1, 0), texels, low), f.x);
+	float b = mix(ground_prev_texel(i + ivec2(0, 1), texels, low), ground_prev_texel(i + ivec2(1, 1), texels, low), f.x);
 	return mix(a, b, f.y);
 }
 
@@ -142,19 +142,19 @@ vec3 ground3_prev_texel(ivec2 i, ivec2 size) {
 }
 
 vec3 ground3_now(vec2 xz) {
-	ivec2 size = ground_size_now();
+	ivec2 texels = ground_size_now();
 	vec2 g = (xz - f3d_ground_rect.xy) / f3d_ground_rect.z - 0.5;
-	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
+	if (g.x < -0.5 || g.y < -0.5 || g.x > float(texels.x) - 0.5 || g.y > float(texels.y) - 0.5) {
 		return vec3(0.0);
 	}
 	if (f3d_ground_hw > 0.5) {
-		vec4 t = ground_hw_now(g, size);
+		vec4 t = ground_hw_now(g, texels);
 		return vec3(t.r, f3d_ground_rect.w > 0.5 ? t.g : t.r, t.b);
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
-	vec3 a = mix(ground3_texel(i, size), ground3_texel(i + ivec2(1, 0), size), f.x);
-	vec3 b = mix(ground3_texel(i + ivec2(0, 1), size), ground3_texel(i + ivec2(1, 1), size), f.x);
+	vec3 a = mix(ground3_texel(i, texels), ground3_texel(i + ivec2(1, 0), texels), f.x);
+	vec3 b = mix(ground3_texel(i + ivec2(0, 1), texels), ground3_texel(i + ivec2(1, 1), texels), f.x);
 	return mix(a, b, f.y);
 }
 
@@ -162,19 +162,19 @@ vec3 ground3_prev(vec2 xz) {
 	if (f3d_ground_prev_rect.z <= 0.0) {
 		return vec3(0.0);
 	}
-	ivec2 size = ground_size_prev();
+	ivec2 texels = ground_size_prev();
 	vec2 g = (xz - f3d_ground_prev_rect.xy) / f3d_ground_prev_rect.z - 0.5;
-	if (g.x < -0.5 || g.y < -0.5 || g.x > float(size.x) - 0.5 || g.y > float(size.y) - 0.5) {
+	if (g.x < -0.5 || g.y < -0.5 || g.x > float(texels.x) - 0.5 || g.y > float(texels.y) - 0.5) {
 		return vec3(0.0);
 	}
 	if (f3d_ground_hw > 0.5) {
-		vec4 t = ground_hw_prev(g, size);
+		vec4 t = ground_hw_prev(g, texels);
 		return vec3(t.r, f3d_ground_prev_rect.w > 0.5 ? t.g : t.r, t.b);
 	}
 	ivec2 i = ivec2(floor(g));
 	vec2 f = g - vec2(i);
-	vec3 a = mix(ground3_prev_texel(i, size), ground3_prev_texel(i + ivec2(1, 0), size), f.x);
-	vec3 b = mix(ground3_prev_texel(i + ivec2(0, 1), size), ground3_prev_texel(i + ivec2(1, 1), size), f.x);
+	vec3 a = mix(ground3_prev_texel(i, texels), ground3_prev_texel(i + ivec2(1, 0), texels), f.x);
+	vec3 b = mix(ground3_prev_texel(i + ivec2(0, 1), texels), ground3_prev_texel(i + ivec2(1, 1), texels), f.x);
 	return mix(a, b, f.y);
 }
 
@@ -291,10 +291,28 @@ float cliff_terrace_near(vec2 xz) {
 	return d;
 }
 
+// The shelf behind Nauvis's thin cliffs (tools/model_art/nauvis_cliffs_thin.py), the part of a model below
+// CLIFF_SHELF_FROM: there `y` is a code, CLIFF_SHELF_TOP just under the level of the high ground (the low ground
+// and the whole terrace, so also where the drawn ground is still climbing to it), CLIFF_SHELF_LIP in the drawn ground,
+// deeper under a tall terrace, whose ramp bends more between the shelf's points; in between the same share of the way.
+// With next to no terrace it stays buried, as on flat ground (GroundHeight.cliff_shelf).
+const float CLIFF_SHELF_FROM = -0.5;
+const float CLIFF_SHELF_TOP = -0.6;
+const float CLIFF_SHELF_LIP = -1.0;
+
+float cliff_shelf(float y, float high, float low, float terrace) {
+	float share = clamp((y - CLIFF_SHELF_LIP) / (CLIFF_SHELF_TOP - CLIFF_SHELF_LIP), 0.0, 1.0);
+	float top = mix(high - 0.1 - 0.06 * terrace, max(high - 0.1, low + terrace - 0.03), share);
+	return mix(low + y, top, smoothstep(0.1, 0.3, terrace));
+}
+
 // Where a cliff's vertex `y` tiles over its model's ground stands (GroundHeight.cliff_seat): on the
 // low ground, the rock grown with a terrace taller than 2 tiles (never smaller than Factorio's), and
 // never under the high ground (no more than 0.1 tile into it). Flat ground: low + y, as before.
 float cliff_seat(float y, float high, float low, float terrace) {
+	if (y < CLIFF_SHELF_FROM) {
+		return cliff_shelf(y, high, low, terrace);
+	}
 	float f = max(1.0, terrace * 0.5);
 	return max(low + y * f, high - 0.1);
 }
@@ -317,13 +335,17 @@ vec3 ground_lift_cliff(vec3 v, mat4 model) {
 	return v + ground_up_in(model, h);
 }
 
-// The generated cliff wall's seat (cliff_wall.gd, a material's cliff_wall): as cliff_seat, but its foot
-// (0 to 0.4 tiles over its model's ground: the scree apron, its stones) rides just over the ground, so a
+// The seat of the generated cliff wall (cliff_wall.gd) and Placeholders' Nauvis cliff pieces (a material's cliff_wall): as cliff_seat, but its foot
+// (0 to 1 tile over its model's ground: the scree apron, its stones) rides just over the ground, so a
 // terrace's ramp in front of the face stays under the apron; below 0 (block bases, the apron's outer edge,
-// the deck's back lip) tucks 0.1 into it as before.
+// the deck's back lip) tucks 0.1 into it as before. So does all of it from 0.7 of the way up the terrace on:
+// that is rock buried behind the face, which would come up through the high ground.
 float cliff_wall_seat(float y, float high, float low, float terrace) {
+	if (y < CLIFF_SHELF_FROM) {
+		return cliff_shelf(y, high, low, terrace);
+	}
 	float f = max(1.0, terrace * 0.5);
-	float over = (y >= 0.0 && y <= 0.4) ? 0.04 + 0.3 * y : -0.1;
+	float over = (y >= 0.0 && y <= 1.0 && high - low <= 0.7 * terrace) ? 0.04 + 0.3 * y : -0.1;
 	return max(low + y * f, high + over);
 }
 

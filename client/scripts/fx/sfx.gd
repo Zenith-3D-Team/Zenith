@@ -34,6 +34,7 @@ extends Node3D
 ## stops the one before comes back. `--addon-sounds=off` ignores every replace and mute.
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Ambience := preload("res://scripts/fx/ambience.gd")
 const Switches := preload("res://scripts/switches.gd")
@@ -186,6 +187,7 @@ class LoopVoice:
 	var fade_in := 0.13
 	var fade_out := 0.33
 	var pitch := 1.0  # the source's "pitch" (a vehicle layer following its activity), 1 for the rest
+	var doppler := true  # the source's "doppler" (WorkingSound.use_doppler_shift)
 	var wanted := false
 	var start_offset := 0.0
 	# Spatial sound: where the scan last put its source, when, and its speed since (tiles a second).
@@ -229,6 +231,15 @@ class AddonLoop:
 	var player: Node = null
 
 
+## Plays nothing, and has no voices till it is first to play (set before _ready, then by set_silent).
+var silent := false
+## Before each bus's name (set before _ready): the menu backdrop's sounds have buses of their own (backdrop_sound.gd).
+## With one this isn't the game's `instance`, which the clicks and everything else asked for by name go to.
+var bus_prefix := ""
+const STAND_FADE := 0.2  # seconds the loops take to fall silent as the game stands still, and to come back
+## The game stands still (fx.gd): every loop fades to silence, as Factorio's do in a paused game, and plays on unheard.
+var stands := false
+var _stand_gain := 1.0
 var listener := AudioListener3D.new()
 var ambience := Ambience.new()
 var _loops: Array = []  # LoopVoice
@@ -413,16 +424,44 @@ static func _update_kinds_on() -> void:
 
 
 func _ready() -> void:
-	instance = self
+	add_child(listener)
+	ambience.name = "Ambience"
+	ambience.bus_prefix = bus_prefix
+	add_child(ambience)
+	if silent:
+		ambience.process_mode = Node.PROCESS_MODE_DISABLED
+		set_process(false)
+		return
+	_make_voices()
+
+
+## Silent or not from now on.
+func set_silent(on: bool) -> void:
+	if on == silent:
+		return
+	silent = on
+	set_process(not on)
+	ambience.process_mode = Node.PROCESS_MODE_DISABLED if on else Node.PROCESS_MODE_INHERIT
+	if on:
+		stop_all()
+		listener.clear_current()
+	elif _shots.is_empty():
+		_make_voices()
+	else:
+		listener.make_current()
+
+
+func _make_voices() -> void:
+	if bus_prefix == "":
+		instance = self
 	_ensure_native()
 	FxSettings.load_settings()
 	SoundBank.prepare()
-	add_child(listener)
 	listener.make_current()
 	for i in maxi(FxSettings.max_voices, POOL_MIN_LOOPS) if pool else (FxSettings.max_voices if FxSettings.voices_chosen() else 12):
 		var v := LoopVoice.new()
 		v.player = _player_3d()
-		v.player.bus = "Environment"  # Factorio: machines and vehicles
+		v.player.bus = bus_prefix + "Environment"  # Factorio: machines and vehicles
 		_loops.append(v)
 	var shot_count := POOL_VOICES if pool else ONE_SHOT_VOICES
 	_shot_playing.resize(shot_count)
@@ -459,8 +498,6 @@ func _ready() -> void:
 		_ui_key.append("")
 		_ui_started.append(0)
 		_ui_length.append(0.0)
-	ambience.name = "Ambience"
-	add_child(ambience)
 	_sync_spatial()
 	if FxSettings.log_sounds:
 		print("sfx: Factorio sounds %s, %d loop voices, volumes %s" % [
@@ -482,7 +519,7 @@ func _exit_tree() -> void:
 
 func _player_3d() -> AudioStreamPlayer3D:
 	var p := AudioStreamPlayer3D.new()
-	p.bus = "Effects"
+	p.bus = bus_prefix + "Effects"
 	# The distance fade is Factorio's (distance_gain), not Godot's.
 	p.attenuation_model = AudioStreamPlayer3D.ATTENUATION_DISABLED
 	p.max_distance = 0.0
@@ -599,7 +636,7 @@ func _dress(p: AudioStreamPlayer3D) -> void:
 ## does nothing for "" or a missing file. `own`: the player's own sound (own steps, own gun), which
 ## the voice pool always plays.
 func play_at(path: String, pos: Vector3, volume := 1.0, pitch_spread := 0.0, reach := 1.0, bus := "Effects", kind := "", own := false) -> void:
-	if path == "" or volume <= 0.0:
+	if path == "" or volume <= 0.0 or silent:
 		return
 	var def := SoundBank.sound_for_file(path)
 	if def != null:
@@ -708,7 +745,7 @@ func start_addon_loop(owner: String, sound: Variant, pos: Variant, volume: float
 	l.fade_in = maxf(fade_in, 0.02)
 	if pos is Vector3:
 		var p3 := _player_3d()
-		p3.bus = bus
+		p3.bus = bus_prefix + bus
 		p3.pitch_scale = l.pitch
 		p3.volume_db = -80.0
 		p3.global_position = pos
@@ -718,7 +755,7 @@ func start_addon_loop(owner: String, sound: Variant, pos: Variant, volume: float
 		l.player = p3
 	else:
 		var p2 := AudioStreamPlayer.new()
-		p2.bus = bus
+		p2.bus = bus_prefix + bus
 		p2.pitch_scale = l.pitch
 		p2.volume_db = -80.0
 		add_child(p2)
@@ -796,7 +833,7 @@ func _free_addon_loop(l: AddonLoop) -> void:
 
 ## A positional one-shot of a whole definition: a random variation of it. `kind` and `own` as play_at's.
 func play_def(def: SoundBank.SoundDef, pos: Vector3, bus := "Effects", scale := 1.0, kind := "", own := false) -> void:
-	if def == null or def.files.is_empty():
+	if def == null or def.files.is_empty() or silent:
 		return
 	var i := def.pick()
 	if kind != "" and _kinds_on:
@@ -888,7 +925,7 @@ func _play(path: String, def: SoundBank.SoundDef, pos: Vector3, volume: float, s
 	if _spatial_on:
 		_shape(s.player, volume * gain)
 	s.player.pitch_scale = speed
-	s.player.bus = bus
+	s.player.bus = bus_prefix + bus
 	s.player.play()
 	var si := s.idx
 	if si >= 0 and si < _shot_playing.size():
@@ -1364,6 +1401,7 @@ func set_loops(sources: Array) -> void:
 				v.player.global_position = s["pos"]
 			v.volume = float(s["volume"])
 			v.pitch = float(s.get("pitch", 1.0))
+			v.doppler = bool(s.get("doppler", true))
 			v.player.pitch_scale = v.pitch
 			chosen.erase(v.key)
 	var started_new := 0
@@ -1392,6 +1430,7 @@ func set_loops(sources: Array) -> void:
 		voice.wanted = true
 		voice.gain = 0.0
 		voice.pitch = float(s.get("pitch", 1.0))
+		voice.doppler = bool(s.get("doppler", true))
 		voice.player.pitch_scale = voice.pitch
 		voice.player.stream = stream
 		voice.player.global_position = s["pos"]
@@ -1491,6 +1530,7 @@ func stop_all() -> void:
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	var tq := Time.get_ticks_usec()
 	if not listeners.is_empty():
 		refresh_hearing()
@@ -1506,6 +1546,8 @@ func _process(delta: float) -> void:
 	var nat := _ensure_native()
 	var ear := _ear()
 	var here := ear.origin
+	_stand_gain = move_toward(_stand_gain, 0.0 if stands else 1.0, delta / STAND_FADE)
+	var stand_db := linear_to_db(maxf(_stand_gain, 0.0001))
 	var ln := _loops.size()
 	if ln > 0:
 		var l_act := PackedByteArray()
@@ -1566,10 +1608,10 @@ func _process(delta: float) -> void:
 				v.gain = ng
 				if _spatial_on and v.vel != Vector3.ZERO:
 					v.player.global_position = Vector3(lout[o + 1], lout[o + 2], lout[o + 3])
-				v.player.volume_db = lout[o + 4]
+				v.player.volume_db = lout[o + 4] + stand_db
 				if _spatial_on:
 					v.player.attenuation_filter_db = lout[o + 5]
-					v.player.pitch_scale = lout[o + 6]
+					v.player.pitch_scale = v.pitch * lout[o + 6] if v.doppler else v.pitch
 	Probing.add("sfx_loops", tq)
 	Probing.count("sfx_loop_voices", _loops.size())
 	tq = Time.get_ticks_usec()
@@ -1611,7 +1653,7 @@ func _process(delta: float) -> void:
 			l.gain = minf(1.0, l.gain + delta / l.fade_in)
 		l.volume = move_toward(l.volume, l.target_volume, delta * 3.0)
 		var heard_loop := l.gain * l.volume * (distance_gain(l.pos, l.reach) if l.positional else 1.0)
-		l.player.set("volume_db", linear_to_db(maxf(heard_loop, 0.0001)))
+		l.player.set("volume_db", linear_to_db(maxf(heard_loop * _stand_gain, 0.0001)))
 		if _spatial_on and l.positional:
 			_shape(l.player, heard_loop)
 		l.player.set("pitch_scale", l.pitch)

@@ -265,8 +265,13 @@ def g29_rc(rate_own, belts, limit):
 rc_on = lua.eval("package.loaded['scripts.belt_sim_options'].rate_cap() ~= nil") or g29_rc(0, 3, 300) is not None
 if rc_on:
     rcs_pace = [g29_rc(0, 3, 300), g29_rc(3, None, 60), g29_rc(3, None, 300), g29_rc(0, 2, 300), g29_rc(3, 1, 300), g29_rc(0, None, 300)]
+    check(rcs_pace == [24, 6, 6, 12, 6, 6],
+          f"gov (call_pace on): rate_cap scales with the governor's own belt level 2-3, not with the client's rate (view_pace 1): {rcs_pace}")
+    lua.execute("package.loaded['scripts.belt_sim_options'].OPTIONS.view_pace = 3 package.loaded['scripts.belt_sim_options'].mark_dirty() package.loaded['scripts.belt_sim_options'].read_options()")
+    rcs_pace = [g29_rc(0, 3, 300), g29_rc(3, None, 60), g29_rc(3, None, 300), g29_rc(0, 2, 300), g29_rc(3, 1, 300), g29_rc(0, None, 300)]
+    lua.execute("package.loaded['scripts.belt_sim_options'].OPTIONS.view_pace = 1 package.loaded['scripts.belt_sim_options'].mark_dirty() package.loaded['scripts.belt_sim_options'].read_options()")
     check(rcs_pace == [24, 24, 18, 12, 18, 6],
-          f"gov (call_pace on): rate_cap scales at belt levels 2-3: {rcs_pace}")
+          f"gov (call_pace on, view_pace 3): rate_cap scales at belt levels 2-3: {rcs_pace}")
     g29_perf("call_pace off")
     rcs = [g29_rc(0, 3, 300), g29_rc(3, None, 60), g29_rc(3, None, 300), g29_rc(0, 2, 300), g29_rc(3, 1, 300), g29_rc(0, None, 300)]
     g29_perf("call_pace on")

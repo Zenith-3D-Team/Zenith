@@ -111,10 +111,38 @@ data:extend({
   },
   {
     type = "bool-setting",
+    name = "f3d-name-tag",
+    setting_type = "runtime-global",
+    default_value = true,
+    order = "f3",
+  },
+  {
+    type = "bool-setting",
+    name = "f3d-corpses-streamed",
+    setting_type = "runtime-global",
+    default_value = true,
+    order = "f4",
+  },
+  {
+    type = "bool-setting",
     name = "f3d-act-as-player",
     setting_type = "runtime-global",
     default_value = true,
     order = "h",
+  },
+  {
+    type = "bool-setting",
+    name = "f3d-enforce-permissions",
+    setting_type = "runtime-global",
+    default_value = true,
+    order = "h1",
+  },
+  {
+    type = "bool-setting",
+    name = "f3d-chat-as-player",
+    setting_type = "runtime-global",
+    default_value = true,
+    order = "h2",
   },
   {
     type = "string-setting",
@@ -130,6 +158,13 @@ data:extend({
     setting_type = "runtime-per-user",
     default_value = true,
     order = "z",
+  },
+  {
+    type = "bool-setting",
+    name = "f3d-blast-marks",
+    setting_type = "startup",
+    default_value = true,
+    order = "c",
   },
   {
     type = "bool-setting",

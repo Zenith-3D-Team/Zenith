@@ -188,6 +188,213 @@ func _test_area_mesh() -> void:
 	_check(hill_verts.size() > 30 and is_equal_approx(hill_verts[0].y, 0.04),
 		"build_area_mesh: hills_on subdivides large area (%d vertices at y=0.04)" % hill_verts.size())
 
+	# build_area_mesh_capped: exact parity on small areas, strict quad cap on giant roboport networks
+	var small_capped: Array = nat.call("build_area_mesh_capped", [CursorOverlay.area(Rect2(-40, -40, 80, 80), Color.WHITE, Color.RED)], 0.04, true, 2.0, 4096)
+	_check((small_capped[Mesh.ARRAY_VERTEX] as PackedVector3Array) == hill_verts
+		and (small_capped[Mesh.ARRAY_COLOR] as PackedColorArray) == (hill_arr[Mesh.ARRAY_COLOR] as PackedColorArray),
+		"build_area_mesh_capped: small area bit-for-bit identical (verts & colors) to build_area_mesh")
+	# hills_on=false and max_quads=0 parity
+	var flat_capped: Array = nat.call("build_area_mesh_capped", marks, 0.02, false, 1.0, 2)
+	_check((flat_capped[Mesh.ARRAY_VERTEX] as PackedVector3Array) == flat_verts
+		and (flat_capped[Mesh.ARRAY_COLOR] as PackedColorArray) == flat_cols,
+		"build_area_mesh_capped: hills_on=false bit-for-bit identical even when rects > max_quads")
+	var zero_cap: Array = nat.call("build_area_mesh_capped", [CursorOverlay.area(Rect2(-40, -40, 80, 80), Color.WHITE, Color.RED)], 0.04, true, 2.0, 0)
+	_check((zero_cap[Mesh.ARRAY_VERTEX] as PackedVector3Array) == hill_verts,
+		"build_area_mesh_capped: max_quads=0 bit-for-bit identical to build_area_mesh")
+	var big_rects: Array = []
+	for ry in 10:
+		for rx in 10:
+			big_rects.append(Rect2(rx * 50.0, ry * 50.0, 48.0, 48.0))
+	var big_marks := [CursorOverlay.cover(big_rects, Color.ORANGE)]
+	var big_uncapped: Array = nat.call("build_area_mesh", big_marks, 0.04, true, 1.0)
+	var big_capped: Array = nat.call("build_area_mesh_capped", big_marks, 0.04, true, 1.0, 4096)
+	var uncapped_v: PackedVector3Array = big_uncapped[Mesh.ARRAY_VERTEX]
+	var capped_v: PackedVector3Array = big_capped[Mesh.ARRAY_VERTEX]
+	_check(uncapped_v.size() > 100000 and capped_v.size() >= big_rects.size() * 6 and capped_v.size() <= 4096 * 6,
+		"build_area_mesh_capped: 100 large hill rects capped (%d -> %d verts, <= %d)" % [uncapped_v.size(), capped_v.size(), 4096 * 6])
+	# Verify ZERO rects dropped on capped 100-rect mesh: every input rect's (x0, z0) corner must appear in output verts
+	var corner_seen := {}
+	for v: Vector3 in capped_v:
+		corner_seen[Vector2i(roundi(v.x), roundi(v.z))] = true
+	var covered_rects := 0
+	for r: Rect2 in big_rects:
+		if corner_seen.has(Vector2i(roundi(r.position.x), roundi(r.position.y))):
+			covered_rects += 1
+	_check(covered_rects == big_rects.size(),
+		"build_area_mesh_capped: 0 rects dropped across 100 huge hill rects (%d/%d covered)" % [covered_rects, big_rects.size()])
+	# Extreme rect count (jobs.size() > max_quads) + degenerate/zero-size rects safely skipped, 0 valid rects dropped
+	var many_rects: Array = []
+	for i in 200:
+		many_rects.append(Rect2(float(i) * 10.0, 0.0, 8.0, 8.0))
+	many_rects.append(Rect2(0.0, 0.0, 0.0, 5.0))
+	many_rects.append(Rect2(0.0, 0.0, 5.0, -2.0))
+	var extreme_arr: Array = nat.call("build_area_mesh_capped", [CursorOverlay.cover(many_rects, Color.ORANGE)], 0.04, true, 1.0, 50)
+	var extreme_v: PackedVector3Array = extreme_arr[Mesh.ARRAY_VERTEX]
+	_check(extreme_v.size() == 200 * 6,
+		"build_area_mesh_capped: jobs > max_quads falls back to 1 quad/valid-rect without dropping rects (%d verts)" % extreme_v.size())
+
+	# CursorOverlay rollback (--highlight-spike-cap on vs off) & async icon polling (poll_pending_icons)
+	var GroundHeight: Script = load("res://scripts/world/ground_height.gd")
+	var Kit: Script = load("res://scripts/ui/factorio/kit.gd")
+	var ItemIcons: Script = load("res://scripts/world/item_icons.gd")
+	var was_sc: bool = CursorOverlay.spike_cap
+	var was_gh_async: bool = GroundHeight.async_grid
+	GroundHeight.async_grid = false
+	var h_img := Image.create(8, 8, false, Image.FORMAT_RF)
+	h_img.fill(Color(1.0, 0.0, 0.0))
+	h_img.set_meta(&"lift_range", Vector2(0.0, 1.0))
+	GroundHeight.set_field(h_img, Vector2(-10.0, -10.0), 1.0)
+	var ov: Node3D = CursorOverlay.new()
+	var big_ck_marks := [CursorOverlay.cover(big_rects, Color.ORANGE, false, "test_giant_net")]
+	CursorOverlay.spike_cap = true
+	ov.show_marks(big_ck_marks)
+	var capped_surf_verts: int = ((ov._areas_mesh as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	CursorOverlay.spike_cap = false
+	ov._last_area_ck = ""
+	ov.show_marks(big_ck_marks)
+	var legacy_surf_verts: int = ((ov._areas_mesh as ArrayMesh).surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	_check(capped_surf_verts <= 4096 * 6 and legacy_surf_verts > 100000,
+		"CursorOverlay (--highlight-spike-cap on vs off): area mesh cap toggled cleanly (%d vs %d verts)" % [capped_surf_verts, legacy_surf_verts])
+	GroundHeight.clear()
+	GroundHeight.async_grid = was_gh_async
+
+	# Async icon polling: cache miss defers, poll_pending_icons resolves standalone (pumping Kit.poll_icons), cache hit immediate, cancel on clear
+	var cold_name := "__hl_test_cold_icon_alpha__"
+	var cancel_name := "__hl_test_cancel_icon_beta__"
+	var legacy_name := "__hl_test_legacy_icon_gamma__"
+	for nm: String in [cold_name, cancel_name, legacy_name]:
+		ItemIcons._any.erase(nm)
+		ItemIcons._textures.erase(nm)
+		ov._icon_materials.erase(nm)
+	CursorOverlay.spike_cap = true
+	ov.show_marks([CursorOverlay.icon(Vector2(1.0, 2.0), cold_name)])
+	var deferred_ok: bool = ov._pending_icon_names.has(cold_name) and ov._icon_quads.is_empty()
+	var standalone_guard := 0
+	while not ov._pending_icon_marks.is_empty() and standalone_guard < 100:
+		OS.delay_msec(2)
+		ov.poll_pending_icons()
+		standalone_guard += 1
+	var standalone_ok: bool = ov._pending_icon_marks.is_empty() and ov._icon_quads.size() == 1 and ov._icon_quads[0].visible
+	_check(standalone_ok,
+		"CursorOverlay.poll_pending_icons: standalone poll drains Kit.poll_icons() and materializes quad without external caller")
+	var guard_i := 0
+	while not ov._pending_icon_marks.is_empty() and guard_i < 250:
+		OS.delay_msec(2)
+		Kit.poll_icons()
+		ov.poll_pending_icons()
+		guard_i += 1
+	var resolved_ok: bool = ov._pending_icon_marks.is_empty() and ov._icon_quads.size() == 1 and ov._icon_quads[0].visible
+	# Second call on same icon is an immediate cache hit (no pending icons)
+	ov.show_marks([CursorOverlay.icon(Vector2(3.0, 4.0), cold_name)])
+	var hit_ok: bool = ov._pending_icon_marks.is_empty() and ov._icon_quads.size() == 1 and ov._icon_quads[0].visible
+	# Clearing with show_marks([]) cancels pending icons so later poll_pending_icons() does not resurrect hidden quads
+	ov.show_marks([CursorOverlay.icon(Vector2(5.0, 6.0), cancel_name)])
+	var queued_cancel: bool = ov._pending_icon_names.has(cancel_name)
+	ov.show_marks([])
+	var cleared_pending: bool = ov._pending_icon_marks.is_empty() and ov._pending_icon_names.is_empty()
+	for _k in 50:
+		OS.delay_msec(2)
+		Kit.poll_icons()
+		ov.poll_pending_icons()
+		if ItemIcons.any_ready(cancel_name):
+			break
+	var stayed_hidden: bool = not ov._icon_quads.any(func(q: MeshInstance3D) -> bool: return q.visible)
+	# Rollback: --highlight-spike-cap=off draws icon synchronously without queueing pending marks
+	CursorOverlay.spike_cap = false
+	ov.show_marks([CursorOverlay.icon(Vector2(7.0, 8.0), legacy_name)])
+	var legacy_icon_ok: bool = ov._pending_icon_marks.is_empty() and ov._icon_quads.size() >= 1 and ov._icon_quads[0].visible
+	ov.free()
+	_check(deferred_ok and resolved_ok and hit_ok,
+		"CursorOverlay.poll_pending_icons: async miss -> poll -> visible quad -> immediate hit (%s, %s, %s)" % [deferred_ok, resolved_ok, hit_ok])
+	_check(queued_cancel and cleared_pending and stayed_hidden,
+		"CursorOverlay.poll_pending_icons: show_marks([]) cancels pending icons without resurrecting quads (%s, %s, %s)" % [queued_cancel, cleared_pending, stayed_hidden])
+	_check(legacy_icon_ok,
+		"CursorOverlay (--highlight-spike-cap=off): synchronous legacy icon draw leaves pending queue empty")
+
+	# RoboportLinks lifecycle & rollback under --highlight-spike-cap on vs off
+	var RoboportLinks: Script = load("res://scripts/world/roboport_links.gd")
+	var ChunkView: Script = load("res://scripts/world/chunk_view.gd")
+	var rw: Object = WorldMirror.new()
+	rw.pick_build_usec = 1 << 40
+	rw.protos.add_entities([
+		[10, "roboport", "roboport", -2, -2, 2, 2, 200, 140, 60, 4, 4],
+		[12, "roboport-mk2", "roboport", -2, -2, 2, 2, 220, 160, 80, 4, 4],
+		[11, "transport-belt", "transport-belt", -0.5, -0.5, 0.5, 0.5, 200, 180, 0, 1, 1],
+	])
+	rw.chunks[Vector2i.ZERO] = ChunkView.new()
+	rw._add([101, 10, int(8.0 * 256), int(8.0 * 256), 0])
+	var rl: RefCounted = RoboportLinks.new(rw)
+	CursorOverlay.spike_cap = true
+	var v_before := int(rl.version)
+	rw._add([102, 11, int(2.5 * 256), int(2.5 * 256), 0])
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_before,
+		"RoboportLinks (--highlight-spike-cap): unrelated entity change in roboport chunk does not bump version")
+	rw._add([103, 10, int(16.0 * 256), int(8.0 * 256), 0])
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_before + 1,
+		"RoboportLinks (--highlight-spike-cap): adding a roboport bumps version")
+	# Reordering chunk entities dictionary with 2 roboports does not spuriously bump version (canonical sort)
+	var cv0: Object = rw.chunks[Vector2i.ZERO]
+	var orig_ents: Dictionary = cv0.entities
+	var rev_ents := {}
+	var rev_keys: Array = orig_ents.keys()
+	rev_keys.reverse()
+	for rk: Variant in rev_keys:
+		rev_ents[rk] = orig_ents[rk]
+	cv0.entities = rev_ents
+	var v_reord := int(rl.version)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_reord,
+		"RoboportLinks (--highlight-spike-cap): chunk entity dict reorder with 2 roboports does not bump version")
+	# Moving a roboport bumps version
+	var rec103: Object = rw.entities[103]
+	rec103.pos = Vector2(18.0, 8.0)
+	var v_move := int(rl.version)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_move + 1,
+		"RoboportLinks (--highlight-spike-cap): moving a roboport bumps version")
+	# Upgrading a roboport's proto_id bumps version
+	rec103.proto_id = 12
+	var v_upg := int(rl.version)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_upg + 1,
+		"RoboportLinks (--highlight-spike-cap): changing roboport proto_id bumps version")
+	# Removing one of two roboports bumps version
+	var v_rem1 := int(rl.version)
+	rw._remove(103)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_rem1 + 1,
+		"RoboportLinks (--highlight-spike-cap): removing one of two roboports bumps version")
+	# Removing the last roboport in a chunk bumps version
+	var v_rem2 := int(rl.version)
+	rw._remove(101)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_rem2 + 1,
+		"RoboportLinks (--highlight-spike-cap): removing last roboport in chunk bumps version")
+	# Unloading a chunk holding a roboport bumps version
+	rw._add([104, 10, int(4.0 * 256), int(4.0 * 256), 0])
+	rl._on_entities_changed(Vector2i.ZERO)
+	var v_unl := int(rl.version)
+	var old_cv0: Object = rw.chunks[Vector2i.ZERO]
+	rw.chunks.erase(Vector2i.ZERO)
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_unl + 1,
+		"RoboportLinks (--highlight-spike-cap): unloading roboport chunk bumps version")
+	# Rollback: --highlight-spike-cap=off restores legacy bump-on-any-change behavior cleanly
+	rw.chunks[Vector2i.ZERO] = old_cv0
+	rl._on_entities_changed(Vector2i.ZERO)
+	CursorOverlay.spike_cap = false
+	var v_leg := int(rl.version)
+	rw._add([105, 11, int(3.5 * 256), int(2.5 * 256), 0])
+	rl._on_entities_changed(Vector2i.ZERO)
+	_check(int(rl.version) == v_leg + 1,
+		"RoboportLinks (--highlight-spike-cap=off): legacy path bumps version on chunk update cleanly")
+	CursorOverlay.spike_cap = was_sc
+	for cv_r in rw.chunks.values():
+		(cv_r as Object).free()
+	rw.free()
+
 
 func _test_turret_ranges() -> void:
 	var nat: Object = ClassDB.instantiate(&"HighlightNative")

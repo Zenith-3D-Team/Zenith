@@ -8,13 +8,15 @@ const MIN_DISTANCE := 6.0
 ## The furthest zoom by default; Settings > Camera > Furthest zoom changes it (owner's H19).
 const MAX_DISTANCE := 140.0
 const MAX_ZOOM_RANGE := Vector2(60.0, 400.0)
+## Maximum distance accepted by `--camera=<yaw>,<pitch>,<distance>` for far-view screenshots beyond the UI slider.
+const ARG_MAX_DISTANCE := 1200.0
 # Down to 2° lets the camera sit nearly at ground level; above 85° yaw stops making sense.
 const MIN_PITCH := 2.0
 const OLD_MIN_PITCH := 20.0
 const ORTHO_MIN_PITCH := 20.0
 const MAX_PITCH := 85.0
 static var min_pitch := OLD_MIN_PITCH if Switches.has("--camera-min-pitch=old") else MIN_PITCH
-## Orthographic downward pitch floor (`--ortho-min-pitch=off|<deg>`, default 20°): keeps F7 ortho
+## Orthographic downward pitch floor (`--ortho-min-pitch=off|<deg>`, default 20°): keeps the orthographic view
 ## from tilting nearly parallel to the ground plane; `off` restores `min_pitch`.
 static var ortho_min_pitch := _ortho_min_pitch_arg()
 ## Factorio's own view: orthographic, north up, looking down at the angle its sprites were
@@ -44,15 +46,13 @@ const Switches := preload("res://scripts/switches.gd")
 ## camera as before.
 static var focus_fix := Switches.on("--camera-focus")
 ## L1 (the owner's playtest): zoomed, turned or tilted out of Factorio's view (F6), the view stayed
-## orthographic, Factorio's, while F7 flipped the normal view's setting (still perspective), so its
-## first press said "Normal view: orthographic" and changed nothing; it took two. Now leaving Factorio's
-## view that way puts the normal view's own projection back (Settings > Camera, as I19 has it), and F7
-## always switches what is on screen and says so: in Factorio's view itself it leaves it where it is,
-## in the other projection. `--f6-leave=old`: the view stays orthographic and F7 there as before.
+## orthographic, Factorio's, though the normal view's setting was perspective. Now leaving Factorio's view
+## that way puts the normal view's own projection back (Settings > Camera, as I19 has it): F6 sets that
+## orthographic too, so what it turned on stays. `--f6-leave=old`: the view stays orthographic.
 static var f6_leave_fix := not (Switches.has("--f6-leave=old"))
-## Persistent global F7 orthographic mode (on by default): F7 toggles orthographic across every view
-## until pressed again; `--f7-ortho=per-view` keeps the old per-view toggle.
-static var f7_global := not Switches.has("--f7-ortho=per-view")
+## F6 turns orthographic on in every view, at Factorio's angle, until F6 again (set_ortho_view);
+## `--f6-ortho=off`: F6 only goes to Factorio's view and back, as before.
+static var f6_ortho := Switches.on("--f6-ortho")
 ## The 1.7-tile character's middle over its feet: the view's centre.
 const BODY_MID := 0.85
 ## The default zoom: the up and down glide below is as tight on screen at every zoom as there.
@@ -101,8 +101,7 @@ var _arg_distance := 0.0
 ## `orthographic` (owner's H17: Settings > Camera, one for the map and one for the normal view).
 var in_remote := false
 var remote_orthographic := true
-## First person's own projection (owner's I19: each view keeps the one set in Settings, and only F7
-## changes it, in the view it is used in).
+## First person's own projection (Settings > Camera; F6 sets every view's).
 var first_person_orthographic := false
 var first_person_ortho_size := FIRST_PERSON_ORTHO_SIZE
 var _fp_ortho_size_goal := FIRST_PERSON_ORTHO_SIZE
@@ -138,6 +137,11 @@ var _yaw_goal := 45.0
 var _distance_goal := 30.0
 ## The view to go back to when Factorio's view is toggled off; empty when it isn't on.
 var _saved_view := {}
+## A game started in Factorio's view: the angled view stays orthographic, as after F6, without its setting
+## being touched. Until F6, or an orthographic projection chosen in the settings.
+var _started_ortho := false
+var _under_map: Array = []  # [yaw, pitch, distance] under the map's view (enter_map_view)
+var _map_entered := false  # from enter_map_view to leave_map_view
 ## The character that was told to hide its body for first person: told again when it ends, even if
 ## the camera follows something else by then (the map's remote view swaps `target`).
 var _first_person_body: Node3D
@@ -264,7 +268,7 @@ func _ready() -> void:
 	if not Settings.has_arg("--camera="):
 		match str(Settings.get_value("camera", "default_view")):
 			"factorio":
-				toggle_factorio_view.call_deferred()
+				_start_in_factorio_view.call_deferred()
 			"first_person":
 				toggle_first_person.call_deferred()
 
@@ -282,6 +286,9 @@ func apply_settings() -> void:
 	if Settings.has_arg("--camera="):
 		return
 	var ortho := bool(Settings.get_value("camera", "orthographic"))
+	if ortho:
+		_started_ortho = false
+	ortho = ortho or _started_ortho
 	if not _saved_view.is_empty():
 		_saved_view["ortho"] = ortho
 	# First person entered from Factorio's view goes back to it: its orthographic is kept too.
@@ -501,6 +508,57 @@ func _left_factorio_view() -> void:
 		orthographic = bool(_saved_view["ortho"])
 
 
+## F6: orthographic on, looking from Factorio's angle, or off again. Returns a line saying what it is now.
+func toggle_ortho_view() -> String:
+	if not f6_ortho:
+		toggle_factorio_view()
+		return ""
+	return set_ortho_view(not view_orthographic())
+
+
+## Orthographic on in every view (first person, the map's remote view, the normal one) and the camera to
+## Factorio's angle; the views are free to turn, tilt and zoom from there, and stay orthographic until this
+## turns it off. Off, the view before comes back, or, moved since, stays where it is in perspective.
+func set_ortho_view(on: bool) -> String:
+	var at_factorio := in_factorio_view()
+	set_orthographic(on)
+	if on:
+		if not in_factorio_view():
+			toggle_factorio_view()
+		return "Orthographic view: on"
+	if at_factorio:
+		leave_factorio_view()
+	elif not in_remote and not first_person:
+		_saved_view = {}  # the next F6 comes back to where the view is now
+	return "Orthographic view: off"
+
+
+## Every view's projection, kept as the settings.
+func set_orthographic(on: bool) -> void:
+	_started_ortho = false
+	for key: String in ["orthographic", "map_orthographic", "first_person_orthographic"]:
+		Settings.set_value("camera", key, on, key == "first_person_orthographic")  # one write, after the last
+	orthographic = on
+	remote_orthographic = on
+	first_person_orthographic = on
+	if not _saved_view.is_empty():
+		_saved_view["ortho"] = on
+	_clamp_ortho_pitch()
+
+
+## Settings > Camera > View when a game starts: Factorio's view, orthographic until F6. Nobody pressed a key,
+## so no setting is written: first person and the map keep the projections chosen for them.
+func _start_in_factorio_view() -> void:
+	if not f6_ortho:
+		toggle_factorio_view()
+		return
+	if not in_factorio_view():
+		toggle_factorio_view()
+	# Only where the setting doesn't give it already: else Perspective chosen in the settings next would do nothing.
+	_started_ortho = not bool(Settings.get_value("camera", "orthographic"))
+	_saved_view["ortho"] = true
+
+
 ## Jumps straight to Factorio's view centred on the character, or back to the view before it.
 ## Owner's G5: F6 sometimes took several presses. Turning, tilting or zooming in Factorio's view
 ## (a nudge of the middle mouse, the wheel) left it marked as on, so the next press went back to
@@ -536,6 +594,24 @@ func leave_factorio_view() -> void:
 			toggle_first_person()
 
 
+## The map's remote view opens at Factorio's angle, and leave_map_view() puts the player's own view back:
+## F6's orthographic one turned or zoomed since too, which leave_factorio_view() would take back to before F6.
+func enter_map_view() -> void:
+	if not _map_entered:  # (the map zoomed in again: the view under the remote one is still the first)
+		_map_entered = true
+		_under_map = [_yaw_goal, pitch_degrees, _distance_goal] if f6_ortho and bool(_saved_view.get("ortho", false)) else []
+	toggle_factorio_view()
+
+
+func leave_map_view() -> void:
+	_map_entered = false
+	if _under_map.is_empty():
+		leave_factorio_view()
+		return
+	_snap(_under_map[0], _under_map[1], _under_map[2], bool(_saved_view.get("ortho", orthographic)))
+	_under_map = []
+
+
 func _snap(yaw: float, pitch: float, dist: float, ortho: bool) -> void:
 	_yaw_goal = yaw
 	yaw_degrees = yaw
@@ -553,48 +629,6 @@ func _snap(yaw: float, pitch: float, dist: float, ortho: bool) -> void:
 		nat.call(&"camera_reset_ground")
 
 
-## F7 (owner's H17): flips the projection of the view in use, first person, the map's remote view
-## or the normal view, and keeps it as that view's setting, so Settings shows it (I19). It flips what
-## is on screen (L1): in Factorio's view (F6), orthographic, the normal view goes perspective where it
-## stands, out of Factorio's view (F6 snaps back to it). Returns a line saying what it is now.
-## `--f6-leave=old`: Factorio's view stays orthographic and F7 there changes only the normal view's.
-func toggle_projection() -> String:
-	_left_factorio_view()
-	if f7_global:
-		var ortho := not view_orthographic()
-		Settings.set_value("camera", "orthographic", ortho)
-		Settings.set_value("camera", "map_orthographic", ortho)
-		Settings.set_value("camera", "first_person_orthographic", ortho)
-		orthographic = ortho
-		remote_orthographic = ortho
-		first_person_orthographic = ortho
-		if not _saved_view.is_empty():
-			_saved_view["ortho"] = ortho
-		_clamp_ortho_pitch()
-		return "Orthographic view: on" if ortho else "Orthographic view: off"
-	var key := "first_person_orthographic" if first_person else ("map_orthographic" if in_remote else "orthographic")
-	var ortho := not view_orthographic() if f6_leave_fix else not bool(Settings.get_value("camera", key))
-	var factorio_view := in_factorio_view()
-	# The setting's listeners (apply_settings) read it back into the view, Factorio's view kept.
-	Settings.set_value("camera", key, ortho)
-	var kind := "orthographic" if ortho else "perspective"
-	if first_person:
-		first_person_orthographic = ortho
-		_clamp_ortho_pitch()
-		return "First person: " + kind
-	if in_remote:
-		remote_orthographic = ortho
-		_clamp_ortho_pitch()
-		return "Map view: " + kind
-	if not _saved_view.is_empty():
-		_saved_view["ortho"] = ortho
-	if factorio_view and not f6_leave_fix:
-		return "Normal view: %s (Factorio's view stays orthographic)" % kind
-	orthographic = ortho
-	_clamp_ortho_pitch()
-	return "Normal view: " + kind
-
-
 ## `--camera=<yaw>,<pitch>,<distance>[,ortho]` starts with that view, for repeatable screenshots
 ## (`--camera=0,48,14,ortho` is close to Factorio's own view). `args`: the command line's.
 func configure_from(args: PackedStringArray) -> void:
@@ -607,7 +641,7 @@ func configure_from(args: PackedStringArray) -> void:
 			_yaw_goal = float(parts[0])
 			yaw_degrees = _yaw_goal
 			pitch_degrees = clampf(float(parts[1]), _min_pitch_now(), MAX_PITCH)
-			_distance_goal = clampf(float(parts[2]), MIN_DISTANCE, MAX_ZOOM_RANGE.y)
+			_distance_goal = clampf(float(parts[2]), MIN_DISTANCE, ARG_MAX_DISTANCE)
 			distance = _distance_goal
 			_arg_distance = _distance_goal
 
@@ -819,6 +853,14 @@ func aim_position() -> Vector2:
 	if aims_center():
 		return get_viewport().get_visible_rect().size * 0.5
 	return get_viewport().get_mouse_position()
+
+
+## Where the pointer is on screen, for text written at it (hud.gd show_refusal): aim_position(), but the
+## mouse while first person has given it back to a window.
+func pointer_position() -> Vector2:
+	if first_person and Input.mouse_mode == Input.MOUSE_MODE_VISIBLE:
+		return get_viewport().get_mouse_position()
+	return aim_position()
 
 
 ## Windows (inventory, machine screens) need the cursor; first person gives it back while one is

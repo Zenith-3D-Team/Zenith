@@ -174,9 +174,27 @@ static func _played_here() -> bool:
 	return not (DisplayServer.get_name() == "headless" or muted or worktree)
 
 
-## Where Zenith keeps the launcher for Factorio's launch options: the same folder on every PC
-## (C:\ProgramData\Zenith), so the line is the same for everyone and Factorio's help window and
-## Settings > Other give it whole. Windows only ("" elsewhere).
+## The start script and what it loads (server/), installed together in a folder of the player's own user folder.
+const START_FILES := ["factorio-with-zenith.ps1", "core_split.ps1"]
+const START_DIR := "factorio-start"
+## What the player is told when the old place's script can't be brought up to date (%s: that place).
+const SHARED_BLOCKED := "Zenith can't update the start script at %s: the file can't be written, or belongs to another Windows account.\n\nIf you start Zenith from Factorio with Ctrl+F9, open Settings > Other, press Copy launch options, paste the line into Factorio's launch options in Steam and restart Factorio."
+## Why the last install_launcher() left the old place as it was ("" it didn't).
+static var start_problem := ""
+## Stands where start lines from before point, and hands on to the player's own copy.
+## Without one for this Windows account, Factorio starts as it would without the line.
+const FORWARD_PS := """# Zenith: the start script is installed whole, in the player's own folder; this hands on to it.
+# Written by Zenith each time it starts.
+param([Parameter(ValueFromRemainingArguments = $true)] [string[]] $Command)
+$own = Join-Path $env:APPDATA "Godot\\app_userdata\\Zenith\\factorio-start\\factorio-with-zenith.ps1"
+if (Test-Path -LiteralPath $own) { & $own @Command; exit }
+if (-not $Command) { exit 1 }
+$rest = @($Command | Select-Object -Skip 1 | ForEach-Object { if ($_ -match '\\s') { '"' + $_ + '"' } else { $_ } })
+if ($rest.Count) { Start-Process -FilePath $Command[0] -ArgumentList ($rest -join " ") -Wait } else { Start-Process -FilePath $Command[0] -Wait }
+"""
+
+
+## The place start lines have named before, the same on every PC (C:\ProgramData\Zenith). Windows only ("" elsewhere).
 static func launcher_path() -> String:
 	if OS.get_name() != "Windows":
 		return ""
@@ -186,28 +204,62 @@ static func launcher_path() -> String:
 	return base + "\\Zenith\\factorio-with-zenith.ps1"
 
 
-## Factorio's Steam launch options for Ctrl+F9 in Factorio: the launcher, then Factorio's own command.
+## The player's own start script (in `dir`, else START_DIR of Zenith's user folder).
+static func own_launcher_path(dir := "") -> String:
+	var at := dir if dir != "" else OS.get_user_data_dir().path_join(START_DIR)
+	return at.path_join(START_FILES[0])
+
+
+## Factorio's Steam launch options for Ctrl+F9 in Factorio: the start script, then Factorio's own command. On
+## Windows the player's own copy, or the old place while there is none.
 static func launch_options() -> String:
 	var script := launcher_path()
 	if script == "":
 		script = Paths.repo_dir().path_join("server/factorio-with-zenith.ps1")
+	elif FileAccess.file_exists(own_launcher_path()):
+		script = own_launcher_path().replace("/", "\\")
 	return "powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\" %%command%%" % script
 
 
-## Copies this Zenith's launcher (server/factorio-with-zenith.ps1 beside it) to launcher_path()
-## when it differs: a new version brings its own, and the launch options never change.
-static func install_launcher() -> void:
-	var dest := launcher_path()
-	var src := Paths.repo_dir().path_join("server/factorio-with-zenith.ps1")
-	if dest == "" or not FileAccess.file_exists(src):
-		return
-	var text := FileAccess.get_file_as_string(src)
-	if FileAccess.file_exists(dest) and FileAccess.get_file_as_string(dest) == text:
-		return
-	DirAccess.make_dir_recursive_absolute(dest.get_base_dir())
-	var f := FileAccess.open(dest, FileAccess.WRITE)
-	if f != null:
-		f.store_string(text)
+## Copies this Zenith's start script and what it loads into the player's own folder when they differ (a new
+## version brings its own), then puts the hand-on script at launcher_path(), so a start line that names that
+## keeps working. The old place is left alone until the own copy is whole. Returns what to tell the player when the
+## old place can't be written ("" otherwise).
+static func install_launcher(shared := "", own_dir := "") -> String:
+	start_problem = ""
+	var dest := shared if shared != "" else launcher_path()
+	if dest == "":
+		return ""
+	var own := own_launcher_path(own_dir).get_base_dir()
+	for file_name: String in START_FILES:
+		var src := Paths.repo_dir().path_join("server").path_join(file_name)
+		if not FileAccess.file_exists(src) or not _put(own.path_join(file_name), FileAccess.get_file_as_string(src)):
+			return ""
+	# (Opened for writing as well: a file that already reads right may still be another account's.)
+	if not _put(dest, FORWARD_PS) or FileAccess.open(dest, FileAccess.READ_WRITE) == null:
+		start_problem = SHARED_BLOCKED % dest
+	return start_problem
+
+
+## start_problem, once per player: "" when there is none or it was said before.
+static func take_start_problem(own_dir := "") -> String:
+	var told := own_launcher_path(own_dir).get_base_dir().path_join("shared-told")
+	if start_problem == "" or FileAccess.file_exists(told) or not _put(told, start_problem):
+		return ""
+	return start_problem
+
+
+## `text` at `path`, written only when it differs; false when it couldn't be.
+static func _put(path: String, text: String) -> bool:
+	if FileAccess.file_exists(path) and FileAccess.get_file_as_string(path) == text:
+		return true
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_string(text)
+	f.close()
+	return true
 
 
 static func _script_file(file_name: String, text: String) -> String:

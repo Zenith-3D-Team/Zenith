@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Measures a dead stomper's shell from Factorio's picture (stomper-corpse-head.png, its first
-frame) for gleba.py: its outline without the spikes, and where its knobs, pits, cracks and spikes
+frame) for gleba_pentapods.py: its outline without the spikes, and where its knobs, pits, cracks and spikes
 are. Writes tools/models/stomper_shell_data.py, numbers only, in tiles at stomper_scale 1 on
 Factorio's screen (x right, u up, about the picture's middle).
 

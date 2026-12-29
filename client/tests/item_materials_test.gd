@@ -6,7 +6,7 @@ extends SceneTree
 ## item whose surfaces didn't share one picture was drawn by its colours alone (Vasillo's science pack,
 ## plain grey). `--item-materials=old` still draws it so. The see-through glass, and a liquid inside it, are
 ## drawn by the blended twin shaders (transparent pass), the liquid first; the body stays opaque.
-## `--item-glass=dither` dithers them in the opaque pass instead.
+## `--item-glass=dither` dithers them in the opaque pass instead; by default glass is lit as glass there (_check_lit_glass).
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/item_materials_test.gd
 
 const ItemModels := preload("res://scripts/world/item_models.gd")
@@ -175,6 +175,9 @@ func _init() -> void:
 			and l_glass.get_shader_parameter("alpha_mode") == 2
 			and l_liquid != null and l_liquid.shader == ItemModels.LaneModelCutShader and l_liquid.render_priority == 0,
 			"--item-glass=dither: far belt model body uses LaneModelShader, glass/liquid use LaneModelCutShader")
+	_check_split_glass()
+	_check_lit_glass()
+	_check_closest(dir)
 	ItemModels.glass_blend = true  # (the rest of the checks as --item-glass=old)
 
 	# The old way: no picture shared by both surfaces, so plain colours and one shared material.
@@ -188,6 +191,165 @@ func _init() -> void:
 	print("item_materials_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
 	TestEnv.clean()
 	quit(1 if fails > 0 else 0)
+
+
+## A picture is drawn texel by texel on an item where its file's sampler says so (Blender's Closest), and only there:
+## loose, on far belts, as one picture for the whole item, and in the previews; mipmapped all the same.
+func _check_closest(dir: String) -> void:
+	for shader: Shader in [ItemModels.ItemShader, ItemModels.ItemOwnShader, ItemModels.ItemOwnCutShader, LaneModelShader,
+			ItemModels.LaneModelCutShader, ItemModels.ItemOwnBlendShader, ItemModels.LaneModelBlendShader]:
+		var names := shader.get_shader_uniform_list().map(func(u: Dictionary) -> String: return str(u["name"]))
+		check(names.has("picture_nearest") and names.has("picture_tex_nearest") and names.has("orm_nearest")
+			and names.has("orm_tex_nearest"), "%s can draw texel by texel" % shader.resource_path.get_file())
+	for closest: bool in [true, false]:
+		var what := "Closest" if closest else "Linear"
+		var path := dir.path_join("test-%s.glb" % what.to_lower())
+		check(_write_fixture(path, closest), "wrote the %s fixture" % what)
+		var mesh := ItemModels.read(path)
+		if mesh == null:
+			check(false, "the %s item read" % what)
+			continue
+		for shader: Shader in [ItemModels.ItemOwnShader, LaneModelShader]:
+			var body := ItemModels.dressed(mesh, shader).surface_get_material(0) as ShaderMaterial
+			var tex := body.get_shader_parameter("picture") as Texture2D
+			check((body.get_shader_parameter("picture_nearest") == true) == closest,
+				"%s: the file's own filter in %s" % [what, shader.resource_path.get_file()])
+			check((body.get_shader_parameter("picture_tex_nearest") == tex) == closest and tex != null
+				and tex.get_image().has_mipmaps(), "%s: the same picture, mipmapped" % what)
+		# One picture for the whole item (material_for), and the preview's plain material.
+		var one := ArrayMesh.new()
+		one.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, mesh.surface_get_arrays(0))
+		one.set_meta(ItemModels.PICTURE_META, (mesh.get_meta(ItemModels.SURFACES_META)[0][0] as BaseMaterial3D).albedo_texture)
+		check((ItemModels.material_for(one).get_shader_parameter("picture_nearest") == true) == closest, "%s: one picture" % what)
+		check((ItemModels.plain_material(one).texture_filter == BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS) == closest,
+			"%s: the preview" % what)
+
+
+## A flask in one surface as Vasillo's are (one picture: grey see-through glass and an opaque red liquid inside, the
+## metal picture 1 everywhere), by default: its file's own material in two parts, the liquid opaque and the glass round it
+## blended, so it looks as its maker made it; its far mesh is the liquid seen through the glass.
+func _check_split_glass() -> void:
+	var flask := _flask_material(0.1, 1.0)
+	check(ItemModels.glass_split() and not ItemModels.glass_lit(), "a flask's parts are drawn apart by default")
+	check(ItemModels.glass_info(flask) == [true, 1.0], "a smooth see-through surface is glass, as metal as its file says")
+	var mesh := _flask_mesh(flask)
+	for shader: Shader in [ItemModels.ItemOwnShader, LaneModelShader, ItemModels.LaneModelCutShader]:
+		var file := shader.resource_path.get_file()
+		var d := ItemModels.dressed(mesh, shader)
+		check(d.get_surface_count() == 2, "%s: the liquid and the glass as two surfaces (%d)" % [file, d.get_surface_count()])
+		if d.get_surface_count() != 2:
+			continue
+		var liquid := d.surface_get_material(0) as ShaderMaterial
+		var glass := d.surface_get_material(1) as ShaderMaterial
+		var blend: Shader = ItemModels.BLEND_TWINS[shader]
+		check(liquid.shader == shader and liquid.get_shader_parameter("alpha_mode") == 0, "%s: the liquid opaque" % file)
+		check(glass.shader == blend and glass.get_shader_parameter("alpha_mode") == 2, "%s: the glass blended" % file)
+		for m: ShaderMaterial in [liquid, glass]:
+			check(m.get_shader_parameter("glass_lit") != true and float(m.get_shader_parameter("pbr_metallic")) == 1.0
+				and m.get_shader_parameter("picture") == flask.albedo_texture and m.get_shader_parameter("flask_part") == true,
+				"%s: the file's own picture and metal, nothing painted or faded" % file)
+		var liquid_tris := (d.surface_get_arrays(0)[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+		var glass_tris := (d.surface_get_arrays(1)[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+		check(liquid_tris == 12 and glass_tris == 24, "%s: every triangle in its part (%d liquid, %d glass)" % [file, liquid_tris, glass_tris])
+		check((d.get_meta(ItemModels.SURFACES_META) as Array).size() == 2, "%s: a file material listed per surface" % file)
+	check((mesh.get_meta(ItemModels.SURFACES_META) as Array).size() == 1 and mesh.get_surface_count() == 1, "the model itself unchanged")
+	var far := ItemModels.simple_mesh(mesh)
+	var cols: PackedColorArray = far.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	var pts: PackedVector3Array = far.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var tris := (far.surface_get_arrays(0)[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+	check(tris == 24, "the far flask leaves the liquid inside out (%d triangles, of 36)" % tris)
+	for i in pts.size():
+		# Below the liquid's top the red shows through the grey glass (65%), above it the glass alone.
+		var low := pts[i].y < 0.11
+		var through := cols[i].r > cols[i].g * 1.3 and cols[i].r < 0.09
+		var grey := absf(cols[i].r - cols[i].g) < 0.01
+		if (low and not through) or (pts[i].y > 0.15 and not grey):
+			check(false, "the far flask is the liquid seen through the glass (%s at %s)" % [cols[i], pts[i]])
+			break
+	check(float(ItemModels.lod_stats(mesh)["eff_metallic"]) == 0.0, "the far forms' plain colours aren't metal")
+
+
+## `--item-glass=lit`: the same flask painted as glass isn't metal and is drawn opaque, the liquid's colour in its glass,
+## and its far mesh is red, not the picture's mean.
+func _check_lit_glass() -> void:
+	ItemModels.glass_painted = true
+	var flask := _flask_material(0.1, 1.0)
+	check(ItemModels.glass_lit(), "glass is painted with --item-glass=lit")
+	check(ItemModels.glass_info(flask) == [true, 0.0], "a smooth see-through surface is glass, and not metal")
+	var smoked := _flask_material(0.5, 0.0)
+	check(not ItemModels.glass_info(smoked)[0], "a rough see-through surface isn't glass: drawn at its alpha")
+	var mesh := _flask_mesh(flask)
+	for shader: Shader in [ItemModels.ItemOwnShader, LaneModelShader]:
+		var m := ItemModels.dressed(mesh, shader).surface_get_material(0) as ShaderMaterial
+		var file := shader.resource_path.get_file()
+		check(m.shader == shader and m.render_priority == 0 and m.get_shader_parameter("alpha_mode") == 0,
+			"%s: lit glass in the opaque pass, no dither, nothing to sort" % file)
+		check(m.get_shader_parameter("glass_lit") == true and float(m.get_shader_parameter("pbr_metallic")) == 0.0,
+			"%s: lit as glass, no metal" % file)
+		var held: Vector3 = m.get_shader_parameter("glass_held")
+		var y: Vector2 = m.get_shader_parameter("glass_y")
+		check(held.x > held.y * 2.5 and y.x > 0.09 and y.x < 0.15 and y.y > 0.15, "%s: red to the liquid's height (%s, %s)" % [file, held, y])
+		check(shader.get_shader_uniform_list().any(func(u: Dictionary) -> bool: return str(u["name"]) == "glass_lit"), "%s: parses with glass_lit" % file)
+		var near_tris := (ItemModels.dressed(mesh, shader).surface_get_arrays(0)[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+		check(near_tris == 24, "%s: the liquid the glass hides isn't drawn (%d triangles, of 36)" % [file, near_tris])
+	var stats := ItemModels.lod_stats(mesh)
+	var side: Color = stats["side_color"]
+	check(float(stats["eff_metallic"]) == 0.0 and side.r > side.g * 2.5, "the far box is red and not metal (%s)" % side)
+	var far := ItemModels.simple_mesh(mesh)
+	var cols: PackedColorArray = far.surface_get_arrays(0)[Mesh.ARRAY_COLOR]
+	var pts: PackedVector3Array = far.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var tris := (far.surface_get_arrays(0)[Mesh.ARRAY_INDEX] as PackedInt32Array).size() / 3
+	check(tris == 24, "the far flask leaves the liquid inside out (%d triangles, of 36)" % tris)
+	for i in pts.size():
+		var red := cols[i].r > cols[i].g * 2.5
+		if red != (pts[i].y < 0.15):
+			check(false, "the far flask is red as high as its liquid, glass above (%s at %s)" % [cols[i], pts[i]])
+			break
+	var other := ItemModels.dressed(_flask_mesh(smoked), ItemModels.ItemOwnShader).surface_get_material(0) as ShaderMaterial
+	check(other.shader == ItemModels.ItemOwnCutShader and other.get_shader_parameter("glass_lit") != true, "a rough one drawn as before")
+	ItemModels.glass_dither = true
+	var before := ItemModels.dressed(_flask_mesh(flask), ItemModels.ItemOwnShader).surface_get_material(0) as ShaderMaterial
+	check(before.get_shader_parameter("glass_lit") != true and float(before.get_shader_parameter("pbr_metallic")) == 1.0,
+		"--item-glass=dither: as before")
+	ItemModels.glass_dither = false
+	ItemModels.glass_painted = false
+
+
+## A see-through material of one picture: its left half grey glass (alpha 0.65), its right half opaque red.
+func _flask_material(rough: float, metal: float) -> StandardMaterial3D:
+	var image := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	image.fill(Color(0.3, 0.3, 0.3, 0.65))
+	image.fill_rect(Rect2i(8, 0, 8, 16), Color(0.35, 0.03, 0.03, 1.0))
+	var orm := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	orm.fill(Color(1.0, rough, metal))
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.albedo_texture = ImageTexture.create_from_image(image)
+	m.roughness_texture = ImageTexture.create_from_image(orm)
+	m.metallic_texture = m.roughness_texture
+	m.metallic = 1.0
+	m.roughness = 1.0
+	return m
+
+
+## One surface: a glass box 0.1 high, a neck of glass on it to 0.2, and the liquid inside the box.
+func _flask_mesh(m: Material) -> ArrayMesh:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for part: Array in [[Vector3(0.0, 0.05, 0.0), Vector3(0.18, 0.1, 0.18), 0.25], [Vector3(0.0, 0.18, 0.0), Vector3(0.05, 0.05, 0.05), 0.25],
+			[Vector3(0.0, 0.05, 0.0), Vector3(0.14, 0.09, 0.14), 0.75]]:
+		var box := BoxMesh.new()
+		box.size = part[1]
+		var arrays := box.get_mesh_arrays()
+		for i: int in (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array):
+			st.set_uv(Vector2(float(part[2]), 0.5))
+			st.set_normal(arrays[Mesh.ARRAY_NORMAL][i])
+			st.set_color(Color.WHITE)
+			st.add_vertex(arrays[Mesh.ARRAY_VERTEX][i] + part[0])
+	var mesh := st.commit()
+	mesh.surface_set_material(0, m)
+	mesh.set_meta(ItemModels.SURFACES_META, [[m, false]])
+	return mesh
 
 
 ## The see-through glass and liquid are drawn by `blend` (the transparent pass), the liquid inside before
@@ -236,7 +398,7 @@ func _check_world(dressed: Mesh, what: String) -> void:
 ## A box (the body: a 4x4 picture, red and green), a smaller box above it (glass: orange glow, half
 ## see-through) and a smaller one inside that (a liquid, see-through too), one mesh of three surfaces,
 ## written as .glb.
-func _write_fixture(path: String) -> bool:
+func _write_fixture(path: String, closest := false) -> bool:
 	var image := Image.create(4, 4, false, Image.FORMAT_RGBA8)
 	for y in 4:
 		for x in 4:
@@ -244,6 +406,8 @@ func _write_fixture(path: String) -> bool:
 	var body := StandardMaterial3D.new()
 	body.resource_name = "body"
 	body.albedo_texture = ImageTexture.create_from_image(image)
+	body.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS if closest \
+		else BaseMaterial3D.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	var glass := StandardMaterial3D.new()
 	glass.resource_name = "glass"
 	glass.albedo_color = Color(0.8, 0.9, 1.0, 0.5)

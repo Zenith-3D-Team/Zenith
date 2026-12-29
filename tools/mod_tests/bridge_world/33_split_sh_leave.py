@@ -1,6 +1,8 @@
 # A hold without a packed row must also end when a splitter moves out of range.
 def test_splitter_hold_leave(count=2, warmup=150):
     fresh_world()
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "let_repeat 0"}))
+    # (let_repeat, the row said again: 87_told_again.py; here the rows themselves)
     belts = g.package.loaded["scripts.belt_sim"]
     g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
@@ -63,3 +65,4 @@ test_splitter_hold_leave()
 
 # Handoff six ticks after the last near-tier ID check, before its 12-tick cooldown.
 test_splitter_hold_leave(1, 157)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "let_repeat default"}))

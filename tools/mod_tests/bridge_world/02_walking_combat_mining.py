@@ -63,6 +63,7 @@ plate_e = spawn("item-on-ground", 0.6, 0.3, stack={"name": "iron-plate", "count"
 gear_e = spawn("item-on-ground", -0.4, 0.9, stack={"name": "iron-gear-wheel", "count": 1})
 wood_e = spawn("item-on-ground", 6.5, 0.5, stack={"name": "wood", "count": 1})  # out of pickup range
 far_item = spawn("item-on-ground", 30.5, 0.5, stack={"name": "wood", "count": 1})  # outside the detail radius
+g.package.loaded["scripts.ground_items"].mark_dirty()  # (dropping them says so)
 tick(30)
 msgs = take()
 check(len(of_type(msgs, "gi")) == 1, f"ground items are sent every 30 ticks: {len(of_type(msgs, 'gi'))}")
@@ -187,6 +188,21 @@ st = puppet.shooting_state
 check(st.state == shooting.shooting_selected and st.position.y == 1.0, "shoot m=1 shoots at the aim point (shooting_selected)")
 tick(40)
 check(puppet.shooting_state.state == shooting.not_shooting, "shooting stops when the client stops repeating it")
+
+# Another gun picked while the button is held, with fewer rounds than the last: no shot.
+gun_slots[2].name, gun_slots[2].count = "pistol", 1
+ammo_slots[2].name, ammo_slots[2].count, ammo_slots[2].ammo = "firearm-magazine", 1, 2
+send({"t": "shoot", "m": 0, "x": 3 * 256, "y": 0})
+tick(2)
+take()
+puppet.selected_gun_index = 2
+tick(2)
+check(not of_type(take(), "shot"), "changing guns while firing is no shot")
+puppet.selected_gun_index = 1
+gun_slots[2].name, gun_slots[2].count = None, None
+ammo_slots[2].name, ammo_slots[2].count, ammo_slots[2].ammo = None, None, None
+tick(40)
+take()
 
 # P7: stream weapons (flamethrower) never lock onto enemies on m=0: clear selected and set shooting_selected.
 gun_slots[2].name = "flamethrower"
@@ -668,6 +684,14 @@ enemy_chest.health = 100
 tick(10)
 hp = [m["l"] for m in of_type(take(), "hp")]
 check(hp and hp[-1] == [biter.unit_number, 60], f"an entity back at full health drops out: {hp[-1:]}")
+dummy = spawn("wooden-chest", 3.5, 3.5, force="enemy")
+dummy.health = 50
+g.rawset(dummy, "prototype", lua.eval("{max_health = 100, selection_box = {left_top = {x = 0, y = 0}, right_bottom = {x = 0, y = 0}}}"))
+F["raise"]("on_entity_damaged", lua.table_from({"entity": dummy}))
+tick(10)
+hp = [m["l"] for m in of_type(take(), "hp")]
+check(hp and hp[-1] == [biter.unit_number, 60], f"hp: an entity without a selection box has no bar: {hp[-1:]}")
+dummy.destroy()
 focus_was = g.storage.f3d.focus
 g.storage.f3d.focus = lua.table_from({"x": 900, "y": 900, "r": 32})
 tick(10)
@@ -677,6 +701,19 @@ g.storage.f3d.focus = focus_was
 tick(10)
 hp = [m["l"] for m in of_type(take(), "hp")]
 check(hp and hp[-1] == [biter.unit_number, 60], f"hp: an entity damaged earlier shows its bar again when the camera comes back: {hp[-1:]}")
+# Damage done while the camera was elsewhere is noted too: the bar is there when it gets there.
+g.storage.f3d.focus = lua.table_from({"x": 900, "y": 900, "r": 32})
+far_hurt = spawn("wooden-chest", 3.5, 3.5)
+far_hurt.health = 50
+F["raise"]("on_entity_damaged", lua.table_from({"entity": far_hurt}))
+g.storage.f3d.focus = focus_was
+tick(10)
+hp = [m["l"] for m in of_type(take(), "hp")]
+check(hp and dict(zip(hp[-1][::2], hp[-1][1::2])).get(far_hurt.unit_number) == 500, f"hp: damaged out of sight, shown on arrival: {hp[-1:]}")
+far_hurt.health = 100
+tick(10)
+take()
+far_hurt.destroy()  # (later slices sample this cell)
 unit = biter.unit_number
 for e in (biter, enemy_chest):
     F["raise"]("on_entity_died", lua.table_from({"entity": e}))
@@ -755,6 +792,12 @@ tick(30)
 slots = of_type(take(), "slots")
 packs = [s for s in (slots[-1]["l"]["main"] if slots else []) if s and s[0] == "repair-pack"]
 check(packs == [["repair-pack", 1, "normal", -1, 993]], f"K13: a worn pack's slot carries its durability in thousandths: {packs}")
+main.insert(lua.table_from({"name": "firearm-magazine", "count": 1, "ammo": 4}))
+tick(40)
+slots = of_type(take(), "slots")
+mags = [s for s in (slots[-1]["l"]["main"] if slots else []) if s and s[0] == "firearm-magazine" and len(s) == 5]
+check([s[4] for s in mags] == [400], f"a part-used magazine's slot carries its rounds: {mags}")
+main.remove(lua.table_from({"name": "firearm-magazine", "count": 1}))
 pack_stack().durability = 2
 chest_r.health = 50
 send(repair_cmd(chest_r))
@@ -1062,9 +1105,14 @@ check(me["x"] == 5 * 256, "the character stands next to the vehicle")
 
 other = spawn("character", 3.0, 3.0, force="player")
 car.set_driver(other)
+puppet.position = lua.table_from({"x": 5, "y": 3})
+take()
 send({"t": "enter"})
 tick(2)
 check(same(car.get_passenger(), puppet), "with someone driving, enter takes a car's passenger seat")
+tick(10)
+pas_me = of_type(take(), "me")
+check(pas_me and pas_me[-1].get("pas") == 1, f"me says pas in a passenger seat: {pas_me[-1:]}")
 send({"t": "enter"})
 tick(2)
 check(car.get_passenger() is None and same(car.get_driver(), other) and puppet.vehicle is None, "and gets out of it")
@@ -1081,12 +1129,12 @@ check(puppet.vehicle is None and puppet.position.x >= -40, f"getting out over wa
 car.position = lua.table_from({"x": 3, "y": 3})
 puppet.position = lua.table_from({"x": 0, "y": 0})
 loco = spawn("locomotive", -2.0, 0.0, force="player")  # nearer than the car
-wagon = spawn("cargo-wagon", -0.5, 0.0, force="player")  # nearer still, but a wagon has no seat
+wagon = spawn("cargo-wagon", -4.0, 0.0, force="player")  # further off: the nearest one is got into
 send({"t": "enter"})
 send({"t": "drive", "a": 1, "s": 0})
 tick(2)
 check(same(loco.get_driver(), puppet) and loco.train.manual_mode is True and wagon.get_driver() is None,
-      "driving a locomotive switches its train to manual mode (Enter skips a nearer wagon: no seat)")
+      "driving a locomotive switches its train to manual mode (Enter takes it before a wagon further off)")
 # QOL-GAPS T1: connect-train (J) / disconnect-train (K) for the rolling stock the character drives.
 send({"t": "couple", "c": 1})
 tick(2)
@@ -1118,7 +1166,7 @@ send(stock_at(wagon, 0))
 tick(2)
 check(len(wagon.train.carriages) == 1 and not same(wagon.train, loco.train), "R2: couple c=0 with u disconnects the hovered wagon")
 take()
-send({"t": "couple", "c": 0, "u": 987654, "p": eid["cargo-wagon"], "x": fixed(-0.5), "y": 0})
+send({"t": "couple", "c": 0, "u": 987654, "p": eid["cargo-wagon"], "x": fixed(wagon.position.x), "y": fixed(wagon.position.y)})
 tick(2)
 check(not of_type(take(), "msg"), "R2: a hovered stock gone by the time the command came: nothing said")
 theirs = spawn("cargo-wagon", 1.0, 0.0, force="enemy")
@@ -1242,6 +1290,7 @@ take()
 
 # --- mining a tree -------------------------------------------------------------------------
 tree = [rec for rec in ents[(0, 0)] if rec[1] == eid["tree-01"]][0]
+puppet.position = lua.table_from({"x": tree[2] / 256 - 1, "y": tree[3] / 256 - 1})  # (within the character's resource reach, 2.7 tiles)
 for _ in range(4):
     send({"t": "mine", "u": 0, "p": tree[1], "x": tree[2], "y": tree[3]})
     tick(10)
@@ -1251,6 +1300,7 @@ dels = of_type(msgs, "del")
 check(any(d["p"] == eid["tree-01"] and d["x"] == tree[2] for d in dels), "mined tree is deleted on the client")
 inv = of_type(msgs, "inv")
 check(inv and ["wood", 5] in inv[-1]["l"], "wood lands in the inventory")
+puppet.position = lua.table_from({"x": 0, "y": 0})
 
 # --- J10: the character stands while it mines, and walks on once mining stops ----------------------
 j10_tree = spawn("tree-01", 1.5, 1.5)
@@ -1275,6 +1325,7 @@ take()
 
 # --- mining ore down to nothing ----------------------------------------------------------------
 ore = ore[0]
+puppet.position = lua.table_from({"x": 1, "y": 1})
 for _ in range(20):
     send({"t": "mine", "u": 0, "p": ore[1], "x": ore[2], "y": ore[3]})
     tick(15)
@@ -1284,6 +1335,7 @@ check(of_type(msgs, "upd"), "ore amount update is sent while mining")
 check(any(d["p"] == eid["iron-ore"] for d in of_type(msgs, "del")), "depleted ore is deleted")
 inv = of_type(msgs, "inv")
 check(inv and ["iron-ore", 2] in inv[-1]["l"], "both ore units were mined")
+puppet.position = lua.table_from({"x": 0, "y": 0})
 
 # --- issue #10: mining a wagon standing on a rail takes the wagon, by its unit number ------------
 rail = spawn("straight-rail", 3.0, 3.0, force="player")
@@ -1417,6 +1469,16 @@ tick(2)
 msgs = take()
 check(guis(msgs, hx) and not [m for m in of_type(msgs, "msg") if m["text"] == "Nothing to open there"],
       f"a machine with only fluid boxes opens: {[m.get('text') for m in of_type(msgs, 'msg')]}")
+# Pointed at: its temperature and the 500 degrees it starts at (Factorio's own number; the fake has none by itself).
+hx_heat = lua.execute("""local p = prototypes.entity["heat-exchanger"]
+  p.heat_energy_source_prototype = { max_temperature = 1000, min_working_temperature = 500 }
+  return p""")
+F.entity_data(hx).temperature = 212.6
+send({"t": "hinfo", "q": 20, "u": hx.unit_number, "p": 0, "x": fixed(hx.position.x), "y": fixed(hx.position.y)})
+tick(1)
+hx_info = [m for m in of_type(take(), "hinfo") if m.get("q") == 20]
+check(hx_info and hx_info[0].get("temp") == [213, 1000, 500], f"hinfo for a heat exchanger: warm, most, least to work: {hx_info}")
+hx_heat.heat_energy_source_prototype = None
 hx.destroy()
 
 send(open_cmd(chest))
@@ -1575,10 +1637,37 @@ tick(2)
 msgs = take()
 proxy = asm.item_request_proxy
 plan = [(p.id.name, at.inventory, at.stack) for p in proxy.insert_plan.values() for at in p["items"].in_inventory.values()] if proxy else []
-check(plan == [("speed-module", g.defines.inventory.crafter_modules, 1)] and "That slot has a module in it" in texts(msgs),
-      f"modreq on a slot: the free one gets a request proxy, the filled one is refused: {plan} {texts(msgs)}")
+check(plan == [("speed-module", g.defines.inventory.crafter_modules, 1)] and "That slot already has that module" in texts(msgs),
+      f"modreq on a slot: the free one gets a request proxy, same module on filled slot is refused: {plan} {texts(msgs)}")
 g8 = guis(msgs, asm)
 check(g8 and g8[-1].get("mrq") == ["", "speed-module"], f"gui mrq: each module slot's requested module: {g8[-1:]}")
+# Bug 8: toggle bot removal on an occupied module slot (`rm = 1`) and verify `gui.rrq`.
+send({"t": "modreq", "rm": 1, "s": 1, **asm_at})
+tick(2)
+msgs_rm = take()
+g_rm = guis(msgs_rm, asm)
+check(g_rm and g_rm[-1].get("rrq", {}).get("modules") == [[1, 1]], f"modreq rm=1 marks module slot for removal in rrq: {g_rm[-1:]}")
+send({"t": "modreq", "rm": 1, "s": 1, **asm_at})
+tick(2)
+g_rm2 = guis(take(), asm)
+check(g_rm2 and "rrq" not in g_rm2[-1], f"modreq rm=1 again cancels removal: {g_rm2[-1:]}")
+# Bug 8: remote delivery request (`role="chest"`) into a container emits `gui.irq`.
+send(dict(open_cmd(chest), rv=1))
+tick(2)
+g_rv_chest = guis(take(), chest)
+check(g_rv_chest and g_rv_chest[-1].get("far") == 1, f"open with rv=1 sets far=1 even when in reach: {g_rv_chest[-1:]}")
+send({"t": "modreq", "role": "chest", "item": "iron-plate", "n": 5, "s": 2, "u": chest.unit_number})
+tick(2)
+g_irq = guis(take(), chest)
+check(g_irq and g_irq[-1].get("irq", {}).get("chest") == [[2, "iron-plate", 5, "normal"]],
+      f"modreq role=chest emits gui.irq: {g_irq[-1:]}")
+send({"t": "modreq", "role": "chest", "clr": 1, "s": 2, "u": chest.unit_number})
+tick(2)
+take()
+# Re-open asm for the remaining checks below.
+send(open_cmd(asm))
+tick(2)
+take()
 send({"t": "modreq", "item": "productivity-module", "u": lab.unit_number, "p": eid["lab"], "x": fixed(lab.position.x), "y": fixed(lab.position.y)})
 far_at = {"u": far_asm.unit_number, "p": eid["assembling-machine-1"], "x": fixed(far_asm.position.x), "y": fixed(far_asm.position.y)}
 send({"t": "modreq", "item": "speed-module", **far_at})
@@ -1966,13 +2055,13 @@ flowed = lambda: [tuple(r.values()) for r in F.flowed.values()]
 check(flowed() == [], f"nothing counted while the queue only grows by commands: {flowed()}")
 finish(1, 2)
 tick(1)
-check(flowed() == [("item", "transport-belt", 2), ("item", "iron-gear-wheel", -1), ("item", "iron-plate", -1),
-                   ("item", "iron-gear-wheel", 1), ("item", "iron-plate", -2)],
-      f"a finished belt and one of three gears counted, products in and ingredients out: {flowed()}")
+# (The game counts what a craft uses up by itself, measured in 2.1.28: recorded here too it stood in the save twice.)
+check(flowed() == [("item", "transport-belt", 2), ("item", "iron-gear-wheel", 1)],
+      f"a finished belt and one of three gears counted, the products alone: {flowed()}")
 finish(1, None)
 tick(1)
-check(flowed()[-2:] == [("item", "iron-gear-wheel", 2), ("item", "iron-plate", -4)] and len(flowed()) == 7,
+check(flowed()[-1:] == [("item", "iron-gear-wheel", 2)] and len(flowed()) == 3,
       f"the last two gears counted when the queue empties: {flowed()}")
 tick(5)
-check(len(flowed()) == 7, "nothing more once the queue is empty")
+check(len(flowed()) == 3, "nothing more once the queue is empty")
 

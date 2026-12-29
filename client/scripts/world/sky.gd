@@ -15,12 +15,17 @@ extends Node3D
 ## night, with lightning), Vulcanus and Gleba have fog (yellow; yellow and green), Aquilo neither,
 ## under a cold dim sky. Space platforms keep shaders/space_sky.gdshader (main.gd).
 ##
+## With `table_light` (the Factorio look) the light of day is plain white and the same on every planet, and night is
+## what Factorio's own colour table leaves of it (look_luts.gd); PLANETS' lights are then other looks'.
+##
 ## Clouds can be turned off (Settings, graphics "clouds"); `--clean-shot` and `--review-shots` turn
 ## them off too, so model screenshots stay clean. `--sky=<planet>[@<daytime 0..1>]` shows another
 ## planet's sky (and holds the time of day), for screenshots against the mock.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const ScreenFlash := preload("res://scripts/fx/screen_flash.gd")
 const SKY_SHADER := preload("res://shaders/planet_sky.gdshader")
 const SHADOW_SHADER := preload("res://shaders/cloud_shadows.gdshader")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -166,6 +171,8 @@ const YAW_SET := -102.0
 const WATER_SKY := Color(0.5, 0.62, 0.72)
 ## Lightning on Fulgora: seconds between strikes at night.
 const LIGHTNING_GAP := Vector2(3.0, 12.0)
+## How much ambient light a full flash adds (with table_light: the share of the day it brings back).
+const FLASH_AMBIENT := 0.35
 
 ## --sun-step=<degrees>, for measuring only (0, the default: smooth): the sun's light holds its pitch
 ## and yaw until the sun has moved more than this from where it was last put, then jumps there. The
@@ -187,7 +194,8 @@ var sky_material := ShaderMaterial.new()
 var _shadow_material := ShaderMaterial.new()
 var _shadow_quad := MeshInstance3D.new()
 var _p: Dictionary = PLANETS["nauvis"]
-var _flash := 0.0
+var _flash := 0.0  # the storm's own flashes
+var _strike := 0.0  # the bridge's bolts, in the sky alone: what they do to the ground is screen_flash.gd's, in every look
 var _lightning_wait := 5.0
 ## From --sky=<planet>@<daytime>: the planet always shown, and the time of day held (-1: the game's).
 var _forced_planet := ""
@@ -199,6 +207,11 @@ var twilight := 0.0
 var sky_twilight := 0.0
 ## Where the look in use wants the noon sun (its sun_noon_yaw; main.gd sets it each frame): YAW_NOON unless it says.
 var noon_yaw := YAW_NOON
+## The light of a look whose days and nights are Factorio's own colour tables (looks.gd table_light(), main.gd sets it
+## each frame; look_luts.gd says why): {noon_sun, noon_ambient: a plain white light's energies at noon, on every planet
+## the same; gain: what the table leaves of them now, linear; daytime: the moment of the table}. Empty: the planet's own
+## light, PLANETS.
+var table_light := {}
 ## This frame's sun for looks and add-ons (looks.gd, api.shaders.sun()): elevation (degrees), height
 ## (its sine), twilight (0-1, as the look asked), morning, direction (towards the sun), color,
 ## ambient, fog (the sky's colour on the sun's side).
@@ -267,11 +280,14 @@ static func stepped_sun(held: Variant, want: Vector3, step: float) -> Vector3:
 
 
 func _ready() -> void:
+	StallWatchdog.mark("sky: sky shader")
 	sky_material.shader = SKY_SHADER
 	sky_material.set_shader_parameter("cloud_height", CLOUD_HEIGHT)
+	StallWatchdog.mark("sky: cloud shadow shader")
 	_shadow_material.shader = SHADOW_SHADER
 	_shadow_material.set_shader_parameter("cloud_height", CLOUD_HEIGHT)
 	_shadow_material.render_priority = -100  # before the other see-through things: ghosts, smoke
+	StallWatchdog.mark("sky: cloud shadow quad")
 	var quad := QuadMesh.new()
 	quad.size = Vector2(2.0, 2.0)
 	_shadow_quad.mesh = quad
@@ -290,7 +306,9 @@ func _ready() -> void:
 			_clouds_forced_off = true
 			clouds_on = false
 	set_planet(_forced_planet if _forced_planet != "" else "nauvis")
+	StallWatchdog.mark("sky: cloud noise")
 	_load_noise()
+	StallWatchdog.mark("sky: ready")
 
 
 func _exit_tree() -> void:
@@ -434,6 +452,11 @@ static func water_tint(now: Color, noon: Color) -> Color:
 	return Color(minf(t.r * scale, 1.0), minf(t.g * scale, 1.0), minf(t.b * scale, 1.0))
 
 
+## Whether --sky= shows another planet than the game's.
+func is_forced() -> bool:
+	return _forced_planet != ""
+
+
 ## The planet whose sky this is (unknown names, like a modded surface, look like Nauvis).
 func set_planet(name: String) -> void:
 	if _forced_planet != "":
@@ -474,6 +497,10 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 		sun.light_color = sun.light_color.lerp(m["light_color"], warm) if float(m["elevation"]) >= -1.0 else m["light_color"]
 		env.ambient_light_energy = lerpf(env.ambient_light_energy, float(m["ambient_energy"]), warm)
 		env.ambient_light_color = env.ambient_light_color.lerp(m["ambient"], warm)
+	var by_table := not space and not table_light.is_empty()
+	var gain: Vector3 = table_light["gain"] if by_table else Vector3.ONE
+	if by_table:
+		_put_light(sun, env, gain * float(table_light["noon_sun"]), gain * float(table_light["noon_ambient"]))
 	var zenith := _pair("zenith", night)
 	var horizon := _pair("horizon", night)
 	var sun_side := horizon
@@ -504,8 +531,20 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 		env.ambient_light_energy *= space_ambient
 		env.ambient_light_color = env.ambient_light_color.lerp(SPACE_AMBIENT_COLOR, 0.6)
 		env.background_color = SPACE_BACKGROUND
-	var wx_flash := float(wx.get("flash", 0.0)) if wx_on else 0.0
-	var eff_flash := _update_lightning(env, delta, night, wx_flash)
+	var wx_flash := WeatherState.flash() if wx_on else 0.0
+	var eff_flash := _update_lightning(env, delta, night, wx_flash, by_table)
+	ScreenFlash.night = clampf(night, 0.0, 1.0) if by_table else 0.0
+	if by_table:
+		# Factorio's fullscreen flash (a bolt near enough, a bomb) takes the night's table away for a moment, as a lamp
+		# does: a share of the light the night took comes back (screen_flash.gd, with the setting to turn it off, and
+		# the picture's part of it). A weather add-on's own flash too; Zenith's others, far bolts and the storm round
+		# about, light the sky alone.
+		var share := clampf(maxf(ScreenFlash.night_back(ScreenFlash.strength_now, ScreenFlash.night), wx_flash * FLASH_AMBIENT), 0.0, 1.0)
+		if share > 0.0:
+			var back := lit_again(gain, share) - gain
+			_put_light(sun, env, _light_of(sun.light_color, sun.light_energy) + back * float(table_light["noon_sun"]),
+				_light_of(env.ambient_light_color, env.ambient_light_energy) + back * float(table_light["noon_ambient"]))
+			gain += back  # what lights itself (smoke, haze: scene_light.gd) flashes with the rest
 	_take_loaded()
 	var to_sun := sun.global_transform.basis.z.normalized()
 	RenderingServer.global_shader_parameter_set(&"f3d_exp_sun_dir", to_sun)  # brick-depth experiment
@@ -528,6 +567,9 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 		"direction": sky_sun if warm > 0.0 else to_sun, "color": sun_color if warm > 0.0 else sun.light_color,
 		"ambient": env.ambient_light_color, "fog": sun_side.lerp(horizon, 0.35),
 	}
+	if by_table:
+		state["table_gain"] = gain
+		state["table_daytime"] = float(table_light.get("daytime", daytime))
 	var w_cov := float(wx.get("cloud_cover", -1.0)) if wx_on else -1.0
 	var cloudy := clouds_on and float(_p["cover"]) < 1.0
 	if w_cov >= 0.0:
@@ -561,6 +603,15 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 		_shadow_material.set_shader_parameter("haze_color", hz_base[0])
 		_shadow_material.set_shader_parameter("haze_color2", hz_base[1])
 		_set_sky_param("haze_color", (hz_base[0] as Color).lerp(_pair("horizon", 0.0), 0.5))
+	if by_table and (haze_strength > 0.0 or w_haze > 0.0001):
+		# Haze is lit as everything else is: as thick by night as by day, and as dark as the rest.
+		haze_strength = float(_p["haze"]) + w_haze
+		var hz_now: Array = _p.get("haze_colors", [Color.WHITE, Color.WHITE])
+		var wx_haze: Color = wx.get("haze_color", Color(0.75, 0.8, 0.86))
+		var wx_share := clampf(w_haze / maxf(haze_strength, 0.01), 0.0, 1.0)
+		_shadow_material.set_shader_parameter("haze_color", _dim_color((hz_now[0] as Color).lerp(wx_haze, wx_share), gain))
+		_shadow_material.set_shader_parameter("haze_color2", _dim_color((hz_now[1] as Color).lerp(wx_haze, wx_share), gain))
+		_weather_haze_dirty = true  # the branch above puts the plain colours back once this look is off
 	_cloud_alpha = (0.85 - 0.25 * night) if (cloudy and not space) else 0.0
 	if wx_on and w_cov >= 0.0:
 		var cov_fade := smoothstep(0.0, 0.08, clampf(w_cov, 0.0, 1.0))
@@ -629,31 +680,81 @@ func apply(env: Environment, sun: DirectionalLight3D, daytime: float, night: flo
 		_shadow_material.set_shader_parameter("haze_strength", haze_strength)
 
 
+## A colour and an energy as linear light, and back: what Godot makes of a light's two properties.
+static func _light_of(color: Color, energy: float) -> Vector3:
+	var c := color.srgb_to_linear()
+	return Vector3(c.r, c.g, c.b) * energy
+
+
+static func _put_light(sun: DirectionalLight3D, env: Environment, sun_light: Vector3, ambient: Vector3) -> void:
+	var s := maxf(sun_light[sun_light.max_axis_index()], 1e-5)
+	sun.light_energy = s
+	sun.light_color = Color(sun_light.x / s, sun_light.y / s, sun_light.z / s).linear_to_srgb()
+	var a := maxf(ambient[ambient.max_axis_index()], 1e-5)
+	env.ambient_light_energy = a
+	env.ambient_light_color = Color(ambient.x / a, ambient.y / a, ambient.z / a).linear_to_srgb()
+
+
+static func _dim_color(color: Color, gain: Vector3) -> Color:
+	var c := color.srgb_to_linear()
+	return Color(c.r * gain.x, c.g * gain.y, c.b * gain.z).linear_to_srgb()
+
+
+## The light when lamps or a flash bring the day back by `share`: Factorio's picture is that far from its night to its
+## day on the screen (as lamp_light.gdshaderinc has it for lamps). `gain` what the night left, linear.
+static func lit_again(gain: Vector3, share: float) -> Vector3:
+	var out := Vector3.ZERO
+	for k in 3:
+		out[k] = pow(lerpf(pow(clampf(gain[k], 0.0, 1.0), 1.0 / 2.2), 1.0, clampf(share, 0.0, 1.0)), 2.2)
+	return out
+
+
+## The time of day for the table of a surface. The clock says it (Factorio's rows go by daytime), but the sun has the
+## last word: on a surface set to always day the clock may stand at midnight in full sunlight, and one with a day of its
+## own (LuaSurface.dusk, evening ...) is as dark as the game says and no darker.
+static func table_daytime(daytime: float, darkness: float, always_day: bool) -> float:
+	var d := fposmod(daytime, 1.0)
+	if always_day:
+		return 0.0
+	if darkness >= FULL_DARKNESS - 0.02 or darkness >= darkness_at(d) - 0.02:
+		return d
+	# The moment of an ordinary evening or morning that is as dark as this.
+	var deep := clampf(darkness / FULL_DARKNESS, 0.0, 1.0)
+	return lerpf(DUSK, EVENING, deep) if d <= 0.5 else lerpf(DAWN, MORNING, deep)
+
+
 func _pair(key: String, night: float) -> Color:
 	var pair: Array = _p[key]
 	return (pair[0] as Color).lerp(pair[1], night)
 
 
-## A strike the bridge reported (`lt`), `distance` tiles from the character: the sky and the ground
-## flash with it, less the further off it is. With or without clouds (a look's own clouds turn
-## Zenith's off, and the storm's flashes had gone with them).
+## A strike the bridge reported (`lt`), `distance` tiles from the character: the sky flashes with it, less the further
+## off it is. The ground is screen_flash.gd's, from the same message, in every look. With or without clouds (a look's own
+## clouds turn Zenith's off, and the storm's flashes had gone with them).
 func strike_flash(distance: float) -> void:
-	_flash = maxf(_flash, clampf(1.0 - distance / 150.0, 0.25, 1.0) * 0.8)
+	_strike = maxf(_strike, clampf(1.0 - distance / 150.0, 0.25, 1.0) * 0.8)
 
 
 ## Fulgora's storms at night (and weather lightning flashes): a flash lights the sky and the ground for a moment.
-func _update_lightning(env: Environment, delta: float, night: float, weather_flash := 0.0) -> float:
+## With table_light apply() lights the ground itself. With "Show fullscreen flash" off (ScreenFlash.on) none of it is
+## shown, in the sky neither: only a bolt itself and its own light on the ground round it are left (fx/lightning.gd).
+func _update_lightning(env: Environment, delta: float, night: float, weather_flash := 0.0, by_table := false) -> float:
 	_flash = maxf(0.0, _flash - delta * 5.0)
+	_strike = maxf(0.0, _strike - delta * 5.0)
+	if not ScreenFlash.on:
+		_flash = 0.0
+		_strike = 0.0
+		return 0.0
 	if _p.get("lightning", false) and night > 0.4 and clouds_on:
 		_lightning_wait -= delta
 		if _lightning_wait <= 0.0:
 			_lightning_wait = randf_range(LIGHTNING_GAP.x, LIGHTNING_GAP.y)
 			_flash = randf_range(0.5, 1.0)
-	var eff := maxf(_flash, weather_flash)
-	if eff > 0.0:
-		env.ambient_light_energy += eff * 0.35
-		env.ambient_light_color = env.ambient_light_color.lerp(Color(0.75, 0.8, 1.0), clampf(eff, 0.0, 1.0) * 0.5)
-	return eff
+	var lit := maxf(_flash, weather_flash)
+	if lit > 0.0 and not by_table:
+		env.ambient_light_energy += lit * FLASH_AMBIENT
+		env.ambient_light_color = env.ambient_light_color.lerp(Color(0.75, 0.8, 1.0), clampf(lit, 0.0, 1.0) * 0.5)
+	return maxf(lit, _strike)
 
 
 ## Factorio's cloud noise from the player's install, loaded in the background and shared by every

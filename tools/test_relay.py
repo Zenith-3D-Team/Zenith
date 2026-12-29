@@ -7,8 +7,10 @@ losing 5% of its packets, with a Zenith that drops its connection and comes back
     python3 tools/test_relay.py -v         # with the relay's own log
 """
 
+import contextlib
 import json
 import logging
+import os
 import pathlib
 import socket
 import struct
@@ -119,9 +121,17 @@ a = connect(relay)
 check(a.greeting == relay_mod.GAME, "a Zenith is greeted")
 a.send(hello("a"))
 got = bridge.take()
-check(len(got) == 1 and json.loads(got[0][0])["sid"] == "a", "its hello reaches the bridge as it was sent")
+check(len(got) == 1 and json.loads(got[0][0])["sid"] == "a", "its hello reaches the bridge")
+check(json.loads(got[0][0]) == {**hello("a"), "rl": 1}, "... as it was sent, marked as come through the relay: %s" % got[0][0])
 port_a = got[0][1] if got else 0
 big = b"\n".join(json.dumps({"t": "sky", "k": i, "pad": "x" * 1200}).encode() for i in range(48))[:60000]
+for bad in (b'{"t":"mux","p":5}', b'{"t":"focus","t":"hello","sid":"x"}', b"[1]", b'{"t":5}', b"\xff\xfe", b"[" * 5000, b'{"x":1}',
+            b'{"t":"hello\\u0000x","sid":"a"}', b'{"t\\u0000a":"hello","t":"focus"}'):
+    a.send(bad)
+a.send(b'{"\\u0074":"\\u0068ello","sid":"a","rl":0}')
+got = bridge.take(2, 1.0)
+check([json.loads(d) for d, _ in got] == [{"t": "hello", "sid": "a", "rl": 1}], "what isn't a Zenith's own command is dropped, no hello hides that it came this way: %s" % got)
+check(not [p for _, p in bridge.mux_said if p == 5], "... and `mux` is the relay's alone")
 bridge.send(port_a, big)
 bridge.send(port_a, b'{"t":"me","k":5}')
 check(a.frame(2.0) == big and a.frame(2.0) == b'{"t":"me","k":5}',
@@ -233,6 +243,293 @@ check(wait_until(lambda: r._fill(0.05) is False and r.closed), "... and closed w
 r.close()
 rcon_server.close()
 stop.set()
+
+# --- the password ------------------------------------------------------------------------------------------
+SECRET = "correct-horse-battery"
+relay, stop = start(bridge, password=SECRET)
+none = connect(relay)
+check(none.greeting == relay_mod.REFUSED and (none.refused or "").startswith(relay_mod.NEEDS_PASSWORD) and "older" in none.refused,
+      "without the password a Zenith is refused, saying so (an older one shows it): %r" % none.refused)
+none.close()
+right = RelayClient(*relay.address, password=SECRET)
+right.send(hello("right"))
+got = bridge.take()
+check(right.greeting == relay_mod.GAME and got and json.loads(got[0][0])["rl"] == 1, "with it the game goes through, still marked as the relay's")
+bridge.send(got[0][1], b'{"t":"me","k":1}')
+check(right.frame(2.0) == b'{"t":"me","k":1}', "... and back")
+right.close()
+
+seen = []
+
+
+class Listening(RelayClient):
+    """Keeps every byte that goes either way."""
+
+    def _fill(self, timeout):
+        before = len(self.buf)
+        more = super()._fill(timeout)
+        seen.append(bytes(self.buf[before:]))
+        return more
+
+
+spoken = []
+with contextlib.ExitStack() as undo:
+    class Loud(socket.socket):
+        def sendall(self, data, *a):
+            spoken.append(bytes(data))
+            return super().sendall(data, *a)
+    socket.socket = Loud
+    undo.callback(setattr, socket, "socket", Loud.__mro__[1])
+    first = Listening(*relay.address, password=SECRET)
+    said = b"".join(spoken)
+    spoken.clear()
+    second = Listening(*relay.address, password=SECRET)
+    said2 = b"".join(spoken)
+check(first.greeting == relay_mod.GAME and second.greeting == relay_mod.GAME and len(said) == 4 + 2 * relay_mod.NONCE
+      and SECRET.encode() not in said + said2 + b"".join(seen) and said[-32:] != said2[-32:],
+      "the password itself never crosses the line, and its proof is another one each time")
+again = socket.create_connection(relay.address, timeout=2.0)
+again.sendall(said)
+again.settimeout(2.0)
+answer = b""
+with contextlib.suppress(OSError):
+    while len(answer) < 40:
+        more = again.recv(100)
+        if not more:
+            break
+        answer += more
+check(answer[:4] == relay_mod.CHALLENGE and answer[36:40] == relay_mod.REFUSED, "what somebody heard and says again isn't taken")
+again.close()
+first.close()
+second.close()
+relay.wrong.clear()
+
+for i in range(relay_mod.TRIES):
+    bad = RelayClient(*relay.address, password="not-the-password-%d" % i)
+    if i == 0:
+        check((bad.refused or "").startswith(relay_mod.WRONG_PASSWORD), "a wrong password is refused: %r" % bad.refused)
+    bad.close()
+late = RelayClient(*relay.address, password=SECRET)
+check("try again in a minute" in (late.refused or ""), "after %d wrong ones nothing from that address is looked at: %r" % (relay_mod.TRIES, late.refused))
+late.close()
+for tries in relay.wrong.values():
+    tries[1] -= relay_mod.TRIES_SECONDS + 1
+late = RelayClient(*relay.address, password=SECRET)
+check(late.greeting == relay_mod.GAME, "... a minute later it is again")
+late.close()
+r = RelayClient(*relay.address, kind=relay_mod.RCON)
+check((r.refused or "").startswith(relay_mod.NEEDS_PASSWORD), "RCON needs the relay's password too")
+r.close()
+r = RelayClient(*relay.address, kind=relay_mod.RCON, password=SECRET)
+check("rcon-port" in (r.refused or ""), "... and with it stays off without --rcon-port: %r" % r.refused)
+r.close()
+stop.set()
+relay, stop = start(bridge)
+spare = RelayClient(*relay.address, password=SECRET)
+check("has no password" in (spare.refused or ""), "a password at a relay that has none is said, not taken as proof")
+spare.close()
+stop.set()
+check(relay_mod.address_key("::ffff:10.0.0.7") == "10.0.0.7" and relay_mod.address_key("2001:db8:1:1::1") == relay_mod.address_key("2001:db8:1:1:2::3")
+      != relay_mod.address_key("2001:db8:1:2::1"), "an IPv6 machine's many addresses on the internet count as one")
+check(all(relay_mod.address_key(one) != relay_mod.address_key(two) for one, two in (("fe80::1%4", "fe80::2%4"), ("fd00::1", "fd00::2"))),
+      "... in a home network each machine counts for itself")
+
+# (Zenith's side, relay_door.gd, is held to the same two: client/tests/net_address_test.gd.)
+check([relay_mod.proof(SECRET, who, relay_mod.GAME_PASSWORD, b"\1" * 32, b"\2" * 32).hex() for who in ("zenith", "relay")]
+      == ["a3b795e96a5cbb05282c541865aadc9e19d35cd069cb4b077ade09ba1b02d677",
+          "93b24150c17360f818ccaad4e85e4206edf08b72e5bcb9bf35bdf23581f0f4ad"], "the proofs are the ones Zenith reckons")
+
+# --- many connections --------------------------------------------------------------------------------------
+relay, stop = start(bridge, max_clients=8)
+quiet_ones = [socket.create_connection(relay.address, timeout=2.0) for i in range(600)]
+wait_until(lambda: len(relay.zeniths) <= relay_mod.ADDRESS_MAX, 5.0)
+check(relay.zeniths and len(relay.zeniths) <= relay_mod.ADDRESS_MAX, "600 connections from one address: %d are kept" % len(relay.zeniths))
+for s in quiet_ones:
+    s.close()
+check(wait_until(lambda: not relay.zeniths, 5.0), "... none once they are closed")
+fine = connect(relay)
+check(fine.greeting == relay_mod.GAME, "... and the relay still serves")
+fine.close()
+before = relay_mod.ADDRESS_MAX
+relay_mod.ADDRESS_MAX = 1000
+quiet_ones = [socket.create_connection(relay.address, timeout=2.0) for i in range(100)]
+fine = connect(relay)
+check(fine.greeting == relay_mod.GAME and len(relay.zeniths) <= relay_mod.UNKNOWN_MAX + 1,
+      "from many addresses: %d silent ones at most, and a Zenith still gets in" % relay_mod.UNKNOWN_MAX)
+relay_mod.ADDRESS_MAX = before
+for s in quiet_ones + [fine]:
+    s.close()
+for i in range(80):
+    z = connect(relay)
+    z.send(hello("new-%d" % i))
+    bridge.take()
+    z.close()
+wait_until(lambda: not relay.zeniths, 5.0)
+check(len(relay.links) <= 4 * 8 + 1, "a session a connection: %d ports to the bridge are kept" % len(relay.links))
+stop.set()
+
+# --- one connection's trouble is its own ------------------------------------------------------------------
+def reset(relay, first, then, wait):
+    """Says `first`, reads the challenge, proves the password, says `then` and is gone with a reset."""
+    s = socket.create_connection(relay.address, timeout=3.0)
+    s.settimeout(3.0)
+    try:
+        s.sendall(first + b"n" * 32)
+        nonce = b""
+        while len(nonce) < 36:
+            nonce += s.recv(36 - len(nonce)) or b"?" * 36
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+        s.sendall(relay_mod.proof(SECRET, "zenith", first, b"n" * 32, nonce[4:36]) + then)
+        time.sleep(wait)
+    except OSError:
+        pass
+    s.close()
+
+
+deaf = socket.socket()
+deaf.bind(("127.0.0.1", 0))
+deaf.listen(200)
+one_hello = json.dumps(hello("gone")).encode()
+for what, first, then in (("RCON", relay_mod.RCON_PASSWORD, b"xxxx"), ("a game", relay_mod.GAME_PASSWORD, relay_mod.frame(one_hello))):
+    relay, thread, stop = relay_check.start_relay(bridge.port, password=SECRET, rcon_port=deaf.getsockname()[1])
+    until = time.monotonic() + 12.0
+    tries = 0
+    while tries < 400 and time.monotonic() < until and thread.is_alive():
+        reset(relay, first, then, (tries % 20) * 0.00005)
+        tries += 1
+    # (none connected can be a moment between two still waiting to be accepted: wait for the ports too)
+    wait_until(lambda: not relay.zeniths and not [k for k in list(relay.links) if k.zenith is not None], 3.0)
+    check(thread.is_alive() and not relay.zeniths, "%s that is gone with a reset while it is let in, %d times: the relay goes on" % (what, tries))
+    check(not [k for k in list(relay.links) if k.zenith is not None], "... and no port to the bridge is held for one that is gone")
+    # The same to the point: gone in the very write that lets it in.
+    real_flush = relay._flush
+
+    def gone_in_flush(s, owner=None):
+        if owner is None and s.kind is not None and s.out:
+            relay._drop(s, "reset (the test)")
+        else:
+            real_flush(s, owner)
+
+    relay._flush = gone_in_flush
+    for kept in [k for k in list(relay.links)]:
+        kept.sid = None
+    relay.by_sid.clear()
+    if thread.is_alive():
+        reset(relay, first, then, 0.2)
+    relay._flush = real_flush
+    wait_until(lambda: not relay.zeniths, 2.0)
+    check(thread.is_alive() and "gone" not in relay.by_sid, "... gone in the very write that lets it in: nothing is made for it")
+    stop.set()
+deaf.close()
+bridge.take(1000, 0.5)
+
+lines = []
+catcher = logging.Handler()
+catcher.emit = lambda record: lines.append(record.getMessage())
+relay_mod.log.addHandler(catcher)
+relay_mod.log.propagate = False
+relay, thread, stop = relay_check.start_relay(bridge.port)
+real_send = relay._send_bridge
+
+
+def broken(link, data):
+    if b"PRIVATE" in data:
+        raise RuntimeError("PRIVATE")
+    real_send(link, data)
+
+
+relay._send_bridge = broken
+steady = connect(relay)
+steady.send(hello("steady"))
+bridge.take()
+for i in range(3):
+    bad = connect(relay)
+    bad.send(hello("PRIVATE-%d" % i))
+    check(wait_until(lambda: bad.frame(0.05) is None and bad.closed), "an error nobody expected ends the connection it came from (%d)" % i)
+    bad.close()
+steady.send({"t": "focus", "x": 5})
+got = bridge.take()
+check(thread.is_alive() and got and json.loads(got[0][0])["t"] == "focus", "... and the others go on")
+told = [line for line in lines if "RuntimeError" in line]
+check(len(told) == 1 and "PRIVATE" not in told[0], "... said once, without what was sent: %s" % told)
+steady.close()
+stop.set()
+relay_mod.log.removeHandler(catcher)
+relay_mod.log.propagate = True
+
+# A server's RCON that doesn't answer holds nobody up.
+with socket.socket() as unused:
+    unused.bind(("127.0.0.1", 0))
+    nobody = unused.getsockname()[1]
+relay, stop = start(bridge, rcon_port=nobody)
+steady = connect(relay)
+steady.send(hello("steady"))
+port_steady = bridge.take()[0][1]
+asking = socket.create_connection(relay.address, timeout=5.0)
+asking.sendall(relay_mod.RCON)
+time.sleep(0.1)
+at = time.monotonic()
+bridge.send(port_steady, b'{"t":"me","k":1}')
+check(steady.frame(3.0) == b'{"t":"me","k":1}' and time.monotonic() - at < 0.5, "a server's RCON that isn't there holds nobody up (%.2f s)" % (time.monotonic() - at))
+said = asking.recv(4096)
+check(said[:4] == relay_mod.REFUSED and b"doesn't answer" in said, "... and is said: %r" % said)
+asking.close()
+steady.close()
+stop.set()
+
+# --- how it is started -------------------------------------------------------------------------------------
+check(relay_mod.is_loopback("127.0.0.1") and relay_mod.is_loopback("::1") and relay_mod.is_loopback("localhost")
+      and not any(relay_mod.is_loopback(h) for h in ("0.0.0.0", "::", "192.168.1.5", "server.local")), "what counts as this PC only")
+made = {}
+
+
+class Started(Exception):
+    pass
+
+
+def fake_relay(host, *args, **options):
+    made.update(options, host=host)
+    raise Started
+
+
+def started(*args):
+    made.clear()
+    real, relay_mod.Relay = relay_mod.Relay, fake_relay
+    with tempfile.TemporaryDirectory() as folder:
+        file, relay_mod.PASSWORD_FILE = relay_mod.PASSWORD_FILE, pathlib.Path(folder) / "data" / "relay-password.txt"
+        try:
+            relay_mod.main(list(args))
+        except Started:
+            pass
+        finally:
+            relay_mod.Relay, relay_mod.PASSWORD_FILE = real, file
+    return made.get("host"), made.get("password")
+
+
+check(started() == ("127.0.0.1", ""), "started plainly it listens on this PC only")
+check(started("--allow", "any") == ("127.0.0.1", ""), "... whatever --allow says")
+host, made_one = started("--lan")
+check(host == "0.0.0.0" and len(made_one or "") >= 16 and made_one != started("--lan")[1], "--lan: every interface, with a password of its own")
+check(len(started("--host", "192.168.1.5")[1] or "") >= 16, "any other --host asks for one too")
+check(started("--lan", "--no-password") == ("0.0.0.0", ""), "--no-password leaves it out")
+with tempfile.TemporaryDirectory() as folder:
+    short = pathlib.Path(folder) / "p.txt"
+    short.write_text("abc\n")
+    check(started("--lan", "--password-file", str(short)) == (None, None), "a password that is too short is no start")
+    short.write_text("a-long-enough-one\nand another line\n")
+    check(started("--lan", "--password-file", str(short)) == (None, None), "... nor a file of two lines")
+    kept = pathlib.Path(folder) / "q.txt"
+    one = relay_mod.load_password(kept)
+    check(one == relay_mod.load_password(kept), "the one it made is kept")
+    if os.name != "nt":
+        check(kept.stat().st_mode & 0o077 == 0, "... for this user alone")
+# The way it was started before says what to add.
+probe = subprocess.Popen([sys.executable, str(HERE.parent / "server" / "relay.py"), "--port", "0", "--rcon-port", "1"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+time.sleep(1.5)
+probe.terminate()
+said = probe.communicate(timeout=10)[0]
+check("ONLY THIS PC" in said and "server/relay.py --lan --port 0 --rcon-port 1" in said, "the old way of starting it says exactly what to add")
 
 # --- silence and memory ---------------------------------------------------------------------------------
 relay, stop = start(bridge, timeout=0.6, keep=0.6)

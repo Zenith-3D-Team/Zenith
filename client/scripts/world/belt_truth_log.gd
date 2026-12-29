@@ -37,6 +37,7 @@ extends RefCounted
 ##   at	<tick>	<command...>     one of the above on the first frame drawn at or past that game tick (a fixture's
 ##                            replay, tools/belt_truth.py --fixture: toggles and screenshots on the same ticks each run)
 
+const Workers := preload("res://scripts/world/workers.gd")
 const BeltMv := preload("res://scripts/world/belt_mv.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
@@ -81,6 +82,7 @@ var _cmd_pos := 0
 var _burst_dir := ""
 var _burst_left := 0
 var _burst_no := 0
+var _burst_crop := Rect2i()  # the part of the window a burst saves (none: all of it)
 var _names := {}  # kind key -> item name
 var _on := true
 var _due: Array = []  # [[tick, words]] (at), by tick
@@ -391,7 +393,7 @@ func frame(drawn: float, clock: float, vrect: Vector4, aabb: AABB, cards: Node, 
 	if _burst_left > 0:
 		_burst_left -= 1
 		_burst_no += 1
-		_shot(_burst_dir.path_join("burst_%04d_f%d.png" % [_burst_no, _frame]))
+		_shot(_burst_dir.path_join("burst_%04d_f%d.png" % [_burst_no, _frame]), _burst_crop)
 
 
 ## (round 15) The whole frame beside the belts' parts, so a slow frame can be put on the CPU or the GPU: [the last
@@ -578,7 +580,7 @@ static func _wait_shot_tasks() -> void:
 			WorkerThreadPool.wait_for_task_completion(tid)
 
 
-func _shot(path: String) -> void:
+func _shot(path: String, crop := Rect2i()) -> void:
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree == null:
 		return
@@ -586,7 +588,7 @@ func _shot(path: String) -> void:
 		var vp_tex := tree.root.get_texture()
 		if vp_tex != null:
 			DirAccess.make_dir_recursive_absolute(path.get_base_dir())
-			RenderingServer.call_on_render_thread(_rt_shot_request.bind(vp_tex.get_rid(), path))
+			RenderingServer.call_on_render_thread(_rt_shot_request.bind(vp_tex.get_rid(), path, crop))
 			if _f != null:
 				_f.store_line(JSON.stringify({"shot": path, "f": _frame, "rb_us": 0} if timing else {"shot": path, "f": _frame}))
 			return
@@ -594,12 +596,14 @@ func _shot(path: String) -> void:
 	var img := tree.root.get_texture().get_image()
 	var rb_us := Time.get_ticks_usec() - t_rb  # (round 18) the main thread's readback wait, in the shot's line
 	if img != null:
+		if crop.has_area():
+			img = img.get_region(crop)
 		DirAccess.make_dir_recursive_absolute(path.get_base_dir())
 		if shots_async:
 			# (the PNG written on a worker: on the main thread a 1280x720 shot was a 120 ms frame every 4 s, which
 			# the run then measured as the client's own stutter; --belt-truth-shots-async=off = before)
 			var save_png := func() -> void: img.save_png(path)
-			_track_shot_task(WorkerThreadPool.add_task(save_png, false, "belt truth shot"))
+			_track_shot_task(Workers.add(save_png, false, "belt truth shot"))
 		else:
 			img.save_png(path)
 		if _f != null:
@@ -607,7 +611,7 @@ func _shot(path: String) -> void:
 
 
 ## (render thread) The window texture's copy asked for; its bytes come to _rt_shot_done a frame or two later.
-static func _rt_shot_request(vp_rid: RID, path: String) -> void:
+static func _rt_shot_request(vp_rid: RID, path: String, crop := Rect2i()) -> void:
 	var rd := RenderingServer.get_rendering_device()
 	if rd == null or not vp_rid.is_valid():
 		return
@@ -620,31 +624,32 @@ static func _rt_shot_request(vp_rid: RID, path: String) -> void:
 	if not bgra and not rgba:
 		push_warning("BeltTruthLog: screenshot of an unexpected format %d" % fmt.format)
 		return
-	rd.texture_get_data_async(rd_tex, 0, _rt_shot_done.bind(int(fmt.width), int(fmt.height), bgra, path))
+	rd.texture_get_data_async(rd_tex, 0, _rt_shot_done.bind(int(fmt.width), int(fmt.height), bgra, path, crop))
 
 
 ## (render thread) The copy arrived: the image is made and saved on a worker.
-static func _rt_shot_done(bytes: PackedByteArray, w: int, h: int, bgra: bool, path: String) -> void:
-	var save := func() -> void: shot_save(bytes, w, h, bgra, path)
-	_track_shot_task(WorkerThreadPool.add_task(save, false, "belt truth shot"))
+static func _rt_shot_done(bytes: PackedByteArray, w: int, h: int, bgra: bool, path: String, crop := Rect2i()) -> void:
+	var save := func() -> void: shot_save(bytes, w, h, bgra, path, crop)
+	_track_shot_task(Workers.add(save, false, "belt truth shot"))
 
 
 ## Raw RGBA8/BGRA8 window bytes to an RGB PNG (any thread).
-static func shot_save(bytes: PackedByteArray, w: int, h: int, bgra: bool, path: String) -> bool:
+static func shot_save(bytes: PackedByteArray, w: int, h: int, bgra: bool, path: String, crop := Rect2i()) -> bool:
 	if w <= 0 or h <= 0 or bytes.size() != w * h * 4:
 		return false
+	if bgra:
+		# (B and R swapped, natively: a loop over the pixels took so long that a burst's later frames were never saved.
+		# BGRA backwards is ARGB; from its second byte on that reads RGB and the next pixel's A, which is dropped below)
+		bytes = bytes.duplicate()
+		bytes.bswap32()
+		bytes = bytes.slice(1)
+		bytes.append(255)
 	var img := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, bytes)
 	if img == null:
 		return false
+	if crop.has_area():
+		img = img.get_region(crop)
 	img.convert(Image.FORMAT_RGB8)
-	if bgra:
-		# (B and R swapped back: RGB8 is 3 bytes a pixel)
-		var d := img.get_data()
-		for i in range(0, d.size(), 3):
-			var t := d[i]
-			d[i] = d[i + 2]
-			d[i + 2] = t
-		img.set_data(w, h, false, Image.FORMAT_RGB8, d)
 	return img.save_png(path) == OK
 
 
@@ -676,7 +681,7 @@ func _read_cmds_async() -> void:
 		var r := read_cmd_file(path, from)
 		box[0] = r[0]
 		box[1] = r[1]
-	_cmd_task = WorkerThreadPool.add_task(job, false, "belt truth commands")
+	_cmd_task = Workers.add(job, false, "belt truth commands")
 
 
 ## [complete new lines of the command file from byte `from` (or ""), the position after them] (any thread).
@@ -725,6 +730,8 @@ func _run_cmd(w: PackedStringArray) -> void:
 	elif w[0] == "burst" and w.size() >= 3:
 		_burst_dir = w[1]
 		_burst_left = int(w[2])
+		var part := w[3].split_floats(",") if w.size() > 3 else PackedFloat64Array()
+		_burst_crop = Rect2i(int(part[0]), int(part[1]), int(part[2]), int(part[3])) if part.size() == 4 else Rect2i()
 	elif w[0] == "log" and w.size() >= 2:
 		_on = w[1] == "on"
 		if _f != null:

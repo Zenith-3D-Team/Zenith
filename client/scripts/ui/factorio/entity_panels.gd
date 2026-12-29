@@ -10,6 +10,7 @@ extends RefCounted
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const TrainCamera := preload("res://scripts/ui/factorio/train_camera.gd")
 
@@ -107,17 +108,62 @@ static func radios(options: Array, current: String, on_pick: Callable) -> HBoxCo
 	return r
 
 
+## A box for a whole number: on_set(number) on Enter (which also leaves the box, so the window can show the
+## game's answer), or when the box is left with another number than was sent last: by a click beside it, by closing
+## the window or opening another (machine_screen.gd). It takes only what a whole number has, as Factorio's do: a key
+## for the game (E closes the window) typed into it would make it no number, and that one is never sent.
 static func number_box(value: int, on_set: Callable, width := 80) -> LineEdit:
 	var e := MenuKit.textbox(str(value))
 	e.custom_minimum_size.x = Kit.px(width)
-	var commit := func(text: String) -> void:
+	e.set_meta("sends_when_left", true)
+	var only_number := func(text: String) -> void:
+		var kept := ""
+		for ch in text:
+			if ch in "0123456789" or (ch == "-" and kept == ""):
+				kept += ch
+		if kept != text:
+			var caret := e.caret_column - (text.length() - kept.length())
+			e.text = kept
+			e.caret_column = maxi(0, caret)
+	e.text_changed.connect(only_number)
+	var sent := [value]
+	var commit := func(text: String, again: bool) -> void:
 		if text.strip_edges().is_valid_int():
 			# The game's signal values are 32-bit: Factorio's boxes stop at +-2147483647, where the API would refuse the number.
-			on_set.call(clampi(int(text.strip_edges()), -2147483648, 2147483647))
-	e.text_submitted.connect(commit)
-	var on_exit := func() -> void: commit.call(e.text)
+			var v := clampi(int(text.strip_edges()), -2147483648, 2147483647)
+			if again or v != sent[0]:
+				sent[0] = v
+				on_set.call(v)
+	var on_submit := func(text: String) -> void:
+		commit.call(text, true)
+		if e.has_focus():
+			e.release_focus()
+	e.text_submitted.connect(on_submit)
+	var on_exit := func() -> void: commit.call(e.text, false)
 	e.focus_exited.connect(on_exit)
 	return e
+
+
+## A one-line text the game takes as it is left: on Enter, and like a number box when the focus goes
+## (a click beside it, the window closing or showing another entity), else what was typed was lost.
+## `on_left` takes its place when the box is left (else `on_set`); nothing goes while `writing` says the text is still
+## being written (the icon chooser has the keyboard).
+static func send_text_when_left(e: LineEdit, on_set: Callable, on_left := Callable(), writing := Callable()) -> void:
+	e.set_meta("sends_when_left", true)  # (machine_screen.gd)
+	var sent := [e.text]
+	var on_submit := func(text: String) -> void:
+		sent[0] = text
+		on_set.call(text)
+		if e.has_focus():
+			e.release_focus()
+	e.text_submitted.connect(on_submit)
+	var on_exit := func() -> void:
+		if writing.is_valid() and writing.call():
+			return
+		if e.text != sent[0]:
+			sent[0] = e.text
+			(on_left if on_left.is_valid() else on_set).call(e.text)
+	e.focus_exited.connect(on_exit)
 
 
 ## The dark number field of Factorio's conditions and wait conditions (a comparison's constant):
@@ -166,6 +212,78 @@ static func choose_slot(screen, name: String, kinds: Array, on_set: Callable, ti
 	return s
 
 
+## An item filter's slot (an inserter's, a splitter's): the item with its quality and comparison, a filter for a
+## quality alone as that quality's mark. Click: the held item in the quality held, or Factorio's chooser with its quality
+## row; right click clears. on_set(item, quality, comparison) gets the change: "" "" "" clears.
+static func filter_slot(screen, name: String, quality: String, comparator: String, on_set: Callable) -> Slot:
+	var s := Slot.new()
+	s.theme_type_variation = "FSlotButton"
+	s.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	s.set_stack(name, -1)
+	if name != "":
+		s.set_extra({"quality": quality})
+		s.quality_comparator = comparator if comparator != "=" else ""
+	else:
+		s.empty_icon = Slot.quality_icon(quality)
+	var lines: Array = []
+	if quality != "" and quality != "normal":
+		lines.append_array(Slot.extra_lines({"quality": quality}))
+	if comparator != "" and comparator != "=":
+		lines.append(["Quality comparison: " + comparator, "", Kit.DISABLED_TEXT])
+	lines.append(["Click: choose · Right click: clear", "", Kit.DISABLED_TEXT])
+	s.set_tip(Kit.pretty(name) if name != "" else ("Any item" if quality != "" else "Filter"), lines)
+	var on_click := func(button_index: int, _shift: bool) -> void:
+		if button_index == MOUSE_BUTTON_RIGHT:
+			on_set.call("", "", "")
+		elif button_index == MOUSE_BUTTON_LEFT:
+			var held: String = screen.held_item.call() if screen.held_item.is_valid() else ""
+			if held != "":
+				on_set.call(held, screen.held_quality.call() if screen.held_quality.is_valid() else "normal", "=")
+			elif screen.picker != null:
+				screen.picker.choose_filter(func(item: String, q: String) -> void: on_set.call(item, q, "="), quality)
+	s.clicked.connect(on_click)
+	return s
+
+
+## choose_slot for a signal: shows `sig` (a SignalID or {}) with its picture and quality; on_signal(SignalID) gets the
+## change, {} for a right click.
+static func signal_slot(screen, sig, kinds: Array, on_signal: Callable, tip := "") -> Slot:
+	var name := SignalKit.name_of(sig)
+	var now := SignalKit.id(SignalKit.type_of(sig), name, SignalKit.quality_of(sig))
+	var s := Slot.new()
+	s.theme_type_variation = "FSlotButton"
+	s.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	show_signal(s, now, tip if tip != "" else "Not set", [["Click: choose · Right click: clear", "", Kit.DISABLED_TEXT]])
+	var on_click := func(button_index: int, _shift: bool) -> void:
+		if button_index == MOUSE_BUTTON_RIGHT:
+			on_signal.call({})
+		elif button_index == MOUSE_BUTTON_LEFT:
+			var held: String = screen.held_item.call() if screen.held_item.is_valid() else ""
+			if held != "" and kinds.has("item"):
+				on_signal.call(SignalKit.id("item", held))
+			elif screen.picker != null:
+				screen.picker.choose_signal(kinds, on_signal, "", SignalKit.quality_of(now))
+	s.clicked.connect(on_click)
+	return s
+
+
+## Puts a signal in a slot with its tooltip: the name (`empty` without one), the quality, then `lines`.
+static func show_signal(s: Slot, sig: Dictionary, empty: String, lines: Array, count := -1) -> void:
+	s.set_signal(sig, count)
+	var q := SignalKit.quality_of(sig)
+	var all: Array = Slot.extra_lines({"quality": q}) if q != "" else []
+	all.append_array(lines)
+	s.set_tip(SignalKit.label(SignalKit.type_of(sig), SignalKit.name_of(sig)) if not sig.is_empty() else empty, all)
+
+
+## Whether a dropdown in `node` is open: a window rebuilt then would take it away while the player picks.
+static func choosing(node: Node) -> bool:
+	if node.find_children("*", "OptionButton", true, false).any(func(o: OptionButton) -> bool: return o.get_popup().visible):
+		return true
+	# "+ Add wait condition" and "+ Add station" are MenuButtons (no kind of OptionButton).
+	return node.find_children("*", "MenuButton", true, false).any(func(m: MenuButton) -> bool: return m.get_popup().visible)
+
+
 static func _signal_name(sig) -> String:
 	if sig is Dictionary:
 		var n = sig.get("name", "")
@@ -175,36 +293,65 @@ static func _signal_name(sig) -> String:
 
 # --- conditions and trains -----------------------------------------------------------------------
 
+## Where `entry` itself (not one that looks the same) is in `list` now, -1 once it was taken out.
+static func place_of(list: Array, entry) -> int:
+	for i in list.size():
+		if is_same(list[i], entry):
+			return i
+	return -1
+
+
+## Takes `entry` itself out of `list`; false when it already was.
+static func take_out(list: Array, entry) -> bool:
+	var at := place_of(list, entry)
+	if at >= 0:
+		list.remove_at(at)
+	return at >= 0
+
+
 ## A circuit condition {first_signal, comparator, constant | second_signal} as Factorio edits it:
 ## signal, comparator, then a constant or a second signal. on_change(condition) gets the new one.
+## `cond` is this row's own: each change goes into it, so the next one, made before the game's answer
+## rebuilds the row (or while a box in it is being typed in), starts from what is set by then.
 static func _condition_editor(screen, cond: Dictionary, kinds: Array, on_change: Callable) -> Control:
 	var r := row(4)
+	# (Neither the comparator nor a signal from the hand takes the focus from the number box: a number just typed goes
+	# out first, else the game would have the old one with the new comparator until the box is left.)
+	var leave_number := func() -> void:
+		for c in r.get_children():
+			if c is LineEdit and c.has_focus():
+				c.release_focus()
 	var set_field := func(key: String, value) -> void:
-		var c := cond.duplicate(true)
 		if value == null:
-			c.erase(key)
+			cond.erase(key)
 		else:
-			c[key] = value
-		on_change.call(c)
-	var set_first := func(type_name: String, name: String) -> void:
-		set_field.call("first_signal", {"type": type_name, "name": name} if name != "" else null)
-	r.add_child(choose_slot(screen, _signal_name(cond.get("first_signal")), kinds, set_first, "Signal"))
+			cond[key] = value
+		on_change.call(cond.duplicate(true))
+	var set_first := func(sig: Dictionary) -> void:
+		leave_number.call()
+		set_field.call("first_signal", sig if not sig.is_empty() else null)
+	r.add_child(signal_slot(screen, cond.get("first_signal"), kinds, set_first, "Signal"))
 	var cmp := MenuKit.dropdown(COMPARATORS.map(func(o): return [o, o]), str(cond.get("comparator", "<")))
 	cmp.custom_minimum_size.x = Kit.px(56)
-	cmp.item_selected.connect(func(i: int) -> void: set_field.call("comparator", COMPARATORS[i]))
+	var set_comparator := func(i: int) -> void:
+		leave_number.call()
+		set_field.call("comparator", COMPARATORS[i])
+	cmp.item_selected.connect(set_comparator)
 	r.add_child(cmp)
 	var second := _signal_name(cond.get("second_signal"))
-	var set_second := func(type_name: String, name: String) -> void:
-		var c := cond.duplicate(true)
-		if name == "":
-			c.erase("second_signal")
+	var set_second := func(sig: Dictionary) -> void:
+		if sig.is_empty():
+			cond.erase("second_signal")
 		else:
-			c["second_signal"] = {"type": type_name, "name": name}
-			c.erase("constant")
-		on_change.call(c)
-	r.add_child(choose_slot(screen, second, ["item", "fluid", "virtual"], set_second, "Second signal (or a constant)"))
+			cond["second_signal"] = sig
+			cond.erase("constant")
+		on_change.call(cond.duplicate(true))
+	r.add_child(signal_slot(screen, cond.get("second_signal"), SignalKit.kinds("condition_second"), set_second, "Second signal (or a constant)"))
 	if second == "":
-		r.add_child(dark_number_box(int(cond.get("constant", 0)), func(v: int) -> void: set_field.call("constant", v), 56))
+		var set_constant := func(v: int) -> void:
+			if _signal_name(cond.get("second_signal")) == "":  # (else a signal took the number's place meanwhile)
+				set_field.call("constant", v)
+		r.add_child(dark_number_box(int(cond.get("constant", 0)), set_constant, 56))
 	return r
 
 

@@ -15,9 +15,12 @@ const NatureLooks := preload("res://scripts/world/nature_looks.gd")
 const Switches := preload("res://scripts/switches.gd")
 const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
+const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const WARMUP := 15.0
 ## --probe-warmup=<s>: a longer warm-up (a big save at long distances takes a while to load); with
 ## --probe-variants the variants also wait until no chunk is left to build (or 3 minutes).
+## When the measured time began, in seconds since the client started (the clock of the `[governor]` lines).
+var _walk_from := -1.0
 var _warmup: float = float(Settings.arg_value("--probe-warmup=")) if Settings.has_arg("--probe-warmup=") else WARMUP
 ## --probe-shots=<dir>: with --probe-variants, a screenshot of each variant once it has settled.
 var _shots_dir: String = Settings.arg_value("--probe-shots=") if Settings.has_arg("--probe-shots=") else ""
@@ -86,7 +89,11 @@ const ROUTES := {
 	# add-on's), a real cut of CUT_TILES (FLY_CUT), and the camera given back (FLY_HAND: a cut back to the character).
 	"fly": [[-1, 3.0], [-7, 6.0], [-8, 3.0], [-9, 2.0], [-10, 3.0], [-7, 6.0], [-11, 4.5], [-12, 2.0], [-13, 1.4],
 		[-12, 2.0], [-14, 3.0], [-15, 4.0]],
+	# Far-view P0.5: out east 15 s, brief 1 s pause, west 15 s back to the start, 1 s settle (32 s total).
+	# The return leg proves caching (chunk rebuilds, sheet bakes, stalls split out vs return).
+	"outback": [[4, 15.0], [-1, 1.0], [12, 15.0], [-1, 1.0]],
 }
+const OUTBACK_LEG_NAMES := ["0 out", "1 turn", "2 return", "3 settle"]
 ## Route "pan"'s legs: degrees a second the view turns, the zoom out-and-back, and the free camera's
 ## speed (tiles a second, about the Cinematic camera's fast fly) out from where it was taken and back.
 const SPIN_LEG := -3
@@ -153,6 +160,7 @@ var world  # world.gd
 var out_path := ""
 
 var _route: Array = []
+var _route_name := "busy"
 var _leg := 0
 var _leg_left := 0.0
 var _walk_timer := 0.0
@@ -328,6 +336,20 @@ const MAX_DIAG_HINTS := 8
 var _seen_pipe_sigs := {}
 var _pipe_spike_events := 0
 var _probing_prof := {}
+var _probing_counts := {}
+## --probe-stamps=off: turns off per-frame diagnostic stamps so paired runs can compare probe overhead.
+var _stamps := Switches.on("--probe-stamps", true)
+## --probe-pso-diag: walks up to MAX_DIAG_SCAN_NODES nodes on frames with new pipeline compiles
+## to log shader/vertex-format signatures (expensive on big scenes; off by default).
+var _pso_diag := Switches.on("--probe-pso-diag", false)
+## Row 0.7: deterministic world-snapped 9x9 ground pop-in grid (32-tile spacing, >0.25 tile jump).
+const POP_GROUND_SPACING := 32.0
+const POP_GROUND_HALF := 4
+const POP_GROUND_THRESHOLD := 0.25
+var _pop_ground_prev := {}  # Vector2i(gx, gz) -> float height on the previous frame
+var _pop_ground_jumps_total := 0
+var _pop_ground_jump_frames := 0
+var _pop_ground_max_jump := 0.0
 var _shots := 0
 var _nodes := 0
 var _merged: Array = []
@@ -345,6 +367,8 @@ var _main_script: Script = null
 func _ready() -> void:
 	process_priority = 1000  # last in the frame: the counters hold this frame's work
 	Probing.on = true  # the world, animator, far chunks and bridge keep their timings from now
+	Probing.stamps_on = _stamps
+	_probing_counts = Probing.counts.duplicate() if _stamps else {}
 	# --probe-lines=<n>: headless, the window counted as <n> lines (16:9) for what goes by the size on screen
 	# (levels of detail, far merges: tools/bench/zoom_lod_census.py); a headless window is 64 lines.
 	if Settings.has_arg("--probe-lines=") and DisplayServer.get_name() == "headless":
@@ -412,7 +436,14 @@ func _on_deep_process_frame() -> void:
 	_obj_phys = 0
 
 
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE and _start != null and is_instance_valid(_start) and _start.get_parent() == null:
+		_start.free()
+		_start = null
+
+
 func _exit_tree() -> void:
+	Probing.stamps_on = false
 	if RenderingServer.frame_pre_draw.is_connected(_on_frame_pre_draw):
 		RenderingServer.frame_pre_draw.disconnect(_on_frame_pre_draw)
 	if RenderingServer.frame_pre_draw.is_connected(_on_rt_frame_pre_draw):
@@ -524,7 +555,8 @@ func _add_marks() -> void:
 		late.rt_name = StringName("s:" + str(p[1]).left(12))
 	var spec := out_path.split("@")
 	out_path = spec[0]
-	_route = ROUTES.get(spec[1] if spec.size() > 1 else "busy", ROUTES["busy"])
+	_route_name = spec[1] if spec.size() > 1 else "busy"
+	_route = ROUTES.get(_route_name, ROUTES["busy"])
 	if spec.size() > 1 and spec[1] in ["turn", "laps"]:
 		_unload_census = true
 	if Settings.has_arg("--probe-shot-after="):  # route "shot": seconds after it ended (10)
@@ -533,23 +565,50 @@ func _add_marks() -> void:
 	RenderingServer.viewport_set_measure_render_time(get_viewport().get_viewport_rid(), _times)
 
 
-func _counters() -> Dictionary:
+func _counters(rs: Dictionary = {}) -> Dictionary:
 	const ModelLibrary := preload("res://scripts/world/model_library.gd")
 	const ModelLods := preload("res://scripts/world/model_lods.gd")
 	var pipelines := 0
-	for m in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH, Performance.PIPELINE_COMPILATIONS_SURFACE,
-			Performance.PIPELINE_COMPILATIONS_DRAW, Performance.PIPELINE_COMPILATIONS_SPECIALIZATION]:
-		pipelines += int(Performance.get_monitor(m))
+	var pipes_draw := 0
+	var pipes_spec := 0
+	var pipes_mesh := 0
+	var tex_mem := 0
+	var buf_mem := 0
+	var rt_ready := not _rt_copy
+	if _rt_copy:
+		rt_ready = rs.has("tex_mem")
+		if Probing.stamps_on and rt_ready:
+			var pl_canvas := int(rs.get("pl_canvas", 0))
+			var pl_mesh := int(rs.get("pl_mesh", 0))
+			var pl_surface := int(rs.get("pl_surface", 0))
+			var pl_draw := int(rs.get("pl_draw", 0))
+			var pl_spec := int(rs.get("pl_spec", 0))
+			pipelines = pl_canvas + pl_mesh + pl_surface + pl_draw + pl_spec
+			pipes_draw = pl_draw
+			pipes_spec = pl_spec
+			pipes_mesh = pl_mesh + pl_surface
+			tex_mem = int(rs.get("tex_mem", 0))
+			buf_mem = int(rs.get("buf_mem", 0))
+	elif Probing.stamps_on:
+		for m in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH, Performance.PIPELINE_COMPILATIONS_SURFACE,
+				Performance.PIPELINE_COMPILATIONS_DRAW, Performance.PIPELINE_COMPILATIONS_SPECIALIZATION]:
+			pipelines += int(Performance.get_monitor(m))
+		pipes_draw = int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_DRAW))
+		pipes_spec = int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SPECIALIZATION))
+		pipes_mesh = int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_MESH)) + int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SURFACE))
+		tex_mem = int(Performance.get_monitor(Performance.RENDER_TEXTURE_MEM_USED))
+		buf_mem = int(Performance.get_monitor(Performance.RENDER_BUFFER_MEM_USED))
 	# Of those, the ones compiled at draw time (the renderer waits for them) and ahead of it (when a mesh
 	# or surface is made, and the specialized ones in the background), and the GPU memory textures and
 	# buffers take: a frame's uploads (render thread) show as a step.
 	return {"pipelines": pipelines, "model": ModelLibrary.load_usec, "lods": ModelLods.main_usec, "rebuild": world.entity_build_usec,
 		"terrain": world.terrain_build_usec, "handle": int(Bridge.stats.get("handle_usec", 0)), "loads": ModelLibrary.loads,
-		"pipes_draw": int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_DRAW)),
-		"pipes_spec": int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SPECIALIZATION)),
-		"pipes_mesh": int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_MESH)) + int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SURFACE)),
-		"tex_mem": int(Performance.get_monitor(Performance.RENDER_TEXTURE_MEM_USED)),
-		"buf_mem": int(Performance.get_monitor(Performance.RENDER_BUFFER_MEM_USED))}
+		"pipes_draw": pipes_draw,
+		"pipes_spec": pipes_spec,
+		"pipes_mesh": pipes_mesh,
+		"tex_mem": tex_mem,
+		"buf_mem": buf_mem,
+		"rt_ready": rt_ready}
 
 
 func _process(delta: float) -> void:
@@ -560,12 +619,18 @@ func _process(delta: float) -> void:
 	if _unload_census and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE  # (a probe in first person leaves the real mouse alone)
 	var now := Time.get_ticks_usec()
-	var c := _counters()
+	var vp := get_viewport().get_viewport_rid()
+	var rs: Dictionary = RenderStats.read(vp, 0.0, true) if _rt_copy else {}
+	if _rt_copy and rs.has("vmem"):
+		_vmem_mb = int(rs.get("vmem", 0)) / 1048576
+	var c := _counters(rs)
 	if _before.is_empty():
 		_last_usec = now
 		_before = c
 		return
 	var walking := _warm >= _warmup and (not _variants or _settled() or _warm > 180.0)
+	if walking and _walk_from < 0.0:
+		_walk_from = now / 1000000.0
 	if walking and _frames.is_empty():
 		world.drawn_latency.clear()  # what appears while it walks, not while it joined
 		# --probe-trace=<ticks>: the bridge logs each module's time per tick from here (f3dtrace
@@ -607,27 +672,30 @@ func _process(delta: float) -> void:
 				Bridge.send({"t": "walk", "d": -1})
 	if walking and _variants:
 		_step_variant(delta)
-	var vp := get_viewport().get_viewport_rid()
 	var f: Vector2 = world.focus()
-	var phases := _phases()
+	var phases := _phases(rs)
 	_fly_phases(phases, leg_now, cam_seen, delta)
-	for k in ["pipes_draw", "pipes_spec", "pipes_mesh"]:
-		if c[k] != _before[k]:
-			phases[k] = c[k] - _before[k]
-	var d_pipelines: int = int(c.get("pipelines", 0)) - int(_before.get("pipelines", 0))
-	if d_pipelines > 0:
-		_pipeline_spike_diag(d_pipelines, phases)
-	for k in ["tex_mem", "buf_mem"]:
-		if absi(c[k] - _before[k]) >= 1 << 20:  # 1 MB
-			phases[k] = snappedf((c[k] - _before[k]) / 1048576.0, 0.1)
+	_sample_ground_pop(f, phases, walking and not shooting)
+	var rt_deltas_ok := (not _rt_copy) or (bool(_before.get("rt_ready", false)) and bool(c.get("rt_ready", false)))
+	var d_pipelines: int = (int(c.get("pipelines", 0)) - int(_before.get("pipelines", 0))) if rt_deltas_ok else 0
+	if Probing.stamps_on and rt_deltas_ok:
+		for k in ["pipes_draw", "pipes_spec", "pipes_mesh"]:
+			if c[k] != _before[k]:
+				phases[k] = c[k] - _before[k]
+		if d_pipelines > 0 and _pso_diag:
+			_pipeline_spike_diag(d_pipelines, phases)
+		for k in ["tex_mem", "buf_mem"]:
+			if absi(c[k] - _before[k]) >= 262144:  # 0.25 MB
+				phases[k] = snappedf((c[k] - _before[k]) / 1048576.0, 0.01)
+	var total_draws: int = int(rs.get("draws", 0)) if _rt_copy else int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
+	var total_prims: int = int(rs.get("prims", 0)) if _rt_copy else int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME))
 	(_shot_frames if shooting else _frames if walking else _load_frames).append([(now - _last_usec) / 1000.0, (c["model"] - _before["model"]) / 1000.0,
 		(c["lods"] - _before["lods"]) / 1000.0, (c["rebuild"] - _before["rebuild"]) / 1000.0,
 		(c["terrain"] - _before["terrain"]) / 1000.0, (c["handle"] - _before["handle"]) / 1000.0,
 		_render_cpu(vp), _render_gpu(vp),
 		c["loads"] - _before["loads"], snappedf(f.x, 0.1), snappedf(f.y, 0.1), Bridge.server_tick,
 		(now - _start.at) / 1000.0, Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0, _segments(),
-		c["pipelines"] - _before["pipelines"], int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
-		int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)), _alive(), phases, _passes(vp)] + _pass_times())
+		d_pipelines, total_draws, total_prims, _alive(), phases, _passes(vp, rs)] + _pass_times())
 	_last_usec = now
 	_before = c
 	if _deep:
@@ -762,13 +830,55 @@ static func thread_cpu_usec() -> int:
 	return Probing.thread_cpu_usec()
 
 
+## Row 0.7: samples a deterministic world-snapped 9x9 grid at 32-tile spacing around `focus` via
+## GroundHeight.at() (CPU only, zero GPU readbacks) and counts points whose height jumped more than
+## POP_GROUND_THRESHOLD (0.25 tile) from the previous frame at the exact same world grid point.
+func _sample_ground_pop(focus: Vector2, phases: Dictionary, record_totals: bool) -> void:
+	if not Probing.stamps_on:
+		return
+	if not GroundHeight.is_on():
+		if not _pop_ground_prev.is_empty():
+			_pop_ground_prev.clear()
+		return
+	var cx := floori(focus.x / POP_GROUND_SPACING)
+	var cz := floori(focus.y / POP_GROUND_SPACING)
+	var cur := {}
+	var jumps := 0
+	var frame_max := 0.0
+	for dz in range(-POP_GROUND_HALF, POP_GROUND_HALF + 1):
+		var gz := cz + dz
+		var wz := float(gz) * POP_GROUND_SPACING
+		for dx in range(-POP_GROUND_HALF, POP_GROUND_HALF + 1):
+			var gx := cx + dx
+			var key := Vector2i(gx, gz)
+			var h := GroundHeight.at(float(gx) * POP_GROUND_SPACING, wz)
+			cur[key] = h
+			if _pop_ground_prev.has(key):
+				var d := absf(h - float(_pop_ground_prev[key]))
+				if d > POP_GROUND_THRESHOLD:
+					jumps += 1
+					if d > frame_max:
+						frame_max = d
+	_pop_ground_prev = cur
+	if jumps > 0:
+		phases["pop_ground_jumps"] = jumps
+		phases["pop_ground_max"] = snappedf(frame_max, 0.001)
+		if record_totals:
+			_pop_ground_jumps_total += jumps
+			_pop_ground_jump_frames += 1
+			if frame_max > _pop_ground_max_jump:
+				_pop_ground_max_jump = frame_max
+
+
 func _camera_pos() -> Vector3:
 	var cam := get_viewport().get_camera_3d() if is_inside_tree() else null
 	return cam.global_position if cam != null else Vector3.INF
 
 
-## The route's legs by name (route "fly": the per-leg summary of tools/bench/walk_bench.py).
+## The route's legs by name (route "fly" / "outback": the per-leg summary of tools/bench/walk_bench.py).
 func leg_names() -> Array:
+	if _route_name == "outback" and _route.size() == OUTBACK_LEG_NAMES.size():
+		return OUTBACK_LEG_NAMES.duplicate()
 	var out: Array = []
 	for i in _route.size():
 		out.append("%d %s" % [i, LEG_NAMES.get(int(_route[i][0]), "walk %d" % int(_route[i][0]))])
@@ -847,9 +957,9 @@ var _shot_total := 0
 var _vmem_mb := 0
 
 
-func _passes(vp: RID) -> Array:
+func _passes(vp: RID, rs: Dictionary = {}) -> Array:
 	if _rt_copy:
-		var v := RenderStats.read(vp, 0.0, true)
+		var v: Dictionary = rs if not rs.is_empty() else RenderStats.read(vp, 0.0, true)
 		_vmem_mb = int(v.get("vmem", 0)) / 1048576
 		return [int(v.get("view_draws", 0)), int(v.get("view_prims", 0)), int(v.get("shadow_draws", 0)), int(v.get("shadow_prims", 0))]
 	main_reads += 4
@@ -926,7 +1036,7 @@ func _settled() -> bool:
 
 ## Where the last frame's time outside _process went, and world.gd's parts and chunk_view.gd's
 ## counters this frame: {name: ms or count}.
-func _phases() -> Dictionary:
+func _phases(rs: Dictionary = {}) -> Dictionary:
 	var out := {}
 	if _end_usec > 0 and _pre_usec > _end_usec and _post_usec > _pre_usec:
 		out["flush"] = snappedf((_pre_usec - _end_usec) / 1000.0, 0.01)
@@ -966,11 +1076,20 @@ func _phases() -> Dictionary:
 		if ms > 0.05:
 			out["w_" + str(k)] = snappedf(ms, 0.01)
 	_world_prof = world.prof.duplicate()
-	for k: String in PIPELINE_MONITORS:
-		var n := int(Performance.get_monitor(PIPELINE_MONITORS[k]))
-		if _pipelines_before.has(k) and n > int(_pipelines_before[k]):
-			out[k] = n - int(_pipelines_before[k])
-		_pipelines_before[k] = n
+	if Probing.stamps_on:
+		if _rt_copy:
+			if rs.has("pl_draw"):
+				for k: String in PIPELINE_MONITORS:
+					var n := int(rs.get(k, 0))
+					if _pipelines_before.has(k) and n > int(_pipelines_before[k]):
+						out[k] = n - int(_pipelines_before[k])
+					_pipelines_before[k] = n
+		else:
+			for k: String in PIPELINE_MONITORS:
+				var n := int(Performance.get_monitor(PIPELINE_MONITORS[k]))
+				if _pipelines_before.has(k) and n > int(_pipelines_before[k]):
+					out[k] = n - int(_pipelines_before[k])
+				_pipelines_before[k] = n
 	const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
 	if PipelineWarm.pending_count() > 0:
 		out["warming"] = PipelineWarm.pending_count()
@@ -988,6 +1107,13 @@ func _phases() -> Dictionary:
 		if ms > 0.05:
 			out["w_" + str(k)] = snappedf(ms, 0.01)
 	_probing_prof = Probing.prof.duplicate()
+	if Probing.stamps_on:
+		for k in Probing.counts:
+			var cur := int(Probing.counts[k])
+			var d_cnt := cur - int(_probing_counts.get(k, 0))
+			if d_cnt != 0:
+				out["pc_" + str(k)] = d_cnt
+				_probing_counts[k] = cur
 	# What waits: chunks to build, chunks with MultiMeshes still to add (and how many), terrain.
 	out["q_dirty"] = world._dirty.size()
 	out["q_pending"] = world._pending.size()
@@ -1772,6 +1898,7 @@ static func _print_seconds(frames: Array) -> void:
 
 func _finish() -> void:
 	_done = true
+	Probing.stamps_on = false
 	var merged: Array = world.far_chunks.census()
 	print("FAR merged chunks %d, %d triangles, %d far; worker %.0f ms, main %.0f ms" % [merged[0], merged[1], merged[2],
 		world.far_chunks.worker_usec / 1000.0, world.far_chunks.main_usec / 1000.0])
@@ -1803,10 +1930,19 @@ func _finish() -> void:
 		"elapsed_s": snappedf(_elapsed, 0.01), "belt_stats": bi.stats.duplicate() if bi != null else {}, "belt_flags": bi.flags_text() if bi != null else ""}
 	print("JOIN settled (chunks, terrain, models) at %.1f s, belt first load done at %.1f s, fully drawn at %.1f s (of %.1f s; -1: not yet)" % [
 		_settled_at, _belt_done_at, _drawn_at, _elapsed])
+	var pop_counters := {
+		"ground_jumps": _pop_ground_jumps_total,
+		"ground_jump_frames": _pop_ground_jump_frames,
+		"ground_max_jump": snappedf(_pop_ground_max_jump, 0.001),
+		"ground_threshold": POP_GROUND_THRESHOLD,
+		"ground_spacing": POP_GROUND_SPACING,
+		"ground_grid": POP_GROUND_HALF * 2 + 1,
+	}
 	var text := JSON.stringify({"summary": phases, "frames": _frames, "load_frames": _load_frames, "variants": _variant_results, "latency": lat,
 		"frame_budget": "shared" if preload("res://scripts/world/frame_budget.gd").shared else "separate", "join": join,
 		"setup": preload("res://scripts/debug/run_profile.gd").last, "engine": engine_record(), "legs": leg_names(),
-		"fly_speed": fly_speed})
+		"world_view_radius": int(world.view_radius) if world != null else -1,
+		"route_kind": _route_name, "pop_counters": pop_counters, "fly_speed": fly_speed, "clock": {"walk_from_s": snappedf(_walk_from, 0.01), "walk_to_s": snappedf(Time.get_ticks_usec() / 1000000.0, 0.01)}})
 	var f := FileAccess.open(out_path, FileAccess.WRITE)
 	if f != null:
 		f.store_string(text)
@@ -1834,8 +1970,8 @@ func _finish() -> void:
 	slow_msgs.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
 	print("STUTTER messages over 8 ms to handle (ms, type, bytes), %d: %s" % [slow_msgs.size(), JSON.stringify(slow_msgs.slice(0, 15))])
 	print("STUTTER messages over 8 ms by type: %s" % JSON.stringify(Bridge.slow_counts))
-	print("STUTTER memory: static %.0f MB, video %.0f MB" % [Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0,
-		Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0])
+	var vmem_mb: float = float(_vmem_mb) if _rt_copy else Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0
+	print("STUTTER memory: static %.0f MB, video %.0f MB" % [Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, vmem_mb])
 	print("SLOWEST models made on the main thread (ms, name), %d over 2 ms:" % slow.size())
 	for r in slow.slice(0, 12):
 		print("  ", r)

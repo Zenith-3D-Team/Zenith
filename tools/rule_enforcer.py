@@ -19,6 +19,7 @@ import argparse
 import ast
 import collections
 import dataclasses
+import functools
 import io
 import json
 import os
@@ -44,6 +45,9 @@ REPLACEMENTS: dict[str, str] = {
         "instead of := on Variant."
     ),
     "gd_class_name": 'Remove class_name; reference scripts via const X := preload("res://...").',
+    "gd_worker_task": (
+        "Start it through client/scripts/world/workers.gd (add, add_droppable, load_request) or job_pool.gd."
+    ),
     "junction_unsafe_delete": (
         "Use tools/safe_delete.py (remove_tree/remove_link) or cmd /c rmdir for Windows junction safety."
     ),
@@ -54,6 +58,9 @@ REPLACEMENTS: dict[str, str] = {
         "Document every client --flag in docs/SWITCHES.md + docs/RUNNING.md with its 5-class switch taxonomy."
     ),
     "mod_lua_global": "Replace Factorio 1.1 global with Factorio 2.1 storage.",
+    "mod_module_lookup": (
+        "require it at load time, or (a circle of requires) loaded.get / loaded.tell (scripts/loaded.lua)."
+    ),
     "godot_log_isolation": (
         "Pass --headless --audio-driver Dummy and an absolute --log-file inside art-src/check-logs/ before --."
     ),
@@ -464,6 +471,34 @@ def check_gd_class_name(root: pathlib.Path) -> list[Violation]:
     return violations
 
 
+_GD_WORKER_TASK_RE = re.compile(r"\bWorkerThreadPool\.add_(?:group_)?task\(|\bload_threaded_request\(")
+_GD_WORKERS = "client/scripts/world/workers.gd"
+
+
+def check_gd_worker_task(root: pathlib.Path) -> list[Violation]:
+    """Work for Godot's worker threads goes through workers.gd: a task it doesn't know of can hang the quit."""
+    violations: list[Violation] = []
+    for path in _walk_files(root / "client" / "scripts", (".gd",)):
+        text = _read_text(path)
+        rel = _rel_posix(path, root)
+        if rel == _GD_WORKERS or ("WorkerThreadPool.add_" not in text and "load_threaded_request" not in text):
+            continue
+        raw_lines = text.splitlines()
+        for lineno, raw in enumerate(raw_lines, 1):
+            if _GD_WORKER_TASK_RE.search(_strip_gd_strings_and_comment(raw)) and not _is_allowed(raw_lines, lineno, "gd_worker_task"):
+                violations.append(
+                    Violation(
+                        rule_id="gd_worker_task",
+                        file=rel,
+                        line=lineno,
+                        snippet=_clip_snippet(raw),
+                        message="Work given to Godot's worker threads directly",
+                        replacement=REPLACEMENTS["gd_worker_task"],
+                    )
+                )
+    return violations
+
+
 # ---------------------------------------------------------------------------
 # Rule 3: junction_unsafe_delete
 # ---------------------------------------------------------------------------
@@ -474,9 +509,23 @@ _ROBOCOPY_UNSAFE_RE = re.compile(r"\brobocopy\b.*/(?:MIR|MOVE)\b", re.IGNORECASE
 _DOC_WARNING_RE = re.compile(r"\b(?:never|do not|don't|avoid|unsafe|warning|forbidden)\b", re.IGNORECASE)
 
 
+@functools.lru_cache(maxsize=None)
+def _parse(text: str, rel: str) -> ast.Module:
+    """The file's tree, read once for all rules (they only look at it)."""
+    return ast.parse(text, filename=rel)
+
+
+def _walk(node: ast.AST) -> list[ast.AST]:
+    """ast.walk(node), kept with the node: several rules go over the same trees."""
+    got = getattr(node, "_walked", None)
+    if got is None:
+        got = node._walked = list(ast.walk(node))
+    return got
+
+
 def _docstring_lines(tree: ast.AST) -> set[int]:
     lines: set[int] = set()
-    for node in ast.walk(tree):
+    for node in _walk(tree):
         if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.body and isinstance(node.body[0], ast.Expr):
                 val = node.body[0].value
@@ -563,14 +612,14 @@ def check_junction_unsafe_delete(root: pathlib.Path) -> list[Violation]:
                     )
         elif path.suffix == ".py":
             try:
-                tree = ast.parse(text, filename=rel)
+                tree = _parse(text, rel)
             except SyntaxError:
                 tree = None
             doc_lines = _docstring_lines(tree) if tree is not None else set()
             flagged_lines: set[int] = set()
             if tree is not None:
                 scopes: list[ast.AST] = [tree]
-                for node in ast.walk(tree):
+                for node in _walk(tree):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         scopes.append(node)
                 for func in scopes:
@@ -581,7 +630,7 @@ def check_junction_unsafe_delete(root: pathlib.Path) -> list[Violation]:
                     )
                     var_cmds: dict[str, tuple[int, list[str]]] = {}
                     for stmt in body:
-                        for sub in ast.walk(stmt):
+                        for sub in _walk(stmt):
                             if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                                 toks = _extract_cmd_tokens(sub.value)
                                 if toks:
@@ -893,11 +942,46 @@ def check_mod_lua_global(root: pathlib.Path) -> list[Violation]:
 
 
 # ---------------------------------------------------------------------------
+# Rule: mod_module_lookup
+# ---------------------------------------------------------------------------
+
+# Factorio keeps a mod's files in package.loaded as "__<mod>__/scripts/<name>.lua", the test stand-in as
+# "scripts.<name>": a look-up there works in every test and finds nothing in the game.
+_LUA_LOADED_RE = re.compile(r"(?<![.\w])package\s*(?:\.\s*loaded\b|\[)")
+
+
+def check_mod_module_lookup(root: pathlib.Path) -> list[Violation]:
+    mod_dir = root / "mod" / "factorio-3d-bridge"
+    if not mod_dir.is_dir():
+        return []
+    violations: list[Violation] = []
+    for path in _walk_files(mod_dir, (".lua",)):
+        raw_text = _read_text(path)
+        if "package" not in raw_text:
+            continue
+        raw_lines = raw_text.splitlines()
+        for lineno, code in enumerate(_strip_lua_comments_and_strings(raw_text), 1):
+            if _LUA_LOADED_RE.search(code) and not _is_allowed(raw_lines, lineno, "mod_module_lookup"):
+                raw_line = raw_lines[lineno - 1] if lineno - 1 < len(raw_lines) else code
+                violations.append(
+                    Violation(
+                        rule_id="mod_module_lookup",
+                        file=_rel_posix(path, root),
+                        line=lineno,
+                        snippet=_clip_snippet(raw_line),
+                        message="Module looked up in package.loaded: found in the tests, nil in Factorio",
+                        replacement=REPLACEMENTS["mod_module_lookup"],
+                    )
+                )
+    return violations
+
+
+# ---------------------------------------------------------------------------
 # Rule 7: godot_log_isolation
 # ---------------------------------------------------------------------------
 
 def _ast_contains_str(node: ast.AST, target: str) -> bool:
-    for child in ast.walk(node):
+    for child in _walk(node):
         if isinstance(child, ast.Constant) and isinstance(child.value, str):
             if child.value == target or target in child.value.split():
                 return True
@@ -906,7 +990,7 @@ def _ast_contains_str(node: ast.AST, target: str) -> bool:
 
 def _ast_strings(node: ast.AST) -> list[str]:
     out: list[str] = []
-    for child in ast.walk(node):
+    for child in _walk(node):
         if isinstance(child, ast.Constant) and isinstance(child.value, str):
             out.append(child.value)
     return out
@@ -914,7 +998,7 @@ def _ast_strings(node: ast.AST) -> list[str]:
 
 def _ast_call_names(node: ast.AST) -> list[str]:
     names: list[str] = []
-    for child in ast.walk(node):
+    for child in _walk(node):
         if isinstance(child, ast.Call):
             if isinstance(child.func, ast.Name):
                 names.append(child.func.id)
@@ -993,7 +1077,7 @@ def check_godot_log_isolation(root: pathlib.Path) -> list[Violation]:
             continue
         lines = text.splitlines()
         try:
-            tree = ast.parse(text, filename=rel)
+            tree = _parse(text, rel)
         except SyntaxError:
             continue
         doc_lines = _docstring_lines(tree)
@@ -1002,7 +1086,7 @@ def check_godot_log_isolation(root: pathlib.Path) -> list[Violation]:
         # Analyze each function/module scope so incremental `cmd = [godot]; cmd.append("--headless"); cmd += ...`
         # builders are evaluated together rather than per-fragment.
         scopes: list[ast.AST] = [tree]
-        for node in ast.walk(tree):
+        for node in _walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 scopes.append(node)
 
@@ -1016,7 +1100,7 @@ def check_godot_log_isolation(root: pathlib.Path) -> list[Violation]:
             # never merges the later safe assignment back onto the unsafe one.
             var_gens: dict[str, list[tuple[int | None, list[ast.AST]]]] = collections.defaultdict(list)
             for stmt in body:
-                for sub in ast.walk(stmt):
+                for sub in _walk(stmt):
                     if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                         if _is_non_command_container(sub.value):
                             continue
@@ -1077,7 +1161,7 @@ def check_godot_log_isolation(root: pathlib.Path) -> list[Violation]:
 
             # Also check direct subprocess.* calls with positional or keyword args=[...] commands
             for stmt in body:
-                for sub in ast.walk(stmt):
+                for sub in _walk(stmt):
                     if not isinstance(sub, ast.Call):
                         continue
                     fname = ""
@@ -1119,10 +1203,12 @@ def check_godot_log_isolation(root: pathlib.Path) -> list[Violation]:
 RULE_CHECKS: dict[str, Callable[[pathlib.Path], list[Violation]]] = {
     "gd_variant_walrus": check_gd_variant_walrus,
     "gd_class_name": check_gd_class_name,
+    "gd_worker_task": check_gd_worker_task,
     "junction_unsafe_delete": check_junction_unsafe_delete,
     "status_dates": check_status_dates,
     "switch_taxonomy": check_switch_taxonomy,
     "mod_lua_global": check_mod_lua_global,
+    "mod_module_lookup": check_mod_module_lookup,
     "godot_log_isolation": check_godot_log_isolation,
 }
 

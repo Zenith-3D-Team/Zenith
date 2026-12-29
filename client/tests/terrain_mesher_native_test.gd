@@ -22,6 +22,7 @@ func _initialize() -> void:
 		print("FAIL: TerrainMesherNative not loaded")
 		quit(1)
 		return
+	TerrainMesher.shore_fill = false  # --shore-line=old: the coast in the land tiles (shore_line_test.gd has the new one)
 	_test_textured_chunk_and_slots_parity()
 	_test_untextured_chunk_and_missing()
 	_test_coast_shore_split()
@@ -229,6 +230,15 @@ func _test_coast_shore_split() -> void:
 		elif is_equal_approx(vx, 20.0):
 			found_deep = found_deep or is_zero_approx(split_job.water.colors[i].a)
 	check(found_foam and found_deep, "water shore_corners alpha is 1.0 touching land and 0.0 offshore")
+	# The land beside each water tile, for the foam and shade along the shore.
+	var beside := 0
+	var alone := 0
+	for i in range(0, split_job.water.verts.size(), 4):
+		if split_job.water.custom1[i * 4] > 0.0:
+			beside += 1 if is_equal_approx(split_job.water.custom1[i * 4 + 1], float(g_land.layer)) else -100000
+		else:
+			alone += 1
+	check(beside > 0 and alone > 0, "water tiles know the land beside them and its layer: %d, %d without" % [beside, alone])
 
 	TerrainMesher.shore_split = false
 	var merged_job := TerrainMesher.new()
@@ -395,7 +405,8 @@ func _test_spreading_transitions() -> void:
 	ids[10 * SIZE + 11] = 2
 	ids[9 * SIZE + 11] = 2
 	# Case C: tile (20,20) has tile 1 at West (bit 1), tile 2 at South (bit 2 -> mask 4), tile 3 at North (bit 3 -> mask 8)
-	# Should pick top 2 highest prios (tile 2 layer 4 and tile 3 layer 6), lower first: (1, 4, 6, 4 + 256*8)
+	# Carries all three: the two highest prios (tile 2 layer 4 and tile 3 layer 6), lower first, and tile 1 above their
+	# seven bits. With --terrain-opt=old, whose shader reads two, only those: (1, 4, 6, 4 + 256*8)
 	ids[20 * SIZE + 19] = 1
 	ids[21 * SIZE + 20] = 2
 	ids[19 * SIZE + 20] = 3
@@ -407,6 +418,8 @@ func _test_spreading_transitions() -> void:
 	job.kind_of = PackedByteArray([0, 0, 0, 0, 0])
 	job.gfx_of = gfx
 	job.textured = true
+	var was_split := TerrainMesher.shore_split
+	TerrainMesher.shore_split = true
 	job.run()
 
 	var c0_a := (5 * SIZE + 5) * 16
@@ -424,11 +437,19 @@ func _test_spreading_transitions() -> void:
 		"1 spreading layer packs layer and combined bitmask")
 
 	var c0_c := (20 * SIZE + 20) * 16
-	check(is_equal_approx(job.land.custom0[c0_c], 1.0)
-		and is_equal_approx(job.land.custom0[c0_c + 1], 4.0)
-		and is_equal_approx(job.land.custom0[c0_c + 2], 6.0)
-		and is_equal_approx(job.land.custom0[c0_c + 3], float(4 + 256 * 8)),
-		"2+ spreading layers pick two highest priorities with lower first")
+	# The lowest of three left out ends in a straight line along the tile, with Factorio's own pictures as with a pack's.
+	var a := int(job.land.custom0[c0_c + 1])
+	var b := int(job.land.custom0[c0_c + 2])
+	check((a & 127) == 4 and (b & 127) == 6 and int(job.land.custom0[c0_c + 3]) == 4 + 256 * 8
+		and (a >> 7) - 1 == 2 and (b >> 7) == 2 and job.land.verts.size() == SIZE * SIZE * 4,
+		"three higher grounds round a tile all spread onto it, without more triangles")
+	check(job.land.custom0[c0_b + 1] == 4.0 and job.land.custom0[c0_b + 2] == -1.0,
+		"single-neighbour packing stays unchanged with extended transitions")
+	TerrainMesher.shore_split = false
+	job.run()
+	check(job.land.custom0[c0_c] == 1.0 and job.land.custom0[c0_c + 1] == 4.0 and job.land.custom0[c0_c + 2] == 6.0
+		and job.land.custom0[c0_c + 3] == float(4 + 256 * 8), "--terrain-opt=old: the two highest, as its shader reads them")
+	TerrainMesher.shore_split = was_split
 
 
 func _test_coarse() -> void:

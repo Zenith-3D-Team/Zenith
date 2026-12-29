@@ -65,6 +65,11 @@ func _initialize() -> void:
 		_check(_px(img2, 0, 1).is_equal_approx(Color(0, 0, 1)), "BGRA8 blue after the swap")
 	else:
 		_check(false, "BGRA8 png loads")
+	var p4 := dir.path_join("part.png")
+	_check(BeltTruthLog.shot_save(bgra, 2, 2, true, p4, Rect2i(1, 0, 1, 2)), "a part saved")
+	var img4 := Image.load_from_file(p4)
+	_check(img4 != null and img4.get_size() == Vector2i(1, 2) and _px(img4, 0, 0).is_equal_approx(Color(0, 1, 0)) \
+			and _px(img4, 0, 1).is_equal_approx(Color(1, 1, 1)), "only that part of the picture, in its colours")
 	# A short buffer is refused, nothing written.
 	var p3 := dir.path_join("short.png")
 	_check(not BeltTruthLog.shot_save(PackedByteArray([1, 2, 3]), 2, 2, false, p3), "short buffer refused")

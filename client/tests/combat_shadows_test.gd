@@ -115,8 +115,8 @@ func _run() -> void:
 	wf._update_lights(1.0 / 60.0)
 
 	var active_shadows := _count_shadow_lights(wf, turrets)
-	_check(active_shadows == CombatLights.MAX_SHADOW_LIGHTS and active_shadows <= CombatLights.MAX_SHADOW_LIGHTS,
-		"combined shadowed lights capped at MAX_SHADOW_LIGHTS (%d / %d) under 26 active flashes" % [active_shadows, CombatLights.MAX_SHADOW_LIGHTS])
+	_check(active_shadows == CombatLights.shadow_lights() and active_shadows > 0,
+		"combined shadowed lights capped at shadow_lights() (%d / %d) under 26 active flashes" % [active_shadows, CombatLights.shadow_lights()])
 
 	# Verify dual-paraboloid mode, tuned bias, and caster mask on shadowed lights
 	var mode_ok := true
@@ -139,7 +139,7 @@ func _run() -> void:
 				bias_ok = false
 			if (l.shadow_caster_mask & 1) == 0 or (l.shadow_caster_mask & Visuals.GROUND_LAYER) != 0 or (l.shadow_caster_mask & ItemCards.BELT_LAYER) != 0:
 				mask_ok = false
-	_check(checked_shadowed == CombatLights.MAX_SHADOW_LIGHTS and mode_ok and bias_ok and mask_ok,
+	_check(checked_shadowed == CombatLights.shadow_lights() and mode_ok and bias_ok and mask_ok,
 		"shadowed lights use DUAL_PARABOLOID, tuned biases, and layer-1 mask excluding ground/belts: mode=%s bias=%s mask=%s" % [mode_ok, bias_ok, mask_ok])
 
 	# Closest bright turret (#0 at x=0) should beat distant turret (#13 at x=52)
@@ -163,8 +163,38 @@ func _run() -> void:
 	Settings.hold("graphics", {"shadows": "high"})
 	turrets._process(1.0 / 60.0)
 	wf._update_lights(1.0 / 60.0)
-	_check(_count_shadow_lights(wf, turrets) == CombatLights.MAX_SHADOW_LIGHTS,
+	_check(_count_shadow_lights(wf, turrets) == CombatLights.shadow_lights(),
 		"re-enabling global Shadows restores budgeted combat shadows (%d)" % _count_shadow_lights(wf, turrets))
+	for quality: String in CombatLights.BY_QUALITY:
+		Settings.hold("graphics", {"shadows": quality})
+		turrets._process(0.0)
+		wf._update_lights(0.0)
+		_check(_count_shadow_lights(wf, turrets) == int(CombatLights.BY_QUALITY[quality]), "%s shadows: %d lights cast" % [quality, _count_shadow_lights(wf, turrets)])
+	Settings.hold("graphics", {"shadows": "high"})
+	CombatLights.lights_arg = "6"
+	turrets._process(0.0)
+	wf._update_lights(0.0)
+	_check(_count_shadow_lights(wf, turrets) == 6, "--combat-shadow-lights=6: as before (%d)" % _count_shadow_lights(wf, turrets))
+	CombatLights.lights_arg = ""
+	# One that casts keeps its place against one hardly better, and not against one far better.
+	var pair: Array[OmniLight3D] = []
+	for i in 3:
+		var l := OmniLight3D.new()
+		holder.add_child(l)
+		pair.append(l)
+	CombatLights.reset_shadows()
+	Settings.hold("graphics", {"shadows": "low"})
+	CombatLights.submit_shadow_candidates(1, [[pair[0], 1.0], [pair[1], 1.1]])
+	CombatLights.submit_shadow_candidates(1, [[pair[0], 1.0], [pair[1], 0.9]])
+	_check(pair[0].shadow_enabled and not pair[1].shadow_enabled, "a light that casts keeps its place against one hardly better")
+	CombatLights.submit_shadow_candidates(1, [[pair[0], 1.0], [pair[1], 0.9], [pair[2], 0.3]])
+	_check(pair[2].shadow_enabled and not pair[0].shadow_enabled, "and gives it up to one far better")
+	CombatLights.reset_shadows()
+	for l in pair:
+		l.free()
+	Settings.hold("graphics", {"shadows": "high"})
+	turrets._process(1.0 / 60.0)
+	wf._update_lights(1.0 / 60.0)
 
 	# 5. Muzzle offset clear of barrel tip
 	var st_offset: TurretLayer.TurretState = turrets._state(1500)

@@ -3,8 +3,11 @@ extends SceneTree
 ## - Tree shadow stand-ins replace alpha-tested/decimated leaf cards with compact solid
 ##   octahedron hulls (24-72 tris) on `shadow_stand_in_leaf.gdshader` (opaque, no `discard`,
 ##   preserving per-tree K4 pollution crown-hiding while keeping the trunk intact).
-## - Tree view LODs add a 4th coarser far tier (~6-10% of leaf cards) while leaving LOD0
-##   untouched and achieving >= 70% triangle reduction in both far view LOD and shadow stand-in.
+## - The trunk, branches and twigs in that stand-in are thinned (fewer sides and rings), each of
+##   them still there and in its place.
+## - Tree view LODs add a 4th coarser far tier (~6-10% of leaf cards; 1 in 5 of a crown whose
+##   solid core only the far batches draw) while leaving LOD0 untouched and achieving >= 70%
+##   triangle reduction in both far view LOD and shadow stand-in.
 ## - `--tree-impostor=off` restores exact legacy 3-tier view LODs and decimated card shadows.
 ##
 ## Run headless:
@@ -14,8 +17,11 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const Switches := preload("res://scripts/switches.gd")
 const TestEnv := preload("res://tests/test_env.gd")
+const FarChunks := preload("res://scripts/world/far_chunks.gd")
 
 const TREE_NAMES := ["tree-01", "tree-02", "tree-03", "tree-04", "tree-05"]
+## The pack's other living trees (their colour variants share these shapes): their shadows' wood only.
+const SHADOW_NAMES := ["tree-06", "tree-07", "tree-08", "tree-09", "tree-plant"]
 
 var _fails := 0
 
@@ -63,6 +69,40 @@ func _card_tris_in_level(level: Array, crown: Dictionary) -> int:
 			if uvs[idx[t]].x >= -0.5:
 				total += 1
 	return total
+
+
+## The kinds of crown triangles the tree itself draws, as shadow_stand_in_leaf.gdshader numbers them.
+func _crown_kinds(job: ModelLods.Job) -> Array:
+	var kinds := {}
+	for si: int in job.crown:
+		if bool(job.crown[si]):
+			kinds[1] = true
+			continue
+		for uv: Vector2 in (job.surfaces[si][4] as Array)[Mesh.ARRAY_TEX_UV]:
+			kinds[2 if uv.x < -1.5 else (1 if uv.x < -0.5 else 0)] = true
+	var out := kinds.keys()
+	out.sort()
+	return out
+
+
+## The stand-in's wood against the model's: thinner, with every trunk, branch and twig long enough to
+## see still there, in its place and at its length.
+func _verify_shadow_wood(label: String, job: ModelLods.Job) -> void:
+	var wood: Array = []
+	for si in job.surfaces.size():
+		if not job.crown.has(si):
+			wood.append(job.surfaces[si])
+	var welded := ModelLods.ModelLodsMath.weld(wood)
+	var parts := ModelLods.Parts.new(welded[0], welded[1])
+	var full := (welded[1] as PackedInt32Array).size() / 3
+	var thin := job.indices.size() / 3
+	_check(thin > 0 and thin <= full * 0.6, "%s: shadow wood is thinned (%d -> %d tris)" % [label, full, thin])
+	# The one shadow at every distance: a coarser step of the simplifier's would be heavier than the
+	# thinned wood on most trees, and drop crowns (Job.proxy_lods).
+	_check(job.lods.is_empty(), "%s: shadow stand-in has no steps of its own (%d)" % [label, job.lods.size()])
+	var slack := parts.whole.get_longest_axis_size() * 0.025
+	_check(job.vertices == welded[0] and parts.kept_by(job.indices, slack),
+		"%s: shadow keeps all %d trunk and branch parts in place (within %.2f tiles)" % [label, parts.boxes.size(), slack * 1.5])
 
 
 func _load_placeholders_tree(name: String, combine: bool) -> ArrayMesh:
@@ -206,14 +246,23 @@ func _verify_tree(label: String, mesh: ArrayMesh) -> void:
 	var far_reduction := 1.0 - float(far_tris) / float(lod0_tris)
 	_check(far_reduction >= 0.70,
 		"%s: far view LOD >= 70%% tri reduction (%d -> %d tris, %.1f%%)" % [label, lod0_tris, far_tris, far_reduction * 100.0])
-	_check(far_cards > 0 and far_cards <= 100,
-		"%s: far view LOD crown reduces to tiny card set (%d card tris)" % [label, far_cards])
+	# 1 card in 16 is enough round a solid core. A crown that supplies its own far canopy draws no core
+	# in view (ModelLods.separate_canopy), and 1 in 16 left holes in a fifth to a quarter of it: it keeps
+	# 1 card in 5 at the most.
+	var card_limit := 100
+	if job.authored_canopy:
+		card_limit = 0
+		for si: int in job.crown:
+			card_limit += 2 * ceili(_tri_count(job.surfaces[si][4]) / 2.0 / 5.0)
+	_check(far_cards > 0 and far_cards <= card_limit,
+		"%s: far view LOD crown reduces to a small card set (%d card tris, limit %d)" % [label, far_cards, card_limit])
 
 	var shadow_wood_tris := job.indices.size() / 3
 	var shadow_crown_tris := job.crown_vertices.size() / 3
 	var shadow_tris := shadow_wood_tris + shadow_crown_tris
 	var shadow_reduction := 1.0 - float(shadow_tris) / float(lod0_tris)
 	_check(shadow_wood_tris > 0, "%s: shadow stand-in keeps trunk geometry (%d wood tris)" % [label, shadow_wood_tris])
+	_verify_shadow_wood(label, job)
 	_check(shadow_crown_tris >= 24 and shadow_crown_tris <= 72 and shadow_crown_tris % 8 == 0,
 		"%s: shadow stand-in crown is compact solid octahedron hull (%d tris)" % [label, shadow_crown_tris])
 	_check(shadow_reduction >= 0.70,
@@ -225,7 +274,14 @@ func _verify_tree(label: String, mesh: ArrayMesh) -> void:
 		kinds[int(roundf(uv.y))] = true
 		if int(roundf(uv.y)) == 0:
 			card_seeds[snappedf(uv.x, 0.001)] = true
-	_check(kinds.has(0) and kinds.has(1), "%s: shadow crown hull encodes card (0) and core (1) kinds for K4 pollution (%s)" % [label, str(kinds.keys())])
+	# Each kind goes with its own part of the crown as pollution takes it. A shadow kind the crown in view
+	# doesn't have would stay or go out of step with it: a crown without a core must cast none.
+	var shadow_kinds := kinds.keys()
+	shadow_kinds.sort()
+	var view_kinds := _crown_kinds(job)
+	_check(kinds.has(0) and shadow_kinds == view_kinds,
+		"%s: shadow crown hull has the crown's own kinds for K4 pollution (card 0, core 1; %s, crown %s)" % [label, str(shadow_kinds), str(view_kinds)])
+	_check(job.authored_canopy or view_kinds.has(1), "%s: only a crown with its own far canopy has no core in view" % label)
 	_check(card_seeds.size() >= 2, "%s: shadow crown puffs carry distinct seeds (%d)" % [label, card_seeds.size()])
 
 	# Verify --tree-impostor=off restores exact legacy 3-tier view LODs and decimated card shadows.
@@ -276,8 +332,36 @@ func _verify_shader_and_proxy(mesh: ArrayMesh) -> void:
 				"proxy surface 1 uses non-discard pollution-aware leaf stand-in material")
 
 
+## --tree-far-light: a distant crown's sideways face is lit leaning upwards, and a pack's far canopy is lifted
+## towards its leaf cards' colour without touching the arrays kept on the mesh.
+func _verify_far_light() -> void:
+	var face := PackedVector3Array([Vector3(1.0, 0.0, 0.0), Vector3(1.0, 1.0, 0.0), Vector3(1.0, 0.0, 1.0)])
+	var src := []
+	src.resize(Mesh.ARRAY_MAX)
+	src[Mesh.ARRAY_VERTEX] = face
+	var was := ModelLods.ModelLodsMath.hull_tilt
+	for tilt: float in [0.3, 0.0]:
+		ModelLods.ModelLodsMath.hull_tilt = tilt
+		var hull: Array = ModelLods.ModelLodsMath._build_hull_crown_surface(src, face,
+				PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO]))
+		var up: float = (hull[Mesh.ARRAY_NORMAL] as PackedVector3Array)[0].y
+		_check(absf(up - (0.394 if tilt > 0.0 else 0.0)) < 0.01, "hull crown's sideways face, lean %.1f: normal up %.3f" % [tilt, up])
+	ModelLods.ModelLodsMath.hull_tilt = was
+
+	var canopy := []
+	canopy.resize(Mesh.ARRAY_MAX)
+	canopy[Mesh.ARRAY_COLOR] = PackedColorArray([Color(0.2, 0.4, 0.1, 0.5)])
+	var lifted: Color = (FarChunks.lifted_canopy(canopy)[Mesh.ARRAY_COLOR] as PackedColorArray)[0]
+	var kept: Color = (canopy[Mesh.ARRAY_COLOR] as PackedColorArray)[0]
+	_check(lifted.is_equal_approx(Color(0.28, 0.56, 0.14, 0.5)), "far canopy colour lifted 1.4, occlusion kept: %s" % lifted)
+	_check(kept.is_equal_approx(Color(0.2, 0.4, 0.1, 0.5)), "the canopy arrays on the mesh are unchanged: %s" % kept)
+	_check(ProjectSettings.has_setting("shader_globals/f3d_tree_far_light"), "f3d_tree_far_light is a declared shader global")
+	_check(Switches.REGISTRY.has("--tree-far-light"), "--tree-far-light is a registered switch")
+
+
 func _init() -> void:
 	TestEnv.isolate("tree-lod-perf-test")
+	_verify_far_light()
 	var saved_impostor := ModelLods.tree_impostor
 	if OS.get_cmdline_user_args().has("--tree-impostor=off"):
 		_check(not saved_impostor, "ModelLods.tree_impostor reads --tree-impostor=off at startup")
@@ -308,6 +392,16 @@ func _init() -> void:
 		_verify_tree("%s (merged)" % name, merged)
 		if real_count == 1:
 			_verify_shader_and_proxy(merged)
+	for name: String in SHADOW_NAMES:
+		var tree := _load_placeholders_tree(name, true)
+		if tree == null:
+			_check(real_count == 0, "%s loads" % name)
+			continue
+		var job := ModelLods._job_for(tree)
+		_check(job != null and job.tree_cards, "%s: recognized as leaf-card tree job" % name)
+		if job != null:
+			job.run()
+			_verify_shadow_wood(name, job)
 	if real_count == 0:
 		print("tree_lod_perf_test: Placeholders models not present; verified on synthetic tree only")
 	else:

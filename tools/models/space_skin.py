@@ -3,7 +3,7 @@
 creature_skin.py does for Nauvis's enemies.
 
     python tools/models/space_skin.py                    # every model below: writes the .glb files
-    python tools/models/space_skin.py demolisher-head    # some of them
+    python tools/models/space_skin.py big-stomper-pentapod    # some of them
     python tools/models/space_skin.py --score            # colour scores against the sprites, nothing written
     python tools/models/space_skin.py --score --before DIR  # the same for the .glb files in DIR (older copies)
     python tools/models/space_skin.py --shots DIR [--before DIR2]   # sprite | before | after pictures
@@ -12,7 +12,8 @@ The models (creature_hull.py's measures, gleba.py, vulcanus.py) had one colour p
 part_colors.py, and the pentapods' legs their material's palette colour. Here every triangle is
 coloured from the pixels that land on it, from every picture Factorio draws it with:
 
-- demolishers' head, segment and tail: 32 of their 128 directions;
+- the old demolishers' head, segment and tail (demolisher-*-old; the new ones have pictures of their own,
+  tools/model_art/demolisher.py): 32 of their 128 directions;
 - strafers' and stompers' torsos (each tier its own model): 32 of their 64 directions, the legs left
   out (Factorio draws them as separate entities), the render lined up by its centre first (the
   torso floats at its bobbing height);
@@ -25,6 +26,8 @@ coloured from the pixels that land on it, from every picture Factorio draws it w
   pose (creature_pose.py, the same triangles) takes the same skin, its corpse its last dying frame's;
 - the small Gleba spawner, the spawner's corpse and the stomper's shells: their one picture,
   unturned (as the client draws them), the shells at their true north-south length (stretch 1.346).
+  These, the strafers and the stompers are the ones before gleba_pentapods.py (`<name>-old.glb`, drawn with
+  --pentapod-models=old): the present ones paint their own colours, so nothing here is run on them.
   Not the big spawner: its heap and sacs don't lie where the picture's do (its sacs are smaller and
   elsewhere, the heap under them), so its pixels coloured the heap with the dark cracks between the
   picture's sacs (dE 18.5 -> 23.5): it keeps part_colors.py's colour per patch.
@@ -144,11 +147,11 @@ def specs(raw):
     su, sg, c, s, u, se = (raw["spider-unit"], raw["segment"], raw["corpse"], raw["unit-spawner"], raw["unit"],
                            raw["simple-entity"])
     out = {
-        "demolisher-head": {"kind": "turn", "anim": raw["segmented-unit"]["big-demolisher"]["animation"], "step": 4},
-        "demolisher-segment": {"kind": "turn", "anim": cs.scaled(sg["big-demolisher-segment-x1_52"]["animation"], 1.52),
-                               "step": 4},
-        "demolisher-tail": {"kind": "turn", "anim": cs.scaled(sg["big-demolisher-tail-x0_64"]["animation"], 0.64),
-                            "step": 4},
+        "demolisher-head-old": {"kind": "turn", "anim": raw["segmented-unit"]["big-demolisher"]["animation"], "step": 4},
+        "demolisher-segment-old": {"kind": "turn", "anim": cs.scaled(sg["big-demolisher-segment-x1_52"]["animation"], 1.52),
+                                   "step": 4},
+        "demolisher-tail-old": {"kind": "turn", "anim": cs.scaled(sg["big-demolisher-tail-x0_64"]["animation"], 0.64),
+                                "step": 4},
         "gleba-spawner-small": {"kind": "single", "anim": s["gleba-spawner-small"]["graphics_set"]["animations"]},
         "gleba-spawner-corpse": {"kind": "single", "anim": c["gleba-spawner-corpse"]["animation"]},
         "big-wriggler-pentapod": {"kind": "walk", "anim": u["big-wriggler-pentapod"]["run_animation"], "mode": "mask",
@@ -172,6 +175,8 @@ def specs(raw):
         pics = se[t + "-stomper-shell"]["pictures"]
         out[t + "-stomper-shell"] = {"kind": "single", "anim": pics[0] if isinstance(pics, list) else pics,
                                      "stretch": STRETCH}
+    for name in ["gleba-spawner-small"] + [t + k for t in TIERS for k in ("-stomper-pentapod", "-strafer-pentapod", "-stomper-shell")]:
+        out[name + "-old"] = out.pop(name)  # (gleba_pentapods.py paints the present ones itself)
     for k, v in out.items():
         v.setdefault("mode", "colour")
         anim = v["anim"]

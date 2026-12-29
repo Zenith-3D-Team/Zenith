@@ -79,6 +79,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -88,6 +89,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rcon  # noqa: E402
 import safe_delete  # noqa: E402
+import owner_game  # noqa: E402
+import own_server  # noqa: E402
 import test_profile  # noqa: E402
 
 NEAR = 38  # 0.15 tile in 1/256
@@ -560,9 +563,20 @@ def analyze(truth, views, drawn, at, run=None, every_tick=True, live=None, gate_
     if rep["coverage_pct"] < 98.0:
         reasons.append("coverage %.1f%% < 98%%" % rep["coverage_pct"])
     rep["gate_by_id"] = bool(gate_by_id)
-    rep["pass"] = not reasons
+    rep["invalid"] = list((run or {}).get("invalid") or [])  # (a lagging run: neither PASS nor FAIL)
+    rep["pass"] = None if rep["invalid"] else not reasons
     rep["reasons"] = reasons
     return rep
+
+
+def invalid_why(cap, log, ups):
+    """Why a live run is no verdict ([]: it is one): the frames under the cap, the game's UPS or one of them unmeasured."""
+    import frame_cap
+    return cap.verdict(frame_cap.from_log(log), ups) + ([] if ups is not None else ["UPS not measured"])
+
+
+def exit_code(rep):
+    return 2 if rep.get("invalid") else 0 if rep["pass"] else 1
 
 
 def format_report(rep):
@@ -694,7 +708,10 @@ def format_report(rep):
       % (rep["headline_place_pct"], h[1]))
     p("   %d of its %d by-place hits are another item by id" % (hl[4], hl[1]))
     p("")
-    p("6. %s%s" % ("PASS" if rep["pass"] else "FAIL", "" if rep["pass"] else ": " + "; ".join(rep["reasons"])))
+    if rep.get("invalid"):
+        p("6. INVALID: %s%s" % ("; ".join(rep["invalid"]), "" if not rep["reasons"] else " (red by its gates: %s)" % "; ".join(rep["reasons"])))
+    else:
+        p("6. %s%s" % ("PASS" if rep["pass"] else "FAIL", "" if rep["pass"] else ": " + "; ".join(rep["reasons"])))
     return "\n".join(out)
 
 
@@ -1480,6 +1497,7 @@ def replay(godot, wt, stream, truth, out, log, every_tick=True, extra=()):
 class Lock:
     """The live runs' lock file, made exclusively (polled every `poll` s while another holds it).
     `held_s`: how long it was held, over every hold."""
+    DENIED_S = 10.0
 
     def __init__(self, path, who, poll=5.0):
         self.path, self.who, self.poll, self.held, self.since, self.held_s = path, who, poll, False, 0.0, 0.0
@@ -1487,14 +1505,24 @@ class Lock:
     def acquire(self):
         if not self.path or self.held:
             return self
-        said = False
+        said, denied = False, 0.0
         while True:
             try:
                 with open(self.path, "x") as f:
                     f.write(self.who)
                 self.held, self.since = True, time.time()
                 return self
-            except FileExistsError:
+            except (FileExistsError, PermissionError) as e:
+                # (Windows denies a file that is just being deleted, for as long as anyone still reads it; a folder that
+                # can't be written stays denied, and that isn't a lock to wait for)
+                if isinstance(e, FileExistsError):
+                    denied = 0.0
+                else:
+                    denied = denied or time.time()
+                    if time.time() - denied > self.DENIED_S:
+                        raise
+                    time.sleep(0.05)
+                    continue
                 if not said:
                     try:
                         who = pathlib.Path(self.path).read_text(errors="replace").strip()[:80]
@@ -1517,37 +1545,34 @@ class Lock:
 
 
 def kill_tree(pid):
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+    if int(pid) <= 0:  # (no program's number: off Windows a whole group's, or all the user has)
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        return
+    tree = [int(pid)]
+    for parent in tree:  # (grows while it is read: the children's children too)
+        found = subprocess.run(["pgrep", "-P", str(parent)], capture_output=True, text=True)
+        tree += [int(child) for child in found.stdout.split()]
+    for one in tree:
+        try:
+            os.kill(one, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def server_note(wt):
+    return own_server.note_path(pathlib.Path(wt) / "server" / "data")
 
 
 def server_pids(wt):
-    """The pids of every factorio.exe started from this worktree (its command line names the worktree's folders).
-    psutil when it is installed; else Windows' own process list (the venv doesn't carry psutil)."""
-    w = str(pathlib.Path(wt).resolve()).lower()
-    try:
-        import psutil
-    except ImportError:
-        psutil = None
-    if psutil is None:
-        r = subprocess.run(["powershell", "-NoProfile", "-Command",
-                            "Get-CimInstance Win32_Process -Filter \"Name='factorio.exe'\" | "
-                            "ForEach-Object { [string]$_.ProcessId + ' ' + $_.CommandLine }"],
-                           capture_output=True, text=True)
-        return [int(line.split(" ", 1)[0]) for line in r.stdout.splitlines()
-                if line.strip() and w in line.lower()]
-    out = []
-    for p in psutil.process_iter(["name", "cmdline"]):
-        try:
-            if (p.info["name"] or "").lower() == "factorio.exe" and w in " ".join(p.info["cmdline"] or []).lower():
-                out.append(p.pid)
-        except psutil.Error:
-            pass
-    return out
+    """The pids of the servers this tool started from this worktree that still run (tools/own_server.py's note: never
+    picked by a folder's name on a command line, so no other run's server and never the owner's)."""
+    return own_server.pids(server_note(wt))
 
 
 def stop_server(wt):
-    for pid in server_pids(wt):
-        kill_tree(pid)
+    own_server.stop(server_note(wt))
 
 
 def mod_hash(wt):
@@ -1582,6 +1607,8 @@ def start_server(wt, save, ports, log_dir):
     wt = pathlib.Path(wt)
     log = wt / "server" / "data" / "factorio-current.log"
     t0 = time.time()
+    note = server_note(wt)
+    own_server.stop(note, mine=False)  # a leftover of an earlier run of this tool holds the data folder
     # Factorio moves the last log to factorio-previous.log when it starts (the file's time isn't kept
     # up to date while it writes, so the text tells the new log from the old).
     old = log.read_text(errors="replace") if log.exists() else None
@@ -1592,10 +1619,13 @@ def start_server(wt, save, ports, log_dir):
     while time.time() - t0 < 300:
         time.sleep(1)
         # (The script returns at once: factorio.exe is a windowed program, so the script doesn't wait.)
+        own_server.record_children(note, ps.pid)
         try:
             text = log.read_text(errors="replace")
             if text != old:
                 if "Starting RCON interface" in text:
+                    if not server_pids(wt):
+                        print("WARNING: could not tell which factorio.exe this run started: it won't be stopped", flush=True)
                     return ps
                 if "Error" in text and ("Goodbye" in text or "Quitting" in text):
                     raise SystemExit("the server stopped: see %s" % log)
@@ -1706,11 +1736,13 @@ def puppet_surface(wt, port):
 def settings_file(path, mode, hold60="on", extra=()):
     """The client's settings: Belt updates Automatic (-1) or Unlimited (0); Hold the game at 60 UPS; `extra`
     more [graphics] lines (--client-setting key=value, e.g. grass_3d="off"; a bare word is quoted, grass_3d=off ->
-    grass_3d="off"). Exits naming the line when a value would still not load: the client would refuse the whole
+    grass_3d="off"); a 1920x1080 window unless they say otherwise. Exits naming the line when a value would still not load: the client would refuse the whole
     file and start on its defaults (cfg_check.py)."""
     import cfg_check
     try:
-        more = "".join("%s\n" % cfg_check.setting_line(e) for e in extra)
+        keys = {str(e).split("=", 1)[0].strip() for e in extra}
+        window = [e for e in ("window_mode=windowed", 'resolution="1920x1080"') if e.split("=")[0] not in keys]
+        more = "".join("%s\n" % cfg_check.setting_line(e) for e in window + list(extra))
     except ValueError as e:
         raise SystemExit("--client-setting %s" % e)
     path.write_text("[graphics]\n\nbelt_updates=%d\nhold_ups=%s\n%s\n[meta]\n\nbelt_auto=true\n"
@@ -1783,9 +1815,31 @@ def first_bs(path):
         return False
 
 
+def engine_of(wt, client_args) -> str:
+    """The belts' engine a run's client uses, as belt_v2_adapter.gd picks it: the last --belt-engine=v1|v2 given, else
+    the checkout's default (v1 before v2 was there)."""
+    given = [x for x in client_args if x in ("--belt-engine=v1", "--belt-engine=v2")]
+    if given:
+        return given[-1][-2:]
+    try:
+        text = (pathlib.Path(wt) / "client/scripts/world/belt_v2_adapter.gd").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "v1"
+    m = re.search(r"^static var engine_v2 := (true|false)", text, re.M)
+    return "v1" if m and m.group(1) == "false" else "v2"
+
+
+def refuse_v2(wt, client_args, tool: str) -> None:
+    """Belt V2 writes nothing into the draw dump these tools score: they would call every item missing."""
+    if engine_of(wt, client_args) == "v2":
+        print("%s: NOT RUN: it can only see the old belt engine (v1), and these belts run on Belt V2. Use tools/belt_truth.py; "
+              "for the old engine give --client-arg=--belt-engine=v1" % tool, flush=True)
+        raise SystemExit(2)
+
+
 def client_cmd(a, godot, wt, ports, out, prefix, cfg, cam, capture, profile):
     """The windowed client's command line (its profile's arguments after the settings file) and its screenshot times."""
-    args = [godot] + a.godot_arg + ["--path", str(wt / "client"), "--log-file", str((out / ("%sgodot.log" % prefix)).resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
+    args = [godot] + a.godot_arg + ["--path", str(wt / "client"), "--audio-driver", "Dummy", "--log-file", str((out / ("%sgodot.log" % prefix)).resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
             "--settings-file=%s" % cfg] + list(profile["args"])
     if cam:
         args.append("--camera=%s" % cam)
@@ -1823,6 +1877,8 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
             sync_mod(wt)
     cfg = out / ("%ssettings.cfg" % prefix)
     settings_file(cfg, a.settings, a.hold60, a.client_setting)
+    import frame_cap
+    cap = frame_cap.choose("belts", getattr(a, "fps_cap", "auto"), given=a.client_setting)
     stream = out / ("%sstream.jsonl" % prefix)
     truth = out / ("%struth.json" % prefix)
     for f in (stream, truth):
@@ -1866,7 +1922,7 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
                     "--cap", str(a.stand_in_cap), "--near", str(a.stand_in_near)]
         else:
             args, shot_times = client_cmd(a, godot, wt, ports, out, prefix, cfg, cam, capture, profile)
-        client = subprocess.Popen(args, cwd=str(wt), stdout=open(out / ("%sclient.out" % prefix), "w"), stderr=subprocess.STDOUT)
+        client = owner_game.open_window(cap.apply(args), cwd=str(wt), stdout=open(out / ("%sclient.out" % prefix), "w"), stderr=subprocess.STDOUT)
         poller = TickPoller(wt, ports[2], out / ("%spoll.jsonl" % prefix)).start()
         # Joined: the capture's first `bs` line (no RCON: /f3d-status can go silent). A checkout
         # without `bs` (main): the bridge's /f3d-status naming the client.
@@ -1977,7 +2033,11 @@ def live(a, wt, ports, out, shots, prefix, capture, lock):
         for i, f in enumerate(kept):
             shutil.copyfile(f, shots / ("%sview_%d.png" % (prefix, i + 1)))
     info["seconds"] = {"live": round(time.time() - t_start), "lock": round(time.time() - t_locked), "recording": round(t_end - t_rec)}
+    if not stand_in:  # (no client: no frames to judge a run by)
+        info["invalid"] = invalid_why(cap, out / ("%sgodot.log" % prefix), ((info.get("pace") or {}).get("scored") or {}).get("ups"))
     (out / ("%srun.json" % prefix)).write_text(json.dumps(dict(info, at=list(at) if at else None, size=a.size, ticks=int(a.seconds * 60))))
+    if not stand_in:
+        print(prefix + cap.result(log=out / ("%sgodot.log" % prefix), ups=((info.get("pace") or {}).get("scored") or {}).get("ups")), flush=True)
     print("%sdone in %.0f s, %d screenshots" % (prefix, time.time() - t_start, len(kept)), flush=True)
     return at, stream, truth, info
 
@@ -2043,6 +2103,8 @@ def main():
     ap.add_argument("--replay-arg", action="append", default=[], help="more for the replay (belt_bs_replay.gd), e.g. "
                     "--replay-arg=--belt-draw-lead=off; repeatable")
     ap.add_argument("--godot", default="")
+    import frame_cap
+    frame_cap.add_argument(ap, "belts")
     test_profile.add_arguments(ap)
     ap.add_argument("--analyze", action="store_true", help="no live run: --stream and --truth given")
     ap.add_argument("--stream", default="")
@@ -2054,6 +2116,12 @@ def main():
     if a.stop_server:
         print("stopped the kept server" if stop_kept(ports) else "no kept server on these ports")
         return
+    if not a.analyze:
+        import test_telemetry
+        test_telemetry.refuse_if_locked()
+        if not a.stand_in:
+            refuse_v2(a.worktree, a.client_arg, "belt_view_check")
+        owner_game.refuse()
     a.client_port = a.client_port or ports[0] + 3
     a.at = tuple(float(v) for v in a.at.split(",")) if a.at else None
     out = pathlib.Path(a.keep) if a.keep else pathlib.Path(os.environ.get("TEMP", ".")) / ("belt_view_check_%d" % int(time.time()))
@@ -2114,6 +2182,7 @@ def main():
         # understate the game's pace; run["pace"], polled, is the measure.)
         run["recorder"] += ", %d ticks in %d s of wall time (its set-up included)" % (info.get("ticks") or int(a.seconds * 60), rs)
     run["pace"] = info.get("pace")
+    run["invalid"] = info.get("invalid")
     dump = pathlib.Path(a.dump) if a.dump else pathlib.Path(stream).parent / "draw.bin"
     live_rep = None
     if dump.exists() and pathlib.Path(str(dump) + ".apply.jsonl").exists():
@@ -2153,7 +2222,7 @@ def main():
                                                                      rep["seconds"]["total"], out))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(rep, indent=1, default=lambda o: dict(o) if isinstance(o, collections.Counter) else str(o)))
-    sys.exit(0 if rep["pass"] else 1)
+    sys.exit(exit_code(rep))
 
 
 if __name__ == "__main__":

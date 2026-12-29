@@ -7,6 +7,8 @@ extends SceneTree
 ## removed and the same regions forgotten both ways (over the cap), nothing removed under it, one at a time.
 ## Run: godot --headless --audio-driver Dummy --path client --log-file <abs> --script res://tests/dh_join_frame_test.gd
 
+const CacheTidy := preload("res://scripts/world/cache_tidy.gd")
+const ChunkDiskCache := preload("res://scripts/world/chunk_disk_cache.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
@@ -67,6 +69,83 @@ func _rm(base: String) -> void:
 	SafeDelete.remove_tree(ProjectSettings.globalize_path(base))
 
 
+func _put(path: String, bytes: int) -> void:
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
+	var data := PackedByteArray()
+	data.resize(bytes)
+	FileAccess.open(path, FileAccess.WRITE).store_buffer(data)
+
+
+## cache_tidy.gd: all saves under one cap, the oldest first; a folder not changed since isn't read file by file again.
+func _tidies() -> void:
+	var base := ProjectSettings.globalize_path("user://tidy-test")
+	_rm(base)
+	for i in 6:
+		for k in 3:
+			_put(base.path_join("save-%d/s1/r_%d_0.zchk" % [i, k]), 100)
+	_put(base.path_join("save-0/s1/far-icons.bin"), 5000)  # not its files: neither counted nor removed
+	OS.delay_msec(3100)  # (dates are whole seconds: a folder this new is read again)
+	var one := CacheTidy.new(base, ".zchk", 10000)
+	CacheTidy.whole(one)
+	check(one.files == 18 and one.total == 1800 and one.freed == 0 and one.folders_read == 13, "tidy: every folder read once (%d files, %d bytes, %d folders)" % [one.files, one.total, one.folders_read])
+	var two := CacheTidy.new(base, ".zchk", 10000)
+	CacheTidy.whole(two)
+	check(two.files == 18 and two.total == 1800 and two.folders_read == 1, "tidy: nothing changed, no file looked at again (%d folders read)" % two.folders_read)
+	_put(base.path_join("save-4/s1/r_9_0.zchk"), 100)  # the newest
+	var three := CacheTidy.new(base, ".zchk", 10000)
+	CacheTidy.whole(three)
+	check(three.files == 19 and three.folders_read == 2, "tidy: only the changed folder read (%d)" % three.folders_read)
+	var four := CacheTidy.new(base, ".zchk", 100)
+	four.start()
+	var guard := Time.get_ticks_msec() + 20000
+	while not four.poll() and Time.get_ticks_msec() < guard:
+		OS.delay_msec(2)
+	check(four.finished and four.freed == 1800 and four.removed.size() == 18, "tidy: over the cap the oldest go, whatever save they are of (%d)" % four.removed.size())
+	check(FileAccess.file_exists(base.path_join("save-4/s1/r_9_0.zchk")) and FileAccess.file_exists(base.path_join("save-0/s1/far-icons.bin")), "tidy: the newest and other files stay")
+	var five := CacheTidy.new(base, ".zchk", 100)
+	CacheTidy.whole(five)
+	check(five.files == 1 and five.total == 100, "tidy: the index knows what was removed (%d files)" % five.files)
+	FileAccess.open(base.path_join(CacheTidy.INDEX), FileAccess.WRITE).store_string("no index at all")
+	var six := CacheTidy.new(base, ".zchk", 100)
+	CacheTidy.whole(six)
+	check(six.files == 1 and six.finished, "tidy: a damaged index only costs a full look")
+	_rm(base)
+
+
+## chunk_disk_cache.gd: writing and closing never tidy; a session does it once, in the background.
+func _chunk_cache_tidies() -> void:
+	var base := "user://chunk-tidy-test"
+	_rm(base)
+	var abs := ProjectSettings.globalize_path(base)
+	for i in 5:
+		_put(abs.path_join("old-%d/s1/r_0_0.zchk" % i), 4000)
+	var c := ChunkDiskCache.new()
+	c.max_bytes = 10000
+	c.configure("now", 1, 5, base)
+	var tiles := PackedInt32Array()
+	tiles.resize(1024)
+	c.put_chunk(0, 0, 1, 0, tiles, PackedInt32Array(), PackedInt32Array(), "")
+	check(c.flush_sync() == 1 and _old_ones(abs) == 5, "the chunks' last saves remove and look at nothing else (%d)" % _old_ones(abs))
+	c.poll(ChunkDiskCache.FLUSH_INTERVAL + 1.0)
+	check(c._tidy != null, "the session's tidying starts after the first seconds")
+	var guard := Time.get_ticks_msec() + 20000
+	while c._tidy != null and Time.get_ticks_msec() < guard:
+		c.poll(0.0)
+		OS.delay_msec(2)
+	check(_old_ones(abs) == 2, "and brings the saves under the cap together (%d old ones left)" % _old_ones(abs))
+	c.poll(ChunkDiskCache.FLUSH_INTERVAL + 1.0)
+	check(c._tidy == null, "once a session, while little is written")
+	c.clear_disk()
+	_rm(base)
+
+
+func _old_ones(abs: String) -> int:
+	var n := 0
+	for i in 5:
+		n += int(FileAccess.file_exists(abs.path_join("old-%d/s1/r_0_0.zchk" % i)))
+	return n
+
+
 func _run() -> void:
 	var a := _make("sync")
 	var b := _make("async")
@@ -104,5 +183,7 @@ func _run() -> void:
 	check(start_us * 4 < sync_us or start_us < 2000, "starting the prune costs the main thread far less than doing it")
 	_rm(a["base"])
 	_rm(b["base"])
+	_tidies()
+	_chunk_cache_tidies()
 	print("dh_join_frame_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
 	quit(1 if fails > 0 else 0)

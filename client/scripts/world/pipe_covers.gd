@@ -24,6 +24,7 @@ const RenderReads := preload("res://scripts/world/render_reads.gd")
 const PipeInsides := preload("res://scripts/world/pipe_insides.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const MirroredModels := preload("res://scripts/world/mirrored_models.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
 static var _wa_native: Object = null
@@ -88,6 +89,15 @@ static func ports(fb: Variant, type: String, fa: int) -> Array:
 	return out
 
 
+## `ports` of a flipped building (extra.mi): across the way it faces.
+static func mirrored(list: Array) -> Array:
+	var out: Array = []
+	for p: Array in list:
+		var at: Vector2 = p[0]
+		out.append([Vector2(-at.x, at.y), posmod(16 - int(p[1]), 16), p[2]])
+	return out
+
+
 ## A pipe-to-ground's single open surface connection (at its own tile, facing its dir).
 static func ports_for_underground() -> Array:
 	return [[Vector2.ZERO, 0, 0]]
@@ -107,8 +117,12 @@ static func _pack_cover_model(id: String) -> String:
 ## `pipe-cover` in the entity's own drawing pack, otherwise follows the active pipe pack (`choices["pipe"]`
 ## or top-priority active pack with covers) so machines match the active pipe kit (`--pipe-covers=own`
 ## restores preferring the entity's own pack ending first).
-static func model_for(pack: Dictionary) -> String:
+static func model_for(pack: Dictionary, proto_name := "") -> String:
 	if not enabled or pack.is_empty() or ModelPacks.is_sprite_pack(pack):
+		return ""
+	# pack.json "no_pipe_covers": the game draws none on these (their fluid box has no `pipe_covers`, which
+	# the runtime API doesn't tell) and the pack's model closes its own ends.
+	if ((pack.get("info", {}) as Dictionary).get("no_pipe_covers", []) as Array).has(proto_name.to_lower()):
 		return ""
 	var own_id := str(pack.get("id", ""))
 	if own_id != "" and ModelPacks.find_in(own_id, MODEL) != "":
@@ -477,11 +491,7 @@ static func _procedural_cap(ref_mesh: Mesh = null) -> ArrayMesh:
 	if ref_mesh != null and ref_mesh.get_surface_count() > 0:
 		mat = ref_mesh.surface_get_material(0)
 	if mat == null:
-		var sm := StandardMaterial3D.new()
-		sm.albedo_color = Color(0.45, 0.47, 0.49)
-		sm.metallic = 0.5
-		sm.roughness = 0.5
-		mat = sm
+		mat = preload("res://scripts/world/plain_lit.gd").make(Color(0.45, 0.47, 0.49), 0.5, 0.5)
 	out.surface_set_material(0, mat)
 	out.set_meta(ModelLods.ARRAYS_META, [arrays])
 	return out
@@ -647,8 +657,8 @@ static func cover(name: String, mesh_of: Callable) -> Array:
 
 ## Whether the cover model for `pack` (and its straight, when extracted from an ending) is loaded.
 ## `ready_of`: Callable(name: String) -> bool (ModelLibrary.ready).
-static func cover_ready(pack: Dictionary, ready_of: Callable) -> bool:
-	var name := model_for(pack)
+static func cover_ready(pack: Dictionary, ready_of: Callable, proto_name := "") -> bool:
+	var name := model_for(pack, proto_name)
 	if name == "":
 		return true
 	if not bool(ready_of.call(name)):
@@ -663,7 +673,8 @@ static func cover_ready(pack: Dictionary, ready_of: Callable) -> bool:
 ## `covers`: open-port bitmask, or `-1` to cap every active port (respecting `extra.pc` on `pipe-to-ground`).
 ## `pack`: drawing pack (ModelLibrary.drawing_pack); `mesh_of`: Callable(name: String) -> Mesh (ModelLibrary.mesh_for).
 static func ghost_cap_pieces(proto_type: String, fb: Variant, extra: Dictionary, dir: int, pos: Vector2,
-		pack: Dictionary, mesh_of: Callable, covers := -1, flip := Basis.IDENTITY, y := 0.0) -> Array:
+		pack: Dictionary, mesh_of: Callable, covers := -1, flip := Basis.IDENTITY, y := 0.0,
+		proto_name := "") -> Array:
 	if not enabled:
 		return []
 	var port_list: Array = []
@@ -686,7 +697,9 @@ static func ghost_cap_pieces(proto_type: String, fb: Variant, extra: Dictionary,
 				mask |= 1 << int(p[2])
 		if mask == 0:
 			return []
-	var name := model_for(pack)
+		if MirroredModels.enabled and extra.has(MirroredModels.KEY):
+			port_list = mirrored(port_list)
+	var name := model_for(pack, proto_name)
 	if name == "":
 		return []
 	var made := cover(name, mesh_of)

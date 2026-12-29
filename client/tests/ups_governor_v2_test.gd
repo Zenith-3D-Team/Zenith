@@ -5,7 +5,11 @@ extends SceneTree
 ##   3. Faster & deeper response below `FAR_BELOW` (`BUDGET_FLOOR_V2 = 30`, `PAUSE_DOWN_FAR_V2 = 1.5s`).
 ##   4. `NO_GAIN` (25s wait) unwinds distance/view/fps/map while keeping `rate` and budget holds active while UPS < LOW.
 ##   5. Smooth post-`loading` budget when `ups > 0.0 and ups < BUDGET_TIGHT`.
+##   7. The belts' distances never under what is on screen and 20 tiles more (--governor-belt-floor), however slow the game.
 ##   6. The bridge governor: the `ups` report, the stand-down while `wb` holds `gv`, the give-back, `status()`.
+##
+##   8. Quick recovery (--governor-recover=fast, the default): tonight's sequence replayed, a lasting overload, a
+##      sawtooth, short dips, a load burst, a save's standstill, slowness that isn't the client's.
 ##
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/ups_governor_v2_test.gd
 
@@ -27,6 +31,7 @@ func _new_gov(v2: bool) -> Node:
 	var g: Node = UpsGovernor.new()
 	root.add_child(g)
 	g.set_process(false)
+	g.recover_fast = false  # (the tests above the quick ones are --governor-recover=old)
 	g.governor_v2 = v2
 	return g
 
@@ -84,6 +89,53 @@ func _test_near_ladder() -> void:
 	g.governor_v2 = false
 	check(g.steps == UpsGovernor.STEPS, "v1: governor_v2=false + belts_last=false matches STEPS")
 	g.free()
+
+
+## The steps go all the way down; the belts ahead of a running character are still asked for in time.
+func _test_belt_floor() -> void:
+	const RUN := 8.9  # tiles a second
+	const NEEDED_S := 2.0  # what the bridge may take to send a belt that came into its square
+	var g := _new_gov(true)
+	check(g.belt_floor_on, "floor: on by default")
+	check(not g.set_view_reach(29.4) and g.belt_floor == 56.0, "floor: nothing held yet, 29.4 tiles on screen and 20 more, in eights: 56 (%s)" % g.belt_floor)
+	var seen: Array = []
+	for i in g.steps.size() + 3:
+		var was: int = g.level
+		if g._next_down() < 0:
+			break
+		g._step(1)
+		seen.append([g.level - was, g.last_line])
+	var near: float = g.limit("near", 320.0)
+	var far: float = g.limit("far", 320.0)
+	check(near == 56.0 and far == 56.0, "floor: at the last step the belts keep 56 tiles (%s / %s)" % [near, far])
+	check((minf(near, far) - 29.4) / RUN >= NEEDED_S, "floor: a belt is asked for %.1f s before a running character sees it" % ((minf(near, far) - 29.4) / RUN))
+	check(g.limit("view", 10.0) == 5.0 and g.limit("fps", 0.0) == 45.0 and g.limit("entity", 320.0) == 64.0, "floor: everything else goes down as before")
+	var empty := seen.filter(func(e: Array) -> bool: return str(e[1]).contains("no setting changed"))
+	check(empty.is_empty(), "floor: no step that changes nothing is taken (%s)" % [empty])
+	check(g.status().contains("moving belt distance 56"), "floor: status says what is held: %s" % g.status())
+	check(g.limit("near", 40.0) == 40.0, "floor: a shorter distance of the player's own stays")
+	# The view grows and shrinks: the floor follows, not for every tile, and never past the shipped distance.
+	check(not g.set_view_reach(33.0) and g.belt_floor == 56.0, "floor: a few tiles more on screen change nothing")
+	check(g.set_view_reach(100.0) and g.limit("near", 320.0) == 96.0 + 24.0, "floor: zoomed out it follows (%s)" % g.limit("near", 320.0))
+	check(not g.set_view_reach(92.0), "floor: a little less on screen: not taken back yet")
+	check(g.set_view_reach(1200.0) and g.limit("near", 640.0) == 320.0, "floor: zoomed far out it stops at 320 (%s)" % g.limit("near", 640.0))
+	check(g.set_view_reach(0.0) and g.limit("near", 320.0) == 48.0, "floor: no view, no floor (%s)" % g.limit("near", 320.0))
+	g.free()
+	var old := _new_gov(true)
+	old.belt_floor_on = false
+	check(not old.set_view_reach(29.4) and old.belt_floor == 0.0, "floor off: none")
+	for i in old.steps.size():
+		old._step(1)
+	check(old.limit("near", 320.0) == 48.0 and old.limit("far", 320.0) == 32.0, "floor off: down to 48 and 32, as before (%s / %s)" % [old.limit("near", 320.0), old.limit("far", 320.0)])
+	old.free()
+	var least := _new_gov(true)
+	least.belt_floor_least = 96.0  # (--governor-belt-floor=96)
+	least.set_view_reach(29.4)
+	for i in least.steps.size():
+		least._step(1)
+	check(least.limit("near", 320.0) == 96.0 and least.limit("far", 320.0) == 96.0, "floor as a number: at least so many tiles (%s / %s)" % [least.limit("near", 320.0), least.limit("far", 320.0)])
+	check(least.set_view_reach(100.0) and least.limit("near", 320.0) == 120.0, "floor as a number: more on screen, more than that (%s)" % least.limit("near", 320.0))
+	least.free()
 
 
 func _test_hitch_tolerance() -> void:
@@ -302,6 +354,47 @@ func _test_bridge_report() -> void:
 	_govern(g, tick, 3.0, 60.0)
 	check(_reports().is_empty(), "report: none with --bridge-governor=off")
 	g.free()
+	B.capture = null
+	B.world_ready = was_ready
+
+
+## The log's line for each step, in the form tools/bench/governor_log.py reads: none at a held 60 UPS.
+func _test_log_lines() -> void:
+	var form := RegEx.create_from_string("^\\[governor\\] [\\d.]+ s: (server )?step \\d+ -> \\d+ of \\d+ \\(.+\\): .+$")
+	var was_ready: bool = B.world_ready
+	B.world_ready = false
+	_clear_gv()
+	var g := _new_gov(true)
+	g.bridge_governor = false
+	var tick := [1000.0]
+	_govern(g, tick, 60.0, 60.0)
+	check(g.last_line == "", "log: no line while the game holds 60 UPS (%s)" % g.last_line)
+	while g.level == 0 and g._clock < 80.0:
+		_govern(g, tick, 0.1, 50.0)
+	var line: String = g.last_line
+	check(form.search(line) != null and " s: step 0 -> 1 of " in line and "updates slowed to level 0 -> 1" in line and "UPS for" in line,
+		"log: a step down with its knob and why (%s)" % line)
+	_govern(g, tick, 120.0, 60.0)
+	line = g.last_line
+	check(form.search(line) != null and "step 1 -> 0 of " in line and "level 1 -> 0" in line and "back at 60" in line, "log: a step up (%s)" % line)
+
+	# the bridge's own steps, looked at once a second
+	B.world_ready = true
+	B.capture = []
+	g.bridge_governor = true
+	g.last_line = ""
+	_govern_gv(g, tick, 3.0, 60.0, [0, 16, 0, 0, 0, 0])
+	check(g.last_line == "", "log: no line while the server holds nothing back (%s)" % g.last_line)
+	_govern_gv(g, tick, 3.0, 60.0, [4, 16, 3, 128, 0, 0])
+	line = g.last_line
+	check(form.search(line) != null and "server step 0 -> 4 of 16" in line and "entity distance no limit -> 128" in line, "log: the server's step (%s)" % line)
+	g.last_line = ""
+	_govern_gv(g, tick, 5.0, 60.0, [4, 16, 3, 128, 0, 0])
+	check(g.last_line == "", "log: one line a change, not one a second (%s)" % g.last_line)
+	_govern_gv(g, tick, 2.0, 60.0, [3, 16, 3, 0, 0, 0])
+	check("server step 4 -> 3 of 16 (entity distance 128 -> no limit)" in g.last_line, "log: the server's step back (%s)" % g.last_line)
+	g.free()
+	_clear_gv()
 	B.capture = null
 	B.world_ready = was_ready
 
@@ -578,6 +671,356 @@ func _test_call_pace() -> void:
 	gs_off.free()
 
 
+# --- quick recovery (--governor-recover=fast) ---
+
+## Tonight's run on the owner's PC (art-src/alt/runs/belt-steel-0140, ups.jsonl's 10 s readings, seconds since
+## joining): [end, UPS] of the readings under 59.5, the rest 60. A lone one is a 3 s dip to the depth that gives
+## that 10 s mean (57.2 -> 51, as the governor's log read it); neighbours are one dip at their readings.
+const TONIGHT := [[415.1, 59.41], [445.2, 56.2], [455.3, 56.97], [465.3, 55.53], [626.1, 57.21], [706.7, 57.31],
+	[736.8, 57.64], [1229.2, 57.22], [1440.1, 57.41], [1470.2, 59.13], [1480.4, 59.28]]
+const TONIGHT_END := 1680.0
+
+
+func _tonight_ups(t: float) -> float:
+	for d: Array in TONIGHT:
+		if t > float(d[0]) - 10.0 and t <= float(d[0]):
+			if float(d[0]) > 440.0 and float(d[0]) < 470.0:
+				return float(d[1])
+			return 60.0 - (60.0 - float(d[1])) * 10.0 / 3.0 if t > float(d[0]) - 3.0 else 60.0
+	return 60.0
+
+
+func _fast_gov() -> Node:
+	var g := _new_gov(true)
+	g.recover_fast = true
+	g.bridge_governor = false
+	return g
+
+
+## Runs `secs` s in 0.1 s frames, the UPS from ups(t, g). Returns {at: level -> seconds, max, last_held: the time
+## the last step was held, changes, belts: seconds a belt distance was held}.
+func _run(g: Node, secs: float, ups: Callable) -> Dictionary:
+	var tick := 1000.0
+	var out := {"at": {}, "max": 0, "last_held": 0.0, "changes": [], "belts": 0.0, "rate": 0}
+	var was := 0
+	for i in int(roundf(secs / 0.1)):
+		var t := i * 0.1
+		tick += float(ups.call(t, g)) * 0.1
+		g.feed(int(tick), 0.1)
+		var lv: int = g.level
+		out["rate"] = maxi(int(out["rate"]), int(g.limit("rate", 0.0)))
+		out["at"][lv] = float(out["at"].get(lv, 0.0)) + 0.1
+		out["max"] = maxi(int(out["max"]), lv)
+		if lv > 0:
+			out["last_held"] = t
+		if lv != was:
+			out["changes"].append([snappedf(t, 0.1), lv])
+			was = lv
+		if g.limit("near", 320.0) < 320.0 or g.limit("far", 320.0) < 320.0:
+			out["belts"] += 0.1
+	return out
+
+
+func _seconds_at(r: Dictionary) -> String:
+	var keys: Array = r["at"].keys()
+	keys.sort()
+	var bits: Array = []
+	for k in keys:
+		bits.append("%d: %d s" % [k, roundi(float(r["at"][k]))])
+	return ", ".join(bits)
+
+
+func _test_fast_order() -> void:
+	var g := _fast_gov()
+	var names: Array = g.steps.map(func(s: Array) -> String: return str(s[0]))
+	check(g.steps.size() == UpsGovernor.STEPS_V2.size(), "fast: the same steps, %d" % g.steps.size())
+	var first_near := names.find("near")
+	check(first_near > names.rfind("view") and first_near > names.rfind("entity") and first_near > names.find("fps"),
+		"fast: the belts' distances after the other distances, the minimap and the frame limit (%s)" % str(names))
+	check(g.steps[-2] == ["rate", 2] and g.steps[-1] == ["rate", 3], "fast: rate levels 2 and 3 last of all, so first back (%s)" % str(g.steps.slice(-3)))
+	g.recover_fast = false
+	check(g.steps == UpsGovernor.order(true, true), "fast off: the order as before")
+	g.free()
+
+
+func _test_fast_tonight() -> void:
+	for fast in [false, true]:
+		var g := _fast_gov() if fast else _new_gov(true)
+		g.bridge_governor = false
+		var r := _run(g, TONIGHT_END, func(t: float, _g: Node) -> float: return _tonight_ups(t))
+		print("tonight, %s: seconds at each step: %s; most %d; belts held %.0f s; last held at %.0f s; at the end %d" % [
+			"fast" if fast else "old", _seconds_at(r), r["max"], r["belts"], r["last_held"], g.level])
+		print("  changes: ", str(r["changes"]))
+		if fast:
+			check(int(r["rate"]) < 2, "tonight: rate level 2 never reached (%d)" % r["rate"])
+			check(int(r["max"]) <= 2 and float(r["belts"]) == 0.0, "tonight: at most 2 cheap steps, no belt step (%d, %s)" % [r["max"], str(r["changes"])])
+			check(float(r["last_held"]) <= 500.0 and g.level == 0, "tonight: full again within 30 s of the last real dip (%.0f s)" % r["last_held"])
+		else:
+			check(int(r["max"]) >= 5 and float(r["belts"]) > 0.0 and float(r["last_held"]) > 500.0,
+				"tonight, old: the replay shows the fault (most %d, belts %.0f s, last held %.0f s)" % [r["max"], r["belts"], r["last_held"]])
+		g.free()
+
+
+func _test_fast_short_dips() -> void:
+	for dip in [[1.0, 30.0], [4.5, 50.0], [4.5, 46.0], [4.5, 30.0], [9.0, 30.0]]:
+		var g := _fast_gov()
+		var d: float = dip[0]
+		var u: float = dip[1]
+		var r := _run(g, 80.0, func(t: float, _g: Node) -> float: return u if t > 20.0 and t <= 20.0 + d else 60.0)
+		var deep := u < 45.0 and d >= 5.0
+		check(int(r["max"]) <= (2 if deep else 0) and float(r["belts"]) == 0.0 and g.level == 0,
+			"fast: a %.0f s dip to %.1f costs little and comes back (most %d, %s)" % [d, u, r["max"], str(r["changes"])])
+		g.free()
+	# and a deep 30 s one is all given back within 30 s of its end
+	var h := _fast_gov()
+	var rh := _run(h, 100.0, func(t: float, gov: Node) -> float: return _model_ups(gov, 25.0) if t > 20.0 and t <= 50.0 else 60.0)
+	print("30 s dip to 40 UPS: ", str(rh["changes"]))
+	check(int(rh["max"]) <= 2 and h.level == 0 and float(rh["last_held"]) <= 80.0 and float(rh["belts"]) == 0.0,
+		"fast: a 30 s deep dip takes at most 2 steps, all back within 30 s (%d, %s)" % [rh["max"], str(rh["changes"])])
+	h.free()
+
+
+## A dip of 30 s the mild rule used to sit out: update level 1 after about 8 s, one more cheap step about 8 s later,
+## never a belt step, all back within about 10 s of the end. Steady and noisy.
+func _test_fast_quick() -> void:
+	for seed_n in [0, 1, 2, 3]:
+		var g := _fast_gov()
+		var n := _noise(seed_n, 7.0 if seed_n > 0 else 0.0)
+		var r := _belt_stretch(g, 90.0, func(t: float, _gov: Node) -> float: return 51.0 + n.call(t) if t > 20.0 and t <= 50.0 else 60.0)
+		var c: Array = r["changes"]
+		print("quick, seed ", seed_n, ": ", str(c))
+		var first := float(c[0][0]) - 20.0 if c.size() > 0 else -1.0
+		check(int(r["max"]) >= 1 and int(r["max"]) <= 2 and first >= 6.0 and first <= 11.0 and float(r["stretch"]) == 0.0 and int(r["rate"]) < 2
+				and g.level == 0 and float(r["last_held"]) <= 62.0,
+			"quick, seed %d: one or two cheap steps, the first after about 8 s, back within about 10 s (%d, first %.1f, last held %.1f)" % [seed_n, r["max"], first, r["last_held"]])
+		g.free()
+
+
+## Takes step `i`'s knob for one that the game is slowed by: does a level 1 that buys nothing get given back?
+func _test_fast_quick_useless() -> void:
+	var g := _fast_gov()
+	var r := _belt_stretch(g, 90.0, func(t: float, _gov: Node) -> float: return 51.0 if t > 20.0 and t <= 50.0 else 60.0)
+	print("quick, nothing helps: ", str(r["changes"]), " held at 45 s: ", g.level)
+	check(int(r["max"]) <= 1 and g.level == 0, "quick, nothing helps: never more than one step held (%d, %s)" % [r["max"], str(r["changes"])])
+	g.free()
+
+
+## A game whose tick takes `base` ms, less what each held step saves: the UPS follows the steps.
+const SAVES := {"rate": 0.8, "map": 0.5, "entity": 1.2, "view": 0.6, "fps": 0.6, "near": 1.5, "far": 1.5}
+
+
+func _model_ups(g: Node, base: float) -> float:
+	var ms := base
+	for i in g.steps.size():
+		if g._active[i]:
+			ms -= float(SAVES.get(g.steps[i][0], 0.0))
+	return minf(60.0, 1000.0 / ms)
+
+
+func _test_fast_overload() -> void:
+	var g := _fast_gov()
+	var sum := [0.0, 0]
+	var r := _run(g, 900.0, func(t: float, gov: Node) -> float:
+		var u := _model_ups(gov, 23.0)
+		if t > 600.0:
+			sum[0] += u
+			sum[1] += 1
+		return u)
+	var late: Array = r["changes"].filter(func(c: Array) -> bool: return float(c[0]) > 600.0)
+	var mean: float = sum[0] / float(sum[1])
+	print("lasting overload: held ", g.level, " steps, mean UPS from 600 s ", snappedf(mean, 0.1), ", changes after 600 s ", late)
+	check(g.level > 0 and mean >= 57.5, "model overload: held at 60 (%.1f UPS, %d steps)" % [mean, g.level])
+	check(late.size() <= 6, "overload: steady, no swinging (%d changes in 300 s: %s)" % [late.size(), str(late)])
+	# the overload ends: full again, at the latest one wait later
+	var tail := _run(g, 250.0, func(_t: float, _gov: Node) -> float: return 60.0)
+	check(g.level == 0, "overload over: all given back (%d, %s)" % [g.level, str(tail["changes"])])
+	g.free()
+
+
+## One UPS offset a second, the same every run: -spread .. +spread.
+func _noise(seed_n: int, spread: float) -> Callable:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_n
+	var values: Array = []
+	for i in 2000:
+		values.append(rng.randf_range(-spread, spread))
+	return func(t: float) -> float: return values[int(t)]
+
+
+## The longest one stretch a belt step was held.
+func _belt_stretch(g: Node, secs: float, ups: Callable) -> Dictionary:
+	var now := [0.0, 0.0]  # this stretch, the longest
+	var r := _run(g, secs, func(t: float, gov: Node) -> float:
+		var on := false
+		for i in gov.steps.size():
+			on = on or (gov._active[i] and gov._belt_step(i))
+		now[0] = float(now[0]) + 0.1 if on else 0.0
+		now[1] = maxf(now[1], now[0])
+		return ups.call(t, gov))
+	r["stretch"] = now[1]
+	return r
+
+
+func _test_fast_judge() -> void:
+	check(UpsGovernor.judge(2.0, 0.2) == 1 and UpsGovernor.judge(0.2, 0.2) == -1 and UpsGovernor.judge(-0.5, 0.0) == -1,
+		"judge: a clear gain is bought, a clear none is nothing")
+	check(UpsGovernor.judge(1.5, 2.0) == 0 and UpsGovernor.judge(0.0, 2.0) == 0 and UpsGovernor.judge(-6.0, 0.1) == 0,
+		"judge: inside the scatter, or a load that grew, is undecided")
+	check(UpsGovernor.judge(-1.0, 0.8) == -1 and UpsGovernor.judge(5.0, 2.0) == 1, "judge: clear enough despite scatter")
+
+
+## A noisy PC and slowness that no step changes: cheap steps may stay (undecided), a belt step never does.
+func _test_fast_noise_no_gain() -> void:
+	for seed_n in [1, 2, 3]:
+		var g := _fast_gov()
+		var n := _noise(seed_n, 6.0)
+		var r := _belt_stretch(g, 900.0, func(t: float, _gov: Node) -> float: return 60.0 if t < 20.0 else 42.0 + n.call(t))
+		check(float(r["stretch"]) <= 9.0, "noise, nothing helps, seed %d: a belt step never stays (%.1f s at the longest, most %d)" % [seed_n, r["stretch"], r["max"]])
+		g.free()
+
+
+## A noisy PC that steps do help: still brought up to speed.
+func _test_fast_noise_gain() -> void:
+	for seed_n in [1, 2, 3]:
+		var g := _fast_gov()
+		var n := _noise(seed_n, 4.0)
+		var sum := [0.0, 0]
+		var r := _run(g, 900.0, func(t: float, gov: Node) -> float:
+			var u := _model_ups(gov, 21.0)
+			if t > 500.0:
+				sum[0] += u
+				sum[1] += 1
+			return u + n.call(t))
+		var mean: float = sum[0] / float(sum[1])
+		print("noisy slow PC, seed ", seed_n, ": held ", g.level, ", most ", r["max"], ", mean UPS without the noise from 500 s ", snappedf(mean, 0.1), ", changes ", r["changes"].size())
+		check(mean >= 56.0 and g.level > 0, "noise, steps help, seed %d: held near 60 (%.1f UPS, %d steps)" % [seed_n, mean, g.level])
+		g.free()
+
+
+## Tonight's shape in the model: three dips of 10 to 30 s within two minutes, the load a steady share while on.
+func _test_fast_three_dips() -> void:
+	var g := _fast_gov()
+	var r := _run(g, 180.0, func(t: float, gov: Node) -> float:
+		var on := (t > 20.0 and t <= 50.0) or (t > 70.0 and t <= 80.0) or (t > 100.0 and t <= 120.0)
+		return _model_ups(gov, 19.0) if on else 60.0)
+	print("three dips: ", str(r["changes"]))
+	check(int(r["max"]) <= 2 and g.level == 0 and float(r["last_held"]) <= 150.0, "three dips: at most 2 steps, full within 30 s of the last (%d, %s)" % [r["max"], str(r["changes"])])
+	g.free()
+
+
+## One 30 s dip to about 40 UPS on a noisy PC, where the steps do help.
+func _test_fast_noisy_dip() -> void:
+	for seed_n in [1, 2, 3]:
+		var g := _fast_gov()
+		var n := _noise(seed_n, 4.0)
+		var r := _run(g, 120.0, func(t: float, gov: Node) -> float:
+			return (_model_ups(gov, 21.0) if t > 20.0 and t <= 50.0 else 60.0) + n.call(t))
+		check(int(r["max"]) <= 2 and g.level == 0 and float(r["last_held"]) <= 80.0, "noisy 30 s dip, seed %d: at most 2 steps, full within 30 s (%d, last held %.1f)" % [seed_n, r["max"], r["last_held"]])
+		g.free()
+
+
+## A slow PC a little under speed (55 UPS), which the mild rule must still hold at 60.
+func _test_fast_overload_mild() -> void:
+	var g := _fast_gov()
+	var sum := [0.0, 0]
+	var r := _run(g, 600.0, func(t: float, gov: Node) -> float:
+		var u := _model_ups(gov, 18.2)
+		if t > 400.0:
+			sum[0] += u
+			sum[1] += 1
+		return u)
+	var mean: float = sum[0] / float(sum[1])
+	var late: Array = r["changes"].filter(func(c: Array) -> bool: return float(c[0]) > 400.0)
+	print("mild overload: held ", g.level, " steps, mean UPS from 400 s ", snappedf(mean, 0.1), ", changes ", r["changes"])
+	check(g.level > 0 and mean >= 57.5 and float(r["belts"]) == 0.0, "model mild overload: held at 60 without the belts (%.1f UPS, %d)" % [mean, g.level])
+	check(late.size() <= 6, "mild overload: steady (%s)" % str(late))
+	g.free()
+
+
+func _test_fast_not_ours() -> void:
+	# Another program or Factorio itself: no step buys anything.
+	var g := _fast_gov()
+	var r := _run(g, 400.0, func(t: float, _g: Node) -> float: return 40.0 if t > 20.0 else 60.0)
+	check(int(r["max"]) <= 1, "not ours: never more than the one step on trial (%d)" % r["max"])
+	check(int(r["rate"]) < 2, "not ours: rate levels 2 and 3 never tried (%d)" % r["rate"])
+	# Two walks down the ladder in 400 s (300 s apart, then 600, then 1200), 6 belt steps of 5 s in each; in the
+	# game the belt floor keeps even those off the screen.
+	check(float(r["belts"]) <= 65.0, "not ours: the belts only tried, briefly (%.0f s of 380)" % r["belts"])
+	g.free()
+
+
+func _test_fast_sawtooth() -> void:
+	var g := _fast_gov()
+	var r := _run(g, 600.0, func(t: float, _g: Node) -> float: return 48.0 if t > 20.0 and fmod(t, 30.0) < 6.0 else 60.0)
+	check(int(r["max"]) <= 2 and float(r["belts"]) == 0.0, "sawtooth: 6 s dips every 30 s cost at most 2 (%d, %s)" % [r["max"], str(r["changes"].slice(0, 8))])
+	g.free()
+
+
+func _test_fast_load_and_save() -> void:
+	var g := _fast_gov()
+	var now := [0.0]
+	g.loading_probe = func() -> bool: return now[0] > 30.0 and now[0] < 50.0
+	var r := _run(g, 90.0, func(t: float, _g: Node) -> float:
+		now[0] = t
+		return 30.0 if t > 30.0 and t < 53.0 else 60.0)
+	check(int(r["max"]) == 0, "a load burst costs nothing (%d, %s)" % [r["max"], str(r["changes"])])
+	g.loading_probe = Callable()
+	var r2 := _run(g, 90.0, func(t: float, _g: Node) -> float: return 0.0 if t > 30.0 and t < 36.0 else 60.0)
+	check(int(r2["max"]) == 0, "a save's standstill costs nothing (%d, %s)" % [r2["max"], str(r2["changes"])])
+	g.free()
+
+
+## Plays a game's ticks as they come to frames of 1/110 s. `stops`: [second, seconds lost there]. Returns the lowest work
+## budget, the seconds under the default one, the steps held at most and the seconds with a reading under 57 UPS, all from 15 s on.
+func _play(g: Node, secs: float, stops: Array, ups := 60.0) -> Dictionary:
+	var t := 0.0
+	var due := 0.0
+	var tick := 1000
+	var at := 0
+	var out := {"low": 9999, "under": 0.0, "steps": 0, "cuts": 0, "slow": 0.0}
+	while t < secs:
+		t += 1.0 / 110.0
+		while due <= t:
+			tick += 1
+			due += 1.0 / ups
+			if at < stops.size() and due >= float(stops[at][0]):
+				due += float(stops[at][1])
+				at += 1
+		g.feed(tick, 1.0 / 110.0)
+		if t > 15.0:
+			out["low"] = mini(int(out["low"]), int(g.budget))
+			out["under"] = float(out["under"]) + (1.0 / 110.0 if int(g.budget) < UpsGovernor.BUDGET_DEFAULT else 0.0)
+			out["steps"] = maxi(int(out["steps"]), int(g.level))
+			out["slow"] = float(out["slow"]) + (1.0 / 110.0 if g.ups > 0.0 and g.ups < 57.0 else 0.0)
+	out["cuts"] = g.fast_cuts
+	return out
+
+
+## An autosave (0.42 s on the owner's save, as recorded) isn't slowness: the bridge's work budget stays.
+func _test_short_pause() -> void:
+	for length: float in [0.25, 0.42, 0.7]:
+		var g := _fast_gov()
+		var r := _play(g, 60.0, [[30.0, length]])
+		check(int(r["low"]) == UpsGovernor.BUDGET_DEFAULT and int(r["cuts"]) == 0 and int(r["steps"]) == 0,
+			"a save of %.2f s leaves the work budget alone (%s)" % [length, str(r)])
+		# (gov.lua steps every client down once a report is under 57 for 2 s.)
+		check(float(r["slow"]) <= length, "a save of %.2f s isn't reported to the bridge as slowness (%s)" % [length, str(r)])
+		g.free()
+	var off := _fast_gov()
+	off.short_pause = false
+	var was := _play(off, 60.0, [[30.0, 0.42]])
+	check(int(was["low"]) <= 100 and float(was["under"]) > 8.0 and float(was["slow"]) > 2.0, "--governor-short-pause=off: a save cuts it, as before (%s)" % str(was))
+	off.free()
+	var again := _fast_gov()
+	var twice := _play(again, 60.0, [[30.0, 0.42], [36.0, 0.42]])
+	check(int(twice["low"]) < UpsGovernor.BUDGET_DEFAULT, "a second stop soon after counts (%s)" % str(twice))
+	again.free()
+	var slow := _fast_gov()
+	var r50 := _play(slow, 40.0, [], 50.0)
+	check(int(r50["low"]) <= 60 and float(r50["under"]) > 20.0, "a slow game is still held back (%s)" % str(r50))
+	slow.free()
+
+
 func _initialize() -> void:
 	B = root.get_node("Bridge")
 	UpsGovernor = load("res://scripts/world/ups_governor.gd")
@@ -590,16 +1033,38 @@ func _initialize() -> void:
 	Settings.set_value("graphics", "view_radius", 10)
 	Settings.set_value("graphics", "fps_cap", 0)
 
-	_test_near_ladder()
-	_test_hitch_tolerance()
-	_test_severe_ups_loss()
-	_test_no_gain_keeps_rate_and_budget()
-	_test_smooth_post_load_budget()
-	_test_bridge_report()
-	_test_bridge_stand_down()
-	_test_bridge_give_back()
-	_test_bridge_budget_and_status()
-	_test_call_pace()
+	# The shortest first, and stop at the first test that fails.
+	for t: Callable in [_test_fast_judge,
+			_test_fast_quick,
+			_test_fast_quick_useless,
+			_test_fast_three_dips,
+			_test_fast_noisy_dip,
+			_test_fast_noise_no_gain,
+			_test_fast_noise_gain,
+			_test_fast_order,
+			_test_fast_tonight,
+			_test_fast_short_dips,
+			_test_fast_overload,
+			_test_fast_overload_mild,
+			_test_fast_not_ours,
+			_test_fast_sawtooth,
+			_test_fast_load_and_save,
+			_test_short_pause,
+			_test_near_ladder,
+			_test_belt_floor,
+			_test_hitch_tolerance,
+			_test_severe_ups_loss,
+			_test_no_gain_keeps_rate_and_budget,
+			_test_smooth_post_load_budget,
+			_test_bridge_report,
+			_test_bridge_stand_down,
+			_test_bridge_give_back,
+			_test_bridge_budget_and_status,
+			_test_call_pace,
+			_test_log_lines]:
+		t.call()
+		if fails > 0:
+			break
 
 	Settings.reset_value("graphics", "hold_ups")
 	Settings.reset_value("graphics", "entity_radius")

@@ -41,6 +41,10 @@ func _initialize() -> void:
 	_test_hrun_lg_verify_and_gre()
 	_test_short_piece_upstream_pushback()
 	_test_hsw_batch_and_route_hsw()
+	_test_hsw_take_side()
+	_test_hsw_take_many()
+	_test_hsw_take_part()
+	_test_hsw_hand_lanes()
 	_test_default_v2_hand_forecast_e2e()
 	_test_drawn_square_prehistory()
 	_test_hello_handshake()
@@ -118,8 +122,8 @@ func _encode_v10_bs_datagram(tick: int, gh_rows: Array, width: int = 4, trailing
 
 
 func _test_wire_v10_gh_decode() -> void:
-	_check(WireDecode.WIRE_VERSION == 10 and WireDecode.GH_STRIDE == 8,
-		"wire_decode constants match Wire v10 GH_STRIDE=8")
+	_check(WireDecode.WIRE_VERSION >= 10 and WireDecode.GH_STRIDE == 8,
+		"wire_decode constants read Wire v10, GH_STRIDE=8")
 	var pkt_no_gh := _encode_v10_bs_datagram(100, [])
 	var r0: Array = WireDecode.read(pkt_no_gh)
 	_check(int(r0[3]) == 0 and (r0[0] as Array).size() == 1, "v10 bs without gh decodes cleanly")
@@ -323,6 +327,165 @@ func _test_short_piece_upstream_pushback() -> void:
 	_check(e2.ledger_ok() and int(inv2[0]) == 0 and int(inv2[1]) == 0
 		and li202.size() >= 4 and int(li202[0]) == 9011 and int(li202[3]) == 6,
 		"short-piece upstream pushback (feeder line): 9011 spills to upstream feeder 202@6 (%s inv=%s)" % [li202, inv2])
+
+
+## A hand picks up over the belt's middle, as far from one lane as from the other: the game takes off the lane on the
+## inserter's side, line 2 as often as line 1, and off the other one when that has none of the kind on the belt
+## (docs/BELT-DETERMINISM.md, "Which item an inserter takes"; tools/belt_live/hand_lanes.py).
+func _test_hsw_take_side() -> void:
+	const IRON := 7
+	const COPPER := 9
+	# a belt running east over tile (0,0), line 1 its north lane, line 2 its south one, with the belt behind it over (-1,0); one
+	# running north over tile (4,0), line 1 its west lane; the inserter beside or before it (pickup 256 off it, drop 307 the
+	# other way). What lies on the hand's side and on the other: "i"ron, "c"opper, "m" copper behind iron, "" nothing, "b" nothing but iron
+	# on the belt behind. The hand takes 1 iron.
+	var spots := [["south of", 50, 128, 691, 2], ["north of", 50, 128, -435, 1], ["west of", 51, 589, 128, 1], ["east of", 51, 1715, 128, 2],
+		["ahead of", 51, 1152, -435, 1], ["behind", 51, 1152, 691, 1]]
+	var fills := [["i", "i", "side"], ["", "i", "other"], ["c", "i", "other"], ["m", "m", "side"], ["b", "i", "none"]]
+	for on: bool in [true]:
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+		for c: Array in spots:
+			for f: Array in fills:
+				if f[0] == "b" and int(c[1]) != 50:
+					continue
+				var ad: RefCounted = BeltV2.new()
+				var lm := _flat([[401, 1, 256, SPEED, 256, 64, 128, 64, 0, 64, 0, 0], [402, 1, 256, SPEED, 256, 192, 128, 192, 0, 192, 0, 0],
+					[417, 1, 256, SPEED, -1, 64, -128, 64, -256, 64, 401, 0], [418, 1, 256, SPEED, -1, 192, -128, 192, -256, 192, 402, 0],
+					[409, 1, 256, SPEED, 1088, 0, 1088, 128, 1088, 256, 0, 0], [410, 1, 256, SPEED, 1216, 0, 1216, 128, 1216, 256, 0, 0]])
+				var side := int(c[1]) * 8 + int(c[4])
+				var other := int(c[1]) * 8 + 3 - int(c[4])
+				var sl := PackedInt64Array()
+				for k: int in [401, 402, 409, 410, 417, 418]:
+					var what := str(f[0]) if k == side else (str(f[1]) if k == other else "")
+					if what == "i":
+						sl.append_array(_sl(k, 10, [[k * 10, IRON, 0, 1], [k * 10 + 1, IRON, 64, 1], [k * 10 + 2, IRON, 128, 1]]))
+					elif what == "c":
+						sl.append_array(_sl(k, 10, [[k * 10, COPPER, 0, 1], [k * 10 + 1, COPPER, 64, 1]]))
+					elif what == "m":
+						sl.append_array(_sl(k, 10, [[k * 10, IRON, 0, 1], [k * 10 + 1, IRON, 64, 1], [k * 10 + 2, COPPER, 128, 1]]))
+					elif k == side + 16 and str(f[0]) == "b":
+						sl.append_array(_sl(k, 10, [[k * 10, IRON, 90, 1]]))
+					else:
+						sl.append_array(_sl(k, 10, []))
+				ad.route([{"t": "bs", "k": 10, "lm": lm, "sl": sl}])
+				var had := {}
+				for k: int in [401, 402, 409, 410, 417, 418]:
+					for j in 3:
+						if ad.eng.find_uid(k * 10 + j) >= 0:
+							had[k * 10 + j] = true
+				ad.route_hsw({"t": "hsw", "z": 0, "l": [2, 200, 11, IRON, 1, 0, 1, c[1], 0, 0, 0]}, [[200, 128 if int(c[1]) == 50 else 1152, 128, c[2] if int(c[1]) == 51 else 128, c[3], 1]])
+				ad.route([{"t": "bs", "k": 12}])
+				var lost: Array = []
+				for u: int in had:
+					if ad.eng.find_uid(u) < 0:
+						lost.append(u)
+				# (the hindmost iron of the lane)
+				var lane := side if f[2] == "side" else other
+				var want: Array = [] if f[2] == "none" else [lane * 10 + (1 if f[0] == "m" else 2)]
+				if on:
+					_check(lost == want, "take side, inserter %s the belt, its side %s, the other %s: gone %s, got %s" % [c[0], f[0], f[1], want, lost])
+				elif f[0] == "i":
+					var first := int(c[1]) * 8 + 1
+					_check(lost == [first * 10 + 2], "take side off, inserter %s the belt: line 1 (%s)" % [c[0], lost])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+
+
+## A hand that takes 4: the game takes them one after the other, all off its own lane, while the lane goes on; the message comes after
+## the last. Its lane has only 2 of them left on the belt, the others have gone on to the next one; the other lane is full. It may take
+## those 2 and never one of the full lane.
+func _test_hsw_take_many() -> void:
+	for on: bool in [true]:
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+		var ad: RefCounted = BeltV2.new()
+		var lm := _flat([[401, 1, 256, SPEED, 256, 64, 128, 64, 0, 64, 0, 0], [402, 1, 256, SPEED, 256, 192, 128, 192, 0, 192, 0, 0],
+			[417, 1, 256, SPEED, 0, 64, -128, 64, -256, 64, 401, 0], [418, 1, 256, SPEED, 0, 192, -128, 192, -256, 192, 402, 0]])
+		var sl := PackedInt64Array()
+		sl.append_array(_sl(402, 10, [[4020, 7, 0, 1], [4021, 7, 230, 1]]))
+		sl.append_array(_sl(418, 10, [[4180, 7, 100, 1], [4181, 7, 164, 1]]))
+		sl.append_array(_sl(401, 10, [[4010, 7, 0, 1], [4011, 7, 64, 1], [4012, 7, 128, 1], [4013, 7, 192, 1]]))
+		sl.append_array(_sl(417, 10, [[4170, 7, 0, 1], [4171, 7, 64, 1], [4172, 7, 128, 1], [4173, 7, 192, 1]]))
+		ad.route([{"t": "bs", "k": 10, "lm": lm, "sl": sl}])
+		ad.route_hsw({"t": "hsw", "z": 0, "l": [2, 200, 11, 7, 4, 0, 7, 52, 0, 0, 0]}, [[200, -128, 128, -128, 691, 1]])
+		ad.route([{"t": "bs", "k": 12}])
+		var lost: Array = []
+		for u: int in [4020, 4021, 4180, 4181, 4010, 4011, 4012, 4013, 4170, 4171, 4172, 4173]:
+			if ad.eng.find_uid(u) < 0:
+				lost.append(u)
+		if on:
+			_check(lost == [4180, 4181], "a take of 4: gone %s, only its own lane's [4180, 4181] may go" % [lost])
+		else:
+			_check(lost.has(4173), "a take of 4 as before: takes off the full lane (%s)" % [lost])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+
+
+## A belt of stacks of 4 and a hand with room for 1 to 3 more: the game takes as many off the stack and leaves the rest where it is, under
+## its own id. Also told late, after ticks that have to be stepped again.
+func _test_hsw_take_part() -> void:
+	var lm := _flat([[401, 1, 256, SPEED, 256, 64, 128, 64, 0, 64, 0, 0], [402, 1, 256, SPEED, 256, 192, 128, 192, 0, 192, 0, 0]])
+	# (what the hand took; the stacks of the hindmost and the one before it afterwards, 0 gone)
+	for c: Array in [[1, 3, 4], [3, 1, 4], [4, 0, 4], [6, 0, 2], [8, 0, 0]]:
+		for late: bool in [false, true]:
+			for on: bool in [true]:
+				BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+				var ad: RefCounted = BeltV2.new()
+				var sl := PackedInt64Array()
+				sl.append_array(_sl(402, 10, [[4020, 7, 0, 4], [4021, 7, 64, 4], [4022, 7, 128, 4]]))
+				sl.append_array(_sl(401, 10, [[4010, 7, 0, 4], [4011, 7, 64, 4]]))
+				ad.route([{"t": "bs", "k": 10, "lm": lm, "sl": sl}])
+				if late:
+					ad.route([{"t": "bs", "k": 16}])
+				ad.route_hsw({"t": "hsw", "z": 0, "l": [2, 200, 11, 7, c[0], 0, 1, 50, 0, 0, 0]}, [[200, 128, 128, 128, 691, 1]])
+				ad.route([{"t": "bs", "k": 18}])
+				var got := {}
+				for k: int in [401, 402]:
+					var it: PackedInt64Array = ad.eng.piece_items(k)
+					for i in range(0, it.size(), 4):
+						got[int(it[i])] = int(it[i + 2])
+				var want: Array = [c[1], c[2]] if on else [0, 0 if int(c[0]) > 4 else 4]
+				_check([got.get(4022, 0), got.get(4021, 0)] == want and got.get(4020, 0) == 4 and got.get(4010, 0) == 4 and got.get(4011, 0) == 4
+					and ad.eng.ledger_ok(), "%d taken off stacks of 4%s%s: %s left, got %s" % [c[0], ", told late" if late else "", "" if on else ", as before", want, got])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+
+
+## Every belt piece of the measured scene (fixtures/hand_lanes.json: what the game did, tools/belt_live/hand_lanes.py): a take
+## with both lanes full and with one of them empty, and a put on the empty piece with no spot learned.
+func _test_hsw_hand_lanes() -> void:
+	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string("res://tests/fixtures/hand_lanes.json"))
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off", "--belt-v2-put-side=on"]))
+	for p: Dictionary in data["pieces"]:
+		var lanes: Array = p["lanes"]
+		for what: String in ["take", "line1", "line2", "put"]:
+			var ad: RefCounted = BeltV2.new()
+			var rows: Array = []
+			var sl := PackedInt64Array()
+			for i in lanes.size():
+				var g: Array = lanes[i]
+				var kind := 1 if lanes.size() < 8 else (5 if i < 4 else 6)
+				rows.append([801 + i, kind, int(g[0]), SPEED, int(g[1]) + 2560, int(g[2]) + 2560, int(g[3]) + 2560, int(g[4]) + 2560, int(g[5]) + 2560, int(g[6]) + 2560, 0, 0])
+				var full := what == "take" or (what == "line1" and i % 2 == 0) or (what == "line2" and i % 2 == 1)
+				sl.append_array(_sl(801 + i, 10, [[8010 + i, 7, 0, 1]] if full else []))
+			ad.route([{"t": "bs", "k": 10, "lm": _flat(rows), "sl": sl}])
+			var name := "hand lanes, %s, %s" % [p["name"], what]
+			if what == "put":
+				ad.route_hsw({"t": "hsw", "z": 0, "l": [1, 200, 11, 7, 1, 0, 1, 100, 0, -1, 0]}, [[200, 2560, 2816, 2560, 2253, 1]])
+				ad.route([{"t": "bs", "k": 12}])
+				var at := []
+				for i in lanes.size():
+					var its: PackedInt64Array = ad.eng.piece_items(801 + i)
+					if its.size() > 0:
+						at = [i + 1, int(its[3])]
+				var want: Array = p["put"]
+				_check(at.size() == 2 and at[0] == int(want[0]) and absi(int(at[1]) - int(want[1])) <= SPEED + 1, "%s: game %s, ours %s" % [name, want, at])
+				continue
+			ad.route_hsw({"t": "hsw", "z": 0, "l": [2, 200, 11, 7, 1, 0, 1, 100, 0, 0, 0]}, [[200, 2560, 2304, 2560, 2867, 1]])
+			ad.route([{"t": "bs", "k": 12}])
+			var gone := []
+			for i in lanes.size():
+				var full := what == "take" or (what == "line1" and i % 2 == 0) or (what == "line2" and i % 2 == 1)
+				if full and ad.eng.find_uid(8010 + i) < 0:
+					gone.append(i + 1)
+			_check(gone == [int(p[what])], "%s: game off line %d, ours off %s" % [name, int(p[what]), gone])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
 
 
 func _test_hsw_batch_and_route_hsw() -> void:

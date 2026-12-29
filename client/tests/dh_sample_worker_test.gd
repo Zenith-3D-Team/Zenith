@@ -8,6 +8,7 @@ extends SceneTree
 
 const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
 const LodMesher := preload("res://scripts/world/lod_mesher.gd")
+const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 
 
@@ -43,7 +44,58 @@ class Chunk extends RefCounted:
 	var flags := PackedByteArray()
 
 
+## The library from before the coarser rings knew of the chunks round a section: the same calls, with fewer values.
+class OldHorizon extends RefCounted:
+	var nat: Object
+
+	func gather_section_src(mem: Dictionary, cache: Object, cx0: int, cy0: int, side: int) -> Array:
+		return nat.call("gather_section_src", mem, cache, cx0, cy0, side)
+
+
+class OldMesher extends RefCounted:
+	var nat: Object
+
+	func sample_grid(n: int, sec_chunks: int, cell_tiles: float, level: int, ent_cat: PackedByteArray, src: Array, side: int) -> Array:
+		return nat.call("sample_grid", n, sec_chunks, cell_tiles, level, ent_cat, src, side)
+
+
 var fails := 0
+
+
+## With it the far ground is there, as with --shore-line=old, not missing.
+func _test_older_library(dh: Node3D, pal: Pal, rng: RandomNumberGenerator) -> void:
+	dh._mem_chunks.clear()
+	for y in range(-1, 9):
+		for x in range(-1, 9):
+			dh._mem_chunks[Vector2i(x, y)] = _rand_chunk(rng, 8, true)
+	var st := DistantHorizon.SectionState.new()
+	st.level = 1
+	st.sec_chunks = 8
+	st.cell_tiles = 8.0
+	st.grid_n = 32
+	var nat: Object = DistantHorizon._nat()
+	check(not DistantHorizon._old_library and dh._shore_margin(8.0) == 1, "the library as it is takes the chunks round a section")
+	var shore_fill: bool = TerrainMesher.shore_fill
+	TerrainMesher.shore_fill = false
+	var wanted: Array = dh._sample_section_grid(st)
+	TerrainMesher.shore_fill = shore_fill
+	var older := OldHorizon.new()
+	older.nat = nat
+	DistantHorizon._use_native(older)
+	check(DistantHorizon._old_library and dh._shore_margin(8.0) == 0, "an older one is known by what it takes: no chunks round it")
+	check(dh._sample_section_grid(st) == wanted, "its far ground is that of --shore-line=old, on the main thread")
+	var job := LodMesher.new()
+	job.grid_n = 32
+	job.cell_tiles = 8.0
+	job.palette = pal
+	dh._gather_section_rows(st, job)
+	check(job.sample_margin == 0 and not job.sample_shores and job.sample_side == 8, "and on the worker")
+	var mesher := OldMesher.new()
+	mesher.nat = LodMesher._native()
+	check(LodMesher._grid(mesher, 32, 8, 8.0, 1, pal.ent_cat, job.sample_src, job.sample_side, PackedByteArray(), job.sample_margin) == wanted,
+		"its mesher is asked with the values it knows")
+	DistantHorizon._use_native(nat)
+	check(not DistantHorizon._old_library, "the right one is taken as it is again")
 
 
 func check(ok: bool, what: String) -> void:
@@ -84,6 +136,8 @@ func _run() -> void:
 	pal.ent_cat.resize(31)
 	for i in 31:
 		pal.ent_cat[i] = rng.randi_range(0, 6)
+	for i in [3, 7]:
+		pal.tile_kind[i] = 1  # water: the shores' rule takes part
 	dh._palette = pal
 	var cases := 0
 	var us_old := 0
@@ -130,7 +184,8 @@ func _run() -> void:
 					got = [job.tiles, job.protos, job.flags, job.chunk_mask]
 				else:
 					t0 = Time.get_ticks_usec()
-					got = LodMesher.sample_grid(grid_n, sec_chunks, cell_tiles, level, pal.ent_cat, job.sample_src, job.sample_side)
+					got = LodMesher.sample_grid(grid_n, sec_chunks, cell_tiles, level, pal.ent_cat, job.sample_src, job.sample_side,
+						pal.tile_kind if job.sample_shores else PackedByteArray(), job.sample_margin)
 					us_worker += Time.get_ticks_usec() - t0
 				var what := "level %d cell %s rep %d" % [level, cell_tiles, rep]
 				check(got[0] == old[0], what + ": tiles equal")
@@ -189,6 +244,7 @@ func _run() -> void:
 	dh._pal_changed_tiles = PackedInt32Array([999])
 	dh._recheck_palette_sections(1000000)
 	check(not st2.dirty, "palette change on ids the returned grid lacks: not rebuilt")
+	_test_older_library(dh, pal, rng)
 	# The switch.
 	var ov: Dictionary = DistantHorizon.cli_override(PackedStringArray(["--dh-sample-worker=off"]))
 	check(ov.get("sample_worker", true) == false, "--dh-sample-worker=off parsed")

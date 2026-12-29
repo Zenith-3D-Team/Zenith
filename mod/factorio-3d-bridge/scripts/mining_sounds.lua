@@ -74,6 +74,8 @@ local function volume_of(sound, depth)
   return volume_of(sound[1], depth + 1)
 end
 
+M.first_file, M.volume_of = first_file, volume_of  -- (speaker_notes.lua)
+
 -- `[sound, volume x 100]` for a window's sound, or nil.
 function M.gui_sound(sound)
   local prefix = M.prefix(first_file(sound, 0))

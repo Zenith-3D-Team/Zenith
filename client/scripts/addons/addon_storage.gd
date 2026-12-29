@@ -6,6 +6,10 @@ extends RefCounted
 ## The save key is the save's name for a game started from Zenith's menu, else the address of the
 ## bridge it connected to ("address 127.0.0.1-34200"). Values are plain JSON: numbers, strings,
 ## booleans, arrays and dictionaries (store a Vector3 as [x, y, z]); JSON numbers come back as floats.
+## Written on a worker thread (SafeFile.send): an add-on may save in the middle of the game (Immersive Weather every 20 s), and
+## the disk can take a second. A read gets the newest data all the same, and leaving the game waits for them.
+
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 ## Where every add-on's data goes (tests point it elsewhere).
 static var root := "user://addons-data"
@@ -36,7 +40,8 @@ func read(name := "data") -> Dictionary:
 	return _read_file(folder().path_join("saves").path_join(save_key()).path_join(clean(name) + ".json"))
 
 
-## Saves the current save's data called `name`. False outside a game or when it can't be written.
+## Saves the current save's data called `name`. False outside a game, or when the last time it couldn't be written
+## (the player is told of that).
 func write(data: Dictionary, name := "data") -> bool:
 	if save_key() == "":
 		return false
@@ -61,20 +66,13 @@ static func clean(text: String) -> String:
 
 
 static func _read_file(path: String) -> Dictionary:
-	if not FileAccess.file_exists(path):
-		return {}
-	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
-	return parsed if parsed is Dictionary else {}
+	var text: Variant = SafeFile.waiting(path)
+	if text == null:
+		return SafeFile.read_json(path, "an add-on's data")
+	var json := JSON.new()
+	return json.data if json.parse(str(text)) == OK and json.data is Dictionary else {}
 
 
 static func _write_file(path: String, data: Dictionary) -> bool:
-	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
-	var f := FileAccess.open(path + ".tmp", FileAccess.WRITE)
-	if f == null:
-		return false
-	f.store_string(JSON.stringify(data, "\t"))
-	f.close()
-	# Written whole first, then put in place: a crash mid-write can't leave half a file.
-	if FileAccess.file_exists(path):
-		DirAccess.remove_absolute(path)
-	return DirAccess.rename_absolute(path + ".tmp", path) == OK
+	SafeFile.send(path, JSON.stringify(data, "\t"), "an add-on's data")
+	return not SafeFile.failed(path)

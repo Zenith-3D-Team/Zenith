@@ -33,7 +33,10 @@ const ACTIONS := {
 	"shoot_enemies": ["Basic interaction", "Shoot enemy"],
 	"shoot_cursor": ["Basic interaction", "Shoot selected"],
 	"next_gun": ["Basic interaction", "Next weapon"],
+	"confirm_window": ["Basic interaction", "Confirm window"],
 	"alt_mode": ["Basic interaction", "Toggle \"Alt-mode\""],
+	"zoom_in": ["Basic interaction", "Zoom in"],
+	"zoom_out": ["Basic interaction", "Zoom out"],
 	"toggle_rail_layer": ["Advanced interaction", "Toggle rail layer"],
 	"connect_train": ["Advanced interaction", "Connect train"],
 	"disconnect_train": ["Advanced interaction", "Disconnect train"],
@@ -49,11 +52,15 @@ const ACTIONS := {
 	"undo": ["Tools", "Undo"],
 	"redo": ["Tools", "Redo"],
 	"give_blueprint": ["Tools", "Blueprint"],
+	"give_blueprint_book": ["Tools", "Make new blueprint book"],
 	"give_deconstruction_planner": ["Tools", "Deconstruction planner"],
 	"give_upgrade_planner": ["Tools", "Upgrade planner"],
 	"give_red_wire": ["Tools", "Red wire"],
 	"give_green_wire": ["Tools", "Green wire"],
 	"give_copper_wire": ["Tools", "Copper wire"],
+	"give_artillery_remote": ["Tools", "Artillery targeting remote"],
+	"give_discharge_remote": ["Tools", "Discharge defense remote"],
+	"give_spidertron_remote": ["Tools", "Spidertron remote"],
 	"toggle_personal_logistics": ["Tools", "Toggle personal logistic requests"],
 	"toggle_personal_roboport": ["Tools", "Toggle personal roboport"],
 	"toggle_equipment_movement_bonus": ["Tools", "Toggle equipment movement bonus"],
@@ -88,15 +95,31 @@ const ACTIONS := {
 	"quickbar_page_9": ["Quickbar", "Select quickbar 9"],
 	"quickbar_page_10": ["Quickbar", "Select quickbar 10"],
 	"rotate_quickbars": ["Quickbar", "Rotate active quickbars"],
+	"next_quickbar": ["Quickbar", "Next active quickbar"],
+	"previous_quickbar": ["Quickbar", "Previous active quickbar"],
+	"quickbar_secondary_1": ["Quickbar", "Secondary shortcut 1"],
+	"quickbar_secondary_2": ["Quickbar", "Secondary shortcut 2"],
+	"quickbar_secondary_3": ["Quickbar", "Secondary shortcut 3"],
+	"quickbar_secondary_4": ["Quickbar", "Secondary shortcut 4"],
+	"quickbar_secondary_5": ["Quickbar", "Secondary shortcut 5"],
+	"quickbar_secondary_6": ["Quickbar", "Secondary shortcut 6"],
+	"quickbar_secondary_7": ["Quickbar", "Secondary shortcut 7"],
+	"quickbar_secondary_8": ["Quickbar", "Secondary shortcut 8"],
+	"quickbar_secondary_9": ["Quickbar", "Secondary shortcut 9"],
+	"quickbar_secondary_10": ["Quickbar", "Secondary shortcut 10"],
 	"open_technology": ["Panels", "Toggle technology screen"],
 	"production_statistics": ["Panels", "Toggle production statistics"],
 	"kill_statistics": ["Panels", "Toggle kill statistics"],
 	"toggle_map": ["Panels", "Toggle world map"],
 	"logistic_networks": ["Panels", "Toggle logistic networks"],
+	"toggle_trains": ["Panels", "Toggle train overview"],
 	"blueprint_library": ["Panels", "Toggle blueprint library"],
 	"toggle_console": ["Panels", "Toggle chat (and Lua console)"],
 	"toggle_factoriopedia": ["Panels", "Open factoriopedia"],
-	"toggle_help": ["Miscellaneous", "Show control hints (F1)"],
+	"open_logistics": ["Panels", "Open character logistics"],
+	"open_character_info": ["Panels", "Open character info"],
+	"open_crafting": ["Panels", "Open character crafting"],
+	"toggle_help": ["Miscellaneous", "Show control hints"],
 	"debug_line": ["Miscellaneous", "Debug line"],
 	"increase_ui_scale": ["Miscellaneous", "Increase UI scale"],
 	"decrease_ui_scale": ["Miscellaneous", "Decrease UI scale"],
@@ -108,9 +131,8 @@ const ACTIONS := {
 	"camera_right": ["Camera", "Turn camera right"],
 	"camera_tilt_up": ["Camera", "Tilt camera up"],
 	"camera_tilt_down": ["Camera", "Tilt camera down"],
-	"factorio_view": ["Camera", "Factorio's view"],
+	"factorio_view": ["Camera", "Orthographic view from Factorio's angle (stays on until pressed again)"],
 	"first_person": ["Camera", "First person"],
-	"toggle_projection": ["Camera", "Toggle orthographic view (stays on across all views until pressed again)"],
 	"show_factorio": ["Miscellaneous", "Show in Factorio (the same game, Ctrl+F9 there comes back)"],
 	"debug_menu": ["Miscellaneous", "Debug menu: the game's time, benchmarks and tests (Zenith's own)"],
 	"addons_reload": ["Miscellaneous", "Reload the add-ons given with --addons (Zenith's own, while one is given)"],
@@ -128,6 +150,7 @@ const ACTIONS := {
 	"activate_tooltip": ["Miscellaneous", "Activate tooltip"],
 }
 
+const QUALITY_WHEEL := "Increase / decrease quality"
 ## [group, name, binding] for controls handled directly, not through InputMap (not rebindable).
 ## A row goes away by itself once an action of the same name exists.
 const FIXED := [
@@ -139,7 +162,7 @@ const FIXED := [
 	["Advanced interaction", "Copy / paste entity settings", "Shift + Right / Left mouse"],
 	["Inventory", "Toggle filter", "Middle mouse on a slot"],
 	["Basic interaction", "Zoom in / out", "Mouse wheel"],
-	["Tools", "Increase / decrease quality", "Ctrl + Mouse wheel up / down"],
+	["Tools", QUALITY_WHEEL, "Alt + Mouse wheel up / down"],
 	["Tools", "Blueprint book next / previous", "Shift + Mouse wheel down / up"],
 	["Tools", "Cancel deconstruction / upgrade (planner held)", "Shift + Left mouse drag"],
 	["Inventory", "Pick up / drop item stack, stack transfer, splits", "Mouse (with Shift / Ctrl)"],
@@ -157,18 +180,39 @@ const FIXED := [
 ]
 
 
+## FIXED's rows of a group, the quality's with the key set for it.
+static func fixed_rows(group: String) -> Array:
+	var out: Array = []
+	if group == MODS_GROUP:
+		for row: Array in load("res://scripts/ui/factorio/mod_shortcuts.gd").rows():
+			out.append([group, row[0], "Default: " + str(row[1]), MODS_NOTE])
+		return out
+	for f in FIXED:
+		if f[0] == group:
+			var key: String = load("res://scripts/menu/settings.gd").quality_wheel().capitalize()
+			out.append([f[0], f[1], str(f[2]).replace("Alt", key)] if f[1] == QUALITY_WHEEL else f)
+	return out
+
+
 ## Add-ons' controls (scripts/addons/addon_keys.gd): action -> [group (the add-on's name), name].
 ## Each add-on's group follows Zenith's own.
 static var extra := {}
 
 
-## GROUPS, then the add-ons' groups in the order they were added.
+## The game's mods' hotkeys (mod_shortcuts.gd): shown, never bound, since only Factorio can press them.
+const MODS_GROUP := "Mods (work in Factorio)"
+const MODS_NOTE := "Works in Factorio only (Ctrl+F9). This is the mod's default key: if you changed it in Factorio's controls, yours counts there."
+
+
+## GROUPS, then the add-ons' groups in the order they were added, then the mods' hotkeys.
 static func groups() -> Array:
 	var out: Array = GROUPS.duplicate()
 	for action in extra:
 		var g := str(extra[action][0])
 		if not out.has(g):
 			out.append(g)
+	if not fixed_rows(MODS_GROUP).is_empty():
+		out.append(MODS_GROUP)
 	return out
 
 

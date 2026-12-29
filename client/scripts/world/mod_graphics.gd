@@ -42,10 +42,13 @@ static var icons := {}  # kind -> name -> layers ([file, size, tint, scale, shif
 static var tiles := {}  # name -> tile record (gfx_extract.lua)
 static var decor := {}  # name -> decoratives.json-style record
 ## name -> {"n"|"e"|"s"|"w": [[file, x, y, w, h, scale, sx, sy, tint, anim?], ...], and "kn".."kw":
-## what a machine adds while working} (gfx_extract.lua entity_pictures)
+## what a machine adds while working} (gfx_extract.lua entity_pictures); from list format 4 also "cp", "cp2", "cpf" (where
+## wires meet it: wires.gd), "st" (its status lamp) and "sy", "sp" (a combinator's display: combinator_displays.gd)
 static var ents := {}
 ## name -> [[file, x, y, w, h, scale, sx, sy], ...]: `sprite` prototypes (mods' GUI pictures), bottom first
 static var sprites := {}
+## kind -> name -> value: facts that are no pictures (docs/PROTOCOL.md, `looks`), {} from a bridge without them
+static var looks := {}
 static var _sprite_textures := {}  # name -> Texture2D (or null when it can't be read), this list's
 static var _sheets := {}  # file -> Image read for sprites
 ## Goes up whenever a new list is applied (users drop what they made from the old one).
@@ -221,6 +224,7 @@ static func clear() -> void:
 	decor = {}
 	ents = {}
 	sprites = {}
+	looks = {}
 	_sprite_textures = {}
 	_sheets = {}
 	fingerprint = ""
@@ -258,19 +262,24 @@ static func _ask(all: bool) -> void:
 static func _merge(parts: Array) -> Dictionary:
 	var nat := _native()
 	if nat != null:
-		return nat.call("merge_graphics_parts", parts)
-	var out := {"icons": {}, "tiles": {}, "decor": {}, "ents": {}, "sprites": {}}
+		var merged: Dictionary = nat.call("merge_graphics_parts", parts)
+		if not merged.has("looks"):  # a library from before it
+			merged["looks"] = _merge_script(parts, {"looks": {}})["looks"]
+		return merged
+	return _merge_script(parts, {"icons": {}, "tiles": {}, "decor": {}, "ents": {}, "sprites": {}, "looks": {}})
+
+
+## The parts' sections that `out` has, merged into it: `icons` and `looks` kind by kind.
+static func _merge_script(parts: Array, out: Dictionary) -> Dictionary:
 	for d: Dictionary in parts:
 		for sec in d:
 			var v = d[sec]
 			if not v is Dictionary or not out.has(sec):
 				continue
-			if sec == "icons":
+			if sec == "icons" or sec == "looks":
 				for kind in v:
 					if v[kind] is Dictionary:
-						if not out.icons.has(kind):
-							out.icons[kind] = {}
-						(out.icons[kind] as Dictionary).merge(v[kind], true)
+						((out[sec] as Dictionary).get_or_add(kind, {}) as Dictionary).merge(v[kind], true)
 			else:
 				(out[sec] as Dictionary).merge(v, true)
 	return out
@@ -282,6 +291,7 @@ static func _apply(fp: String, merged: Dictionary) -> void:
 	decor = merged.get("decor", {})
 	ents = merged.get("ents", {})
 	sprites = merged.get("sprites", {})
+	looks = merged.get("looks", {})
 	_sprite_textures = {}
 	_sheets = {}
 	fingerprint = fp
@@ -320,7 +330,8 @@ static func _save(fp: String, merged: Dictionary, mods: Dictionary) -> void:
 static func _read_cache(path: String, fp: String) -> void:
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(path))
 	var got = null
-	if parsed is Dictionary and str(parsed.get("fp", "")) == fp and parsed.get("list") is Dictionary:
+	# (A copy without `looks` was kept by a client that didn't know them: asked for again.)
+	if parsed is Dictionary and str(parsed.get("fp", "")) == fp and parsed.get("list") is Dictionary and parsed.list.has("looks"):
 		got = [fp, parsed.list]
 	_loaded_mutex.lock()
 	_loaded = got

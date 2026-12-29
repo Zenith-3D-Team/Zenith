@@ -19,19 +19,27 @@ extends Node3D
 ## a projectile's each frame it is among the lights drawn.
 
 const SpriteFx := preload("res://scripts/fx/sprite_fx.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const FxPictures := preload("res://scripts/fx/fx_pictures.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
 const MoverLayer := preload("res://scripts/world/movers.gd")
 ## world.gd and capsule_aim.gd are read when used, not preloaded: they name the Bridge autoload, which
 ## a script run on its own (the Model packs window's preview's test, model_preview_test.gd) lacks.
+const Stickers := preload("res://scripts/world/stickers.gd")
 const WORLD_SCRIPT := "res://scripts/world/world.gd"
 const CAPSULE_AIM_SCRIPT := "res://scripts/player/capsule_aim.gd"
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const TracerShader := preload("res://shaders/fx_tracer.gdshader")
 const CombatLights := preload("res://scripts/fx/combat_lights.gd")
+const TreeFire := preload("res://scripts/fx/tree_fire.gd")
+const GroundFire := preload("res://scripts/fx/ground_fire.gd")
+const TreeBurns := preload("res://scripts/world/tree_burns.gd")
+const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
@@ -66,10 +74,16 @@ const FIRE_LIGHT := [3.0, 13.0]  # energy at full alpha, reach
 const FIRE_LIGHT_MAX := [4.5, 16.0]  # merged fires' cap
 const FIRE_MERGE := 3.0  # tiles: fires this close share one light
 const FIRE_COLOUR := Color(1.0, 0.5, 0.18)
+## Beside Factorio's smoke at a shot (its explosion's `sm`) Zenith draws a puff of its own (machine_plumes.gd), but not
+## where shots come closer together than this (seconds): their smokes stand over one another as it is.
+const OWN_PUFF_APART := 0.2
 const FLASH_MIN_RANGE := 6.0  # a flash reaches the ground round it, however small
 const DEDUP_SECONDS := 0.6
 const DEDUP_RANGE := 1.5
-const SCORCH_SECONDS := 120.0  # the game keeps them 10 minutes; ours fade sooner
+const SCORCH_SECONDS := 120.0  # `--blast-fx=old`; else the mark's own `life` (10 minutes), at most SCORCH_MAX
+const SCORCH_MAX := 900.0
+## An effect whose picture isn't ready is drawn when it is, if that is within this (seconds).
+const LATE_SECONDS := 2.0
 const BURNT_SECONDS := 30.0  # fire's burnt_patch_lifetime 1800 ticks
 const CASING_SECONDS := 10.0  # shell-particle's life_time 600 ticks
 ## How near the `en` target point a mover or the character must be for acid to land on its drawn
@@ -80,6 +94,7 @@ const CASING_GRAVITY := 14.0  # tiles/s²
 const MUZZLE_HEIGHT := 1.1
 const FLY_HEIGHT := 0.8
 const HIT_HEIGHT := 0.45
+const HIGH_REACH := 20.0  # tiles over which what is shot from the air comes down to the others' height
 const ARTILLERY_HEIGHT := 9.0
 const THROW_ARC := 1.4
 const STREAM_PARTICLES := 60
@@ -101,6 +116,25 @@ const FLAME_RANGE_HAND := 15.0
 const FLAME_ARC_LIFT := 1.35
 const FLAME_ARC_MIN := 0.12
 const GROUND_CARDS := 600
+## A particle's picture. Many buildings' pieces share one, and a piece lies for 15 seconds.
+const BITS_CARDS := 768
+const BIT_ROW := 43  # floats of a row (sprite_fx_native.h BitField)
+const TAIL_ROW := 7  # floats of its streak (sprite_fx_native.h TAIL_ROW)
+const WAVE_NEAR := 60.0  # tiles from a blast, and seconds after it: explosions of its wave are drawn already
+const WAVE_SECONDS := 5.0
+const WAVES := 2  # bombs whose waves have room at once
+const PUFFS := 12  # smoke an explosion makes beside its own, at most
+const MARK_NEAR := 1.5  # tiles: a projectile's end is where it was last seen
+const MARK_CELL := 2.0
+const MARK_MEMORY := 5.0  # seconds a mark of our own waits for the bridge's word where no whole list comes
+const SCORCH_CARDS := 300  # a kind of mark; the bridge sends at most as many (shots.lua MAX_MARKS)
+## An artillery flare on the ground (`gf`), ArtilleryFlarePrototype's picture as a layer (see tools/weapon_fx_index.py).
+## The last number is the card's height over its width: the picture is of a circle seen at Factorio's slant.
+const FLARE := "artillery-flare"
+const FLARE_LAYER := [["core/graphics/shoot-cursor-red.png"], 258, 183, 1, 1, 1.0, 1.0, [0.0, 0.0], 0, null, [0, 0], 0, 1.0]
+const FLARE_CARDS := 64
+## --artillery-flares=off: flares show neither on the ground nor on the map, as before.
+static var flares_on := Switches.on("--artillery-flares")
 const ATLAS_MAX := 4096
 const EX_MERGE_RANGE_SQ := EX_MERGE_RANGE * EX_MERGE_RANGE
 const STREAM_LIGHT_MERGE_SQ := 9.0
@@ -113,6 +147,10 @@ const CAPSULES := ["grenade", "cluster-grenade", "poison-capsule", "slowdown-cap
 
 ## `--fx-opt=off`: disables culling, trail throttling, and ring-buffer overwrites for exact legacy behaviour.
 static var fx_opt := Switches.on("--fx-opt")
+## `--blast-fx=old`: effects whose picture isn't ready are dropped, only the first fights' are loaded ahead,
+## marks fade after 2 minutes and come only from projectiles' ends, the ground cuts tall clouds, and fast guns have
+## Zenith's puff of smoke at every shot beside Factorio's.
+static var blast_old := Switches.has("--blast-fx=old")
 
 
 class Flyer:
@@ -126,6 +164,7 @@ class Flyer:
 	var at_msec := 0
 	var first := Vector2.ZERO
 	var near_shooter := false
+	var high := 0.0  # over where a gun on the ground fires from: shot from a plane or helicopter in the air
 	var landing := 0.0  # how far it goes, when known (the character's thrown capsules)
 	var smoke_due := 0.0
 	var seen := 0
@@ -223,6 +262,9 @@ class Ground:
 	var fade_in := 0.5
 	var fade_out := 1.0
 	var gone := -1.0  # seconds fading since it left the list
+	var burn: TreeBurns.Burn = null  # a fire on a tree: tree_burns.gd knows its age
+	var out := INF  # _clock at which the flames of one on the ground are out (ground_fire.gd)
+	var waits: Array = []  # [pool key, layer] of pictures not made yet
 	var seen := 0
 	var hills := 0.0  # the hills' height under it, read at GroundHeight.version() hills_v
 	var hills_v := -1
@@ -242,6 +284,10 @@ var on_ground_hook: Callable = Callable()
 ## whether it is firing a stream gun (the flamethrower); set by fx.gd.
 var aim = null
 var hand_stream := false
+## screen_flash.gd (fx.gd): what an explosion with a camera effect plays on; null in the previews and the menu's picture.
+var flash: Node = null
+## Where the player looks (tiles), for how far off that is.
+var looked_at := Vector2.ZERO
 var plumes: Node = null
 ## On a space platform: no scorch marks or burnt patches (Factorio only makes them where they can
 ## be placed, and the owner saw them drawn on empty space, #16).
@@ -265,6 +311,18 @@ var _pools := {}  # layer key -> sprite_fx pool name, "" when its sheet is missi
 ## Pool key -> [task id, result, layer, cyclic, flat, capacity, fade in, fade out] while its atlas
 ## is made on a worker thread (_pool).
 var _pending := {}
+var _late: Array = []  # [pool key, Callable, msec after which it is dropped (0: never)]
+## The game's scorch marks by "name x y" (`gf.m`) -> [Card or null while its picture is made, name, place]; and those put down here
+## as a projectile ended, before the bridge has told of them: [name, place, Card, _clock].
+var _marks := {}
+var _own_marks: Array = []
+var _mark_cells := {}  # MARK_CELL square -> {the keys of `_marks` in it: true}
+var _bits_ready := {}  # pool -> whether its cards land (sprite_fx.gd set_lands)
+var _bits_cache := {}  # "why name" -> [pools, rows, tails] for sprites.throw_bits, once all its pictures are made
+var bloodless := false  # while fx.gd plays the death of an enemy whose blood and pieces an add-on draws
+var _means := {}  # pool key of a particle's picture -> the colour it has on average, that of its streak
+var _waves: Array = []  # [place, _clock at which its wave is over]
+var _wave_names := {}  # what the waves are made of (`wv`)
 ## Sheets read while making atlases, shared by the workers: file -> Image, and file -> true when it
 ## has no alpha channel.
 static var _images := {}
@@ -281,6 +339,7 @@ var _recent: Array = []  # [name, Vector2, msec]: explosions played here, to ski
 var _casings: Array = []  # [Card, resting]
 var _casing_cursor := 0
 var _flashes: Array = []  # [position, colour, energy, range, age, life, fast fade, shooter (0: an explosion)]
+var _high_flyers := false  # some were shot from the air
 var _muzzle_flashes := {}  # shooter unit -> flash entry in _flashes
 var _ex_flashes: Array = []  # recent explosion flashes (shooter == 0)
 var _want_pool: Array = []  # reusable 6-element entries for _light_wants
@@ -331,6 +390,7 @@ const TRACER_COLOURS := {
 }
 const TRACER_DEFAULT := Color(1.0, 0.8, 0.35)
 var _tracer_mmi: MultiMeshInstance3D
+var _shot_last := {}  # shooter -> _clock of its last shot
 var _tracer_last := {}  # shooter -> _clock of its last tracer
 var tracers_drawn := 0  # tracers started (for tests)
 
@@ -425,6 +485,9 @@ func _ready() -> void:
 		var parsed = JSON.parse_string(f.get_as_text())
 		if parsed is Dictionary:
 			data = parsed
+	for rows: Array in data.get("wv", {}).values():
+		for row: Array in rows:
+			_wave_names[str(row[0])] = true
 	for i in (MAX_LIGHTS if CombatLights.old else MAX_LIGHTS_NEW):
 		var light := OmniLight3D.new()
 		light.visible = false
@@ -451,11 +514,22 @@ func reset() -> void:
 		_nat.call("dedup_clear")
 		_nat.call("tracer_clear")
 		_nat.call("lights_clear")
+	for there: Array in _marks.values():
+		if there[0] != null:
+			sprites.kill(there[0])
+	_marks.clear()
+	_mark_cells.clear()
+	for own: Array in _own_marks:
+		sprites.kill(own[2])
+	_own_marks.clear()
+	_waves.clear()
+	_late.clear()
 	_flying.clear()
 	_streams.clear()
 	_flame_lead.clear()
 	_beams.clear()
 	_ground.clear()
+	TreeBurns.reset()
 	_recent.clear()
 	_tracer_last.clear()
 	_casings.clear()
@@ -501,13 +575,17 @@ func beam_count() -> int:
 func handle(msg: Dictionary) -> void:
 	if data.is_empty() or sprites == null:
 		return
+	var t0 := Time.get_ticks_usec()
 	match str(msg.get("t", "")):
 		"shot":
 			_on_shot(msg)
+			Probing.add("wfx_msg_shot", t0)
 		"pj":
 			_on_flying(msg)
+			Probing.add("wfx_msg_pj", t0)
 		"gf":
 			_on_ground(msg)
+			Probing.add("wfx_msg_gf", t0)
 
 
 ## The explosion a prototype leaves when it dies (Factorio's dying_explosion), or "".
@@ -551,6 +629,8 @@ func _sync_sprite_caches() -> void:
 		_ex_cache.clear()
 		_scorch_cache.clear()
 		_casing_cache.clear()
+		_bits_cache.clear()
+		_bits_ready.clear()
 
 
 func _on_shot(msg: Dictionary) -> void:
@@ -578,7 +658,7 @@ func _on_shot(msg: Dictionary) -> void:
 		var light_offset := 0.3 if from_avatar else 0.75
 		_muzzle_light(unit, muzzle + dir * light_offset, ammo)
 	var ammo_kind := str(ammo.get("k", ""))
-	if FxSettings.effects_enabled and plumes != null and ammo_kind != "stream":
+	if FxSettings.effects_enabled and plumes != null and ammo_kind != "stream" and _own_puff(unit, gun):
 		var owned := unit != 0 and turrets != null and turrets.has_method("lights_shots") and bool(turrets.call("lights_shots", unit))
 		if not owned:
 			var m_str := 0.50
@@ -609,6 +689,13 @@ func _on_shot(msg: Dictionary) -> void:
 		_casing(str(shell[0]), muzzle, dir, float(shell[1]), float(shell[2]), float(shell[3]))
 	if avatar != null and unit == avatar.unit:
 		avatar.kick(clampf(float(gun.get("cd", 15.0)) / 30.0, 0.5, 1.6))
+
+
+## Whether a shot gets Zenith's puff too: by its gun's cooldown, and by the time since the shooter's last (research).
+func _own_puff(unit: int, gun: Dictionary) -> bool:
+	var apart := _clock - float(_shot_last.get(unit, -INF)) if unit != 0 else INF
+	_shot_last[unit] = _clock
+	return blast_old or minf(apart, float(gun.get("cd", 15.0)) / TICKS) >= OWN_PUFF_APART
 
 
 ## A shot's light at the muzzle (combat lights), whatever its source explosion: one per shooter,
@@ -671,6 +758,8 @@ func _casing(particle: String, muzzle: Vector3, dir: Vector3, creation: float, s
 	if pool == "":
 		pool = _pool(e[1], true, false, CASING_LIMIT + 8)
 		if pool == "":
+			var again := func(_made: String) -> void: _casing(particle, muzzle, dir, creation, speed, vspeed)
+			_when_ready(_pool_key(e[1], true, false), again, 0.5)
 			return
 		e[0] = pool
 	var side := dir.cross(Vector3.UP).normalized()
@@ -733,13 +822,16 @@ func _record_recent(name: String, at2: Vector2, now: int) -> void:
 
 ## Plays explosion prototype `name` at `at` (y is how high above the ground it happens). `dir`
 ## turns explosions that rotate (Factorio's `rotate`), such as the railgun's beam.
-func explode(name: String, at: Vector3, dir := Vector3.ZERO) -> void:
+## `picture_only`: without the wave and the flash, which are the bomb's, not the explosion's (the crashed spaceship dies in
+## the same one).
+func explode(name: String, at: Vector3, dir := Vector3.ZERO, picture_only := false) -> void:
 	_sync_sprite_caches()
 	var cached = _ex_cache.get(name)
 	if cached == null:
 		var rec: Dictionary = data.get("ex", {}).get(name, {})
 		var variations: Array = rec.get("v", [])
 		if variations.is_empty():
+			bits(name, "ex", at)
 			return
 		var parsed_vars: Array = []
 		for layers: Array in variations:
@@ -770,6 +862,11 @@ func explode(name: String, at: Vector3, dir := Vector3.ZERO) -> void:
 	var now := Time.get_ticks_msec()
 	_record_recent(name, Vector2(at.x, at.z), now)
 	played[name] = int(played.get(name, 0)) + 1
+	bits(name, "ex", at)
+	_puffs(name, at)
+	if not picture_only:
+		camera_effect(name, at)
+		_wave(name, at)
 	var v_pick: Array = parsed_vars[randi() % parsed_vars.size()]
 	var layers: Array = v_pick[0]
 	var max_w: float = float(v_pick[1])
@@ -781,6 +878,7 @@ func explode(name: String, at: Vector3, dir := Vector3.ZERO) -> void:
 		if pool == "":
 			pool = _pool(le[1], false, false, 48)
 			if pool == "":
+				_explode_late(le, at, rot_spin, has_rot)
 				continue
 			le[0] = pool
 		var h: float = float(le[3])
@@ -812,6 +910,237 @@ func explode(name: String, at: Vector3, dir := Vector3.ZERO) -> void:
 		if now - int(_sounds.get(file, -1000)) > 60 or Sfx.pool:
 			_sounds[file] = now
 			sfx.play_at(file, at, float(pick[1]), 0.05, 1.0, "Explosions", "explosion/" + name)
+
+
+## Blood, limbs, metal, leaves and splinters: what Factorio throws about as explosion `name` goes off ("ex") or entity
+## `name` dies ("die"). One call into C++ an effect (sprite_fx_native.cpp throw_bits); fewer far off, none out of view.
+func bits(name: String, why: String, at: Vector3) -> void:
+	if blast_old or bloodless or sprites == null or not FxSettings.effects_enabled:
+		return
+	var rows := _items(data.get("bits", {}).get(name, {}).get(why))
+	if rows.is_empty():
+		return
+	played["bits " + name] = int(played.get("bits " + name, 0)) + 1
+	var share := _trail_scale(at) if fx_opt else 1.0
+	if share <= 0.0:
+		return
+	_sync_sprite_caches()
+	var known = _bits_cache.get(why + " " + name)
+	if known == null:
+		known = [PackedInt32Array(), PackedFloat32Array(), PackedFloat32Array()]
+		var whole := true
+		for row: Array in rows:
+			var waits := _bits_row(row, known[0], known[1], known[2])
+			if waits != "":
+				whole = false
+				var throw := func(_made: String) -> void: _throw_row(row, at, share)
+				_when_ready(waits, throw, LATE_SECONDS)
+		if whole:
+			_bits_cache[why + " " + name] = known
+	if not (known[1] as PackedFloat32Array).is_empty():
+		sprites.throw_bits(known[0], known[1], at, share, known[2])
+
+
+## A row whose picture has only now been made (of several, those that are).
+func _throw_row(row: Array, at: Vector3, share: float) -> void:
+	var pools := PackedInt32Array()
+	var out := PackedFloat32Array()
+	var tails := PackedFloat32Array()
+	_bits_row(row, pools, out, tails, true)
+	if not out.is_empty():
+		sprites.throw_bits(pools, out, at, share, tails)
+
+
+## Adds one row of `bits` to `pools`, `rows` and `tails` for throw_bits. The key of a picture it still waits for, "" when it has
+## all (or, `some`, when it takes those there are); a particle without a picture adds nothing.
+func _bits_row(row: Array, pools: PackedInt32Array, rows: PackedFloat32Array, tails: PackedFloat32Array, some := false) -> String:
+	var kind: Dictionary = data.get("pt", {}).get(str(row[0]), {})
+	var layers := _items(kind.get("a"))
+	var ids := PackedInt32Array()
+	var layer: Array = []
+	var mean := Color.TRANSPARENT
+	for l: Array in layers:
+		var pool := _bits_pool(l, kind)
+		if pool != "":
+			ids.append(sprites.pool_id(pool))
+			layer = l
+			mean = _means.get(pool, Color.TRANSPARENT)
+		elif not some and _pending.has(_pool_key(l, true, false, _bits_extra(kind))):
+			return _pool_key(l, true, false, _bits_extra(kind))
+	if ids.is_empty():
+		return ""
+	var tint := _tint(layer)
+	if row[15] is Array:
+		var own := straight(row[15])
+		tint = Color(tint.r * own.r, tint.g * own.g, tint.b * own.b, tint.a * own.a)
+	var box: Array = row[5]
+	var offsets: Array = row[4]
+	var out := PackedFloat32Array([pools.size(), ids.size(), float(row[1]), float(row[2]), float(row[3]), _width(layer),
+		float(kind.get("life", 600)) / TICKS, tint.r, tint.g, tint.b, tint.a, float(kind.get("va", -0.004)) * TICKS * TICKS,
+		(1.0 - float(kind.get("mm", 1.0))) * TICKS, float(row[6]), float(row[7]), float(row[8]) * TICKS, float(row[9]) * TICKS,
+		float(row[10]) * TICKS, float(row[11]) * TICKS, float(row[12]) * TICKS, float(row[13]) * TICKS, float(row[14]) / TICKS,
+		float(box[0]), float(box[1]), float(box[2]), float(box[3]), mini(offsets.size(), 8)])
+	for o: Array in offsets.slice(0, 8):
+		out.append(float(o[0]))
+		out.append(float(o[1]))
+	out.resize(BIT_ROW)
+	pools.append_array(ids)
+	rows.append_array(out)
+	tails.append_array(_tail_row(row, mean, tint))
+	return ""
+
+
+## The streak of a row's particles: ticks, their deviation, tiles wide and colour (the picture's own, tinted). Factorio's
+## docs give tail_length and tail_width no unit and say nothing of a colour: ticks of the way it came and pixels of
+## Factorio's 32 to a tile are ours to assume.
+static func _tail_row(row: Array, mean: Color, tint: Color) -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	out.resize(TAIL_ROW)
+	if row.size() > 18 and mean.a > 0.0:
+		var c := mean.srgb_to_linear()
+		out = PackedFloat32Array([float(row[16]), float(row[17]), float(row[18]) / 32.0, c.r * tint.r, c.g * tint.g, c.b * tint.b,
+			mean.a * tint.a])
+	return out
+
+
+## Whether anything is thrown about as `name` dies: by its dying explosion or by itself.
+func has_bits(name: String) -> bool:
+	var all: Dictionary = data.get("bits", {})
+	return all.get(name, {}).has("die") or all.get(dying_explosion(name), {}).has("ex")
+
+
+## Particles that share a picture but fade or slide otherwise have pools of their own.
+static func _bits_extra(kind: Dictionary) -> String:
+	return ":bits %s %s %s" % [str(kind.get("fade")), str(kind.get("life")), str(kind.get("mg"))]
+
+
+## The pool of one picture of a particle, "" while it is made or when its cards can't land (an older library).
+func _bits_pool(layer: Array, kind: Dictionary) -> String:
+	var life := maxf(float(kind.get("life", 600)), 1.0)
+	var pool := _pool(layer, true, false, BITS_CARDS, 0.0, clampf(float(kind.get("fade", 60)) / life, 0.01, 1.0), _bits_extra(kind))
+	if pool == "":
+		return ""
+	if not _bits_ready.has(pool):
+		var keep := float(kind.get("mg", 0.8))
+		_bits_ready[pool] = sprites.set_lands(pool, maxi(int(kind.get("n", 1)), 1), (1.0 - keep) * TICKS if keep > 0.0 else -1.0)
+	return pool if bool(_bits_ready[pool]) else ""
+
+
+## Starts making the pictures of what `name` throws about.
+func _warm_bits(name: String) -> void:
+	for rows: Array in data.get("bits", {}).get(name, {}).values():
+		for row: Array in rows:
+			var kind: Dictionary = data.get("pt", {}).get(str(row[0]), {})
+			for layer: Array in _items(kind.get("a")):
+				_bits_pool(layer, kind)
+
+
+## The smoke explosion `name` makes beside its own (create-trivial-smoke).
+func _puffs(name: String, at: Vector3) -> void:
+	if blast_old:
+		return
+	for row: Array in _items(data.get("puff", {}).get(name)):
+		var box: Array = row[2]
+		var share := _trail_scale(at) if fx_opt else 1.0
+		for i in mini(ceili(int(row[1]) * share), PUFFS):
+			var off := Vector3(randf_range(float(box[0]), float(box[2])), 0.0, randf_range(float(box[1]), float(box[3])))
+			var speed := (float(row[3]) + randf_range(-1.0, 1.0) * float(row[4])) * TICKS
+			_smoke(str(row[0]), at + off + Vector3(0, 0.3, 0), off.normalized() * speed)
+
+
+# --- An atomic bomb's wave ----------------------------------------------------------------------------
+
+## Each kind of puff has its pools to itself: the cluster's clouds and the brown smoke are cut from one sheet, but grow,
+## fade and are coloured differently.
+static func _wave_extra(row: Array) -> String:
+	return ":wave " + str(row[0])
+
+
+## The pools of one row of `wv` (what a bomb's unseen projectiles leave): [pool or "" while it is made, its key,
+## the picture's layer] a variation.
+func _wave_pools(row: Array) -> Array:
+	var smoke := str(row[1]) == "ts"
+	var look: Dictionary = data.get("lk", {}).get(str(row[0]), {})
+	var rec: Dictionary = data.get(str(row[1]), {}).get(str(row[0]), {})
+	var out: Array = []
+	for v in _items(rec.get("a" if smoke else "v")):
+		if not (v is Array) or v.is_empty() or not (v[0] is Array):
+			continue
+		var layer: Array = v[0]
+		var pool := _pool(layer, true, false, WAVES * int(row[2]) * maxi(int(row[9]), 1), 0.0, 0.0, _wave_extra(row))
+		if pool != "" and not _bits_ready.has(pool):
+			_bits_ready[pool] = sprites.set_wave(pool, PackedFloat32Array([float(look.get("s0", 1)), float(look.get("in", 0)) / TICKS,
+				float(look.get("inc", 0)) * TICKS, float(look.get("out", 0)) / TICKS, float(look.get("s1", 1)), float(look.get("fi", 0)) / TICKS,
+				float(look.get("fo", 0)) / TICKS, float(layer[5]) * TICKS]), straight(rec.get("c")) if smoke else _tint(layer), rec.has("rot"))
+		out.append([pool, _pool_key(layer, true, false, _wave_extra(row)), layer])
+	return out
+
+
+## What a bomb sends out beside explosion `name`: thousands of puffs in two or three calls, flown in C++.
+func _wave(name: String, at: Vector3) -> void:
+	if blast_old or not FxSettings.effects_enabled:
+		return
+	var rows := _items(data.get("wv", {}).get(name))
+	for row: Array in rows:
+		_send_wave(row, at, _clock + LATE_SECONDS)
+	if not rows.is_empty() and sprites._nat != null and sprites._nat.has_method("send_wave"):
+		_waves.append([Vector2(at.x, at.z), _clock + WAVE_SECONDS])
+
+
+func _send_wave(row: Array, at: Vector3, until: float) -> void:
+	var pools := PackedInt32Array()
+	var widths := PackedFloat32Array()
+	var look: Dictionary = data.get("lk", {}).get(str(row[0]), {})
+	var rec: Dictionary = data.get(str(row[1]), {}).get(str(row[0]), {})
+	var once := 60.0
+	for p: Array in _wave_pools(row):
+		if p[0] == "":
+			var again := func(_made: String) -> void: _send_wave(row, at, until)
+			_when_ready(p[1], again, maxf(until - _clock, 0.01))
+			return
+		if not bool(_bits_ready.get(p[0], false)):
+			return  # an older library
+		var layer: Array = p[2]
+		pools.append(sprites.pool_id(p[0]))
+		widths.append(_width(layer) * float(look.get("s", 1.0)))
+		once = float(rec.get("dur", 60)) if str(row[1]) == "ts" else int(layer[3]) / maxf(float(layer[5]), 0.01)
+	if pools.is_empty():
+		return
+	sprites.send_wave(pools, PackedFloat32Array([float(row[2]), float(row[3]), float(row[4]), float(row[5]), float(row[6]), float(row[7]),
+		float(row[8]), float(row[9]), float(row[10]), float(row[11]), once, float(look.get("sd", 0)), float(rec.get("h", 1.0)) if rec.has("v") else 0.3]), widths, at)
+
+
+## Whether explosion `name` at `at` is part of a wave drawn here (the bridge tells of those near the focus one by one).
+func _in_wave(name: String, at: Vector2) -> bool:
+	if _waves.is_empty() or not _wave_names.has(name):
+		return false
+	for w: Array in _waves:
+		if _clock < float(w[1]) and (w[0] as Vector2).distance_squared_to(at) < WAVE_NEAR * WAVE_NEAR:
+			return true
+	return false
+
+
+## Factorio's camera effect of explosion or lightning `name`, if it has one.
+func camera_effect(name: String, at: Vector3) -> void:
+	var cam = data.get("cam", {}).get(name)
+	if cam is Array and flash != null and is_instance_valid(flash):
+		flash.call("play", cam, looked_at.distance_to(Vector2(at.x, at.z)))
+
+
+## One layer of an explosion whose picture is still being made: drawn from its start once it is.
+func _explode_late(le: Array, at: Vector3, spin: float, turned: bool) -> void:
+	var draw := func(pool: String) -> void:
+		var y := at.y + float(le[4]) if at.y > 0.1 else maxf(float(le[4]), float(le[3]) * 0.4)
+		var c := sprites.emit(pool, Vector3(at.x + float(le[5]), y, at.z), float(le[2]), float(le[6]), le[7])
+		if c != null and turned:
+			c.spin = spin
+	_when_ready(_pool_key(le[1], false, false), draw, LATE_SECONDS)
+
+
+## Calls `draw` with the pool's name once the atlas `key` is made, if that is within `seconds` (0: whenever).
+func _when_ready(key: String, draw: Callable, seconds: float) -> void:
+	if not blast_old and _pending.has(key) and _late.size() < 512:
+		_late.append([key, draw, Time.get_ticks_msec() + int(seconds * 1000.0) if seconds > 0.0 else 0])
 
 
 ## An explosion Factorio stretches along a line (railgun-beam): its sprite laid end to end.
@@ -900,6 +1229,11 @@ func _explosion_light(name: String, at: Vector3, size: float, light, life: float
 		_ex_flashes.append(fl)
 
 
+## Smokes cut from one sheet that fade differently have pools of their own (else the first one's fade counts for all).
+static func _smoke_extra(fade: float) -> String:
+	return "" if blast_old else ":fade %.3f" % fade
+
+
 ## A puff of a trivial smoke prototype (smoke-fast behind rockets, soft-fire-smoke over fires).
 func _smoke(name: String, at: Vector3, vel: Vector3) -> void:
 	_sync_sprite_caches()
@@ -915,7 +1249,7 @@ func _smoke(name: String, at: Vector3, vel: Vector3) -> void:
 		var s0 := float(rec.get("s0", 1.0))
 		var s1 := float(rec.get("s1", 1.0))
 		var col = rec.get("c")
-		var tint := Color(float(col[0]), float(col[1]), float(col[2]), float(col[3])) if col is Array and col.size() >= 4 else Color.WHITE
+		var tint := straight(col)
 		entries = []
 		for v in vars:
 			if v is Array and not v.is_empty() and v[0] is Array:
@@ -929,8 +1263,10 @@ func _smoke(name: String, at: Vector3, vel: Vector3) -> void:
 	var e: Array = entries[0] if entries.size() == 1 else entries[randi() % entries.size()]
 	var pool: String = e[0]
 	if pool == "":
-		pool = _pool(e[1], true, false, 400, 0.0, float(e[7]))
+		pool = _pool(e[1], true, false, 400, 0.0, float(e[7]), _smoke_extra(e[7]))
 		if pool == "":
+			var again := func(_made: String) -> void: _smoke(name, at, vel)
+			_when_ready(_pool_key(e[1], true, false, _smoke_extra(e[7])), again, 0.5)
 			return
 		e[0] = pool
 	var c := sprites.emit(pool, at, float(e[2]), float(e[4]), e[5])
@@ -959,14 +1295,19 @@ func _impact(effects: Array, at: Vector2) -> void:
 	for pair in effects:
 		var name := str(pair[0])
 		if sc_data.has(name):
-			_scorch(name, Vector3(at.x, 0.03, at.y))
-		elif not _played_recently(name, at):
+			if blast_old or not _mark_near(name, at):
+				_scorch(name, Vector3(at.x, 0.03, at.y))
+		elif not _played_recently(name, at) and not _in_wave(name, at):
 			explode(name, Vector3(at.x, 0.0, at.y))
 
 
-func _scorch(name: String, at: Vector3) -> void:
+## `key`: the mark's in _marks, when it is one of the bridge's.
+func _scorch(name: String, at: Vector3, key := "") -> void:
 	if in_space:
 		return
+	var life := SCORCH_SECONDS
+	if not blast_old:
+		life = clampf(float(data.get("sc", {}).get(name, {}).get("life", 36000)) / TICKS, 1.0, SCORCH_MAX)
 	_sync_sprite_caches()
 	var entries: Array = _scorch_cache.get(name, [])
 	if entries.is_empty():
@@ -981,14 +1322,143 @@ func _scorch(name: String, at: Vector3) -> void:
 	var e: Array = entries[0] if entries.size() == 1 else entries[randi() % entries.size()]
 	var pool: String = e[0]
 	if pool == "":
-		pool = _pool(e[1], false, true, 120, 0.0, 0.1)
+		pool = _pool(e[1], false, true, SCORCH_CARDS, 0.0, 0.1)
 		if pool == "":
+			var draw := func(made: String) -> void:
+				var place := Vector2(at.x, at.z)
+				if key != "" and _marks.has(key):
+					_marks[key][0] = _own_mark(name, place)  # put down here meanwhile
+				if (key == "" and not _mark_near(name, place)) or (key != "" and _marks.has(key) and _marks[key][0] == null):
+					_scorch_card(name, made, at, float(e[2]), life, key)
+			_when_ready(_pool_key(e[1], false, true), draw, 0.0)
 			return
 		e[0] = pool
-	# A tintable patch takes the ground's colour in Factorio; a dark brown reads on every tile.
-	var c := sprites.emit(pool, at, float(e[2]), SCORCH_SECONDS, Color(0.42, 0.36, 0.3, 0.7))
-	if c != null:
-		c.angle = randf() * TAU
+	_scorch_card(name, pool, at, float(e[2]), life, key)
+
+
+## A tintable patch takes the ground's colour in Factorio; a dark brown reads on every tile.
+func _scorch_card(name: String, pool: String, at: Vector3, width: float, life: float, key: String) -> void:
+	var c := sprites.emit(pool, at, width, life, Color(0.42, 0.36, 0.3, 0.7))
+	if c == null:
+		return
+	c.angle = randf() * TAU
+	if key != "":
+		_marks[key][0] = c
+	elif not blast_old:
+		if _own_marks.size() >= 256:
+			_own_marks.pop_front()
+		_own_marks.append([name, Vector2(at.x, at.z), c, _clock])
+
+
+## The game's own scorch marks (`gf.m`, places and the number of a name in `gf.mn`). Where one was put down here already
+## as its projectile ended, that one is taken for it. With `gf.ma`, the square looked at, the list is whole: what lies in
+## there and isn't listed is gone. Marks outside it stay for their life.
+func _on_marks(msg: Dictionary) -> void:
+	var m := _items(msg.get("m"))
+	var names := _items(msg.get("mn"))
+	var listed := {}
+	var few := m.size() <= SCORCH_CARDS * 3  # (more than a pool holds would push each other out for ever)
+	var i := 0
+	while i + 2 < m.size():
+		var x := int(m[i])
+		var y := int(m[i + 1])
+		var k := int(m[i + 2]) - 1
+		i += 3
+		if k < 0 or k >= names.size():
+			continue
+		var name := str(names[k])
+		var key := "%s %d %d" % [name, x, y]
+		listed[key] = true
+		if _marks.has(key):
+			var there: SpriteFx.Card = _marks[key][0]
+			if there == null or there.age < there.life or not few:
+				continue
+		if not data.get("sc", {}).has(name):
+			continue
+		var place := Vector2(x, y) / 256.0
+		_marks[key] = [_own_mark(name, place), name, place]
+		var cell := _mark_cell(place)
+		if not _mark_cells.has(cell):
+			_mark_cells[cell] = {}
+		_mark_cells[cell][key] = true
+		if _marks[key][0] == null:
+			_scorch(name, Vector3(x / 256.0, 0.03, y / 256.0), key)
+	var ma := _items(msg.get("ma"))
+	if ma.size() != 3:
+		if _marks.size() > SCORCH_CARDS:
+			_tidy_marks()
+		return
+	var middle := Vector2(int(ma[0]), int(ma[1])) / 256.0
+	var half := int(ma[2]) / 256.0
+	for key: String in _marks.keys():
+		if listed.has(key):
+			continue
+		var c: SpriteFx.Card = _marks[key][0]
+		var off := ((_marks[key][2] as Vector2) - middle).abs()
+		var gone := maxf(off.x, off.y) < half
+		if gone and c != null:
+			sprites.kill(c)
+		if gone or c == null or c.age >= c.life:
+			_forget_mark(key)
+	# What was put down here and the game doesn't have (over water, on a building): a second old, so it was looked for.
+	for j in range(_own_marks.size() - 1, -1, -1):
+		var own: Array = _own_marks[j]
+		var off := ((own[1] as Vector2) - middle).abs()
+		if _clock - float(own[3]) > 1.0 and maxf(off.x, off.y) < half:
+			sprites.kill(own[2])
+			_own_marks.remove_at(j)
+
+
+## Whether one of the game's marks of this name lies about there already.
+func _mark_near(name: String, at: Vector2) -> bool:
+	var cell := _mark_cell(at)
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			for key: String in _mark_cells.get(cell + Vector2i(dx, dy), {}):
+				var there: Array = _marks[key]
+				if there[1] == name and (there[2] as Vector2).distance_squared_to(at) < MARK_NEAR * MARK_NEAR:
+					return true
+	return false
+
+
+static func _mark_cell(at: Vector2) -> Vector2i:
+	return Vector2i((at / MARK_CELL).floor())
+
+
+func _forget_mark(key: String) -> void:
+	var cell := _mark_cell(_marks[key][2])
+	_marks.erase(key)
+	var here: Dictionary = _mark_cells.get(cell, {})
+	here.erase(key)
+	if here.is_empty():
+		_mark_cells.erase(cell)
+
+
+## With more marks near than the bridge lists whole: those whose card has made way for newer ones are forgotten, and of our
+## own those it hasn't told of in MARK_MEMORY seconds are taken back (it tells of every new one within a second).
+func _tidy_marks() -> void:
+	for key: String in _marks.keys():
+		var c: SpriteFx.Card = _marks[key][0]
+		if c != null and c.age >= c.life:
+			_forget_mark(key)
+	for j in range(_own_marks.size() - 1, -1, -1):
+		if _clock - float(_own_marks[j][3]) > MARK_MEMORY:
+			sprites.kill(_own_marks[j][2])
+			_own_marks.remove_at(j)
+
+
+## The mark of this name put down here nearest to `at` (at most MARK_NEAR),
+## no longer counted as our own; null for none.
+func _own_mark(name: String, at: Vector2) -> SpriteFx.Card:
+	var best := -1
+	var near := MARK_NEAR * MARK_NEAR
+	for j in _own_marks.size():
+		var own: Array = _own_marks[j]
+		var d := (own[1] as Vector2).distance_squared_to(at)
+		if d < near and own[0] == name and (own[2] as SpriteFx.Card).age < (own[2] as SpriteFx.Card).life:
+			near = d
+			best = j
+	return null if best < 0 else (_own_marks.pop_at(best) as Array)[2]
 
 
 # --- In flight --------------------------------------------------------------------------------------
@@ -1117,7 +1587,7 @@ func _on_flying(msg: Dictionary) -> void:
 	while i + 2 < x.size():
 		var name := str(x[i])
 		var at := Vector2(int(x[i + 1]), int(x[i + 2])) / 256.0
-		if not _played_recently(name, at):
+		if not _played_recently(name, at) and not _in_wave(name, at):
 			var rec: Dictionary = ex_data.get(name, {})
 			explode(name, Vector3(at.x, float(rec.get("h", 0.0)) * HIT_HEIGHT, at.y))
 		i += 3
@@ -1140,11 +1610,14 @@ func _new_flyer(name: String, at: Vector2, now := -1) -> Flyer:
 		f.has_smk = true
 	f.smk_checked = true
 	_cache_flyer_light(f)
+	if not blast_old:
+		_warm_hits(name)
 	var layers := _first_variation(f.rec.get("a", []))
 	if avatar != null:
 		f.near_shooter = Vector2(avatar.position.x, avatar.position.z).distance_squared_to(at) < NEAR_SHOOTER * NEAR_SHOOTER
 	if f.kind == 3 and extra_sounds != null:
 		extra_sounds.throw(name, Vector3(at.x, FLY_HEIGHT, at.y))
+	f.high = _shooter_lift(f)
 	if f.near_shooter and f.kind == 3:
 		if _capsule_aim_script == null:
 			_capsule_aim_script = load(CAPSULE_AIM_SCRIPT)
@@ -1176,7 +1649,18 @@ func _cache_flyer_light(f: Flyer) -> void:
 		f.has_light = true
 
 
+## How high over the ground the plane or helicopter it was shot from flies, 0 for anything else.
+func _shooter_lift(f: Flyer) -> float:
+	var up := avatar.ride_lift.y if avatar != null and avatar.vehicle != 0 and f.near_shooter else 0.0
+	if movers != null and not movers.planes.is_empty():
+		up = maxf(up, movers.planes.height_near(movers, f.first))
+	return up
+
+
 func _register_flyer(id: int, f: Flyer) -> void:
+	if f.high > 0.0:
+		_high_flyers = true
+		return  # (its way down is worked out here: _update_flyers)
 	var nat := _ensure_native()
 	if nat == null:
 		return
@@ -1216,6 +1700,8 @@ func _remove_flyer(id: int) -> void:
 ## How high a flyer is after `d` tiles: bullets and rockets from the gun's height down towards
 ## the target's, capsules on an arc to where they land, artillery shells climbing.
 func _flyer_height(f: Flyer, d: float) -> float:
+	if f.high > 0.0:
+		return FLY_HEIGHT + f.high * maxf(1.0 - d / HIGH_REACH, 0.0)
 	match f.kind:
 		2:
 			return 1.5 + ARTILLERY_HEIGHT * clampf(d / 12.0, 0.0, 1.0)
@@ -1292,13 +1778,18 @@ func _update_flyers(delta: float, now := -1) -> void:
 				for _k in cnt:
 					_smoke(smk_name, Vector3(px + bx + randf_range(-1.0, 1.0) * dev_x, py, pz + bz + randf_range(-1.0, 1.0) * dev_z),
 						Vector3(randf_range(-0.1, 0.1), 0.15, randf_range(-0.1, 0.1)))
-		return
+		if not _high_flyers:
+			return
+	_high_flyers = false
 	var has_cam := _cam != null
 	var cam_bx := _cam_bx
 	var cam_by := _cam_by
 	var opt := fx_opt
 	for id in _flying:
 		var f: Flyer = _flying[id]
+		if f.nat_id >= 0:
+			continue
+		_high_flyers = _high_flyers or f.high > 0.0
 		var ahead := clampf((now - f.at_msec) * 0.001, 0.0, 0.1)
 		var vx := f.vel.x
 		var vy := f.vel.y
@@ -1413,7 +1904,9 @@ func _place_stream(st: Stream) -> void:
 ## looking for the shooter right by the entity found the burning biter (an enemy within 3 tiles)
 ## or nothing (the stream then started where it lands, 1.1 tiles up).
 func _place_flame(st: Stream) -> void:
+	var t0 := Time.get_ticks_usec()
 	_place_flame_ends(st)
+	Probing.add("wfx_nozzle", t0)  # (inside wfx_streams and wfx_msg_pj)
 	if not flame_streams_old:
 		_flame_landing(st)
 
@@ -1448,7 +1941,11 @@ func _place_flame_ends(st: Stream) -> void:
 			st.from = st.to + Vector3(0, MUZZLE_HEIGHT, 0)
 		return
 	var layer := _turret_layer()
-	var found: Array = layer.call("flame_nozzle", st.pos, FLAME_REACH) if layer != null else []
+	# Its turret once found stays its turret; a turret makes a new stream every 4 ticks, so looking again
+	# four times a second for all those in the air was most of the searches.
+	var found: Array = layer.call("nozzle_of", st.shooter_unit) if layer != null and st.turret_lit else []
+	if found.is_empty() and layer != null:
+		found = layer.call("flame_nozzle", st.pos, FLAME_REACH)
 	if not found.is_empty():
 		st.from = found[0]
 		st.shooter_unit = int(found[1])
@@ -1927,9 +2424,12 @@ func _update_beams() -> void:
 # --- On the ground ----------------------------------------------------------------------------------
 
 func _on_ground(msg: Dictionary) -> void:
+	if msg.has("m") and not blast_old:
+		_on_marks(msg)
 	_mark += 1
 	var mark := _mark
 	var l := _items(msg.get("l"))
+	var first := _ground.is_empty()
 	var i := 0
 	while i + 4 < l.size():
 		var id := int(l[i])
@@ -1938,8 +2438,17 @@ func _on_ground(msg: Dictionary) -> void:
 			g = _new_ground(str(l[i + 1]), Vector3(int(l[i + 2]) / 256.0, 0.0, int(l[i + 3]) / 256.0), id)
 			if g != null:
 				_ground[id] = g
+				SoundNotes.ground_started(g.name, g.pos)
+				if g.name == TreeFire.FIRE and not TreeFire.old:
+					g.burn = TreeBurns.lit(Vector2i(int(l[i + 2]), int(l[i + 3])), first \
+						or (avatar != null and avatar.position.distance_to(g.pos) > TreeBurns.FAR_FROM_US), not g.custom)
+				elif g.fire and not TreeFire.old:
+					g.out = _clock + GroundFire.starts(_items(g.rec.get("life")), GroundFire.feeds(_landings(), g.pos), first
+						or (avatar != null and avatar.position.distance_to(g.pos) > TreeBurns.FAR_FROM_US))
 		if g != null:
 			g.seen = mark
+			if g.gone >= 0.0:
+				_back_on_list(id, g)
 			g.gone = -1.0
 			if int(l[i + 4]) >= 0:
 				g.ttl = int(l[i + 4]) / TICKS
@@ -1948,8 +2457,21 @@ func _on_ground(msg: Dictionary) -> void:
 		var g: Ground = _ground[id]
 		if g.seen != mark and g.gone < 0.0:
 			g.gone = 0.0
+			if g.burn != null:
+				TreeBurns.gone(g.burn)
 			if g.custom and on_ground_hook.is_valid():
 				on_ground_hook.call({"event": "end", "id": id, "name": g.name, "pos": g.pos, "fade_out": g.fade_out})
+
+
+## One that left the list and is back before it had faded: it goes on as before.
+func _back_on_list(id: int, g: Ground) -> void:
+	if g.burn != null:
+		if not TreeBurns.fires.has(g.burn.at):
+			TreeBurns.fires[g.burn.at] = g.burn  # (one without smoke of ours is forgotten at once)
+		g.burn = TreeBurns.lit(g.burn.at, true, false)
+	if g.custom and on_ground_hook.is_valid():  # (the add-on was told "end")
+		on_ground_hook.call({"event": "start", "id": id, "name": g.name, "pos": g.pos, "fade_in": g.fade_in,
+			"fade_out": g.fade_out, "handled": false})
 
 
 func _new_ground(name: String, at: Vector3, id := 0) -> Ground:
@@ -1957,6 +2479,16 @@ func _new_ground(name: String, at: Vector3, id := 0) -> Ground:
 	g.name = name
 	g.pos = at
 	g.born = _clock
+	if name == FLARE:
+		var pool := _pool(FLARE_LAYER, false, true, FLARE_CARDS, 0.0, 0.0) if flares_on else ""
+		if pool == "":
+			return null  # (its picture is still being read: asked again with the next `gf`)
+		var c := sprites.emit(pool, at + Vector3(0.0, 0.04, 0.0), _width(FLARE_LAYER), 3600.0)
+		if c != null:
+			g.cards.append([c, 1.0])
+		g.fade_in = 0.0
+		g.fade_out = 0.1
+		return g
 	if data.get("fi", {}).has(name):
 		var is_acid := _is_acid_ground(name)
 		g.rec = data["fi"][name]
@@ -1981,14 +2513,12 @@ func _new_ground(name: String, at: Vector3, id := 0) -> Ground:
 		var layers := _first_variation(g.rec.get("a", []), true)
 		for layer: Array in layers:
 			var pool := _pool(layer, true, is_acid, GROUND_CARDS, 0.0, 0.0)
-			if pool == "":
+			if pool != "":
+				_ground_card(g, layer, pool)
 				continue
-			var h := _height(layer)
-			var emit_pos := at + Vector3(0.0, 0.03, 0.0) if is_acid else at + Vector3(randf_range(-0.15, 0.15), maxf(-float(layer[7][1]), h * 0.42), randf_range(-0.15, 0.15))
-			var c := sprites.emit(pool, emit_pos, _width(layer), 3600.0, _tint(layer))
-			if c != null:
-				c.fps = maxf(float(layer[5]), 0.05) * TICKS
-				g.cards.append([c, clampf(float(g.rec.get("alpha", 1.0)) * 2.0, 0.5, 1.0)])
+			var key := _pool_key(layer, true, is_acid)
+			if _pending.has(key):
+				g.waits.append([key, layer])  # (put down when the picture is there: _update_ground)
 		var patch: Array = [] if in_space else _pick_layer(g.rec.get("bp", []))
 		if not patch.is_empty():
 			var pool := _pool(patch, false, true, 200, 0.05, 0.3)
@@ -2005,30 +2535,89 @@ func _new_ground(name: String, at: Vector3, id := 0) -> Ground:
 		if layer.is_empty():
 			return g
 		var pool := _pool(layer, true, false, GROUND_CARDS, 0.0, 0.0)
-		if pool == "":
-			return g
-		var col = g.rec.get("c")
-		var tint := Color(float(col[0]), float(col[1]), float(col[2]), float(col[3])) if col is Array and col.size() >= 4 else Color(1, 1, 1, 0.6)
-		var spread: Array = g.rec.get("spr", [0, 0])
-		var n := clampi(int(g.rec.get("n", 1)), 1, 16)
-		var w := _width(layer)
-		for k in n:
-			var a := randf() * TAU
-			var r := sqrt(randf())
-			var off := Vector3(cos(a) * r * float(spread[0]) * 0.5, 0.0, sin(a) * r * float(spread[1]) * 0.5)
-			var size := w * randf_range(0.7, 1.1)
-			var c := sprites.emit(pool, at + off + Vector3(0, size * _aspect(layer) * 0.35, 0), size, 3600.0, tint)
-			if c != null:
-				c.fps = maxf(float(layer[5]), 0.05) * TICKS
-				c.spin_rate = randf_range(-0.15, 0.15)
-				g.cards.append([c, tint.a])
+		if pool != "":
+			_cloud_cards(g, layer, pool)
+		elif _pending.has(_pool_key(layer, true, false)):
+			g.waits.append([_pool_key(layer, true, false), layer])
 		return g
 	return null
 
 
+## One layer of a fire's or a puddle's picture.
+func _ground_card(g: Ground, layer: Array, pool: String) -> void:
+	var is_acid := _is_acid_ground(g.name)
+	var h := _height(layer)
+	var emit_pos := g.pos + Vector3(0.0, 0.03, 0.0) if is_acid else g.pos + Vector3(randf_range(-0.15, 0.15), maxf(-float(layer[7][1]), h * 0.42), randf_range(-0.15, 0.15))
+	var c := sprites.emit(pool, emit_pos, _width(layer), 3600.0, _tint(layer))
+	if c != null:
+		c.fps = maxf(float(layer[5]), 0.05) * TICKS
+		g.cards.append([c, clampf(float(g.rec.get("alpha", 1.0)) * 2.0, 0.5, 1.0)])
+
+
+## A cloud's puffs, spread over its width.
+func _cloud_cards(g: Ground, layer: Array, pool: String) -> void:
+	var col = g.rec.get("c")
+	var tint := straight(col) if col is Array and col.size() >= 4 else Color(1, 1, 1, 0.6)
+	var spread: Array = g.rec.get("spr", [0, 0])
+	var n := clampi(int(g.rec.get("n", 1)), 1, 16)
+	var w := _width(layer)
+	for k in n:
+		var a := randf() * TAU
+		var r := sqrt(randf())
+		var off := Vector3(cos(a) * r * float(spread[0]) * 0.5, 0.0, sin(a) * r * float(spread[1]) * 0.5)
+		var size := w * randf_range(0.7, 1.1)
+		var c := sprites.emit(pool, g.pos + off + Vector3(0, size * _aspect(layer) * 0.35, 0), size, 3600.0, tint)
+		if c != null:
+			c.fps = maxf(float(layer[5]), 0.05) * TICKS
+			c.spin_rate = randf_range(-0.15, 0.15)
+			g.cards.append([c, tint.a])
+
+
+## The layers still waiting for their pictures; nothing is asked for again here.
+func _put_waiting(g: Ground) -> void:
+	for i in range(g.waits.size() - 1, -1, -1):
+		var key: String = g.waits[i][0]
+		if _pending.has(key):
+			continue
+		var pool: String = _pools.get(key, "")
+		if pool != "":
+			if data.get("sw", {}).has(g.name):
+				_cloud_cards(g, g.waits[i][1], pool)
+			else:
+				_ground_card(g, g.waits[i][1], pool)
+		g.waits.remove_at(i)
+
+
+var _fed := 0.0  # seconds since the fires on the ground were last fed
+
+
+## Where fire is landing now.
+func _landings() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for st: Stream in _streams.values():
+		if st.alive and not st.name.contains("acid-stream"):
+			out.append(Vector2(st.to.x, st.to.z))
+	return out
+
+
+func _feed_fires(delta: float) -> void:
+	_fed += delta
+	if _fed < GroundFire.EVERY:
+		return
+	var landings := _landings()
+	if not landings.is_empty():
+		for g: Ground in _ground.values():
+			if g.out != INF and GroundFire.feeds(landings, g.pos):
+				g.out = _clock + GroundFire.fed(_items(g.rec.get("life")), g.out - _clock, _fed)
+	_fed = 0.0
+
+
 func _update_ground(delta: float) -> void:
+	if not TreeFire.old:
+		TreeBurns.step(self, delta)
 	if _ground.is_empty():
 		return
+	_feed_fires(delta)
 	var smoke_rate := 1.5
 	var opt := fx_opt
 	_dead_ids.clear()
@@ -2045,12 +2634,18 @@ func _update_ground(delta: float) -> void:
 				_drop_cards(g.cards)
 				_dead_ids.append(id)
 				continue
+		if not g.waits.is_empty():
+			_put_waiting(g)
+		if g.burn != null:
+			a = TreeBurns.flames(g.burn)
+		elif g.out != INF:
+			a *= GroundFire.strength(g.out - _clock, g.fade_out)
 		for entry: Array in g.cards:
 			var c: SpriteFx.Card = entry[0]
 			c.color.a = float(entry[1]) * a
 			if c.age > 3000.0:
 				c.age = 3000.0
-		if g.fire and a > 0.3 and randf() < delta * smoke_rate:
+		if g.fire and g.burn == null and a > 0.3 and randf() < delta * smoke_rate:
 			var tscale := _trail_scale(g.pos) if opt else 1.0
 			if tscale > 0.0 and (tscale >= 1.0 or randf() < tscale):
 				_smoke("soft-fire-smoke", g.pos + Vector3(randf_range(-0.2, 0.2), 1.0, randf_range(-0.2, 0.2)), Vector3(0.1, 0.5, 0.05))
@@ -2127,6 +2722,8 @@ func _update_lights(delta: float) -> void:
 				g.hills_v = hills_v
 				g.hills = GroundHeight.at(g.pos.x, g.pos.z) if hills_on else 0.0
 			_push_want(Vector3(g.pos.x, g.pos.y + 0.8 + g.hills, g.pos.z), Color(1.0, 0.55, 0.2), 2.0 * c.color.a, 7.0)
+	if not FxSettings.effects_enabled:
+		wants.clear()
 	var centre := avatar.position if avatar != null else Vector3.ZERO
 	if wants.size() > MAX_LIGHTS:
 		for w: Array in wants:
@@ -2160,7 +2757,7 @@ func _update_combat_lights(delta: float) -> void:
 	var nat := _ensure_native()
 	if nat == null:
 		return
-	var gain := CombatLights.strength
+	var gain := CombatLights.strength if FxSettings.effects_enabled else 0.0  # (nothing drawn: nothing to light by)
 	nat.call("lights_clear")
 	var fn := _flashes.size()
 	var fi := 0
@@ -2237,7 +2834,7 @@ func _update_combat_lights(delta: float) -> void:
 		if not g.fire or g.cards.is_empty():
 			continue
 		var c: SpriteFx.Card = g.cards[0][0]
-		var a := c.color.a
+		var a := c.color.a * TreeFire.light(sprites.night)
 		if a <= 0.02:
 			continue
 		if g.hills_v != hills_v:
@@ -2307,6 +2904,8 @@ func _refresh_cam() -> void:
 
 
 func _process(delta: float) -> void:
+	if MomentHold.on and world != null:  # (a preview's effects have no world)
+		delta = 0.0  # (the Esc menu's pause, a screenshot: fires, streams, lights and burning trees stand still)
 	_clock += delta
 	if sprites == null:
 		return
@@ -2314,6 +2913,7 @@ func _process(delta: float) -> void:
 	_refresh_cam()
 	if not _pending.is_empty():
 		_finish_pools()
+		Probing.add("wfx_pools", t0)
 	var now := Time.get_ticks_msec()
 	var nat := _ensure_native()
 	if not _recent.is_empty():
@@ -2331,15 +2931,29 @@ func _process(delta: float) -> void:
 			_recent = _recent.slice(keep)
 	elif nat != null:
 		nat.call("dedup_clear")
+	var tp := Time.get_ticks_usec()
 	_update_flyers(delta, now)
+	tp = _part("wfx_flyers", tp)
 	_update_streams(delta)
+	tp = _part("wfx_streams", tp)
 	_update_beams()
 	_update_tracers(delta)
+	tp = _part("wfx_beams", tp)
 	_update_ground(delta)
 	_update_casings()
+	tp = _part("wfx_ground", tp)
+	if not _waves.is_empty() and _clock > float(_waves[0][1]):
+		_waves.pop_front()
 	_update_lights(delta)
+	_part("wfx_lights", tp)
 	_cam_ready = false
 	process_usec = Time.get_ticks_usec() - t0
+
+
+## Notes a part's time for the probe (w_<key> in its frames); when the next part begins.
+func _part(key: String, t0: int) -> int:
+	Probing.add(key, t0)
+	return Time.get_ticks_usec()
 
 
 # --- Sheets -----------------------------------------------------------------------------------------
@@ -2348,9 +2962,8 @@ func _process(delta: float) -> void:
 ## isn't ready yet. Its atlas is made from the sheets in the install on a worker thread the first
 ## time it is asked for (up to 60 ms each on the main thread: a fight's first shots, explosions and
 ## fires, each fire variation its own, made frames of 25-60 ms), so that first effect isn't drawn.
-func _pool(layer: Array, cyclic: bool, flat: bool, capacity: int, fade_in := 0.0, fade_out := 0.15) -> String:
-	var key := "%s@%s:%dx%d:%d%s%s" % [str(layer[0]), str(layer[10]), int(layer[1]), int(layer[2]), int(layer[3]),
-		"c" if cyclic else "", "f" if flat else ""]
+func _pool(layer: Array, cyclic: bool, flat: bool, capacity: int, fade_in := 0.0, fade_out := 0.15, extra := "") -> String:
+	var key := _pool_key(layer, cyclic, flat, extra)
 	if _pools.has(key):
 		return _pools[key]
 	if _pending.has(key):
@@ -2365,11 +2978,33 @@ func _pool(layer: Array, cyclic: bool, flat: bool, capacity: int, fade_in := 0.0
 	return ""
 
 
+static func _pool_key(layer: Array, cyclic: bool, flat: bool, extra := "") -> String:
+	return "%s@%s:%dx%d:%d%s%s%s" % [str(layer[0]), str(layer[10]), int(layer[1]), int(layer[2]), int(layer[3]),
+		"c" if cyclic else "", "f" if flat else "", extra]
+
+
+## What a projectile leaves where it lands, made while it flies (the atomic bomb's alone is 85 MB, so
+## nothing loads that before one is fired).
+func _warm_hits(projectile: String) -> void:
+	if _hits_warmed.has(projectile):
+		return
+	_hits_warmed[projectile] = true
+	var names: Array = []
+	for pair in data.get("pr", {}).get(projectile, {}).get("hit", []):
+		if not _wave_names.has(str(pair[0])):  # (drawn by the wave, from its own pools)
+			names.append(str(pair[0]))
+	prewarm(names)
+
+
 ## Starts making the atlases of these prototypes (explosions, fires, clouds, smokes, scorch marks,
 ## projectiles: every variation) on worker threads, with the settings their effects use, so a
 ## fight's first shots are drawn. pools_pending() counts those still being made.
 func prewarm(names: Array) -> void:
 	for name in names:
+		if not blast_old:
+			_warm_bits(str(name))
+			for row: Array in _items(data.get("wv", {}).get(name)):
+				_wave_pools(row)
 		for layers in data.get("ex", {}).get(name, {}).get("v", []):
 			for layer: Array in layers:
 				_pool(layer, false, false, 48)
@@ -2377,19 +3012,20 @@ func prewarm(names: Array) -> void:
 		if fire is Dictionary:
 			for layers in fire.get("a", []):
 				for layer: Array in layers:
-					_pool(layer, true, false, GROUND_CARDS, 0.0, 0.0)
+					_pool(layer, true, _is_acid_ground(str(name)), GROUND_CARDS, 0.0, 0.0)
 			for v in fire.get("bp", []):
 				if v is Array and not v.is_empty() and v[0] is Array:
 					_pool(v[0], false, true, 200, 0.05, 0.3)
 		for table in ["sw", "sc"]:
 			for v in data.get(table, {}).get(name, {}).get("a", []):
 				if v is Array and not v.is_empty() and v[0] is Array:
-					_pool(v[0], table == "sw", table == "sc", GROUND_CARDS if table == "sw" else 120, 0.0, 0.0 if table == "sw" else 0.1)
+					_pool(v[0], table == "sw", table == "sc", GROUND_CARDS if table == "sw" else SCORCH_CARDS, 0.0, 0.0 if table == "sw" else 0.1)
 		var smoke: Dictionary = data.get("ts", {}).get(name, {})
 		for v in smoke.get("a", []):
 			if v is Array and not v.is_empty() and v[0] is Array:
 				var dur := maxf(float(smoke.get("dur", 60)), 1.0)
-				_pool(v[0], true, false, 400, 0.0, clampf(float(smoke.get("fade", 0)) / dur, 0.1, 0.9))
+				var fade := clampf(float(smoke.get("fade", 0)) / dur, 0.1, 0.9)
+				_pool(v[0], true, false, 400, 0.0, fade, _smoke_extra(fade))
 		for layers in data.get("pr", {}).get(name, {}).get("a", []).slice(0, 1):
 			for layer: Array in layers:
 				_pool(layer, true, false, 256, 0.0, 0.0)
@@ -2413,14 +3049,33 @@ const FIGHT_EFFECTS := ["explosion-gunshot", "explosion-gunshot-small", "explosi
 	"behemoth-spitter-die", "acid-stream-spitter-small", "acid-stream-spitter-medium", "acid-stream-spitter-big",
 	"acid-stream-spitter-behemoth", "acid-splash-fire-spitter-small", "acid-splash-fire-spitter-medium",
 	"acid-splash-fire-spitter-big", "acid-splash-fire-spitter-behemoth", "small-scorchmark-tintable",
-	"medium-scorchmark-tintable", "smoke-fast", "soft-fire-smoke", "wall-explosion"]
+	"medium-scorchmark-tintable", "smoke-fast", "soft-fire-smoke", "wall-explosion", "enemy-damaged-explosion"]
+## A thrown grenade is too short in the air to load its three pictures then; they come with a fight's (21 MB). What a gun
+## fires is loaded when its ammunition is in the gun (warm_guns); shells and rockets of others, while they fly.
+const FIGHT_SHOTS := ["grenade"]
 var _fights_warmed := false
+var _hits_warmed := {}  # projectile -> true
 
 
 func prewarm_fights() -> void:
 	if not _fights_warmed and not data.is_empty():
 		_fights_warmed = true
 		prewarm(FIGHT_EFFECTS)
+		if not blast_old:
+			prewarm(FIGHT_SHOTS)
+			for shot in FIGHT_SHOTS:
+				_warm_hits(shot)
+
+
+## `guns`: [[gun, ammunition, ...], ...] of the character or the vehicle it sits in.
+func warm_guns(list: Array) -> void:
+	if blast_old:
+		return
+	for gun in list:
+		var fired := str(data.get("ammo", {}).get(str(gun[1]), {}).get("p", "")) if gun is Array and gun.size() > 1 else ""
+		if fired != "" and fired != "atomic-rocket" and not _hits_warmed.has(fired):
+			prewarm([fired])
+			_warm_hits(fired)
 
 
 func pools_pending() -> int:
@@ -2442,9 +3097,28 @@ func _finish_pools() -> void:
 		var layer: Array = p[2]
 		# A sheet without an alpha channel (the tesla beams: light on black) only works added on.
 		var additive: bool = int(layer[8]) == 1 or made[3]
-		sprites.add_pool(key, made[0], made[1], int(made[2]), float(layer[2]) / maxf(float(layer[1]), 1.0), additive,
+		sprites.add_pool(key, made[0], made[1], int(made[2]), float(layer[12]) if layer.size() > 12 else _aspect(layer), additive,
 			p[3], p[4], p[5], int(layer[11]) == 1, p[6], p[7])
+		_means[key] = made[4]
 		_pools[key] = key
+	if _pending.is_empty():  # (the sheets they were cut from: hundreds of MB of the computer's memory after a fight)
+		_images_lock.lock()
+		_images.clear()
+		_images_lock.unlock()
+	if not _late.is_empty():
+		_draw_late()
+
+
+## What waited for its picture, now that it is made.
+func _draw_late() -> void:
+	var now := Time.get_ticks_msec()
+	var waiting := _late
+	_late = []
+	for w: Array in waiting:
+		if _pending.has(w[0]):
+			_late.append(w)
+		elif str(_pools.get(w[0], "")) != "" and (int(w[2]) == 0 or now <= int(w[2])):
+			(w[1] as Callable).call(str(w[0]))
 
 
 func _exit_tree() -> void:
@@ -2454,7 +3128,24 @@ func _exit_tree() -> void:
 	_pending.clear()
 
 
-## Fills `out` with [texture, grid, frames, opaque]: the layer's frames cut from its sheet (or
+## The colour of the middle frame of `atlas` on average, each point counting as much as it covers; alpha: how much its
+## visible points cover. From 24 by 24 points at most.
+static func _mean_of(atlas: Image, frame: Rect2i) -> Color:
+	var step := maxi(1, maxi(frame.size.x, frame.size.y) / 24)
+	var sum := Vector3.ZERO
+	var cover := 0.0
+	var seen := 0
+	for y in range(frame.position.y, frame.end.y, step):
+		for x in range(frame.position.x, frame.end.x, step):
+			var c := atlas.get_pixel(x, y)
+			if c.a > 0.1:
+				sum += Vector3(c.r, c.g, c.b) * c.a
+				cover += c.a
+				seen += 1
+	return Color(sum.x / cover, sum.y / cover, sum.z / cover, cover / seen) if seen > 0 else Color.TRANSPARENT
+
+
+## Fills `out` with [texture, grid, frames, opaque, mean colour]: the layer's frames cut from its sheet (or
 ## stripes) into one atlas; opaque when the sheet has no alpha channel. Runs on a worker thread.
 static func _atlas(dir: String, layer: Array, out: Array) -> void:
 	var w := int(layer[1])
@@ -2484,8 +3175,9 @@ static func _atlas(dir: String, layer: Array, out: Array) -> void:
 	n = sources.size()
 	if n == 0:
 		return
-	var cols := clampi(ceili(sqrt(n * float(h) / float(w))), 1, n)
-	var rows := ceili(float(n) / cols)
+	var grid := _grid(w, h, n)
+	var cols := grid.x
+	var rows := grid.y
 	var atlas := Image.create(cols * w, rows * h, false, Image.FORMAT_RGBA8)
 	for i in n:
 		var src: Image = sources[i][0]
@@ -2493,12 +3185,36 @@ static func _atlas(dir: String, layer: Array, out: Array) -> void:
 		var rect := Rect2i(at, Vector2i(w, h)).intersection(Rect2i(Vector2i.ZERO, src.get_size()))
 		if rect.size.x > 0 and rect.size.y > 0:
 			atlas.blit_rect(src, rect, Vector2i((i % cols) * w, (i / cols) * h) + (rect.position - at))
+	var middle := n / 2
+	var mean := _mean_of(atlas, Rect2i((middle % cols) * w, (middle / cols) * h, w, h))
 	var big := maxi(atlas.get_width(), atlas.get_height())
 	if big > ATLAS_MAX:
 		var k := float(ATLAS_MAX) / big
-		atlas.resize(maxi(1, int(atlas.get_width() * k)), maxi(1, int(atlas.get_height() * k)), Image.INTERPOLATE_BILINEAR)
+		var size := Vector2i(maxi(1, int(atlas.get_width() * k)), maxi(1, int(atlas.get_height() * k)))
+		if FxPictures.packs() and mini(size.x, size.y) >= 4:
+			size = size / 4 * 4  # whole blocks
+		atlas.resize(size.x, size.y, Image.INTERPOLATE_BILINEAR)
 	atlas.generate_mipmaps()
-	out.append_array([ImageTexture.create_from_image(atlas), Vector2(cols, rows), n, opaque])
+	out.append_array([ImageTexture.create_from_image(FxPictures.packed(atlas)), Vector2(cols, rows), n, opaque, mean])
+
+
+## Columns and rows of an atlas of `n` frames of `w` by `h` pixels: about square, and where it is compressed (fx_pictures.gd)
+## so many that it is whole blocks of 4 by 4, if that is smaller than as it is.
+static func _grid(w: int, h: int, n: int) -> Vector2i:
+	var cols := clampi(ceili(sqrt(n * float(h) / float(w))), 1, n)
+	var best := Vector2i(cols, ceili(float(n) / cols))
+	if not FxPictures.packs() or maxi(best.x * w, best.y * h) > ATLAS_MAX:  # (one made smaller is brought to whole blocks then)
+		return best
+	var least := best.x * w * best.y * h * 4  # bytes; compressed one a pixel
+	var across := 4 if w % 2 == 1 else (2 if w % 4 == 2 else 1)
+	var down := 4 if h % 2 == 1 else (2 if h % 4 == 2 else 1)
+	var first := (cols + across - 1) / across * across
+	for c in range(first, first + 4 * across, across):
+		var r := (ceili(float(n) / c) + down - 1) / down * down
+		if maxi(c * w, r * h) <= ATLAS_MAX and c * w * r * h < least:
+			best = Vector2i(c, r)
+			least = c * w * r * h
+	return best
 
 
 ## A sheet from the install (kept for the next atlases from it); any thread.
@@ -2544,10 +3260,15 @@ static func _aspect(layer: Array) -> float:
 
 
 static func _tint(layer: Array) -> Color:
-	var t = layer[9]
-	if t is Array and t.size() >= 4:
-		return Color(float(t[0]), float(t[1]), float(t[2]), float(t[3]))
-	return Color.WHITE
+	return straight(layer[9])
+
+
+## A colour of the prototypes as the cards want it. Factorio's are multiplied by their alpha already ("The game usually
+## expects colors to be in pre-multiplied form") and the shader does so again: undone here, as in stickers.gd.
+static func straight(c: Variant) -> Color:
+	if blast_old and c is Array and c.size() >= 4:
+		return Color(float(c[0]), float(c[1]), float(c[2]), float(c[3]))
+	return Stickers.straight(c)
 
 
 ## One layer of a random variation (or variation `index`), the first that isn't light-only.

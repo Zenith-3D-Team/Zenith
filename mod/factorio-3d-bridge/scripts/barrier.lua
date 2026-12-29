@@ -36,11 +36,13 @@ local function traced(err)
   return text
 end
 
+M.traced = traced
+
 local function first_line(text)
   return text:match("^[^\n]*"):sub(1, 300)
 end
 
-local function note(step, text)
+local function note(step, text, quiet)
   local f = seen[step]
   if not f then
     f = { n = 0, first = game.tick, held = 0 }
@@ -50,7 +52,7 @@ local function note(step, text)
   f.n = f.n + 1
   f.last = game.tick
   f.text = text:sub(1, MAX_TEXT)
-  if f.logged and game.tick - f.logged < LOG_EVERY then
+  if quiet or f.logged and game.tick - f.logged < LOG_EVERY then
     f.held = f.held + 1
     return
   end
@@ -72,6 +74,15 @@ function M.call(step, fn, ...)
     error(result, 0)
   end
   return nil
+end
+
+-- A failure caught inside a step, which went on (belt_sim_requeue.lua): noted as the step's own would be; `again`: only
+-- counted, it has been logged.
+function M.failed(step, text, again)
+  note(step, text, again)
+  if M.rethrow then
+    error(text, 0)
+  end
 end
 
 -- Forgets a step's failures: live_check's barrier check fails steps on purpose, and a later check

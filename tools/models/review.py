@@ -31,6 +31,8 @@ import factorio_install  # noqa: E402
 import packs  # noqa: E402
 
 import check  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
 
 GODOT = check.godot_path() or "godot"  # Godot 4.8: $GODOT, else our 4.8 build (check.py godot_path)
 # The owner's review folder is in the main checkout (shared by every worktree).
@@ -218,6 +220,7 @@ def serve(name, port, daytime, direction, mover=None, row=1, gap=5.0):
 def shoot(name, args):
     out = os.path.join(args.out, name)
     os.makedirs(out, exist_ok=True)
+    owner_game.refuse()
     mock = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--serve", name, "--port", str(args.port),
                              "--dir", str(args.dir)] + (["--daytime", "0.5"] if args.night else
                                                         ["--daytime", str(args.daytime)] if args.daytime is not None else [])
@@ -240,10 +243,17 @@ def shoot(name, args):
                "--factorio-port=%d" % args.port, "--port=%d" % (args.port + 1), "--borderless", "--clean-shot",
                "--review-shots=%s@%g" % (out, args.wait), "--review-box=%g,%g,%g" % (w, d, h),
                "--review-views=" + ",".join(views)] + (["--review-aim=%g" % aim] if aim is not None else []) + args.client_arg
-        run = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        errors = [l for l in (run.stdout + run.stderr).splitlines() if "ERROR" in l or "SCRIPT ERROR" in l]
-        saved = [l for l in run.stdout.splitlines() if l.startswith("review shot")]
+        cap = frame_cap.choose("look", args.fps_cap)
+        cmd = cap.apply(cmd, copy_to=os.path.join(out, "settings.cfg"))  # (the player's own look, in a copy)
+        run = owner_game.open_window(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            said = run.communicate(timeout=180)[0]
+        finally:
+            run.kill()
+        errors = [l for l in said.splitlines() if "ERROR" in l or "SCRIPT ERROR" in l]
+        saved = [l for l in said.splitlines() if l.startswith("review shot")]
         print("%-28s %d shots%s" % (name, len(saved), ("  " + errors[0][:150]) if errors else ""))
+        print(cap.result(log=os.path.join(out, "godot.log"), no_ups="no game"))
     finally:
         mock.kill()
 
@@ -268,6 +278,7 @@ def main(argv):
     parser.add_argument("--serve", help=argparse.SUPPRESS)
     parser.add_argument("--daytime", type=float, help="the mock's clock stopped at this time of day (Factorio's "
                         "0 noon, 0.5 midnight): 0.3 for a low sun and long shadows")
+    frame_cap.add_argument(parser, "look")
     args = parser.parse_args(argv)
     if args.serve:
         serve(args.serve, args.port, args.daytime, args.dir, args.mover, args.row, args.row_gap)

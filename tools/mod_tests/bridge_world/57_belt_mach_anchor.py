@@ -288,7 +288,7 @@ def test_put_ir(on_flag):
     ma_opt("anchor_put_ir " + ("on" if on_flag else "off"))
     r0 = int(ma_bs.counts.ins_told or 0)
     F.set_hand(ins_ir, AX + 4, AY + 3, "iron-plate")
-    ma_tick(8, hello=ir_hello)
+    ma_tick(16, hello=ir_hello)  # (a fast inserter's half turn takes 13 ticks; before it could land it isn't looked at)
     F.set_hand(ins_ir, AX + 4, AY + 5, None)
     ma_tick(8, hello=ir_hello)
     return int(ma_bs.counts.ins_told or 0) - r0

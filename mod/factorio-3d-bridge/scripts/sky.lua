@@ -20,6 +20,8 @@ function M.tick()
     t = "sky",
     d = math.floor(surface.daytime * 1000 + 0.5) % 1000,
     n = math.floor(surface.darkness * 1000 + 0.5),
+    -- The sun always shines here, whatever the clock says (the client's colours of the day go by the clock).
+    ad = surface.always_day and 1 or nil,
   })
 end
 

@@ -8,17 +8,33 @@ extends Node
 ## At the limit it asks the tree to quit with exit code 1; a main thread that never gets back to
 ## the loop can't answer, so a thread of its own crashes the process HARD_STOP seconds later (a
 ## crash exits non-zero, OS.kill would exit 0).
+##
+## A test that is the main loop itself (`extends SceneTree`, run with -s) hangs just so after a script error, and by hand
+## nothing ends it: it calls watch(self) first thing in _initialize.
 
 const DEFAULT_LIMIT := 300.0
 const HARD_STOP := 20.0
+## A test script's own limit: they take seconds.
+const SCRIPT_LIMIT := 120.0
 
 var _limit := DEFAULT_LIMIT
 var _thread := Thread.new()
 var _stop := false
+var _is_child := true
+
+
+## The same guard for a test script (`-s`). It must be called in _initialize, before anything that can fail; a test that quits
+## in time never notices it.
+static func watch(tree: SceneTree, limit := SCRIPT_LIMIT) -> void:
+	var dog = load("res://tests/test_watchdog.gd").new()
+	dog.name = "Watchdog"
+	dog._is_child = false
+	dog._limit = limit
+	tree.root.add_child(dog)  # (ready once _initialize has ended, also when it ended in an error)
 
 
 func _ready() -> void:
-	if get_parent().get_script() == null:
+	if _is_child and get_parent().get_script() == null:
 		print("FAIL the test's script didn't compile: its error is printed above")
 		print("FAILS: 1")
 		get_tree().quit(1)
@@ -37,7 +53,7 @@ func _exit_tree() -> void:
 
 
 func _time_up() -> void:
-	print("FAIL the test ran past its time limit of %d seconds" % _limit)
+	print("FAIL the test ran past its time limit of %d seconds (a script error above?)" % _limit)
 	print("FAILS: 1")
 	get_tree().quit(1)
 

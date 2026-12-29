@@ -8,6 +8,8 @@ const ServerLauncher := preload("res://scripts/menu/server_launcher.gd")
 const Saves := preload("res://scripts/menu/saves.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Programs := preload("res://scripts/menu/programs.gd")
+const SaveFiles := preload("res://scripts/menu/save_files.gd")
 const AutosaveIndicator := preload("res://scripts/ui/factorio/autosave_indicator.gd")
 
 var passes := 0
@@ -144,6 +146,139 @@ func stop(save_first: bool) -> void:
 	return inst
 
 
+## The real stop() with a program that only waits as Factorio; `on_quit` is what it does when it is told to /quit.
+func _make_quitting_launcher(data_dir_path: String) -> Node:
+	var s := GDScript.new()
+	s.source_code = """extends "res://scripts/menu/server_launcher.gd"
+var asked: Array = []
+var said: Array = []
+var on_quit := Callable()
+var cant_save := ""
+
+class FakeRcon extends "res://scripts/menu/rcon.gd":
+	func is_open() -> bool:
+		return true
+
+func _init() -> void:
+	rcon = FakeRcon.new()
+	progress.connect(func(text: String, _f: float) -> void: said.append(text))
+
+func _run_rcon_retry(command: String, _timeout_msec := 0) -> String:
+	asked.append(command)
+	if command == "/quit":
+		on_quit.call()
+	return ""
+
+func save_as(save_name: String, _dest_path := "") -> bool:
+	asked.append("save as " + save_name)
+	error = cant_save
+	return cant_save == ""
+"""
+	s.reload()
+	var l: Node = s.new()
+	l.data_dir = data_dir_path
+	return l
+
+
+func _run_sleeper(l: Node) -> void:
+	l.pid = Programs.start("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 60"]) if OS.get_name() == "Windows" \
+		else Programs.start("/bin/sh", ["-c", "exec sleep 60"])
+
+
+## Always play a copy: leaving waits for a save that is still being written, and says it when it came to nothing.
+func _stopping(saves_dir: String, data_dir: String) -> void:
+	var path := saves_dir.path_join("Slow.zip")
+	var half := saves_dir.path_join("Slow.tmp.zip")
+	var l := _make_quitting_launcher(data_dir)
+	add_child(l)
+	l.quit_timeout_msec = 700
+	_write(path, "as it was")
+	_age(path)
+	l.init_save_target(path)
+	_run_sleeper(l)
+	l.on_quit = func() -> void:
+		var f := FileAccess.open(half, FileAccess.WRITE)
+		for i in 10:  # (2 s, well over the 0.7 it may stand still)
+			f.store_string("more of it ")
+			f.flush()
+			await get_tree().create_timer(0.2).timeout
+		f.close()
+		DirAccess.rename_absolute(half, path)
+		Programs.stop(l.pid)
+	await l.stop(true)
+	check(FileAccess.get_file_as_string(path) == "more of it ".repeat(10), "quit: waited for while the save grows: %s" % FileAccess.get_file_as_string(path).left(40))
+	check(l.said.any(func(t: String) -> bool: return t.contains("Factorio") and t.contains("\"Slow\"")), "quit: it says what it waits for: %s" % [l.said])
+	check(SaveFiles.unsaved() == "", "quit: saved, so nothing to say: " + SaveFiles.unsaved())
+
+	# It writes nothing at all: ended after the wait as ever, and it is said at the next start.
+	_age(path)
+	_run_sleeper(l)
+	l.on_quit = func() -> void: pass
+	var began := Time.get_ticks_msec()
+	await l.stop(true)
+	check(Time.get_ticks_msec() - began < 15000 and not l.is_running(), "quit: a Factorio that writes nothing is ended")
+	check(SaveFiles.unsaved().contains("\"Slow\" could not be saved: Factorio didn't write the save"), "quit: and it is written down: " + SaveFiles.unsaved())
+	SaveFiles.unsaved_told()
+
+	# It never comes to an end: the upper limit.
+	l.quit_limit_msec = 2000
+	_age(path)
+	_run_sleeper(l)
+	var going := [true]
+	l.on_quit = func() -> void:
+		var f := FileAccess.open(half, FileAccess.WRITE)
+		while going[0]:
+			f.store_string("on and on ")
+			f.flush()
+			await get_tree().create_timer(0.1).timeout
+		f.close()
+	began = Time.get_ticks_msec()
+	await l.stop(true)
+	going[0] = false
+	check(Time.get_ticks_msec() - began < 15000 and not l.is_running() and SaveFiles.unsaved().contains("still writing"), "quit: not for ever: " + SaveFiles.unsaved())
+	SaveFiles.unsaved_told()
+	await get_tree().create_timer(0.3).timeout
+
+	# Started from an autosave: it goes into the world's own save, and when that fails it is said.
+	var auto := saves_dir.path_join("_autosave3.zip")
+	_write(auto, "the autosave")
+	l.init_save_target(auto, {"name": "Slow", "path": path})
+	l.asked.clear()
+	l.cant_save = "The server didn't save (no room)"
+	_run_sleeper(l)
+	await l.stop(true)
+	check(l.asked == ["save as Slow"] and FileAccess.get_file_as_string(auto) == "the autosave", "autosave: saved under the world's name, never into the autosave: %s" % [l.asked])
+	check(SaveFiles.unsaved().contains("The last minutes of \"Slow\" could not be saved: the server didn't save (no room).") and SaveFiles.unsaved().contains("Your save from "),
+		"autosave: it couldn't be saved, and that is written down: " + SaveFiles.unsaved())
+	# In a game started right away it is a line there, once.
+	var game := _make_standin_main()
+	add_child(game)
+	var fe := _make_front_end(game, _make_standin_launcher(data_dir))
+	await get_tree().process_frame
+	fe._show_main_menu()
+	fe.state = FrontEndScript.State.PLAYING
+	for i in 3:
+		await get_tree().process_frame
+	check(game.messages.size() == 1 and str(game.messages[0]).contains("\"Slow\"") and SaveFiles.unsaved() == "", "a game is on: a line in it, once: %s" % [game.messages])
+	fe.queue_free()
+	game.queue_free()
+	l.cant_save = ""
+	_run_sleeper(l)
+	await l.stop(true)
+	check(SaveFiles.unsaved() == "", "autosave: saved, nothing to say")
+	l.queue_free()
+	await get_tree().process_frame
+
+
+## As if saved an hour ago: its time tells whether it was written since.
+func _age(path: String) -> void:
+	var out: Array = []
+	if OS.get_name() == "Windows":
+		OS.execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "(Get-Item -LiteralPath '%s').LastWriteTime = (Get-Date).AddHours(-1)" % path], out)
+	else:
+		OS.execute("/bin/sh", ["-c", "touch -t 202601010000 '%s'" % path], out)
+
+
 func _make_front_end(main_node: Node, fake_launcher: Node) -> Node:
 	var fe: Node = FrontEndScript.new()
 	fe.main = main_node
@@ -169,6 +304,7 @@ func _run() -> void:
 	DirAccess.make_dir_recursive_absolute(data_saves)
 	Settings.set_value("factorio", "saves", saves_dir)
 	Settings.set_value("factorio", "server_data", data_dir)
+	Settings.set_value("factorio", "save_mode", "copy")  # played in place: world_save_test.gd
 
 	# --- Q24: autosave name detection & origin tracking ---
 	check(Saves.is_autosave_name("_autosave1"), "Q24: _autosave1 is autosave")
@@ -224,8 +360,13 @@ func _run() -> void:
 
 	# Safe target path never writes outside saves_dir
 	var outside := ServerLauncher._safe_target_path("MyBase", "D:/elsewhere/Factorio/saves/MyBase.zip")
-	check(outside == saves_dir.path_join("MyBase.zip"),
-		"Q24: external origin path falls back into saves_dir: %s" % outside)
+	check(outside == "" and ServerLauncher._safe_target_path("MyBase") == saves_dir.path_join("MyBase.zip"),
+		"Q24: an origin outside saves_dir is never taken for the save of that name in it: %s" % outside)
+	var strange := ServerLauncher.new()
+	strange.data_dir = data_dir
+	strange.init_save_target(saves_dir.path_join("_autosave7.zip"), {"name": "MyBase", "path": "D:/elsewhere/Factorio/saves/MyBase.zip"})
+	check(strange.needs_save_name() and strange.save_target_path == "", "Q24: such an autosave asks for a name")
+	strange.free()
 	var inside := ServerLauncher._safe_target_path("MyBase", orig_path)
 	check(inside == orig_path.simplify_path(),
 		"Q24: subfolder origin inside saves_dir is preserved: %s" % inside)
@@ -514,6 +655,7 @@ func _prepare() -> bool:
 		lk.queue_free()
 	Switches.reset_cache()
 	Settings.reset_value("factorio", "executable")
+	await _stopping(saves_dir, data_dir)
 
 	Switches.reset_cache()
 	Settings.reset_value("factorio", "saves")

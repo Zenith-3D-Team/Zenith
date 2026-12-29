@@ -9,6 +9,9 @@ const WireEncode := preload("res://tests/wire_encode.gd")
 const MessageDecode := preload("res://scripts/net/message_decode.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const BridgeScript := preload("res://scripts/net/bridge.gd")
+const Switches := preload("res://scripts/switches.gd")
+const BeltPlayback := preload("res://scripts/net/belt_playback.gd")
+const MachineState := preload("res://scripts/net/machine_state.gd")
 
 var rng := RandomNumberGenerator.new()
 var fails := 0
@@ -36,6 +39,9 @@ func _initialize() -> void:
 	var nat: RefCounted = ClassDB.instantiate("WireDecodeNative")
 	_test_wire_encode_round_trip(nat)
 	_test_golden_vectors(nat)
+	_test_record_lengths(nat)
+	_test_playback(nat)
+	_test_machine_state(nat)
 	_test_tiles_from_runs(nat)
 	_test_chart_rgb(nat)
 	_test_packet_text(nat)
@@ -115,6 +121,37 @@ func _test_wire_encode_round_trip(nat: RefCounted) -> void:
 	var rt_bfar: Dictionary = WireEncode.round_trip(bfar_msg, 5)
 	_check(rt_bfar.get("t") == "bfar" and rt_bfar.get("cx") == -4 and rt_bfar.get("cy") == 9, "bfar header round-trip")
 	_check(rt_bfar.get("l") == PackedInt32Array(bfar_msg["l"]) and rt_bfar.get("c") == PackedInt32Array(bfar_msg["c"]) and rt_bfar.get("h") == PackedInt32Array(bfar_msg["h"]), "bfar lists round-trip")
+
+
+## A record's length too large for 64-bit sums is refused like any other length that doesn't fit its block.
+func _test_record_lengths(nat: RefCounted) -> void:
+	var huge := 9223372036854775807
+	# lg: [gid, flags, n, key x n]; gr: [gid, tick, lanes, seq, key, n, (4 numbers) x n].
+	var cases := [["lg", 6, [], [17, 0, huge, 0, huge, 0, 1, 0]],
+		["gr", 8, [[], [], [], [], [], []], [1, 0, 1, 0, 9, 4611686018427387904]]]
+	for c: Array in cases:
+		var body := PackedByteArray()
+		for v in [c[1], 1, 1, 6, 0, 0, 0, 0, 0]:
+			_u32(body, v)
+		for f in 8:
+			body.append(4)
+			_u32(body, 0)
+		body.append(4)
+		_u32(body, 0)
+		_u32(body, 0)
+		var empties: Array = c[2] if not (c[2] as Array).is_empty() else [[]]
+		for blk in empties:
+			body.append(4)
+			_u32(body, 0)
+		body.append(8)
+		_u32(body, (c[3] as Array).size())
+		for v: int in c[3]:
+			_u32(body, v & 0xFFFFFFFF)
+			_u32(body, (v >> 32) & 0xFFFFFFFF)
+		var part := PackedByteArray([WireDecode.WIRE_MAGIC, c[1]])
+		part.append_array(_frame(WireDecode.KIND_BS, 0, body))
+		var r: Array = nat.read(part, WireDecode.WIRE_VERSION)
+		_check((r[0] as Array).is_empty() and int(r[3]) == 1, "bs %s record with an oversized length refused" % c[0])
 
 
 func _test_golden_vectors(nat: RefCounted) -> void:
@@ -227,6 +264,160 @@ func _test_golden_vectors(nat: RefCounted) -> void:
 	_check(gn10 == want10, "golden v10 bs.pf")
 	part10[1] = 9
 	_check((nat.read(part10, WireDecode.WIRE_VERSION)[0] as Array).is_empty(), "golden v9 bs with pf block refused")
+
+
+## `pb` (wire version 11): the bytes tools/mod_tests/test_binary.py has too, against its JSON form; the hello; the count.
+const PB_BYTES := ("f30b18005600000040e2010006010102020000000200000002000000ffffffff2c01047111010007"
+	+ "0001110000000000020000000800411f0000000002711101000000ffffffff80000240b743ba0000"
+	+ "5b37303030312c2272617265225d18001400000041e2010006010101000000000000000000000000")
+
+
+func _test_playback(nat: RefCounted) -> void:
+	var data := PB_BYTES.hex_decode()
+	var r: Array = nat.read(data, WireDecode.WIRE_VERSION)
+	var got: Array = r[0]
+	_check(int(r[3]) == 0 and got.size() == 2, "pb: two frames read")
+	if got.size() != 2:
+		return
+	var text := '{"t":"pb","k":123456,"e":6,"on":1,"part":1,"parts":2,"n":[4294967295,300,4,70001,7,1],'
+	text += '"l":[8001,2,70001,0,4294967295,128,800000000002,0],"d":[17,34359738370],"qu":[70001,"rare"]}'
+	var want: Dictionary = (nat.parse_json_packet(text) as Dictionary)["data"]
+	var plain := WireDecode.plain(got[0])
+	_check(plain.size() == want.size(), "pb: the fields its JSON has")
+	for key: String in want:
+		var a: Variant = plain.get(key)
+		if key in ["n", "l", "d"]:
+			var ints: Array = []
+			for v: Variant in want[key]:
+				ints.append(int(v))
+			_check(a == ints, "pb: %s as in JSON: %s" % [key, a])
+		elif key == "qu":
+			_check(int(a[0]) == 70001 and str(a[1]) == "rare" and (a as Array).size() == 2, "pb: qu: %s" % [a])
+		else:
+			_check(str(a) == str(want[key]) or int(a) == int(want[key]), "pb: %s as in JSON: %s" % [key, a])
+	var quiet: Dictionary = got[1]
+	_check(int(quiet["k"]) == 123457 and int(quiet["on"]) == 1 and quiet["l"].is_empty() and quiet["n"].is_empty()
+		and quiet["d"].is_empty() and not quiet.has("qu"), "pb: a quiet tick is a message with nothing in it")
+	var refused: Array = nat.read(data, 10)
+	_check(int(refused[3]) == 1, "pb: version 11 refused by a reader of 10")
+	var flagged := data.duplicate()
+	flagged[3] = 1
+	_check(int((nat.read(flagged, WireDecode.WIRE_VERSION) as Array)[3]) == 1, "pb: a frame with flags is refused, as protocol.py does")
+	for cut in range(1, 86):
+		var short := data.slice(0, 8 + 86 - cut)
+		short.encode_u32(4, 86 - cut)
+		var rs: Array = nat.read(short, WireDecode.WIRE_VERSION)
+		_check(int(rs[3]) == (0 if cut == 14 else 1), "pb: cut by %d bytes" % cut)
+
+	# A library that doesn't know pb: the hello must not say it.
+	_check(BeltPlayback.reads_pb(nat), "pb: this library reads the sample")
+	_check(not BeltPlayback.reads_pb(OldReader.new()), "pb: a library without pb is found out")
+	_check(not BeltPlayback.reads_pb(null), "pb: so is a missing one")
+
+	# The hello says pb only with --belt-playback=live.
+	var br: Node = BridgeScript.new()
+	for on: bool in [false, true]:
+		Switches.set_test_args(PackedStringArray(["--belt-playback=live"]) if on else PackedStringArray([]))
+		br.set("capture", [])
+		br.call("_send_hello")
+		var hello: Dictionary = JSON.parse_string(str((br.get("capture") as Array)[-1]))
+		_check(hello.has("pb") == on, "pb in the hello: %s with the switch %s" % [hello.get("pb"), on])
+	Switches.set_test_args(PackedStringArray([]))
+
+	# The count: ticks 0..99, 40 lost, 50 with a part missing, 60 and 61 the other way round, then stopped.
+	var stats: Dictionary = br.get("stats")
+	var ticks := range(0, 60) + [61, 60] + range(62, 100)
+	for k: int in ticks:
+		if k != 40:
+			br.call("_handle", {"t": "pb", "k": 1000 + k, "e": 6, "on": 1, "part": 1, "parts": 2 if k == 50 else 1,
+				"n": [], "l": [9 + 8 * (k % 6), 1, 5, 0, 100 + 8 * (k % 6), 0], "d": []}, true, false)
+	_check(int(stats.get("pb_missing", 0)) == 2 and int(stats.get("pb_ticks", 0)) == 70 and int(stats.get("pb_late", 0)) == 0,
+		"pb: missing ticks counted: %s" % [stats])
+	_check(int(stats.get("pb_msgs", 0)) == 99 and int(stats.get("pb_lanes", 0)) == 198, "pb: messages and lanes counted")
+	for i in 3:
+		br.call("_handle", {"t": "pb", "k": 1100 + i, "e": 6, "on": 0, "part": 1, "parts": 1, "n": [], "l": [], "d": []}, true, false)
+	_check(int(stats.get("pb_stops", 0)) == 1 and int(stats.get("pb_ticks", 0)) == 100 and int(stats.get("pb_missing", 0)) == 2,
+		"pb: a stop judged once: %s" % [stats])
+	_check(int(stats.get("pb_forgot", 0)) == 0, "pb: lanes on their own phase: nothing forgotten")
+	br.free()
+
+	# A message from before the stop comes after it: not a new start. One from after it is, and a stop's late copy isn't one.
+	var late := {}
+	var pb: RefCounted = BeltPlayback.new()
+	_pb(pb, late, 100, [9])
+	_pb(pb, late, 102, [], [], 0)
+	_pb(pb, late, 101, [17])
+	_check(int(late.get("pb_late", 0)) == 1 and int(late.get("pb_lanes", 0)) == 1, "pb: older than the stop: left out: %s" % [late])
+	_pb(pb, late, 105, [9])
+	_pb(pb, late, 104, [], [], 0)
+	_pb(pb, late, 111, [9])
+	_check(int(late.get("pb_stops", 0)) == 1 and int(late.get("pb_late", 0)) == 2 and int(late.get("pb_forgot", 0)) == 0,
+		"pb: a stop's copy after the new start: %s" % [late])
+
+	# A lane on another phase: forgotten once, then known anew. Not after it left, or wasn't listed for 10 readings.
+	var phase := {}
+	pb = BeltPlayback.new()
+	_pb(pb, phase, 200, [9, 17, 25])
+	_pb(pb, phase, 206, [9])
+	_check(int(phase.get("pb_forgot", 0)) == 0, "pb: the same phase")
+	_pb(pb, phase, 207, [9])
+	_pb(pb, phase, 208, [17])
+	_pb(pb, phase, 213, [9])
+	_check(int(phase.get("pb_forgot", 0)) == 1, "pb: another phase: everything forgotten, once: %s" % [phase])
+	_pb(pb, phase, 219, [], [9])
+	_pb(pb, phase, 221, [9])
+	_pb(pb, phase, 285, [9, 17])
+	_check(int(phase.get("pb_forgot", 0)) == 1, "pb: a lane that left has no phase: %s" % [phase])
+
+
+## A reader as in a library from before wire version 11.
+class OldReader extends RefCounted:
+	func read(_packet: PackedByteArray, _version: int) -> Array:
+		return [[], PackedInt32Array(), -1, 1]
+
+
+func _pb(pb: RefCounted, stats: Dictionary, k: int, lanes: Array, gone: Array = [], on: int = 1) -> void:
+	var l: Array = []
+	for lane: int in lanes:
+		l.append_array([lane, 0])
+	pb.call("take", {"t": "pb", "k": k, "e": 6, "on": on, "part": 1, "parts": 1, "n": [], "l": l, "d": gone}, stats)
+
+
+## `mst` (wire version 12): the bytes tools/mod_tests/test_binary.py has too; and the hello, that says it only when this
+## library reads it.
+const MST_BYTES := ("f30c19011e00000040e201000900000003000000ffffffff002076000000"
+	+ "061007000000ff00")
+
+
+func _test_machine_state(nat: RefCounted) -> void:
+	var data := MST_BYTES.hex_decode()
+	var r: Array = nat.read(data, WireDecode.WIRE_VERSION)
+	_check(int(r[3]) == 0 and (r[0] as Array).size() == 1, "mst: one frame read")
+	if (r[0] as Array).size() != 1:
+		return
+	var msg: Dictionary = r[0][0]
+	_check(str(msg["t"]) == "mst" and int(msg["k"]) == 123456 and int(msg["r"]) == 9
+		and msg["l"] == PackedInt64Array([4294967295, 32 * 256, 118, 6 + 16 * 256, 7, 255]), "mst: %s" % [msg])
+	_check(int((nat.read(data, 11) as Array)[3]) == 1, "mst: version 12 refused by a reader of 11")
+	var unflagged := data.duplicate()
+	unflagged[3] = 0
+	_check(int((nat.read(unflagged, WireDecode.WIRE_VERSION) as Array)[3]) == 1, "mst: a frame not marked reliable is refused")
+	for cut in range(1, 31):
+		var short := data.slice(0, 8 + 30 - cut)
+		short.encode_u32(4, 30 - cut)
+		_check(int((nat.read(short, WireDecode.WIRE_VERSION) as Array)[3]) == 1, "mst: cut by %d bytes" % cut)
+
+	_check(MachineState.reads(nat), "mst: this library reads the sample")
+	_check(not MachineState.reads(OldReader.new()) and not MachineState.reads(null), "mst: an older library is found out, and a missing one")
+	var br: Node = BridgeScript.new()
+	for old: bool in [false, true]:
+		Switches.set_test_args(PackedStringArray(["--machine-state=old"]) if old else PackedStringArray([]))
+		br.set("capture", [])
+		br.call("_send_hello")
+		var hello: Dictionary = JSON.parse_string(str((br.get("capture") as Array)[-1]))
+		_check(hello.has("mst") != old, "mst in the hello: %s with --machine-state=%s" % [hello.get("mst"), "old" if old else "on"])
+	Switches.set_test_args(PackedStringArray([]))
+	br.free()
 
 
 func _test_tiles_from_runs(nat: RefCounted) -> void:

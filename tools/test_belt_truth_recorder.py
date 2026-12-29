@@ -401,5 +401,40 @@ class TestLeanRecorder(unittest.TestCase):
             self.assertEqual(sorted(tr["full"][0][t]), sorted(tr["lean"][0][t]), "tick %d" % t)
 
 
+@unittest.skipIf(lua52 is None, "needs lupa (Lua 5.2)")
+class TestWalker(unittest.TestCase):
+    """--walk: TICK_LUA finds the character where it stands and moves it along the axis, there and back."""
+
+    def _walk(self, axis, a0, a1, other, start, stands):
+        fake = Fake()
+        fake.run("""
+        CHAR = {valid = true, teleport = function(p) CHAR.x, CHAR.y = p[1], p[2] end}
+        BT = {feeds = {}, stop_go = {}, s = {find_entities_filtered = function(f)
+          local dx, dy = f.position[1] - CHAR.x, f.position[2] - CHAR.y
+          return f.type == "character" and dx * dx + dy * dy <= f.radius * f.radius and {CHAR} or {}
+        end}}
+        script = {on_nth_tick = function(n, f) TICK = f end}
+        """)
+        fake.lua.execute("CHAR.x, CHAR.y = %g, %g" % stands)
+        for c in (T.sc(T.TICK_LUA), T.walk_save_command(axis, a0, a1, other, 60.0, start)):
+            fake.run(c[len("/sc "):])
+        char, seen = fake.lua.globals().CHAR, []
+        for t in range(1, 41):
+            fake.lua.execute("TICK({tick = %d})" % t)
+            seen.append((char.x, char.y))
+        return seen
+
+    def test_along_x(self):
+        seen = self._walk("x", 100, 110, -26, 103, (103.4, -25.5))
+        self.assertEqual(seen[:8], [(103 + i, -26) for i in range(1, 8)] + [(109, -26)])
+        self.assertEqual({p[0] for p in seen}, set(range(100, 111)))
+
+    def test_along_y(self):
+        # (It looked at (y, x), so a walk along y found no character unless the two were nearly the same.)
+        seen = self._walk("y", 100, 110, -26, 103, (-25.5, 103.4))
+        self.assertEqual(seen[:8], [(-26, 103 + i) for i in range(1, 8)] + [(-26, 109)])
+        self.assertEqual({p[1] for p in seen}, set(range(100, 111)))
+
+
 if __name__ == "__main__":
     unittest.main()

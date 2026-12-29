@@ -15,6 +15,7 @@ extends RefCounted
 ##   show_logistic=true      logistic networks, turret coverage, train stop names, worker robots,
 ##   show_turrets=false      rail signal states, recipe icons
 ##   show_stops=true
+##   show_players=true     player names on the map view
 ##   show_robots=true
 ##   show_signals=false
 ##   show_recipes=false
@@ -25,6 +26,7 @@ extends RefCounted
 signal changed(key: String)
 
 const Settings := preload("res://scripts/menu/settings.gd")
+const SettingTypes := preload("res://scripts/menu/setting_types.gd")
 
 ## Default, minimum, maximum (no range for booleans).
 const OPTIONS := {
@@ -37,6 +39,7 @@ const OPTIONS := {
 	"map/show_logistic": [true],
 	"map/show_turrets": [false],
 	"map/show_stops": [true],
+	"map/show_players": [true],
 	"map/show_robots": [true],
 	"map/show_signals": [false],
 	"map/show_recipes": [false],
@@ -50,6 +53,7 @@ const MAP_LAYERS := [
 	["map/show_logistic", "Logistic networks"],
 	["map/show_turrets", "Turret coverage"],
 	["map/show_stops", "Train stop names"],
+	["map/show_players", "Player names"],
 	["map/show_robots", "Worker robots"],
 	["map/show_signals", "Rail signal states"],
 	["map/show_recipes", "Recipe icons"],
@@ -96,6 +100,9 @@ func set_value(key: String, value: Variant, persist := true) -> void:
 func _clean(key: String, value: Variant) -> Variant:
 	var spec: Array = OPTIONS[key]
 	var default = spec[0]
+	value = SettingTypes.as_like(value, default)
+	if value == null:
+		value = default
 	if default is bool:
 		return bool(value)
 	if default is int:

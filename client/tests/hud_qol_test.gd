@@ -24,6 +24,8 @@ const CameraRig := preload("res://scripts/player/camera_rig.gd")
 const MapView := preload("res://scripts/ui/factorio/map_view.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const Hud := preload("res://scripts/ui/hud.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 
 var fails := 0
@@ -49,11 +51,47 @@ func _run() -> void:
 	await _zoom()
 	_map_zoom()
 	await _shift_wheel()
+	await _refusals()
+	_refusal_words()
 	await get_tree().process_frame
 	await get_tree().process_frame
 	print("HUD QOL FAILS: %d" % fails)
 	TestEnv.clean()
 	get_tree().quit(1 if fails > 0 else 0)
+
+
+## Refusals are one flying text at the pointer, however quickly they repeat; the setting off: at the top.
+func _refusals() -> void:
+	get_tree().root.size = Vector2i(1280, 720)  # (64 by 64 without a window)
+	var hud := Hud.new()
+	add_child(hud)
+	await get_tree().process_frame
+	hud.pointer = func() -> Vector2: return Vector2(400, 300)
+	var top: int = hud._messages.get_child_count()
+	for i in 8:
+		hud.show_refusal("Refusal test")
+	var label: Label = hud._refusal
+	var same: int = hud._messages.get_parent().get_children().filter(
+		func(n: Node) -> bool: return n is Label and (n as Label).text == "Refusal test").size()
+	check(label != null and label.visible and same == 1 and hud._messages.get_child_count() == top,
+		"refusals: eight repeats are one text, none at the top")
+	check(label != null and absf(label.position.x + label.size.x * 0.5 - 400.0) < 1.0 and label.position.y + label.size.y < 300.0,
+		"refusals: centred just above the pointer")
+	Settings.set_value("interface", "refusal_at_pointer", false)
+	hud.reset()
+	hud.show_refusal("Refusal test")
+	check(not label.visible and hud._messages.get_child_count() == top + 1, "refusals: setting off writes it at the top")
+	Settings.set_value("interface", "refusal_at_pointer", true)
+	hud.queue_free()
+
+
+## The client's own refusals have Factorio's keys; what it has no text for stays ours.
+func _refusal_words() -> void:
+	check(LocaleNames.refusal_ls("Out of reach") == ["cant-reach"], "refusal words: Out of reach is cant-reach")
+	var none: Array = LocaleNames.refusal_ls("You have no Iron plate")
+	check(none.size() == 2 and none[0] == "missing-item", "refusal words: You have no X is missing-item")
+	check(LocaleNames.refusal_ls("The clipboard is empty").is_empty()
+		and LocaleNames.refusal("The clipboard is empty") == "The clipboard is empty", "refusal words: others stay ours")
 
 
 func _settings() -> void:

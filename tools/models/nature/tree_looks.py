@@ -186,6 +186,11 @@ def build():
     for name, proto in sorted(ts.prototypes().items()):
         if proto["enabled"]:
             trees[name] = tree_entry(name, proto)
+    # (`pictures`, how each picture is best drawn, is tree_pictures.py's: kept as it is.)
+    old = json.load(open(OUT, encoding="utf-8"))["trees"] if os.path.exists(OUT) else {}
+    for name in trees:
+        if "pictures" in old.get(name, {}):
+            trees[name]["pictures"] = old[name]["pictures"]
     rocks = {name: rock_entry(name) for name in ROCKS}
     return {"trees": trees, "rocks": rocks, "grain": details()}
 

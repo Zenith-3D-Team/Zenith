@@ -33,6 +33,9 @@ func _run() -> void:
 		return
 
 	_test_light_cull_native()
+	_test_look_lut()
+	_test_look_lut_film()
+	_test_lamp_ground()
 	_test_sun_shadows_math()
 	_test_environment_fluids_ghosts_fog()
 	_test_environment_pollution()
@@ -40,6 +43,139 @@ func _run() -> void:
 
 	print("LIGHTS_ENV_NATIVE_TEST: %d passed, %d failed" % [_passes, _fails])
 	quit(1 if _fails > 0 else 0)
+
+
+## A 256 x 16 table: each colour times `by`, plus a little of the others' mean (Factorio's nights are such), in sRGB.
+func _table(by: Vector3, spill: float) -> PackedByteArray:
+	var out := PackedByteArray()
+	out.resize(16 * 16 * 16 * 3)
+	for g in 16:
+		for b in 16:
+			for r in 16:
+				var c := Vector3(r, g, b) / 15.0
+				var v := c * by + Vector3.ONE * ((c.x + c.y + c.z) / 3.0 * spill)
+				var i := ((g * 16 + b) * 16 + r) * 3
+				for k in 3:
+					out[i + k] = int(round(clampf(v[k], 0.0, 1.0) * 255.0))
+	return out
+
+
+## Godot's own reading of the lookup: trilinear between texel middles.
+func _corrected(lut: PackedByteArray, n: int, c: Color) -> Vector3:
+	var at := Vector3(c.r, c.g, c.b).clamp(Vector3.ZERO, Vector3.ONE) * n - Vector3.ONE * 0.5
+	at = at.clamp(Vector3.ZERO, Vector3.ONE * (n - 1))
+	var lo := Vector3i(at.floor()).clamp(Vector3i.ZERO, Vector3i.ONE * (n - 2))
+	var f := at - Vector3(lo)
+	var out := Vector3.ZERO
+	for k in 8:
+		var d := Vector3i(k & 1, (k >> 1) & 1, (k >> 2) & 1)
+		var w := (f.x if d.x == 1 else 1.0 - f.x) * (f.y if d.y == 1 else 1.0 - f.y) * (f.z if d.z == 1 else 1.0 - f.z)
+		var i := (((lo.z + d.z) * n + lo.y + d.y) * n + lo.x + d.x) * 3
+		out += w * Vector3(lut[i], lut[i + 1], lut[i + 2])
+	return out
+
+
+## Factorio's night in two halves (light_look_lut.cpp): ground no lamp reaches is its noon picture through the night's
+## table, ground a lamp lights in full is the noon picture itself, and more light is never darker.
+func _test_look_lut() -> void:
+	var nat: Variant = ClassDB.instantiate(&"LightCullNative")
+	_check(nat.has_method("look_lut_build"), "look_lut_build in the library")
+	if not nat.has_method("look_lut_build"):
+		return
+	var identity := PackedByteArray()
+	var night := _table(Vector3(0.2, 0.24, 0.36), 0.05)
+	_check(nat.look_lut_ratio(identity, identity).is_equal_approx(Vector3.ONE), "look lut: noon leaves all the light")
+	var ratio: Vector3 = nat.look_lut_ratio(identity, night)
+	_check(ratio.x > 0.2 and ratio.x < 0.36 and ratio.z > 0.36 and ratio.z < 0.58 and ratio.x < ratio.y and ratio.y < ratio.z,
+		"look lut: a night's ratio is its table's (%s)" % ratio)
+	var by_day: PackedByteArray = nat.look_lut_build(identity, identity, identity, 0.0, Vector3.ONE, 1.25, 1.0, 64)
+	_check(by_day.size() == 64 * 64 * 64 * 3, "look lut: 64 a side")
+	var grass := Color8(82, 71, 16)
+	_check(_corrected(by_day, 64, grass).distance_to(Vector3(82, 71, 16)) < 1.5, "look lut: Nauvis' noon is left alone")
+	var gain: Vector3 = nat.look_lut_gain(ratio)
+	_check(is_equal_approx(gain.x, Color(ratio.x * 0.5, 0.0, 0.0).srgb_to_linear().r / Color(0.5, 0.0, 0.0).srgb_to_linear().r)
+		and nat.look_lut_gain(Vector3.ONE).is_equal_approx(Vector3.ONE), "look lut: the light a ratio leaves is linear (%s)" % gain)
+	var lut: PackedByteArray = nat.look_lut_build(identity, night, night, 0.0, gain, 1.0, 1.0, 64)
+	_check(_corrected(lut, 64, Color.BLACK).length() < 0.5, "look lut: black stays black")
+	for noon: Color in [grass, Color8(183, 134, 73), Color8(70, 70, 70), Color8(30, 40, 60), Color8(150, 160, 185), Color8(235, 235, 235)]:
+		var full := noon.srgb_to_linear()
+		var last := -1.0
+		var rises := true
+		for step in 21:
+			var share := step / 20.0
+			var light := gain.lerp(Vector3.ONE, share)
+			var shown := _corrected(lut, 64, Color(full.r * light.x, full.g * light.y, full.b * light.z).linear_to_srgb())
+			var bright := shown.dot(Vector3(0.2126, 0.7152, 0.0722))
+			rises = rises and bright > last - 0.01
+			last = bright
+			var c := Vector3(noon.r, noon.g, noon.b)
+			if step == 0:
+				var want := (c * Vector3(0.2, 0.24, 0.36) + Vector3.ONE * ((c.x + c.y + c.z) / 3.0 * 0.05)) * 255.0
+				_check(shown.distance_to(want) < 2.5, "look lut: %s by night is the table's (%s, wanted %s)" % [noon.to_html(false), shown, want])
+			elif step == 20:
+				# (A dark grey under a lamp still passes for unlit ground: at most 7 of 255 a channel off, calculated.)
+				_check(shown.distance_to(c * 255.0) < 12.0, "look lut: %s under a lamp is the day's (%s)" % [noon.to_html(false), shown])
+		_check(rises, "look lut: more light is never darker (%s)" % noon.to_html(false))
+	# The player's contrast works on the picture before the night's table, as it does by day: a night isn't crushed.
+	for contrast: float in [0.8, 1.2]:
+		var by: PackedByteArray = nat.look_lut_build(identity, night, night, 0.0, gain, 1.0, contrast, 64)
+		var g := grass.srgb_to_linear()
+		var shown := _corrected(by, 64, Color(g.r * gain.x, g.g * gain.y, g.b * gain.z).linear_to_srgb())
+		var c := (Vector3(grass.r, grass.g, grass.b) - Vector3.ONE * 0.5) * contrast + Vector3.ONE * 0.5
+		c = c.clamp(Vector3.ZERO, Vector3.ONE)
+		var want := (c * Vector3(0.2, 0.24, 0.36) + Vector3.ONE * ((c.x + c.y + c.z) / 3.0 * 0.05)) * 255.0
+		_check(shown.distance_to(want) < 2.5, "look lut: contrast %.1f by night (%s, wanted %s)" % [contrast, shown, want])
+
+
+## A look with a film (look_luts.gd film_of: the Zenith look's AgX and grade): the lookup works out what light a colour was.
+func _test_look_lut_film() -> void:
+	var nat: Variant = ClassDB.instantiate(&"LightCullNative")
+	if not nat.has_method("look_lut_build") or nat.get_method_argument_count(&"look_lut_build") < 9:
+		_check(false, "look lut: the library works with a film")
+		return
+	var cool := Color(0.36, 0.5, 0.62).srgb_to_linear()
+	var warm := Color(1.0, 0.82, 0.62).srgb_to_linear()
+	var film := PackedFloat64Array([1.25, 1.2, 1.22, 0.35, 0.45, cool.r, cool.g, cool.b, warm.r, warm.g, warm.b, 1.25, 16.29, 1.34])
+	var identity := PackedByteArray()
+	var night := _table(Vector3(0.2, 0.24, 0.36), 0.05)
+	# A white so bright that nothing counts as lit: every colour goes backwards through the film and forwards again.
+	var all := film.duplicate()
+	all[13] = 1000.0
+	var there: PackedByteArray = nat.look_lut_build(identity, identity, identity, 0.0, Vector3.ONE, 1.0, 1.0, 64, all)
+	for c: Color in [Color8(82, 71, 40), Color8(183, 134, 90), Color8(30, 30, 30), Color8(70, 74, 66), Color8(150, 160, 185), Color8(225, 225, 225)]:
+		var shown := _corrected(there, 64, c)
+		_check(shown.distance_to(Vector3(c.r, c.g, c.b) * 255.0) < 2.0, "look lut: %s through the film and back (%s)" % [c.to_html(false), shown])
+	var plain: Vector3 = nat.look_lut_ratio(identity, night)
+	var ratio: Vector3 = nat.look_lut_ratio(identity, night, film)
+	_check(ratio.x >= plain.x and ratio.x < ratio.z and ratio.z <= 1.0, "look lut: a film deepens the dark itself, so no less light is left (%s, %s)" % [ratio, plain])
+	var lut: PackedByteArray = nat.look_lut_build(identity, night, night, 0.0, nat.look_lut_gain(ratio), 1.25, 1.0, 64, film)
+	_check(_corrected(lut, 64, Color.BLACK).length() < 0.5 and _corrected(lut, 64, Color.WHITE).distance_to(Vector3.ONE * 255.0) < 2.0,
+		"look lut: with a film black stays black and what shines stays bright")
+
+
+## The ground's light from lamps: Factorio's circles, a row of 12 floats each, for lamp_ground_splat.gdshader.
+func _test_lamp_ground() -> void:
+	var nat: Variant = ClassDB.instantiate(&"LightCullNative")
+	_check(nat.has_method("pack_lamp_ground"), "pack_lamp_ground in the library")
+	if not nat.has_method("pack_lamp_ground"):
+		return
+	var pos := PackedVector2Array([Vector2(10, 20), Vector2(40, 20), Vector2(5000, 0)])
+	var col := PackedColorArray([Color.WHITE, Color(0.0, 1.0, 0.5), Color.WHITE])
+	var flags := PackedByteArray([0, 2, 0])
+	nat.cull_lamps(pos, Vector2.ZERO, INF, 1.0e9, 20.0, 0.9, 64, false, PackedFloat32Array())
+	var out: PackedFloat32Array = nat.pack_lamp_ground(pos, col, flags, 0.9, 0.4, 16.8, PackedVector2Array([Vector2(0, 0)]),
+		PackedColorArray([Color.WHITE]), PackedFloat32Array([1.0]), PackedFloat32Array([4.5]), Vector3(0.05, 0.07, 1.0), 1.0,
+		Vector2(-512, -512), 2.0, 512)
+	_check(out.size() == 3 * 12, "lamp ground: a circle for each lamp on the map and each fire (%d floats)" % out.size())
+	if out.size() != 36:
+		return
+	_check(is_equal_approx(out[0], 8.4) and is_equal_approx(out[5], 8.4) and is_equal_approx(out[3], 261.0) and is_equal_approx(out[7], 266.0),
+		"lamp ground: a lamp's circle at its place, 16.8 tiles about (%s)" % [out.slice(0, 8)])
+	_check(out[8] == 0.0 and out[9] == 0.0 and out[10] == 0.0 and is_equal_approx(out[11], 0.9),
+		"lamp ground: a white lamp's share stands apart, for the warm tint (%s)" % [out.slice(8, 12)])
+	_check(is_equal_approx(out[20], 0.0) and is_equal_approx(out[21], 0.9) and out[23] == 0.0 and out[35] == 0.0
+		and is_equal_approx(out[22], 0.45) and is_equal_approx(out[12], out[0]), "lamp ground: a coloured lamp shines as far, in its colour (%s)" % [out.slice(20, 23)])
+	_check(out[32] > 0.9 and out[34] == 0.0, "lamp ground: a fire as bright as before by night, nothing where the day is whole (%s)" % [out.slice(32, 35)])
 
 
 func _test_light_cull_native() -> void:
@@ -142,6 +278,20 @@ func _test_light_cull_native() -> void:
 	var sig_us := Time.get_ticks_usec() - t2
 	_check(sig_lit == 2048, "cull_and_pack_signals caps at max_glows (got %d)" % sig_lit)
 	_check(nat.get_light_visible().size() == 48 and nat.get_light_visible()[0] == 1, "signal omni lights activated")
+	# 60 glows only (srgb alpha 0) nearer than a signal, more than the 48 real lights: the signal keeps its own.
+	var glow_only := csrgb.duplicate()
+	glow_only[1] = Color(0.22, 1.0, 0.25, 0.0)
+	var mixed_pos := PackedVector3Array()
+	var mixed_st := PackedInt32Array()
+	for i in 60:
+		mixed_pos.append(Vector3(1.0 + i * 0.01, 0.3, 0.0))
+		mixed_st.append(1)
+	mixed_pos.append(Vector3(3.0, 0.3, 0.0))
+	mixed_st.append(3)
+	sig_params[17] = 61.0
+	nat.cull_and_pack_signals(mixed_pos, mixed_st, clin, glow_only, sig_params, fpacked)
+	var real: PackedByteArray = nat.get_light_visible()
+	_check(real[0] == 1 and real.count(1) == 1 and is_equal_approx(nat.get_light_pos()[0].x, 3.0), "glows only take no real light's place")
 
 	# Working glow stepper + 20-float sheet packer
 	var wn := 1000
@@ -244,6 +394,83 @@ func _test_sun_shadows_math() -> void:
 	_check(is_equal_approx(blur, 0.5), "shadow_blur_for fits 1 texel / radius 2 = 0.5")
 
 
+## A tank's wall as a model has it: a tube of radius `r` from 0 to `high`, with a pipe sticking out to 1.56 at x = 1.
+static func _tank_wall(r: float, high: float) -> Array:
+	var verts := PackedVector3Array()
+	var idx := PackedInt32Array()
+	for i in 64:
+		var a := i * TAU / 64.0
+		var b := (i + 1) * TAU / 64.0
+		var n := verts.size()
+		verts.append_array(PackedVector3Array([Vector3(sin(a) * r, 0, cos(a) * r), Vector3(sin(b) * r, 0, cos(b) * r),
+			Vector3(sin(b) * r, high, cos(b) * r), Vector3(sin(a) * r, high, cos(a) * r)]))
+		idx.append_array(PackedInt32Array([n, n + 2, n + 1, n, n + 3, n + 2]))
+	var m := verts.size()
+	verts.append_array(PackedVector3Array([Vector3(0.7, 0.2, 1.56), Vector3(1.3, 0.2, 1.56), Vector3(1.3, 0.8, 1.56)]))
+	idx.append_array(PackedInt32Array([m, m + 2, m + 1]))
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_INDEX] = idx
+	return [arrays]
+
+
+## N8: the tank window's mesh, its place on a model nobody measured, and its level's glide.
+func _test_tank_windows(env: Variant) -> void:
+	var parts: Array = env.fp_build_tank_window_mesh(0.1, 0.045, 0.1)
+	var verts: PackedVector3Array = parts[0]
+	var norms: PackedVector3Array = parts[1]
+	var uvs: PackedVector2Array = parts[2]
+	var uv2s: PackedVector2Array = parts[3]
+	var idx: PackedInt32Array = parts[4]
+	var turned := 0
+	var glass := 0
+	for i in range(0, idx.size(), 3):
+		var at: Array[Vector3] = []
+		for k in 3:
+			var v := idx[i + k]
+			at.append(verts[v] + Vector3(uvs[v].x, uvs[v].y, 0.0))
+		if (at[1] - at[0]).cross(at[2] - at[0]).dot(norms[idx[i]]) >= 0.0:
+			turned += 1
+		if uv2s[idx[i]].x == 0.0:
+			glass += 1
+	_check(idx.size() == 360 and glass == 12 and turned == 0,
+		"tank window mesh: %d corners, %d glass triangles, %d turned away" % [idx.size(), glass, turned])
+
+	var wall: PackedFloat32Array = env.fp_measure_tank_wall(_tank_wall(1.25, 1.1), Basis.IDENTITY)
+	_check(wall.size() == 5 and absf(wall[0] - 1.25) < 0.01 and absf(wall[1] - 1.25) < 0.15 and absf(wall[2] - 0.56) < 0.04
+		and absf(wall[4] - 0.31) < 0.02, "an unknown tank's wall is measured, not its pipe: %s" % str(wall))
+	var turned_wall: PackedFloat32Array = env.fp_measure_tank_wall(_tank_wall(1.25, 1.1), Basis(Vector3.UP, -PI * 0.5))
+	_check(turned_wall.size() == 5 and absf(turned_wall[0] - 1.25) < 0.01, "the same with the tank turned")
+	_check((env.fp_measure_tank_wall(_tank_wall(1.25, 0.3), Basis.IDENTITY) as PackedFloat32Array).is_empty(),
+		"no window on a wall under half a tile")
+
+	var one := func(fill: float, clock: Vector2) -> Array:
+		var res: Array = env.fp_pack_tank_windows(PackedInt64Array([7]), PackedVector2Array([Vector2(10, 20)]),
+			PackedFloat32Array([1.25, 1.3, 0.56, 0.155, 0.31, 0.9]), PackedFloat32Array([fill]),
+			PackedColorArray([Color(0.1, 0.2, 0.3, 0.0)]), clock, 1.0)
+		var b: PackedFloat32Array = res[0]
+		return [b, b[16], b[17], b[18], b[19], res[1]]
+	var got: Array = one.call(-1.0, Vector2(5, 1805))
+	_check((got[0] as PackedFloat32Array).size() == 20 and got[2] == -1.0 and not got[5],
+		"a tank never read says so, not empty")
+	got = one.call(0.5, Vector2(6, 1806))
+	var buf: PackedFloat32Array = got[0]
+	_check(is_equal_approx(got[1], 0.5) and is_equal_approx(got[2], 0.5) and not got[5], "its first reading shows at once")
+	_check(is_equal_approx(buf[0], 0.155) and is_equal_approx(buf[5], 0.31) and is_equal_approx(buf[10], 1.3)
+		and is_equal_approx(buf[3], 10.0) and is_equal_approx(buf[7], 0.56) and is_equal_approx(buf[11], 19.95)
+		and is_equal_approx(buf[15], 0.9), "its transform carries the shape: %s" % str(buf))
+	got = one.call(0.7, Vector2(7, 1807))
+	_check(is_equal_approx(got[1], 0.5) and is_equal_approx(got[2], 0.7) and is_equal_approx(got[3], 7.0) and got[5],
+		"the next one glides from the last")
+	got = one.call(0.9, Vector2(7.5, 1807.5))
+	_check(is_equal_approx(got[1], 0.6) and is_equal_approx(got[2], 0.9), "one that comes sooner goes on from where it is")
+	got = one.call(-1.0, Vector2(9, 1809))
+	_check(is_equal_approx(got[1], 0.9) and is_equal_approx(got[2], 0.9) and not got[5], "unread now: at rest at its last level")
+	got = one.call(0.2, Vector2(1810, 10))
+	_check(is_equal_approx(got[3], 10.0) and is_equal_approx(got[4], 1.0), "on an odd epoch: the shader's other clock")
+
+
 func _test_environment_fluids_ghosts_fog() -> void:
 	var env: Variant = ClassDB.instantiate(&"EnvironmentNative")
 
@@ -257,13 +484,7 @@ func _test_environment_fluids_ghosts_fog() -> void:
 		PackedVector2Array([Vector2(3.5, 4.5)]), PackedFloat32Array([1.2]), 1.0)
 	_check(icon_buf.size() == 12 and is_equal_approx(icon_buf[3], 3.5) and is_equal_approx(icon_buf[7], 1.95),
 		"fp_pack_no_power_icons packs 12 floats")
-	var tank_res: Array = env.fp_pack_tank_windows(
-		PackedVector2Array([Vector2(10, 20)]), PackedFloat32Array([2.5]),
-		PackedFloat32Array([21.5]), PackedFloat32Array([0.0]),
-		PackedFloat32Array([5000.0]), PackedFloat32Array([25000.0]),
-		PackedColorArray([Color(0.2, 0.6, 0.9)]), 0.42, 1.1, 0.5)
-	_check((tank_res[0] as Array).size() == 2 and (tank_res[1] as PackedColorArray).size() == 2,
-		"fp_pack_tank_windows emits backing + fluid bar")
+	_test_tank_windows(env)
 	var before_d := {10: [{"amount": 100, "capacity": 200, "fluid": "water"}]}
 	var after_same := {10: [{"amount": 100, "capacity": 200, "fluid": "water"}]}
 	var after_diff := {10: [{"amount": 150, "capacity": 200, "fluid": "water"}]}

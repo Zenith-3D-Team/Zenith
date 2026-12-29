@@ -5,6 +5,7 @@
 #include "belt_lines_draw_native.h"
 #include "lines_v2_wire_calls.h"
 #include "native_sampler.h"
+#include "wire_count.h"
 
 #include <cmath>
 #include <algorithm>
@@ -174,6 +175,7 @@ bool BeltLinesNative::set_piece_stopped(int64_t tick, int64_t piece, bool stoppe
 	e.kind = EV_STOP;
 	e.piece = piece;
 	e.amount = stopped ? 1 : 0;
+	wst.stand_stops.insert(piece);
 	return eng.add_event(e);
 }
 
@@ -380,6 +382,7 @@ int BeltLinesNative::schedule_now(const int64_t *flat, int64_t n, bool batch) {
 			// (M5) EV_STOP: [9, tick, piece, stopped_01, 0, 0, 0, 0]
 			e.kind = EV_STOP;
 			e.amount = int32_t(flat[i + 3]);
+			wst.stand_stops.insert(e.piece);
 			if (batch) {
 				puts.push_back(e);
 			} else if (!eng.add_event(e)) {
@@ -426,11 +429,15 @@ int BeltLinesNative::schedule_now(const int64_t *flat, int64_t n, bool batch) {
 		}
 		if (type == 7) {
 			// (--belt-v2-predict-takes, schedule_async from route_ie) an inserter's pick, as take_hand(): [7, tick, piece,
-			// 0, 0, kind, count, second piece]
+			// within, 0, kind, count, second piece]; within: it may have been that many ticks earlier
 			e.kind = EV_TAKE_RULE;
 			e.mode = TAKE_HAND;
+			e.amount = int32_t(flat[i + 3]); // (the ticks it may have been earlier; 0 from `hsw`)
 			if (flat[i + 7] > 0) {
 				e.uids = { uint64_t(flat[i + 7]) };
+			}
+			if (e.amount > 0 && wst.hand_pick_read(e.piece, flat[i + 7], e.tick, e.amount)) {
+				continue;
 			}
 			if (eng.det_cfg.bp_on() && e.tick >= eng.tick()) {
 				for (int64_t pk : { e.piece, flat[i + 7] }) {
@@ -570,8 +577,12 @@ bool BeltLinesNative::take_rule(int64_t tick, int64_t piece) {
 
 // (--belt-v2-predict-takes) An inserter's pick (`ie` kind 1) on its tick: `count` items of `kind` (0 any), the hindmost
 // on lane `piece` as it stood the tick before, else on `piece2` (-1 none). Part of the step (EV_TAKE_RULE, TAKE_HAND).
-bool BeltLinesNative::take_hand(int64_t tick, int64_t piece, int64_t piece2, int kind, int count) {
+// `within`: the pick may have been that many ticks earlier; false when a read of its lane in between has it already.
+bool BeltLinesNative::take_hand(int64_t tick, int64_t piece, int64_t piece2, int kind, int count, int within) {
 	sync();
+	if (within > 0 && wst.hand_pick_read(piece, piece2, tick, within)) {
+		return false;
+	}
 	Event e;
 	e.tick = tick;
 	e.kind = EV_TAKE_RULE;
@@ -579,6 +590,7 @@ bool BeltLinesNative::take_hand(int64_t tick, int64_t piece, int64_t piece2, int
 	e.piece = piece;
 	e.item_kind = kind;
 	e.stack = std::max(1, count);
+	e.amount = within;
 	if (piece2 > 0) {
 		e.uids = { uint64_t(piece2) };
 	}
@@ -892,6 +904,7 @@ Dictionary BeltLinesNative::stats() const {
 	d["scoped_us"] = s.scoped_us;
 	d["rewind_us"] = s.rewind_us;
 	d["ssaves_dropped"] = s.ssaves_dropped;
+	d["undo_bytes"] = eng.undo_bytes();
 	d["scoped_relabel_kept"] = s.scoped_relabel_kept;
 	d["grp_uid_builds"] = s.grp_uid_builds;
 	d["grp_uid_absent"] = s.grp_uid_absent;
@@ -940,6 +953,9 @@ Dictionary BeltLinesNative::stats() const {
 	d["late_refused"] = s.late_refused;
 	d["hand_takes"] = s.hand_takes;
 	d["hand_takes_none"] = s.hand_takes_none;
+	d["hand_takes_read"] = wst.hand_takes_read;
+	d["hand_takes_unsure"] = s.hand_takes_unsure;
+	d["hand_takes_part"] = s.hand_takes_part;
 	d["crossings"] = s.crossings;
 	d["side_joins"] = s.side_joins;
 	d["fates"] = s.fates;
@@ -1073,6 +1089,18 @@ Dictionary BeltLinesNative::wire_stats() const {
 	d["shift_front_kept"] = wst.shift_front_kept;
 	d["shift_front_filled"] = wst.shift_front_filled;
 	d["row_fates"] = wst.row_fates;
+	d["row_hint_fronts"] = wst.row_hint_fronts;
+	d["row_taught"] = wst.row_taught;
+	d["wall_renames"] = wst.wall_renames;
+	d["read_slips"] = wst.read_slips;
+	d["names_left"] = wst.names_left;
+	d["shift_rooms"] = wst.shift_rooms;
+	d["shift_room_items"] = wst.shift_room_items;
+	d["stand_fills"] = wst.stand_fills;
+	d["stand_fill_items"] = wst.stand_fill_items;
+	d["shifts_far"] = wst.shifts_far;
+	d["shifts_ring_far"] = wst.shifts_ring_far;
+	d["shifts_touch"] = wst.shifts_touch;
 	d["ring_shifts_cut"] = wst.ring_shifts_cut;
 	d["sink_kept"] = wst.sink_kept;
 	d["sink_start_held"] = wst.sink_start_held;
@@ -1086,6 +1114,9 @@ Dictionary BeltLinesNative::wire_stats() const {
 	d["sink_mid_frees"] = wst.sink_mid_frees;
 	d["edge_runs"] = wst.edge_runs;
 	d["edge_open"] = wst.edge_open;
+	d["creep_lets"] = wst.creep_lets;
+	d["creep_stays"] = wst.creep_stays;
+	d["creep_runs"] = wst.creep_runs;
 	d["edge_backs"] = wst.edge_backs;
 	d["edge_late"] = wst.edge_late;
 	d["edge_skips"] = wst.edge_skips;
@@ -1095,6 +1126,14 @@ Dictionary BeltLinesNative::wire_stats() const {
 	d["temp_back"] = wst.temp_back;
 	d["hold_kept_reads"] = wst.hold_kept_reads;
 	d["gone_more"] = wst.gone_more;
+	d["kept_seen"] = wst.kept_seen;
+	d["kept_back"] = wst.kept_back;
+	d["kept_drawn"] = wst.kept_drawn;
+	d["kept_late"] = wst.kept_late;
+	d["kept_waits"] = wst.kept_waits;
+	d["kept_not_gone"] = wst.kept_not_gone;
+	d["kept_far"] = wst.kept_far;
+	d["dated"] = wst.dated;
 	d["gone_backdated"] = wst.gone_backdated;
 	d["rekind_shifts"] = wst.rekind_shifts;
 	d["rekind_shift_items"] = wst.rekind_shift_items;
@@ -1598,6 +1637,19 @@ bool BeltLinesNative::relabel(int64_t from, int64_t to) { sync(); return eng.rel
 int BeltLinesNative::find_uid(int64_t uid) const { sync(); return eng.find_uid(uint64_t(uid)); }
 void BeltLinesNative::set_outprio_simple(bool on) { Engine::outprio_simple = on; }
 
+static std::vector<std::string> quality_names_; // the welcome's `sfq` (main thread only; no godot String kept static)
+
+void BeltLinesNative::set_quality_names(const PackedStringArray &names) {
+	quality_names_.clear();
+	Engine::normal_quality = 0;
+	for (int64_t i = 0; i < names.size(); ++i) {
+		quality_names_.push_back(std::string(String(names[i]).utf8().get_data()));
+		if (names[i] == "normal") {
+			Engine::normal_quality = uint8_t(i);
+		}
+	}
+}
+
 bool BeltLinesNative::shift(int64_t tick, int64_t piece, int pos, int amount) {
 	sync();
 	Event e;
@@ -1652,6 +1704,7 @@ void BeltLinesNative::set_group_uids(int mode) { Engine::group_uids = mode < 0 ?
 void BeltLinesNative::set_scoped_junctions(bool on) { Engine::scoped_junctions = on; }
 void BeltLinesNative::set_scoped_events(bool on) { Engine::scoped_events = on; }
 void BeltLinesNative::set_sched_order(bool on) { Engine::sched_order = on; }
+void BeltLinesNative::set_take_after_walk(bool on) { Engine::take_after_walk = on; }
 void BeltLinesNative::set_scoped_order(bool on) { Engine::scoped_order = on; }
 void BeltLinesNative::set_uid_absent(int mode) { Engine::uid_absent_mode = mode; }
 void BeltLinesNative::set_check_invariants(int mode) { Engine::check_invariants_mode = mode < 0 ? 0 : (mode > 2 ? 2 : mode); }
@@ -1672,6 +1725,8 @@ bool BeltLinesNative::get_sink_ext_hold() { return Engine::sink_ext_hold; }
 void BeltLinesNative::set_drain_tier(bool on) { Engine::drain_tier = on; }
 void BeltLinesNative::set_join_speed(bool on) { Engine::join_speed = on; }
 void BeltLinesNative::set_tier_join_free(bool on) { Engine::tier_join_free = on; }
+void BeltLinesNative::set_side_back(bool on) { Engine::side_back = on; }
+void BeltLinesNative::set_side_step(bool on) { Engine::side_step = on; }
 void BeltLinesNative::set_hold_front(bool on) { Engine::hold_front_only = on; }
 void BeltLinesNative::set_hold_end_all(bool on) { Engine::hold_end_all = on; }
 void BeltLinesNative::set_hold_since(bool on) { Engine::hold_since = on; }
@@ -1702,6 +1757,7 @@ void BeltLinesNative::set_sink_start_free(bool on) { sync(); wst.sink_start_free
 void BeltLinesNative::set_sink_guess_backdate(bool on) { sync(); wst.sink_guess_backdate = on; wst.sink_guess.clear(); }
 void BeltLinesNative::set_sink_guess_new(bool on) { sync(); wst.sink_guess_new = on; }
 bool BeltLinesNative::get_sink_guess_new() const { sync(); return wst.sink_guess_new; }
+void BeltLinesNative::set_sink_hold_rebuild(bool on) { sync(); wst.sink_hold_rebuild = on; }
 void BeltLinesNative::set_sink_trace(const String &path) { sync(); wst.sink_trace = path.utf8().get_data(); }
 void BeltLinesNative::set_packed_quiet(int n) { sync(); wst.packed_quiet = n > 0 ? n : 0; }
 int BeltLinesNative::get_packed_quiet() const { sync(); return wst.packed_quiet; }
@@ -1747,6 +1803,13 @@ void BeltLinesNative::set_hidden_gap_ok(bool on) { lines_v2::Engine::hidden_gap_
 bool BeltLinesNative::get_hidden_gap_ok() { return lines_v2::Engine::hidden_gap_ok.load(std::memory_order_relaxed); }
 void BeltLinesNative::set_ew_budget(bool on) { sync(); wst.ew_budget = on; }
 bool BeltLinesNative::get_ew_budget() const { sync(); return wst.ew_budget; }
+void BeltLinesNative::set_creep_budget(bool on) { sync(); wst.creep_budget = on; }
+void BeltLinesNative::set_edge_names(bool on) { sync(); wst.edge_names = on; }
+void BeltLinesNative::set_cross_kept(bool on) { sync(); wst.cross_kept = on; }
+void BeltLinesNative::set_cross_date(bool on) { sync(); wst.cross_date = on; }
+// (every frame: no wait for the worker)
+void BeltLinesNative::set_drawn_tick(int64_t tick) { wst.drawn_tick.v.store(tick, std::memory_order_relaxed); }
+bool BeltLinesNative::get_creep_budget() const { sync(); return wst.creep_budget; }
 void BeltLinesNative::set_packed_no_dup(bool on) { sync(); wst.packed_no_dup = on; }
 bool BeltLinesNative::get_packed_no_dup() const { sync(); return wst.packed_no_dup; }
 void BeltLinesNative::set_same_line_keep(bool on) { sync(); wst.same_line_keep = on; }
@@ -1779,6 +1842,8 @@ PackedInt64Array BeltLinesNative::take_check_same() {
 }
 void BeltLinesNative::set_row_mid(int n) { sync(); wst.row_mid = n > 0 ? n : 0; }
 int BeltLinesNative::get_row_mid() const { sync(); return wst.row_mid; }
+void BeltLinesNative::set_row_since_max(int n) { sync(); wst.row_since_max = n > 0 ? n : 0; }
+int BeltLinesNative::get_row_since_max() const { sync(); return wst.row_since_max; }
 void BeltLinesNative::set_put_backdate(bool on) { sync(); wst.put_backdate = on; }
 void BeltLinesNative::set_new_backdate(int ticks) { sync(); wst.new_backdate = ticks > 0 ? ticks : 0; }
 void BeltLinesNative::set_new_backdate_any(bool any) { sync(); wst.new_backdate_any = any; }
@@ -1915,16 +1980,41 @@ void BeltLinesNative::set_sink_quiet_out(int ticks) { sync(); wst.sink_quiet_out
 void BeltLinesNative::set_evidence_mask(int mask) { sync(); wst.evidence_mask = mask; }
 void BeltLinesNative::set_absent_by_place(bool on) { sync(); wst.absent_by_place = on; }
 void BeltLinesNative::set_hold_max(int ticks) { sync(); wst.hold_max_ticks = ticks < 1 ? 1 : ticks; }
+void BeltLinesNative::set_asks_each_job(bool on) {
+	sync();
+	std::lock_guard<std::mutex> lk(q_mx_);
+	asks_each_job_ = on;
+}
+
+// The worker's own requests to where the main thread can take them at any time (the end of a job, q_mx_ held). Nobody
+// taking them (no bridge): the newest ASKS_WAITING_MAX are kept.
+void BeltLinesNative::hand_over_asks_locked() {
+	auto move_all = [](auto &from, auto &to) {
+		to.insert(to.end(), from.begin(), from.end());
+		from.clear();
+		if (to.size() > ASKS_WAITING_MAX) {
+			to.erase(to.begin(), to.end() - ptrdiff_t(ASKS_WAITING_MAX));
+		}
+	};
+	move_all(wst.asks, asks_q_);
+	move_all(wst.asks_leveled, asks_leveled_q_);
+}
+
 PackedInt64Array BeltLinesNative::take_wire_asks() {
+	std::vector<int64_t> got;
+	{
+		std::lock_guard<std::mutex> lk(q_mx_);
+		got.swap(asks_q_);
+	}
+	if (!busy()) { // (else the worker is writing its own list: with the job's results, or next frame)
+		got.insert(got.end(), wst.asks.begin(), wst.asks.end());
+		wst.asks.clear();
+	}
 	PackedInt64Array out;
-	if (busy()) {
-		return out; // (the worker is writing them: next frame)
+	out.resize(int64_t(got.size()));
+	for (size_t i = 0; i < got.size(); ++i) {
+		out.set(int64_t(i), got[i]);
 	}
-	out.resize(int64_t(wst.asks.size()));
-	for (size_t i = 0; i < wst.asks.size(); ++i) {
-		out.set(int64_t(i), wst.asks[i]);
-	}
-	wst.asks.clear();
 	return out;
 }
 
@@ -1977,17 +2067,22 @@ void BeltLinesNative::refresh_split_diag_snap() const {
 }
 
 PackedInt64Array BeltLinesNative::take_wire_asks_leveled() {
-	PackedInt64Array out;
-	if (busy()) {
-		return out;
+	std::vector<std::pair<int64_t, uint8_t>> got;
+	{
+		std::lock_guard<std::mutex> lk(q_mx_);
+		got.swap(asks_leveled_q_);
 	}
-	out.resize(int64_t(wst.asks_leveled.size()) * 2);
+	if (!busy()) {
+		got.insert(got.end(), wst.asks_leveled.begin(), wst.asks_leveled.end());
+		wst.asks_leveled.clear();
+	}
+	PackedInt64Array out;
+	out.resize(int64_t(got.size()) * 2);
 	int64_t k = 0;
-	for (const auto &kv : wst.asks_leveled) {
+	for (const auto &kv : got) {
 		out.set(k++, kv.first);
 		out.set(k++, int64_t(kv.second));
 	}
-	wst.asks_leveled.clear();
 	return out;
 }
 
@@ -1998,6 +2093,7 @@ void BeltLinesNative::set_det_split(bool on) {
 		eng.reset_det_split_state();
 		wst.asks_leveled.clear();
 		std::lock_guard<std::mutex> lk(q_mx_);
+		asks_leveled_q_.clear();
 		split_diag_snap_.clear();
 	}
 }
@@ -2090,6 +2186,7 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_sink_inherit"), &BeltLinesNative::get_sink_inherit);
 	ClassDB::bind_method(D_METHOD("set_sink_guess_new", "on"), &BeltLinesNative::set_sink_guess_new);
 	ClassDB::bind_method(D_METHOD("get_sink_guess_new"), &BeltLinesNative::get_sink_guess_new);
+	ClassDB::bind_method(D_METHOD("set_sink_hold_rebuild", "on"), &BeltLinesNative::set_sink_hold_rebuild);
 	ClassDB::bind_method(D_METHOD("set_hints", "on"), &BeltLinesNative::set_hints);
 	ClassDB::bind_method(D_METHOD("set_sink_quiet_out", "ticks"), &BeltLinesNative::set_sink_quiet_out);
 	ClassDB::bind_method(D_METHOD("set_hold_max", "ticks"), &BeltLinesNative::set_hold_max);
@@ -2146,7 +2243,7 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_capture_coalesce", "ticks"), &BeltLinesNative::set_capture_coalesce);
 	ClassDB::bind_method(D_METHOD("get_capture_coalesce"), &BeltLinesNative::get_capture_coalesce);
 	ClassDB::bind_method(D_METHOD("take_rule", "tick", "piece"), &BeltLinesNative::take_rule);
-	ClassDB::bind_method(D_METHOD("take_hand", "tick", "piece", "piece2", "kind", "count"), &BeltLinesNative::take_hand);
+	ClassDB::bind_method(D_METHOD("take_hand", "tick", "piece", "piece2", "kind", "count", "within"), &BeltLinesNative::take_hand, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("front_gone", "tick", "piece", "uids"), &BeltLinesNative::front_gone);
 	ClassDB::bind_method(D_METHOD("front_present", "tick", "piece", "data"), &BeltLinesNative::front_present);
 	ClassDB::bind_method(D_METHOD("rebuild", "tick", "piece", "items"), &BeltLinesNative::rebuild);
@@ -2189,6 +2286,8 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("shift", "tick", "piece", "pos", "amount"), &BeltLinesNative::shift);
 	ClassDB::bind_method(D_METHOD("piece_set", "tick", "piece", "items"), &BeltLinesNative::piece_set);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_outprio_simple", "on"), &BeltLinesNative::set_outprio_simple);
+	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_quality_names", "names"), &BeltLinesNative::set_quality_names);
+	ClassDB::bind_method(D_METHOD("quality_of", "uid"), &BeltLinesNative::quality_of);
 	ClassDB::bind_method(D_METHOD("observe", "obs", "until"), &BeltLinesNative::observe);
 	ClassDB::bind_method(D_METHOD("observe_wire_async", "parts", "until"), &BeltLinesNative::observe_wire_async);
 	ClassDB::bind_method(D_METHOD("parts_for_v1", "parts", "router", "inject_demote"), &BeltLinesNative::parts_for_v1, DEFVAL(Variant()), DEFVAL(false));
@@ -2221,6 +2320,9 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("hsw_batch", "records", "router", "deltas", "async_on"),
 			&BeltLinesNative::hsw_batch, DEFVAL(Variant()), DEFVAL(false), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("hsw_stats"), &BeltLinesNative::hsw_stats);
+	ClassDB::bind_method(D_METHOD("set_hsw_take_side", "on"), &BeltLinesNative::set_hsw_take_side);
+	ClassDB::bind_method(D_METHOD("set_hsw_take_part", "on"), &BeltLinesNative::set_hsw_take_part);
+	ClassDB::bind_method(D_METHOD("set_hsw_put_side", "on"), &BeltLinesNative::set_hsw_put_side);
 	ClassDB::bind_method(D_METHOD("set_lockfree_status", "on"), &BeltLinesNative::set_lockfree_status);
 	ClassDB::bind_method(D_METHOD("set_debug_key", "key"), &BeltLinesNative::set_debug_key);
 	ClassDB::bind_method(D_METHOD("ledger_breaks_nowait"), &BeltLinesNative::ledger_breaks_nowait);
@@ -2253,6 +2355,7 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_scoped_junctions", "on"), &BeltLinesNative::set_scoped_junctions);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_scoped_events", "on"), &BeltLinesNative::set_scoped_events);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_sched_order", "on"), &BeltLinesNative::set_sched_order);
+	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_take_after_walk", "on"), &BeltLinesNative::set_take_after_walk);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_scoped_order", "on"), &BeltLinesNative::set_scoped_order);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_uid_absent", "mode"), &BeltLinesNative::set_uid_absent);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_check_invariants", "mode"), &BeltLinesNative::set_check_invariants);
@@ -2275,6 +2378,8 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_drain_tier", "on"), &BeltLinesNative::set_drain_tier);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_join_speed", "on"), &BeltLinesNative::set_join_speed);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_tier_join_free", "on"), &BeltLinesNative::set_tier_join_free);
+	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_side_back", "on"), &BeltLinesNative::set_side_back);
+	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_side_step", "on"), &BeltLinesNative::set_side_step);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_hold_front", "on"), &BeltLinesNative::set_hold_front);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_hold_end_all", "on"), &BeltLinesNative::set_hold_end_all);
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("set_hold_since", "on"), &BeltLinesNative::set_hold_since);
@@ -2336,6 +2441,12 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_static_method("BeltLinesNative", D_METHOD("get_hidden_gap_ok"), &BeltLinesNative::get_hidden_gap_ok);
 	ClassDB::bind_method(D_METHOD("set_ew_budget", "on"), &BeltLinesNative::set_ew_budget);
 	ClassDB::bind_method(D_METHOD("get_ew_budget"), &BeltLinesNative::get_ew_budget);
+	ClassDB::bind_method(D_METHOD("set_creep_budget", "on"), &BeltLinesNative::set_creep_budget);
+	ClassDB::bind_method(D_METHOD("set_edge_names", "on"), &BeltLinesNative::set_edge_names);
+	ClassDB::bind_method(D_METHOD("set_cross_kept", "on"), &BeltLinesNative::set_cross_kept);
+	ClassDB::bind_method(D_METHOD("set_cross_date", "on"), &BeltLinesNative::set_cross_date);
+	ClassDB::bind_method(D_METHOD("set_drawn_tick", "tick"), &BeltLinesNative::set_drawn_tick);
+	ClassDB::bind_method(D_METHOD("get_creep_budget"), &BeltLinesNative::get_creep_budget);
 	ClassDB::bind_method(D_METHOD("set_packed_no_dup", "on"), &BeltLinesNative::set_packed_no_dup);
 	ClassDB::bind_method(D_METHOD("get_packed_no_dup"), &BeltLinesNative::get_packed_no_dup);
 	ClassDB::bind_method(D_METHOD("set_same_line_keep", "on"), &BeltLinesNative::set_same_line_keep);
@@ -2345,6 +2456,10 @@ void BeltLinesNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("take_check_same"), &BeltLinesNative::take_check_same);
 	ClassDB::bind_method(D_METHOD("set_row_mid", "n"), &BeltLinesNative::set_row_mid);
 	ClassDB::bind_method(D_METHOD("get_row_mid"), &BeltLinesNative::get_row_mid);
+	ClassDB::bind_method(D_METHOD("set_row_since_max", "n"), &BeltLinesNative::set_row_since_max);
+	ClassDB::bind_method(D_METHOD("set_asks_each_job", "on"), &BeltLinesNative::set_asks_each_job);
+	ClassDB::bind_method(D_METHOD("get_asks_each_job"), &BeltLinesNative::get_asks_each_job);
+	ClassDB::bind_method(D_METHOD("get_row_since_max"), &BeltLinesNative::get_row_since_max);
 	ClassDB::bind_method(D_METHOD("set_put_backdate", "on"), &BeltLinesNative::set_put_backdate);
 	ClassDB::bind_method(D_METHOD("set_new_backdate", "ticks"), &BeltLinesNative::set_new_backdate);
 	ClassDB::bind_method(D_METHOD("set_new_backdate_any", "any"), &BeltLinesNative::set_new_backdate_any);
@@ -2529,6 +2644,34 @@ int64_t BeltLinesNative::tick_done() const {
 
 // One update's wire fields, observed as belt_v2_adapter.gd's _collect() makes them (every record of a piece the engine
 // has, in the parts' order: sl, gr, ew, pc with pu's ids), stepped to `until`, on the worker. The main thread goes on.
+// A part's `qu` for the engine's splitter filters with a quality rule. Main thread; the book has its own lock (the
+// worker reads it at crossings), and an item's quality never changes, so writing it before the part's job runs is safe.
+void BeltLinesNative::note_qualities(const Dictionary &m) {
+	if (quality_names_.empty() || !m.has("qu") || m["qu"].get_type() != Variant::ARRAY) {
+		return;
+	}
+	const Array qu = m["qu"];
+	std::lock_guard<std::mutex> lk(eng.quality_book->mx);
+	if (eng.quality_book->of.size() > 65536) {
+		eng.quality_book->of.clear();
+	}
+	for (int64_t qi = 0; qi + 1 < qu.size(); qi += 2) {
+		const std::string name(String(qu[qi + 1]).utf8().get_data());
+		for (size_t i = 0; i < quality_names_.size(); ++i) {
+			if (quality_names_[i] == name) {
+				eng.quality_book->of[uint64_t(int64_t(qu[qi]))] = uint8_t(i);
+				break;
+			}
+		}
+	}
+}
+
+int BeltLinesNative::quality_of(int64_t uid) const {
+	std::lock_guard<std::mutex> lk(eng.quality_book->mx);
+	const auto it = eng.quality_book->of.find(uint64_t(uid));
+	return it == eng.quality_book->of.end() ? -1 : int(it->second);
+}
+
 void BeltLinesNative::observe_wire_async(const Array &parts, int64_t until) {
 	Job j;
 	j.until = until;
@@ -2562,6 +2705,7 @@ void BeltLinesNative::observe_wire_async(const Array &parts, int64_t until) {
 	};
 	for (int64_t i = 0; i < parts.size(); ++i) {
 		const Dictionary m = parts[i];
+		note_qualities(m);
 		WirePart w;
 		w.k = m.has("k") ? int64_t(m["k"]) : 0;
 		vec(m.get("dl", Variant()), w.dl);
@@ -2673,10 +2817,10 @@ void BeltLinesNative::job_obs(const Job &j, std::vector<int64_t> &obs) const {
 		size_t i = 0;
 		while (i + 2 < sl.size()) {
 			const int64_t key = sl[i], t = sl[i + 1], cnt = sl[i + 2];
-			const size_t end = i + 3 + size_t(cnt) * 4;
-			if (cnt < 0 || end > sl.size()) {
+			if (!wirecount::fits(cnt, int64_t(i + 3), int64_t(sl.size()), 4)) {
 				break;
 			}
+			const size_t end = i + 3 + size_t(cnt) * 4;
 			if (eng.piece_index(key) >= 0) {
 				obs.push_back(OBS_READ);
 				obs.push_back(key);
@@ -2690,10 +2834,10 @@ void BeltLinesNative::job_obs(const Job &j, std::vector<int64_t> &obs) const {
 		i = 0;
 		while (i + 5 < gr.size()) {
 			const int64_t t = gr[i + 1], key = gr[i + 4], cnt = gr[i + 5];
-			const size_t end = i + 6 + size_t(cnt) * 4;
-			if (cnt < 0 || end > gr.size()) {
+			if (!wirecount::fits(cnt, int64_t(i + 6), int64_t(gr.size()), 4)) {
 				break;
 			}
+			const size_t end = i + 6 + size_t(cnt) * 4;
 			if (eng.piece_index(key) >= 0) {
 				obs.push_back(OBS_READ);
 				obs.push_back(key);
@@ -2951,6 +3095,9 @@ void BeltLinesNative::worker_loop() {
 			if (!ok) {
 				ledger_breaks_++;
 				ledger_breaks_a_.store(ledger_breaks_, std::memory_order_release);
+			}
+			if (asks_each_job_) {
+				hand_over_asks_locked();
 			}
 			jobs_done_++;
 			job_us_ += us;
@@ -3479,10 +3626,10 @@ Array BeltLinesNative::parts_for_v1(const Array &parts, Object *router_obj, bool
 			size_t i = 0, kept_from = 0;
 			while (i + head - 1 < lst.size()) {
 				const int64_t cnt = lst[i + head - 1];
-				const size_t end = i + head + size_t(std::max<int64_t>(cnt, 0)) * 4;
-				if (cnt < 0 || end > lst.size()) {
+				if (!wirecount::fits(cnt, int64_t(i + head), int64_t(lst.size()), 4)) {
 					break;
 				}
+				const size_t end = i + head + size_t(cnt) * 4;
 				if (is_v2_key(lst[i + key_at])) {
 					for (size_t j = kept_from; j < i; ++j) {
 						keep.push_back(lst[j]);
@@ -3651,6 +3798,7 @@ bool BeltLinesNative::collect_parts(const Array &parts, Object *router_obj, bool
 				qu_map_[int64_t(qu[qi])] = String(qu[qi + 1]);
 			}
 		}
+		note_qualities(m);
 		if (m.has("sp") && wire_list(m["sp"], lst)) {
 			for (size_t si = 0; si + 1 < lst.size(); si += 2) {
 				const uint64_t uid = uint64_t(lst[si]);
@@ -3676,7 +3824,7 @@ bool BeltLinesNative::collect_parts(const Array &parts, Object *router_obj, bool
 				while (i + 2 < lst.size()) {
 					const int64_t key0 = lst[i];
 					const int64_t cnt = lst[i + 2];
-					if (cnt < 0 || i + 3 + size_t(cnt) * 4 > lst.size()) {
+					if (!wirecount::fits(cnt, int64_t(i + 3), int64_t(lst.size()), 4)) {
 						break;
 					}
 					if (rt->has_unread(key0) && rt->has_v2(key0)) {
@@ -3696,13 +3844,10 @@ bool BeltLinesNative::collect_parts(const Array &parts, Object *router_obj, bool
 				const int64_t key = lst[i];
 				const int64_t t = lst[i + 1];
 				const int64_t cnt = lst[i + 2];
-				if (cnt < 0) {
+				if (!wirecount::fits(cnt, int64_t(i + 3), int64_t(lst.size()), 4)) {
 					break;
 				}
 				const size_t end = i + 3 + size_t(cnt) * 4;
-				if (end > lst.size()) {
-					break;
-				}
 				collect_has_sl_.insert(key);
 				if (rt->has_v2(key)) {
 					if (snap_keys.count(key) > 0) {
@@ -3784,13 +3929,10 @@ bool BeltLinesNative::collect_parts(const Array &parts, Object *router_obj, bool
 				const int64_t t = lst[i + 1];
 				const int64_t key = lst[i + 4];
 				const int64_t cnt = lst[i + 5];
-				if (cnt < 0) {
+				if (!wirecount::fits(cnt, int64_t(i + 6), int64_t(lst.size()), 4)) {
 					break;
 				}
 				const size_t end = i + 6 + size_t(cnt) * 4;
-				if (end > lst.size()) {
-					break;
-				}
 				if (rt->has_v2(key) && snap_keys.count(key) == 0) {
 					if (!sp_map_.empty()) {
 						for (int64_t j = 0; j < cnt; ++j) {
@@ -4829,6 +4971,56 @@ Dictionary BeltLinesNative::hsw_stats() const {
 	return d;
 }
 
+void BeltLinesNative::set_hsw_take_side(bool on) {
+	sync();
+	hsw_take_side_ = on;
+	eng.take_sure = on;
+}
+
+void BeltLinesNative::set_hsw_take_part(bool on) {
+	sync();
+	eng.take_part = on;
+}
+
+void BeltLinesNative::set_hsw_put_side(bool on) {
+	sync();
+	hsw_put_side_ = on;
+}
+
+// The two lanes of `belt` a hand reaches, as the game has them (measured: tools/belt_live/hand_lanes.py, docs/BELT-DETERMINISM.md
+// "Which lane"): the near one's middle is the nearest to the inserter, at a tie (a straight belt towards or away from the hand)
+// the lower line; the far one is its pair. The game takes off the near one while it has what the hand wants, and puts on the
+// far one. On a splitter it takes off the outputs and puts on the inputs. Both -1 when either lane isn't known here.
+void BeltLinesNative::hsw_hand_lanes(const BeltLaneRouterNative *rt, const HswIns &ins, int64_t belt, bool put,
+		int64_t &near_key, int64_t &far_key) {
+	near_key = -1;
+	far_key = -1;
+	const double hx = double(ins.px + ins.dx) * 0.5, hy = double(ins.py + ins.dy) * 0.5;
+	double best = std::numeric_limits<double>::infinity();
+	int near_ln = 0;
+	for (int ln = 1; ln <= 8; ++ln) {
+		const int64_t key = belt * 8 + ln;
+		const BeltLaneRouterNative::Rec *r = rt->has_v2(key) ? rt->lane_rec_ptr(key) : nullptr;
+		if (r == nullptr || (*r)[2] <= 0 || (*r)[1] == 4 || (*r)[1] == (put ? 6 : 5)) {
+			continue;
+		}
+		const double d = std::hypot(double((*r)[6]) - hx, double((*r)[7]) - hy);
+		if (d < best - 4.0) {
+			best = d;
+			near_ln = ln;
+		}
+	}
+	if (near_ln == 0) {
+		return;
+	}
+	const int64_t other = belt * 8 + (near_ln % 2 == 1 ? near_ln + 1 : near_ln - 1);
+	if (!rt->has_v2(other) || rt->lane_rec_ptr(other) == nullptr) {
+		return;
+	}
+	near_key = belt * 8 + near_ln;
+	far_key = other;
+}
+
 bool BeltLinesNative::hsw_resolve_drop(const BeltLaneRouterNative *rt, int64_t unit, int64_t belt, int64_t line,
 		int64_t place, int64_t &out_key, int64_t &out_pos) const {
 	if (line > 0 && place >= 0) {
@@ -4853,6 +5045,21 @@ bool BeltLinesNative::hsw_resolve_drop(const BeltLaneRouterNative *rt, int64_t u
 		return true;
 	}
 	auto ins_it = hsw_ins_.find(unit);
+	if (hsw_put_side_ && rt != nullptr && ins_it != hsw_ins_.end()) {
+		int64_t near_key = -1;
+		hsw_hand_lanes(rt, ins_it->second, belt, true, near_key, out_key);
+		if (out_key < 0) {
+			return false;
+		}
+		const BeltLaneRouterNative::Rec &r = *rt->lane_rec_ptr(out_key);
+		double d2 = 0.0, pos = 0.0, qx = 0.0, qy = 0.0;
+		lane_project(r, double(ins_it->second.dx), double(ins_it->second.dy), d2, pos, qx, qy);
+		if (std::abs((r[6] - r[4]) * (r[9] - r[7]) - (r[7] - r[5]) * (r[8] - r[6])) > 256) {
+			pos = double(r[2]) * 0.5; // (a turn: onto its middle)
+		}
+		out_pos = std::min<int64_t>(std::max<int64_t>(int64_t(std::llround(pos)) - r[3], 0), std::max<int64_t>(r[2] - 1, 0));
+		return true;
+	}
 	if (rt != nullptr && ins_it != hsw_ins_.end()) {
 		const HswIns &ins = ins_it->second;
 		struct Cand {
@@ -4947,6 +5154,10 @@ void BeltLinesNative::hsw_resolve_take(const BeltLaneRouterNative *rt, int64_t u
 		return;
 	}
 	auto ins_it = hsw_ins_.find(unit);
+	if (hsw_take_side_ && rt != nullptr && ins_it != hsw_ins_.end()) {
+		hsw_hand_lanes(rt, ins_it->second, belt, false, out_k1, out_k2);
+		return;
+	}
 	if (rt != nullptr && ins_it != hsw_ins_.end()) {
 		const HswIns &ins = ins_it->second;
 		struct LaneDist {

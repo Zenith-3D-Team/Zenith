@@ -213,6 +213,9 @@ func _test_terrain_greedy(pal: TestPalette) -> void:
 	check(wjob.solid_tris == 4, "half-grid land + 1 merged coastline bank = 4 tris (got %d)" % wjob.solid_tris)
 	var wverts: PackedVector3Array = wjob.water_arrays[Mesh.ARRAY_VERTEX]
 	check(is_equal_approx(wverts[0].y, LodMesher.WATER_Y), "water sits at WATER_Y")
+	# What the shader unpacks (lod_common.gdshaderinc LOD_WATER): full metal marks it, the rest is how much sky it shows.
+	var said := roundi((wjob.water_arrays[Mesh.ARRAY_COLOR] as PackedColorArray)[0].a * 255.0)
+	check(said >= 240 and said % 16 == roundi(pal.tile_rough[2] * 15.0), "the far water carries how much sky it shows: %d" % said)
 
 	# 4) Lava -> solid surface with KIND_LAVA (1) and glow 1.0
 	var ljob := LodMesher.new()
@@ -1229,6 +1232,20 @@ func _test_512_streaming_and_lod4_stride() -> void:
 	dh.update(cam, Color(0.7, 0.8, 0.88), 0.2, false)
 	if had_bridge:
 		_take_captured(bridge)
+		# A full factory can lose the entire initial UDP reply while shaders warm up.
+		dh.exploration_map = true
+		dh._last_map_activity = Time.get_ticks_msec() - DistantHorizon.FIRST_CHART_RETRY_MSEC
+		dh._drive_lod_sub(cam.position, cam.get_frustum())
+		dh._drive_lod_sub(cam.position, cam.get_frustum())
+		var retry := _take_captured(bridge)
+		check(retry.size() == 1 and retry[0].get("act") == "map" and not dh._charted_known,
+			"lost first chart retries once before terrain requests without revealing ground")
+		dh._last_map_activity -= DistantHorizon.FIRST_CHART_RETRY_MSEC
+		dh._tick_map_only()
+		dh._tick_map_only()
+		var map_only := _take_captured(bridge)
+		check(map_only.size() == 1 and map_only[0].get("act") == "map" and not dh._charted_known,
+			"exploration without distant meshes also retries a missing chart only once")
 
 	# Partial lodm (part 1/2): periodic map refresh must NOT fire while multi-part lodm is in flight
 	dh.handle({"t": "lodm", "si": 1, "q": 10, "part": 1, "parts": 2, "w": [[0, 0, 1]]})

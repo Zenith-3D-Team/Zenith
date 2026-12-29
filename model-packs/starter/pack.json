@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/Zenith-3D-Team/Zenith/main/tools/models/pack.schema.json",
+  "id": "zenith-starter",
+  "name": "Starter Pack",
+  "version": "1.0.0",
+  "author": "Zenith contributors",
+  "licence": "CC0-1.0",
+  "homepage": "https://github.com/Zenith-3D-Team/Zenith",
+  "credit": "Zenith contributors, CC0 1.0",
+  "summary": "Small example models to copy from",
+  "description": "A furnace, an assembler, a pipe set and a gear that follow the Zenith model pack standard. Copy them, change them, publish them.",
+  "standard": "1.0",
+  "preview": ["preview.jpg"],
+  "icon": "assembling-machine-1",
+  "shading": "pbr",
+  "animations": {
+    "assembling-machine-1": {
+      "nodes": { "Pinion": "spin_pinion", "Press": "press" },
+      "parts": {
+        "spin_gear": { "mode": "spin", "axis": [0, 1, 0], "period": 3.5 },
+        "spin_pinion": { "mode": "spin", "axis": [0, 1, 0], "period": 1.5, "speed": -1 },
+        "press": { "mode": "cycle", "wave": "out", "slide": [0, -0.26, 0], "period": 1.6 }
+      }
+    }
+  }
+}

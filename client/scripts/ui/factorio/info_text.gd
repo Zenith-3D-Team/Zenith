@@ -8,6 +8,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Switches := preload("res://scripts/switches.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
+const SurfaceConditions := preload("res://scripts/ui/factorio/surface_conditions.gd")
 
 ## Technology effects whose value is a count, not a percentage ("Bulk inserter capacity: +1").
 const EFFECT_COUNTS := ["bulk-inserter-capacity-bonus", "inserter-stack-size-bonus", "worker-robot-storage",
@@ -16,7 +17,7 @@ const EFFECT_COUNTS := ["bulk-inserter-capacity-bonus", "inserter-stack-size-bon
 	"character-item-pickup-distance", "character-item-drop-distance", "character-loot-pickup-distance",
 	"max-failed-attempts-per-tick-per-construction-queue", "max-successful-attempts-per-tick-per-construction-queue",
 	"deconstruction-time-to-live", "beacon-distribution", "max-cargo-bay-unloading-distance"]
-## core's [modifier-description] lines for the effects with no value (core's locale isn't read).
+## core's [modifier-description] lines for the effects with no value, without an install's locale.
 const EFFECT_WORDS := {"unlock-circuit-network": "Unlocks circuit network.",
 	"cliff-deconstruction-enabled": "Allows the deconstruction planner, rail planner and forced building mode to mark cliffs for deconstruction.",
 	"mining-with-fluid": "Allows the usage of fluid in mining drills.", "vehicle-logistics": "Unlocks vehicle logistics."}
@@ -30,10 +31,12 @@ const MILITARY_TYPES := {"wall": true, "gate": true, "ammo-turret": true, "elect
 static var tooltip_full := Switches.has("--recipe-tooltip=full")
 const ROBOT_EFFECTS := {"speed": "Speed", "productivity": "Productivity", "consumption": "Energy consumption",
 	"pollution": "Pollution", "quality": "Quality"}
-## LuaSpaceLocationPrototype surface properties: name, unit, scale.
-const PROPERTIES := {"gravity": ["Gravity", "m/s²", 0.1], "pressure": ["Pressure", "hPa", 1.0],
-	"magnetic-field": ["Magnetic field", "μT", 1.0], "solar-power": ["Solar power", "%", 1.0],
-	"day-night-cycle": ["Day/night cycle", "min", 1.0 / 3600.0]}
+## Surface properties (gravity, pressure...) without an install's locale: the base game's own English
+## [surface-property-name] and [surface-property-unit].
+const PROPERTIES := {"gravity": ["Gravity", "__1__ m/s²"], "pressure": ["Pressure", "__1__ hPa"],
+	"magnetic-field": ["Magnetic field", "__1__ %"], "solar-power": ["Solar power in atmosphere", "__1__ %"],
+	"solar-power-in-space": ["Solar power in space", "__1__ %"], "day-night-cycle": ["Day night cycle", ""],
+	"robot-energy-usage": ["Robot energy usage", "×__1__"]}
 
 
 static func si(v: float, unit: String) -> String:
@@ -46,9 +49,43 @@ static func num(v: float) -> String:
 
 
 ## A product's amount in a Factoriopedia row: "2 × ", "24-50 × ", "0.7% × " (a chance; the 1 left out).
-## fine: [probability, lowest, highest] from the mod when the amount isn't a plain fixed one.
+## fine: [chance, lowest, highest, chance of one more?] from the mod when the amount isn't a plain fixed one.
 static func amount_text(amount: float, fine: Array = []) -> String:
 	return UiCore.get_instance().info_amount_text(amount, fine)
+
+
+## A surface property's name as the game's locale has it ("Magnetic field").
+static func property_name(prop: String) -> String:
+	LocaleNames._load()
+	var text := LocaleNames._lookup("surface-property-name", prop)
+	if text != "":
+		return text
+	return str(PROPERTIES[prop][0]) if PROPERTIES.has(prop) else LocaleNames._tidy(prop)
+
+
+## Its value with the unit the game's locale gives it: "40 m/s²", "25 %", "×5"; a day (ticks) as Factorio's
+## planet pages write it, "20 minutes"; `time`: another property counted in ticks (its prototype's is_time).
+static func property_value(prop: String, v: float, time := false) -> String:
+	if time or prop == "day-night-cycle":
+		var secs := v / 60.0
+		var word := "seconds" if secs < 60.0 else "minutes"
+		var shown := num(secs if secs < 60.0 else secs / 60.0)
+		var text := LocaleNames.localise([word, shown])
+		return "%s %s" % [shown, word.trim_suffix("s") if shown == "1" else word] if text.begins_with("Unknown key") else text
+	LocaleNames._load()
+	var unit := LocaleNames._lookup("surface-property-unit", prop)
+	if unit == "":
+		unit = str(PROPERTIES[prop][1]) if PROPERTIES.has(prop) else "__1__"
+	return unit.replace("__1__", num(v))
+
+
+## Factorio's words for a product of which one more may come ("0-1 × Iron plate"), from `fine`'s fourth value; "" without.
+static func extra_text(fine: Array) -> String:
+	if fine.size() <= 3:
+		return ""
+	var chance := num(float(fine[3]) * 100.0)
+	var text := LocaleNames.localise(["description.extra-count-factor", chance])
+	return "%s%% chance of additional product" % chance if text.begins_with("Unknown key") else text
 
 
 static func watts(w: float) -> String:
@@ -69,7 +106,8 @@ static func description(kind: String, name: String) -> String:
 	var sections: Array = {"item": ["item-description", "entity-description"], "fluid": ["fluid-description"],
 		"entity": ["entity-description", "item-description"], "recipe": ["recipe-description", "item-description"],
 		"technology": ["technology-description"], "tile": ["tile-description"], "planet": ["space-location-description"],
-		"space-location": ["space-location-description"], "quality": ["quality-description"]}.get(kind, [])
+		"space-location": ["space-location-description"], "space-connection": ["space-connection-description"],
+		"quality": ["quality-description"]}.get(kind, [])
 	for section in sections:
 		var text := LocaleNames._lookup(section, name)
 		if text != "":
@@ -88,8 +126,10 @@ static func display_name(kind: String, name: String) -> String:
 			return Kit.tech_name(name)
 		"planet", "space-location":
 			return LocaleNames.space_location(name)
+		"space-connection":
+			return LocaleNames._first(name, ["space-connection-name"])
 		"tile":
-			return LocaleNames._first(name, ["tile-name"])
+			return LocaleNames.tile(name)
 		"quality":
 			return LocaleNames._first(name, ["quality-name"])
 	return Kit.pretty(name)
@@ -102,8 +142,18 @@ static func tooltip_health(d: Dictionary) -> bool:
 
 ## An entity's stats (d: a page's data, or an item page's "entity"), Factorio's order. `tooltip`: for
 ## an item's tooltip, where Factorio leaves out health and resistances but for military buildings.
-static func entity_lines(d: Dictionary, tooltip := false) -> Array:
-	return _with_turret(UiCore.get_instance().info_entity_lines(d, tooltip, tooltip_full, Kit.pretty), d)
+## `conditions`: with its surface conditions (Factoriopedia has them in a section of their own; a building that stands
+## has none listed).
+static func entity_lines(d: Dictionary, tooltip := false, conditions := true) -> Array:
+	var lines := _with_turret(UiCore.get_instance().info_entity_lines(d, tooltip, tooltip_full, Kit.pretty), d)
+	if conditions:
+		lines.append_array(construction_lines(d))
+	return lines
+
+
+## An entity's surface conditions (its page's `sc`) under their heading, or [].
+static func construction_lines(d: Dictionary) -> Array:
+	return SurfaceConditions.tip_lines("construction-surface-conditions", SurfaceConditions.parse(d.get("sc")))
 
 
 ## A turret's attack goes right after its (last) Range line, as Factorio's turret tooltips list it;
@@ -172,7 +222,12 @@ static func turret_lines(t: Dictionary) -> Array:
 static func item_lines(d: Dictionary, tooltip := false) -> Array:
 	var lines: Array = UiCore.get_instance().info_item_lines(d, tooltip, tooltip_full, Kit.pretty)
 	var e = d.get("entity")
-	return _with_turret(lines, e) if e is Dictionary else lines
+	if not (e is Dictionary):
+		return lines
+	lines = _with_turret(lines, e)
+	if tooltip:
+		lines.append_array(construction_lines(e))
+	return lines
 
 
 ## What a technology's trigger asks for ("Craft 50 Iron plate").
@@ -180,11 +235,24 @@ static func trigger_text(detail: Array, trigger: String) -> String:
 	return UiCore.get_instance().info_trigger_text(detail, trigger, Kit.pretty, Kit.entity_name)
 
 
+## core's [modifier-description] lines that name a thing: effect type -> [key, what names its target].
+const EFFECT_NAMES := {"unlock-quality": ["unlock-quality", "quality"], "unlock-space-location": ["space-location-discovery", "space-location"],
+	"change-recipe-productivity": ["change-recipe-productivity", "recipe"]}
+
+
 static func _mod_desc_lookup(key: String) -> String:
+	if EFFECT_NAMES.has(key):
+		return ""  # (effect_line writes them; the native line knows only the number)
 	LocaleNames._load()
 	return LocaleNames._lookup("modifier-description", key)
 
 
 ## A technology effect as Factorio lists it: [text, icon item].
 static func effect_line(e: Array) -> Array:
+	if e.size() >= 2 and EFFECT_NAMES.has(str(e[0])) and str(e[1]) != "":
+		var spec: Array = EFFECT_NAMES[str(e[0])]
+		var v := float(e[2]) * 100.0 if e.size() > 2 else 0.0
+		var text := LocaleNames.localise(["modifier-description." + str(spec[0]), display_name(str(spec[1]), str(e[1])), ("+" if v >= 0.0 else "") + num(v) + "%"])
+		if not text.begins_with("Unknown key"):
+			return [text, ""]
 	return UiCore.get_instance().info_effect_line(e, Kit.recipe_name, Kit.pretty, _mod_desc_lookup)

@@ -5,6 +5,7 @@ extends "res://tests/art_factory.gd"
 ## --shots original captures placeholders. --shots clips captures Foundry.
 ## --shots north captures a fixed north-up launch at normal game speed.
 ## Include test to skip encoding. The inspection disables smoke and sparks.
+## With --headless and test, check the same launch markers without reading pixels.
 const Effects := preload("res://scripts/fx/fx_settings.gd")
 const Rockets := preload("res://scripts/world/rockets.gd")
 const CARGO := "rocket-silo-rocket"
@@ -15,10 +16,11 @@ const RAISE := OPEN + Rockets.DOOR_TIME
 const READY := RAISE + Rockets.RISE_TIME
 const SEND := READY + 1.75
 const LIFT := SEND + Rockets.LIFT_AFTER
+# With the shorter vehicle the bells reach deck height about 5 s after liftoff.
 const MARKS := {"closed":0.5,"opening":3.3,"raised":13.6,"ignition":19.7,
-	"ascent":26.5,"clear":29.0,"flight":32.0}
+	"ascent":26.5,"clear":27.25,"flight":30.75}
 const NORTH_MARKS := {"closed":0.5,"opening":3.3,"rising":9.5,"raised":13.6,
-	"ignition":19.7,"release":22.5,"ascent":26.5,"clear":29.0,"flight":32.0,"resealed":33.9}
+	"ignition":19.7,"release":22.5,"ascent":26.5,"clear":27.25,"flight":30.75,"resealed":33.9}
 var flight: Rockets
 var clip := ""
 var event_sent := false
@@ -58,6 +60,10 @@ func _run() -> void:
 	DirAccess.make_dir_recursive_absolute(base)
 	fps = int(arg("fps"))
 	shots = arg("shots").split(",")
+	if DisplayServer.get_name() == "headless" and not shots.has("test"):
+		printerr("For headless launch checks include test in --shots.")
+		quit(1)
+		return
 	proto = PAD
 	pack_id = "builtin:placeholders" if shots.has("original") else "arg"
 	var packs = ModelLibrary.ModelPacks
@@ -109,7 +115,9 @@ func _prepare() -> bool:
 		if not ModelLibrary.ready(key) or ModelLibrary.mesh_for(key) == null:
 			printerr("Missing model ",key)
 			return false
-	if not await _load_model("@"+pack_id):
+	# _load_model warms the thumbnail over four rendered frames. Both meshes
+	# are already loaded above, so a headless run can go straight to staging.
+	if DisplayServer.get_name() != "headless" and not await _load_model("@"+pack_id):
 		return false
 	pv._holder.hide()
 	pv._ground.hide()
@@ -214,7 +222,8 @@ func _start() -> void:
 	flight.set_process(false)
 	mover.pod.mesh = ModelLibrary.mesh_for(CARGO)
 	crown = mover.pod.mesh.get_aabb().end.y
-	mover.pod.position = Vector3(HERE.x,-Rockets.Visuals.ROCKET_SINK-Rockets.RISE_DEPTH_3D,HERE.y)
+	var profile := Rockets.launch_profile()
+	mover.pod.position = Vector3(HERE.x,-profile.sink-profile.depth,HERE.y)
 	factory.add_child(mover.pod)
 	for group in chunks[0].anim_groups:
 		if group.part != null and group.part.kind.begins_with("door_silo"):
@@ -225,8 +234,9 @@ func _start() -> void:
 	Effects.effects_enabled = clip!="inspection"
 	seed(375)
 	_step(0,0)
-	for i in 10:
-		await RenderingServer.frame_post_draw
+	if DisplayServer.get_name() != "headless":
+		for i in 10:
+			await RenderingServer.frame_post_draw
 
 
 func _step(t: float, dt: float) -> void:
@@ -282,7 +292,7 @@ func _frame(t: float) -> void:
 		var pull := smoothstep(LIFT+1,LIFT+7,t)
 		# Identical tracking for both packs. Leave space above the longer
 		# cargo fairing while keeping the flare below the engines visible.
-		var travel := Rockets.climb_at(maxf(0,t-LIFT))-Rockets.Visuals.ROCKET_SINK
+		var travel := Rockets.climb_at(maxf(0,t-LIFT))-Rockets.launch_profile().sink
 		var track := .5*(travel+sqrt(travel*travel+3.5))
 		center.y += track+8.5*pull
 		extent += 15.75*pull
@@ -338,6 +348,7 @@ func _record() -> void:
 
 func _encode() -> void:
 	var test := shots.has("test")
+	var headless := DisplayServer.get_name() == "headless"
 	var path := base.path_join(clip+".mp4")
 	var ff := {}
 	if not test:
@@ -362,9 +373,9 @@ func _encode() -> void:
 	elif clip=="mechanism":
 		points = {"mechanism":3.3}
 	elif clip=="factory":
-		points = {"factory":13.5,"factory-flight":28.0}
+		points = {"factory":13.5,"factory-flight":26.75}
 	elif clip=="inspection":
-		points = {"inspection":29.25,"closing":32,"resealed":33.9}
+		points = {"inspection":29.25,"closing":30.75,"resealed":33.9}
 		lead = roundi(27*fps/rate)
 		for j in lead:
 			_step(rate*j/fps,rate/fps)
@@ -380,11 +391,13 @@ func _encode() -> void:
 			break
 		if test and not marks.has(i+lead):
 			continue
-		await RenderingServer.frame_post_draw
-		var image := pv.viewport.get_texture().get_image()
+		var image: Image
+		if not headless:
+			await RenderingServer.frame_post_draw
+			image = pv.viewport.get_texture().get_image()
 		if marks.has(i+lead):
 			var prefix := str(marks[i+lead])
-			if image.save_png(base.path_join(prefix+".png")) != OK:
+			if not headless and image.save_png(base.path_join(prefix+".png")) != OK:
 				failed = true
 			var root_mesh: Node3D = flight.movers.pod if not event_sent else flight._launches[0]["node"]
 			stats[prefix] = {"time":t,"open":_aperture(),"height":root_mesh.position.y,"phase":working[1],
@@ -403,12 +416,12 @@ func _encode() -> void:
 		ff["stdio"].close()
 		while OS.is_process_running(int(ff["pid"])):
 			await process_frame
-	var report := {"seconds":float(frames)/fps,"frames":frames,"rate":rate,"test":test,
+	var report := {"seconds":float(frames)/fps,"frames":frames,"rate":rate,"test":test,"headless":headless,
 		"pack":pack_id,"nozzles":ModelLibrary.rocket_side_nozzles(CARGO).size(),
 		"shaft":str(ModelLibrary.silo_hole_spec(PAD)),"marks":stats}
 	if headroom < 1:
 		report["min_nose_margin"] = headroom
-		report["nose_at_ready"] = crown-Rockets.Visuals.ROCKET_SINK
+		report["nose_at_ready"] = crown-Rockets.launch_profile().sink
 	var file := FileAccess.open(base.path_join(clip+".json"),FileAccess.WRITE)
 	file.store_string(JSON.stringify(report,"  "))
 	file.close()
@@ -431,9 +444,9 @@ func _check_marker(key: String, values: Dictionary) -> void:
 		"ignition":
 			okay = aperture == 1 and values["clamps"] == 0 and values["smoke"] > 0
 		"release":
-			okay = aperture == 1 and values["clamps"] == 0 and height > -Rockets.Visuals.ROCKET_SINK
+			okay = aperture == 1 and values["clamps"] == 0 and height > -Rockets.launch_profile().sink
 		"ascent":
-			okay = aperture == 1 and height > -15 and height < 0
+			okay = aperture == 1 and height > -Rockets.launch_profile().sink and height < 0
 		"factory-flight":
 			okay = aperture == 1 and height > -6 and height < 0 and values["smoke"] > 0
 		"clear":

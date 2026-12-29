@@ -12,6 +12,9 @@ local turrets = require("scripts.turrets")
 local perf = require("scripts.perf")
 local ground_items = require("scripts.ground_items")
 local shots = require("scripts.shots")
+local event_sounds = require("scripts.event_sounds")
+local teams = require("scripts.map_teams")
+local stickers = require("scripts.stickers")
 
 local M = {}
 
@@ -24,11 +27,12 @@ local HIT_FX_TICKS = 3     -- at most one `afx` per unit this often
 local ATTACK_TICKS = 20    -- at most one `atk` per attacking unit this often (a biter bites every 35)
 local ATTACK_KEEP = 600    -- `atk` times older than this are dropped once the table holds ATTACK_PRUNE
 local ATTACK_PRUNE = 256
+local WEARS_GRID = { car = true, ["spider-vehicle"] = true, character = true }  -- can have energy shields
 
 -- Within the live-update square around the client's camera.
 local function near_focus(entity)
   local s = storage.f3d
-  if not s.client or entity.surface.index ~= s.surface_index then
+  if not s.client or entity.surface_index ~= s.surface_index then
     return false
   end
   local f, p = s.focus, entity.position
@@ -182,7 +186,8 @@ local function cause_position(event)
       attacker = source
     end
   end
-  if attacker then
+  -- (map_teams.lua: another team's attacker out of sight is not given away.)
+  if attacker and not teams.hides(attacker, true) then
     local ok_p, pos = pcall(function() return attacker.position end)
     if ok_p and pos then
       local ok_x, x = pcall(function() return pos.x or pos[1] end)
@@ -204,6 +209,16 @@ local function damage_type_name(event)
     end
   end
   return nil
+end
+
+-- Factorio draws a health bar under an entity's selection box, so none for one without (the dummy a mod has
+-- attacked to drive an animation: Mining Drones' proxies on the ore it mines).
+local function has_bar(e)
+  local ok, width = pcall(function()
+    local box = e.prototype.selection_box
+    return box.right_bottom.x - box.left_top.x
+  end)
+  return not ok or width > 0
 end
 
 local function entity_max_health(e)
@@ -371,21 +386,28 @@ local function attack_cue(event)
     end
   end
   ticks[un] = game.tick
+  -- (map_teams.lua: a bite in the open would give away the building it hits.)
+  local hit = event.entity
+  if teams.hides(cause, true) or (is_valid_entity(hit) and teams.hides(hit, true)) then
+    return
+  end
   local p = cause.position
   transport.send_now({ t = "atk", u = un, p = registry.entity_id(cause.name), x = world.fixed(p.x), y = world.fixed(p.y) })
 end
 
 function M.on_damaged(event)
   alerts.on_damaged(event)
+  event_sounds.crashed(event)
   local e = event.entity
-  if e and e.valid and near_focus(e) then
+  local near = e and e.valid and near_focus(e)  -- once a hit: it asks for the entity's position
+  if near then
     shots.wake()
   end
   turrets.on_hit(event)
   attack_cue(event)
   -- Damage cues are also used for creature blood, fire hits and ground scorch/fire marks.
   -- Keep these sparse and local; the client pools their sprite cards.
-  if e.valid and near_focus(e) and is_damage_fx_target(e) then
+  if near and e.valid and is_damage_fx_target(e) then
     local p = e.position
     local dmg = damage_amount(event, e)
     local hp = remaining_health(e)
@@ -407,6 +429,16 @@ function M.on_damaged(event)
     local s = storage.f3d
     s.hit_fx_ticks = s.hit_fx_ticks or {}
     local hit_key = e.unit_number or ("character:" .. math.floor(p.x) .. ":" .. math.floor(p.y))
+    -- A time HIT_FX_TICKS old says what no time says. Only a death removes one otherwise, so what was hit
+    -- and went without dying would stay in the save for good: dropped once a minute.
+    if game.tick >= (s.hit_fx_swept or 0) then
+      s.hit_fx_swept = game.tick + 3600
+      for k, t in pairs(s.hit_fx_ticks) do
+        if game.tick - t >= HIT_FX_TICKS then
+          s.hit_fx_ticks[k] = nil
+        end
+      end
+    end
     if game.tick - (s.hit_fx_ticks[hit_key] or -HIT_FX_TICKS) >= HIT_FX_TICKS then
       s.hit_fx_ticks[hit_key] = game.tick
       local msg = {
@@ -433,18 +465,28 @@ function M.on_damaged(event)
       if src ~= nil then
         msg.src = src
       end
-      transport.send_now(msg)
+      local veil = teams.veil(true)
+      if not (veil and veil(e) or teams.hides(e, true)) then
+        transport.send_now(msg)
+      end
     end
   end
-  if e.valid and e.unit_number and near_focus(e) then
-    storage.f3d.damaged[e.unit_number] = e
+  -- Far from the camera too: Factorio's bar is on a damaged entity whenever it is looked at (send_health
+  -- keeps what is near apart, and caps the rest).
+  if storage.f3d.client and e.valid and e.unit_number and (storage.f3d.damaged[e.unit_number] or has_bar(e)) then
+    local s = storage.f3d
+    s.damaged[e.unit_number] = e
+    if WEARS_GRID[e.type] then
+      s.grids = s.grids or {}
+      s.grids[e.unit_number] = true
+    end
   end
 end
 
 function M.on_died(event)
   alerts.on_died(event)
-  ground_items.mark_dirty()
   local e = event.entity
+  ground_items.changed(e)
   if e.type == "character" and not puppet.is_dummy(e) then
     puppet.on_died(e)
   end
@@ -452,6 +494,9 @@ function M.on_died(event)
   local lh = nil
   if e.unit_number then
     storage.f3d.damaged[e.unit_number] = nil
+    if storage.f3d.grids then
+      storage.f3d.grids[e.unit_number] = nil
+    end
     if storage.f3d.hit_fx_ticks then
       storage.f3d.hit_fx_ticks[e.unit_number] = nil
     end
@@ -465,8 +510,11 @@ function M.on_died(event)
     end
     turrets.on_removed(e.unit_number)
   end
+  local veil = teams.veil(true)
   if near_focus(e) then
     shots.wake()
+  end
+  if near_focus(e) and not (veil and veil(e) or teams.hides(e, true)) then
     local p = e.position
     local msg = {
       t = "died",
@@ -514,7 +562,7 @@ local AIM_RADIUS = 1.5
 local function aim_target(c, x, y)
   local best, best_d
   for _, e in pairs(c.surface.find_entities_filtered({ position = { x, y }, radius = AIM_RADIUS })) do
-    if e.valid and e ~= c and e.force ~= c.force and c.force.is_enemy(e.force) and e.health then
+    if e.valid and e ~= c and e.force ~= c.force and c.force.is_enemy(e.force) and e.health and not teams.hides(e) then
       local p = e.position
       local d = (p.x - x) ^ 2 + (p.y - y) ^ 2
       if not best_d or d < best_d then
@@ -615,6 +663,12 @@ local function tick_shooting(c, s)
     sh.warned = true
     puppet.refuse_any("Out of ammo")
   end
+  -- Another gun's ammo is another count: fewer of it than of the last one's is no shot.
+  local _, slot, _, vehicle = weapon(c)
+  local gun = (vehicle and vehicle.unit_number or 0) .. ":" .. tostring(slot)
+  if sh.gun ~= gun then
+    sh.gun, sh.ammo = gun, nil
+  end
   if sh.ammo and left < sh.ammo then
     sh.fired_tick = game.tick
     send_shot(c, sh, state)
@@ -691,30 +745,53 @@ local function send_guns(c, s)
   end
 end
 
+-- Energy shields (`hp` s): 1 full, 0 worn down, nil without a shield. Asked only of what can wear an equipment grid,
+-- noted once as it is hit (s.grids), not of every damaged wall and tree.
+local function read_shield(e)
+  local grid = e.grid
+  local most = grid and grid.max_shield or 0
+  return most > 0 and grid.shield / most or nil
+end
+local function shield_ratio(e)
+  local ok, ratio = pcall(read_shield, e)
+  return ok and ratio or nil
+end
+
 -- Every damaged entity near the camera with its health, as a full list each time; an entity
--- that healed, died or left the area drops out.
+-- that healed, died or left the area drops out. `s`, the same way: those whose shield is worn down.
 local MAX_DAMAGED = 1500 -- damaged entities remembered (trees and walls never heal): past it the far ones go
 local function send_health(s)
-  local flat = {}
+  local flat, shields = {}, {}
   local kept, far = 0, {}
+  local hidden = teams.nest_filter(true)
+  local grids = s.grids or {}
   for unit, e in pairs(s.damaged) do
     -- Kept while it is still damaged, near the focus or not: one the camera left and came back to
     -- still shows its bar (Factorio draws a damaged entity's bar whenever it is on screen).
     local ratio = e.valid and e.get_health_ratio()
-    if ratio and ratio < 1 then
+    local shield = grids[unit] and e.valid and shield_ratio(e) or 1
+    if ratio and (ratio < 1 or shield < 1) then
       kept = kept + 1
       if near_focus(e) then
-        flat[#flat + 1] = unit
-        flat[#flat + 1] = math.floor(ratio * 1000 + 0.5)
+        if not (hidden and hidden(e)) then
+          if ratio < 1 then
+            flat[#flat + 1] = unit
+            flat[#flat + 1] = math.floor(ratio * 1000 + 0.5)
+          end
+          if shield < 1 then
+            shields[#shields + 1] = unit
+            shields[#shields + 1] = math.floor(shield * 1000 + 0.5)
+          end
+        end
       else
         far[#far + 1] = unit
       end
     else
-      s.damaged[unit] = nil
+      s.damaged[unit], grids[unit] = nil, nil
     end
   end
   for i = 1, math.min(#far, kept - MAX_DAMAGED) do
-    s.damaged[far[i]] = nil
+    s.damaged[far[i]], grids[far[i]] = nil, nil
   end
   local per = PAIRS_PER_MESSAGE * 2
   local parts = math.max(1, math.ceil(#flat / per))
@@ -723,7 +800,7 @@ local function send_health(s)
     for i = (part - 1) * per + 1, math.min(part * per, #flat) do
       slice[#slice + 1] = flat[i]
     end
-    transport.send_now({ t = "hp", part = part, parts = parts, l = slice })
+    transport.send_now({ t = "hp", part = part, parts = parts, l = slice, s = part == parts and #shields > 0 and shields or nil })
   end
 end
 
@@ -751,6 +828,7 @@ function M.tick()
       end
     end
   end
+  stickers.tick()
 end
 
 -- After a handshake or when the client leaves.
@@ -759,10 +837,12 @@ function M.reset()
   s.shooting = nil
   s.guns_sig = nil
   s.damaged = {}
+  s.grids = nil
   s.hit_fx_ticks = nil
   s.last_hit = nil
   s.attack_ticks = nil
   s.attack_count = nil
+  stickers.reset()
   local c = s.puppet
   if s.shot and c and c.valid then
     c.shooting_state = { state = defines.shooting.not_shooting, position = c.position }

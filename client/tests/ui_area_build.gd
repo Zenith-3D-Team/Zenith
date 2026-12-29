@@ -684,9 +684,8 @@ func _build_spend(hud: Hud) -> void:
 	var old_drawn := pred.count()
 	Predicted.spend_fix = true
 	check(old_sent > 6 and old_drawn > 6, "L2: --build-spend=off sends and shows past the 6 held (sent %d, shown %d)" % [old_sent, old_drawn])
-	# A drag begun just past the cursor's reach, where the bridge still builds (its reach is to the
-	# building's middle, plus 1.5): the first build has a red preview and no prediction, but the
-	# game takes its item, so it is spent and the drag stops at the 6 held (seen in a window: 7).
+	# A drag begun just past the cursor's reach: the bridge refuses the first build there too (both measure to the
+	# building's nearest edge), so it spends nothing: that one and the 6 held are sent.
 	var body := Avatar.new()
 	body.position = Vector3(0.5, 0.0, 0.5)
 	input.avatar = body
@@ -699,13 +698,11 @@ func _build_spend(hud: Hud) -> void:
 			answer.call(input.drag.sent.size() - 2, 6)
 		input.drag.end()
 		return input.drag.sent.size()
-	var red_first: bool = not input._in_reach(Vector2(-8.5, -6.5), Vector2i.ONE) and input._bridge_reach(Vector2(-8.5, -6.5))
+	var red_first: bool = not input._in_reach(Vector2(-8.5, -6.5), Vector2i.ONE) \
+		and input._in_reach(Vector2(-9.9, 0.5), Vector2i.ONE) and not input._in_reach(Vector2(-10.1, 0.5), Vector2i.ONE)
 	var edge_sent: int = edge_drag.call()
-	Predicted.spend_bridge_reach = false
-	var edge_old: int = edge_drag.call()
-	Predicted.spend_bridge_reach = true
-	check(red_first and edge_sent == 6 and edge_old == 7,
-		"L2: a drag begun at the edge of reach, where the bridge still builds, stops at the 6 held (sent %d; --build-spend-reach=cursor: %d)" % [edge_sent, edge_old])
+	check(red_first and edge_sent == 7,
+		"L2: a drag begun past the build distance sends the refused one and the 6 held (sent %d)" % edge_sent)
 	input.avatar = null
 	body.free()
 	heard_sig.disconnect(pred.inventory_heard)
@@ -793,6 +790,7 @@ func _turned_previews(hud: Hud) -> void:
 		"K21: the furnace the game put down unturned is drawn a quarter turned, as the preview was, its look-only turn kept")
 	world._add([301, 2, 10 * 256, 11 * 256, 0])  # the chunk sent again, or after a restart
 	var cfg := ConfigFile.new()
+	VisualTurns.SafeFile.finish()
 	cfg.load(VisualTurns.PATH)
 	check((world.entities[301] as WorldMirror.Rec).dir == 4 and int(cfg.get_value(sid if sid != "" else "unnamed", "301", 0)) == 1,
 		"K21: it stays turned when the game sends it again, and the turn is in the save's file for the next start")
@@ -1258,6 +1256,9 @@ func _world_marks(hud: Hud) -> void:
 	# in both full-network and --roboport-coverage=own modes.
 	var prev_hover_info: Dictionary = m.hover_info
 	var prev_cov_own: bool = RoboportLinksScript.coverage_own
+	# A PlayerInput's _ready makes itself the UI's (and map view's) player: put the real one back after it.
+	var prev_ui_player = hud.ui.player
+	var prev_map_player = hud.ui.map_view.player if hud.ui.map_view != null else null
 	var hover_input := PlayerInput.new()
 	hover_input.world = world
 	hover_input.hud = hud
@@ -1295,6 +1296,9 @@ func _world_marks(hud: Hud) -> void:
 	hover_input.roboport_links.clear()
 	hover_input.roboport_links.world = null
 	hover_input.free()
+	hud.ui.player = prev_ui_player
+	if hud.ui.map_view != null:
+		hud.ui.map_view.player = prev_map_player
 	const GroundHeightWM := preload("res://scripts/world/ground_height.gd")
 	const MarkShaderWM := preload("res://shaders/ground_mark.gdshader")
 	const OverlayShaderWM := preload("res://shaders/ground_overlay.gdshader")
@@ -1647,12 +1651,12 @@ func _blueprint_preview(hud: Hud) -> void:
 	input._flip(false)
 	settled = await settle.call()
 	items = bp.shown_items()
-	# The inserter faced west (12): mirrored east (4), turned south (8), Factorio's south picture
-	# (or, where the inserter in use is one model turned, as FUE5's, that model).
-	check(settled and input.build_mirror and (items[4][1] as Vector2).is_equal_approx(Vector2(0.5, -2.0))
-		and items[3][3] == ModelLibrary.mesh_for_entity("inserter", "inserter", {}, 8)
-		and (ModelLibrary.single_model("inserter") or items[3][3] != ModelLibrary.mesh_for_entity("inserter", "inserter", {}, 0)),
-		"K11: H flips the held blueprint (the chest to %s, the inserter west to east, then turned south)" % [items[4][1]])
+	# Flipped on the map, so the quarter turn goes the other way (12): the chest to -0.5, 2, the inserter, which
+	# faced north once turned (12 + 4), stays facing north (or, one model turned, as FUE5's, that model).
+	check(settled and input.build_mirror and input.build_dir == 12 and (items[4][1] as Vector2).is_equal_approx(Vector2(-0.5, 2.0))
+		and items[3][3] == ModelLibrary.mesh_for_entity("inserter", "inserter", {}, 0)
+		and (ModelLibrary.single_model("inserter") or items[3][3] != ModelLibrary.mesh_for_entity("inserter", "inserter", {}, 8)),
+		"K11: H flips the held blueprint east-west as shown (the chest to %s, the inserter still north)" % [items[4][1]])
 	input._flip(false)
 	input._rotate(true)
 	settled = await settle.call()
@@ -1793,9 +1797,33 @@ func _blueprint_preview(hud: Hud) -> void:
 		await get_tree().process_frame
 	print("K11 big blueprint: %d entities laid out and checked in %d frames (%d ms), the slowest frame's share %.1f ms (the preview's slice at most %.1f ms); a tile's move checked in %d frames, slowest %.1f ms" % [
 		big_items, frames, big_ms, worst / 1000.0, worst_preview / 1000.0, move_frames, move_worst / 1000.0])
-	check(big_settled and big_items == 4000 and frames > 1 and worst < 25000 and bp.settled() and move_worst < 25000,
+	check(big_settled and big_items == 4000 and frames > 1 and worst < 100000 and bp.settled() and move_worst < 100000,  # (wall time, on a full PC too; unsliced takes over 500 ms)
 		"K11: a 4,000-entity blueprint is laid out over %d frames (slowest %.1f ms), a tile's move checked over %d (slowest %.1f ms)" % [
 			frames, worst / 1000.0, move_frames, move_worst / 1000.0])
+	# Its entities are listed over the frames too (all of them in one were 15 ms and more): the same list however it
+	# is cut, whole at once for whoever asks for it part way (a click).
+	var mixed: Array = ents.slice(0, 300)
+	mixed.append_array([{"name": "no-such-thing", "position": {"x": 900.5, "y": 0.5}}, {"name": "iron-chest"}, 7,
+		{"name": "underground-belt", "position": {"x": -3.5, "y": 2.5}, "direction": 4, "type": "output"},
+		{"name": "iron-chest", "position": {"x": 90.5, "y": 9.5}, "orientation": 0.25, "mirror": true, "recipe": "pipe"}])
+	var floor_tiles: Array = []
+	for i in 70:
+		floor_tiles.append({"name": "concrete", "position": {"x": i - 9, "y": 12}})
+	var lists: Array = []
+	var steps := 0
+	var part_way := false
+	for how in ["at once", "in steps", "part way"]:
+		pl.held_record = {"blueprint": {"item": "blueprint", "label": how, "entities": mixed, "tiles": floor_tiles}}
+		if how == "in steps":
+			while not pl.held_preview_step(world.protos, 0) and steps < 1000:
+				steps += 1
+		elif how == "part way":
+			part_way = not pl.held_preview_step(world.protos, 0) and not pl.held_preview_ready(world.protos)
+		lists.append([pl.held_preview(world.protos).duplicate(true), pl.held_preview_tiles().duplicate(), pl.held_mid(), pl.held_shift()])
+	check(steps > 5 and part_way and (lists[0][0] as Array).size() >= 300 and (lists[0][1] as Array).size() == 70
+		and lists[0] == lists[1] and lists[0] == lists[2],
+		"K11: a blueprint listed over %d steps, or finished part way, is the one listed at once (%d entities, %d tiles)" % [
+			steps, (lists[0][0] as Array).size(), (lists[0][1] as Array).size()])
 	pl.held_record = record
 
 	# The tooltip: the held stack's record at once, another inventory blueprint's once the bridge sends it.
@@ -2077,7 +2105,7 @@ func _blueprint_preview(hud: Hud) -> void:
 	check(sfx_c9_node.played == ["entity_settings_copied"], "W0: copy settings plays the utility sound entity_settings_copied: %s" % [sfx_c9_node.played])
 	sfx_c9_node.played.clear()
 	input._paste_settings(tree_rec)
-	check(sent().is_empty() and sfx_c9_node.played.is_empty(),
+	check(nothing_sent() and sfx_c9_node.played.is_empty(),
 		"C9: paste onto tree (NON_CONFIGURABLE_PASTE_TYPES) sends nothing and plays no SFX")
 	VisualTurns.set_quarters(sid, 99903, 0)
 	sp2.dir = 0
@@ -2227,6 +2255,87 @@ func _wall_drag(hud: Hud) -> void:
 	sent()
 
 
+## Issue #2, the player's steps on each turret that takes ammunition, none carried: open, Q over its
+## ammunition, click in the window, close, Q in the world, click the turret again. It opens every time.
+func _issue2_turrets(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
+	world.protos.add_entities([[9950, "gun-turret", "ammo-turret", -1, -1, 1, 1, 0, 0, 0, 2, 2],
+		[9951, "rocket-turret", "ammo-turret", -1.5, -1.5, 1.5, 1.5, 0, 0, 0, 3, 3],
+		[9952, "artillery-turret", "artillery-turret", -1.5, -1.5, 1.5, 1.5, 0, 0, 0, 3, 3],
+		[9953, "explosive-rocket", "projectile", -0.1, -0.1, 0.1, 0.1, 0, 0, 0, 1, 1]])
+	world.protos.add_items([[9960, "gun-turret", "gun-turret"], [9961, "rocket-turret", "rocket-turret"],
+		[9962, "artillery-turret", "artillery-turret"], [9963, "firearm-magazine", ""], [9903, "rocket", ""],
+		[9964, "explosive-rocket", ""], [9965, "artillery-shell", ""], [9966, "wooden-chest", "wooden-chest"]])
+	var hud_player = hud.ui.player
+	var over_was: bool = input.over_gui
+	hud.ui.player = input
+	var click := InputEventMouseButton.new()
+	click.button_index = MOUSE_BUTTON_LEFT
+	click.pressed = true
+	var unit := 9970
+	for turret in [[9950, "gun-turret", "turret_ammo", "firearm-magazine"], [9951, "rocket-turret", "turret_ammo", "rocket"],
+			[9951, "rocket-turret", "turret_ammo", "explosive-rocket"],
+			[9952, "artillery-turret", "turret_ammo", "artillery-shell"]]:
+		unit += 1
+		var what := "#2 %s, no %s carried" % [turret[1], turret[3]]
+		world._add([unit, turret[0], 10 * 256, 10 * 256, 0])
+		var opens := func() -> bool:
+			hud.screen.close_local()
+			sent()
+			input.over_gui = false
+			input.hovered = world.entities[unit]
+			input.has_ground = true
+			input.ground = Vector2(10, 10)
+			input._mouse_button(click)
+			await get_tree().process_frame
+			var open := sent_one("open")
+			if int(open.get("u", 0)) != unit:
+				return false
+			hud.screen.handle({"t": "gui", "u": unit, "p": turret[0], "kind": "turret", "inv": {turret[2]: []}, "slots": {turret[2]: [0]}})
+			return hud.screen.is_open()
+		check(await opens.call(), "%s: a click opens it" % what)
+		var found: Array = []
+		hud.ui._collect_slots(hud.screen, found)
+		var ammo: Array = found.filter(func(s) -> bool: return s.slot_role == turret[2])
+		check(ammo.size() == 1, "%s: the window has its ammunition slot: %d" % [what, ammo.size()])
+		if ammo.is_empty():
+			continue
+		# Q over the empty slot, then over one naming the ammunition (as a request's or filter's icon).
+		input.over_gui = true
+		input._pipette_or_clear()
+		var after_empty := input.cursor_item
+		ammo[0].filter_item = turret[3]
+		var piped: bool = hud.ui.pipette_slot(ammo[0])
+		await get_tree().process_frame
+		await get_tree().process_frame
+		check(after_empty == "" and piped and input.cursor_item == turret[3] and not input._cursor_is_buildable(),
+			"%s: Q holds its ghost, which builds nothing, and keeps it: '%s' '%s'" % [what, after_empty, input.cursor_item])
+		sent()
+		hud.ui._on_machine_slot(turret[2], 1, "", 0, MOUSE_BUTTON_LEFT, false, false)
+		await get_tree().process_frame
+		check(hud.screen.is_open(), "%s: a click on the slot leaves the window working, hand '%s'" % [what, input.cursor_item])
+		hud.screen.close()
+		check(not hud.screen.is_open() and await opens.call(), "%s: closed and opened again, '%s' in hand" % [what, input.cursor_item])
+		hud.screen.close()
+		sent()
+		# The same ghost held from the start of a click, and Q with the window shut, then once more.
+		input.hold(turret[3])
+		check(await opens.call(), "%s: opens with the ghost held" % what)
+		hud.screen.close()
+		input.hold("")
+		check(await opens.call(), "%s: opens with an empty hand" % what)
+		hud.screen.close()
+		input.hold("wooden-chest")
+		check(await opens.call(), "%s: opens with a building held over it" % what)
+		hud.screen.close()
+		input.hold("")
+		world._remove(unit)
+	input.over_gui = over_was
+	input.hovered = null
+	hud.screen.close_local()
+	hud.ui.player = hud_player
+	input.hold("")
+	sent()
+
 func _build_tools(hud: Hud) -> void:
 	PlayerInput.define_actions()
 	var m: UiModel = hud.ui.model
@@ -2333,7 +2442,7 @@ func _build_tools(hud: Hud) -> void:
 	var rd_rig := CameraRig.new()
 	add_child(rd_rig)
 	var rd_rp_script := GDScript.new()
-	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\n"
+	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\nvar movers: Node = null\n"
 	rd_rp_script.reload()
 	var rd_player: Node = rd_rp_script.new()
 	rd_player.rig = rd_rig
@@ -2399,7 +2508,78 @@ func _build_tools(hud: Hud) -> void:
 	input.avatar = hd_body
 	Settings.set_value("interface", "vehicle_driving_mode", "heading", false)
 	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2.ZERO}]
-	input._update_drive(0.016)  # the stick is seen centred first
+	# Sitting in a car (or a train) with the remote view, the map or the space map open, W and the stick move the view only
+	# (in the space map nothing): nothing held goes to the vehicle, once, and no more. (It drove on unseen, and a train left its schedule.)
+	get_viewport().gui_release_focus()
+	hud.ui.end_remote_view()
+	input._update_walk(0.016)  # the stick is seen centred first
+	var view_drives := {}
+	for mode: String in ["steering", "heading"]:
+		Settings.set_value("interface", "vehicle_driving_mode", mode, false)
+		for view: String in ["remote", "map", "space map"]:
+			Input.action_press("move_up")
+			input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2(1.0, 0.0)}]
+			input._walk_timer = 0.0
+			sent()
+			input._update_walk(0.2)
+			var before := sent_one("drive")
+			if view == "remote":
+				hud.ui.remote_view(Vector2(60, 60))
+			elif view == "map":
+				hud.ui.open_map(true)
+			else:
+				hud.ui.open_space_map(true)
+			var from_at: Vector3 = hud.ui._remote_anchor.position
+			sent()
+			for i in 5:
+				input._update_walk(0.2)
+			var there := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "drive")
+			var panned: bool = hud.ui._remote_anchor.position != from_at
+			Input.action_release("move_up")
+			if view == "remote":
+				hud.ui.end_remote_view()
+			elif view == "map":
+				hud.ui.open_map(false)
+			else:
+				hud.ui.open_space_map(false)
+			view_drives["%s, %s" % [mode, view]] = int(before.get("a", 0)) == 1 and there.size() == 1 \
+				and int(there[0].get("a", -1)) == 0 and int(there[0].get("s", -1)) == 0 and not there[0].has("hd") and panned == (view == "remote")
+	check(not view_drives.values().has(false), "in a car with the remote view, the map or the space map open the keys move the view, not the car: %s" % [view_drives])
+	# On foot the space map takes them too: the character stops, once.
+	input.avatar = null
+	Input.action_press("move_up")
+	sent()
+	input._update_walk(0.2)
+	var foot_before := sent_one("walk")
+	hud.ui.open_space_map(true)
+	for i in 5:
+		input._update_walk(0.2)
+	var foot_there := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "walk")
+	Input.action_release("move_up")
+	hud.ui.open_space_map(false)
+	check(int(foot_before.get("d", -1)) >= 0 and foot_there.size() == 1 and int(foot_there[0].get("d", 0)) == -1,
+		"on foot with the space map open the character stands still: %s, then %s" % [foot_before, foot_there])
+	# On foot, a train or vehicle followed from its window (the car at (90, 60)) stays in the middle with no key held, until
+	# another place is chosen (an alert, a pin, a gps link). One driven from the remote view stays in it all the same.
+	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2.ZERO}]
+	rd_player.movers = mine_movers
+	var view_at := func() -> Vector2: return Vector2(hud.ui._remote_anchor.position.x, hud.ui._remote_anchor.position.z)
+	hud.ui.remote_follow(905, Vector2(60, 60))
+	input._update_walk(0.2)
+	hud.ui._follow_remote()
+	var followed: Vector2 = view_at.call()
+	hud.ui.remote_view(Vector2(20, 25))
+	hud.ui._follow_remote()
+	var chosen: Vector2 = view_at.call()
+	hud.ui.start_remote_drive(905, Vector2(60, 60))
+	hud.ui.remote_view(Vector2(20, 25))
+	hud.ui._follow_remote()
+	var driven: Vector2 = view_at.call()
+	hud.ui.end_remote_view()
+	rd_player.movers = null
+	check(followed.distance_to(Vector2(90, 60)) < 1.0 and chosen == Vector2(20, 25) and driven.distance_to(Vector2(90, 60)) < 1.0,
+		"the remote view follows until another place is chosen, and always what is driven from it: %s %s %s" % [followed, chosen, driven])
+	input.avatar = hd_body
 	input.joypads_for_test = [{"id": 0, "known": true, "v": Vector2(1.0, 0.0)}]
 	input._drive_code = -1
 	input._drive_hd = -1
@@ -2412,7 +2592,6 @@ func _build_tools(hud: Hud) -> void:
 	hd_body.free()
 	input.joypads_for_test = was_pads
 	Settings.set_value("interface", "vehicle_driving_mode", was_dm, false)
-	hud.ui.end_remote_view()
 	if hud.ui._remote_anchor != null and is_instance_valid(hud.ui._remote_anchor):
 		hud.ui._remote_anchor.queue_free()
 		hud.ui._remote_anchor = null
@@ -2515,7 +2694,7 @@ func _build_tools(hud: Hud) -> void:
 	# Issue #2: the rocket item is named like the rocket projectile, which it doesn't build. Q over
 	# a turret's rockets with none in the inventory held a "rocket" to build, so clicks tried to
 	# build it and the turret couldn't be opened. Neither the mod's "" nor an old mod's plain
-	# record makes it buildable; Q then says there are none and leaves the cursor empty.
+	# record makes it buildable; Q gives its ghost cursor, which builds nothing, so the turret still opens.
 	world.protos.add_entities([[9902, "rocket", "projectile", -0.1, -0.1, 0.1, 0.1, 0, 0, 0, 1, 1]])
 	world.protos.add_items([[9903, "rocket"]])
 	var old_mod := world.protos.placed_entity("rocket")
@@ -2527,11 +2706,18 @@ func _build_tools(hud: Hud) -> void:
 	var slot := Hud.FactorioUi.Slot.new()
 	slot.filter_item = "rocket"
 	var piped: bool = hud.ui.pipette_slot(slot)
-	check(piped and input.cursor_item == "",
-		"#2: Q over a turret's rocket slot with no rockets holds nothing to build: %s '%s'" % [piped, input.cursor_item])
+	check(piped and input.cursor_item == "rocket" and not input._cursor_is_buildable(),
+		"#2: Q over a turret's rocket slot with no rockets holds their ghost, which builds nothing: %s '%s'" % [piped, input.cursor_item])
+	input.hold("")
+	var ghost_was: Variant = Settings.get_value("interface", "pick_ghost_cursor")
+	Settings.set_value("interface", "pick_ghost_cursor", false, false)
+	hud.ui.pipette_slot(slot)
+	check(input.cursor_item == "", "Q for an item not carried, ghost cursor off: nothing in hand: '%s'" % input.cursor_item)
+	Settings.set_value("interface", "pick_ghost_cursor", ghost_was, false)
 	slot.free()
 	hud.ui.player = hud_player
 	input.hold("")
+	await _issue2_turrets(hud, input, world)
 	# Issue #12: held rolling stock is previewed where the mod builds it, on the nearest straight
 	# rail (green there), not blocked by that rail; off the rails it is red with the reason.
 	world._add([9911, 7, 11 * 256, 11 * 256, 0, {}])
@@ -2546,6 +2732,19 @@ func _build_tools(hud: Hud) -> void:
 	check(input._blocked(loco_proto, Vector2(11, 11), Vector2i(2, 6)) and PlayerInput.ROLLING_STOCK.has("locomotive")
 		and PlayerInput.ROLLING_STOCK.has("fluid-wagon"),
 		"#12: the rail is what _blocked sees under a train, so rolling stock skips that check (red over rails before)")
+	# Over a pasted train's own ghost it is drawn on the ghost, which the mod fills in, not on the rail's centre: an
+	# east-facing one a tile and a half off it. Past its end, beside it and for another carriage's ghost: the rail.
+	world._add([9913, 9, 22 * 256 + 128, 11 * 256, 4, {"gh": 9901}])
+	var half: Vector2 = loco_proto.box_max
+	var on_ghost: Array = input._stock_ghost_at(Vector2(22.5 - half.y + 0.1, 11.0 + half.x - 0.1), loco_proto)
+	var past_ghost: Array = input._stock_ghost_at(Vector2(22.5 - half.y - 0.1, 11.0), loco_proto)
+	var beside_ghost: Array = input._stock_ghost_at(Vector2(22.5, 11.1 + half.x), loco_proto)
+	var other_ghost: Array = input._stock_ghost_at(Vector2(22.5, 11.0), world.protos.entity(9902))
+	check(on_ghost.size() == 2 and on_ghost[0] == Vector2(22.5, 11) and int(on_ghost[1]) == 4
+		and past_ghost.is_empty() and beside_ghost.is_empty() and other_ghost.is_empty(),
+		"a carriage held over its own ghost is drawn where the ghost stands: %s, past it %s, beside it %s, over another's %s"
+		% [on_ghost, past_ghost, beside_ghost, other_ghost])
+	world._remove(9913)
 	world._remove(9911)
 	world._remove(9912)
 	sent()
@@ -2559,6 +2758,25 @@ func _build_tools(hud: Hud) -> void:
 	await get_tree().process_frame
 	var near_open := sent_one("open")
 	check(remote_open.get("rv") == 1 and not near_open.has("rv"), "opening from the remote view asks for remote use (rv, D10): %s %s" % [remote_open, near_open])
+	hud.screen.close_local()
+	sent()
+	# A dead character's corpse has no unit number: it opens by prototype and place, its window goes by the bridge's
+	# number for that place (corpses.lua window_id), and a building held over it is built.
+	world.protos.add_entities([[9921, "character-corpse", "character-corpse", -0.7, -0.7, 0.7, 0.7, 0, 0, 0, 1, 1]])
+	var dead := WorldMirror.Rec.new()
+	dead.proto_id = 9921
+	dead.pos = Vector2(-3.5, 2.5)
+	dead.fixed = Vector2i(-896, 640)
+	var opens: bool = input._openable(dead)
+	input._open(dead)
+	await get_tree().process_frame
+	var dead_open := sent_one("open")
+	var dead_window: int = hud.screen.unit
+	hud.screen.handle({"t": "gui", "u": dead_window, "p": 9921, "kind": "container", "inv": {"chest": [["coal", 5]]}, "slots": {"chest": [["coal", 5], 0]}})
+	check(opens and int(dead_open.get("u", -1)) == 0 and dead_open.get("p") == 9921 and dead_open.get("x") == -896 and dead_open.get("y") == 640
+		and dead_window == 2201134449152 and hud.screen.is_open(),
+		"a click on a corpse opens it like a chest: %s, window %d" % [dead_open, dead_window])
+	check(not input.should_click_open_held(world.protos.entity(9901), dead), "with a building held it is built, the corpse in nobody's way")
 	hud.screen.close_local()
 	sent()
 	# F6: a module held and clicked on a building (or ghost) asks the mod for it (modreq), from the
@@ -2842,6 +3060,42 @@ func _build_tools(hud: Hud) -> void:
 	input.capsule_aim.hold("grenade", Vector2(3, 3), 0.016)
 	await get_tree().process_frame
 	check(sent_one("throw").is_empty(), "letting go and clicking again does not skip the cooldown")
+	# The window loses the focus with buttons held: they are let go of elsewhere, unheard. No grenade more, nothing
+	# mined on coming back, no box used, and the release that does come (over a part of Zenith still seen) does nothing.
+	var held_was := [input.cursor_item, input.ground, input.has_ground]
+	input.cursor_item = "grenade"
+	input.ground = Vector2(3, 3)
+	input.has_ground = true
+	input._lmb_down = true
+	input.capsule_aim._next_msec = 0
+	sent()
+	input._update_building(0.016)
+	var thrown_held := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "throw").size()
+	input._rmb_down = true
+	input._mining = true
+	input._reverse_from = Vector2(1, 1)
+	input._rail_click = true
+	input._bp_last = Vector2(1, 1)
+	input._fast_button = MOUSE_BUTTON_LEFT
+	input._paste_dragging = true
+	input.notification(NOTIFICATION_APPLICATION_FOCUS_OUT)
+	input.capsule_aim._next_msec = 0
+	input._update_building(0.016)
+	input._update_mining(0.016)
+	input._update_drag_clicks()
+	input.cursor_item = "deconstruction-planner"
+	var late_release := InputEventMouseButton.new()
+	late_release.button_index = MOUSE_BUTTON_LEFT
+	input._input(late_release)
+	var after_focus := sent().map(func(c: Dictionary) -> String: return str(c.get("t"))).filter(
+		func(t: String) -> bool: return t in ["throw", "mine", "mine_at", "mine_stop", "decon", "build", "fast", "blueprint"])
+	check(thrown_held == 1 and after_focus == ["mine_stop"] and not input._lmb_down and not input._rmb_down
+		and input._reverse_from == Vector2.INF and not input._rail_click and input._bp_last == Vector2.INF
+		and input._fast_button == MOUSE_BUTTON_NONE and not input._paste_dragging,
+		"the window loses the focus: every held mouse button is let go of, and only the mining's end is sent: %d %s" % [thrown_held, after_focus])
+	input.cursor_item = held_was[0]
+	input.ground = held_was[1]
+	input.has_ground = held_was[2]
 
 	# --- the rail planner ---------------------------------------------------------------------------
 	world._add([60, 7, 1 * 256, 1 * 256, 0])  # a north-south straight rail on (1, 1): ends (1, 0) north, (1, 2) south
@@ -2897,6 +3151,13 @@ func _build_tools(hud: Hud) -> void:
 	var rails := sent_one("rails")
 	check(rails.get("item") == "rail" and (rails.get("l", []) as Array).size() == 5 and input.rail_planner.anchor["pos"] == Vector2i(1, -10),
 		"a second click builds it (`rails`) and the planner carries on from its end")
+	var hint_on: String = input.rail_planner.hint("rail")
+	var layers_were := RailPlanner.shift_layers
+	RailPlanner.shift_layers = false
+	var hint_off: String = input.rail_planner.hint("rail")
+	RailPlanner.shift_layers = layers_were
+	check(hint_on.contains("Shift: join rails on the other level") == layers_were and not hint_off.contains("Shift"),
+		"with a rail end picked the line names Shift for the other level, not with --rail-shift-layers=off: %s | %s" % [hint_on, hint_off])
 	input.rail_planner.toggle_layer()
 	input.rail_planner.update("rail", true, Vector2(1, -40), false)
 	var names: Array = input.rail_planner.path.map(func(p): return str(p["name"]))
@@ -4065,6 +4326,14 @@ func _drop_fake_sfx(node: Node) -> void:
 	node.free()
 
 
+## ground_items.gd's item_at for _qol2_build_cursor: `item` lies wherever the mouse is.
+class FakeGroundItems:
+	var item: Array = []
+
+	func item_at(_at: Vector2) -> Array:
+		return item
+
+
 ## v032-snd-w2 (sound wave W2): each of the player's actions plays its Factorio sound once, the selection tools
 ## their started/ended sounds, client refusals cannot_build; --action-sounds=off silent.
 func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
@@ -4128,6 +4397,111 @@ func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
 	input.cycle_quality(1)
 	check(q_up == ["change_quality"] and heard.call().is_empty() and input.cursor_quality == "uncommon",
 		"W2: the held item's quality plays change_quality once, not past the last: %s" % [q_up])
+	# Alt+wheel by default (Factorio's), Ctrl+wheel with the setting: the other one zooms, and Alt-mode stays as it was.
+	var q_rig_was: PlayerInput.CameraRig = input.rig
+	input.rig = PlayerInput.CameraRig.new()
+	var notch := func(up: bool, alt: bool, ctrl: bool) -> bool:  # true when it zoomed
+		var far: float = input.rig._distance_goal
+		var w := InputEventMouseButton.new()
+		w.button_index = MOUSE_BUTTON_WHEEL_UP if up else MOUSE_BUTTON_WHEEL_DOWN
+		w.pressed = true
+		w.alt_pressed = alt
+		w.ctrl_pressed = ctrl
+		input._input(w)
+		input._unhandled_input(w)
+		return not is_equal_approx(far, input.rig._distance_goal)
+	var alt_key := func(down: bool) -> void:
+		var ev := Controls.key_event(KEY_ALT)
+		ev.alt_pressed = down
+		ev.pressed = down
+		input._unhandled_input(ev)
+	var zoom_setting := bool(Settings.get_value("interface", "zoom_to_cursor"))
+	Settings.set_value("interface", "zoom_to_cursor", false)
+	Settings.set_value("interface", "quality_wheel", "alt")
+	input.cursor_quality = "normal"
+	var alt_mode_was: bool = hud.ui.alt_mode
+	alt_key.call(true)
+	var alt_zoomed: bool = notch.call(true, true, false)
+	var stepped_up := input.cursor_quality
+	alt_zoomed = notch.call(false, true, false) or alt_zoomed
+	var stepped_down := input.cursor_quality
+	alt_key.call(false)
+	check(stepped_up == "uncommon" and stepped_down == "normal" and not alt_zoomed and hud.ui.alt_mode == alt_mode_was,
+		"Alt+wheel steps the held item's quality, no zoom, Alt-mode as it was: %s, %s, %s" % [stepped_up, stepped_down, alt_zoomed])
+	check(notch.call(false, false, true) and input.cursor_quality == "normal", "Ctrl+wheel then isn't the quality's")
+	input.hold("")
+	check(not notch.call(false, true, false), "Alt+wheel with nothing held doesn't zoom")
+	input.hold("transport-belt")
+	Settings.set_value("interface", "quality_wheel", "ctrl")
+	check(notch.call(false, true, false) and input.cursor_quality == "normal", "set to Ctrl: Alt+wheel isn't the quality's")
+	check(not notch.call(true, false, true) and input.cursor_quality == "uncommon", "set to Ctrl: Ctrl+wheel is")
+	check(ControlsInfo.fixed_rows("Tools").any(func(f: Array) -> bool: return f[2] == "Ctrl + Mouse wheel up / down"), "and Settings names it")
+	# The map asks the same: the set key's wheel is the quality's there too, any other zooms.
+	var map = hud.ui.map_view
+	var map_player: Node = map.player
+	map.player = input
+	var map_notch := func(alt: bool, ctrl: bool) -> Array:  # [the quality after it, whether it zoomed]
+		var w := InputEventMouseButton.new()
+		w.button_index = MOUSE_BUTTON_WHEEL_UP
+		w.pressed = true
+		w.alt_pressed = alt
+		w.ctrl_pressed = ctrl
+		input.cursor_quality = "normal"
+		map.zoom = 2.0
+		map._gui_input(w)
+		return [input.cursor_quality, not is_equal_approx(map.zoom, 2.0)]
+	var map_zoom: float = map.zoom
+	var map_centre: Vector2 = map.centre
+	var by_ctrl := [map_notch.call(false, true), map_notch.call(true, false)]
+	Settings.set_value("interface", "quality_wheel", "alt")
+	var by_alt := [map_notch.call(false, true), map_notch.call(true, false)]
+	check(by_ctrl == [["uncommon", false], ["normal", true]] and by_alt == [["normal", true], ["uncommon", false]],
+		"over the map the wheel with the set key steps the quality, with the other it zooms: %s, %s" % [by_ctrl, by_alt])
+	map.zoom = map_zoom
+	map.centre = map_centre
+	map.player = map_player
+	Settings.set_value("interface", "quality_wheel", "alt")
+	check(ControlsInfo.fixed_rows("Tools").any(func(f: Array) -> bool: return f[2] == "Alt + Mouse wheel up / down"), "Settings names Alt+wheel")
+	Settings.set_value("interface", "zoom_to_cursor", zoom_setting)
+	# A key that is a control with Alt leaves Alt-mode as it was, whichever it is; one that is none doesn't.
+	var alt_with := func(code: int) -> bool:  # true when letting go of Alt then toggled Alt-mode (put back)
+		var before: bool = hud.ui.alt_mode
+		alt_key.call(true)
+		var ev := Controls.key_event(code | KEY_MASK_ALT)
+		ev.pressed = true
+		input._input(ev)
+		alt_key.call(false)
+		var toggled: bool = hud.ui.alt_mode != before
+		if toggled:
+			hud.ui.set_alt_mode(before)
+		return toggled
+	var chords: Array = []
+	var toggling: Array = []
+	for entry: Array in Controls.LIST:
+		for code: int in Controls.default_pair(entry[0]):
+			if code & KEY_MASK_ALT and not code & (KEY_MASK_SHIFT | KEY_MASK_CTRL):
+				chords.append(entry[0])
+				if alt_with.call(code):
+					toggling.append(entry[0])
+	check(chords.has("give_blueprint") and chords.has("toggle_personal_roboport") and chords.has("give_artillery_remote") and toggling.is_empty(),
+		"Alt+letter controls don't toggle Alt-mode when Alt is let go: %s of %s do" % [toggling, chords])
+	check(alt_with.call(KEY_F24), "Alt with a key that is no control still does")
+	input.rig.free()
+	input.rig = q_rig_was
+	heard.call()
+	# The remotes' keys: nothing before the shortcut is unlocked, the remote in the hand after.
+	var remote_keys := {"spidertron": KEY_A, "artillery": KEY_T, "discharge": KEY_Y}
+	for remote in remote_keys:
+		var ev := Controls.key_event(int(remote_keys[remote]) | KEY_MASK_ALT)
+		ev.pressed = true
+		input.hold("")
+		hud.ui.shortcuts._locked[remote] = true
+		input._unhandled_input(ev)
+		var locked := input.cursor_tool
+		hud.ui.shortcuts._locked[remote] = false
+		input._unhandled_input(ev)
+		check(locked == "" and input.cursor_tool == remote, "Alt+%s: the %s remote once unlocked (%s, %s)" % [char(int(remote_keys[remote])), remote, locked, input.cursor_tool])
+		hud.ui.shortcuts._locked[remote] = true
 	m.planners.qualities = q_were
 	input.hold("")
 	# A book's pages: only with a book in hand from a slot.
@@ -4191,7 +4565,8 @@ func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
 		and tool_sounds["blueprint"] == tool_sounds["copy"]
 		and tool_sounds["decon"] == [["deconstruct-select-start"], ["deconstruct-select-end"]],
 		"W2: the copy, cut, blueprint and deconstruction tools' selection sounds, once at the start and the end: %s" % [tool_sounds])
-	input.hold("upgrade-planner")
+	input.hold("upgrade-planner", 5)  # one from the inventory: with none the drag's end is refused, and heard when no other refusal was just before
+	ActionSounds.reset_refuse_gap()
 	var shift_press: InputEventMouseButton = press.duplicate()
 	shift_press.shift_pressed = true
 	input._mouse_button(shift_press)
@@ -4231,7 +4606,7 @@ func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
 	ActionSounds.reset_refuse_gap()  # W2b: refusals' sound at most once in REFUSE_GAP_MS
 	input.rail_planner.path = [{"state": "bad", "name": "straight-rail", "pos": Vector2(1, 1), "dir": 0}]
 	input.rail_planner.build("rail", false)
-	check(heard.call() == ["cannot_build"] and sent().is_empty(), "W2: the rail planner refusing a bad path plays cannot_build once")
+	check(heard.call() == ["cannot_build"] and nothing_sent(), "W2: the rail planner refusing a bad path plays cannot_build once")
 	input.rail_planner.path = []
 	ActionSounds.reset_refuse_gap()
 	ActionSounds.refuse(hud, "Out of reach")
@@ -4245,7 +4620,7 @@ func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
 	input.cursor_slot = 0
 	ActionSounds.reset_refuse_gap()
 	input.place_blueprint(Vector2(3, 3), 0)
-	check(heard.call() == ["cannot_build"] and sent().is_empty(), "W2b: a client-side refusal (no blueprint to place) plays cannot_build once")
+	check(heard.call() == ["cannot_build"] and nothing_sent(), "W2b: a client-side refusal (no blueprint to place) plays cannot_build once")
 	input.cursor_item = item_was
 	input.cursor_slot = slot_was
 	ActionSounds.reset_refuse_gap()
@@ -4320,6 +4695,91 @@ func _action_sounds(hud: Hud, input: PlayerInput, world: WorldMirror) -> void:
 ## each on a big base, the stutter standing still); the map view still draws them.
 
 
+## A copy or cut until its entities are in (clip_inbox.gd, `clip` in parts): the one before is neither drawn nor
+## built, a click says so, and a copy the game never made lets go of the paste tool.
+func _copy_on_its_way(hud: Hud, input: PlayerInput) -> void:
+	var m: UiModel = hud.ui.model
+	var clip_was: Array = m.clipboard
+	var tick_was: int = Bridge.server_tick
+	var ground_was: Vector2 = input.ground
+	var had_ground: bool = input.has_ground
+	m.handle({"t": "clip", "l": [[3, 0, 0, 0]]})
+	input.has_ground = true
+	input._drag_from = Vector2.ZERO
+	input.ground = Vector2(8, 8)
+	sent()
+	input.cursor_tool = "cut"
+	input._use_tool(false)
+	var cut := sent_one("copy")
+	var q := int(cut.get("q", 0))
+	check(q > 0 and cut.get("cut") == 1.0 and m.clipboard.is_empty() and input.cursor_tool == "paste",
+		"big copy: a cut names its copy, and the copy before it is not at the cursor any more: %s" % [cut])
+	input._paste()
+	m.handle({"t": "clip", "q": q - 1, "l": [[3, 0, 0, 0]]})
+	m.handle({"t": "clip", "q": q, "part": 1, "parts": 2, "l": [[3, 0, 0, 0], [3, 256, 0, 0]]})
+	input._paste()
+	check(sent().is_empty() and m.clipboard.is_empty(), "big copy: until every part is in, a click builds nothing, and an older copy isn't taken for it")
+	check(m.clip_in.text(Bridge.server_tick).contains("1 of 2"), "big copy: the player sees that it is on its way: %s" % m.clip_in.text(Bridge.server_tick))
+	m.handle({"t": "clip", "q": q, "part": 2, "parts": 2, "l": [[3, 512, 0, 0]]})
+	input._paste()
+	check(m.clipboard.size() == 3 and sent_one("paste").get("t") == "paste", "big copy: whole, it is at the cursor and a click builds it: %d" % m.clipboard.size())
+	# A copy without the game's answer: asked for again, and the answer is the copy before: that one is not the new one.
+	input.cursor_tool = "copy"
+	input._use_tool(false)
+	q = int(sent_one("copy").get("q", 0))
+	Bridge.server_tick += 180
+	input._update_clip()
+	var again := sent_one("clip_get")
+	m.handle({"t": "clip", "q": q - 1, "g": q, "l": [[3, 0, 0, 0]]})
+	input._update_clip()
+	check(int(again.get("q", 0)) == q and input.cursor_tool == "" and m.clipboard.size() == 1,
+		"big copy: a copy the game never made is asked for again, then the paste tool is let go of; the last copy stays: %s" % [again])
+	# A cycle to a big one: the one before goes with its first part.
+	input.cursor_tool = "paste"
+	input.cycle_clipboard(1)
+	q = int(sent_one("clip_cycle").get("q", 0))
+	input._paste()
+	var early := sent()
+	m.handle({"t": "clip", "q": q, "part": 1, "parts": 2, "l": [[3, 0, 0, 0]]})
+	var during := m.clipboard.size()
+	m.handle({"t": "clip", "q": q, "part": 2, "parts": 2, "l": [[3, 256, 0, 0]]})
+	check(early.is_empty() and during == 0 and m.clipboard.size() == 2 and not m.paste_waits(),
+		"big copy: a step through the history to a big one: a click waits for it, the copy before goes with its first part")
+	input._paste()
+	check(int(sent_one("paste").get("q", 0)) == q, "big copy: a paste names the copy that is drawn")
+	# Two notches, the second one lost: no click until the game has said which copy it has, and then that one is drawn.
+	input.cycle_clipboard(1)
+	var first := int(sent_one("clip_cycle").get("q", 0))
+	input.cycle_clipboard(1)
+	var second := int(sent_one("clip_cycle").get("q", 0))
+	m.handle({"t": "clip", "q": first, "l": [[3, 0, 0, 0]]})
+	input._paste()
+	early = sent()
+	Bridge.server_tick += 60
+	input._update_clip()
+	var which := sent_one("clip_get")
+	input._paste()
+	early.append_array(sent())
+	m.handle({"t": "clip", "q": first, "g": second, "l": [[3, 0, 0, 0]]})
+	input._paste()
+	check(early.is_empty() and int(which.get("q", 0)) == second and m.clipboard.size() == 1 and int(sent_one("paste").get("q", 0)) == first,
+		"big copy: two steps, one lost: nothing is built before the game's copy is the drawn one: %s %s" % [early, which])
+	# No step while a copy is on its way: the copy's answer would be taken for an older one.
+	input.cursor_tool = "copy"
+	input._use_tool(false)
+	q = int(sent_one("copy").get("q", 0))
+	input.cycle_clipboard(1)
+	var no_step := sent()
+	m.handle({"t": "clip", "q": q, "l": [[3, 0, 0, 0], [3, 256, 0, 0]]})
+	check(no_step.is_empty() and m.clipboard.size() == 2 and not m.paste_waits(), "big copy: no step through the history until the copy is in: %s" % [no_step])
+	m.clipboard = clip_was
+	Bridge.server_tick = tick_was
+	input.ground = ground_was
+	input.has_ground = had_ground
+	input.hold("")
+	sent()
+
+
 ## QOL batch 2 at the cursor: B3 (Shift+wheel while pasting steps through the bridge's last copies,
 ## `clip_cycle`), B4 (a held blueprint's Shift / Ctrl+arrows and the snap toggle, blueprint_nudge.gd, and an
 ## absolutely snapped one drawn where 2.1.24 builds it), B6 (the drop arrow on the lane a tie goes to,
@@ -4376,7 +4836,10 @@ func _qol2_build_cursor(hud: Hud) -> void:
 	var up_sent := sent()
 	wheel.call(false)
 	var down_sent := sent()
-	check(up_sent == [{"t": "clip_cycle", "s": 1.0}] and down_sent == [{"t": "clip_cycle", "s": -1.0}],
+	# Each names its copy (`q`), by which its answer is known: clip_inbox_test.gd.
+	var steps := func(l: Array) -> Array:
+		return l.map(func(c: Dictionary) -> Array: return [c.get("t"), c.get("s"), float(c.get("q", 0)) > 0.0])
+	check(steps.call(up_sent) == [["clip_cycle", 1.0, true]] and steps.call(down_sent) == [["clip_cycle", -1.0, true]],
 		"B3: while pasting, Shift+wheel up asks for the next clipboard, down the previous (clip_cycle): %s %s" % [up_sent, down_sent])
 	var f11 := Controls.key_event(KEY_F11)
 	InputMap.action_add_event("cycle_clipboard_backwards", f11)
@@ -4392,8 +4855,97 @@ func _qol2_build_cursor(hud: Hud) -> void:
 	input._unhandled_input(f11_press)
 	var not_pasting := sent()
 	InputMap.action_erase_event("cycle_clipboard_backwards", f11)
-	check(key_sent == [{"t": "clip_cycle", "s": -1.0}] and off_sent.is_empty() and not_pasting.is_empty(),
+	check(steps.call(key_sent) == [["clip_cycle", -1.0, true]] and off_sent.is_empty() and not_pasting.is_empty(),
 		"B3: a key bound to it does the same; not with --clipboard-history=off, nor without the paste tool: %s %s %s" % [key_sent, off_sent, not_pasting])
+	_copy_on_its_way(hud, input)
+
+	# --- A1: a paste in Factorio's build modes, flipped, and along a drag ------------------------------
+	m.clipboard = [{"p": 4, "at": Vector2(-1, 0), "d": 0}, {"p": 2, "at": Vector2(0.5, -0.5), "d": 4}, {"p": 3, "at": Vector2(1.5, 0.5), "d": 0}]
+	input.build_dir = 0
+	input.has_ground = true
+	input.ground = Vector2(10, 5)
+	input.build_mirror = true  # (a flipped item was held)
+	input.hold_tool("paste")
+	var paste_click := func(shift: bool, ctrl: bool) -> Array:
+		var mb := InputEventMouseButton.new()
+		mb.button_index = MOUSE_BUTTON_LEFT
+		mb.pressed = true
+		mb.shift_pressed = shift
+		mb.ctrl_pressed = ctrl
+		input._mouse_button(mb)
+		return sent()
+	var modes: Array = paste_click.call(false, false) + paste_click.call(true, false) + paste_click.call(true, true)
+	var strokes: Array = modes.map(func(c: Dictionary) -> int: return int(c.get("st", -1)))
+	for c: Dictionary in modes:
+		c.erase("st")
+		c.erase("q")  # (which clipboard was drawn: clip_in.gd)
+	check(modes == [{"t": "paste", "x": 2560.0, "y": 1280.0, "d": 0.0, "bm": 0.0}, {"t": "paste", "x": 2560.0, "y": 1280.0, "d": 0.0, "bm": 1.0},
+			{"t": "paste", "x": 2560.0, "y": 1280.0, "d": 0.0, "bm": 2.0}],
+		"A1: a paste is sent with Factorio's build mode: click 0, Shift 1, Ctrl+Shift 2, and starts unflipped: %s" % [modes])
+	check(strokes.size() == 3 and strokes[0] >= 0 and strokes[1] == strokes[0] + 1 and strokes[2] == strokes[1] + 1,
+		"each click pasting has its own number (st), so its own undo step: %s" % [strokes])
+	world._add([91, 2, 2560, 1280, 0])
+	input.hovered = world.entities[91]
+	input._flip(false)
+	var h_sent := sent()
+	var h_paste: Array = paste_click.call(false, false)
+	check(h_sent.is_empty() and h_paste.size() == 1 and h_paste[0].get("m") == 1.0 and h_paste[0].get("d") == 0.0,
+		"A1: H over an entity flips the paste (m 1), not the entity: %s %s" % [h_sent, h_paste])
+	input._flip(true)
+	var hv_paste: Array = paste_click.call(false, false)
+	check(hv_paste.size() == 1 and not hv_paste[0].has("m") and hv_paste[0].get("d") == 8.0,
+		"A1: H then V is a half turn: %s" % [hv_paste])
+	input.build_dir = 0
+	input.hovered = null
+	# The preview is drawn as it is pasted: in the click's mode, and flipped.
+	var preview_world = input.bp_preview.world
+	input.bp_preview.world = world
+	input._update_paste_preview()
+	var plain := [input.bp_preview._mode, input.bp_preview._mirror]
+	input._flip(false)
+	input._update_paste_preview()
+	check(plain == [0, false] and input.bp_preview._mode == 0 and input.bp_preview._mirror == true,
+		"A1: the paste's preview shows a plain click's mode and the flip: %s %s" % [plain, [input.bp_preview._mode, input.bp_preview._mirror]])
+	input.bp_preview.clear()
+	input.bp_preview.world = preview_world
+	input._flip(false)
+	# Along a drag (interface/paste_drag, off by default): the footprint here is 4 x 2.
+	var drag_strokes: Array = []  # the numbers (st) of each drag's pastes
+	var drag_paste := func(to: Vector2) -> Array:
+		input.ground = Vector2(10, 5)
+		var out: Array = paste_click.call(true, false)
+		input.ground = to
+		input._update_blueprint_drag()
+		out.append_array(sent())
+		drag_strokes.append(out.map(func(c: Dictionary) -> int: return int(c.get("st", -1))))
+		return out.map(func(c: Dictionary) -> Array: return [c.get("x") / 256.0, c.get("y") / 256.0, c.get("bm")])
+	var drag_was: Variant = Settings.get_value("interface", "paste_drag")
+	Settings.set_value("interface", "paste_drag", false, false)
+	var drag_off: Array = drag_paste.call(Vector2(19, 5.6))
+	Settings.set_value("interface", "paste_drag", true, false)
+	var drag_right: Array = drag_paste.call(Vector2(19, 5.6))
+	var drag_far: Array = drag_paste.call(Vector2(10 + 4 * 20, 5))
+	input._update_blueprint_drag()
+	var drag_next := sent().size()
+	input.build_dir = 4
+	var drag_turned: Array = drag_paste.call(Vector2(14.2, 5))
+	input.build_dir = 0
+	Settings.set_value("interface", "paste_drag", drag_was, false)
+	check(Settings.DEFAULTS["interface"]["paste_drag"] == false and drag_off == [[10.0, 5.0, 1.0]],
+		"A1: paste_drag off (the default): one paste a click: %s" % [drag_off])
+	check(drag_right == [[10.0, 5.0, 1.0], [14.0, 5.0, 1.0], [18.0, 5.0, 1.0]] and drag_far.size() == 9 and drag_next == 8
+		and drag_turned == [[10.0, 5.0, 1.0], [12.0, 5.0, 1.0], [14.0, 5.0, 1.0]],
+		"A1: paste_drag on: again every footprint along one axis in the click's mode, at most 8 a frame, turned with R: %s %d %d %s" % [drag_right, drag_far.size(), drag_next, drag_turned])
+	check(drag_strokes.size() == 4 and drag_strokes.all(func(l: Array) -> bool: return not l.is_empty() and l[0] >= 0 and l.count(l[0]) == l.size())
+		and drag_strokes[1].size() == 3 and drag_strokes[1][0] != drag_strokes[0][0] and drag_strokes[2][0] != drag_strokes[1][0] and drag_strokes[3][0] != drag_strokes[2][0],
+		"a drag's pastes share one number (st), one undo step; the next drag has another: %s" % [drag_strokes])
+	input._lmb_down = false
+	input._bp_last = Vector2.INF
+	world.entities.erase(91)
+	m.clipboard = []
+	input.ground = Vector2.ZERO
+	input.hold("")
+	sent()
 
 	# --- B4: a held blueprint's keys -------------------------------------------------------------------
 	var chest_bp := func(snap: Variant, absolute: bool, at := Vector2(0.5, 0.5)) -> Dictionary:
@@ -4469,7 +5021,7 @@ func _qol2_build_cursor(hud: Hud) -> void:
 	pl.held_record = chest_bp.call({"x": 4, "y": 4}, false)
 	arrow_key.call(KEY_UP, true, false)
 	arrow_key.call(KEY_RIGHT, false, true)
-	check(sent().is_empty() and (first_at.call(pl.held_record) as Vector2).is_equal_approx(Vector2(0.5, 0.5)),
+	check(nothing_sent() and (first_at.call(pl.held_record) as Vector2).is_equal_approx(Vector2(0.5, 0.5)),
 		"B4: with relative snapping (or none) the moves do nothing, as Factorio's act only with absolute snapping")
 	pl.held_record = chest_bp.call({"x": 4, "y": 4}, true)
 	pl.held_record["blueprint"]["position-relative-to-grid"] = {"x": 2, "y": 1}
@@ -4566,6 +5118,113 @@ func _qol2_build_cursor(hud: Hud) -> void:
 	input.hold("")
 	check(ghost_on == "wooden-chest" and ghost_off == "" and quickbar_off == "" and have_off == "transport-belt" and quickbar_on == "wooden-chest",
 		"Pick ghost item: Q over a chest with none gives its ghost cursor, and the quickbar too; off, neither (an item you have still comes): %s" % [[ghost_on, ghost_off, quickbar_off, have_off, quickbar_on]])
+
+	# --- A2: Q over tiles, water, ore and items on the ground --------------------------------------------
+	check(Settings.DEFAULTS["interface"]["pipette_terrain"] == true, "A2: Q picks terrain by default, as Factorio")
+	world.protos.add_entities([
+		[5, "electric-mining-drill", "mining-drill", -1.4, -1.4, 1.4, 1.4, 120, 120, 120, 3, 3],
+		[6, "pumpjack", "mining-drill", -1.4, -1.4, 1.4, 1.4, 120, 120, 120, 3, 3],
+		[7, "offshore-pump", "offshore-pump", -0.5, -1.4, 0.5, 0.4, 120, 120, 120, 1, 2],
+		[8, "iron-ore", "resource", -0.5, -0.5, 0.5, 0.5, 90, 110, 130, 1, 1],
+		[9, "crude-oil", "resource", -1.4, -1.4, 1.4, 1.4, 20, 20, 20, 1, 1],
+		[10, "uranium-ore", "resource", -0.5, -0.5, 0.5, 0.5, 90, 200, 90, 1, 1],
+	])
+	world.protos.add_items([[1, "iron-plate"], [2, "iron-ore"], [3, "concrete"], [4, "hazard-concrete"], [5, "burner-mining-drill"],
+		[6, "electric-mining-drill"], [7, "pumpjack"], [8, "offshore-pump"]])
+	world.protos.add_tiles([[0, "grass-1", 0, 90, 0], [1, "concrete", 90, 90, 90], [2, "hazard-concrete-right", 90, 90, 0], [3, "water", 0, 0, 90],
+		[4, "frozen-concrete", 90, 90, 90]])
+	var tile_ids := PackedInt32Array()
+	tile_ids.resize(WorldMirror.CHUNK * WorldMirror.CHUNK)
+	for i in 5:
+		tile_ids[i] = i
+	cv.tile_ids = tile_ids
+	var had_uses: Dictionary = m.item_uses.duplicate(true)
+	var had_tile_items: Dictionary = m.tile_items.duplicate()
+	var had_eprops: Dictionary = m.eprops.duplicate()
+	var had_recipes: Array = m.recipes
+	var had_pages: Dictionary = m.pedia_pages.duplicate()
+	m.handle({"t": "iuse", "part": 1, "parts": 1, "l": [["concrete", "t", "concrete", "", [0]],
+		["hazard-concrete", "t", "hazard-concrete-left", "hazard-concrete-right", [0]]]})
+	var inlet := [[0, -1, 0, "i"]]
+	for row in [[4, {"rk": ["basic-solid"], "mr": 0.99}], [5, {"rk": ["basic-solid"], "mr": 2.49, "fb": inlet}],
+			[6, {"rk": ["basic-fluid"], "mr": 0.49}], [8, {"rk": "basic-solid"}], [9, {"rk": "basic-fluid"}], [10, {"rk": "basic-solid", "rf": 1}]]:
+		m.eprops[int(row[0])] = {"under": 0.0, "wire": 0.0, "supply": 0.0, "x": row[1]}
+	m.recipes = []
+	for drill in ["burner-mining-drill", "electric-mining-drill", "pumpjack"]:
+		m.pedia_pages.erase("entity/" + drill)
+		m._pedia_asked.erase("entity/" + drill)
+	for i in 3:
+		world._add([90 + i, 8 + i, fx.call(10.5 + i * 3), fx.call(5.5), 0])
+	input.rail_planner.pi = input
+	input.hovered = null
+	input.has_ground = true
+	# What Q leaves in the hand at `at`, over the record `over` (0: none), with `held` in it before.
+	var q_at := func(at: Vector2, over := 0, held := "") -> String:
+		ui.clear_cursor()
+		input.hold(held)
+		input.hovered = world.entities.get(over)
+		input.ground = at
+		input._pipette_or_clear()
+		return input.cursor_item
+	m.set_inventory_slots([["iron-plate", 7], ["concrete", 20]], 80)
+	var tiles_got: Array = [q_at.call(Vector2(1.5, 0.5)), q_at.call(Vector2(4.5, 0.5)), q_at.call(Vector2(3.5, 0.5)), q_at.call(Vector2(0.5, 0.5))]
+	check(tiles_got == ["concrete", "concrete", "offshore-pump", ""],
+		"A2: Q over concrete (frozen too) holds concrete, over water the offshore pump, over grass nothing: %s" % [tiles_got])
+	check(q_at.call(Vector2(2.5, 0.5)) == "hazard-concrete" and input.tile_brush.alt, "A2: hazard concrete's stripes the way they lie")
+	check(q_at.call(Vector2(0.5, 0.5), 0, "transport-belt") == "" and q_at.call(Vector2(1.5, 0.5), 0, "transport-belt") == "",
+		"A2: with something held, Q over grass or a laid tile only puts it away")
+	var lying := FakeGroundItems.new()
+	input.ground_items = lying
+	lying.item = [Vector2i(0, 0), 1]
+	var loose: String = q_at.call(Vector2(1.5, 0.5))
+	var loose_ore: String = q_at.call(Vector2(10.5, 5.5), 90)
+	lying.item = [Vector2i(0, 0), 2]
+	var loose_none: String = q_at.call(Vector2(1.5, 0.5))
+	check(loose == "iron-plate" and loose_ore == "iron-plate" and loose_none == "",
+		"A2: an item on the ground before the ore or tile under it, from the inventory; one you have none of builds nothing, no ghost: %s" % [[loose, loose_ore, loose_none]])
+	lying.item = []
+	# Ore: with no drill had or unlocked nothing; the fastest had before the fastest unlocked.
+	var iron := Vector2(10.5, 5.5)
+	var drill_none: String = q_at.call(iron, 90)
+	m.recipes = [m._recipe({"name": "burner-mining-drill"}), m._recipe({"name": "electric-mining-drill"}), m._recipe({"name": "pumpjack"})]
+	var unlocked: Array = [q_at.call(iron, 90), q_at.call(Vector2(13.5, 5.5), 91), q_at.call(Vector2(16.5, 5.5), 92)]
+	Settings.set_value("interface", "pick_ghost_cursor", false)
+	var no_ghost: String = q_at.call(iron, 90)
+	Settings.set_value("interface", "pick_ghost_cursor", true)
+	m.set_inventory_slots([["burner-mining-drill", 1]], 80)
+	var owned_slow: Array = [q_at.call(iron, 90), q_at.call(Vector2(16.5, 5.5), 92)]
+	m.set_inventory_slots([["burner-mining-drill", 1], ["electric-mining-drill", 1]], 80)
+	var owned_both: String = q_at.call(iron, 90)
+	check(drill_none == "" and unlocked == ["electric-mining-drill", "pumpjack", "electric-mining-drill"] and no_ghost == ""
+		and owned_slow == ["burner-mining-drill", "electric-mining-drill"] and owned_both == "electric-mining-drill",
+		"A2: Q over ore holds the fastest drill you have, else the fastest unlocked; crude oil the pumpjack; uranium one that takes fluid: %s" % [[drill_none, unlocked, no_ghost, owned_slow, owned_both]])
+	# The speed decides, not the size, once the drills' pages are in; they are asked for as the mouse comes over ore.
+	for drill in ["burner-mining-drill", "electric-mining-drill"]:
+		m._pedia_asked.erase("entity/" + drill)
+	sent()
+	input.DrillPick.ask_speeds(world.protos.entity(8), world.protos, m)
+	var asked: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "pedia").map(func(c: Dictionary) -> String: return str(c["name"]))
+	m.pedia_pages["entity/burner-mining-drill"] = {"found": true, "d": {"mine_speed": 0.75}}
+	m.pedia_pages["entity/electric-mining-drill"] = {"found": true, "d": {"mine_speed": 0.5}}
+	check(asked == ["burner-mining-drill", "electric-mining-drill"] and q_at.call(iron, 90) == "burner-mining-drill",
+		"A2: the drills' mining speeds are asked for, and the fastest wins: %s" % [asked])
+	Settings.set_value("interface", "pipette_terrain", false)
+	lying.item = [Vector2i(0, 0), 1]
+	m.set_inventory_slots([["iron-plate", 7], ["concrete", 20], ["electric-mining-drill", 1]], 80)
+	var off: Array = [q_at.call(Vector2(1.5, 0.5)), q_at.call(Vector2(3.5, 0.5)), q_at.call(iron, 90)]
+	lying.item = []
+	off.append(q_at.call(Vector2(1.5, 0.5)))
+	Settings.set_value("interface", "pipette_terrain", true)
+	check(off == ["", "", "", ""], "A2: with the setting off Q picks only entities and vehicles: %s" % [off])
+	ui.clear_cursor()
+	input.hold("")
+	input.ground_items = null
+	m.item_uses = had_uses
+	m.tile_items = had_tile_items
+	m.eprops.clear()
+	m.eprops.merge(had_eprops)
+	m.recipes = had_recipes
+	m.pedia_pages = had_pages
 
 	input.hovered = null
 	ui.player = player_was

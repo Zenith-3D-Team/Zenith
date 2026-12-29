@@ -23,14 +23,14 @@ constexpr uint32_t GCPF_BLOCK_SIZE = 4096u;
 constexpr uint32_t GCPF_MODE_ZSTD = (uint32_t)FileAccess::COMPRESSION_ZSTD;
 
 constexpr int DC_REGION = 16;
-constexpr int ZCHK_VERSION = 4;
+constexpr int ZCHK_VERSION = 7;
 constexpr int ZCHK_HEADER_BYTES = 26;
 constexpr int ZCHK_CHUNK_HEADER_BYTES = 35;
 constexpr int ZCHK_TILES_COUNT = 1024;
 constexpr int ZCHK_ENT_STRIDE = 5;
 constexpr int64_t ZCHK_MAX_REGION_UNC = 32 * 1024 * 1024;
 
-constexpr int ZLOD_VERSION = 2;
+constexpr int ZLOD_VERSION = 3; // (lod_cache.gd VERSION)
 constexpr int ZLOD_HEADER_BYTES = 32;
 constexpr int ZLOD_CHUNK_HEADER_BYTES = 21;
 constexpr int ZLOD_CHUNK_SIDE = 32;

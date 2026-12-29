@@ -73,15 +73,27 @@ func _add_entity(w: MockWorld, unit: int, proto_id: int, pos: Vector2, dir: int 
 	return r
 
 
+## A step and the rest of the scan it started: the client works on a scan a slice a frame (SCAN_BUDGET_USEC), so on
+## a busy PC one step may end with emitters not yet looked at. The further steps pass no time.
+func _step(plumes: MachinePlumes, w: MockWorld, dt: float) -> void:
+	plumes.step(w, Vector2.ZERO, dt)
+	for i in 10000:
+		if not plumes._sc_active:
+			return
+		_step(plumes, w, 0.0)
+	_check(false, "a machine scan ends")
+
+
 func _step_for(plumes: MachinePlumes, w: MockWorld, total_sec: float, step_dt: float = 0.05) -> void:
 	var t := 0.0
 	while t < total_sec - 0.0001:
 		var dt := minf(step_dt, total_sec - t)
-		plumes.step(w, Vector2.ZERO, dt)
+		_step(plumes, w, dt)
 		t += dt
 
 
 func _initialize() -> void:
+	MachinePlumes.SmokeStore.enabled = false  # (the client's own table: --smoke-data=old; the prototypes' smoke is smoke_source_test.gd's)
 	# 0. On by default (owner: new features on in 0.3.2): a new settings file draws the GPU plumes; the setting off
 	# keeps the old smoke (no --machine-plumes switch in this run).
 	_check(Settings.DEFAULTS["graphics"]["smoke_plumes"] == true, "smoke_plumes is on in a new settings file")
@@ -182,7 +194,7 @@ func _initialize() -> void:
 
 	var plumes := MachinePlumes.new()
 	root.add_child(plumes)
-	plumes.step(w, Vector2.ZERO, 0.05)
+	_step(plumes, w, 0.05)
 
 	var st1 := plumes.status_counts()
 	_check(int(st1["active"]) == 1, "boiler becomes active smoke emitter on first scan")
@@ -235,7 +247,7 @@ func _initialize() -> void:
 	w.working[203] = 1
 	w.animator.arm_working[204] = 1
 
-	plumes.step(w, Vector2.ZERO, 0.4)
+	_step(plumes, w, 0.4)
 	_check(plumes._emitters.has("d:201"), "electric-mining-drill registers ground dust emitter")
 	_check(plumes._emitters.has("d:202"), "big-mining-drill registers ground dust emitter")
 	_check(plumes._emitters.has("s:203") and plumes._emitters.has("d:203"),
@@ -320,5 +332,90 @@ func _initialize() -> void:
 	var expected_order := PackedInt32Array([2, 1, 0, 3])
 	_check(order2 == expected_order, "512-bucket drifted sort separates 2-tile spacing across 120 tiles (got %s)" % [order2])
 
+	# The setting is read again after the smoke node left the tree (changed in the main menu, nobody listening), and
+	# the smog settings are taken up under an add-on's plume style.
+	PlumeStyle.clear()
+	var gone := MachinePlumes.new()
+	root.add_child(gone)
+	gone._exit_tree()  # (the deferred tree of -s tests)
+	_check(not MachinePlumes._setting_read, "the smoke setting is read again in the next game")
+	gone.free()
+	PlumeStyle.set_plumes("test-addon", {"height_scale": 1.2})
+	var styled := MachinePlumes.new()
+	styled._sync_style_if_needed()
+	Settings.set_value("graphics", "smog", 0.7, false)
+	styled._on_setting("graphics", "smog")
+	styled._sync_style_if_needed()
+	_check(is_equal_approx(styled._cfg_smog_level, 0.7), "smog set while an add-on styles the smoke (%.2f)" % styled._cfg_smog_level)
+	styled.free()
+	PlumeStyle.clear()
+
+	# After hours of play a puff's birth is still small enough for a half float (Compatibility's custom data).
+	var long := MachinePlumes.new()
+	root.add_child(long)
+	long._ensure_mesh()
+	long._sim_time = 9000.0
+	long._write_slot(Transform3D(Vector3(0.3, 1.0, 5.0), Vector3.ZERO, Vector3.ZERO, Vector3.ZERO), Color(1, 1, 1, 0.8), Color(8999.0, 0, 0, 0), 5.0)
+	long.step(MockWorld.new(), Vector2.ZERO, 0.25)
+	var born := float(long._slot_buf[16])
+	_check(born >= 0.0 and born < 128.0, "a puff's birth stays small after 9000 s (%.2f)" % born)
+	_check(is_equal_approx(long._sim_time - born, 1.25) and is_equal_approx(long._slot_cus[0].r, born),
+		"and its age is what it was (%.2f s)" % (long._sim_time - born))
+	long.free()
+
+	# Nothing is looked for while the smoke amount is 0, and nothing is done at all on a platform.
+	PlumeStyle.clear()
+	Settings.set_value("graphics", "smoke_amount", 0.0, false)
+	var idle := MachinePlumes.new()
+	root.add_child(idle)
+	var iw := MockWorld.new()
+	_add_proto(iw, 1, "burner-mining-drill", "mining-drill")
+	_add_entity(iw, 5, 1, Vector2(2.0, 2.0))
+	iw.working[5] = 1
+	_step_for(idle, iw, 1.0)
+	_check(idle._emitters.is_empty(), "smoke amount 0: no emitters (%d)" % idle._emitters.size())
+	Settings.set_value("graphics", "smoke_amount", 1.0, false)
+	idle._on_setting("graphics", "smoke_amount")
+	_step_for(idle, iw, 1.0)
+	_check(not idle._emitters.is_empty(), "back at 1: they smoke again")
+	idle.in_space = true
+	idle._mat.set_shader_parameter("sim_time", -5.0)
+	_step(idle, iw, 0.1)
+	_check(float(idle._mat.get_shader_parameter("sim_time")) == -5.0, "on a platform nothing is set")
+	idle.free()
+
+	_recipe_tint()
+
 	print("MACHINE PLUMES FAILS: %d" % _fails)
 	quit(1 if _fails > 0 else 0)
+
+
+## Chemical plants on different recipes smoke in the recipe's colours, by the game's list (`looks`).
+func _recipe_tint() -> void:
+	PlumeStyle.clear()
+	var was: Dictionary = MachinePlumes.ModGraphics.looks
+	MachinePlumes.ModGraphics.looks = {
+		"vt": {"chemical-plant": [["__base__/liquid.png", 1, 0], ["__base__/chemical-plant-smoke-outer.png", 3, 0]]},
+		"rt": {"sulfuric-acid": 1.0, "lubricant": 2.0},
+		"tl": {"1": ["000000ff", null, "ffff00ff", null], "2": ["000000ff", null, "00ff00ff", null]},
+	}
+	var w := MockWorld.new()
+	_add_proto(w, 1, "chemical-plant", "assembling-machine")
+	var recipes := ["sulfuric-acid", "lubricant", "unlisted"]
+	for i in recipes.size():
+		_add_entity(w, 301 + i, 1, Vector2(4.0 * i, 0.0)).extra = {"ai": ["recipe", recipes[i]]}
+		w.working[301 + i] = 1
+	var plumes := MachinePlumes.new()
+	root.add_child(plumes)
+	_step_for(plumes, w, 1.0)
+	var acid: Variant = plumes._emitters.get("s:301")
+	var lube: Variant = plumes._emitters.get("s:302")
+	var other: Variant = plumes._emitters.get("s:303")
+	_check(acid != null and lube != null and other != null, "three chemical plants smoke")
+	if acid != null and lube != null and other != null:
+		_check(Color(acid.tint.r, acid.tint.g, acid.tint.b).is_equal_approx(Color(1, 1, 0)), "sulfuric acid: its own colour")
+		_check(Color(lube.tint.r, lube.tint.g, lube.tint.b).is_equal_approx(Color(0, 1, 0)), "lubricant: another colour")
+		_check(acid.style_kind == MachinePlumes.STYLE_TINTED, "drawn in the puff's own colour")
+		_check(other.style_kind == MachinePlumes.STYLE_INDUSTRIAL_SMOKE, "a recipe without a tint smokes grey")
+	plumes.free()
+	MachinePlumes.ModGraphics.looks = was

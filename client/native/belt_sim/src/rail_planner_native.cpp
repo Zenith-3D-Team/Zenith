@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <queue>
+#include <utility>
 
 namespace godot {
 
@@ -17,6 +18,10 @@ namespace {
 constexpr double kTau = 6.28318530717958647692;
 constexpr double kHalfWidth = 0.7;
 constexpr int kMaxCachedPieces = 200000;
+// rail-ramp: 16 tiles from end to end, laid in quarter turns.
+constexpr int kRampLength = 16;
+// Track before the ramp costs this much more, so that of equal ways the one with the ramp first is taken.
+constexpr double kBeforeRampCost = 1.02;
 
 static inline uint64_t pack_state_key(int p_x, int p_y, int p_dir) {
 	return (static_cast<uint64_t>(static_cast<uint32_t>(p_x) & 0x3FFFFFFFu) << 34)
@@ -31,6 +36,13 @@ static inline uint64_t pack_piece_key(int p_x, int p_y, int p_dir, int p_idx) {
 		| static_cast<uint64_t>(p_idx & 0xF);
 }
 
+static inline uint64_t pack_layer_key(int p_x, int p_y, int p_dir, bool p_ramped) {
+	return (static_cast<uint64_t>(static_cast<uint32_t>(p_x) & 0xFFFFFFFu) << 36)
+		| (static_cast<uint64_t>(static_cast<uint32_t>(p_y) & 0xFFFFFFFu) << 8)
+		| (static_cast<uint64_t>(p_dir & 0xF) << 1)
+		| static_cast<uint64_t>(p_ramped ? 1 : 0);
+}
+
 static inline int64_t pack_chunk_key(int32_t p_cx, int32_t p_cy) {
 	return (static_cast<int64_t>(p_cx) << 32) | static_cast<uint32_t>(p_cy);
 }
@@ -43,6 +55,12 @@ static inline double dist2d(int p_x, int p_y, double p_gx, double p_gy) {
 	const double dx = p_gx - static_cast<double>(p_x);
 	const double dy = p_gy - static_cast<double>(p_y);
 	return std::sqrt(dx * dx + dy * dy);
+}
+
+// How many of the 16 directions lie between two.
+static inline int turn_between(int p_a, int p_b) {
+	const int d = (p_a - p_b) & 15;
+	return std::min(d, 16 - d);
 }
 
 static std::vector<Vector2i> compute_piece_tiles(int p_dir, int p_goal_dir, int p_goal_dx, int p_goal_dy) {
@@ -473,6 +491,187 @@ Array RailPlannerNative::find_path(Vector2i p_start, int p_dir, int p_layer, Vec
 	return Array();
 }
 
+Array RailPlannerNative::find_path_to_layer(Vector2i p_start, int p_dir, int p_layer, Vector2i p_goal,
+		const PackedInt32Array &p_goal_dirs, int p_max_expansions, float p_weight) const {
+	if (!_ext_loaded || p_dir < 0 || p_dir >= NUM_DIRS) {
+		return Array();
+	}
+	const double gx = static_cast<double>(p_goal.x);
+	const double gy = static_cast<double>(p_goal.y);
+	const double weight = static_cast<double>(p_weight);
+	const double start_dist = dist2d(p_start.x, p_start.y, gx, gy);
+	if (start_dist > static_cast<double>(MAX_REACH)) {
+		return Array();
+	}
+	// No wide loops to a rail that is too near for a ramp.
+	const double longest = 2.0 * start_dist + 48.0;
+	uint32_t goal_dirs = 0;
+	for (int64_t i = 0; i < p_goal_dirs.size(); ++i) {
+		goal_dirs |= 1u << (static_cast<uint32_t>(p_goal_dirs[i]) & 0xFu);
+	}
+	// The least track a way still needs for its turns, by the direction it has now: a ramp lies north, east, south
+	// or west. Without this a way that must turn round looks short, and the search tries everything near it.
+	double turn_cost = std::numeric_limits<double>::infinity();
+	for (int d = 0; d < NUM_DIRS; ++d) {
+		for (const ExtEntry &e : _ext[d]) {
+			const int turned = turn_between(d, e.goal_dir);
+			if (turned > 0) {
+				turn_cost = std::min(turn_cost, e.step_cost / turned);
+			}
+		}
+	}
+	if (goal_dirs == 0 || !std::isfinite(turn_cost)) {
+		return Array();
+	}
+	std::array<double, NUM_DIRS> turns_after; // the ramp
+	std::array<double, NUM_DIRS> turns_before;
+	for (int d = 0; d < NUM_DIRS; ++d) {
+		int least = NUM_DIRS;
+		for (int g = 0; g < NUM_DIRS; ++g) {
+			if (((goal_dirs >> g) & 1u) != 0u) {
+				least = std::min(least, turn_between(d, g));
+			}
+		}
+		turns_after[d] = turn_cost * least;
+	}
+	for (int d = 0; d < NUM_DIRS; ++d) {
+		double least = std::numeric_limits<double>::infinity();
+		for (int c = 0; c < NUM_DIRS; c += 4) {
+			least = std::min(least, turn_cost * turn_between(d, c) + turns_after[c]);
+		}
+		turns_before[d] = kRampLength + least;
+	}
+	// The least way left over the ground from a place, a ramp in one of the four directions in it if still to come.
+	const auto way_left = [&](int p_x, int p_y, bool p_ramped) {
+		if (p_ramped) {
+			return dist2d(p_x, p_y, gx, gy);
+		}
+		const double dx = std::abs(gx - p_x);
+		const double dy = std::abs(gy - p_y);
+		return kRampLength + std::hypot(std::max(dx, dy) - kRampLength, std::min(dx, dy));
+	};
+
+	struct Node {
+		double f;
+		double g;
+		int x;
+		int y;
+		int dir;
+		bool ramped;
+		uint32_t seq;
+	};
+	struct Later {
+		bool operator()(const Node &a, const Node &b) const {
+			return a.f != b.f ? a.f > b.f : a.seq > b.seq;
+		}
+	};
+	// How a state was reached: from px, py, pdir by an extension, or by the ramp (ext_idx -1).
+	struct Step {
+		uint64_t prev_key;
+		int px;
+		int py;
+		int pdir;
+		int ext_idx;
+		bool elevated;
+	};
+
+	std::priority_queue<Node, std::vector<Node>, Later> heap;
+	std::unordered_map<uint64_t, double> best_g;
+	std::unordered_map<uint64_t, Step> came;
+	const size_t room = static_cast<size_t>(std::clamp(p_max_expansions, 0, 4096)) * 2u;
+	best_g.reserve(room);
+	came.reserve(room);
+	const uint64_t start_key = pack_layer_key(p_start.x, p_start.y, p_dir, false);
+	best_g.emplace(start_key, 0.0);
+	uint32_t seq = 0;
+	heap.push({0.0, 0.0, p_start.x, p_start.y, p_dir, false, seq++});
+
+	int expansions = 0;
+	while (!heap.empty() && expansions < p_max_expansions) {
+		const Node cur = heap.top();
+		heap.pop();
+		const uint64_t k = pack_layer_key(cur.x, cur.y, cur.dir, cur.ramped);
+		const auto bg_it = best_g.find(k);
+		if (bg_it != best_g.end() && cur.g > bg_it->second + 0.001) {
+			continue;
+		}
+		if (cur.ramped && cur.x == p_goal.x && cur.y == p_goal.y && ((goal_dirs >> cur.dir) & 1u) != 0u) {
+			std::vector<std::pair<uint64_t, Step>> rev;
+			for (uint64_t ck = k; ck != start_key;) {
+				const auto cit = came.find(ck);
+				if (cit == came.end() || static_cast<int>(rev.size()) >= MAX_PIECES) {
+					return Array();
+				}
+				rev.push_back(*cit);
+				ck = cit->second.prev_key;
+			}
+			Array out;
+			for (size_t ri = rev.size(); ri-- > 0;) {
+				const Step &st = rev[ri].second;
+				Dictionary piece;
+				Array end_arr;
+				if (st.ext_idx < 0) {
+					const double a = static_cast<double>(st.pdir) * kTau / 16.0;
+					const Vector2i ahead(static_cast<int>(std::lround(std::sin(a))), -static_cast<int>(std::lround(std::cos(a))));
+					const Vector2i from(st.px, st.py);
+					piece["name"] = "rail-ramp";
+					piece["pos"] = from + ahead * (kRampLength / 2);
+					// A ramp faces up; from elevated rails it is run the other way.
+					piece["dir"] = p_layer == 0 ? st.pdir : (st.pdir + 8) % 16;
+					end_arr.push_back(from + ahead * kRampLength);
+					end_arr.push_back(st.pdir);
+				} else {
+					const ExtEntry &ext = _ext[st.pdir][static_cast<size_t>(st.ext_idx)];
+					piece["name"] = st.elevated ? ext.elevated_name : ext.name;
+					piece["pos"] = Vector2i(st.px + ext.dx, st.py + ext.dy);
+					piece["dir"] = ext.rail_dir;
+					end_arr.push_back(Vector2i(st.px + ext.goal_dx, st.py + ext.goal_dy));
+					end_arr.push_back(ext.goal_dir);
+					Array ext_arr;
+					ext_arr.push_back(Vector2i(st.px, st.py));
+					ext_arr.push_back(st.pdir);
+					ext_arr.push_back(st.ext_idx);
+					piece["ext"] = ext_arr;
+				}
+				piece["end"] = end_arr;
+				out.push_back(piece);
+			}
+			return out;
+		}
+
+		expansions += 1;
+		const bool elevated = (p_layer == 1) != cur.ramped;
+		const auto reach = [&](int p_x, int p_y, int p_to_dir, bool p_ramped, double p_cost, int p_ext) {
+			const double ng = cur.g + p_cost;
+			const double left = way_left(p_x, p_y, p_ramped);
+			const double turns = (p_ramped ? turns_after : turns_before)[p_to_dir];
+			if (ng + std::max(left, turns) > longest) {
+				return;
+			}
+			const uint64_t nk = pack_layer_key(p_x, p_y, p_to_dir, p_ramped);
+			const auto n_it = best_g.find(nk);
+			if (n_it != best_g.end() && ng >= n_it->second) {
+				return;
+			}
+			best_g[nk] = ng;
+			came[nk] = {k, cur.x, cur.y, cur.dir, p_ext, elevated};
+			heap.push({ng + std::max(left * weight, turns), ng, p_x, p_y, p_to_dir, p_ramped, seq++});
+		};
+		if (!cur.ramped && cur.dir % 4 == 0) {
+			const int ax = cur.dir == 4 ? 1 : (cur.dir == 12 ? -1 : 0);
+			const int ay = cur.dir == 0 ? -1 : (cur.dir == 8 ? 1 : 0);
+			reach(cur.x + ax * kRampLength, cur.y + ay * kRampLength, cur.dir, true, kRampLength, -1);
+		}
+		const std::vector<ExtEntry> &options = _ext[cur.dir];
+		for (size_t i = 0; i < options.size(); ++i) {
+			const ExtEntry &e = options[i];
+			reach(cur.x + e.goal_dx, cur.y + e.goal_dy, e.goal_dir, cur.ramped,
+					cur.ramped ? e.step_cost : e.step_cost * kBeforeRampCost, static_cast<int>(i));
+		}
+	}
+	return Array();
+}
+
 void RailPlannerNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_extensions", "data"), &RailPlannerNative::set_extensions);
 	ClassDB::bind_method(D_METHOD("has_extensions"), &RailPlannerNative::has_extensions);
@@ -488,6 +687,8 @@ void RailPlannerNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("find_path", "start", "dir", "layer", "goal", "max_expansions",
 			"avoid_weight", "avoid", "use_obstacles"), &RailPlannerNative::find_path,
 			DEFVAL(Variant()), DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("find_path_to_layer", "start", "dir", "layer", "goal", "goal_dirs",
+			"max_expansions", "weight"), &RailPlannerNative::find_path_to_layer);
 }
 
 } // namespace godot

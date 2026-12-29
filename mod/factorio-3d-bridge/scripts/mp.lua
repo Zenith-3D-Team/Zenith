@@ -22,7 +22,7 @@ local WANT_TICKS = 60
 
 -- Message types that are not a player's input: the client sends them on its own.
 local NOT_INPUT = { hello = true, sub = true, rate = true, budget = true, nack = true, resync = true, bre = true, gre = true,
-  ping = true, ack = true, unsub = true, bfar = true, ir = true, ups = true }
+  ping = true, ack = true, unsub = true, bfar = true, ir = true, ups = true, alov = true, wfacts = true }
 
 -- The live client states, the first then the others by port (a fixed order).
 local function states()
@@ -154,7 +154,7 @@ function M.input(msg)
   end
   local s = storage.f3d
   local t = msg.t
-  if NOT_INPUT[t] then
+  if NOT_INPUT[t] or t == "pedia" and msg.live == 1 then
     return
   end
   if t == "focus" then

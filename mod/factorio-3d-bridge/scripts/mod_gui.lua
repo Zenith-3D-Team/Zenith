@@ -113,6 +113,42 @@ local function has_content(tree)
   return false
 end
 
+-- What a minimap, camera or entity-preview shows: `po` the place in 1/256 tile, `sf` its surface, `zm` its
+-- zoom, `ent` and `u` the entity it follows or shows, `of` a minimap of another force's chart. A followed
+-- entity's place is told in whole tiles, or its window would count as changed at every reading.
+local function read_view(e, ty, r)
+  local entity = get(e, "entity")
+  if not (entity and get(entity, "valid")) then
+    entity = nil
+  end
+  if entity then
+    r.ent, r.u = get(entity, "name"), get(entity, "unit_number")
+  end
+  if ty == "entity-preview" then
+    return
+  end
+  local at = get(entity or e, "position")
+  local si = entity and get(get(entity, "surface"), "index") or get(e, "surface_index")
+  local x, y = at and (at.x or at[1]), at and (at.y or at[2])
+  if type(x) == "number" and type(y) == "number" and si then
+    if entity then
+      x, y = math.floor(x) + 0.5, math.floor(y) + 0.5
+    end
+    r.po, r.sf = { math.floor(x * 256 + 0.5), math.floor(y * 256 + 0.5) }, si
+  end
+  local zoom = get(e, "zoom")
+  if type(zoom) == "number" and zoom > 0 then
+    r.zm = zoom
+  end
+  if ty == "minimap" then
+    local force = get(e, "force")
+    local player = get(get(e, "gui"), "player")
+    if type(force) == "string" and player and force ~= player.force.name then
+      r.of = true
+    end
+  end
+end
+
 local SIZE_KEYS = { "minimal_width", "maximal_width", "minimal_height", "maximal_height" }
 local pressable
 local function read(e, depth, count)
@@ -196,6 +232,9 @@ local function read(e, depth, count)
       end
       r[SHORT[key]] = v
     end
+  end
+  if ty == "minimap" or ty == "camera" or ty == "entity-preview" then
+    read_view(e, ty, r)
   end
   if ty == "slider" then
     -- The range the slider's handle moves in (the client draws the value in it).
@@ -306,6 +345,8 @@ local function the_player()
   return p
 end
 
+M.player = the_player
+
 -- What was sent last, per top-level element: only decides what to send (never touches `storage`),
 -- so it may differ between peers; after a load it is empty and everything goes again.
 local sent, sent_all = {}, 0
@@ -335,20 +376,25 @@ local function find(e, index, depth)
   return nil
 end
 
--- `mpress` {ix}: the client pressed a button marked `ck`; the bridge presses it as its mod would.
-function M.press(cmd)
+-- The player and the element a command's `ix` names, nil without either.
+local function named(cmd)
   local p = the_player()
   local index = tonumber(cmd.ix)
   if not (p and index) then
-    return
+    return nil
   end
-  local e
   for _, root in ipairs(ROOTS) do
-    e = find(p.gui[root], index, 0)
+    local e = find(p.gui[root], index, 0)
     if e then
-      break
+      return p, e
     end
   end
+  return nil
+end
+
+-- `mpress` {ix}: the client pressed a button marked `ck`; the bridge presses it as its mod would.
+function M.press(cmd)
+  local p, e = named(cmd)
   local presser = e and PRESSERS[owner_mod(e) or ""]
   local tags = e and get(e, "tags")
   if presser and presser.can(e, tags) then
@@ -460,22 +506,23 @@ local SETTERS = {
   ["drop-down"] = set_selected, ["list-box"] = set_selected,
   slider = set_slider,
 }
+local EVENT_OF = {
+  [set_elem] = "on_gui_elem_changed", [set_switch] = "on_gui_switch_state_changed", [set_text] = "on_gui_text_changed",
+  [set_checked] = "on_gui_checked_state_changed", [set_selected] = "on_gui_selection_state_changed",
+  [set_slider] = "on_gui_value_changed",
+}
+
+-- The event an `mset` would raise (permissions.lua), nil when it changes nothing.
+function M.event_of(cmd)
+  local _, e = named(cmd)
+  local setter = e and SETTERS[get(e, "type") or ""]
+  return setter and EVENT_OF[setter] or nil
+end
 
 -- `mset` {ix, v}: the player changed the value of a textfield, checkbox, drop-down, list-box or
 -- slider in the copy of a mod's window; set it on the element and raise the event for the mod.
 function M.set(cmd)
-  local p = the_player()
-  local index = tonumber(cmd.ix)
-  if not (p and index) then
-    return
-  end
-  local e
-  for _, root in ipairs(ROOTS) do
-    e = find(p.gui[root], index, 0)
-    if e then
-      break
-    end
-  end
+  local p, e = named(cmd)
   local setter = e and SETTERS[get(e, "type") or ""]
   -- Not what the player can't use in Factorio either: a disabled element, one ignoring interaction.
   if not setter or get(e, "enabled") == false or get(e, "ignored_by_interaction") or own(e) then

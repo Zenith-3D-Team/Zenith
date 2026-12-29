@@ -12,6 +12,7 @@ local rate = require("scripts.rate")
 local perf = require("scripts.perf")
 local tracker = require("scripts.tracker")
 local puppet = require("scripts.puppet")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -31,9 +32,16 @@ function M.mark_dirty()
   end
 end
 
-tracker.listeners[#tracker.listeners + 1] = function(_entity)
-  M.mark_dirty()
+-- Something was built, changed or died: items may lie there now. Not said of what the client can't see (map_teams.lua),
+-- as the list going again would tell of it.
+function M.changed(entity)
+  local veil = teams.veil()
+  if not (veil and entity and entity.valid and veil(entity)) then
+    M.mark_dirty()
+  end
 end
+
+tracker.listeners[#tracker.listeners + 1] = M.changed
 
 puppet.ground_dirty_listeners[#puppet.ground_dirty_listeners + 1] = M.mark_dirty
 
@@ -43,7 +51,7 @@ local function collect(surface, f, r)
     area = { { f.x - r, f.y - r }, { f.x + r, f.y + r } },
     type = "item-entity",
   })
-  for _, e in pairs(found) do
+  for _, e in pairs(teams.without(found, teams.veil(true))) do
     local stack = e.stack
     if stack.valid_for_read then
       local p = e.position
@@ -72,6 +80,23 @@ local function send(flat)
   end
 end
 
+-- (event_gate_exact) The list last sent, by client state: {list, tick}. Module-local, deciding only whether a
+-- packet goes: the list is filtered by a view that may differ on a peer that joined, so it must not be stored.
+local sent_lists = setmetatable({}, { __mode = "k" })
+
+-- Whether two flat lists hold the same values in the same order.
+local function same_list(a, b)
+  if not b or #a ~= #b then
+    return false
+  end
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return false
+    end
+  end
+  return true
+end
+
 function M.tick()
   local s = storage.f3d
   local f = s.focus
@@ -87,7 +112,11 @@ function M.tick()
   end
   local surface = world.surface()
   local si = surface.index
-  if perf.on("event_gate") and not s.pickup and not s.gi_dirty and s.gi_scan_tick
+  -- (event_gate_exact: looked at every time; an unchanged list waits for the gate's safety round to go again.)
+  local exact = perf.on("event_gate") and perf.on("event_gate_exact")
+  local hush = exact and not s.pickup and not s.gi_dirty and s.gi_scan_tick ~= nil and s.gi_si == si
+    and sent_lists[s] ~= nil and game.tick - sent_lists[s].tick < SAFETY_TICKS
+  if perf.gate_waits() and not s.pickup and not s.gi_dirty and s.gi_scan_tick
       and s.gi_si == si and s.gi_r == r and game.tick - s.gi_scan_tick < SAFETY_TICKS then
     local dx, dy = f.x - (s.gi_x or f.x), f.y - (s.gi_y or f.y)
     if dx * dx + dy * dy <= MOVE_THRESHOLD * MOVE_THRESHOLD then
@@ -101,6 +130,14 @@ function M.tick()
   M.counts.scans = M.counts.scans + 1
   local flat, read = collect(surface, f, r)
   rate.read("gi", read)
+  if exact then
+    if hush and same_list(flat, sent_lists[s].list) then
+      return
+    end
+    sent_lists[s] = { list = flat, tick = game.tick }
+  else
+    sent_lists[s] = nil
+  end
   send(flat)
 end
 

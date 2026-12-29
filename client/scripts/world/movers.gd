@@ -22,6 +22,7 @@ const Avatar := preload("res://scripts/player/avatar.gd")
 const GameClock := preload("res://scripts/world/game_clock.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
+const VehiclePaint := preload("res://scripts/world/vehicle_paint.gd")
 const RobotSwarm := preload("res://scripts/world/robot_swarm.gd")
 const RobotItems := preload("res://scripts/world/robot_items.gd")
 const MoverRecords := preload("res://scripts/world/mover_records.gd")
@@ -30,6 +31,11 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const VehicleLights := preload("res://scripts/world/vehicle_lights.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Helicopters := preload("res://scripts/world/helicopters.gd")
+const Planes := preload("res://scripts/world/planes.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
+const WagonDoors := preload("res://scripts/world/wagon_doors.gd")
+const TrainLights := preload("res://scripts/world/train_lights.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
 const MISSING_FRAMES := 3
@@ -68,6 +74,7 @@ const RB_WORKING := 128
 const RB_CHARGING := 256
 const RB_SNAP := 512
 const RB_RETURNING := 1024
+const RB_REPAIRING := 2048
 const DOCK_HOVER_H := 2.35
 const DOCK_HOVER_S := 0.22
 const DOCK_DIVE_S := 0.28
@@ -145,10 +152,14 @@ class Mover:
 	## Front fenders / steering linkages (`anim_steer_front`): [MeshInstance3D, AnimPart, gain, inverse].
 	var steers: Array = []
 	var steer := 0.0
+	## A cargo wagon's doors (wagon_doors.gd of()), how far open they are and are going to be (0 to 1).
+	var doors: Array = []
+	var doors_at := 0.0
+	var doors_goal := 0.0
 	## Emissive headlight meshes (`anim_headlight`), lit in sync with VehicleLights.
 	var headlight_meshes: Array[MeshInstance3D] = []
 	## Its model's meshes lifted whole onto the hills from its origin (Creatures.mark_rigid; _lift_at).
-	var lift_meshes: Array[MeshInstance3D] = []
+	var lift_meshes: Array[GeometryInstance3D] = []
 	var lift_at := Vector2.INF
 
 	## A locomotive's headlights (Factorio's `front_light`: two cones 0.6 tiles either side).
@@ -244,9 +255,11 @@ class Mover:
 	var sim_state := 0
 	var sim_flags := 0
 	var sim_charging := false
+	var sim_met := false  # its charging state was seen before: one met charging makes no sound of starting to
 	var charge_fx := 0.0
 	var sim_t0 := 0.0
 	var sim_start := Vector2.ZERO
+	var sim_home := Vector2.INF  # where it was first heard of or last stood, until a leg starts elsewhere
 	var sim_end1 := Vector2.ZERO
 	var sim_end2 := Vector2.ZERO
 	var sim_t_arr1 := 0.0
@@ -334,7 +347,7 @@ class DockAnim:
 	var proto_name := ""
 	var node: Node3D
 	var shadow: Node3D
-	var lift_meshes: Array[MeshInstance3D] = []
+	var lift_meshes: Array[GeometryInstance3D] = []
 	var thrusters: Array[MeshInstance3D] = []
 	var owner_unit := 0
 	var elapsed := 0.0
@@ -355,6 +368,7 @@ var records := MoverRecords.new()
 ## GPU-drawn robots by GRID cell of their newest position, kept as positions arrive: cell -> {Mover: true}.
 var _robot_grid := {}
 var _fogging := false
+var _mist_revision := -1  # Check only creatures when the exploration mask changes, not the robot swarm.
 var _fog_list: Array = []  # GPU-drawn movers' units, checked against the fog a slice a frame
 var _fog_at := 0
 ## Pool locomotive SpotLight3Ds to nearest LOCO_LIGHT_POOL_MAX active locomotives (--loco-light-pool=off: 2 per train).
@@ -383,6 +397,10 @@ var creatures := Creatures.new()
 var vehicles := VehicleAnim.new()
 ## Flying robots, drawn together.
 var robots := RobotSwarm.new()
+## HelicopterRevival's helicopters: put at their altitude, their rotors turned (after every other move).
+var helicopters := Helicopters.new()
+## Mods' planes: put at a height while they fly.
+var planes := Planes.new()
 ## Carried items held by flying worker robots (ItemCards with belt_base = -3).
 var robot_items := RobotItems.new()
 ## Non-enemy movers moved here by GRID cell, built at most once a frame when asked (robot_near, friendly_near).
@@ -479,6 +497,12 @@ var _frame_f := -1.0
 var _stale_gap := 60.0
 ## Rolling stock unit -> player-set Color from `tr` messages (Q20).
 var _stock_colors: Dictionary = {}
+## Car, tank or spidertron unit -> its Color from `vc` (alpha 0: none), for the units the bridge named one for.
+var _vehicle_colors: Dictionary = {}
+const COLORS_KEPT := 500  # past this, those of vehicles that aren't here are forgotten
+var _doors_open := {}  # rolling stock unit -> whether its train stands with open doors, from the last `tr`
+var _doors_moving := {}  # unit -> Mover whose doors are on their way
+var train_lights := TrainLights.new()  # red and blue lights at trains' ends, which headlights are out
 
 
 func _init() -> void:
@@ -507,6 +531,8 @@ func _ready() -> void:
 ## rolling stock whose colour changed (Q20). Routed from `main.gd:_on_message` so preloading
 ## `movers.gd` in headless `-s` SceneTree tests never touches the `Bridge` autoload directly.
 func handle_trains(msg: Dictionary) -> void:
+	if WagonDoors.on:
+		_hear_doors(Wire.array(msg.get("l")))
 	for r in Wire.array(msg.get("l")):
 		if not (r is Array) or r.size() < 8:
 			continue
@@ -526,9 +552,67 @@ func handle_trains(msg: Dictionary) -> void:
 			if m != null and m.on_rails and m.card == null and is_instance_valid(m.node) \
 					and (changed or not m.painted or m.painted_color != col):
 				_paint(unit, m)
+	if TrainLights.on:
+		train_lights.heard(Wire.array(msg.get("l")), _movers)
+
+
+## Which wagons' doors open or shut, from `tr`. One first heard of stands as it is, without moving.
+func _hear_doors(trains: Array) -> void:
+	var now := {}
+	for r in trains:
+		if r is Array and r.size() >= 7:
+			var open := WagonDoors.stands_open(str(r[1]))
+			for unit in Wire.array(r[6]):
+				now[int(unit)] = open
+	for unit: int in now:
+		var was: Variant = _doors_open.get(unit)
+		if was == null or bool(was) != bool(now[unit]):
+			var m: Mover = _movers.get(unit)
+			if m != null and not m.doors.is_empty():
+				_set_doors(m, now[unit], was == null)
+	_doors_open = now
+
+
+func _set_doors(m: Mover, open: bool, at_once: bool) -> void:
+	m.doors_goal = 1.0 if open else 0.0
+	if not at_once:
+		_doors_moving[m.unit] = m
+	elif m.doors_at != m.doors_goal:
+		m.doors_at = m.doors_goal
+		WagonDoors.place(m.doors, m.doors_at)
+
+
+func _move_doors(delta: float) -> void:
+	for m: Mover in _doors_moving.values():
+		m.doors_at = WagonDoors.moved(m.doors, m.doors_at, m.doors_goal, delta)
+		WagonDoors.place(m.doors, m.doors_at)
+		if m.doors_at == m.doors_goal:
+			_doors_moving.erase(m.unit)
+
+
+## {t: "vc", l: [unit, 0xRRGGBB or -1, alpha 0-255, ...]}: vehicles whose colour is new or changed, and now and then
+## all of them.
+func handle_colors(msg: Dictionary) -> void:
+	var l := Wire.array(msg.get("l"))
+	var i := 0
+	while i + 2 < l.size():
+		var unit := int(l[i])
+		var col := VehiclePaint.unpack(int(l[i + 1]), int(l[i + 2]))
+		i += 3
+		if _vehicle_colors.get(unit) == col:
+			continue
+		if _vehicle_colors.size() >= COLORS_KEPT:
+			for old: int in _vehicle_colors.keys():
+				if not _movers.has(old):
+					_vehicle_colors.erase(old)
+		_vehicle_colors[unit] = col
+		var m: Mover = _movers.get(unit)
+		if m != null and not _waiting.has(unit):
+			_paint(unit, m)
 
 
 func reset() -> void:
+	_vehicle_colors.clear()
 	for m in _movers.values():
 		_free(m)
 	_free_docking()
@@ -544,6 +628,7 @@ func reset() -> void:
 	_node_movers.clear()
 	_robot_grid.clear()
 	_fog_list.clear()
+	_mist_revision = -1
 	_locos.clear()
 	_loco_holders.clear()
 	for pair_var in _loco_free_pool:
@@ -556,6 +641,9 @@ func reset() -> void:
 	_to_dress.clear()
 	_pending.clear()
 	_stock_colors.clear()
+	_doors_open.clear()
+	_doors_moving.clear()
+	train_lights.clear()
 	_presized = 0
 	_refresh_due = false
 	_frame_tick = -1
@@ -564,6 +652,8 @@ func reset() -> void:
 	clock = GameClock.new()
 	creatures.clear()
 	vehicles.reset()
+	helicopters.clear()
+	planes.clear()
 	robots.clear()
 	robot_items.reset()
 	_grid.clear()
@@ -667,27 +757,28 @@ func _ingest_native(list: Variant, deltas: bool) -> void:
 			if gm != null:
 				_move_in_grid(gm, Vector2i(grid_moves[gi + 1], grid_moves[gi + 2]))
 			gi += 3
-	var cr_placed: PackedFloat32Array = res[2]
+	var cr_placed: Variant = res[2]  # float64; float32 from an older library
 	if not cr_placed.is_empty():
 		var ci := 0
-		var cn := cr_placed.size()
+		var cn: int = cr_placed.size()
 		while ci + 3 < cn:
-			creatures.placed(int(cr_placed[ci]), Vector3(cr_placed[ci + 1], cr_placed[ci + 2], cr_placed[ci + 3]))
+			var unit := int(cr_placed[ci])
+			var at := Vector3(cr_placed[ci + 1], cr_placed[ci + 2], cr_placed[ci + 3])
+			creatures.placed(unit, at)
+			if _mist_revision >= 0:
+				var creature: Mover = _movers.get(unit)
+				if creature != null:
+					_set_record_hidden(creature, not fog.seen(Vector2(at.x, at.z)))
 			ci += 4
-	var fog_checks: PackedFloat32Array = res[3]
+	var fog_checks: Variant = res[3]
 	if _fogging and not fog_checks.is_empty():
 		var fi := 0
-		var fn := fog_checks.size()
+		var fn: int = fog_checks.size()
 		while fi + 2 < fn:
 			var fm: Mover = _movers.get(int(fog_checks[fi]))
 			if fm != null and fm.slot >= 0:
 				var hide: bool = not fog.seen(Vector2(fog_checks[fi + 1], fog_checks[fi + 2]))
-				if hide != fm.fogged:
-					fm.fogged = hide
-					records.set_flag(fm.slot, MoverRecords.HIDDEN, hide)
-					_mv_nat.mv_set_fogged(fm.unit, hide)
-					if fm.bot != null:
-						fm.bot.hidden = hide
+				_set_record_hidden(fm, hide)
 			fi += 3
 	var fallback: PackedInt32Array = res[0]
 	var i := 0
@@ -839,7 +930,7 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 				_add_headlights(m)
 			else:
 				var light_key := proto.name if VehicleLights.has(proto.name) else proto.type
-				if VehicleLights.has(light_key):
+				if VehicleLights.has(light_key) and not Helicopters.is_helper(proto.name):
 					m.lights = VehicleLights.build(light_key)
 					m.node.add_child(m.lights)
 					_lit[unit] = m
@@ -848,6 +939,8 @@ func _update(unit: int, proto_id: int, x: int, y: int, orient: int) -> void:
 			_movers[unit] = m
 			_node_movers[unit] = m
 			m.proto_id = proto_id
+			helicopters.met(unit, proto.name)
+			planes.met(unit, proto, tick)
 			if not _model_ready(proto):
 				add_child(m.node)
 				_waiting[unit] = true
@@ -971,7 +1064,7 @@ func _write(m: Mover, fresh: bool) -> void:
 		_place_in_grid(m)
 	elif m.creature:
 		creatures.placed(m.unit, m.target)
-	if _fogging:
+	if _fogging or (_mist_revision >= 0 and m.creature):
 		_fog_check(m)
 
 
@@ -1021,9 +1114,15 @@ func _leave_grid(m: Mover) -> void:
 
 func _fog_check(m: Mover) -> void:
 	var t := m.target
-	var hide: bool = _fogging and not fog.seen(Vector2(t.x, t.z))
+	var covered := _fogging or (_mist_revision >= 0 and m.creature)
+	_set_record_hidden(m, covered and not fog.seen(Vector2(t.x, t.z)))
+
+
+func _set_record_hidden(m: Mover, hide: bool) -> void:
 	if hide != m.fogged:
 		m.fogged = hide
+		if m.creature:
+			m.node.visible = not hide  # Posed (attacking) creatures do not read the GPU record.
 		records.set_flag(m.slot, MoverRecords.HIDDEN, hide)
 		if m._nat != null:
 			m._nat.mv_set_fogged(m.unit, hide)
@@ -1087,6 +1186,7 @@ func set_night(n: float) -> void:
 	if beam == _beam:
 		return
 	_beam = beam
+	train_lights.set_beam(beam)
 	if loco_light_pool:
 		for unit in _loco_holders:
 			var hm: Mover = _loco_holders[unit]
@@ -1100,7 +1200,13 @@ func set_night(n: float) -> void:
 	for m in src.values():
 		for h: SpotLight3D in m.headlights:
 			h.light_energy = 7.0 * _beam
-			h.visible = _beam > 0.01
+			h.visible = _beam > 0.01 and not _headlights_out(m.unit)
+
+
+## Whether a locomotive's headlights are out (train_lights.gd). Never those of the one the character is in: its own
+## light is out there.
+func _headlights_out(unit: int) -> bool:
+	return unit != driven and train_lights.dark(unit)
 
 
 ## Where a locomotive's headlights sit in its model: either side of its nose (models face north, -Z).
@@ -1173,6 +1279,9 @@ func _loco_focus_xz() -> Vector2:
 
 func _update_loco_lights() -> void:
 	if not loco_light_pool:
+		for unit in _locos:
+			for h: SpotLight3D in (_locos[unit] as Mover).headlights:
+				h.visible = _beam > 0.01 and not _headlights_out(unit)
 		return
 	if _beam <= 0.01 or _locos.is_empty():
 		for unit in _loco_holders.keys():
@@ -1184,7 +1293,7 @@ func _update_loco_lights() -> void:
 	if _locos.size() <= LOCO_LIGHT_POOL_MAX:
 		for unit in _locos:
 			var lm: Mover = _locos[unit]
-			var active := is_instance_valid(lm.node) and not lm.fogged
+			var active := is_instance_valid(lm.node) and not lm.fogged and not _headlights_out(unit)
 			if active and lm.headlights.is_empty() and _loco_holders.size() < LOCO_LIGHT_POOL_MAX:
 				_attach_headlights(lm, _acquire_loco_pair())
 				_lift_headlights(lm)
@@ -1199,7 +1308,7 @@ func _update_loco_lights() -> void:
 	_loco_cands.clear()
 	for unit in _locos:
 		var lm: Mover = _locos[unit]
-		if not is_instance_valid(lm.node) or lm.fogged:
+		if not is_instance_valid(lm.node) or lm.fogged or _headlights_out(unit):
 			continue
 		var d2 := Vector2(lm.node.position.x, lm.node.position.z).distance_squared_to(fxz)
 		_loco_cands.append([d2, lm])
@@ -1224,8 +1333,8 @@ func _update_loco_lights() -> void:
 
 
 func _add_headlights(m: Mover) -> void:
+	_locos[m.unit] = m
 	if loco_light_pool:
-		_locos[m.unit] = m
 		if _loco_holders.size() < LOCO_LIGHT_POOL_MAX:
 			_attach_headlights(m, _acquire_loco_pair())
 		return
@@ -1279,17 +1388,18 @@ func _light_vehicles() -> void:
 
 
 ## Drops a mover at once (it died) instead of waiting for it to stop showing up.
-func remove(unit: int) -> void:
+## `died` false: it only goes, with no body left lying.
+func remove(unit: int, died := true) -> void:
 	var m: Mover = _movers.get(unit)
 	if m != null:
-		if m.type == "spider-unit" and creatures != null:
+		if died and m.type == "spider-unit" and creatures != null:
 			var proto_name := proto_name_of(unit)
 			var pos := _drawn_now(m)
 			var yw := yaw_of(unit)
 			var vel: Vector3 = vehicles.velocity_of(unit) if vehicles != null else Vector3.ZERO
 			var parts: Array = vehicles.part_transforms(unit) if vehicles != null else []
 			creatures.died_spider(unit, proto_name, pos, yw, vel, parts)
-		creatures.remove(unit, true)  # first: a GPU-drawn one falls where its record has it
+		creatures.remove(unit, died)  # first: a GPU-drawn one falls where its record has it
 		_free(m)
 		_count_type(m.type, -1)
 		_movers.erase(unit)
@@ -1313,6 +1423,23 @@ func position_of(unit: int) -> Variant:
 	return _drawn_now(m)
 
 
+## Where each of `units` is drawn, for the native packers (combat.gd's bars, stickers.gd): the slot of its record, or -1
+## with its place written into `at` (the same length), or -2 for one that isn't here or is under the fog.
+func drawn_slots(units: PackedInt64Array, at: PackedVector3Array) -> PackedInt32Array:
+	var slots := PackedInt32Array()
+	slots.resize(units.size())
+	for i in units.size():
+		var m: Mover = _movers.get(units[i])
+		if m == null or m.fogged:
+			slots[i] = -2
+		elif m.slot >= 0 and m.recorded:
+			slots[i] = m.slot
+		else:
+			slots[i] = -1
+			at[i] = m.node.position
+	return slots
+
+
 ## Top of a mover's model above its origin (tiles), or -1 when unknown.
 func top_of(unit: int) -> float:
 	var m: Mover = _movers.get(unit)
@@ -1325,6 +1452,29 @@ func top_of(unit: int) -> float:
 	if top > 0.0:
 		return top
 	return Visuals.height_for(proto)
+
+
+## The prototype id of a mover, 0 when it isn't here.
+func proto_of(unit: int) -> int:
+	var m: Mover = _movers.get(unit)
+	return m.proto_id if m != null else 0
+
+
+## How many GPU-drawn robots are in the grid cells within `radius` of `from`, and where one of them, any, is:
+## [how many, its place, its prototype id]. For their chirps (event_sounds.gd).
+func robot_sample(from: Vector3, radius: float) -> Array:
+	var n := 0
+	var pick: Mover = null
+	for cx in range(floori((from.x - radius) / GRID), floori((from.x + radius) / GRID) + 1):
+		for cz in range(floori((from.z - radius) / GRID), floori((from.z + radius) / GRID) + 1):
+			var here: Dictionary = _robot_grid.get(Vector2i(cx, cz), {})
+			if here.is_empty():
+				continue
+			n += here.size()
+			if randi() % n < here.size():
+				pick = here.keys()[randi() % here.size()]
+	var at: Variant = position_of(pick.unit) if pick != null else null
+	return [n, at, pick.proto_id] if at is Vector3 else [0, Vector3.ZERO, 0]
 
 
 ## The prototype id of the mover of one of `types` whose latest sent position is nearest `at` (in
@@ -1430,6 +1580,48 @@ func robot_near(from: Vector3, radius: float) -> bool:
 	return false
 
 
+## The fluid wagons, for wagon_arms.gd: [[unit, where it stands or goes (tiles), the way it faces, how high its rails
+## are], ...].
+func fluid_wagons() -> Array:
+	var out: Array = []
+	if int(_type_counts.get("fluid-wagon", 0)) == 0:
+		return out
+	var src: Dictionary = _node_movers if (pick_node_movers and int(_gpu_type_counts.get("fluid-wagon", 0)) == 0) else _movers
+	for unit in src:
+		var m: Mover = src[unit]
+		if m.type == "fluid-wagon":
+			var at := m.target
+			out.append([int(unit), Vector2(at.x, at.z), Vector2(-sin(m.yaw_goal), -cos(m.yaw_goal)), m.rail_h])
+	return out
+
+
+## What a robot drawn within `radius` of a building at `at` does there (anim.gd's doors): `charging` true: one
+## stands there charging; else one lands, starts, takes or brings something: within `own` tiles of the building's
+## middle it last stood and is on its first leg from there, or the leg it is on ends. One waiting to charge or passing
+## over does neither, the port it once left among them. A robot of the older messages (`mv`: no legs, only places)
+## counts whatever it does, as robot_near. What it does is asked before where it is drawn: at a busy port few pass.
+func robot_at_work(at: Vector3, radius: float, own: float, charging: bool) -> bool:
+	var here := Vector2(at.x, at.z)
+	for m: Mover in _near(at, radius):
+		if m.robot and (not m.sim or _robot_for(m, here, own, charging)) and _within(m, at, radius):
+			return true
+	return false
+
+
+## robot_at_work's question of one simulated robot, but for where it is.
+func _robot_for(m: Mover, here: Vector2, own: float, charging: bool) -> bool:
+	var charges: bool = m.sim_flags & RB_CHARGING != 0
+	if charging:
+		return charges and m.sim_state == RB_HOVER
+	if charges or m.sim_state == RB_ORBIT or m.sim_state == RB_FOLLOW:
+		return false
+	var own2 := own * own
+	if m.sim_state != RB_HOVER and m.sim_flags & RB_HAS_NEXT != 0 and clock.tick >= m.sim_t_arr1:
+		return m.sim_end2.distance_squared_to(here) <= own2 or m.sim_end1.distance_squared_to(here) <= own2  # its second leg
+	return m.sim_home.distance_squared_to(here) <= own2 \
+			or (m.sim_state != RB_FLY_DIR and m.sim_end1.distance_squared_to(here) <= own2)
+
+
 ## Whether a mover is drawn within `radius` (on the ground plane) of `from`. A GPU-drawn one is first
 ## ruled out by its newest position (it is drawn within DRAWN_SLACK of it), its record worked out
 ## only when it may be.
@@ -1486,6 +1678,22 @@ func pick(point: Vector2, radius: float, types: Array) -> Array:
 			best_distance = d
 			best = [unit, m.proto_id, m.fixed]
 	return best
+
+
+## The rolling stock on the ground's rails whose centre is within `radius` of `at`: [centres
+## (PackedVector2Array), yaws (PackedFloat32Array)] (stock_couple.gd).
+func stock_near(at: Vector2, radius: float) -> Array:
+	var centres := PackedVector2Array()
+	var yaws := PackedFloat32Array()
+	for unit in _node_movers:
+		var m: Mover = _node_movers[unit]
+		if not m.on_rails or m.rail_h > 0.5:
+			continue
+		var p := Vector2(m.node.position.x, m.node.position.z)
+		if p.distance_squared_to(at) <= radius * radius:
+			centres.append(p)
+			yaws.append(m.node.rotation.y)
+	return [centres, yaws]
 
 
 ## The mover of one of these types that the mouse ray (`from`, `dir`, world space) hits first:
@@ -1575,9 +1783,9 @@ static func hover_y(pick_result: Array) -> float:
 static func pick_box(node: Node3D, proto: ProtoDB.EntityProto) -> AABB:
 	var box := AABB(Vector3(proto.box_min.x, 0.0, proto.box_min.y), Vector3(proto.size().x, Visuals.height_for(proto), proto.size().y))
 	for child in node.get_children():
-		var mi := child as MeshInstance3D
-		if mi != null and mi.mesh != null:
-			box = box.merge(mi.transform * mi.mesh.get_aabb())
+		var mesh := _mesh_of(child)
+		if mesh != null:
+			box = box.merge((child as Node3D).transform * mesh.get_aabb())
 	return box
 
 
@@ -1701,6 +1909,8 @@ func _process_movers(delta: float) -> void:
 		_build_pending()
 	if not _to_dress.is_empty():
 		_dress_some()
+	if train_lights.due:
+		train_lights.place(_movers)
 	var t0_move := Time.get_ticks_usec()
 	var t := 1.0 - exp(-delta * FOLLOW_RATE)
 	var drawn := clock.advance(delta)
@@ -1708,6 +1918,14 @@ func _process_movers(delta: float) -> void:
 	Probing.add("mvx_records", t0_move)
 	var tq := Time.get_ticks_usec()
 	var fogging: bool = fog != null and fog.hiding()
+	var revision := int(fog.exploration_revision) if fog != null and fog.has_method("exploring") and fog.exploring() else -1
+	var mist_changed := revision != _mist_revision
+	_mist_revision = revision
+	if mist_changed and fogging == _fogging:
+		for unit in creatures._creatures:
+			var creature: Mover = _movers.get(unit)
+			if creature != null and creature.slot >= 0:
+				_fog_check(creature)
 	_fog_records(fogging)
 	Probing.add("mvx_fog", tq)
 	tq = Time.get_ticks_usec()
@@ -1755,6 +1973,14 @@ func _process_movers(delta: float) -> void:
 					m.charge_fx = RobotSwarm.CHARGE_SPARK_EVERY * randf_range(0.7, 1.3)
 					RobotSwarm.emit_charge_sparks(vehicles.sprites, m.node.position)
 			continue
+		var check_visibility := fogging or (_mist_revision >= 0 and m.enemy)
+		if check_visibility or m.fogged:
+			var hide: bool = check_visibility and not fog.seen(Vector2(m.target.x, m.target.z))
+			if hide != m.fogged:
+				m.fogged = hide
+				m.node.visible = not hide
+				if m.shadow != null:
+					m.shadow.visible = not hide
 		if m.creature and focus != Vector2.INF and not m.fogged:
 			var away := focus.distance_squared_to(Vector2(m.node.position.x, m.node.position.z))
 			if away > CREATURE_FAR * CREATURE_FAR:
@@ -1762,13 +1988,6 @@ func _process_movers(delta: float) -> void:
 					continue
 			elif away > CREATURE_NEAR * CREATURE_NEAR and (_frame + m.stagger) % 2 != 0:
 				continue
-		if fogging or m.fogged:
-			var hide: bool = fogging and not fog.seen(Vector2(m.target.x, m.target.z))
-			if hide != m.fogged:
-				m.fogged = hide
-				m.node.visible = not hide
-				if m.shadow != null:
-					m.shadow.visible = not hide
 		# Drawn a step behind its own updates too, so a robot's next position is nearly always in.
 		# Eased like the clock's gap: when updates come further apart (the mod's `rate`) the mover
 		# learns its new spacing in a few updates, and jumping back that far would step it backwards.
@@ -1811,6 +2030,20 @@ func _process_movers(delta: float) -> void:
 			var m := rail_ms[i]
 			var rails_still := _ride_rails_at(m, heights[i * 2], heights[i * 2 + 1], delta, t)
 			_finish_move(m, rail_was[i], rail_yaw[i], rails_still, drawn, now, delta)
+	if drawn >= 0.0 and not helicopters.is_empty():
+		helicopters.step(self, now, delta)
+	if planes.due(eprops):
+		planes.read(eprops)
+		for m: Mover in _node_movers.values():
+			var proto: ProtoDB.EntityProto = protos.entity(m.proto_id)
+			if proto != null:
+				planes.met(m.unit, proto, m.to_tick)
+	if drawn >= 0.0 and not planes.is_empty():
+		planes.step(self, now, delta)
+	if not _doors_moving.is_empty():
+		_move_doors(0.0 if MomentHold.on else delta)
+	if avatar != null:
+		avatar.ride_lift = helicopters.offset_of(driven) + planes.ride_lift(driven, self)
 	Probing.add("mvx_loop", tq)
 	tq = Time.get_ticks_usec()
 	_light_vehicles()
@@ -1834,6 +2067,8 @@ const BOGIE := 2.0
 func _finish_move(m: Mover, was: Vector3, yaw_was: float, rails_still: bool, drawn: float, now: float, delta: float) -> void:
 	if _beam > 0.01 and not m.headlights.is_empty():
 		_lift_headlights(m)
+	if m.on_rails and _beam > 0.01 and GroundHeight.is_on():
+		train_lights.lift(m)
 	if m.card != null:
 		_update_card(m, null, m.node.position.distance_squared_to(was) > CARD_STILL * CARD_STILL)
 	if not m.wheels.is_empty():
@@ -2007,6 +2242,10 @@ func models_changed() -> void:
 		for hl: SpotLight3D in m.headlights:
 			if hl != null:
 				keep[hl] = true
+		for lamps: Node3D in train_lights.lamps_of(unit):
+			if lamps != null:
+				keep[lamps] = true
+		vehicles.detach(unit)  # its rig and clips hold these meshes; _dress attaches it to the new ones
 		for child: Node in m.node.get_children():
 			if not keep.has(child):
 				m.node.remove_child(child)
@@ -2017,6 +2256,8 @@ func models_changed() -> void:
 		m.card_run = -1
 		m.wheels = []
 		m.steers = []
+		m.doors = []
+		_doors_moving.erase(unit)
 		m.headlight_meshes = []
 		m.lift_meshes = []
 		m.lift_at = Vector2.INF
@@ -2114,6 +2355,9 @@ func _to_record(m: Mover, kind: Vector4, flags: int) -> void:
 ## Rolling stock wears the colour its player gave it (H21, Q20), from `tr` cols (`_stock_colors`)
 ## with fallback to its static record's extra.col.
 func _paint(unit: int, m: Mover) -> void:
+	if VehiclePaint.handles(m.type):
+		_paint_vehicle(unit, m)
+		return
 	if not m.on_rails or m.card != null or not is_instance_valid(m.node):
 		return
 	var paint := Color(1.0, 1.0, 1.0, 0.0)
@@ -2130,14 +2374,34 @@ func _paint(unit: int, m: Mover) -> void:
 				paint = Color(int(arr[0]) / 255.0, int(arr[1]) / 255.0, int(arr[2]) / 255.0, 1.0)
 	var paint_from := 0.0 if old_train_paint else -1000.0
 	var applied := false
-	for mi in m.node.find_children("*", "MeshInstance3D", true, false):
-		var inst := mi as MeshInstance3D
+	for mi in m.node.find_children("*", "GeometryInstance3D", true, false):
+		if not (mi is MeshInstance3D or mi.has_meta(VehicleAnim.VehicleClips.META)):
+			continue
+		var inst := mi as GeometryInstance3D
 		inst.set_instance_shader_parameter("f3d_paint", paint)
 		inst.set_instance_shader_parameter("f3d_paint_from", paint_from)
 		applied = true
 	if applied:
 		m.painted = true
 		m.painted_color = paint
+
+
+## A car, tank or spidertron in its colour (vehicle_paint.gd); one that never had a colour is left as it is.
+func _paint_vehicle(unit: int, m: Mover) -> void:
+	if not _vehicle_colors.has(unit) or m.card != null or not is_instance_valid(m.node):
+		return
+	var col: Color = _vehicle_colors[unit]
+	var bare := col.a <= 0.0
+	var paint := Color(1.0, 1.0, 1.0, 0.0) if bare else Color(col.r, col.g, col.b, 1.0)
+	var paint_from := -1000.0 if bare else VehiclePaint.from_alpha(col.a)
+	for child in m.node.get_children():
+		if not (child is MeshInstance3D or child.has_meta(VehicleAnim.VehicleClips.META)):
+			continue
+		var inst := child as GeometryInstance3D
+		inst.set_instance_shader_parameter(&"f3d_paint", paint)
+		inst.set_instance_shader_parameter(&"f3d_paint_from", paint_from)
+	m.painted = not bare
+	m.painted_color = col
 
 
 ## Gives a mover its model: biters and the like go to creatures.gd (their node stays empty), the
@@ -2173,6 +2437,12 @@ func _dress(unit: int, m: Mover, proto: ProtoDB.EntityProto) -> void:
 		made.free()
 		m.wheels = _wheels_of(m.node)
 		m.steers = _steers_of(m.node)
+		if m.on_rails:
+			train_lights.due = TrainLights.on
+			m.doors = WagonDoors.of(m.node)
+			m.doors_at = 0.0
+			if not m.doors.is_empty():
+				_set_doors(m, _doors_open.get(unit, false), true)
 		m.headlight_meshes = _headlight_meshes_of(m.node)
 		m.lift_meshes = _lift_meshes_of(m.node)
 		_lift_at(m)
@@ -2206,7 +2476,10 @@ func _dress(unit: int, m: Mover, proto: ProtoDB.EntityProto) -> void:
 		var ta := Time.get_ticks_usec()
 		vehicles.attach(unit, m.node, proto.name)
 		Probing.add("mv_d_attach", ta)
-	_paint(unit, m)
+	if VehiclePaint.handles(proto.type):  # (m.type is set after a new mover's dressing)
+		_paint_vehicle(unit, m)
+	else:
+		_paint(unit, m)
 
 
 ## Whether the mover's model (or its shared one, mover_model) is ready, asking for it if not.
@@ -2223,18 +2496,24 @@ static func _model_ready(proto: ProtoDB.EntityProto) -> bool:
 ## A vehicle's meshes drawn with a material lifted whole (Creatures.mark_rigid): the body and its moving
 ## parts, which all take the ground's height at the vehicle's origin (_lift_at), not their own (a wheel
 ## turned about its axle has its origin elsewhere), so the parts stay on the body over hills.
-static func _lift_meshes_of(node: Node3D) -> Array[MeshInstance3D]:
-	var out: Array[MeshInstance3D] = []
+static func _lift_meshes_of(node: Node3D) -> Array[GeometryInstance3D]:
+	var out: Array[GeometryInstance3D] = []
 	for child in node.get_children():
-		var mi := child as MeshInstance3D
-		if mi == null or mi.mesh == null or mi.has_meta("card"):
+		var mesh := _mesh_of(child)
+		if mesh == null or mesh.get_surface_count() == 0 or child.has_meta("card"):
 			continue
-		if mi.mesh.get_surface_count() == 0:
-			continue
-		var m := mi.mesh.surface_get_material(0) as ShaderMaterial
+		var m := mesh.surface_get_material(0) as ShaderMaterial
 		if m != null and m.get_shader_parameter("ground_rigid") == true:
-			out.append(mi)
+			out.append(child as GeometryInstance3D)
 	return out
+
+
+## The mesh a mover's child draws, a clip's (vehicle_clips.gd) from its MultiMesh; null for another node.
+static func _mesh_of(child: Node) -> Mesh:
+	if child.has_meta(VehicleAnim.VehicleClips.META):
+		return (child as MultiMeshInstance3D).multimesh.mesh
+	var mi := child as MeshInstance3D
+	return mi.mesh if mi != null else null
 
 
 ## Where `m`'s meshes take the ground's height from (factorio_material.gdshaderinc f3d_lift_at): its
@@ -2264,15 +2543,23 @@ func _make_node(proto: ProtoDB.EntityProto) -> Node3D:
 	var rigid := not (ROLLING_STOCK.has(proto.type) or proto.type == "spider-vehicle" or proto.type == "spider-unit")
 	if mesh != null:
 		mi.mesh = mesh
+		var painted := VehiclePaint.handles(proto.type)
+		if painted:
+			VehiclePaint.mark(proto.name, mesh)
 		if rigid:
 			Creatures.mark_rigid(mesh)
 		# Moving parts (a car's or tank's turret, the artillery wagon's cannon) drawn at rest:
 		# their meshes are in model space, so they sit where the model has them.
 		for part: ModelLibrary.AnimPart in ModelLibrary.parts_for(proto.name):
-			var part_mi := MeshInstance3D.new()
-			part_mi.mesh = part.mesh
+			if painted:
+				VehiclePaint.mark(proto.name, part.mesh)
 			if rigid:
 				Creatures.mark_rigid(part.mesh)
+			if VehicleAnim.VehicleClips.plays(part, proto.type):
+				root.add_child(VehicleAnim.VehicleClips.node(part, proto.type))
+				continue
+			var part_mi := MeshInstance3D.new()
+			part_mi.mesh = part.mesh
 			part_mi.set_meta("part", part)  # vehicle_anim.gd moves the rest
 			if part.kind.begins_with("wheel"):
 				part_mi.set_meta("wheel", part)
@@ -2423,6 +2710,10 @@ func _to_record_slot(m: Mover, slot: int, kind: Vector4) -> void:
 
 func _free(m: Mover) -> void:
 	_locos.erase(m.unit)
+	train_lights.gone(m.unit)
+	_doors_moving.erase(m.unit)
+	helicopters.gone(m.unit)
+	planes.gone(m.unit)
 	if loco_light_pool:
 		_release_headlights(m)
 	if m._nat != null:
@@ -2737,6 +3028,12 @@ func _update_sim(unit: int, proto_id: int, t0: int, sx_i: int, sy_i: int,
 	m.sim = true
 	_sim_put(m)
 	m.sim_state = state
+	if is_new or (state == RB_HOVER and flags & RB_CHARGING == 0):
+		m.sim_home = start
+	elif m.sim_home.distance_squared_to(start) > 1.0:
+		m.sim_home = Vector2.INF  # away from it: a leg sent now starts mid-flight or at another place
+	if (flags & RB_REPAIRING) != (m.sim_flags & RB_REPAIRING):
+		SoundNotes.mending(m.unit, m.proto_id, (flags & RB_REPAIRING) != 0)
 	m.sim_flags = flags
 	m.sim_speed = v
 	m.sim_ori = Visuals.orientation_yaw(float(ori_i) / 1000.0)
@@ -2921,7 +3218,11 @@ func _sync_sim_charging(m: Mover) -> void:
 	var chg := _is_sim_charging(m)
 	if chg and not m.sim_charging:
 		m.charge_fx = randf_range(0.0, 0.08)
+		var at: Variant = position_of(m.unit) if m.sim_met else null
+		if at is Vector3:
+			SoundNotes.note(m.proto_id, "ch", at)
 	m.sim_charging = chg
+	m.sim_met = m.sim and not m.fogged
 	if m.bot != null:
 		robots.set_charging(m.bot, chg)
 

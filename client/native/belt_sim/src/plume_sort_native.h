@@ -33,7 +33,10 @@ class PlumeSortNative : public RefCounted {
 	struct PlumeEmitter {
 		String key;
 		int32_t unit = 0;
-		uint8_t kind = 0; // 0 = smoke, 1 = dust
+		// 0 = smoke, 1 = dust, 2 = a prototype's smoke source: spread is its deviation, vy tiles a second, radial_kick
+		// vy's deviation, wind_scale the wind (tiles a second), rise_accel what a tick leaves of vy, swirl_amp the
+		// fades and ember the share of the life it grows in (machine_plumes.gd _upsert_source_emitter)
+		uint8_t kind = 0;
 		float style_kind = 0.0f;
 		float spread = 0.0f;
 		float r0 = 0.25f;
@@ -54,6 +57,7 @@ class PlumeSortNative : public RefCounted {
 		int32_t vent_idx = 0;
 		float ramp_up = 1.4f;
 		float wind_down = 2.0f;
+		float alive = 0.0f; // (kind 2) puffs it may have at once (share_budget)
 		std::vector<Vector3> vents;
 		uint32_t gen = 1;
 		int32_t active_pos = -1;
@@ -61,6 +65,7 @@ class PlumeSortNative : public RefCounted {
 	std::vector<PlumeEmitter> emitters_;
 	std::vector<int32_t> emitter_active_;
 	std::vector<int32_t> emitter_free_;
+	float budget_x_ = 0.0f, budget_z_ = 0.0f, budget_ = 0.0f;
 	uint32_t rng_state_ = 0x85EBCA6Bu;
 
 	PackedFloat32Array emitted_puffs_; // 21 floats per emitted puff: 20 slot floats + life
@@ -82,6 +87,7 @@ class PlumeSortNative : public RefCounted {
 	bool scan_only_working_ = true;
 	int scan_max_b_ = 80;
 
+	void share_budget(float p_rate_scale);
 	PlumeEmitter *resolve_emitter(int64_t p_handle);
 	const PlumeEmitter *resolve_emitter_const(int64_t p_handle) const;
 	inline float randf_unit();
@@ -120,6 +126,11 @@ public:
 	PackedFloat32Array get_emitted_puffs() const { return emitted_puffs_; }
 	PackedStringArray get_erased_keys() const { return erased_keys_; }
 	int get_cap_need() const { return cap_need_; }
+	// Whether this library knows emitter kind 2 (an older one doesn't have this method).
+	bool has_sources() const { return true; }
+	// How much see-through area the puffs of all sources together may have (square tiles; 0: no limit), and the middle
+	// of the view, round which it is spent.
+	void set_source_budget(float p_x, float p_z, float p_tiles2);
 
 	// Nearby chunk scan & top-K selection
 	void scan_begin(float p_focus_x, float p_focus_y, float p_r_sq, bool p_unlimited, bool p_only_working, int p_max_b);

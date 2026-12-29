@@ -210,6 +210,8 @@ sp_tick(30)
 # /f3d-bs sxp_fix (default false): when sx_units budget is exhausted during an urgent round (beat),
 # sxp_fix off drops held fronts to 0,0 and resets st[si]; sxp_fix on preserves prior held fronts & streak.
 check(not bool(sp_opts.OPTIONS.sxp_fix), f"sxp_fix: off by default: {sp_opts.OPTIONS.sxp_fix}")
+# (sx_turns off here: with turns a side passed over keeps its fronts for a few updates; 84_split_turns.py.)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_turns 0"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sxp_fix off"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_beat 12"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "sx_units 0"}))

@@ -179,7 +179,7 @@ function M.put_storage_chart_034(charts, key, existing, own, count, done_rv, cx,
   local now = game.tick
   local ttl = M.trust_ttl(cx, cy)
   local exp = ttl > 0 and (now + ttl) or nil
-  local keep_rv = done_rv or (existing and existing[4] ~= false and existing[4]) or nil
+  local keep_rv = done_rv or (existing and existing[2] == count and existing[3] == own and existing[4]) or nil
   local chart_trust = ctx.map and ctx.map.chart_trust or 0
   local cache_max = ctx.chart_cache_max
   if existing then
@@ -272,6 +272,10 @@ function M.on_radar_touched(entity)
   end
 end
 
+-- A network's cells for roboports_step, read from the game once a tick at most. What the job spends and lists
+-- (storage) follows from this list, so it must not outlive the tick: a peer that has just joined reads it anew, and
+-- after a cell has gone or come without an event a list kept from an earlier tick is not that one (other places,
+-- another count): a desync.
 function M.get_net_cells(job, force, net)
   if not M.map034() then
     return net.valid and net.cells or {}
@@ -284,7 +288,7 @@ function M.get_net_cells(job, force, net)
   local net_id = ok_id and nid or nil
   local c = rp_cell_cache
   local counts = ctx.map and ctx.map.counts
-  if c and c.job == job and c.si == job.si and c.started == job.started
+  if c and c.tick == game.tick and c.job == job and c.si == job.si and c.started == job.started
       and c.force == force.name and c.net == job.net
       and ((net_id ~= nil and c.net_id == net_id) or (net_id == nil and c.net_obj == net)) then
     if counts then
@@ -296,6 +300,7 @@ function M.get_net_cells(job, force, net)
   local cells = net.cells or {}
   rp_cell_cache = {
     job = job,
+    tick = game.tick,
     si = job.si,
     started = job.started,
     force = force.name,
@@ -525,7 +530,7 @@ local function gui_visual_sig(e)
     local okm, mir = pcall(R.mirroring, e)
     local okc, col = pcall(R.color, e)
     local rname = okr and rec and rec.name or ""
-    local qname = okr and qual and (type(qual) == "table" and qual.name or tostring(qual)) or ""
+    local qname = okr and qual and qual.name or "" -- (a LuaQualityPrototype: userdata to type(), never a table)
     return base .. "|" .. rname .. "@" .. qname .. "|" .. ((okm and mir) and "1" or "0")
         .. "|" .. (okc and color_str(col) or "") .. "|" .. cb_disabled_str(e)
   elseif t == "train-stop" then

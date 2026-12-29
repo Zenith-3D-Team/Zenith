@@ -14,6 +14,7 @@ var ok: Button
 
 func _ready() -> void:
 	name = "CoreSplitNotice"
+	theme = MenuKit.theme()  # no theme passes through the CanvasLayer it is on
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var o := MenuKit.overlay(0.0)

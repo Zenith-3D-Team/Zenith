@@ -115,7 +115,11 @@ def main():
     ap.add_argument("--home", type=lambda v: tuple(float(x) for x in v.split(",")), default=None)
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "sched-join"))
     ap.add_argument("--ports", default="%d,%d,%d" % PORTS)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Cost of a join with the schedule", "sched_join", now=a.now, turn_wait=a.turn_wait)
     if a.home is None:
         d, m = T.STATIONS["D"], T.STATIONS["M"]
         a.home = ((d[0] + m[0]) / 2, (d[1] + m[1]) / 2)
@@ -156,4 +160,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

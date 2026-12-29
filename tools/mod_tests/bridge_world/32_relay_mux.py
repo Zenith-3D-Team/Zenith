@@ -196,11 +196,18 @@ for mx_port in MX_PORTS:
 plain_types = {p: mx_types(run, p) for p in MX_PORTS}
 mx_marks = {p: [] for p in MX_PORTS}
 
-# `mux` is not stored, not input, and only a connected client's counts.
+# The port `mux` names is not stored, it is not input, and only a connected client's counts. Stored is that the client
+# came through the relay (`rl`: chat_lines.lua, permissions.lua), which one whose hello says `rl` has already.
 lua.execute("storage.f3d.last_input = nil")
-mx_before = mx_dump()
+mx_before = mx_dump().split("\n")
+check(g.storage.f3d.client.port == MX_A and not g.storage.f3d.client.rl, "relay mux: A's hello said nothing of the relay")
 send({"t": "mux", "p": MX_MUX}, port=MX_A)
-check(mx_dump() == mx_before, "relay mux: a `mux` changes nothing in storage")
+mx_after = mx_dump().split("\n")
+mx_changed = [sorted((collections.Counter(a) - collections.Counter(b)).elements()) for a, b in ((mx_before, mx_after), (mx_after, mx_before))]
+check(mx_changed == [["f3d.client.rl=false"], ["f3d.client.rl=true"]],
+      f"relay mux: a first `mux` of a client whose hello says no `rl` stores that it came through the relay, nothing else: {mx_changed}")
+send({"t": "mux", "p": MX_MUX}, port=MX_A)
+check(mx_dump().split("\n") == mx_after, "relay mux: a `mux` changes nothing in storage")
 check(lua.eval("storage.f3d.last_input") is None, "relay mux: a `mux` is not a player's input (mp_idle's last_input untouched)")
 send({"t": "mux", "p": MX_MUX}, port=MX_B)
 send({"t": "mux", "p": MX_MUX}, port=MX_D)

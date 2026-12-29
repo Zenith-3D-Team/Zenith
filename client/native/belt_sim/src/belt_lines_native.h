@@ -29,6 +29,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/packed_int64_array.hpp>
 
 namespace godot {
@@ -113,6 +114,7 @@ class BeltLinesNative : public RefCounted {
 		std::vector<HswPut> prov_puts;
 	};
 	std::unordered_map<int64_t, HswIns> hsw_ins_;
+	bool hsw_take_side_ = true, hsw_put_side_ = false;
 	std::unordered_map<int64_t, int64_t> hsw_ins_stack_;
 	std::unordered_map<int64_t, HswSwing> hsw_swings_;
 	std::unordered_map<int64_t, int64_t> hsw_ie_live_;
@@ -126,6 +128,7 @@ class BeltLinesNative : public RefCounted {
 	void append_gh_obs(const std::vector<int64_t> &gh, const BeltLaneRouterNative *rt,
 			const std::unordered_set<int64_t> *snap_keys, std::vector<int64_t> &obs) const;
 	void record_hrun_outcomes(const std::vector<int64_t> &out);
+	static void hsw_hand_lanes(const BeltLaneRouterNative *rt, const HswIns &ins, int64_t belt, bool put, int64_t &near_key, int64_t &far_key);
 	bool hsw_resolve_drop(const BeltLaneRouterNative *rt, int64_t unit, int64_t belt, int64_t line, int64_t place,
 			int64_t &out_key, int64_t &out_pos) const;
 	void hsw_resolve_take(const BeltLaneRouterNative *rt, int64_t unit, int64_t belt, int64_t line,
@@ -142,6 +145,13 @@ class BeltLinesNative : public RefCounted {
 	std::atomic<bool> has_counts_{ false };
 	std::deque<std::vector<int64_t>> differ_q_;
 	std::deque<std::vector<int64_t>> check_same_q_;
+	// The wire's requests for lanes, handed over with each job's results (--belt-v2-asks-each-job; under q_mx_): taken
+	// from `wst` itself only while the worker was idle, they piled up for minutes on a big base and went out all at once.
+	static constexpr size_t ASKS_WAITING_MAX = 4096;
+	bool asks_each_job_ = true;
+	std::vector<int64_t> asks_q_;
+	std::vector<std::pair<int64_t, uint8_t>> asks_leveled_q_;
+	void hand_over_asks_locked();
 	int64_t last_until_ = 0;
 	mutable int64_t sched_dropped_ = 0, sched_async_ = 0;
 	int schedule_now(const int64_t *flat, int64_t n, bool batch = false);
@@ -243,6 +253,11 @@ public:
 	PackedInt64Array take_sync_results();
 	// (--belt-v2-sched-flush=off: round 12) schedule_async with the worker idle applies at once on the caller's thread
 	void set_flush_jobs(bool on) { flush_jobs_on_ = on; }
+	// (--belt-v2-take-side, --belt-v2-put-side) a hand's take off the lane the game takes from, its put onto the one the game puts on
+	void set_hsw_take_side(bool on);
+	// (--belt-v2-take-part) a hand that has room for a part of a stack leaves the rest on the belt
+	void set_hsw_take_part(bool on);
+	void set_hsw_put_side(bool on);
 	// (--belt-v2-ef-no-cap) skip capture_from on ef-only flush jobs in worker_loop
 	void set_ef_no_cap(bool on) { ef_no_cap_.store(on, std::memory_order_release); }
 	bool get_ef_no_cap() const { return ef_no_cap_.load(std::memory_order_acquire); }
@@ -281,7 +296,7 @@ public:
 	std::atomic<int> cap_coalesce_{ 24 };
 	int64_t caps_skipped_ = 0; // (q_mx_) captures left to a later job
 	bool take_rule(int64_t tick, int64_t piece);
-	bool take_hand(int64_t tick, int64_t piece, int64_t piece2, int kind, int count);
+	bool take_hand(int64_t tick, int64_t piece, int64_t piece2, int kind, int count, int within = 0);
 	bool front_gone(int64_t tick, int64_t piece, const PackedInt64Array &uids);
 	// data: [uid, piece_key, pos in piece] an item: the game's items on the line after the step
 	bool front_present(int64_t tick, int64_t piece, const PackedInt64Array &data);
@@ -349,6 +364,11 @@ public:
 	bool relabel(int64_t from, int64_t to);
 	int find_uid(int64_t uid) const;
 	static void set_outprio_simple(bool on);
+	// The welcome's `sfq` (quality names by level), for splitter filters with a quality rule.
+	static void set_quality_names(const PackedStringArray &names);
+	void note_qualities(const Dictionary &m);
+	// An item's quality as noted (its place in the names), -1 when none (tests).
+	int quality_of(int64_t uid) const;
 	// EV_SHIFT / EV_PIECE_SET through the rewind window; piece_set's items [uid, kind, stack, pos in piece] each.
 	bool shift(int64_t tick, int64_t piece, int pos, int amount);
 	bool piece_set(int64_t tick, int64_t piece, const PackedInt64Array &items);
@@ -391,6 +411,7 @@ public:
 	static void set_scoped_junctions(bool on); // (--belt-v2-scoped-junctions) Engine::scoped_junctions
 	static void set_scoped_events(bool on); // (--belt-v2-scoped-events) Engine::scoped_events
 	static void set_sched_order(bool on); // (--belt-v2-sched-order) Engine::sched_order
+	static void set_take_after_walk(bool on); // (--belt-v2-take-order) Engine::take_after_walk
 	static void set_scoped_order(bool on); // (--belt-v2-scoped-order) Engine::scoped_order
 	static void set_uid_absent(int mode); // (--belt-v2-uid-absent) Engine::uid_absent_mode
 	static void set_check_invariants(int mode); // (--belt-v2-check-invariants=off|count|assert)
@@ -413,6 +434,8 @@ public:
 	static void set_drain_tier(bool on);
 	static void set_join_speed(bool on);
 	static void set_tier_join_free(bool on);
+	static void set_side_back(bool on);
+	static void set_side_step(bool on);
 	static void set_hold_front(bool on);
 	static void set_hold_end_all(bool on);
 	static void set_hold_since(bool on);
@@ -445,10 +468,15 @@ public:
 	void set_sink_guess_backdate(bool on);
 	void set_sink_guess_new(bool on);
 	bool get_sink_guess_new() const;
+	void set_sink_hold_rebuild(bool on); // (--belt-v2-sink-hold-rebuild) WireStats::sink_hold_rebuild
 	void set_sink_trace(const String &path);
 	void set_packed_quiet(int n);
 	void set_row_mid(int n);
 	int get_row_mid() const;
+	void set_row_since_max(int n);
+	void set_asks_each_job(bool on);
+	bool get_asks_each_job() const { return asks_each_job_; }
+	int get_row_since_max() const;
 	int get_packed_quiet() const;
 	void set_shift_quiet(int n);
 	int get_shift_quiet() const;
@@ -480,6 +508,12 @@ public:
 	static bool get_hidden_gap_ok();
 	void set_ew_budget(bool on);
 	bool get_ew_budget() const;
+	void set_creep_budget(bool on);
+	void set_edge_names(bool on);
+	void set_cross_kept(bool on);
+	void set_cross_date(bool on);
+	void set_drawn_tick(int64_t tick);
+	bool get_creep_budget() const;
 	void set_packed_no_dup(bool on);
 	bool get_packed_no_dup() const;
 	void set_same_line_keep(bool on);

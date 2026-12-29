@@ -39,6 +39,7 @@ past the recorded client's are warned about). Those are judged live (`python too
 """
 
 import collections
+import contextlib
 import gzip
 import math
 import hashlib
@@ -446,6 +447,10 @@ def parse_walk(text):
     v = [float(x) for x in rest.split(",")]
     if ax not in ("x", "y") or len(v) < 2:
         raise SystemExit("--walk: x:<from>,<to>[,<tiles a second>] or y:...: %r" % text)
+    if v[0] >= v[1]:
+        # (the recorder's walker goes from the smaller to the larger number and back: with a falling range it jumped between
+        # both ends every tick, nobody walked, and the run still had a number)
+        raise SystemExit("--walk: the first number must be the smaller one: %s:%g,%g, not %r" % (ax, v[1], v[0], text))
     return (ax, v[0], v[1], v[2] if len(v) > 2 else 8.0)
 
 
@@ -629,7 +634,7 @@ def _pass_commands(a, meta, out, label, toggles, rects, ticks):
         tick = int(first_tick + tg["t"] * 60)
         lines.append("at\t%d\tswitch\t%s=%s" % (tick, tg["name"], tg["value"]))
         segs.append(["s%d %s=%s" % (i + 1, tg["name"], tg["value"]), tick])
-    return lines, segs
+    return lines + list(getattr(a, "extra_cmds", ())), segs  # (extra_cmds: tools/belt_playback_clip.py's burst)
 
 
 def _log_has(path, key, start=0):
@@ -647,10 +652,31 @@ def _log_has(path, key, start=0):
     return None
 
 
+NO_FOCUS = "[display]\n\nwindow/size/no_focus=true\n"
+
+
+@contextlib.contextmanager
+def no_focus(on, client=None):
+    """--no-focus: the client started inside opens its window without taking the focus. Godot has no option for it, only
+    a project setting, so client/override.cfg has it meanwhile (somebody else's one is left alone: refused)."""
+    cfg = (pathlib.Path(client) if client else ROOT / "client") / "override.cfg"
+    if not on:
+        yield
+        return
+    if cfg.exists() and cfg.read_text(encoding="utf-8") != NO_FOCUS:
+        raise SystemExit("--no-focus: %s exists already" % cfg)
+    cfg.write_text(NO_FOCUS, encoding="utf-8", newline="\n")
+    try:
+        yield
+    finally:
+        cfg.unlink(missing_ok=True)
+
+
 def replay_once(a, fx_dir, meta, out, client_args, toggles, label=""):
     """One replay in a client of its own (--session per-run, or a side that shares with nobody)."""
-    return replay_session(a, fx_dir, meta, [{"out": out, "label": label, "live": [], "args": client_args}],
-                          client_args, toggles)[0]
+    with no_focus(getattr(a, "no_focus", False)):
+        return replay_session(a, fx_dir, meta, [{"out": out, "label": label, "live": [], "args": client_args}],
+                              client_args, toggles)[0]
 
 
 def replay_session(a, fx_dir, meta, passes, launch_args, toggles, plan_text=""):
@@ -679,6 +705,9 @@ def replay_session(a, fx_dir, meta, passes, launch_args, toggles, plan_text=""):
     pace, pace_why = replay_pace(a, fx_dir, client_args + list(meta.get("client_args", [])))
     # (fast: the window uncapped unless --fps-cap is given; recorded: replay_cap as before)
     cap = (a.fps_cap or 0) if pace == "fast" else replay_cap(a.fps_cap, len(frames))
+    import frame_cap
+    info["fps_cap_choice"] = "%s; %s pace; measured at the recording's own frames" % (frame_cap.choose(
+        "replay", cap if cap or a.fps_cap is not None else "auto").text(), pace)
     if (fx_dir / "settings.cfg").exists():
         # (the recording's settings, but this replay's frame cap: what is measured is the recorded frames)
         text = (fx_dir / "settings.cfg").read_text(encoding="utf-8")
@@ -715,7 +744,7 @@ def replay_session(a, fx_dir, meta, passes, launch_args, toggles, plan_text=""):
     limit = max(sum(f[1] for f in frames), len(frames) / max(1, cap or 240)) * 1.5 + a.join_timeout
     t_session = time.time()
     try:
-        client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
+        client = R.owner_game.open_window(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **R.low_priority(a))
         R.limit_cpus(client, getattr(a, "affinity", 0))
         print("[%s] replay of %s: %d frames (%.0f s recorded), pace %s%s, the window capped at %s fps (about %.0f s), "
@@ -856,8 +885,9 @@ def fixture_main(a):
         sub = S.plan([(jobs[i][0], shlex.split(jobs[i][2])) for i in g], "shared", extra=a.client_arg, hello=False)
         passes = [{"out": base / jobs[i][0], "label": jobs[i][0], "live": p["live"],
                    "args": shlex.split(jobs[i][2]) + a.client_arg} for i, p in zip(g, sub["passes"])]
-        for i, res in zip(g, replay_session(a, fx_dir, meta, passes, sub["common"], toggles, session_text)):
-            done[jobs[i][0]] = res
+        with no_focus(getattr(a, "no_focus", False)):
+            for i, res in zip(g, replay_session(a, fx_dir, meta, passes, sub["common"], toggles, session_text)):
+                done[jobs[i][0]] = res
     reports = {}
     for n, lab, sw in jobs:
         reports.setdefault(lab, []).append(done[n])
@@ -891,7 +921,7 @@ def fixture_main(a):
         side = ("%s: " % lab) if lab else ""
         for i, res in enumerate(reps):
             if res.get("pass") is None or not res.get("valid", True):
-                invalid.append("%sreplay %d: recorded run lagged (UPS < 59 or slow frames > 1%%)" % (side, i + 1))
+                invalid.append("%sreplay %d: recorded run lagged (the game or the client was too slow)" % (side, i + 1))
             for d in res.get("asks") or []:
                 invalid.append("%sreplay %d: %s" % (side, i + 1, d))
             if res.get("new_belt_requests"):

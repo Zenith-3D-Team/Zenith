@@ -80,7 +80,7 @@ for idx, b_ent in enumerate(belts64):
 
 tick64(12)
 
-# (a) Unit-level queue behavior: promotion, dedup, resend_now front insertion, eviction at BRE_KEEP=2048.
+# (a) Unit-level queue behavior: promotion, dedup, resend_now front insertion, eviction at BRE_KEEP=1536.
 bre_probe = lua.eval("""function()
   local bs = package.loaded["scripts.belt_sim"]
   local O = package.loaded["scripts.belt_sim_options"].O
@@ -93,15 +93,16 @@ bre_probe = lua.eval("""function()
   b.breq_hi, b.breq_lo, b.bre_seq, b.bre_seq_n, b.bre_n = nil, nil, nil, nil, nil
   b.breq, b.breh, b.bre = nil, nil, {}
 
-  -- Enqueue 3000 keys (exceeds BRE_KEEP = 2048): oldest 952 evicted, newest 2048 kept.
+  -- Enqueue 3000 keys (exceeds BRE_KEEP = 1536): oldest 1464 evicted, newest 1536 kept.
   for base = 1, 3000, 100 do
     local l = {}
     for k = base, math.min(base + 99, 3000) do l[#l + 1] = 200000 + k end
+    b.bre_t = nil  -- (each batch as on a tick of its own: a tick takes at most BRE_KEEP lanes)
     bs.resend({ l = l })
   end
   local n_after_fill = b.bre_n
-  local oldest_evicted = b.bre[200001] == nil and b.bre[200952] == nil
-  local kept_tail = b.bre[200953] == "lo" and b.bre[203000] == "lo"
+  local oldest_evicted = b.bre[200001] == nil and b.bre[201464] == nil
+  local kept_tail = b.bre[201465] == "lo" and b.bre[203000] == "lo"
 
   -- Re-ask 202500 multiple times: promotes to "hi" once, no duplicate growth!
   for _ = 1, 10 do
@@ -116,7 +117,7 @@ bre_probe = lua.eval("""function()
   local hi_head = b.breq_hi.k[b.breq_hi.h]
   local n_after_now = b.bre_n
 
-  -- Toggle bre_coalesce on -> off -> on preserves all 2048 unique keys without loss!
+  -- Toggle bre_coalesce on -> off -> on preserves all 1536 unique keys without loss!
   O.bre_coalesce = false
   bs.resend({ l = {} })
   local off_len = #b.breq - b.breh + 1
@@ -135,14 +136,14 @@ bre_probe = lua.eval("""function()
     off_len = off_len, off_head = off_head, roundtrip_n = roundtrip_n,
   }
 end""")()
-check(int(bre_probe["n_after_fill"]) == 2048 and bre_probe["oldest_evicted"] and bre_probe["kept_tail"],
-      f"bre_coalesce evicts oldest beyond BRE_KEEP=2048: {dict(bre_probe)}")
-check(bre_probe["tier_promo"] == "hi" and int(bre_probe["n_after_promo"]) == 2048,
+check(int(bre_probe["n_after_fill"]) == 1536 and bre_probe["oldest_evicted"] and bre_probe["kept_tail"],
+      f"bre_coalesce evicts oldest beyond BRE_KEEP=1536: {dict(bre_probe)}")
+check(bre_probe["tier_promo"] == "hi" and int(bre_probe["n_after_promo"]) == 1536,
       f"bre_coalesce promotes repeated ask to hi without duplicate: {dict(bre_probe)}")
-check(int(bre_probe["hi_head"]) == 202999 and int(bre_probe["n_after_now"]) == 2048,
+check(int(bre_probe["hi_head"]) == 202999 and int(bre_probe["n_after_now"]) == 1536,
       f"bre_coalesce resend_now places key at head of breq_hi without duplicate: {dict(bre_probe)}")
-check(int(bre_probe["off_len"]) == 2048 and int(bre_probe["off_head"]) == 202999 and int(bre_probe["roundtrip_n"]) == 2048,
-      f"bre_coalesce on<->off migration preserves all 2048 keys & priority head: {dict(bre_probe)}")
+check(int(bre_probe["off_len"]) == 1536 and int(bre_probe["off_head"]) == 202999 and int(bre_probe["roundtrip_n"]) == 1536,
+      f"bre_coalesce on<->off migration preserves all 1536 keys & priority head: {dict(bre_probe)}")
 
 # (b) End-to-end bre_cap priority + dedup + on/off equivalence + bre_asked/bre_served counters.
 lane_keys = [int(b_ent.unit_number) * 8 + 1 for b_ent in belts64]

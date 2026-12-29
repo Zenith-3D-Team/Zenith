@@ -33,6 +33,26 @@ OURS = (WUBE_DIR, PLACEHOLDERS_DIR)
 PACKS = {"placeholders": PLACEHOLDERS_DIR, "wube3dp": WUBE_DIR, "fue5": FUE5_DIR}
 
 
+# The Nauvis trees, rocks and cliffs nature/build_nauvis.py makes. They replaced the ones
+# nature/build_nature.py, nature/build_plain.py and part_colors.py made, so those leave these files alone.
+WILDS = frozenset(
+    ["tree-0%d" % i for i in range(1, 10)]
+    + ["tree-02-red", "tree-06-brown", "tree-08-brown", "tree-08-red", "tree-09-brown", "tree-09-red", "tree-plant",
+       "dead-dry-hairy-tree", "dead-grey-trunk", "dead-tree-desert", "dry-hairy-tree", "dry-tree",
+       "big-rock", "huge-rock", "big-sand-rock",
+       "cliff-sides", "cliff-sides-1", "cliff-sides-2", "cliff-sides-3", "cliff-inner", "cliff-inner-1", "cliff-inner-2",
+       "cliff-outer", "cliff-outer-1", "cliff-outer-2", "cliff-entrance", "cliff-entrance-1", "cliff-exit", "cliff-exit-1"])
+
+
+def not_wilds(names, asked):
+    """`names` without the Wilds models; a SystemExit when one of them was asked for by name."""
+    ours = [n for n in names if n in WILDS]
+    if ours and asked:
+        raise SystemExit("%s: made by tools/models/nature/build_nauvis.py now (--out DIR builds the old one elsewhere)"
+                         % ", ".join(ours))
+    return [n for n in names if n not in WILDS]
+
+
 def model_path(name):
     """Our model of this name: its .glb in wube3dp or placeholders, else where a new one goes."""
     for folder in OURS:

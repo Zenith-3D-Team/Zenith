@@ -73,7 +73,7 @@ func _compare(name: String, combine: bool) -> void:
 	var res_path := ModelLibrary.ModelPacks.BUILTIN_DIR + name + ".glb"
 	var old_parts: Array = []
 	var root := (load(res_path) as PackedScene).instantiate()
-	var old := ModelLibrary._flatten(root, old_parts)
+	var old := _split_canopy(ModelLibrary._flatten(root, old_parts))
 	root.free()
 	var load := ModelLibrary.Load.new()
 	load.path = res_path
@@ -84,12 +84,67 @@ func _compare(name: String, combine: bool) -> void:
 		return
 	var new_parts: Array = []
 	var new := ModelLibrary._commit_load(load, new_parts)
+	if not combine and name in ["placeholders/foundry", "placeholders/recycler", "placeholders/biolab",
+			"placeholders/biochamber", "placeholders/cryogenic-plant", "placeholders/asteroid-collector"]:
+		_check_space_machine(name, new, new_parts)
 	_checked += 1 if combine else 0
 	if load.bake.get("animated", false):
 		_compare_baked(name, old, old_parts, new, new_parts, combine)
 		return
 	_same_mesh(name, old, new, combine)
 	_same_parts(name, old_parts, new_parts, combine)
+
+
+## The imported scene's mesh with an authored crown's solid part taken out for the far batches, as the
+## new way does before upload (model_lods.gd separate_canopy); any other mesh as it is.
+static func _split_canopy(mesh: ArrayMesh) -> ArrayMesh:
+	if mesh == null:
+		return null
+	var out := ArrayMesh.new()
+	var split := false
+	for i in mesh.get_surface_count():
+		var material := mesh.surface_get_material(i)
+		var arrays := mesh.surface_get_arrays(i)
+		if material != null and material.resource_name.begins_with(ModelLods.CANOPY_PREFIX):
+			arrays = ModelLods.separate_canopy(out, arrays)
+			split = true
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, mesh.surface_get_format(i) & (0xFFF << Mesh.ARRAY_FORMAT_CUSTOM_BASE))
+		out.surface_set_material(i, material)
+	return out if split else mesh
+
+
+func _check_space_machine(name: String, body: ArrayMesh, parts: Array) -> void:
+	# Both loaders can agree on an asset that lost its maps or rig during export.
+	if body == null or parts.is_empty():
+		_fail(name + ": missing casing or moving parts")
+		return
+	var shading := Mesh.ARRAY_FORMAT_COLOR | Mesh.ARRAY_FORMAT_TEX_UV2
+	var has_ao := false
+	for i in body.get_surface_count():
+		if (body.surface_get_format(i) & shading) == shading:
+			has_ao = true
+	if not has_ao:
+		_fail(name + ": missing baked casing occlusion")
+	var meshes: Array[Mesh] = [body]
+	var kinds := {}
+	for part: ModelLibrary.AnimPart in parts:
+		meshes.append(part.mesh)
+		kinds[part.kind] = true
+	for mesh in meshes:
+		for i in mesh.get_surface_count():
+			var mat := mesh.surface_get_material(i) as ShaderMaterial
+			if mat == null or mat.get_shader_parameter("use_albedo_tex") != true \
+					or mat.get_shader_parameter("use_orm_tex") != true or mat.get_shader_parameter("use_normal_tex") != true:
+				_fail(name + ": missing albedo, ORM or normal map")
+	if name.ends_with("/asteroid-collector"):
+		for suffix in ["head", "claw_l", "claw_r"]:
+			if not kinds.has("reach_collector_" + suffix):
+				_fail(name + ": missing " + suffix)
+		for letter in "abcdefghijklmnopqrstuvwx":
+			if not kinds.has("reach_collector_link_" + letter):
+				_fail(name + ": missing link " + letter)
+	elif not kinds.has("baked"):
+		_fail(name + ": missing working clip")
 
 
 func _same_parts(name: String, old_parts: Array, new_parts: Array, combine: bool) -> void:
@@ -498,9 +553,10 @@ func _edits_check() -> void:
 	# A remnant: every surface & row burnt (no sprite, no glow, darker), the model's sprite and motion off.
 	var bmd_mesh := ModelLibrary.mesh_for("burner-mining-drill@builtin:placeholders")
 	var bmd_ok := bmd_mesh != null and bmd_mesh.get_surface_count() > 0
+	var burnt_value := 1.0 if ModelLibrary._soots() else 0.45  # (with soot, how dark a wreck is lies in its vertices)
 	for s in (bmd_mesh.get_surface_count() if bmd_mesh != null else 0):
 		var sb := ModelLibrary._burnt(bmd_mesh.surface_get_material(s)) as ShaderMaterial
-		bmd_ok = bmd_ok and sb != null and is_equal_approx(float(sb.get_shader_parameter("value")), 0.45) \
+		bmd_ok = bmd_ok and sb != null and is_equal_approx(float(sb.get_shader_parameter("value")), burnt_value) \
 			and float(sb.get_shader_parameter("emission_energy")) == 0.0 \
 			and sb.get_shader_parameter("activity_glow") == false \
 			and sb.get_shader_parameter("animated") == false
@@ -511,12 +567,12 @@ func _edits_check() -> void:
 	for r in MaterialRows.rows(burnt).size():
 		var flags := int((_row(burnt, r)[1] as Vector4).w)
 		var tone: Vector4 = _row(burnt, r)[4]
-		all_burnt = all_burnt and (flags & MaterialRows.FLAG_GLOW) == 0 and is_equal_approx(tone.w, 0.45)
+		all_burnt = all_burnt and (flags & MaterialRows.FLAG_GLOW) == 0 and is_equal_approx(tone.w, burnt_value)
 	if not all_burnt or burnt.get_shader_parameter("activity_glow") != false or burnt.get_shader_parameter("animated") != false:
 		_fail("the multi-row remnant isn't burnt in every row (%d rows)" % MaterialRows.rows(burnt).size())
 	var tower := ModelLibrary.mesh_for("heating-tower")
 	var tower_burnt := ModelLibrary._burnt(tower.surface_get_material(0)) as ShaderMaterial
-	if not is_equal_approx(float(tower_burnt.get_shader_parameter("value")), 0.45) \
+	if not is_equal_approx(float(tower_burnt.get_shader_parameter("value")), burnt_value) \
 			or float(tower_burnt.get_shader_parameter("emission_energy")) != 0.0 \
 			or tower_burnt.get_shader_parameter("activity_glow") != false \
 			or tower_burnt.get_shader_parameter("animated") != false:
@@ -693,6 +749,7 @@ class _AnimRec:
 	extends RefCounted
 	var chunk := Vector2i.ZERO
 	var key := 999
+	var unit := 999
 
 
 ## All three assembling machines resolve to rebuilt Foundry Placeholders PBR models, expose baked parts with valid
@@ -723,6 +780,12 @@ func _assembling_machines_anim_check() -> void:
 		if mesh == null:
 			_fail("%s: mesh_for returned null" % name)
 			continue
+		# The taller side walls must not lift the motor or the status lamp.
+		if name in ["assembling-machine-2", "assembling-machine-3"]:
+			var bounds := mesh.get_aabb()
+			var top := 1.460538 if name == "assembling-machine-2" else 1.60
+			if absf(bounds.position.y) > 0.001 or absf(bounds.end.y - top) > 0.001:
+				_fail("%s: expected grounded casing and original machinery height, got %s" % [name, bounds])
 		var has_glow := false
 		var has_pbr := false
 		for i in mesh.get_surface_count():

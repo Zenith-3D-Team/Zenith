@@ -54,6 +54,12 @@ const MoverShader := preload("res://shaders/factorio_material_mover.gdshader")
 const MoverAlphaShader := preload("res://shaders/factorio_material_mover_alpha.gdshader")
 const Wire := preload("res://scripts/util/wire.gd")
 const Switches := preload("res://scripts/switches.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
+const CorpseStumps := preload("res://scripts/world/corpse_stumps.gd")
+const CorpsePictures := preload("res://scripts/world/corpse_pictures.gd")
+const ToldRemains := preload("res://scripts/world/told_remains.gd")
+const MomentHold := preload("res://scripts/world/moment_hold.gd")
+const PuddleShader := preload("res://shaders/blood_puddle.gdshader")
 
 ## Tiles walked per loop of the run animation (Factorio's distance_per_frame x 16 frames).
 const LOOP_DISTANCE := {
@@ -133,6 +139,16 @@ const PUDDLE_VARIATIONS := 4
 const PUDDLE_TINT := Color(0.54, 0.09, 0.54, 1.0)
 const PUDDLE_SCALE := 0.5
 const PUDDLE_HEIGHT := 0.015
+## Seconds after its death that a creature's puddle is gone (ground_patch_fade_out_start 3000 ticks + duration 1200).
+const PUDDLE_SECONDS := 70.0
+## How near a corpse the bridge told of (told_remains.gd) one the client laid itself must lie to be the same (it falls
+## where it was drawn, a step behind the game).
+const SAME_CORPSE := 2.5
+## A death an add-on drew itself (a ragdoll) is the same corpse within this many tiles.
+const SAME_HANDLED := 6.0
+const MAX_HANDLED := 64  # kept for each CORPSE_CELL square
+## Seconds between two corpse models asked for ahead of the first death (_ask_ahead).
+const AHEAD_EVERY := 0.2
 
 
 class Creature:
@@ -185,6 +201,12 @@ class Layer:
 	var mv_settle := 0
 
 
+## One death the client drew, from its fall until its corpse is gone, for told_remains.gd to know it by.
+class Body:
+	var claimed := false  # it is one the bridge told of
+	var gone := false  # dropped before its time (MAX_CORPSES): the bridge's is laid instead
+
+
 class Corpse:
 	var model := ""
 	var xform := Transform3D.IDENTITY
@@ -193,6 +215,9 @@ class Corpse:
 	var puddle := -1  # its blood puddle's variation, or -1 for none
 	var size := 1.0
 	var cell := Vector2i.ZERO
+	var fell := -1.0  # _clock when it died, for its puddle's coming and going; -1: the puddle only lies there
+	var name := ""  # the creature's prototype, for the same one in the bridge's list
+	var body: Body  # null for one the bridge told of
 
 
 ## The corpses in one CORPSE_CELL square and what draws them.
@@ -219,6 +244,7 @@ class Dying:
 	var age := 0.0
 	var seconds := 1.0
 	var heap := false  # a spawner: it slumps and spreads instead of rolling over
+	var body := Body.new()
 	var corpse := ""  # the corpse model it falls into (its tier's name + "-corpse" or a variant)
 
 
@@ -232,12 +258,20 @@ var records: MoverRecords
 var _flushed_at := Vector3.INF
 
 var _creatures := {}  # unit -> Creature
+## `--corpses=old`: no stumps and no corpses from before (hello `cx`), puddles that stay as long as the corpse.
+static var old_corpses := Switches.value("--corpses") == "old"
+var _told := ToldRemains.new()  # what `crp` told of
+var _handled := {}  # CORPSE_CELL square -> [[name, place, _clock, Body], ...]: deaths an add-on drew (died hook), oldest first
+var _ahead: Array[String] = []  # corpse models to ask for before the first of their kind dies
+var _asked := {}  # creature names whose corpse models were put there
+var _ahead_wait := 0.0
 var _corpses: Array[Corpse] = []  # oldest first (MAX_CORPSES drops from the front)
 var _cells := {}  # Vector2i -> CorpseCell
 var _expiry_wait := 0.0
 var _dying: Array[Dying] = []
 var _attacks := {}  # unit -> [target Vector3, when it was last listed]
 var _looks := {}  # another player's character unit -> its armour's look (set_looks)
+var _mech_paint := {}  # unit -> linear player colour, from the same player list
 var _clock := 0.0
 ## An `en` has come: the mod says who attacks (it sends none while nobody does), so nothing is
 ## guessed from then on, whatever the quiet between fights. Kept from game to game (one bridge).
@@ -269,6 +303,7 @@ var mv_uploads := 0
 ## receives mutable Dictionary {unit, name, pos, yaw, vel, scale, phase, cause_pos, damage_type, dmg, src, handled}.
 ## If a listener sets info["handled"] = true, _collapse and the default corpse are skipped.
 var on_died_hook := Callable()
+var _bled := {}  # units whose death an add-on drew with blood of its own
 var _pending_death := {}  # unit -> [cause_pos: Variant, damage_type: String, dmg: int, src: String]
 var _anim_enabled := false
 var _overrides := {}  # unit -> Dictionary {pitch, roll, yaw_offset, offset, gait_mul, bite_mul, until}
@@ -289,6 +324,9 @@ func clear() -> void:
 	_creatures.clear()
 	_posed.clear()
 	_corpses.clear()
+	_told.clear()
+	_handled.clear()
+	_bled.clear()
 	for cell: CorpseCell in _cells.values():
 		_free_cell(cell)
 	_cells.clear()
@@ -305,7 +343,7 @@ func count() -> int:
 
 
 func corpse_count() -> int:
-	return _corpses.size() + _dying.size()
+	return _corpses.size() + _told.drawn + _dying.size()
 
 
 ## Draws prototype `name` until removed: walking from record `slot` on the GPU (movers.gd writes it;
@@ -319,6 +357,7 @@ func add(unit: int, name: String, node: Node3D, slot := -1) -> void:
 	c.node = node
 	c.last = node.position
 	c.phase = randf() * TAU
+	_ask_ahead(name)
 	c.slot = slot
 	c.at = node.position
 	_creatures[unit] = c
@@ -503,8 +542,9 @@ func _use_mover_mesh(layer: Layer) -> void:
 
 ## Other players' characters by unit -> the model of their armour's look (avatar.gd look_for),
 ## from `pl`; kept apart from the creatures, which may come before or after it.
-func set_looks(looks: Dictionary) -> void:
+func set_looks(looks: Dictionary, mech_paint: Dictionary = {}) -> void:
 	_looks = looks
+	_mech_paint = mech_paint
 
 
 ## The model unit is drawn with.
@@ -523,6 +563,8 @@ func handle_attacks(msg: Dictionary) -> void:
 	_en_seen = true
 	for i in range(0, l.size() - 2, 3):
 		var unit := int(l[i])
+		if attack_target(unit) == null and _creatures.has(unit):
+			SoundNotes.mover(unit, "wc", (_creatures[unit] as Creature).at, "Enemies")
 		_attacks[unit] = [Vector3(float(l[i + 1]) / 256.0, 0.0, float(l[i + 2]) / 256.0), _clock]
 		var c: Creature = _creatures.get(unit)
 		if c != null and c.walker != null:
@@ -705,9 +747,9 @@ func remove(unit: int, died := false, cause_pos: Variant = null, damage_type := 
 			"handled": false,
 		}
 		on_died_hook.call(info)
-		if bool(info.get("handled", false)):
+		if _taken_by_addon(info, c.name, xform.origin):
 			return
-	if died and _has_model(c.name + "-corpse"):
+	if died and _has_or_comes(c.name + "-corpse"):
 		var d := Dying.new()
 		d.name = c.name
 		d.xform = xform
@@ -722,7 +764,7 @@ func remove(unit: int, died := false, cause_pos: Variant = null, damage_type := 
 ## An enemy that isn't drawn here died (a worm, a spawner): its corpse, if it has a model. Gleba's
 ## spawners first slump into it with their own model over their corpse's dying time.
 func died_at(name: String, at: Vector3, cause_pos: Variant = null, damage_type := "", unit := 0, dmg := 0, src := "") -> void:
-	if CreatureModels.walks(name) or not _has_model(name + "-corpse"):
+	if CreatureModels.walks(name) or not _has_or_comes(name + "-corpse"):
 		return
 	if on_died_hook.is_valid():
 		var info := {
@@ -740,7 +782,7 @@ func died_at(name: String, at: Vector3, cause_pos: Variant = null, damage_type :
 			"handled": false,
 		}
 		on_died_hook.call(info)
-		if bool(info.get("handled", false)):
+		if _taken_by_addon(info, name, at):
 			return
 	if DYING_SECONDS.has(name) and _has_model(name):
 		var d := Dying.new()
@@ -751,6 +793,7 @@ func died_at(name: String, at: Vector3, cause_pos: Variant = null, damage_type :
 		_dying.append(d)
 		return
 	_add_corpse(name + "-corpse", Transform3D(Basis.IDENTITY, at))
+	_corpses[-1].name = name
 
 
 ## A spider-unit (Gleba strafer or stomper) died: fires `on_died_hook` with its live leg
@@ -787,6 +830,7 @@ func died_spider(unit: int, proto_name: String, pos: Vector3, yaw: float, vel: V
 			"handled": false,
 		}
 		on_died_hook.call(info)
+		_taken_by_addon(info, proto_name, pos)
 
 
 func _add_corpse(model: String, xform: Transform3D, puddle := -1, size := 1.0, life := CORPSE_SECONDS) -> void:
@@ -797,8 +841,19 @@ func _add_corpse(model: String, xform: Transform3D, puddle := -1, size := 1.0, l
 	corpse.puddle = puddle
 	corpse.size = size
 	corpse.born = _clock
-	corpse.cell = Vector2i(floori(xform.origin.x / CORPSE_CELL), floori(xform.origin.z / CORPSE_CELL))
+	corpse.body = Body.new()
 	_corpses.append(corpse)
+	_lay(corpse)
+	if _corpses.size() > MAX_CORPSES:
+		var oldest: Corpse = _corpses.pop_front()
+		oldest.body.gone = true
+		_drop_corpse(oldest)
+
+
+## Puts a corpse into its square, to be drawn.
+func _lay(corpse: Corpse) -> void:
+	var at := corpse.xform.origin
+	corpse.cell = _corpse_square(at)
 	var cell: CorpseCell = _cells.get(corpse.cell)
 	if cell == null:
 		cell = CorpseCell.new()
@@ -808,8 +863,6 @@ func _add_corpse(model: String, xform: Transform3D, puddle := -1, size := 1.0, l
 		cell.pending.append(corpse)
 	else:
 		cell.dirty = true
-	if _corpses.size() > MAX_CORPSES:
-		_drop_corpse(_corpses.pop_front())
 
 
 func _drop_corpse(corpse: Corpse) -> void:
@@ -817,6 +870,160 @@ func _drop_corpse(corpse: Corpse) -> void:
 	if cell != null:
 		cell.corpses.erase(corpse)
 		cell.dirty = true
+
+
+## The corpse models of a creature kind seen for the first time are asked for ahead, one every AHEAD_EVERY seconds: loaded
+## at the first death, they came seconds after it.
+func _ask_ahead(name: String) -> void:
+	if _asked.has(name):
+		return
+	_asked[name] = true
+	if not (name.contains("biter") or name.contains("spitter") or name.contains("wriggler")):
+		return
+	for variant in 4:
+		_ahead.append(_corpse_variant(name, variant))
+
+
+static func _corpse_variant(name: String, variant: int) -> String:
+	return name + "-corpse" + ("" if variant == 0 else "-%d" % variant)
+
+
+## What an add-on said of a death (api.creatures.died): whether it draws the body, noted, and whether the blood too.
+func _taken_by_addon(info: Dictionary, name: String, at: Vector3) -> bool:
+	var body := bool(info.get("handled", false))
+	if bool(info.get("blood", body)):
+		if _bled.size() > 1024:
+			_bled.clear()  # (deaths fx.gd never heard of)
+		_bled[int(info.get("unit", 0))] = true
+	if body:
+		_note_handled(name, at)
+	return body
+
+
+## Whether an add-on drew the blood of `unit`'s death; asked once a death (fx.gd).
+func bled(unit: int) -> bool:
+	return _bled.erase(unit)
+
+
+func _note_handled(name: String, at: Vector3) -> void:
+	var square := _corpse_square(at)
+	var list: Array = _handled.get_or_add(square, [])
+	list.append([name, at, _clock, Body.new()])
+	while list.size() > MAX_HANDLED or _clock - float(list[0][2]) > CORPSE_SECONDS:
+		list.pop_front()
+
+
+static func _corpse_square(at: Vector3) -> Vector2i:
+	return Vector2i(floori(at.x / CORPSE_CELL), floori(at.z / CORPSE_CELL))
+
+
+## `crp`: what lies in a chunk, stumps and dead enemies ([corpse prototype, what died, x, y, direction, variation, ...]),
+## in place of what the last one told.
+func handle_remains(msg: Dictionary, protos) -> void:
+	if old_corpses or protos == null:
+		return
+	_told.host = self
+	_told.world = get_parent().get(&"world") if get_parent() != null else null
+	_told.handle(msg, protos, target.position if target != null else Vector3.ZERO)
+
+
+## One told corpse as it is laid, or null when nothing is drawn for its kind.
+func _remains_of(proto: String, of: String, of_type: String, at: Vector3, dir: int) -> Corpse:
+	var corpse := Corpse.new()
+	corpse.name = of
+	corpse.born = _clock
+	corpse.life = ToldRemains.FOR_GOOD
+	corpse.size = _scale_of(of)
+	if of_type == "tree" or of_type == "plant":
+		corpse.model = CorpseStumps.PREFIX + proto
+		# (Its plain material isn't lifted over an add-on's hills in the shader, as the creatures' are.)
+		at.y += GroundHeight.at(at.x, at.z)
+		corpse.xform = Transform3D(Basis(Vector3.UP, float(posmod(hash(Vector2i(roundi(at.x * 8.0), roundi(at.z * 8.0))), 360)) / 360.0 * TAU), at)
+		return corpse
+	if CreatureModels.walks(of):
+		corpse.model = _corpse_variant(of, posmod(dir, 4))
+		corpse.xform = Transform3D(Basis(Vector3.UP, Wire.direction_yaw(dir)), at)
+	else:
+		corpse.model = of + "-corpse"
+		corpse.xform = Transform3D(Basis.IDENTITY, at)
+	if of.contains("wriggler"):
+		corpse.life = WRIGGLER_CORPSE_SECONDS
+	return corpse if _has_or_comes(of + "-corpse") else null
+
+
+## What a creature is drawn as, to tell its corpse by: several can leave the same one (a premature wriggler the grown
+## one's), and the bridge names only the first of them.
+static func _kind(name: String) -> String:
+	return str(CreatureModels.ALIASES.get(name, name))
+
+
+## (For told_remains.gd) Takes away the corpse the client laid itself, or lets fall, that `body` is of; none for one an
+## add-on drew.
+func _drop_own(body: Body) -> void:
+	for i in _corpses.size():
+		if _corpses[i].body == body:
+			_drop_corpse(_corpses[i])
+			_corpses.remove_at(i)
+			return
+	for i in _dying.size():
+		if _dying[i].body == body:
+			_dying.remove_at(i)
+			return
+
+
+## (For told_remains.gd: this script's own classes aren't to be had from there.)
+func _new_body() -> Body:
+	return Body.new()
+
+
+## The Body of the nearest corpse of that kind the client laid itself there, lets fall there now, or an add-on drew,
+## that no other told one is; null without. Only the squares round the place are looked at.
+func _own_body(name: String, at: Vector3) -> Body:
+	var kind := _kind(name)
+	var best: Body = null
+	var near := SAME_CORPSE * SAME_CORPSE
+	for square in _squares_round(at, SAME_CORPSE):
+		var cell: CorpseCell = _cells.get(square)
+		if cell == null:
+			continue
+		for other in cell.corpses:
+			if _kind(other.name) != kind or other.body == null or other.body.claimed:
+				continue
+			var d := _flat_distance(other.xform.origin, at)
+			if d < near:
+				best = other.body
+				near = d
+	for d in _dying:
+		if _kind(d.name) == kind and not d.body.claimed and _flat_distance(d.xform.origin, at) < near:
+			best = d.body
+			near = _flat_distance(d.xform.origin, at)
+	if best != null or _handled.is_empty():
+		return best
+	near = SAME_HANDLED * SAME_HANDLED
+	for square in _squares_round(at, SAME_HANDLED):
+		for entry: Array in _handled.get(square, []):
+			var body: Body = entry[3]
+			if _kind(str(entry[0])) != kind or body.claimed or _clock - float(entry[2]) > CORPSE_SECONDS:
+				continue
+			var away := _flat_distance(entry[1], at)
+			if away < near:
+				best = body
+				near = away
+	return best
+
+
+static func _flat_distance(a: Vector3, b: Vector3) -> float:
+	return (a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)
+
+
+static func _squares_round(at: Vector3, r: float) -> Array[Vector2i]:
+	var out: Array[Vector2i] = []
+	var low := _corpse_square(at - Vector3(r, 0.0, r))
+	var high := _corpse_square(at + Vector3(r, 0.0, r))
+	for y in range(low.y, high.y + 1):
+		for x in range(low.x, high.x + 1):
+			out.append(Vector2i(x, y))
+	return out
 
 
 ## The last frame's _process time, microseconds, its parts (posed: attacking and other creatures
@@ -854,7 +1061,9 @@ func prewarm() -> void:
 
 func _process(delta: float) -> void:
 	var t0 := Time.get_ticks_usec()
-	_clock += delta
+	# (The Esc menu's pause, a screenshot: nobody moves, falls or sinks; models and what lies there still come in.)
+	var step := 0.0 if MomentHold.on else delta
+	_clock += step
 	if _model_gen != ModelLibrary.generation:
 		_refresh_models()
 	if _warm == 1 and target != null and not _poll_puddles() and ModelLibrary.ready(WARM_MODEL):
@@ -864,6 +1073,11 @@ func _process(delta: float) -> void:
 		_add_corpse(WARM_MODEL, Transform3D(Basis.IDENTITY, Vector3(target.position.x, -8.0, target.position.z)), 0)
 		_corpses[-1].born = _clock - CORPSE_SECONDS - CORPSE_SINK + 4.0
 		_corpses.push_front(_corpses.pop_back())  # the oldest: the first to go
+	if not _ahead.is_empty():
+		_ahead_wait -= delta
+		if _ahead_wait <= 0.0:
+			_ahead_wait = AHEAD_EVERY
+			_has_model(_ahead.pop_front())
 	if target == null and get_parent() != null and get_parent().get_parent() != null:
 		target = get_parent().get_parent().get_node_or_null("Avatar")
 	var focus: Vector3 = target.position if target != null else Vector3.ZERO
@@ -873,17 +1087,19 @@ func _process(delta: float) -> void:
 	var walking: Array[Creature] = []
 	var t1 := Time.get_ticks_usec()
 	for c: Creature in _posed.values():
+		if not c.node.visible:
+			continue
 		if c.attacking:
 			attacking += 1
 		if not c.drawn.is_empty() and c.drawn_model != "":
 			var away := Vector2(c.drawn_at.x - focus.x, c.drawn_at.z - focus.z).length_squared()
 			var every := 3 if away > FAR_EVERY * FAR_EVERY else (2 if away > NEAR_EVERY * NEAR_EVERY else 1)
 			if every > 1 and (frame + c.unit) % every != 0:
-				c.skipped += delta
+				c.skipped += step
 				_push_drawn(c)
 				continue
 		_stepping = c
-		if _step(c, delta + c.skipped, focus, reported):
+		if _step(c, step + c.skipped, focus, reported):
 			walking.append(c)
 		_stepping = null
 		c.skipped = 0.0
@@ -891,11 +1107,11 @@ func _process(delta: float) -> void:
 		c.drawn = PackedFloat32Array()
 		_walk(c)
 	if not reported:
-		_guess_attacks(delta, focus)
+		_guess_attacks(step, focus)
 	var t2 := Time.get_ticks_usec()
 	for i in range(_dying.size() - 1, -1, -1):
 		var d := _dying[i]
-		d.age += delta
+		d.age += step
 		if d.age >= d.seconds:
 			_dying.remove_at(i)
 			# A wriggler's corpse has a puddle of its own in Factorio (not drawn here), not Nauvis's blood.
@@ -903,10 +1119,18 @@ func _process(delta: float) -> void:
 			var puddle := randi() % PUDDLE_VARIATIONS if CreatureModels.walks(d.name) and not wriggler else -1
 			_add_corpse(d.corpse if d.corpse != "" else d.name + "-corpse", d.xform, puddle, _scale_of(d.name),
 				WRIGGLER_CORPSE_SECONDS if wriggler else CORPSE_SECONDS)
+			var laid := _corpses[-1]
+			laid.name = d.name
+			laid.body = d.body
+			if not old_corpses:
+				laid.fell = laid.born - d.seconds
 			continue
 		_push(d.name, _collapse(d), d.phase, 0.0, _pose_code(d.corpse, _fall_amount(d)))
 	var t3 := Time.get_ticks_usec()
-	_age_corpses(delta)
+	_told.tick(delta, focus)
+	_age_corpses(step)
+	for mesh in _puddle_meshes:
+		(mesh.material as ShaderMaterial).set_shader_parameter("clock", _clock)
 	if not _attacks.is_empty() and Engine.get_process_frames() % 60 == 0:
 		for unit in _attacks.keys():
 			if _clock - float(_attacks[unit][1]) > ATTACK_HOLD:
@@ -936,6 +1160,13 @@ func _age_corpses(delta: float) -> void:
 		for corpse in gone:
 			_corpses.erase(corpse)
 			_drop_corpse(corpse)
+		_told.age(_clock, CORPSE_SINK)
+		for corpse in _corpses:
+			if corpse.puddle >= 0 and corpse.fell >= 0.0 and _clock - corpse.fell > PUDDLE_SECONDS:
+				corpse.puddle = -1  # dried up
+				var cell: CorpseCell = _cells.get(corpse.cell)
+				if cell != null:
+					cell.dirty = true
 		for cell: CorpseCell in _cells.values():
 			cell.sinking = cell.corpses.any(func(c: Corpse) -> bool: return _clock - c.born > c.life)
 			for mmi: MultiMeshInstance3D in cell.layers.values():
@@ -951,6 +1182,13 @@ func _age_corpses(delta: float) -> void:
 			_cells.erase(key)
 			continue
 		_build_cell(cell, key)
+
+
+## A puddle's instance: its transform, then when its corpse fell and whether it fades (blood_puddle.gdshader).
+func _append_puddle(b: PackedFloat32Array, corpse: Corpse, k: float) -> void:
+	var at := corpse.xform.origin
+	b.append_array([k, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, _puddle_lift(at), 0.0, 0.0, k, at.z,
+		corpse.fell, 1.0 if corpse.fell >= 0.0 else 0.0, 0.0, 0.0])
 
 
 ## Adds a cell's new corpses to what its MultiMeshes hold (as _build_cell would lay them), or
@@ -970,17 +1208,14 @@ func _append_cell(cell: CorpseCell) -> void:
 			_append_instance(cell.buffers[corpse.model], corpse.xform, 0.0, 0.0)
 			touched[corpse.model] = true
 		if corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size():
-			var at := corpse.xform.origin
-			var k := corpse.size
-			var lift := _puddle_lift(at)
-			cell.puddle_buffers[corpse.puddle].append_array([k, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, lift, 0.0, 0.0, k, at.z])
+			_append_puddle(cell.puddle_buffers[corpse.puddle], corpse, corpse.size)
 			puddled = true
 	cell.pending.clear()
 	for model in touched:
 		_fill((cell.layers[model] as MultiMeshInstance3D).multimesh, cell.buffers[model], 16)
 	if puddled:
 		for v in cell.puddles.size():
-			_fill(cell.puddles[v].multimesh, cell.puddle_buffers[v], 12)
+			_fill(cell.puddles[v].multimesh, cell.puddle_buffers[v], 16)
 
 
 ## How high a corpse's puddle lies: a step apart by place, so overlapping puddles don't flicker
@@ -998,6 +1233,14 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 	var puddles: Array[PackedFloat32Array] = []
 	puddles.resize(PUDDLE_VARIATIONS)
 	var waiting := false
+	for corpse: Corpse in cell.corpses:
+		# A fall whose own model turned out not to be there lies as the family's first.
+		if corpse.model.contains("-corpse-") and not _has_model(corpse.model) and _missing.has(corpse.model):
+			corpse.model = corpse.model.get_slice("-corpse-", 0) + "-corpse"
+		if corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size():
+			var dry := clampf((_clock - corpse.born - corpse.life) / CORPSE_SINK, 0.0, 1.0)
+			if dry < 1.0 and (corpse.model == "" or _has_model(corpse.model)):
+				_append_puddle(puddles[corpse.puddle], corpse, corpse.size * (1.0 - dry))
 	var nat := MoverRecords.native()
 	if nat != null:
 		var model_names: Array[String] = []
@@ -1024,24 +1267,20 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 					model_to_idx[corpse.model] = mi
 				else:
 					mi = int(mv)
-			var pi := corpse.puddle if (corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size()) else -1
 			xf_arr.append(corpse.xform)
 			born_arr.push_back(corpse.born)
 			life_arr.push_back(corpse.life)
 			midx_arr.push_back(mi)
-			pidx_arr.push_back(pi)
+			pidx_arr.push_back(-1)  # (the puddles are worked out above: they carry their time)
 			size_arr.push_back(corpse.size)
-			lift_arr.push_back(_puddle_lift(corpse.xform.origin) if pi >= 0 else 0.0)
+			lift_arr.push_back(0.0)
 		if not xf_arr.is_empty():
 			var packed: Array = nat.creature_pack_corpses_and_puddles(xf_arr, born_arr, life_arr, midx_arr, pidx_arr, size_arr, lift_arr, model_names.size(), PUDDLE_VARIATIONS, _clock, CORPSE_SINK)
 			var mbufs: Array = packed[0]
-			var pbufs: Array = packed[1]
 			for mi in model_names.size():
 				var mb: PackedFloat32Array = mbufs[mi]
 				if not mb.is_empty():
 					by_model[model_names[mi]] = mb
-			for pv in PUDDLE_VARIATIONS:
-				puddles[pv] = pbufs[pv]
 	else:
 		for corpse: Corpse in cell.corpses:
 			var has_mesh := corpse.model != ""
@@ -1056,11 +1295,6 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 				if not by_model.has(corpse.model):
 					by_model[corpse.model] = PackedFloat32Array()
 				_append_instance(by_model[corpse.model], xf, 0.0, 0.0)
-			if corpse.puddle >= 0 and corpse.puddle < _puddle_meshes.size() and sink < 1.0:
-				var at := corpse.xform.origin
-				var k := corpse.size * (1.0 - sink)
-				var lift := _puddle_lift(at)
-				puddles[corpse.puddle].append_array([k, 0.0, 0.0, at.x, 0.0, 1.0, 0.0, lift, 0.0, 0.0, k, at.z])
 	cell.dirty = waiting  # a model still being made on a worker thread: built again next frame
 	var bounds := AABB(Vector3(key.x * CORPSE_CELL - 4.0, -1.0, key.y * CORPSE_CELL - 4.0), Vector3(CORPSE_CELL + 8.0, 6.0, CORPSE_CELL + 8.0))
 	for model in cell.layers:
@@ -1079,6 +1313,7 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 		for mesh in _puddle_meshes:
 			var mm := MultiMesh.new()
 			mm.transform_format = MultiMesh.TRANSFORM_3D
+			mm.use_custom_data = true
 			mm.mesh = mesh
 			var mmi := MultiMeshInstance3D.new()
 			mmi.multimesh = mm
@@ -1089,7 +1324,7 @@ func _build_cell(cell: CorpseCell, key: Vector2i) -> void:
 			add_child(mmi)
 			cell.puddles.append(mmi)
 	for v in cell.puddles.size():
-		_fill(cell.puddles[v].multimesh, puddles[v], 12)
+		_fill(cell.puddles[v].multimesh, puddles[v], 16)
 	cell.buffers = by_model
 	cell.puddle_buffers = puddles
 	cell.built = not cell.dirty
@@ -1183,7 +1418,14 @@ func _step(c: Creature, delta: float, focus: Vector3, reported: bool) -> bool:
 		xf.origin.y += absf(sin(c.phase)) * 0.025 * gait * _scale_of(c.name)
 		if not ov.is_empty():
 			xf = _apply_override(xf, ov)
-		_push(look_of(c.unit), xf, c.phase, maxf(gait, 0.15), 1.0, wound)
+		var model := look_of(c.unit)
+		if model == CreatureModels.MECH_MODEL and _mech_paint.has(c.unit):
+			# Pose rigs have no gait/wound inputs. Use those channels for paint,
+			# keeping B negative so it cannot be mistaken for a GPU mover slot.
+			var paint: Color = _mech_paint[c.unit]
+			_push(model, xf, paint.r, paint.g, 1.0, -1.0 - paint.b)
+		else:
+			_push(model, xf, c.phase, maxf(gait, 0.15), 1.0, wound)
 		return false
 	if not c.attacking:
 		c.attacking = true
@@ -1293,11 +1535,12 @@ func _poll_puddles() -> bool:
 		# The textures themselves are made here: made on the worker, with the renderer on its
 		# own thread, the next frame stalled for 600 ms.
 		var texture := ImageTexture.create_from_image(image)
-		var material := StandardMaterial3D.new()
-		material.albedo_texture = texture
-		material.albedo_color = PUDDLE_TINT
-		material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-		material.roughness = 0.35  # still wet
+		var material := ShaderMaterial.new()
+		material.shader = PuddleShader
+		material.render_priority = -1  # on the ground, under all smoke, as the scorch marks
+		material.set_shader_parameter("sheet", texture)
+		material.set_shader_parameter("tint", PUDDLE_TINT)
+		material.set_shader_parameter("clock", _clock)
 		var plane := PlaneMesh.new()
 		plane.size = Vector2(texture.get_width(), texture.get_height()) * PUDDLE_SCALE / 32.0
 		plane.material = material
@@ -1321,6 +1564,8 @@ static func _load_puddles(data_dir: String, out: Array) -> void:
 
 
 func _exit_tree() -> void:
+	_told.clear()
+	CorpsePictures.finish()
 	if _puddle_task >= 0:
 		JobPool.task_finish(_puddle_task, "tex")
 		_puddle_task = -2
@@ -1388,8 +1633,8 @@ func _pick_corpse(d: Dying) -> void:
 	var yaw := d.xform.basis.get_euler().y
 	var dir := posmod(roundi(-yaw / TAU * 16.0), 16)
 	var variant := dir % 4
-	var model := d.name + "-corpse" + ("" if variant == 0 else "-%d" % variant)
-	if not _has_model(model):
+	var model := _corpse_variant(d.name, variant)
+	if not _has_or_comes(model):
 		model = d.name + "-corpse"
 	d.corpse = model
 	var origin := d.xform.origin
@@ -1487,17 +1732,22 @@ func _scale_of(name: String) -> float:
 	return 1.0
 
 
+## Whether a model is there or still being loaded: only one that doesn't exist is given up (a kind's first dead was).
+func _has_or_comes(model: String) -> bool:
+	return _has_model(model) or not _missing.has(model)
+
+
 func _has_model(model: String) -> bool:
 	if _missing.has(model):
 		return false
-	if _layers.has(model):
+	if _layers.has(model) or CorpseStumps.is_stump(model):
 		return true
 	if not ModelLibrary.ready(model):
 		return false  # being made on a worker thread: drawn once it is
 	if ModelLibrary.mesh_for(model) == null:
 		_missing[model] = true
 		return false
-	return true
+	return not (CorpsePictures.wanted(model) and CorpsePictures.coming())
 
 
 ## The layer of a model's live creatures in one LIVE_CELL square, made when first asked; null while
@@ -1579,6 +1829,18 @@ func _new_layer(model: String) -> MultiMeshInstance3D:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true
+	if CorpseStumps.is_stump(model):
+		mm.mesh = CorpseStumps.mesh(model)
+		mmi.multimesh = mm
+		add_child(mmi)
+		return mmi
+	var picture := CorpsePictures.mesh(model) if CorpsePictures.wanted(model) else null
+	if picture != null:
+		mm.mesh = picture
+		mmi.multimesh = mm
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(mmi)
+		return mmi
 	var mesh: Mesh = _mover_meshes.get(model)
 	if mesh == null:
 		mesh = ModelLibrary.mesh_for(model)
@@ -1637,6 +1899,15 @@ func _refresh_models() -> void:
 			for cell: CorpseCell in _cells.values():
 				if cell.layers.has(model):
 					(cell.layers[model] as MultiMeshInstance3D).multimesh.mesh = cmesh
+	# A corpse that is a picture with one pack and a model with another: its squares are laid again.
+	for cell: CorpseCell in _cells.values():
+		for model: String in CorpsePictures.SCALES:
+			var mmi: MultiMeshInstance3D = cell.layers.get(model)
+			var picture := CorpsePictures.mesh(model)
+			if mmi != null and picture != null and (mmi.multimesh.mesh == picture) != CorpsePictures.wanted(model):
+				mmi.queue_free()
+				cell.layers.erase(model)
+				cell.dirty = true
 	# Update stored GPU coefficients once on a pack change, including walkers
 	# temporarily posed here. No actor scan on ordinary model loads.
 	if not changed_strides.is_empty():

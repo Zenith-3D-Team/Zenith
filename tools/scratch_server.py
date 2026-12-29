@@ -230,6 +230,13 @@ class ScratchServer:
             timeout=timeout,
         )
 
+    def all_ground(self, on: bool = True) -> str:
+        """Ground nobody explored is sent too (`/f3d-perf chart_gate off`), for scenes built far from the character; on=False: the bridge's own
+        way again. Not the `launch` form: a Zenith that joins puts that back. Returns how the switch stands, for the tool's output."""
+        said = self.rcon("/f3d-perf chart_gate " + ("off" if on else "on"), timeout=10.0)
+        found = re.search(r"\bchart_gate (on|off)\b", said)
+        return "chart_gate " + found.group(1) if found else "chart_gate: not known to this bridge"
+
     def stop(self, timeout: float = 10.0) -> None:
         """Gracefully shut down via RCON /quit, falling back to terminate/kill."""
         proc = self.proc

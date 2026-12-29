@@ -89,6 +89,7 @@ func check(cond: bool, what: String) -> void:
 
 func _initialize() -> void:
 	print("--- Running inserter_rest_look_test ---")
+	Arms.detail_override = 0  # Full geometry detail, whatever this PC's settings say
 	Arms.native_pose = false
 	Arms.native_loop = false
 	Arms.native_ingest = false

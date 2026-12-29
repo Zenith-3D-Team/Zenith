@@ -195,8 +195,8 @@ func cancel() -> void:
 	_cancelled = true
 	_end_child()
 	if launcher != null:
-		if launcher._helper_pid > 0 and OS.is_process_running(launcher._helper_pid):
-			OS.kill(launcher._helper_pid)
+		if launcher._helper_pid > 0 and launcher.Programs.running(launcher._helper_pid):
+			launcher.Programs.stop(launcher._helper_pid)
 		launcher.kill_now()
 
 

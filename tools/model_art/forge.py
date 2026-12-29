@@ -5,6 +5,7 @@ import json
 from math import cos, sin, sqrt, tau
 from pathlib import Path
 import struct
+import sys
 
 import finish
 
@@ -57,6 +58,21 @@ def rotate(v,rot):
     return (x*cos(c)-y*sin(c), y*cos(c)+x*sin(c), z)
 
 
+def geodesic_cap(phase):
+    """Subdivide an icosahedron once. Cut exactly along the equator."""
+    def vertex(i, row):
+        a = tau * (i + (0.5 if row < 0 else 0)) / 5 + phase
+        return mul((2*cos(a), 2*sin(a), row), 1/sqrt(5))
+
+    for i in range(5):
+        a, b, d = vertex(i, 1), vertex((i+1) % 5, 1), vertex(i, -1)
+        x, y = unit(add(a, Z)), unit(add(b, Z))
+        v, s, t = unit(add(a, b)), unit(add(a, d)), unit(add(b, d))
+        f = unit(add(a, vertex((i-1) % 5, -1)))
+        yield from ((Z, x, y), (x, a, v), (y, v, b), (x, v, y),
+                    (v, a, s), (v, t, b), (v, s, t), (a, f, s))
+
+
 def triangulate(points, normal):
     # Ear clipping for concave extrusions. Strictly convex faces take the fan path.
     def side(i,j,k):
@@ -99,7 +115,12 @@ class Part:
                 values = [dot(p,axis) for p in pts]
                 return [(c-min(values))/max(1e-10,max(values)-min(values)) for c in values]
             uv = list(zip(coords(u),coords(v)))
-        vertices,indices = self.groups[mat if mat in finish.GLOW else 'alloy']
+        # "paint/<swatch>": the same swatch, in the material a vehicle's colour is laid on (vehicle_paint.gd).
+        painted = mat.startswith('paint/')
+        if painted:
+            mat = mat[6:]
+        vertices,indices = self.groups['vehicle_paint' if painted else
+                                       mat if mat in finish.GLOW or mat in finish.BLEND else 'alloy']
         start = len(vertices)
         for i,p in enumerate(pts):
             vertices.append((godot(p),godot(normals[i] if normals else n),finish.uv(mat,*uv[i])))
@@ -207,15 +228,46 @@ class Part:
         self.face(mat,end)
 
 
+def _body_occlusion(vertices, indices):
+    """Bake the stationary casing only. Stowed links and moving tools must not leave shadows."""
+    import numpy as np
+    models = str(Path(__file__).resolve().parents[1] / "models")
+    if models not in sys.path:
+        sys.path.append(models)
+    from bake import bake
+
+    xyz, normals, _uv = zip(*vertices)
+    tris = np.asarray(indices).reshape(-1, 3)
+    points = np.asarray(xyz, dtype=float)[tris]
+    # Orbital casings can extend below deck. Put the virtual floor under the chute.
+    points[:, :, 1] -= min(0., points[:, :, 1].min())
+    ao, _, _, _ = bake(points, np.asarray(normals)[tris], up=1)
+    # Average shared quad corners and leave some fill for the ORM's own occlusion.
+    count = np.bincount(indices, minlength=len(vertices))
+    total = np.bincount(indices, weights=ao.ravel(), minlength=len(vertices))
+    shade = np.divide(total, count, out=np.ones_like(total), where=count > 0)
+    rgba = np.full((len(vertices), 4), 255, dtype=np.uint8)
+    rgba[:, 3] = np.rint(255 * (.22 + .78 * np.clip(shade, 0., 1.)))
+    return rgba.tobytes()
+
+
 class Model:
-    def __init__(self,name,seconds=2):
+    def __init__(self,name,seconds=2,*,bake_ao=False):
         self.name,self.seconds,self.parts = name,seconds,[]
+        self.linked = []
+        self.bake_ao = bake_ao
         self.body = self.part("body")
 
     def part(self,name,pivot=O,axis=Z,motion=None):
         p = Part(name,pivot,axis,motion)
         self.parts.append(p)
         return p
+
+    def link(self,name,*parts):
+        """Draw these moving parts as one skinned mesh `name`, a bone each: the client draws a machine's skinned mesh as
+        one moving part (model_library.gd), so small movers cost no draw of their own."""
+        self.linked.append((name,[p for p in self.parts if p.name in parts]))
+        assert len(self.linked[-1][1]) == len(parts), parts
 
     def save(self,path):
         # Compact used swatches to a 512-square page without resampling any texels.
@@ -226,8 +278,12 @@ class Model:
         times = None
         if any(p.motion for p in self.parts):
             times = glb.array([(i*self.seconds/frames,) for i in range(frames+1)])
+        together = [p for _,group in self.linked for p in group]
         for p in self.parts:
-            glb.part(p,times,frames)
+            if p not in together:
+                glb.part(p,times,frames, self.bake_ao and p is self.body)
+        for name,group in self.linked:
+            glb.link(name,group,times,frames)
         glb.save(Path(path))
 
 
@@ -272,6 +328,9 @@ class GLB:
                    occlusionTexture=dict(index=1))
         if key in finish.GLOW:
             mat['emissiveFactor'] = finish.GLOW[key]
+        if key in finish.BLEND:
+            mat['alphaMode'] = 'BLEND'
+            mat['pbrMetallicRoughness']['baseColorFactor'] = [1, 1, 1, finish.BLEND[key]]
         materials.append(mat)
         return len(materials)-1
 
@@ -280,18 +339,32 @@ class GLB:
         idx = self.swatches[int(u)+finish.GRID*int(v)]
         return ((idx%4+u-int(u))/4,(idx//4+v-int(v))/4)
 
-    def part(self,p,times,frames):
+    def part(self,p,times,frames,bake_ao=False):
         idx = len(self.doc['nodes'])
+        at = len(self.doc['meshes'])
         mesh = dict(name=p.name,primitives=[])
         for key,(vertices,indices) in p.groups.items():
             xyz,norm,uv = zip(*vertices)
             attrs = dict(POSITION=self.array(xyz),NORMAL=self.array(norm),TEXCOORD_0=self.array([self.compact_uv(pair) for pair in uv]))
+            if bake_ao and key in ("alloy", "vehicle_paint"):
+                # Like tools/models/bake_glb.py, identify authored AO with neutral UV2.
+                # Normalized integer attributes cost eight bytes per vertex together.
+                for name, kind, data in (
+                    ('COLOR_0', 'VEC4', _body_occlusion(vertices, indices)),
+                    ('TEXCOORD_1', 'VEC2', struct.pack('<HH', 0, 32768) * len(vertices)),
+                ):
+                    attrs[name] = len(self.doc['accessors'])
+                    self.doc['accessors'].append(dict(bufferView=self.buffer(data), normalized=True,
+                        componentType=5121 if kind == 'VEC4' else 5123, type=kind, count=len(vertices)))
             mesh['primitives'].append(dict(attributes=attrs,indices=self.array([(i,) for i in indices],True),
                                            material=self.material(key)))
         self.doc['meshes'].append(mesh)
-        node = dict(name=p.name,mesh=idx,translation=godot(p.pivot))
+        node = dict(name=p.name,mesh=at,translation=godot(p.pivot))
         self.doc['nodes'].append(node)
         self.doc['scenes'][0]['nodes'].append(idx)
+        self.move(p,node,idx,times,frames)
+
+    def move(self,p,node,idx,times,frames):
         if not p.motion:
             return
         samples = [p.motion(i/frames) for i in range(frames+1)]
@@ -303,6 +376,48 @@ class GLB:
                 continue
             self.clip['channels'].append(dict(sampler=len(self.clip['samplers']),target=dict(node=idx,path=channel)))
             self.clip['samplers'].append(dict(input=times,output=self.array(values),interpolation='LINEAR'))
+
+    def link(self,name,group,times,frames):
+        """One mesh over a joint per part, bound as the parts stand in the clip's first frame (what a still machine shows)."""
+        self.doc.setdefault('skins',[])
+        joints,merged,binds = [],{},[]
+        for j,p in enumerate(group):
+            idx = len(self.doc['nodes'])
+            node = dict(name=p.name,translation=godot(p.pivot))
+            self.doc['nodes'].append(node)
+            self.doc['scenes'][0]['nodes'].append(idx)
+            self.move(p,node,idx,times,frames)
+            joints.append(idx)
+            move,angle = p.motion(0)
+            at,axis = godot(add(p.pivot,move)),godot(p.axis)
+
+            def turned(v,a):  # (Rodrigues)
+                return add(add(mul(v,cos(a)),mul(cross(axis,v),sin(a))),mul(axis,dot(axis,v)*(1-cos(a))))
+
+            # The inverse of where the joint stands, column by column as glTF has matrices.
+            back = [turned(e,-angle) for e in ((1,0,0),(0,1,0),(0,0,1))]
+            binds.append(struct.pack('<16f',*back[0],0,*back[1],0,*back[2],0,*mul(turned(at,-angle),-1),1))
+            for key,(vertices,indices) in p.groups.items():
+                into,order,bones = merged.setdefault(key,([],[],[]))
+                order.extend(len(into)+i for i in indices)
+                into.extend((add(turned(xyz,angle),at),turned(n,angle),uv) for xyz,n,uv in vertices)
+                bones.extend([j]*len(vertices))
+        mesh = dict(name=name,primitives=[])
+        for key,(vertices,indices,bones) in merged.items():
+            xyz,norm,uv = zip(*vertices)
+            attrs = dict(POSITION=self.array(xyz),NORMAL=self.array(norm),TEXCOORD_0=self.array([self.compact_uv(pair) for pair in uv]))
+            for attr,kind,raw in (('JOINTS_0',5121,b''.join(bytes((j,0,0,0)) for j in bones)),
+                                  ('WEIGHTS_0',5126,struct.pack('<4f',1,0,0,0)*len(bones))):
+                attrs[attr] = len(self.doc['accessors'])
+                self.doc['accessors'].append(dict(bufferView=self.buffer(raw),componentType=kind,type='VEC4',count=len(bones)))
+            mesh['primitives'].append(dict(attributes=attrs,indices=self.array([(i,) for i in indices],True),
+                                           material=self.material(key)))
+        self.doc['accessors'].append(dict(bufferView=self.buffer(b''.join(binds)),componentType=5126,type='MAT4',count=len(group)))
+        self.doc['skins'].append(dict(name=name,joints=joints,inverseBindMatrices=len(self.doc['accessors'])-1))
+        idx = len(self.doc['nodes'])
+        self.doc['nodes'].append(dict(name=name,mesh=len(self.doc['meshes']),skin=len(self.doc['skins'])-1))
+        self.doc['meshes'].append(mesh)
+        self.doc['scenes'][0]['nodes'].append(idx)
 
     def save(self,path):
         # The ground-centred root always faces north. Rotated joints live below it.

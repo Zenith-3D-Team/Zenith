@@ -474,6 +474,9 @@ func _test_disk_cache_native() -> void:
 	var zchk_raw: PackedByteArray = nat.call("encode_zchk", 0, 0, phash, entries, false)
 	var zchk_gz: PackedByteArray = nat.call("encode_zchk", 0, 0, phash, entries, true)
 	check(not zchk_raw.is_empty() and not zchk_gz.is_empty(), "encode_zchk produces raw and GCPF payloads")
+	# The library writes and checks its own number: raised in the script alone, old copies would stay valid.
+	var script_version: int = load("res://scripts/world/chunk_disk_cache.gd").VERSION
+	check(zchk_raw.decode_u16(4) == script_version, "kept chunks have chunk_disk_cache.gd's VERSION: %d, %d" % [zchk_raw.decode_u16(4), script_version])
 
 	var dec_raw: Dictionary = nat.call("decode_zchk", zchk_raw, 0, 0, phash, false)
 	var dec_gz: Dictionary = nat.call("decode_zchk", zchk_gz, 0, 0, phash, true)

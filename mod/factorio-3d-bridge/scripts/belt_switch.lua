@@ -15,6 +15,7 @@
 
 local transport = require("scripts.transport")
 local budget = require("scripts.budget")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -57,14 +58,14 @@ local function watch(e, s)
 end
 
 -- world.record calls this for each record of a belt or loader, with its extra (wires in r / g). Only
--- for a client's own records (storage.f3d has its subscriptions).
-function M.recorded(e, extra)
+-- for a client's own records (storage.f3d has its subscriptions). `hidden`: a circuit wire the record leaves out.
+function M.recorded(e, extra, hidden)
   local s = storage.f3d
   local unit = e.unit_number
   if not (s and s.subs and unit) then
     return
   end
-  local switchable = extra and (extra.r or extra.g)
+  local switchable = hidden or extra and (extra.r or extra.g)
   if not switchable then
     local ok, logistic = pcall(read_logistic, e)
     switchable = ok and logistic
@@ -145,7 +146,7 @@ function M.tick()
     if not e.valid then
       s.beltw_dead = s.beltw_dead or {}
       s.beltw_dead[#s.beltw_dead + 1] = unit
-    elseif entry.si == s.surface_index and s.subs[entry.k] then
+    elseif entry.si == s.surface_index and s.subs[entry.k] and not teams.hides(e) then
       reads = reads + 1
       if reads % READS_PER_UNIT == 0 then
         budget.spend(1, "beltw")

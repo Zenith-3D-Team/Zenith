@@ -18,6 +18,7 @@ extends RefCounted
 ## `__PATH__executable__/../../config`, the zip's; or a folder of the player's own). --factorio-config=<file>
 ## points at one (tests).
 
+const Controls := preload("res://scripts/player/controls.gd")
 const Paths := preload("res://scripts/menu/paths.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 
@@ -26,7 +27,9 @@ const ACTIONS := {
 	"move-up": "move_up", "move-down": "move_down", "move-left": "move_left", "move-right": "move_right",
 	"open-character-gui": "open_screen", "open-technology-gui": "open_technology", "toggle-map": "toggle_map",
 	"production-statistics": "production_statistics", "kill-statistics": "kill_statistics",
-	"logistic-networks": "logistic_networks", "open-factoriopedia": "toggle_factoriopedia",
+	"logistic-networks": "logistic_networks", "open-trains-gui": "toggle_trains", "open-factoriopedia": "toggle_factoriopedia",
+	"controller-gui-logistics-tab": "open_logistics", "controller-gui-character-tab": "open_character_info",
+	"controller-gui-crafting-tab": "open_crafting",
 	"toggle-console": "toggle_console", "shoot-enemy": "shoot_enemies", "shoot-selected": "shoot_cursor",
 	"next-weapon": "next_gun", "toggle-driving": "enter_vehicle", "pick-items": "pick_up",
 	"connect-train": "connect_train", "disconnect-train": "disconnect_train",
@@ -41,19 +44,30 @@ const ACTIONS := {
 	"increase-ui-scale": "increase_ui_scale", "decrease-ui-scale": "decrease_ui_scale", "reset-ui-scale": "reset_ui_scale",
 	"play-next-track": "play_next_track", "play-previous-track": "play_previous_track", "pause-resume-music": "pause_resume_music",
 	# The base mod's custom inputs (base/prototypes/custom-inputs.lua), behind the shortcut bar.
-	"give-blueprint": "give_blueprint", "give-deconstruction-planner": "give_deconstruction_planner",
+	"give-blueprint": "give_blueprint", "give-blueprint-book": "give_blueprint_book", "give-deconstruction-planner": "give_deconstruction_planner",
 	"give-upgrade-planner": "give_upgrade_planner", "give-red-wire": "give_red_wire",
 	"give-green-wire": "give_green_wire", "give-copper-wire": "give_copper_wire",
+	"give-artillery-targeting-remote": "give_artillery_remote", "give-discharge-defense-remote": "give_discharge_remote",
+	"give-spidertron-remote": "give_spidertron_remote",
 	"toggle-personal-logistic-requests": "toggle_personal_logistics", "toggle-personal-roboport": "toggle_personal_roboport",
 	"toggle-equipment-movement-bonus": "toggle_equipment_movement_bonus",
 	"quick-bar-button-1": "quickbar_1", "quick-bar-button-2": "quickbar_2", "quick-bar-button-3": "quickbar_3",
 	"quick-bar-button-4": "quickbar_4", "quick-bar-button-5": "quickbar_5", "quick-bar-button-6": "quickbar_6",
 	"quick-bar-button-7": "quickbar_7", "quick-bar-button-8": "quickbar_8", "quick-bar-button-9": "quickbar_9",
 	"quick-bar-button-10": "quickbar_10",
+	"next-active-quick-bar": "next_quickbar", "previous-active-quick-bar": "previous_quickbar",
+	"quick-bar-button-1-secondary": "quickbar_secondary_1", "quick-bar-button-2-secondary": "quickbar_secondary_2",
+	"quick-bar-button-3-secondary": "quickbar_secondary_3", "quick-bar-button-4-secondary": "quickbar_secondary_4",
+	"quick-bar-button-5-secondary": "quickbar_secondary_5", "quick-bar-button-6-secondary": "quickbar_secondary_6",
+	"quick-bar-button-7-secondary": "quickbar_secondary_7", "quick-bar-button-8-secondary": "quickbar_secondary_8",
+	"quick-bar-button-9-secondary": "quickbar_secondary_9", "quick-bar-button-10-secondary": "quickbar_secondary_10",
 	"place-ping": "place_ping", "place-in-chat": "place_in_chat",
 	"next-surface": "next_surface", "previous-surface": "previous_surface", "back": "browse_back", "forward": "browse_forward",
 	"pin": "pin",
 	"toggle-entity": "toggle_entity",
+	"confirm-gui": "confirm_window",
+	"zoom-out": "zoom_out",
+	"zoom-in": "zoom_in",
 	"action-bar-select-page-1": "quickbar_page_1", "action-bar-select-page-2": "quickbar_page_2",
 	"action-bar-select-page-3": "quickbar_page_3", "action-bar-select-page-4": "quickbar_page_4",
 	"action-bar-select-page-5": "quickbar_page_5", "action-bar-select-page-6": "quickbar_page_6",
@@ -265,7 +279,7 @@ static func key_label(code: int) -> String:
 	for m in [[KEY_MASK_CTRL, "Control"], [KEY_MASK_SHIFT, "Shift"], [KEY_MASK_ALT, "Alt"]]:
 		if code & int(m[0]):
 			parts.append(m[1])
-	var key := code & KEY_CODE_MASK
+	var key := Controls.on_keyboard(code) & KEY_CODE_MASK
 	parts.append(KEY_LABELS.get(key, OS.get_keycode_string(key)))
 	return " + ".join(parts)
 
@@ -331,11 +345,10 @@ static func candidates(exe: String) -> Array[String]:
 	var write_dir := system_write_dir()
 	if write_dir != "":
 		system.append(write_dir.path_join("config/config.ini"))
-	var home := OS.get_environment("HOME").replace("\\", "/")
-	if home != "":
-		for other in [home.path_join(".factorio/config/config.ini"), home.path_join("Library/Application Support/factorio/config/config.ini")]:
-			if not system.has(other):
-				system.append(other)
+	for dir in Paths._home_write_dirs():  # (Flatpak's and Snap's Steam too)
+		var other := dir.replace("\\", "/").path_join("config/config.ini")
+		if not system.has(other):
+			system.append(other)
 	if exe == "":
 		return system
 	var root := exe.get_base_dir().path_join("../..").simplify_path()

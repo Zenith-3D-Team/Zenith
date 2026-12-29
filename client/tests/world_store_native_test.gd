@@ -110,6 +110,28 @@ func _test_protos_and_store_basics() -> void:
 	check(store.remove_entity(20) and int(store.entity_count()) == 2, "remove_entity removes entity")
 	store.unload_chunk(0, 0, false)
 	check(int(store.entity_count()) == 0 and int(store.chunk_count()) == 0, "unload_chunk clears chunk entities")
+	# The nearest of some prototypes to a place (a fire's tree), over chunks' edges and below zero too.
+	store.upsert_entity(40, 2, 8180, 100, 0)
+	store.upsert_entity(41, 2, 8300, 100, 0)
+	store.upsert_entity(42, 1, 8195, 100, 0)
+	store.upsert_entity(43, 2, -8190, -10, 0)
+	check(store.nearest_things(PackedInt32Array([8200, 100, 8290, 90, -8200, -10, 0, 0]), PackedInt32Array([2]), 192)
+		== PackedInt32Array([2, 8180, 100, 2, 8300, 100, 2, -8190, -10, 0, 0, 0]), "nearest_things: each place its nearest, 0 where there is none")
+	check(store.nearest_things(PackedInt32Array([8200, 100]), PackedInt32Array([2]), 20) == PackedInt32Array([0, 0, 0]), "nearest_things: less than its reach away")
+	store.set_entity_hidden(40, true)
+	check(store.nearest_things(PackedInt32Array([8200, 100]), PackedInt32Array([1, 2]), 192) == PackedInt32Array([1, 8195, 100])
+		and store.nearest_things(PackedInt32Array([8200, 100]), PackedInt32Array([2]), 192) == PackedInt32Array([2, 8300, 100]), "nearest_things: hidden ones left out")
+	for id: int in [40, 41, 42, 43]:
+		store.remove_entity(id)
+	# Beyond 65536 tiles float32 rounds a place 1/256 short of a chunk's edge onto the edge: the entity must still
+	# be filed and unfiled under one chunk, or its freed place stays listed and takes the next entity with it.
+	var edge_x := 2049 * 32 * 256 - 1
+	store.upsert_entity(50, 1, edge_x, 128, 0)
+	store.remove_entity(50)
+	store.upsert_entity(51, 1, 128, 128, 0)
+	store.unload_chunk(2048, 0, false)
+	check(int(store.entity_count()) == 1, "removing an entity at a far chunk edge leaves no listing behind")
+	store.remove_entity(51)
 	store.clear_protos()
 	check(int(store.proto_count()) == 0, "clear_protos empties table")
 
@@ -275,6 +297,21 @@ func _test_sub_and_lod_helpers() -> void:
 				prio_ok = false
 				break
 	check(prio_ok, "sub_prio_order matches WorldMirror.prio_order_lead exactly")
+
+	# sub_prio_order walk_mode cache isolation & rollback parity (radius=6, sector=0, lead=(3,0))
+	var p_on_1: PackedInt32Array = store.sub_prio_order(6, 0, Vector2i(3, 0), true)
+	var p_off: PackedInt32Array = store.sub_prio_order(6, 0, Vector2i(3, 0), false)
+	var p_on_2: PackedInt32Array = store.sub_prio_order(6, 0, Vector2i(3, 0), true)
+	var p_gd_off: Array = WorldMirror.prio_order_lead(6, 0, Vector2i(3, 0), false)
+	var off_ok := p_off.size() / 2 == p_gd_off.size()
+	if off_ok:
+		for i in p_gd_off.size():
+			var off2: Vector2i = p_gd_off[i]
+			if p_off[i * 2] != off2.x or p_off[i * 2 + 1] != off2.y:
+				off_ok = false
+				break
+	check(off_ok and p_on_1 == p_on_2 and p_off != p_on_1,
+		"sub_prio_order isolates walk_mode cache keys and matches WorldMirror.prio_order_lead(walk_mode=false)")
 
 	# lod_band_sweep parity vs WorldMirror._lod_ring_offset
 	var sweep: Dictionary = store.lod_band_sweep(Vector2i(10, -5), 2, 4, -1, 0, 1000)

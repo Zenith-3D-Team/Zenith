@@ -218,6 +218,14 @@ func _test_weather_native() -> void:
 	var xz := PackedVector2Array([Vector2(1.0, 2.0), Vector2(3.25, -7.5), Vector2(12.4, 9.8)])
 	var batch: PackedFloat32Array = wn.call("puddle_depth_batch", xz, 0.65, 0.12, PackedFloat32Array())
 	check(batch.size() == 3 and is_equal_approx(batch[1], d_flat), "puddle_depth_batch matches puddle_depth_at")
+	# [x, z, paving, depth] at puddle amount 0.75, scale 0.12: the shader's sum worked out apart from this library with
+	# every step in 32 bits. In 64 bits each comes out as another puddle (0 for 1, 1 for 0).
+	var worst := 0.0
+	for p: Array in [[-24.25, 28.0, 0.0, 1.0], [-5.25, -15.75, 0.0, 1.0], [-44.0, 227.0, 1.0, 1.0], [8.0, -19.0, 1.0, 0.9994],
+			[-1063.5, -922.5, 1.0, 0.0], [-685.5, 1356.0, 0.0, 0.0], [-1162.75, 311.25, 1.0, 0.0], [1247.0, -1360.0, 1.0, 0.0],
+			[-1488.75, 990.25, 0.0, 0.4107], [1114.0, -416.25, 1.0, 0.5778], [-48.75, 189.25, 0.0, 0.4019], [-7.5, 12.75, 1.0, 0.3609]]:
+		worst = maxf(worst, absf(float(wn.call("puddle_depth_at", p[0], p[1], 0.75, 0.12, 1.0, p[2])) - float(p[3])))
+	check(worst < 0.002, "puddle_depth_at finds the puddles the ground shader draws (worst %.4f)" % worst)
 
 	var pud_path := AddonSources.file("immersive-weather", "scripts/weather_puddles.gd")
 	if pud_path != "":
@@ -320,6 +328,14 @@ func _test_mod_files_native() -> void:
 	check(str(mn.call("find_zip_info_root", zidx)) == "top-mod/", "ModFilesNative.find_zip_info_root finds top folder")
 	var fa := FileAccess.open(zip_path, FileAccess.READ)
 	var read_bytes: PackedByteArray = mn.call("zip_read_entry", fa, zidx["top-mod/info.json"])
+	# A size no deflated data of this length can unpack to (over 1032 times) is refused before any room is made.
+	var oversize: PackedInt64Array = (zidx["top-mod/info.json"] as PackedInt64Array).duplicate()
+	oversize[3] = 256 * 1024 * 1024
+	var peak := OS.get_static_memory_peak_usage()
+	var none: PackedByteArray = mn.call("zip_read_entry", fa, oversize)
+	var grew := OS.get_static_memory_peak_usage() - peak
+	check(oversize[0] == 8 and none.is_empty() and grew < 16 * 1024 * 1024,
+		"ModFilesNative.zip_read_entry checks the unpacked size first (grew %d bytes)" % grew)
 	fa.close()
 	check(read_bytes.get_string_from_utf8().contains('"sample"'), "ModFilesNative.zip_read_entry reads deflated/stored entry")
 	var listed_locale: PackedStringArray = mn.call("files_in_zip", zidx, "sample", "top-mod/", "locale/en")
@@ -334,14 +350,20 @@ func _test_mod_files_native() -> void:
 
 	# Graphics parts merge + prototype path merge
 	var parts := [
-		{"icons": {"item": {"a": [["__mod__/a.png", 64]]}}, "tiles": {"t1": {"layer": 1}}},
-		{"icons": {"item": {"b": [["__mod__/b.png", 64]]}, "fluid": {"f1": []}}, "ents": {"e1": {"n": []}}, "sprites": {"s1": []}},
+		{"icons": {"item": {"a": [["__mod__/a.png", 64]]}}, "tiles": {"t1": {"layer": 1}},
+			"looks": {"rt": {"r1": 1}, "nw": {"e1": 2}}},
+		{"looks": {"rt": {"r2": 2}, "tl": {"1": ["ff0000ff", null, null, null]}}, "icons": {"item": {"b": [["__mod__/b.png", 64]]}, "fluid": {"f1": []}}, "ents": {"e1": {"n": []}}, "sprites": {"s1": []}},
 	]
 	var merged: Dictionary = mn.call("merge_graphics_parts", parts)
 	check((merged["icons"] as Dictionary).has("item") and ((merged["icons"] as Dictionary)["item"] as Dictionary).has("a")
 		and ((merged["icons"] as Dictionary)["item"] as Dictionary).has("b") and (merged["tiles"] as Dictionary).has("t1")
 		and (merged["ents"] as Dictionary).has("e1") and (merged["sprites"] as Dictionary).has("s1"),
 		"ModFilesNative.merge_graphics_parts merges icons and entity/tile/sprite sections")
+	var looks: Dictionary = merged.get("looks", {})
+	check(looks == {"rt": {"r1": 1, "r2": 2}, "nw": {"e1": 2}, "tl": {"1": ["ff0000ff", null, null, null]}},
+		"ModFilesNative.merge_graphics_parts merges looks kind by kind: %s" % [looks])
+	var script_merged: Dictionary = ModGraphics._merge_script(parts, {"icons": {}, "tiles": {}, "decor": {}, "ents": {}, "sprites": {}, "looks": {}})
+	check(script_merged == merged, "mod_graphics.gd merges the same without the library")
 	var pmerged: Dictionary = mn.call("merge_prototype_paths",
 		{"a": {"icon": "__base__/a.png", "keep": 1}},
 		{"a": {"icon": "__mod__\\sub//b.png"}, "extra": {"x": 2}}, true)

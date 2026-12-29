@@ -222,11 +222,91 @@ func _run() -> void:
 	await process_frame
 	check(GroundHeight.version_in(mid) != v_end and n0.custom_aabb == AABB(Vector3.ZERO, Vector3(32.0, 1.0, 32.0)),
 		"flat again: versions step, boxes back to flat")
+	await _test_native_apply_prune(holder)
 	_test_sampler(lib, field0)
 	holder.queue_free()
 	await process_frame
 	print("ground_blocks_test: %d failures" % fails)
 	quit(1 if fails else 0)
+
+
+## --gh-native-apply: default-on blocks_slice, known_low=0 skip, and sliced _prune_blocks across frames.
+func _test_native_apply_prune(holder: Node3D) -> void:
+	check(GroundHeight.native_apply and GroundHeight.blocks_slice,
+		"--gh-native-apply and default --gh-blocks-slice are on by default")
+	var live := MeshInstance3D.new()
+	holder.add_child(live)
+	GroundHeight.cull_box(live, AABB(Vector3.ZERO, Vector3(4.0, 2.0, 4.0)), 0)
+	check(bool(live.get_meta(GroundHeight.META_LOW, true)) == false,
+		"cull_box(..., known_low=0) records META_LOW=false without scanning materials")
+	# Populate 64 blocks with freed + live nodes and verify _prune_blocks slices under native_apply=true.
+	var was_na := GroundHeight.native_apply
+	GroundHeight.native_apply = true
+	var temp_live: Array = []
+	for i in 64:
+		var k := Vector2i(500 + i, 500)
+		var dead := MeshInstance3D.new()
+		var keep := MeshInstance3D.new()
+		keep.set_meta(GroundHeight.META_BLOCKS, Rect2i(k, Vector2i.ONE))
+		dead.free()
+		GroundHeight._block_nodes[k] = [dead, keep, keep]
+		temp_live.append(keep)
+	GroundHeight._block_adds = GroundHeight._block_prune_at + 1
+	GroundHeight._prune_blocks()
+	check(GroundHeight.pruning_blocks(), "--gh-native-apply: _prune_blocks starts sliced pass across frames")
+	var steps := 0
+	while GroundHeight.pruning_blocks() and steps < 64:
+		GroundHeight._prune_blocks_step(0)
+		steps += 1
+	check(not GroundHeight.pruning_blocks() and steps > 1,
+		"--gh-native-apply: sliced _prune_blocks drained across %d slices" % steps)
+	var clean_ok := true
+	for i in 64:
+		var k := Vector2i(500 + i, 500)
+		var list: Array = GroundHeight._block_nodes.get(k, [])
+		if list.size() != 1 or list[0] != temp_live[i]:
+			clean_ok = false
+		GroundHeight._block_nodes.erase(k)
+	for n: Variant in temp_live:
+		(n as Node).free()
+	live.queue_free()
+	check(clean_ok, "--gh-native-apply: sliced _prune_blocks dropped freed & duplicate nodes, kept live ones")
+	# Rollback: --gh-native-apply=off runs legacy unsliced _prune_blocks immediately in one call.
+	GroundHeight.native_apply = false
+	var off_live: Array = []
+	for i in 32:
+		var k := Vector2i(600 + i, 600)
+		var dead := MeshInstance3D.new()
+		var keep := MeshInstance3D.new()
+		keep.set_meta(GroundHeight.META_BLOCKS, Rect2i(k, Vector2i.ONE))
+		dead.free()
+		GroundHeight._block_nodes[k] = [dead, keep, keep]
+		off_live.append(keep)
+	GroundHeight._prune_blocks()
+	var off_clean := not GroundHeight.pruning_blocks()
+	for i in 32:
+		var k := Vector2i(600 + i, 600)
+		var list: Array = GroundHeight._block_nodes.get(k, [])
+		if list.size() != 1 or list[0] != off_live[i]:
+			off_clean = false
+		GroundHeight._block_nodes.erase(k)
+	for n: Variant in off_live:
+		(n as Node).free()
+	check(off_clean, "--gh-native-apply=off: legacy _prune_blocks completes synchronously without slicing")
+	# GroundHeight.clear() cancels an in-progress sliced prune pass cleanly.
+	GroundHeight.native_apply = true
+	var cancel_live := MeshInstance3D.new()
+	var ck := Vector2i(700, 700)
+	cancel_live.set_meta(GroundHeight.META_BLOCKS, Rect2i(ck, Vector2i.ONE))
+	GroundHeight._block_nodes[ck] = [cancel_live]
+	GroundHeight._prune_blocks()
+	var started_c := GroundHeight.pruning_blocks()
+	GroundHeight.clear()
+	var stopped_c := not GroundHeight.pruning_blocks()
+	GroundHeight._block_nodes.erase(ck)
+	cancel_live.free()
+	GroundHeight.native_apply = was_na
+	check(started_c and stopped_c, "--gh-native-apply: GroundHeight.clear() cleanly stops an active sliced prune pass")
 
 
 ## --gh-blocks-slice: the same field after the same field gives every node the same box and every block the same

@@ -11,7 +11,10 @@ local rate = require("scripts.rate")
 local requests = require("scripts.requests")
 local movers = require("scripts.movers")
 local interrupts = require("scripts.interrupts")
+local schedule_edit = require("scripts.schedule_edit")
+local circuit_settings = require("scripts.circuit_settings")
 local perf = require("scripts.perf")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -103,19 +106,31 @@ local function rail_at(surface, xy)
   if not (x and y) then
     return nil
   end
+  -- Several rails cover one point (a turnout, a crossing): the one whose own position it is, else the first.
+  local first
   for _, e in pairs(surface.find_entities_filtered({ position = { x / 256, y / 256 } })) do
-    if string.find(e.type, "rail", 1, true) and not string.find(e.type, "signal", 1, true) then
-      return e
+    if string.find(e.type, "rail", 1, true) and not string.find(e.type, "signal", 1, true) and not teams.hides(e) then
+      if world.fixed(e.position.x) == x and world.fixed(e.position.y) == y then
+        return e
+      end
+      first = first or e
     end
   end
-  return nil
+  return first
 end
 
-local function record_in(surface, rec)
+local function spot(xy)
+  return string.format("%.0f,%.0f", tonumber(xy[1]) or 0, tonumber(xy[2]) or 0)
+end
+
+-- `known` ({"x,y" = rail}, fixed): the schedule's own temporary stops' rails, which a position alone can't tell
+-- from another rail at the same spot (an elevated one over a ground one).
+local function record_in(surface, rec, known)
   local out = {}
   for k, v in pairs(rec) do
     if k == "rail" then
-      out.rail = type(v) == "table" and rail_at(surface, v) or nil
+      out.rail = type(v) == "table" and (known and known[spot(v)]
+        or rail_at(surface, v)) or nil
     else
       out[k] = v
     end
@@ -607,16 +622,12 @@ local STOP_FLAGS = { send = "send_to_train", read = "read_from_train", stopped =
   limit = "set_trains_limit", count = "read_trains_count", pri = "set_priority" }
 local STOP_SIGNALS = { stopped_sig = "stopped_train_signal", limit_sig = "trains_limit_signal",
   count_sig = "trains_count_signal", pri_sig = "priority_signal" }
+M.STOP_SIGNALS = STOP_SIGNALS
 
+-- {type, name, quality? (when not normal)}, nil when unset. The client sends a condition back whole.
 local function signal_out(sig)
-  if type(sig) ~= "table" or not sig.name then
-    return nil
-  end
-  local name = sig.name
-  if type(name) ~= "string" then
-    name = name.name
-  end
-  return { type = sig.type or "item", name = name }
+  local out = circuit_settings.signal_out(sig)
+  return out.name and out or nil
 end
 
 function M.stop_circuit(e)
@@ -646,14 +657,7 @@ function M.stop_circuit(e)
   return out
 end
 
-local function signal_in(v)
-  if type(v) ~= "table" or type(v.name) ~= "string" or v.name == "" then
-    return nil
-  end
-  return { type = type(v.type) == "string" and v.type or "item", name = v.name }
-end
-
--- {key = value} from the client's stop window: flags 0/1, signals {type, name} ({} clears), en,
+-- {key = value} from the client's stop window: flags 0/1, signals {type, name, quality?} ({} clears), en,
 -- cond {first_signal, comparator, constant | second_signal}.
 local function set_stop_circuit(e, cb_in)
   local cb = e.get_or_create_control_behavior()
@@ -664,17 +668,11 @@ local function set_stop_circuit(e, cb_in)
     if STOP_FLAGS[k] then
       cb[STOP_FLAGS[k]] = v == 1 or v == true
     elseif STOP_SIGNALS[k] then
-      cb[STOP_SIGNALS[k]] = signal_in(v)
+      cb[STOP_SIGNALS[k]] = circuit_settings.signal_in(v)
     elseif k == "en" then
       cb.circuit_enable_disable = v == 1 or v == true
     elseif k == "cond" and type(v) == "table" then
-      local c = { comparator = type(v.comparator) == "string" and v.comparator or "<", first_signal = signal_in(v.first_signal) }
-      if signal_in(v.second_signal) then
-        c.second_signal = signal_in(v.second_signal)
-      else
-        c.constant = math.floor(tonumber(v.constant) or 0)
-      end
-      cb.circuit_condition = c
+      cb.circuit_condition = circuit_settings.condition_in(v)
     end
   end
 end
@@ -682,40 +680,40 @@ end
 ---------------------------------------------------------------------------------------------
 -- Commands, on the open screen's entity (screens.lua checks it is open and in reach)
 
--- {records}: the train's new schedule records, in the shape `gui.tr.sched.records` has.
+-- {records}: the train's new schedule records, in the shape `gui.tr.sched.records` has. Only what differs is changed:
+-- the train goes on to the stop it was going to, without stopping or waiting again (schedule_edit.lua).
 function M.set_schedule(e, cmd)
   if type(cmd.records) ~= "table" then
     return puppet.refuse_any("That isn't a schedule")
   end
-  local records = {}
-  for _, rec in ipairs(cmd.records) do
-    if type(rec) == "table" then
-      records[#records + 1] = record_in(e.surface, rec)
-    end
-  end
-  local ok, err = pcall(function()
-    local schedule = e.train.get_schedule()
-    local current = schedule.current
-    schedule.set_records(records)
-    -- set_records sends the train back to the first record: editing a wait condition (or anything)
-    -- must leave it heading for the record it was going to.
-    local want = math.max(1, math.min(current, #records))
-    if #records > 0 and schedule.current ~= want then
-      -- (go_to_station also puts the train in automatic: a manual one stays manual.)
-      local manual = e.train.manual_mode
-      schedule.go_to_station(want)
-      if manual then
-        e.train.manual_mode = true
+  local known = {}
+  pcall(function()
+    for _, rec in pairs(e.train.get_schedule().get_records() or {}) do
+      local rail = rec.rail
+      if rail and rail.valid then
+        local at = record_out({ rail = rail }).rail
+        known[spot(at)] = rail
       end
     end
   end)
+  local records = {}
+  for _, rec in ipairs(cmd.records) do
+    if type(rec) == "table" then
+      records[#records + 1] = record_in(e.surface, rec, known)
+    end
+  end
+  local ok, err = pcall(function() schedule_edit.apply(e.train.get_schedule(), e.train, "manual_mode", records) end)
   if not ok then
     puppet.refuse_any("Can't set the schedule: " .. tostring(err))
   end
 end
 
--- {i}: send the train to its schedule's record i.
+-- {i, keep?}: send the train to its schedule's record i, which puts it in automatic. keep 1: the client only
+-- means the stop it was going to anyway, moved by its set_schedule just before, which has seen to that.
 function M.go_to(e, cmd)
+  if cmd.keep == 1 then
+    return
+  end
   local i = math.floor(tonumber(cmd.i) or 0)
   local ok, err = pcall(function() e.train.get_schedule().go_to_station(i) end)
   if not ok then
@@ -767,13 +765,15 @@ function M.set_mode(e, cmd)
   end
 end
 
--- {name?, limit? (-1 for none)}: rename a train stop or change its trains limit.
+-- {name?, all?, limit? (-1 for none)}: rename a train stop or change its trains limit.
 function M.set_stop(e, cmd)
   if type(cmd.name) == "string" and cmd.name ~= "" then
     -- all = 1 (Ctrl while submitting, Factorio's "rename all stops with this name"): every stop of
-    -- the force that has this one's name.
+    -- the force that has this one's name, and the schedules follow, as Factorio's window has them do then only.
     local old = e.backer_name
-    if cmd.all == 1 and old ~= cmd.name then
+    local all = cmd.all == 1 and old ~= cmd.name
+    local ok, bound = pcall(function() return all and e.get_train_stop_trains() end)
+    if all then
       for _, stop in pairs(game.train_manager.get_train_stops({ force = e.force })) do
         if stop.valid and stop.backer_name == old and stop ~= e then
           stop.backer_name = cmd.name
@@ -781,6 +781,9 @@ function M.set_stop(e, cmd)
       end
     end
     e.backer_name = cmd.name
+    if all then
+      schedule_edit.rename_station(e.force, old, e.backer_name, ok and bound or nil)
+    end
   end
   local limit = tonumber(cmd.limit)
   if limit then
@@ -909,7 +912,8 @@ function M.temp_stop(e, cmd)
         goals[#goals + 1] = s
       end
     else
-      data.rail = at and nearest(e.surface.find_entities_filtered({ position = at, radius = r, type = RAIL_TYPES }), at)
+      data.rail = at and nearest(teams.known(e.surface.find_entities_filtered({ position = at, radius = r, type = RAIL_TYPES }),
+        e.surface, { { at.x - r, at.y - r }, { at.x + r, at.y + r } }), at)
       if not data.rail then
         return puppet.refuse_any("No rail nearby")
       end
@@ -974,24 +978,17 @@ function M.add_stop(e, cmd)
 end
 
 -- Record i of `schedule` goes to `name`, keeping its wait conditions (Factorio's "Change station").
--- LuaSchedule has no way to change a record: it is taken out and put back at i. The record the train
--- was heading for stays its destination (removing and adding move `current`, checked on a 2.1.24
--- server), and a manual train stays manual.
+-- The record the train was heading for stays its destination, and a manual train stays manual.
 function M.change_station(schedule, i, name, train)
   local rec = schedule.get_record({ schedule_index = i })
   if not rec then
     error("no record " .. tostring(i))
   end
-  local current = schedule.current
-  schedule.remove_record({ schedule_index = i })
-  schedule.add_record({ station = name, wait_conditions = rec.wait_conditions or {}, temporary = rec.temporary,
-    allows_unloading = rec.allows_unloading, index = { schedule_index = i } })
-  if current and current >= 1 and schedule.current ~= current then
-    local manual = train and train.manual_mode
-    schedule.go_to_station(current)
-    if manual then
-      train.manual_mode = true
-    end
+  local manual = train.manual_mode
+  schedule_edit.replace(schedule, i, { station = name, wait_conditions = rec.wait_conditions, temporary = rec.temporary,
+    created_by_interrupt = rec.created_by_interrupt, allows_unloading = rec.allows_unloading })
+  if train.manual_mode ~= manual then
+    train.manual_mode = manual
   end
 end
 
@@ -1408,11 +1405,21 @@ function M.register()
   script.on_event(defines.events.on_entity_renamed, function(event)
     tracker.changed(event.entity)
   end)
-  script.on_event(defines.events.on_train_changed_state, function(_event)
+  script.on_event(defines.events.on_train_changed_state, function(event)
     local s = storage.f3d
     if s then
       s.trains_ver = (s.trains_ver or 0) + 1
       s.trains_dirty = true
+      -- A train near the focus that comes to stand at a stop or leaves it is sent at once: the client's wagon
+      -- doors go by it. (Near only: a big network changes states every tick. Slowed down, it waits its turn.)
+      local waits, train, f = defines.train_state.wait_station, event.train, s.focus
+      if f and train and train.valid and (event.old_state == waits or train.state == waits) and rate.level() < 2 then
+        local front = train.front_stock
+        local at = front and front.surface_index == s.surface_index and front.position
+        if at and math.abs(at.x - f.x) <= f.r and math.abs(at.y - f.y) <= f.r then
+          s.trains_now = true
+        end
+      end
       s.tr_idle = nil
       s.tr_active_tick = game.tick
     end
@@ -1430,6 +1437,20 @@ function M.register()
   tracker.on_stock_recoloured = M.mark_dirty
 end
 
+-- (event_gate_exact) The list last sent, by client state: {sig, tick}. Module-local, deciding only whether a
+-- packet goes: the movers' list may differ on a peer that joined, so it must not be stored.
+local sent_lists = setmetatable({}, { __mode = "k" })
+
+-- Everything a `tr` list says, as one string (event_gate_exact).
+local function list_signature(list)
+  local parts = {}
+  for i, rec in ipairs(list) do
+    parts[i] = table.concat({ rec[1], rec[2], rec[3], rec[4], rec[5], tostring(rec[6]), table.concat(rec[7], "/"),
+      table.concat(rec[8], "/") }, ":")
+  end
+  return table.concat(parts, ",")
+end
+
 function M.tick()
   local s = storage.f3d
   local gate = perf.on("event_gate")
@@ -1440,9 +1461,20 @@ function M.tick()
     s.tr_active_tick = game.tick
   end
   local interval = INTERVAL
-  if gate and s.tr_idle and not s.trains_dirty
+  -- (A train starting off by hand changes no train state: not while the player is in one or drives one from afar.)
+  local c = puppet.get()
+  local vehicle = c and c.vehicle
+  local driving = (vehicle and ROLLING_STOCK[vehicle.type]) or (s.remote_drive and s.remote_drive.loco)
+  -- (event_gate_exact: idle trains are looked at as often as ever; an unchanged list goes at the idle interval.)
+  local exact = gate and perf.on("event_gate_exact")
+  local hush = false
+  if gate and not driving and s.tr_idle and not s.trains_dirty
       and game.tick - (s.tr_active_tick or game.tick) >= IDLE_DELAY then
-    interval = IDLE_INTERVAL
+    if exact then
+      hush = true
+    else
+      interval = IDLE_INTERVAL
+    end
   end
   local urgent = s.trains_now == true
   if not urgent and not rate.due("tr", interval) then
@@ -1475,14 +1507,30 @@ function M.tick()
   s.tr_last_count = count
   local seen, list = {}, {}
   local moving = false
+  local hidden = teams.filter()
   for _, e in pairs(found) do
-    local train = e.train
+    local train = not (hidden and hidden(e)) and e.train
     if train and not seen[train.id] then
       seen[train.id] = true
       if train.speed ~= 0 then
         moving = true
       end
       list[#list + 1] = train_record(train)
+    end
+  end
+  -- The movers' list is module-local: a peer that joined searched again and may hold other stock than the
+  -- host (one made with no event since the search). Whether the trains are idle goes into storage, so with
+  -- the movers' count it is asked of the stock storage kept from that search. (A save from before it kept
+  -- none: taken to be moving until the next search.)
+  if n then
+    local kept = s.mv_scan.tr
+    moving = kept == nil
+    for _, e in ipairs(kept or {}) do
+      local train = e.valid and not (hidden and hidden(e)) and e.train
+      if train and train.speed ~= 0 then
+        moving = true
+        break
+      end
     end
   end
   if moving then
@@ -1493,6 +1541,16 @@ function M.tick()
     s.tr_active_tick = s.tr_active_tick or game.tick
   end
   table.sort(list, function(a, b) return a[1] < b[1] end)
+  if exact then
+    local sig = list_signature(list)
+    local last = sent_lists[s]
+    if hush and last and sig == last.sig and game.tick - last.tick < IDLE_INTERVAL then
+      return
+    end
+    sent_lists[s] = { sig = sig, tick = game.tick }
+  else
+    sent_lists[s] = nil
+  end
   transport.send_now({ t = "tr", l = list })
 end
 

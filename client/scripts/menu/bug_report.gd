@@ -1,20 +1,26 @@
 ## Report a bug (main menu and Esc menu): the recent logs packed into one zip, GitHub's new issue page
-## opened with the versions filled in, and the zip shown in the file manager to drag into the issue
-## (a link can't attach a file). In the zip: Zenith's log of this run and of the runs before it
+## opened with its headings and Zenith's version filled in, and the zip shown in the file manager to drag into
+## the issue (a link can't attach a file). GitHub has what is in the page's address as soon as it opens, before
+## anything is posted, so the machine and the other versions are in the zip only. In the zip: Zenith's log of this run and of the runs before it
 ## (a crash ends a run, so the one before is often the one that matters), the server's log
 ## (factorio-current.log and -previous) and the player's own Factorio log (hybrid single-player),
-## and system.txt (versions, OS, graphics card).
+## and system.txt (versions, OS, graphics card). People attach the zip to a public page, so each is a
+## copy without passwords, folder names and addresses (report_clean.gd); one that can't be read or
+## cleaned is left out, and the player is told.
 
 const Paths := preload("res://scripts/menu/paths.gd")
+const ReportClean := preload("res://scripts/menu/report_clean.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 
 const ISSUES := "https://github.com/Zenith-3D-Team/Zenith/issues/new"
 const OUT_DIR := "user://bug-reports"
 ## Zenith's earlier runs' logs taken beside this run's.
 const EARLIER_LOGS := 2
+const SYSTEM := "system.txt"
 
 
-## Versions and the machine, one per line. `public`: for the issue's text, without the install's
-## path (it may hold the player's user name) or the window.
+## Versions and the machine, one per line. `public`: without the install's path (it may hold the player's user
+## name) or the window.
 static func system_text(public := false) -> String:
 	var exe := Paths.factorio_exe()
 	var factorio := "Factorio %s" % (Paths.factorio_version(exe) if exe != "" else "not found")
@@ -64,44 +70,85 @@ static func log_files() -> Array:
 	return out
 
 
-## Packs the logs and system.txt into OUT_DIR; returns the zip's full path ("" when it couldn't).
-static func make_bundle() -> String:
-	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT_DIR))
+## Packs the logs and system.txt into OUT_DIR; returns the zip's full path ("" when it couldn't). What had to stay out is
+## added to `left_out`, by its name in the zip.
+static func make_bundle(left_out: Array = []) -> String:
+	return write_zip(_zip_path(), log_files(), system_text(), ReportClean.here(), left_out)
+
+
+## The same on another thread: a long log takes seconds to clean.
+static func make_bundle_later(tree: SceneTree, left_out: Array) -> String:
+	var path := [""]
+	var task := Workers.add(write_zip.bind(_zip_path(), log_files(), system_text(), ReportClean.here(), left_out, path), false, "bug report")
+	while not WorkerThreadPool.is_task_completed(task):
+		await tree.process_frame
+	WorkerThreadPool.wait_for_task_completion(task)
+	return str(path[0])
+
+
+static func _zip_path() -> String:
 	var stamp := Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
-	var path := ProjectSettings.globalize_path(OUT_DIR).path_join("zenith-bug-report-%s.zip" % stamp)
+	return ProjectSettings.globalize_path(OUT_DIR).path_join("zenith-bug-report-%s.zip" % stamp)
+
+
+## `files` ([path, name in the zip]) and `system` cleaned by `cleaner` (report_clean.gd) into the zip `path`, which is
+## returned, and put into `made` for a worker's caller; "" and no file when it couldn't be written.
+static func write_zip(path: String, files: Array, system: String, cleaner: RefCounted, left_out: Array, made: Array = [""]) -> String:
+	made[0] = ""
+	DirAccess.make_dir_recursive_absolute(path.get_base_dir())
 	var zip := ZIPPacker.new()
 	if zip.open(path) != OK:
 		return ""
-	zip.start_file("system.txt")
-	zip.write_file(system_text().to_utf8_buffer())
-	zip.close_file()
-	for f in log_files():
-		# A log being written is still readable; a file that can't be read is left out.
-		var bytes := FileAccess.get_file_as_bytes(str(f[0]))
-		if bytes.is_empty():
-			continue
-		zip.start_file(str(f[1]))
-		zip.write_file(bytes)
-		zip.close_file()
-	zip.close()
+	# First what all of them say: a password that one names may stand by itself in another.
+	for f: Array in files:
+		var text: Variant = ReportClean.read(str(f[0]))
+		if text is String:
+			cleaner.learn(text)
+	var ok := _pack(zip, SYSTEM, cleaner.clean(system), left_out)
+	for f: Array in files:
+		ok = _pack(zip, str(f[1]), cleaner.file_text(str(f[0])), left_out) and ok
+	if zip.close() != OK or not ok:
+		DirAccess.remove_absolute(path)
+		return ""
+	made[0] = path
 	return path
 
 
-## GitHub's new issue page with the bug report template's headings and the versions filled in.
+## One file into the zip: `text` null has it left out. False when the zip couldn't take it.
+static func _pack(zip: ZIPPacker, name: String, text: Variant, left_out: Array) -> bool:
+	if not text is String:
+		left_out.append(name)
+		return true
+	if text == "":
+		return true
+	var ok := zip.start_file(name) == OK and zip.write_file(str(text).to_utf8_buffer()) == OK
+	return zip.close_file() == OK and ok
+
+
+## GitHub's new issue page with the bug report template's headings and Zenith's version filled in, nothing about
+## the PC: its address goes to GitHub without the player posting anything.
 static func issue_url(zip_name: String) -> String:
-	var versions := system_text(true).strip_edges().replace("\n", ", ")
+	var version := str(ProjectSettings.get_setting("application/config/version", "?"))
 	var body := "**What happened**\n\n\n**What you expected**\n\n\n**How to make it happen** (if you know)\n\n\n" \
-		+ "**Versions:** %s. Space Age yes/no, other mods:\n\n" % versions \
-		+ "**Logs:** drag `%s` here (Zenith opened its folder).\n" % zip_name
+		+ "**Versions:** Zenith %s, the others and the PC are in the zip's system.txt. Space Age yes/no, other mods:\n\n" % version \
+		+ ("**Logs:** drag `%s` here (Zenith opened its folder).\n" % zip_name if zip_name != "" else "**Logs:** Zenith couldn't make the zip.\n")
 	return ISSUES + "?labels=bug&title=&body=" + body.uri_encode()
 
 
-## The whole thing: the zip, the issue page, the zip's folder. Returns the zip's path.
-static func open() -> String:
-	var path := make_bundle()
-	OS.shell_open(issue_url(path.get_file() if path != "" else "the logs"))
+## What to tell the player of a zip that is missing or lacks files, "" when all is well.
+static func problem_text(path: String, left_out: Array) -> String:
+	if path == "":
+		return "The zip with the logs couldn't be written to %s. Check that the disk isn't full." % ProjectSettings.globalize_path(OUT_DIR)
+	if left_out.is_empty():
+		return ""
+	return "Not in the zip, because Zenith couldn't read them or take the private parts out:\n" + "\n".join(left_out)
+
+
+## The whole thing: the zip, the issue page, the zip's folder. Returns the zip's path, "" without one: then only the
+## page opens, not the logs' folder, whose files are as they were written.
+static func open(tree: SceneTree, left_out: Array = []) -> String:
+	var path: String = await make_bundle_later(tree, left_out)
+	OS.shell_open(issue_url(path.get_file()))
 	if path != "":
 		OS.shell_show_in_file_manager(path)
-	else:
-		OS.shell_show_in_file_manager(ProjectSettings.globalize_path("user://logs"))
 	return path

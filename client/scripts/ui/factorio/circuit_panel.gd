@@ -20,19 +20,15 @@ extends RefCounted
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
+const ModFiles := preload("res://scripts/world/mod_files.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
 
-const SIGNAL_KINDS := ["item", "fluid", "virtual"]
-## What the game takes where it isn't every signal: a second operand and a constant combinator's signals are plain ones, an
-## arithmetic combinator's operands may be Each, a decider's output not Anything.
-const PLAIN_KINDS := ["item", "fluid", "virtual:plain"]
-const EACH_KINDS := ["item", "fluid", "virtual:each"]
-const OUTPUT_KINDS := ["item", "fluid", "virtual:no-anything"]
 const ENABLE := ["b", "circuit_enable_disable", "Enable if", [["c", "circuit_condition"]]]
 const CRAFTER := [
 	["b", "circuit_read_contents", "Read contents", [["b", "include_in_crafting", "Include in crafting"]]],
@@ -277,14 +273,12 @@ static func _row(screen, row_spec: Array, f: Dictionary, send: Callable, enabled
 				r.add_child(Kit.label(str(row_spec[2])))
 			var cond: Dictionary = (f.get(field) as Dictionary).duplicate(true) if f.get(field) is Dictionary else {"comparator": "<", "constant": 0}
 			cond.erase("ful")
-			r.add_child(EntityPanels._condition_editor(screen, cond, SIGNAL_KINDS, func(c: Dictionary) -> void: send.call(field, c)))
+			r.add_child(EntityPanels._condition_editor(screen, cond, SignalKit.kinds("condition"), func(c: Dictionary) -> void: send.call(field, c)))
 			_enable_all(r, enabled)
 			return r
 		"s":
 			var r := EntityPanels.row(6)
-			var set_sig := func(type_name: String, name: String) -> void:
-				send.call(field, {"type": type_name, "name": name} if name != "" else {})
-			r.add_child(EntityPanels.choose_slot(screen, EntityPanels._signal_name(f.get(field)), SIGNAL_KINDS, set_sig, "Signal"))
+			r.add_child(EntityPanels.signal_slot(screen, f.get(field), SignalKit.kinds("output"), func(sig: Dictionary) -> void: send.call(field, sig), "Signal"))
 			var text: String = str(row_spec[2]) if row_spec.size() >= 3 and row_spec[2] is String else "Output signal"
 			var l := Kit.label(text)
 			l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
@@ -342,7 +336,7 @@ static func stop_sections(screen, cb: Dictionary) -> Array:
 	en_box.add_theme_font_override("font", Kit.font("bold"))
 	input.add_child(en_box)
 	var cond: Dictionary = (cb.get("cond") as Dictionary).duplicate(true) if cb.get("cond") is Dictionary else {"comparator": "<", "constant": 0}
-	var cond_row := EntityPanels._condition_editor(screen, cond, SIGNAL_KINDS, func(c: Dictionary) -> void: set_key.call("cond", c))
+	var cond_row := EntityPanels._condition_editor(screen, cond, SignalKit.kinds("condition"), func(c: Dictionary) -> void: set_key.call("cond", c))
 	_enable_all(cond_row, en)
 	input.add_child(cond_row)
 	input.add_child(EntityPanels.checkbox("Send to train", int(cb.get("send", 0)) == 1, func(on: bool) -> void: set_key.call("send", 1 if on else 0)))
@@ -355,9 +349,8 @@ static func stop_sections(screen, cb: Dictionary) -> Array:
 		var sig_key: String = spec[1]
 		var on := int(cb.get(flag, 0)) == 1
 		r.add_child(EntityPanels.checkbox(spec[2], on, func(v: bool) -> void: set_key.call(flag, 1 if v else 0)))
-		var set_sig := func(type_name: String, name: String) -> void:
-			set_key.call(sig_key, {"type": type_name, "name": name} if name != "" else {})
-		var slot := EntityPanels.choose_slot(screen, EntityPanels._signal_name(cb.get(sig_key)), SIGNAL_KINDS, set_sig, "Signal")
+		var set_sig := func(sig: Dictionary) -> void: set_key.call(sig_key, sig)
+		var slot := EntityPanels.signal_slot(screen, cb.get(sig_key), SignalKit.kinds("output"), set_sig, "Signal")
 		_enable_all(slot, on)
 		LogicKit.push_right(r, slot)
 		(spec[3] as VBoxContainer).add_child(r)
@@ -411,7 +404,7 @@ static func combinator_window(screen, last: Dictionary, body: VBoxContainer) -> 
 	body.add_child(description(screen, str(last.get("desc", ""))))
 
 
-## A side's signals with their wire: [[type, name, count, "r" | "g"], ...].
+## A side's signals with their wire: [[type, name, count, "r" | "g", quality ("" normal)], ...].
 static func _tagged(sig: Dictionary) -> Array:
 	var out: Array = []
 	for wire in ["r", "g"]:
@@ -419,7 +412,7 @@ static func _tagged(sig: Dictionary) -> Array:
 		if list is Array:
 			for s in list:
 				if s is Array and s.size() >= 3:
-					out.append([s[0], s[1], s[2], wire])
+					out.append([s[0], s[1], s[2], wire, str(s[3]) if s.size() >= 4 else ""])
 	return out
 
 
@@ -434,12 +427,19 @@ static func description(screen, desc: String) -> Control:
 	var text := TextEdit.new()
 	text.name = "DescriptionText"
 	text.text = desc
+	text.set_meta("given", text.text)
 	text.custom_minimum_size = Kit.pxv(400, 100)
 	text.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
+	LogicKit.icon_textbox(text, screen, "combinator_description", true)
 	edit.add_child(text)
 	var ok := MenuKit.button("Confirm", "FGreenButton")
 	ok.name = "ConfirmDescription"
-	ok.pressed.connect(func() -> void: Bridge.send({"t": "set_desc", "u": screen.unit, "text": text.text}))
+	ok.pressed.connect(func() -> void:
+		text.set_meta("given", text.text)
+		if text.has_focus():
+			text.release_focus()
+		edit.visible = false
+		Bridge.send({"t": "set_desc", "u": screen.unit, "text": text.text}))
 	edit.add_child(ok)
 	var b := MenuKit.button("Edit description" if desc != "" else "Add description")
 	b.name = "AddDescription"
@@ -458,26 +458,22 @@ static func _signal(sig) -> String:
 	return EntityPanels._signal_name(sig)
 
 
-static func _sig_value(type_name: String, name: String):
-	return {"type": type_name, "name": name} if name != "" else null
-
-
 ## The second operand as Factorio's one "signal or constant" button: the signal's icon, or the
 ## constant written on a dark button ("1.1k"). A click opens the signal chooser with its Constant
 ## box (item_picker.gd choose_or_constant); right click clears the signal back to a constant.
-static func _operand(screen, sig, constant, on_signal: Callable, on_constant: Callable, node_name := "SecondOperand", kinds := PLAIN_KINDS) -> Control:
+static func _operand(screen, sig, constant, on_signal: Callable, on_constant: Callable, node_name := "SecondOperand", chooser := "decider_second") -> Control:
 	var name := _signal(sig)
+	var now := SignalKit.id(SignalKit.type_of(sig), name, SignalKit.quality_of(sig))
 	var value := int(constant) if constant != null else 0
 	var open := func() -> void:
 		if screen.picker != null:
-			screen.picker.choose_or_constant(kinds, on_signal, value, on_constant)
+			screen.picker.choose_or_constant(SignalKit.kinds(chooser), on_signal, value, on_constant, SignalKit.quality_of(now))
 	if name != "":
 		var s := Slot.new()
 		s.name = node_name
 		s.theme_type_variation = "FSlotButton"
 		s.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
-		s.set_stack(name, -1)
-		s.set_tip(Kit.pretty(name), [["Click: a signal or a constant · Right click: clear", "", Kit.DISABLED_TEXT]])
+		EntityPanels.show_signal(s, now, "", [["Click: a signal or a constant · Right click: clear", "", Kit.DISABLED_TEXT]])
 		s.clicked.connect(func(button_index: int, _shift: bool) -> void:
 			if button_index == MOUSE_BUTTON_RIGHT:
 				on_constant.call(0)
@@ -516,24 +512,25 @@ static func _comparator(current: String, on_pick: Callable) -> OptionButton:
 
 
 ## Arithmetic: Input (R/G, first signal, operation, R/G, second signal or constant) and Output.
-static func arithmetic(screen, cb: Dictionary) -> Control:
-	var send := func(c: Dictionary) -> void: screen.model.set_combinator(screen.unit, c)
+## Every change goes into the window's own copy of the settings, so the next one, made before the game's
+## answer rebuilds it, keeps it.
+static func arithmetic(screen, gui_cb: Dictionary) -> Control:
+	var cb := gui_cb.duplicate(true)
+	var send := func() -> void: screen.model.set_combinator(screen.unit, cb.duplicate(true))
 	var with := func(key: String, value) -> void:
-		var c := cb.duplicate(true)
 		if value == null:
-			c.erase(key)
+			cb.erase(key)
 		else:
-			c[key] = value
-		send.call(c)
+			cb[key] = value
+		send.call()
 	var signal_setter := func(sig_key: String, const_key: String) -> Callable:
-		return func(type_name: String, name: String) -> void:
-			var c := cb.duplicate(true)
-			if name == "":
-				c.erase(sig_key)
+		return func(sig: Dictionary) -> void:
+			if sig.is_empty():
+				cb.erase(sig_key)
 			else:
-				c[sig_key] = {"type": type_name, "name": name}
-				c.erase(const_key)
-			send.call(c)
+				cb[sig_key] = sig
+				cb.erase(const_key)
+			send.call()
 	var cols := HBoxContainer.new()
 	cols.add_theme_constant_override("separation", Kit.px(12))
 	var input := EntityPanels.column(4)
@@ -543,10 +540,9 @@ static func arithmetic(screen, cb: Dictionary) -> Control:
 	line.add_child(LogicKit.wire_checks(cb.get("first_signal_networks"), func(n: Dictionary) -> void: with.call("first_signal_networks", n)))
 	line.add_child(_operand(screen, cb.get("first_signal"), cb.get("first_constant"), signal_setter.call("first_signal", "first_constant"),
 		func(v: int) -> void:
-			var c := cb.duplicate(true)
-			c.erase("first_signal")
-			c["first_constant"] = v
-			send.call(c), "FirstOperand", EACH_KINDS))
+			cb.erase("first_signal")
+			cb["first_constant"] = v
+			send.call(), "FirstOperand", "arithmetic"))
 	var ops := MenuKit.dropdown(EntityPanels.ARITHMETIC_OPS.map(func(o): return [o, o]), str(cb.get("operation", "*")))
 	ops.name = "Operation"
 	ops.custom_minimum_size.x = Kit.px(56)
@@ -555,16 +551,15 @@ static func arithmetic(screen, cb: Dictionary) -> Control:
 	line.add_child(LogicKit.wire_checks(cb.get("second_signal_networks"), func(n: Dictionary) -> void: with.call("second_signal_networks", n)))
 	line.add_child(_operand(screen, cb.get("second_signal"), cb.get("second_constant"), signal_setter.call("second_signal", "second_constant"),
 		func(v: int) -> void:
-			var c := cb.duplicate(true)
-			c.erase("second_signal")
-			c["second_constant"] = v
-			send.call(c), "SecondOperand", EACH_KINDS))
+			cb.erase("second_signal")
+			cb["second_constant"] = v
+			send.call(), "SecondOperand", "arithmetic"))
 	input.add_child(line)
 	cols.add_child(input)
 	var output := EntityPanels.column(4)
 	output.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	output.add_child(Kit.label("Output", "FHeading"))
-	output.add_child(EntityPanels.choose_slot(screen, _signal(cb.get("output_signal")), EACH_KINDS, signal_setter.call("output_signal", ""), "Output"))
+	output.add_child(EntityPanels.signal_slot(screen, cb.get("output_signal"), SignalKit.kinds("arithmetic"), signal_setter.call("output_signal", ""), "Output"))
 	cols.add_child(output)
 	return cols
 
@@ -620,7 +615,7 @@ const HOLDS := Color8(94, 182, 76)
 
 
 ## Whether a decider condition holds for the input signals (`gui.sig`: r / g lists of [type, name,
-## count]): the bridge sends no per-condition result, so the client works it out as the game does.
+## count, quality?]): the bridge sends no per-condition result, so the client works it out as the game does.
 ## Each operand reads the networks ticked beside it (both unless set); Anything holds if some input
 ## signal passes, Everything if every one does (or there are none), Each like Anything.
 static func condition_holds(c: Dictionary, sig: Dictionary) -> bool:
@@ -629,11 +624,12 @@ static func condition_holds(c: Dictionary, sig: Dictionary) -> bool:
 		return false
 	var a_vals := _input_values(sig, c.get("first_signal_networks"))
 	var second := _signal(c.get("second_signal"))
-	var b := _value_of(_input_values(sig, c.get("second_signal_networks")), second) if second != "" else int(c.get("constant", 0))
+	var second_key := SignalKit.key_of(c.get("second_signal"))
+	var b := _value_of(_input_values(sig, c.get("second_signal_networks")), second_key) if second != "" else int(c.get("constant", 0))
 	var cmp := str(c.get("comparator", "<"))
 	# Anything and Everything leave out the second operand's own signal (Each doesn't): the game compares the others to it.
 	if second != "" and (first == "signal-anything" or first == "signal-everything"):
-		a_vals.erase(second)
+		a_vals.erase(second_key)
 	match first:
 		"signal-anything", "signal-each":
 			for v in a_vals.values():
@@ -645,10 +641,10 @@ static func condition_holds(c: Dictionary, sig: Dictionary) -> bool:
 				if not compare(int(v), cmp, b):
 					return false
 			return true
-	return compare(_value_of(a_vals, first), cmp, b)
+	return compare(_value_of(a_vals, SignalKit.key_of(c.get("first_signal"))), cmp, b)
 
 
-## name -> summed count of the input signals on the chosen networks ({red, green}, both by default).
+## SignalKit.key() -> summed count of the input signals on the chosen networks ({red, green}, both by default).
 static func _input_values(sig: Dictionary, nets) -> Dictionary:
 	var n: Dictionary = nets if nets is Dictionary else {}
 	var out := {}
@@ -659,19 +655,20 @@ static func _input_values(sig: Dictionary, nets) -> Dictionary:
 		if list is Array:
 			for s in list:
 				if s is Array and s.size() >= 3 and int(s[2]) != 0:
-					out[str(s[1])] = int(out.get(str(s[1]), 0)) + int(s[2])
+					var key := SignalKit.key(str(s[0]), str(s[1]), str(s[3]) if s.size() >= 4 else "")
+					out[key] = int(out.get(key, 0)) + int(s[2])
 	# A signal's value is 32-bit and one that adds up to 0 is not on the network (Factorio's networks hold no zeros).
 	var kept := {}
-	for name in out:
-		var v := int(out[name])
+	for key in out:
+		var v := int(out[key])
 		v = ((v + 2147483648) & 0xFFFFFFFF) - 2147483648
 		if v != 0:
-			kept[name] = v
+			kept[key] = v
 	return kept
 
 
-static func _value_of(vals: Dictionary, name: String) -> int:
-	return int(vals.get(name, 0))
+static func _value_of(vals: Dictionary, key: String) -> int:
+	return int(vals.get(key, 0))
 
 
 static func compare(a: int, cmp: String, b: int) -> bool:
@@ -723,24 +720,24 @@ static func _decider_condition(screen, conditions: Array, i: int, send: Callable
 	r.add_child(LogicKit.wire_checks(c.get("first_signal_networks"), func(n: Dictionary) -> void:
 		c["first_signal_networks"] = n
 		send.call()))
-	var set_first := func(t: String, n: String) -> void:
-		if n == "":
+	var set_first := func(picked: Dictionary) -> void:
+		if picked.is_empty():
 			c.erase("first_signal")
 		else:
-			c["first_signal"] = {"type": t, "name": n}
+			c["first_signal"] = picked
 		send.call()
-	r.add_child(EntityPanels.choose_slot(screen, _signal(c.get("first_signal")), SIGNAL_KINDS, set_first, "Signal"))
+	r.add_child(EntityPanels.signal_slot(screen, c.get("first_signal"), SignalKit.kinds("condition"), set_first, "Signal"))
 	r.add_child(_comparator(str(c.get("comparator", "<")), func(v: String) -> void:
 		c["comparator"] = v
 		send.call()))
 	r.add_child(LogicKit.wire_checks(c.get("second_signal_networks"), func(n: Dictionary) -> void:
 		c["second_signal_networks"] = n
 		send.call()))
-	var set_second := func(t: String, n: String) -> void:
-		if n == "":
+	var set_second := func(picked: Dictionary) -> void:
+		if picked.is_empty():
 			c.erase("second_signal")
 		else:
-			c["second_signal"] = {"type": t, "name": n}
+			c["second_signal"] = picked
 			c.erase("constant")
 		send.call()
 	r.add_child(_operand(screen, c.get("second_signal"), c.get("constant", 0), set_second, func(v: int) -> void:
@@ -751,8 +748,8 @@ static func _decider_condition(screen, conditions: Array, i: int, send: Callable
 		var x := Kit.close_button()
 		x.tooltip_text = "Remove this condition"
 		x.pressed.connect(func() -> void:
-			conditions.remove_at(i)
-			send.call())
+			if EntityPanels.take_out(conditions, c):
+				send.call())
 		LogicKit.push_right(r, x)
 	return outer
 
@@ -764,13 +761,13 @@ static func _outputs_editor(screen, outputs: Array, send: Callable, node_name: S
 		var o: Dictionary = outputs[i] if outputs[i] is Dictionary else {}
 		outputs[i] = o
 		var r := EntityPanels.row(6)
-		var set_sig := func(t: String, n: String) -> void:
-			if n == "":
-				outputs.remove_at(i)
+		var set_sig := func(sig: Dictionary) -> void:
+			if sig.is_empty():
+				EntityPanels.take_out(outputs, o)
 			else:
-				o["signal"] = {"type": t, "name": n}
+				o["signal"] = sig
 			send.call()
-		r.add_child(EntityPanels.choose_slot(screen, _signal(o.get("signal")), SIGNAL_KINDS, set_sig, "Output"))
+		r.add_child(EntityPanels.signal_slot(screen, o.get("signal"), SignalKit.kinds("output"), set_sig, "Output"))
 		var copy := bool(o.get("copy_count_from_input", true))
 		var modes := EntityPanels.column(0)
 		var group := ButtonGroup.new()
@@ -781,7 +778,8 @@ static func _outputs_editor(screen, outputs: Array, send: Callable, node_name: S
 		const_radio.focus_mode = Control.FOCUS_NONE
 		const_radio.button_pressed = not copy
 		const_radio.toggled.connect(func(on: bool) -> void:
-			if on and copy:
+			# (Read now, not as built: the other radio may have been clicked since, with no answer yet.)
+			if on and bool(o.get("copy_count_from_input", true)):
 				o["copy_count_from_input"] = false
 				send.call())
 		const_row.add_child(const_radio)
@@ -797,7 +795,7 @@ static func _outputs_editor(screen, outputs: Array, send: Callable, node_name: S
 		input_radio.focus_mode = Control.FOCUS_NONE
 		input_radio.button_pressed = copy
 		input_radio.toggled.connect(func(on: bool) -> void:
-			if on and not copy:
+			if on and not bool(o.get("copy_count_from_input", true)):
 				o["copy_count_from_input"] = true
 				send.call())
 		input_row.add_child(input_radio)
@@ -809,15 +807,15 @@ static func _outputs_editor(screen, outputs: Array, send: Callable, node_name: S
 		var x := Kit.close_button()
 		x.tooltip_text = "Remove this output"
 		x.pressed.connect(func() -> void:
-			outputs.remove_at(i)
-			send.call())
+			if EntityPanels.take_out(outputs, o):
+				send.call())
 		LogicKit.push_right(r, x)
 		col.add_child(r)
 	var add := LogicKit.wide_button(add_text, func() -> void:
 		if screen.picker != null:
-			screen.picker.choose(SIGNAL_KINDS, func(t: String, n: String) -> void:
-				if n != "":
-					outputs.append({"signal": {"type": t, "name": n}, "copy_count_from_input": true})
+			screen.picker.choose_signal(SignalKit.kinds("output"), func(sig: Dictionary) -> void:
+				if not sig.is_empty():
+					outputs.append({"signal": sig, "copy_count_from_input": true})
 					send.call()))
 	add.name = "Add" + node_name
 	col.add_child(add)
@@ -830,6 +828,8 @@ const SELECTOR_MODES := [["select", "Select input"], ["count", "Count inputs"], 
 	["quality-transfer", "Quality transfer"], ["quality-select", "Select quality"], ["time", "Time"]]
 const SELECTOR_OPS := ["select", "count", "random", "stack-size", "rocket-capacity", "quality-filter", "quality-transfer",
 	"quality-select", "time"]
+## The three quality operations; Factorio only offers them while the "quality" mod is active.
+const SELECTOR_QUALITY_OPS := ["quality-filter", "quality-transfer", "quality-select"]
 const SELECTOR_TEXT := {
 	"select": "Selects a specific signal out of all input signals, based on criteria.",
 	"count": "Outputs the number of distinct input signals.",
@@ -843,32 +843,45 @@ const SELECTOR_TEXT := {
 }
 
 
+## The modes the dropdown offers: all nine while the active mods are unknown (empty `mods`: not connected, mock)
+## or include "quality"; without it the quality operations are hidden, except the one `op` is already set to.
+static func selector_modes(mods: Dictionary, op: String) -> Array:
+	if mods.is_empty() or mods.has("quality"):
+		return SELECTOR_MODES
+	return SELECTOR_MODES.filter(func(m): return not SELECTOR_QUALITY_OPS.has(m[0]) or m[0] == op)
+
+
 ## The selector combinator: "Mode of operation", what the mode does, and its settings.
-static func selector(screen, cb: Dictionary) -> Control:
+static func selector(screen, gui_cb: Dictionary) -> Control:
+	var cb := gui_cb.duplicate(true)  # (as arithmetic's)
 	var box := EntityPanels.column(8)
 	var op := str(cb.get("operation", "select"))
-	var send := func(c: Dictionary) -> void: screen.model.set_combinator(screen.unit, c)
+	var send := func() -> void: screen.model.set_combinator(screen.unit, cb.duplicate(true))
 	var with := func(key: String, value) -> void:
-		var c := cb.duplicate(true)
 		if value == null:
-			c.erase(key)
+			cb.erase(key)
 		else:
-			c[key] = value
-		send.call(c)
+			cb[key] = value
+		send.call()
 	var mode_row := EntityPanels.row(8)
 	mode_row.add_child(Kit.label("Mode of operation", "FHeading"))
-	var modes := MenuKit.dropdown(SELECTOR_MODES.map(func(m): return [m[1], m[0]]), op)
+	var mode_list := selector_modes(ModFiles.active_mods(), op)
+	var set_mode := func(i: int) -> void:
+		cb.clear()
+		cb["operation"] = mode_list[i][0]
+		send.call()
+	var modes := MenuKit.dropdown(mode_list.map(func(m): return [m[1], m[0]]), op)
 	modes.name = "SelectorMode"
 	modes.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	modes.item_selected.connect(func(i: int) -> void: send.call({"operation": SELECTOR_MODES[i][0]}))
+	modes.item_selected.connect(set_mode)
 	mode_row.add_child(modes)
 	box.add_child(mode_row)
 	box.add_child(MenuKit.paragraph(str(SELECTOR_TEXT.get(op, "")), 380))
 	box.add_child(LogicKit.line())
 	var sig_row := func(key: String, label: String) -> Control:
 		var r := EntityPanels.row(6)
-		r.add_child(EntityPanels.choose_slot(screen, _signal(cb.get(key)), SIGNAL_KINDS,
-			func(t: String, n: String) -> void: with.call(key, _sig_value(t, n)), label))
+		r.add_child(EntityPanels.signal_slot(screen, cb.get(key), SignalKit.kinds("output"),
+			func(sig: Dictionary) -> void: with.call(key, sig if not sig.is_empty() else null), label))
 		var l := Kit.label(label)
 		l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		r.add_child(l)
@@ -878,8 +891,8 @@ static func selector(screen, cb: Dictionary) -> Control:
 			var r := EntityPanels.row(6)
 			r.add_child(Kit.label("Index"))
 			r.add_child(_comparator(str(cb.get("index_comparator", "=")), func(v: String) -> void: with.call("index_comparator", v)))
-			r.add_child(EntityPanels.choose_slot(screen, _signal(cb.get("index_signal")), SIGNAL_KINDS,
-				func(t: String, n: String) -> void: with.call("index_signal", _sig_value(t, n)), "Index signal (or a constant)"))
+			r.add_child(EntityPanels.signal_slot(screen, cb.get("index_signal"), SignalKit.kinds("condition"),
+				func(sig: Dictionary) -> void: with.call("index_signal", sig if not sig.is_empty() else null), "Index signal (or a constant)"))
 			if _signal(cb.get("index_signal")) == "":
 				r.add_child(EntityPanels.number_box(int(cb.get("index_constant", 0)), func(v: int) -> void: with.call("index_constant", v), 56))
 			box.add_child(r)
@@ -897,12 +910,13 @@ static func selector(screen, cb: Dictionary) -> Control:
 			box.add_child(r)
 		"quality-filter":
 			var qf: Dictionary = cb.get("quality_filter") if cb.get("quality_filter") is Dictionary else {}
+			var set_qf := func(key: String, v: String) -> void:
+				qf[key] = v
+				with.call("quality_filter", {"quality": str(qf.get("quality", "normal")), "comparator": str(qf.get("comparator", "="))})
 			var r := EntityPanels.row(6)
 			r.add_child(Kit.label("Quality"))
-			r.add_child(_comparator(str(qf.get("comparator", "=")), func(v: String) -> void:
-				with.call("quality_filter", {"quality": str(qf.get("quality", "normal")), "comparator": v})))
-			r.add_child(_quality_dropdown(str(qf.get("quality", "normal")), func(q: String) -> void:
-				with.call("quality_filter", {"quality": q, "comparator": str(qf.get("comparator", "="))})))
+			r.add_child(_comparator(str(qf.get("comparator", "=")), func(v: String) -> void: set_qf.call("comparator", v)))
+			r.add_child(_quality_dropdown(str(qf.get("quality", "normal")), func(q: String) -> void: set_qf.call("quality", q)))
 			box.add_child(r)
 		"quality-transfer":
 			var from_signal := bool(cb.get("select_quality_from_signal", false))
@@ -939,29 +953,52 @@ static func _quality_dropdown(current: String, on_pick: Callable) -> OptionButto
 ## each with its on/off checkbox, group name, rename and delete, and a 10-wide row of signals
 ## (click one to change its value, right click to remove it), and "Add section".
 static func constant(screen, cb: Dictionary) -> Control:
+	if screen.picker != null:
+		screen.picker.want_index()  # so the first click already knows where the quality is chosen
 	var sections: Array = (cb.get("sections") as Array).duplicate(true) if cb.get("sections") is Array else []
 	if sections.is_empty():
 		sections.append({"g": "", "on": 1, "m": 1, "s": (cb.get("signals") as Array).duplicate(true) if cb.get("signals") is Array else []})
-	var on := bool(cb.get("enabled", true))
-	var send := func(enabled: bool) -> void:
-		screen.model.set_combinator(screen.unit, {"enabled": enabled, "sections": sections, "signals": sections[0].get("s", []) if not sections.is_empty() else []})
+	# Sections in one group have the same signals: one list here too, so that a change in one is sent with all of them.
+	var of_group := {}
+	for sec: Dictionary in sections:
+		var g := str(sec.get("g", ""))
+		if not (sec.get("s") is Array):
+			sec["s"] = []
+		if g != "":
+			sec["s"] = of_group.get_or_add(g, sec["s"])
+	var output := [bool(cb.get("enabled", true))]  # (shared by the closures: a number box sent after the switch must not turn it back)
+	var send := func() -> void:
+		var msg := {"enabled": output[0], "sections": sections}
+		if sections.is_empty() or sections[0].has("s"):
+			msg["signals"] = sections[0]["s"] if not sections.is_empty() else []
+		screen.model.set_combinator(screen.unit, msg)
 	var box := EntityPanels.column(6)
 	box.add_child(Kit.label("Output", "FHeading"))
-	var sw := LogicKit.switch("Off", "On", "right" if on else "left", func(s: String) -> void: send.call(s == "right"))
+	var sw := LogicKit.switch("Off", "On", "right" if output[0] else "left", func(s: String) -> void:
+		output[0] = s == "right"
+		send.call())
 	sw.name = "OutputSwitch"
 	box.add_child(sw)
 	var frame := Kit.panel("FDeepFrame")
 	var list := EntityPanels.column(4)
 	frame.add_child(LogicKit.padded(list, 4, 4))
 	for i in sections.size():
-		list.add_child(_section(screen, sections[i], i, sections, func() -> void: send.call(on)))
+		list.add_child(_section(screen, sections[i], i, sections, send))
 	var add := LogicKit.wide_button("Add section", func() -> void:
 		sections.append({"g": "", "on": 1, "m": 1, "s": []})
-		send.call(on))
+		send.call())
 	add.name = "AddSection"
 	list.add_child(add)
 	box.add_child(frame)
 	return box
+
+
+## A signal in a constant combinator's section: [type, name, count, quality?].
+static func _constant_row(sig: Dictionary, count: int) -> Array:
+	var row := [sig["type"], sig["name"], count]
+	if sig.has("quality"):
+		row.append(sig["quality"])
+	return row
 
 
 static func _section(screen, sec: Dictionary, index: int, sections: Array, send: Callable) -> Control:
@@ -983,7 +1020,18 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 	editor.name = "GroupEditor"
 	editor.visible = false
 	var set_group := func(g: String) -> void:
-		sec["g"] = g.strip_edges()
+		var was := str(sec.get("g", ""))
+		var to := g.strip_edges()
+		if to != was and to != "":
+			# Its signals are the group's now, which the game's answer brings. Until then none are sent for it: the next
+			# change would put these in the group's place, for every chest, hub and character in it.
+			sec.erase("s")
+		elif to != was:
+			# It keeps the signals; the others in the group it left send none until the answer (they share one list here).
+			for other: Dictionary in sections:
+				if not is_same(other, sec) and str(other.get("g", "")) == was:
+					other.erase("s")
+		sec["g"] = to
 		editor.visible = false
 		send.call()
 	var er := EntityPanels.row(6)
@@ -1002,6 +1050,7 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 			field.release_focus()
 			field.accept_event()
 	field.gui_input.connect(on_key)
+	LogicKit.icon_textbox(field, screen, "logistic_group")
 	er.add_child(field)
 	var ok_btn := Button.new()
 	ok_btn.theme_type_variation = "FGreenButton"
@@ -1064,16 +1113,21 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 		send_mult.call(mult_box.text)
 	mult_box.text_submitted.connect(on_mult_submit)
 	mult_box.focus_exited.connect(on_mult_exit)
+	mult_box.set_meta("sends_when_left", true)  # (machine_screen.gd)
 	head.add_child(mult_box)
 	var trash := LogicKit.tool_button("icons/mip/trash.png", "Delete this section", func() -> void:
-		sections.remove_at(index)
-		send.call(), "FRedButton")
+		if EntityPanels.take_out(sections, sec):
+			send.call(), "FRedButton")
 	LogicKit.push_right(head, trash)
 	col.add_child(bar)
 	col.add_child(editor)
 	var list: Array = sec.get("s") if sec.get("s") is Array else []
 	sec["s"] = list
-	var qualities := SpacePanels._unlocked_qualities(screen)
+	# Whether `entry` can still be changed here: not once it was taken out, nor once the section's signals are a group's
+	# this window doesn't know yet (set_group).
+	var own := func(entry: Array) -> bool: return is_same(sec.get("s"), list) and EntityPanels.place_of(list, entry) >= 0
+	# Without the chooser's own quality row (an older bridge) a signal's quality is set in a row under its section.
+	var qualities: Array = SpacePanels._unlocked_qualities(screen) if screen.picker == null or not screen.picker.has_index() else []
 	var q_panel := EntityPanels.row(6)
 	q_panel.name = "SignalQualityEditor"
 	q_panel.visible = false
@@ -1086,12 +1140,13 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 			return
 		var entry_k: Array = list[k]
 		var cur_q := str(entry_k[3]) if entry_k.size() >= 4 and str(entry_k[3]) != "" else "normal"
-		q_panel.add_child(Kit.label(Kit.pretty(str(entry_k[1]))))
+		q_panel.add_child(Kit.label(SignalKit.label(str(entry_k[0]), str(entry_k[1]))))
 		var on_pick_q := func(q: String) -> void:
-			var updated := [entry_k[0], entry_k[1], int(entry_k[2])]
+			if not own.call(entry_k):
+				return
+			entry_k.resize(3)
 			if q != "" and q != "normal":
-				updated.append(q)
-			list[k] = updated
+				entry_k.append(q)
 			send.call()
 		q_panel.add_child(SpacePanels.quality_row(qualities, cur_q, on_pick_q))
 		var close_q := Kit.close_button()
@@ -1106,23 +1161,19 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 	var grid := Kit.slot_grid(Kit.COLUMNS)
 	grid.name = "Signals"
 	for i in ceili((list.size() + 1) / float(Kit.COLUMNS)) * Kit.COLUMNS:
-		var k := i
 		var entry: Array = list[i] if i < list.size() and list[i] is Array else []
 		var s := Slot.new()
 		s.theme_type_variation = "FSlotButton"
 		if entry.size() >= 3:
-			var q := str(entry[3]) if entry.size() >= 4 else ""
-			if q != "" and q != "normal":
-				s.set_extra({"quality": q})
-			s.set_stack(str(entry[1]), int(entry[2]))
-			var lines := Slot.extra_lines({"quality": q}) if q != "" and q != "normal" else []
-			lines.append(["%d" % int(entry[2])])
-			lines.append(["Click: the signal and its value · Right click: remove", "", Kit.DISABLED_TEXT])
-			s.set_tip(Kit.pretty(str(entry[1])), lines)
+			EntityPanels.show_signal(s, SignalKit.id(str(entry[0]), str(entry[1]), str(entry[3]) if entry.size() >= 4 else ""), "",
+				[["%d" % int(entry[2])], ["Click: the signal and its value · Right click: remove", "", Kit.DISABLED_TEXT]], int(entry[2]))
 		else:
 			s.set_tip("Add a signal", [["Click: choose a signal", "", Kit.DISABLED_TEXT]])
 		var on_slot_click := func(button_index: int, _shift: bool) -> void:
-			if k < list.size():
+			if not entry.is_empty():
+				if not own.call(entry):
+					return
+				var k := EntityPanels.place_of(list, entry)
 				if button_index == MOUSE_BUTTON_RIGHT:
 					list.remove_at(k)
 					if int(screen.get_meta("cc_edit_sec", -1)) == index and int(screen.get_meta("cc_edit_sig", -1)) == k:
@@ -1130,27 +1181,31 @@ static func _section(screen, sec: Dictionary, index: int, sections: Array, send:
 						screen.remove_meta("cc_edit_sig")
 					send.call()
 				elif button_index == MOUSE_BUTTON_LEFT and screen.picker != null:
+					# Factorio's "Set request" popup: swap the signal, or set its value below.
+					# (Written into the row itself, which may have moved in the list since: `own`.)
+					var cur_q := str(entry[3]) if entry.size() >= 4 else ""
+					var swap := func(sig: Dictionary) -> void:
+						if not sig.is_empty() and own.call(entry):
+							var q: String = SignalKit.quality_of(sig) if screen.picker.offers_quality() else (str(entry[3]) if entry.size() >= 4 else "")
+							if not SignalKit.takes_quality(str(sig["type"]), str(sig["name"])):
+								q = ""
+							entry.assign(_constant_row(SignalKit.id(str(sig["type"]), str(sig["name"]), q), int(entry[2])))
+							send.call()
+					var set_value := func(v: int) -> void:
+						if own.call(entry):
+							var takes: bool = screen.picker.offers_quality() and SignalKit.takes_quality(str(entry[0]), str(entry[1]))
+							var q: String = screen.picker.quality() if takes else (str(entry[3]) if entry.size() >= 4 else "")
+							entry.assign(_constant_row(SignalKit.id(str(entry[0]), str(entry[1]), q), v))
+							send.call()
+					screen.picker.choose_with_value(SignalKit.kinds("constant"), swap, int(entry[2]), set_value, cur_q)
 					if qualities.size() > 1:
 						screen.set_meta("cc_edit_sec", index)
 						screen.set_meta("cc_edit_sig", k)
 						fill_q_panel.call(k)
-					# Factorio's "Set request" popup: swap the signal, or set its value below.
-					var swap := func(type_name: String, name: String) -> void:
-						if name != "":
-							var cur_q := str(list[k][3]) if (list[k] as Array).size() >= 4 else ""
-							var next := [type_name, name, int(list[k][2])]
-							if cur_q != "" and cur_q != "normal":
-								next.append(cur_q)
-							list[k] = next
-							send.call()
-					var set_value := func(v: int) -> void:
-						list[k][2] = v
-						send.call()
-					screen.picker.choose_with_value(PLAIN_KINDS, swap, int(list[k][2]), set_value)
 			elif button_index == MOUSE_BUTTON_LEFT and screen.picker != null:
-				screen.picker.choose(PLAIN_KINDS, func(type_name: String, name: String) -> void:
-					if name != "":
-						list.append([type_name, name, 1])
+				screen.picker.choose_signal(SignalKit.kinds("constant"), func(sig: Dictionary) -> void:
+					if not sig.is_empty() and is_same(sec.get("s"), list):
+						list.append(_constant_row(sig, 1))
 						send.call())
 		s.clicked.connect(on_slot_click)
 		grid.add_child(s)

@@ -16,9 +16,11 @@ extends VBoxContainer
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Commands := preload("res://scripts/ui/factorio/console_commands.gd")
 const Switches := preload("res://scripts/switches.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
 ## A [gps=…] link was clicked, or a line with one arrived (`clicked` false): position in tiles.
 signal gps(at: Vector2, surface: String, clicked: bool)
@@ -32,6 +34,8 @@ const MAX_HISTORY := 100
 static var complete_names := Switches.on("--chat-names")
 
 var model
+## item_picker.gd, for the line's icon button (factorio_ui.gd sets it).
+var picker = null
 ## Runs the / lines (factorio_ui.gd gives it RCON and the windows).
 var console := Commands.new()
 ## Players whose chat /ignore hides here: name -> true.
@@ -80,6 +84,7 @@ func _ready() -> void:
 	_input.visible = false
 	_input.text_submitted.connect(_submit)
 	_input.gui_input.connect(_on_input_key)
+	LogicKit.icon_textbox(_input, self, "chat", true)
 	add_child(_input)
 	var arrived := func(_f: String, text: String) -> void:
 		for tok in RichText.parse(text):
@@ -276,18 +281,29 @@ func _refresh() -> void:
 		if str(label.get_meta("sig")) != sig:
 			label.set_meta("sig", sig)
 			label.clear()
+			var tag := str(l[5]) if l.size() > 5 else ""
 			var name_color: Color = l[3] if l.size() > 3 and l[3] is Color and (l[3] as Color).a > 0.0 else Color(0.75, 0.88, 1.0)
 			if from != "":
 				label.push_color(name_color)
-				label.add_text(from)
+				label.add_text(from + (" " + tag if tag != "" else ""))
 				label.pop()
 				label.push_color(Kit.WHITE)
-				label.add_text(": ")
+				label.add_text(mark(str(l[4]) if l.size() > 4 else "", model.my_name()) + ": ")
 				label.pop()
 			RichText.fill(label, str(l[1]), Kit.WHITE if from != "" else Kit.YELLOW_TEXT, Kit.px(18))
 		label.modulate.a = float(shown[i][1])
 		# Links take clicks only while the chat is open; otherwise the world gets them.
 		label.mouse_filter = Control.MOUSE_FILTER_STOP if is_open() else Control.MOUSE_FILTER_IGNORE
+
+
+## What stands after the name: a shout's and a whisper's mark. `to` is the message's; `me` this player's name.
+static func mark(to: String, me: String) -> String:
+	if to == "":
+		return ""
+	var key := "shout" if to == "*" else "whisper"
+	var word := LocaleNames.lookup("command-output", key)
+	var shown := " (%s)" % (word if word != "" else key)
+	return shown if to in ["*", me] else " -> " + to + shown
 
 
 func _on_meta(meta) -> void:

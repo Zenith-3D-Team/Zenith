@@ -14,6 +14,7 @@ tools/test_relay.py runs it against the mock with lost packets.
 
 import argparse
 import json
+import secrets
 import pathlib
 import socket
 import struct
@@ -33,7 +34,7 @@ HEADER = struct.Struct(">I")
 class RelayClient:
     """One TCP connection to a relay, as bridge.gd's relay link: says what it is, then frames."""
 
-    def __init__(self, host, port, kind=relay_mod.GAME, timeout=5.0, rcvbuf=0):
+    def __init__(self, host, port, kind=relay_mod.GAME, timeout=5.0, rcvbuf=0, password=""):
         self.sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
         if rcvbuf:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
@@ -43,8 +44,17 @@ class RelayClient:
         self.buf = bytearray()
         self.refused = None
         self.closed = False
-        self.sock.sendall(kind)
+        asks, nonce = kind, secrets.token_bytes(relay_mod.NONCE)
+        if password:
+            asks = {relay_mod.GAME: relay_mod.GAME_PASSWORD, relay_mod.RCON: relay_mod.RCON_PASSWORD}[kind]
+        self.sock.sendall(asks + (nonce if password else b""))
         self.greeting = self._exact(4, timeout)
+        if self.greeting == relay_mod.CHALLENGE:
+            theirs = self._exact(relay_mod.NONCE, timeout)
+            self.sock.sendall(relay_mod.proof(password, "zenith", asks, nonce, theirs))
+            self.greeting = self._exact(4, timeout)
+            if self.greeting == kind and self._exact(relay_mod.NONCE, timeout) != relay_mod.proof(password, "relay", asks, nonce, theirs):
+                raise ConnectionError("the relay didn't prove that it knows the password")
         if self.greeting == relay_mod.REFUSED:
             why = self.frame(timeout)
             self.refused = why.decode("utf-8", "replace") if why is not None else "?"
@@ -254,11 +264,11 @@ def start_relay(bridge_port, **options):
     return relay, thread, stop
 
 
-def check(host, port, seconds=30.0, reconnect=False, relay=None, say=print):
+def check(host, port, seconds=30.0, reconnect=False, relay=None, say=print, password=""):
     """Plays through the relay at host:port; returns a list of failures (empty: all came through)."""
     failures = []
     sid = "relay-check-%d" % int(time.time() * 1000)
-    link = RelayClient(host, port)
+    link = RelayClient(host, port, password=password)
     if link.refused is not None:
         return ["the relay refused: " + link.refused]
     if link.greeting != relay_mod.GAME:
@@ -278,7 +288,7 @@ def check(host, port, seconds=30.0, reconnect=False, relay=None, say=print):
     # The same Zenith again (a dropped connection): the same session goes on, nothing new to load.
     link.close()
     time.sleep(0.3)
-    link = RelayClient(host, port)
+    link = RelayClient(host, port, password=password)
     s.link = link
     welcomes, datagrams = s.welcomes, s.datagrams
     s.hello()
@@ -296,7 +306,7 @@ def check(host, port, seconds=30.0, reconnect=False, relay=None, say=print):
 
     # A new session (Zenith restarted): welcomed, and the world comes again.
     time.sleep(0.3)
-    link = RelayClient(host, port)
+    link = RelayClient(host, port, password=password)
     s2 = Session(link, sid + "-new")
     s2.hello()
     whole = s2.run(seconds, lambda x: x.complete())
@@ -313,7 +323,9 @@ def main():
     parser.add_argument("--bridge-port", type=int, help="start a relay here, in front of this bridge port")
     parser.add_argument("--seconds", type=float, default=30.0, help="how long the world may take to come")
     parser.add_argument("--reconnect", action="store_true", help="also drop the connection and come back, then a new session")
+    parser.add_argument("--password-file", help="the file with the relay's password (server/data/relay-password.txt there)")
     args = parser.parse_args()
+    password = pathlib.Path(args.password_file).read_text(encoding="utf-8-sig").strip() if args.password_file else ""
     relay = None
     if args.relay:
         host, _, port = args.relay.rpartition(":")
@@ -324,7 +336,7 @@ def main():
         print("relay on %s:%d in front of the bridge at 127.0.0.1:%d" % (host, port, args.bridge_port))
     else:
         parser.error("--relay or --bridge-port")
-    failures = check(host, port, args.seconds, args.reconnect, relay)
+    failures = check(host, port, args.seconds, args.reconnect, relay, password=password)
     if relay is not None:
         stop.set()
     for f in failures:

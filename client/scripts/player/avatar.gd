@@ -3,6 +3,7 @@ extends Node3D
 ## hidden and follows the vehicle (the camera follows it), and the vehicle is drawn as a mover.
 
 const Visuals := preload("res://scripts/world/visuals.gd")
+const PlainLit := preload("res://scripts/world/plain_lit.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const CharacterPose := preload("res://scripts/player/character_pose.gd")
 const CharacterAnim := preload("res://scripts/player/character_anim.gd")
@@ -16,6 +17,10 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const CharacterPoints := preload("res://scripts/player/character_points.gd")
 const Switches := preload("res://scripts/switches.gd")
+const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
+const FreeLater := preload("res://scripts/world/free_later.gd")
+const LampColor := preload("res://scripts/world/lamp_color.gd")
 
 const FOLLOW_RATE := 18.0
 
@@ -41,8 +46,12 @@ var mine_hint_msec := -1
 ## The vehicle the character sits in (its unit number), or 0, its speed in km/h, and its heading
 ## (radians clockwise from north, from `me.vo`; NAN when on foot or unknown).
 var vehicle := 0
+## In it but not its driver (`me` pas).
+var passenger := false
 var vehicle_speed := 0.0
 var vehicle_heading := NAN
+## From the vehicle's own spot to where it is drawn, for one that flies (helicopters.gd): the camera goes along.
+var ride_lift := Vector3.ZERO
 ## Q15: `--vehicle-map-facing=off` keeps the map/minimap arrow on the character's own facing while riding.
 static var vehicle_map_facing := Switches.on("--vehicle-map-facing")
 ## The shield in the armour and its most (`me` `sd`, `msd`; 0 without shields), for add-ons
@@ -54,6 +63,7 @@ var max_shield := 0
 var heard_me := false
 
 var _target := Vector3.ZERO
+var _exiting := false
 var _gltf_mine_clock := CharacterAnim.MINE_LOOP * 0.35
 var _gltf_mine_strike := false
 ## The last few positions the mod sent and their ticks (`me`'s k): the avatar is drawn between them
@@ -179,13 +189,34 @@ var _first_person := false
 static var gltf_rig_enabled := not Switches.has("--character-rig=old")
 ## rig-weapons: the rigged engineer holds Factorio's one gun (_make_gun(), as the old engineer) for every
 ## hand weapon, as the game's idle_gun / running_gun sheets show; `--rig-gun=pistol` = the pack's pistol
-## for all, holstered on the back between shots, as before.
+## for all, holstered on the back between shots, as before. A submachine gun is the pack's own where it brings
+## one (`--rig-gun=one` = Factorio's one gun for it too, as before).
 static var rig_gun_pistol := Switches.has("--rig-gun=pistol")
+static var rig_gun_one := Switches.has("--rig-gun=one")
+## The gun in the character's selected slot (item name, "" for none): main.gd, from `guns`.
+var weapon := ""
 static var rig_muzzle_old := Switches.has("--rig-muzzle=old")
+## --char-model-async=off: legacy synchronous character model / glTF load on the main thread.
+static var char_model_async := Switches.on("--char-model-async")
+## Test/caller override to exercise async loading without a WorldMirror; automatic in-game (world != null).
+var async_load := false
 var _gltf: CharacterGltf = null
-var _char_color := Color(0.869, 0.5, 0.13, 1.0)
+var _char_color := CharacterGltf.DEFAULT_COLOR
+var _mech_paint: ShaderMaterial
 var _packs_version := -1
 var _body_source := ""
+var _pending_kind := ""
+var _pending_rig_model := ""
+var _pending_rig_lookup := ""
+var _pending_gltf: CharacterGltf = null
+var _pending_gltf_src := ""
+var _pending_gltf_gen := 0
+var _body_req_gen := 0
+var _failed_gltf_src := ""
+var _failed_gltf_pack_ver := -1
+var _rig_lookup_loaded := ""
+var _rig_source_loaded := ""
+var _rig_mesh_loaded: Mesh = null
 var _rig: MultiMeshInstance3D
 var _pose: CharacterPose
 var _anim := CharacterAnim.new()
@@ -235,7 +266,7 @@ var _jets: Array = []
 
 const BODY_MODEL := "character"
 const MECH_ARMOR := "mech-armor"
-const MECH_MODEL := "character-mech-armor"
+const MECH_MODEL := ModelLibrary.CreatureModels.MECH_MODEL
 ## Factorio's look per armour (entities.lua's character animations): heavy and modular armour add
 ## the level 2 layer, power armour the level 3 one; light armour (and modded armour) keeps the plain
 ## look. The looks share the character's skeleton and animations (tools/models/armour_looks.py).
@@ -257,14 +288,14 @@ func _ready() -> void:
 	# I22: warm white, as the owner sees Factorio's (its light is {1, 1, 1}, but drawn into a warm
 	# night it reads as an incandescent torch); the near-white before read blue-white against the
 	# night's blue ambient. About 3,300 K.
-	_lantern.light_color = Color(1.0, 0.86, 0.68)
+	_lantern.light_color = LampColor.of(Color(1.0, 0.86, 0.68))
 	_lantern.omni_range = 11.0
 	_lantern.position = Vector3(0, LANTERN_HEIGHT, 0)
 	_lantern.light_energy = 0.0
 	_lantern.shadow_enabled = true
 	_lantern.omni_shadow_mode = OmniLight3D.SHADOW_DUAL_PARABOLOID if lantern_dual_paraboloid else OmniLight3D.SHADOW_CUBE
 	add_child(_lantern)
-	_flashlight.light_color = Color(1.0, 0.83, 0.62)
+	_flashlight.light_color = LampColor.of(Color(1.0, 0.83, 0.62))
 	var casters := NOT_SELF if item_light_shadows else NOT_SELF & ~ItemCards.BELT_LAYER
 	_lantern.shadow_caster_mask = casters
 	if flashlight_mode == "old":
@@ -302,16 +333,418 @@ func _ready() -> void:
 	_rebuild_body()
 
 
+func _enter_tree() -> void:
+	_exiting = false
+
+
 func _exit_tree() -> void:
+	_exiting = true
+	_cancel_pending()
 	if _belt_step >= 0:
 		Settings.unlisten(_read_belt_step)
 		_belt_step = -1
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		_cancel_pending()
+
+
+func _free_node(n: Node) -> void:
+	if n == null or not is_instance_valid(n):
+		return
+	if Switches.pipe_warm_complete() and n.is_inside_tree() and not _exiting and not is_queued_for_deletion():
+		FreeLater.node(n)
+	else:
+		n.queue_free()
 
 
 static func _source_path(model_name: String) -> String:
 	var src := ModelLibrary.source_of(model_name)
 	if src.begins_with(ModelLibrary.GLTF_SOURCE):
 		return src.substr(ModelLibrary.GLTF_SOURCE.length())
+	return ""
+
+
+static func rig_lookup(model_name: String) -> String:
+	if not model_name.contains("@") and CharacterGltf.is_gltf_character(_source_path(model_name)):
+		return model_name + "@" + ModelPacks.WUBE3DP_ID
+	return model_name
+
+
+## Character models pre-queued during join (world.gd _on_welcome) so armor swaps never stall play.
+## When a rigged glTF character pack is active (CharacterGltf handles non-mech armor shells directly),
+## omit bare BODY_MODEL ("character") so ModelLibrary never duplicate-parses the pack's character.glb.
+static func preload_model_names() -> Array[String]:
+	var seen := {}
+	var out: Array[String] = []
+	var add_name := func(n: String) -> void:
+		if n != "" and not seen.has(n):
+			seen[n] = true
+			out.append(n)
+	if not ModelPacks.is_ready():
+		add_name.call(MECH_MODEL)
+		if not gltf_rig_enabled:
+			add_name.call(BODY_MODEL + "@" + ModelPacks.WUBE3DP_ID)
+			for v: Variant in LOOKS.values():
+				add_name.call(str(v))
+		return out
+	var has_gltf := CharacterGltf.is_gltf_character(_source_path(BODY_MODEL))
+	if gltf_rig_enabled and has_gltf:
+		add_name.call(MECH_MODEL)
+		add_name.call(rig_lookup(BODY_MODEL))
+		return out
+	add_name.call(rig_lookup(BODY_MODEL))
+	for v: Variant in LOOKS.values():
+		add_name.call(str(v))
+	return out
+
+
+func _use_async() -> bool:
+	return char_model_async and (world != null or async_load)
+
+
+## True while an async character model or glTF rig load is waiting to finish (main.gd join_left).
+func has_pending_model() -> bool:
+	return _pending_kind != ""
+
+
+func _cancel_pending() -> void:
+	_body_req_gen += 1
+	_pending_kind = ""
+	_pending_rig_model = ""
+	_pending_rig_lookup = ""
+	_pending_gltf_src = ""
+	_pending_gltf_gen = 0
+	if _pending_gltf != null:
+		if is_instance_valid(_pending_gltf):
+			_pending_gltf.cancel_async_load()
+			if _pending_gltf.is_inside_tree():
+				_pending_gltf.queue_free()
+			else:
+				_pending_gltf.free()
+		_pending_gltf = null
+
+
+func _gltf_source_if_wanted() -> String:
+	if not gltf_rig_enabled or armor == MECH_ARMOR:
+		return ""
+	var char_path := _source_path(BODY_MODEL)
+	if char_path == "" or (char_path == _failed_gltf_src and ModelPacks.version == _failed_gltf_pack_ver):
+		return ""
+	if CharacterGltf.is_gltf_character(char_path):
+		return char_path
+	return ""
+
+
+func _clear_body() -> void:
+	if _gltf != null and is_instance_valid(_gltf):
+		if _gltf._anim_player != null and is_instance_valid(_gltf._anim_player):
+			_gltf._anim_player.stop()
+		if _gltf._pistol_anim != null and is_instance_valid(_gltf._pistol_anim):
+			_gltf._pistol_anim.stop()
+		if _gltf._smg_anim != null and is_instance_valid(_gltf._smg_anim):
+			_gltf._smg_anim.stop()
+	for n in _body:
+		if n != null and is_instance_valid(n):
+			_free_node(n as Node)
+	if _pickaxe != null and is_instance_valid(_pickaxe):
+		_free_node(_pickaxe)
+	if _gun != null and is_instance_valid(_gun):
+		_free_node(_gun)
+	_body.clear()
+	_body_at.clear()
+	_materials.clear()
+	_mech_paint = null
+	_gltf = null
+	_rig = null
+	_pose = null
+	_pickaxe = null
+	_gun = null
+	_mech = false
+	_anim.mech = false
+	look = BODY_MODEL
+	_body_source = ""
+	_rig_lookup_loaded = ""
+	_rig_source_loaded = ""
+	_rig_mesh_loaded = null
+
+
+func _make_placeholder() -> void:
+	var body := MeshInstance3D.new()
+	var capsule := CapsuleMesh.new()
+	capsule.radius = 0.3
+	capsule.height = 1.7
+	body.mesh = capsule
+	body.position.y = 0.85
+	body.material_override = Visuals.solid_material(Color(0.95, 0.6, 0.15))
+	# A nose, so you can see which way the character faces.
+	var nose := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(0.15, 0.15, 0.3)
+	nose.mesh = box
+	nose.position = Vector3(0, 1.35, -0.3)
+	nose.material_override = Visuals.solid_material(Color(0.2, 0.2, 0.2))
+	add_child(nose)
+	_body.append(nose)
+	add_child(body)
+	_body.append(body)
+	_body_at.clear()
+	for node in _body:
+		_body_at.append((node as Node3D).position)
+	_own_layer(self)
+	_update_body()
+
+
+func _install_gltf(node: CharacterGltf, char_path: String) -> void:
+	_clear_body()
+	if not rig_gun_pistol:
+		node.set_gun(_make_gun(), MUZZLE)
+	_body_source = char_path
+	_failed_gltf_src = ""
+	_failed_gltf_pack_ver = -1
+	node.set_char_color(_char_color)
+	node.set_armor_visible(armor != "", armor)
+	node.set_night(0.0 if lights_out() else _night)
+	_gltf = node
+	look = look_for(armor)
+	add_child(_gltf)
+	_body.append(_gltf)
+	_body_at.clear()
+	for bn in _body:
+		_body_at.append((bn as Node3D).position)
+	_own_layer(self)
+	_update_body()
+	if not _attached.is_empty() or not _layer_src.is_empty():
+		_refit_attached()
+		set_pose_layer(_layer_src)
+
+
+func _start_async_gltf(char_path: String) -> void:
+	_cancel_pending()
+	if _body.is_empty():
+		_make_placeholder()
+	var pick_path := _source_path("character-pickaxe")
+	var pistol_path := _source_path("character-pistol") if rig_gun_pistol else ""
+	var node := CharacterGltf.new()
+	node.name = "CharacterGltf"
+	if not node.start_async_load(char_path, pick_path, pistol_path, _smg_path()):
+		node.free()
+		_failed_gltf_src = char_path
+		_failed_gltf_pack_ver = ModelPacks.version
+		_request_rig_async(look_for(armor))
+		return
+	_pending_kind = "gltf"
+	_pending_gltf = node
+	_pending_gltf_src = char_path
+	_pending_gltf_gen = _body_req_gen
+
+
+## 1: model & pipelines ready to install; 0: still loading or warming; -1: unavailable in this build.
+func _rig_ready_for(model_name: String, lookup: String) -> int:
+	if not ModelLibrary.ready(lookup):
+		return 0
+	var model := ModelLibrary.mesh_for(lookup)
+	if not (model is ArrayMesh):
+		return -1
+	if not PipelineWarm.mesh_ready(model):
+		return 0
+	return 1
+
+
+func _install_rig(model_name: String, lookup: String, model: ArrayMesh) -> bool:
+	var pose := CharacterPose.new()
+	if not pose.load_rig(model_name):
+		return false
+	var mats: Array[ShaderMaterial] = []
+	var fresh := MultiMeshInstance3D.new()
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = true
+	_mech_paint = null
+	mm.mesh = _own_copy_into(model, mats, model_name == MECH_MODEL)
+	var paint := _mech_paint  # (_clear_body below forgets it)
+	mm.instance_count = 1
+	mm.set_instance_transform(0, Transform3D.IDENTITY)
+	mm.set_instance_custom_data(0, Color(0, 0, 0, 1))
+	fresh.multimesh = mm
+	if _rig != null and is_instance_valid(_rig):
+		var old := _rig
+		_body.erase(old)
+		old.queue_free()
+		_rig = fresh
+		_pose = pose
+		_materials = mats
+		look = model_name
+		_mech = model_name == MECH_MODEL
+		_anim.mech = _mech
+		_rig_lookup_loaded = lookup
+		_rig_source_loaded = _source_path(lookup)
+		_rig_mesh_loaded = model
+		_box_for = Vector3.INF
+		_fit_box()
+		add_child(fresh)
+		_own_layer(fresh)
+		_body.append(fresh)
+		_body_at.clear()
+		for bn in _body:
+			_body_at.append((bn as Node3D).position)
+		if _mech:
+			if _pickaxe != null and is_instance_valid(_pickaxe):
+				_pickaxe.visible = false
+			if _gun != null and is_instance_valid(_gun):
+				_gun.visible = false
+		_update_body()
+	else:
+		_clear_body()
+		_rig = fresh
+		_pose = pose
+		_materials = mats
+		look = model_name
+		_mech = model_name == MECH_MODEL
+		_anim.mech = _mech
+		_rig_lookup_loaded = lookup
+		_rig_source_loaded = _source_path(lookup)
+		_rig_mesh_loaded = model
+		_box_for = Vector3.INF
+		_fit_box()
+		_pickaxe = _make_pickaxe()
+		_gun = _make_gun()
+		for tool in [_pickaxe, _gun]:
+			tool.visible = false
+			add_child(tool)
+		add_child(fresh)
+		_body.append(fresh)
+		_body_at.clear()
+		for bn in _body:
+			_body_at.append((bn as Node3D).position)
+		_own_layer(self)
+		_update_body()
+	_mech_paint = paint
+	if not _attached.is_empty() or not _layer_src.is_empty():
+		_refit_attached()
+		set_pose_layer(_layer_src)
+	return true
+
+
+func _defer_until_packs_ready() -> void:
+	_cancel_pending()
+	_packs_version = -1
+	_pending_kind = "packs"
+	if _body.is_empty():
+		_make_placeholder()
+
+
+func _request_rig_async(want: String, force := false) -> void:
+	if not ModelPacks.is_ready():
+		_defer_until_packs_ready()
+		return
+	var lookup := rig_lookup(want)
+	var src := _source_path(lookup)
+	if _rig != null and look == want and _rig_lookup_loaded == lookup and _rig_source_loaded == src:
+		if not force or (ModelLibrary.ready(lookup) and ModelLibrary.mesh_for(lookup) == _rig_mesh_loaded):
+			_cancel_pending()
+			return
+	if _pending_kind == "rig" and _pending_rig_model == want and _pending_rig_lookup == lookup:
+		if _body.is_empty():
+			_make_placeholder()
+		_poll_pending_body()
+		return
+	_cancel_pending()
+	var st := _rig_ready_for(want, lookup)
+	if st == 1:
+		var model := ModelLibrary.mesh_for(lookup) as ArrayMesh
+		if _install_rig(want, lookup, model):
+			return
+		st = -1
+	if st == -1:
+		if want != BODY_MODEL and _rig == null and _gltf == null:
+			_request_rig_async(BODY_MODEL, force)
+			return
+		if _body.is_empty():
+			_make_placeholder()
+		return
+	# st == 0: keep existing rig/gltf or placeholder visible while worker/pipeline warm finishes.
+	if _body.is_empty():
+		_make_placeholder()
+	_pending_kind = "rig"
+	_pending_rig_model = want
+	_pending_rig_lookup = lookup
+
+
+func _poll_pending_body() -> void:
+	if _pending_kind == "packs":
+		if ModelPacks.is_ready():
+			_pending_kind = ""
+			_rebuild_body()
+		return
+	if _pending_kind == "gltf":
+		if _pending_gltf == null or not is_instance_valid(_pending_gltf):
+			_cancel_pending()
+			_request_rig_async(look_for(armor))
+			return
+		var st := _pending_gltf.poll_async_load()
+		if st == CharacterGltf.LOAD_PENDING:
+			return
+		var node := _pending_gltf
+		var src := _pending_gltf_src
+		var gen := _pending_gltf_gen
+		_pending_gltf = null
+		_pending_kind = ""
+		_pending_gltf_src = ""
+		_pending_gltf_gen = 0
+		var want_now := _gltf_source_if_wanted()
+		if gen != _body_req_gen or src != want_now or node.actions_changed(src):
+			node.cancel_async_load()
+			node.free()
+			if _gltf != null and want_now != "" and _body_source == want_now and not _gltf.actions_changed(want_now):
+				_keep_current_gltf()
+			return
+		if st == CharacterGltf.LOAD_READY and node.finish_async_load(_next_part):
+			_install_gltf(node, src)
+		else:
+			_failed_gltf_src = src
+			_failed_gltf_pack_ver = ModelPacks.version
+			if st == CharacterGltf.LOAD_FAILED or node.unread:
+				ModelLibrary.leave_out(src)
+				if _source_path(BODY_MODEL) != src:
+					node.cancel_async_load()
+					node.free()
+					_rebuild_body()  # the next pack's character
+					return
+			node.cancel_async_load()
+			node.free()
+			_request_rig_async(look_for(armor))
+	elif _pending_kind == "rig":
+		var want := _pending_rig_model
+		var lookup := _pending_rig_lookup
+		var st := _rig_ready_for(want, lookup)
+		if st == 0:
+			return
+		_pending_kind = ""
+		_pending_rig_model = ""
+		_pending_rig_lookup = ""
+		if st == 1:
+			var model := ModelLibrary.mesh_for(lookup) as ArrayMesh
+			if _install_rig(want, lookup, model):
+				return
+		if want != BODY_MODEL and _rig == null and _gltf == null:
+			_request_rig_async(BODY_MODEL)
+		elif _body.is_empty():
+			_make_placeholder()
+
+
+static func _smg_path() -> String:
+	return "" if rig_gun_pistol or rig_gun_one else _source_path("character-smg")
+
+
+## The next pack's file for the pickaxe or gun at `path`, which can't be read; "" for none.
+static func _next_part(path: String) -> String:
+	for part: String in ["character-pickaxe", "character-pistol", "character-smg"]:
+		if _source_path(part) == path:
+			ModelLibrary.leave_out(path)
+			var other := _source_path(part)
+			return other if other != path else ""
 	return ""
 
 
@@ -325,38 +758,52 @@ func _make_gltf() -> CharacterGltf:
 	var pistol_path := _source_path("character-pistol") if rig_gun_pistol else ""
 	var node := CharacterGltf.new()
 	node.name = "CharacterGltf"
-	if not node.load_character(char_path, pick_path, pistol_path):
+	if not node.load_character(char_path, pick_path, pistol_path, _next_part, _smg_path()):
 		node.queue_free()
+		if node.unread:
+			ModelLibrary.leave_out(char_path)
+			if _source_path(BODY_MODEL) != char_path:
+				return _make_gltf()  # the next pack's character
 		return null
 	if not rig_gun_pistol:
 		node.set_gun(_make_gun(), MUZZLE)
 	_body_source = char_path
+	_failed_gltf_src = ""
+	_failed_gltf_pack_ver = -1
 	node.set_char_color(_char_color)
 	node.set_armor_visible(armor != "", armor)
 	node.set_night(0.0 if lights_out() else _night)
 	return node
 
 
+func _keep_current_gltf() -> void:
+	_cancel_pending()
+	look = look_for(armor)
+	_gltf.set_armor_visible(armor != "", armor)
+
+
 func _rebuild_body() -> void:
-	for n in _body:
-		if n != null and is_instance_valid(n):
-			(n as Node).queue_free()
-	if _pickaxe != null and is_instance_valid(_pickaxe):
-		_pickaxe.queue_free()
-	if _gun != null and is_instance_valid(_gun):
-		_gun.queue_free()
-	_body.clear()
-	_body_at.clear()
-	_materials.clear()
-	_gltf = null
-	_rig = null
-	_pose = null
-	_pickaxe = null
-	_gun = null
-	_mech = false
-	_anim.mech = false
-	look = BODY_MODEL
-	_body_source = ""
+	if _use_async():
+		if not ModelPacks.is_ready():
+			_defer_until_packs_ready()
+			return
+		_packs_version = ModelPacks.version
+		var want_gltf_path := _gltf_source_if_wanted()
+		if want_gltf_path != "":
+			if _gltf != null and _body_source == want_gltf_path and not _gltf.actions_changed(want_gltf_path):
+				_keep_current_gltf()
+				return
+			if _pending_kind == "gltf" and _pending_gltf != null and _pending_gltf_src == want_gltf_path \
+					and not _pending_gltf.actions_changed(want_gltf_path):
+				if _body.is_empty():
+					_make_placeholder()
+				return
+			_start_async_gltf(want_gltf_path)
+		else:
+			_request_rig_async(look_for(armor), true)
+		return
+	_cancel_pending()
+	_clear_body()
 	_packs_version = ModelPacks.version if ModelPacks.is_ready() else -1
 
 	var gltf_node := _make_gltf()
@@ -383,24 +830,11 @@ func _rebuild_body() -> void:
 			add_child(rigged)
 			_body.append(rigged)
 		else:
-			var body := MeshInstance3D.new()
-			var capsule := CapsuleMesh.new()
-			capsule.radius = 0.3
-			capsule.height = 1.7
-			body.mesh = capsule
-			body.position.y = 0.85
-			body.material_override = Visuals.solid_material(Color(0.95, 0.6, 0.15))
-			# A nose, so you can see which way the character faces.
-			var nose := MeshInstance3D.new()
-			var box := BoxMesh.new()
-			box.size = Vector3(0.15, 0.15, 0.3)
-			nose.mesh = box
-			nose.position = Vector3(0, 1.35, -0.3)
-			nose.material_override = Visuals.solid_material(Color(0.2, 0.2, 0.2))
-			add_child(nose)
-			_body.append(nose)
-			add_child(body)
-			_body.append(body)
+			_make_placeholder()
+			if not _attached.is_empty() or not _layer_src.is_empty():
+				_refit_attached()
+				set_pose_layer(_layer_src)
+			return
 	for node in _body:
 		_body_at.append((node as Node3D).position)
 	_own_layer(self)
@@ -422,24 +856,26 @@ static func _own_layer(node: Node) -> void:
 ## MultiMesh with its own materials; sets _rig, _pose and _materials. Null (and nothing
 ## changed) without the model or its rig.
 func _make_rig(model_name: String) -> MultiMeshInstance3D:
-	var lookup := model_name
-	if not model_name.contains("@") and CharacterGltf.is_gltf_character(_source_path(model_name)):
-		lookup = model_name + "@" + ModelPacks.WUBE3DP_ID
+	var lookup := rig_lookup(model_name)
 	var model := ModelLibrary.mesh_for(lookup)
 	var pose := CharacterPose.new()
 	if not (model is ArrayMesh and pose.load_rig(model_name)):
 		return null
 	_pose = pose
 	_materials.clear()
+	_mech_paint = null
 	_rig = MultiMeshInstance3D.new()
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true
-	mm.mesh = _own_copy(model as ArrayMesh)
+	mm.mesh = _own_copy(model as ArrayMesh, model_name == MECH_MODEL)
 	mm.instance_count = 1
 	mm.set_instance_transform(0, Transform3D.IDENTITY)
 	mm.set_instance_custom_data(0, Color(0, 0, 0, 1))
 	_rig.multimesh = mm
+	_rig_lookup_loaded = lookup
+	_rig_source_loaded = _source_path(lookup)
+	_rig_mesh_loaded = model
 	# The pose moves vertices outside the mesh's own box (a raised pickaxe, lying dead).
 	# Flying lifts it a few tiles more; an add-on's lift and the belt step-up grow it (_fit_box).
 	_box_for = Vector3.INF
@@ -452,6 +888,22 @@ func _make_rig(model_name: String) -> MultiMeshInstance3D:
 func set_armor(item: String) -> void:
 	armor = item
 	var want := look_for(item)
+	if _use_async():
+		if not ModelPacks.is_ready():
+			_defer_until_packs_ready()
+			return
+		var want_gltf_path := _gltf_source_if_wanted()
+		if want_gltf_path != "":
+			if _gltf != null and _body_source == want_gltf_path and not _gltf.actions_changed(want_gltf_path):
+				_keep_current_gltf()
+				return
+			if _pending_kind == "gltf" and _pending_gltf != null and _pending_gltf_src == want_gltf_path \
+					and not _pending_gltf.actions_changed(want_gltf_path):
+				return
+			_start_async_gltf(want_gltf_path)
+			return
+		_request_rig_async(want)
+		return
 	if item == MECH_ARMOR and _gltf != null:
 		_rebuild_body()
 		return
@@ -472,10 +924,13 @@ func set_armor(item: String) -> void:
 	_mech = want == MECH_MODEL
 	_anim.mech = _mech
 	_body.erase(old)
-	old.queue_free()
+	_free_node(old)
 	add_child(fresh)
 	_own_layer(fresh)
 	_body.append(fresh)
+	_body_at.clear()
+	for bn in _body:
+		_body_at.append((bn as Node3D).position)
 	_update_body()
 	if not _attached.is_empty() or not _layer_src.is_empty():
 		_refit_attached()  # (1.7) the new look's rest places
@@ -483,9 +938,13 @@ func set_armor(item: String) -> void:
 
 
 func set_char_color(col: Color) -> void:
+	if _char_color == col:
+		return
 	_char_color = col
 	if _gltf != null:
 		_gltf.set_char_color(col)
+	if _mech_paint != null:
+		_mech_paint.set_shader_parameter("albedo", col)
 
 
 ## The model Factorio's look for armour `item` is drawn with.
@@ -498,17 +957,25 @@ func is_mech() -> bool:
 
 
 ## The model with its own materials, so this character's pose doesn't move other characters.
-func _own_copy(model: ArrayMesh) -> ArrayMesh:
+func _own_copy(model: ArrayMesh, mech: bool) -> ArrayMesh:
+	return _own_copy_into(model, _materials, mech)
+
+
+func _own_copy_into(model: ArrayMesh, out_mats: Array[ShaderMaterial], mech: bool) -> ArrayMesh:
 	# Built surface by surface: a duplicate() of an imported mesh doesn't draw.
 	var out := ArrayMesh.new()
 	for i in model.get_surface_count():
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, ModelLibrary.ModelLods.arrays_of(model, i), [], {},
+		var arrays: Array = RenderReads.arrays(model, i) if char_model_async else ModelLibrary.ModelLods.arrays_of(model, i)
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {},
 			model.surface_get_format(i) & ~Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES)
 		out.surface_set_name(i, model.surface_get_name(i))
 		var m := model.surface_get_material(i) as ShaderMaterial
 		if m != null:
-			m = ModelLibrary.ModelLods.copy_material(m)
-			_materials.append(m)
+			m = RenderReads.copy_material(m) if char_model_async else ModelLibrary.ModelLods.copy_material(m)
+			out_mats.append(m)
+			if mech and m.resource_name == ModelLibrary.CreatureModels.MECH_ENAMEL:
+				_mech_paint = m
+				m.set_shader_parameter("albedo", _char_color)
 			m.set_shader_parameter("ground_rigid", true)  # lifted whole onto hills: no bend at a cliff
 		out.surface_set_material(i, m)
 	return out
@@ -518,9 +985,7 @@ func _own_copy(model: ArrayMesh) -> ArrayMesh:
 func _make_pickaxe() -> Node3D:
 	var root := Node3D.new()
 	var wood := Visuals.solid_material(Color(0.45, 0.29, 0.16))
-	var iron := Visuals.solid_material(Color(0.42, 0.43, 0.45))
-	iron.metallic = 0.6
-	iron.roughness = 0.5
+	var iron := PlainLit.make(Color(0.42, 0.43, 0.45), 0.5, 0.6)
 	var handle := MeshInstance3D.new()
 	var cyl := CylinderMesh.new()
 	cyl.top_radius = 0.022
@@ -558,9 +1023,7 @@ func _make_pickaxe() -> Node3D:
 ## a magazine under it, a wooden stock), barrel along -Z from the grip.
 func _make_gun() -> Node3D:
 	var root := Node3D.new()
-	var steel := Visuals.solid_material(Color(0.2, 0.21, 0.22))
-	steel.metallic = 0.7
-	steel.roughness = 0.45
+	var steel := PlainLit.make(Color(0.2, 0.21, 0.22), 0.45, 0.7)
 	var wood := Visuals.solid_material(Color(0.38, 0.24, 0.13))
 	var parts := [
 		[Vector3(0.07, 0.09, 0.42), Vector3(0.0, 0.07, -0.14), steel],  # receiver
@@ -587,9 +1050,25 @@ func snap_to(pos: Vector2) -> void:
 	_spots.clear()
 	_angles.clear()
 	_smooth_set = false
+	# A new clock: after a welcome the game may be an older save, whose ticks the old one would ignore.
+	_clock = GameClock.new()
 	var nat := _ensure_rig_native()
 	if nat != null:
 		nat.call(&"avatar_snap", _target)
+
+
+## The character is dead (`dead`): it sits in nothing. No `me` comes until the respawn to say so.
+func left_by_death() -> void:
+	vehicle = 0
+	passenger = false
+	vehicle_heading = NAN
+
+
+## {t: "guns", sel, l, v}: the selected gun; a vehicle's (`v`) aren't in the hand.
+func set_guns(sel: int, list: Array, in_vehicle := 0) -> void:
+	if in_vehicle == 0:
+		var slot: Variant = list[sel - 1] if sel >= 1 and sel <= list.size() else null
+		weapon = str(slot[0]) if slot is Array and not (slot as Array).is_empty() else ""
 
 
 ## {t: "me", u, x, y, d, w, hp, q, mhp?, sh?, m?, mx?, my?, rp?, rx?, ry?, v?, vs?, vo?}
@@ -599,6 +1078,7 @@ func update_from(msg: Dictionary) -> void:
 	_sample(float(msg.get("k", -1)), _target, float(msg["a"]) / 1000.0 if msg.has("a") else -1.0)
 	walking = int(msg.get("w", 0)) == 1
 	vehicle = int(msg.get("v", 0))
+	passenger = int(msg.get("pas", 0)) == 1
 	# Thousandths of a tile per tick; a tile is a metre.
 	vehicle_speed = int(msg.get("vs", 0)) / 1000.0 * 60.0 * 3.6
 	if vehicle != 0 and vehicle_map_facing and msg.has("vo"):
@@ -677,11 +1157,26 @@ func foot_right() -> bool:
 	return _gltf.right_foot if _gltf != null else _anim.right_foot
 
 
+## The run says when each foot leaves the ground (take_lifts), so prints and dust come then.
+func tells_lifts() -> bool:
+	return _gltf != null and _gltf.tells_lifts()
+
+
+## The feet that left the ground in this frame (character_gltf.gd).
+func take_lifts() -> Array:
+	return _gltf.take_lifts() if _gltf != null else []
+
+
 ## Where the run loop is, 0 to 1: 0 as the right foot comes down, 0.5 the left (0 without the rig).
 func stride() -> float:
 	if _gltf != null:
 		return _gltf.stride
 	return _anim._run_phase / TAU if _rig != null else 0.0
+
+
+## How far the run goes in one whole loop, two steps (tiles).
+func stride_length() -> float:
+	return CharacterAnim.MECH_RUN_LOOP if _mech else CharacterAnim.RUN_LOOP
 
 
 ## The drawn body is off the ground, from the start of the take-off to the end of the landing (the
@@ -695,6 +1190,20 @@ func in_air() -> bool:
 ## The body is drawn now: not in a vehicle, first person or on another surface's view.
 func body_shown() -> bool:
 	return visible and vehicle == 0 and not _first_person
+
+
+## The game's tick whose character is drawn now (the `me`s' `k`), -1 when that isn't known. The bridge measures a reach
+## from where the game had it then (puppet.lua reach_to).
+func drawn_tick() -> int:
+	return maxi(-1, roundi(_clock.tick - _clock.gap * GameClock.DELAY_SENDS)) if _clock.tick >= 0.0 else -1
+
+
+## Adds it to a command whose reach counts from the character the player sees.
+func with_tick(cmd: Dictionary) -> Dictionary:
+	var tick := drawn_tick()
+	if tick >= 0:
+		cmd["dk"] = tick
+	return cmd
 
 
 ## How fast the drawn character moves over the ground, in tiles a tick (Factorio's unit: plain running
@@ -1048,10 +1557,13 @@ func lift_total() -> Vector3:
 	return cap_lift(_lifted + Vector3(0.0, _stand, 0.0)) if _stand > 0.0 else _lifted
 
 
-## The camera's part of lifted(): the add-ons' lifts set with `camera`, never the belt step-up.
+## The camera's part of lifted(): the add-ons' lifts set with `camera`, never the belt step-up. In a
+## flying vehicle, where that is drawn (ride_lift).
 func camera_lift() -> Vector3:
-	if vehicle != 0 or (_has_state and health <= 0):
+	if _has_state and health <= 0:
 		return Vector3.ZERO
+	if vehicle != 0:
+		return ride_lift
 	return _view_lifted
 
 
@@ -1227,11 +1739,31 @@ func _along_line(goal: Vector3, delta: float) -> Vector3:
 func _process(delta: float) -> void:
 	if ModelPacks.is_ready() and _packs_version != ModelPacks.version:
 		_packs_version = ModelPacks.version
-		var want_src := _source_path(BODY_MODEL) if (gltf_rig_enabled and armor != MECH_ARMOR) else ""
-		var want_gltf := CharacterGltf.is_gltf_character(want_src)
-		if want_gltf != (_gltf != null) or (want_gltf and (want_src != _body_source \
-				or _gltf.actions_changed(want_src))):
-			_rebuild_body()
+		if _use_async():
+			var want_src := _gltf_source_if_wanted()
+			var want_gltf := want_src != ""
+			var cur_gltf_ok := _gltf != null and _body_source == want_src and not _gltf.actions_changed(want_src)
+			var pend_gltf_ok := _pending_kind == "gltf" and _pending_gltf != null \
+				and _pending_gltf_src == want_src and not _pending_gltf.actions_changed(want_src)
+			if want_gltf:
+				if cur_gltf_ok:
+					_keep_current_gltf()
+				elif not pend_gltf_ok:
+					_rebuild_body()
+			else:
+				var want_model := look_for(armor)
+				var want_lookup := rig_lookup(want_model)
+				if _gltf != null or _rig == null or _pending_kind != "" \
+						or _rig_lookup_loaded != want_lookup or _rig_source_loaded != _source_path(want_lookup):
+					_rebuild_body()
+		else:
+			var want_src := _source_path(BODY_MODEL) if (gltf_rig_enabled and armor != MECH_ARMOR) else ""
+			var want_gltf := CharacterGltf.is_gltf_character(want_src)
+			if want_gltf != (_gltf != null) or (want_gltf and (want_src != _body_source \
+					or _gltf.actions_changed(want_src))):
+				_rebuild_body()
+	if _pending_kind != "":
+		_poll_pending_body()
 	var nat := _ensure_rig_native()
 	if nat != null:
 		var has_aim := aim_target != null
@@ -1286,7 +1818,7 @@ func _lift_lights() -> void:
 		_gltf.position = _own_frame(up) + Vector3(0.0, lift, 0.0)
 	elif _rig == null:
 		var own := _own_frame(up)
-		for i in _body.size():
+		for i in mini(_body.size(), _body_at.size()):
 			(_body[i] as Node3D).position = _body_at[i] + own
 
 
@@ -1334,6 +1866,7 @@ func _animate(delta: float) -> void:
 		_gltf.dead = _anim.dead
 		_gltf.aim_twist = _anim.aim_twist
 		_gltf.tools_hidden = tools_hidden
+		_gltf.weapon = weapon
 		_gltf.step(delta, distance)
 		if _gltf.mining and not _gltf.running and not _gltf.aiming and not _gltf.dead:
 			var prev_u := fposmod(_gltf_mine_clock / CharacterAnim.MINE_LOOP, 1.0)
@@ -1389,6 +1922,8 @@ func muzzle_position() -> Vector3:
 
 ## Zenith's own muzzle, without an add-on's (set_addon_muzzle).
 func _own_muzzle() -> Vector3:
+	if vehicle != 0 and ride_lift != Vector3.ZERO:
+		return position + Vector3(0, 1.1, 0) + ride_lift  # in the air: from the plane or helicopter
 	if _gltf != null:
 		# rig-weapons: the rig is lifted onto the hills by its node (its shader doesn't), but shots are drawn
 		# from a flat muzzle that their own shaders and weapon_fx.gd lift by the hills: take the hills off

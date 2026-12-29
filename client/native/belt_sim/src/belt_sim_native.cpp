@@ -3,6 +3,7 @@
 #include "belt_sim_native.h"
 
 #include "belt_lattice_native.h"
+#include "wire_count.h"
 
 #include <godot_cpp/core/class_db.hpp>
 
@@ -84,6 +85,9 @@ BeltSimNative::BeltSimNative() {}
 void BeltSimNative::set_lane(i64 key, i64 kind, i64 length, i64 step, Vector2i p0, Vector2i pm, Vector2i p1,
 		i64 extra, i64 next_key) {
 	_marking = "set_lane";
+	if (extra <= -10) {
+		extra = -((-extra - 1) % 9) - 1; // (an exact quality filter, the v2 engine's: here as the old sentinel)
+	}
 	int i = _lane_index(key);
 	if (i >= 0) {
 		l_xm[i] = pm.x;
@@ -4172,7 +4176,7 @@ void BeltSimNative::_apply_queue(i64 now) {
 					size_t gx = 0;
 					while (gx + 2 <= ga.size()) {
 						i64 gn = ga[gx + 1];
-						if (gn < 0 || gx + 2 + (size_t)gn * 4 > ga.size()) {
+						if (!wirecount::fits(gn, (i64)gx + 2, (i64)ga.size(), 4)) {
 							break;
 						}
 						std::vector<i64> lane_items(ga.begin() + (ptrdiff_t)(gx + 2), ga.begin() + (ptrdiff_t)(gx + 2 + (size_t)gn * 4));
@@ -11002,7 +11006,7 @@ bool BeltSimNative::_vexact_group_read(const QItem &q, i64 now) {
 	size_t x = 0;
 	while (x + 2 <= a.size()) {
 		i64 n = a[x + 1];
-		if (n < 0 || x + 2 + (size_t)n * 4 > a.size()) {
+		if (!wirecount::fits(n, (i64)x + 2, (i64)a.size(), 4)) {
 			break;
 		}
 		std::vector<i64> lane_items(a.begin() + (ptrdiff_t)(x + 2), a.begin() + (ptrdiff_t)(x + 2 + (size_t)n * 4));
@@ -11372,7 +11376,7 @@ void BeltSimNative::_vx_group_done(const QItem &q) {
 	size_t x = 0;
 	while (x + 2 <= a.size()) {
 		i64 n = a[x + 1];
-		if (n < 0 || x + 2 + (size_t)n * 4 > a.size()) {
+		if (!wirecount::fits(n, (i64)x + 2, (i64)a.size(), 4)) {
 			break;
 		}
 		i64 key = a[x];
@@ -11792,7 +11796,7 @@ void BeltSimNative::_apply_group(const QItem &q, i64 now) {
 	size_t x = 0;
 	while (x + 2 <= a.size()) {
 		i64 n = a[x + 1];
-		if (n < 0 || x + 2 + (size_t)n * 4 > a.size()) {
+		if (!wirecount::fits(n, (i64)x + 2, (i64)a.size(), 4)) {
 			break;
 		}
 		lanes.push_back({ a[x], _lane_index(a[x]), x + 2, n });

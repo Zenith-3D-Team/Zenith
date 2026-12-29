@@ -33,6 +33,7 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const MergedShader := preload("res://shaders/far_merged.gdshader")
 const CrownShader := preload("res://shaders/far_tree_crown.gdshader")
+const ImpostorShader := preload("res://shaders/far_tree_impostor.gdshader")
 const FactorioAlphaShader := preload("res://shaders/factorio_material_alpha.gdshader")
 const FactorioLeafShader := preload("res://shaders/factorio_material_leaf.gdshader")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
@@ -45,6 +46,7 @@ const ChunkDiskCache := preload("res://scripts/world/chunk_disk_cache.gd")
 const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
+const TreeImpostor := preload("res://scripts/world/tree_impostor.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const LEAF_MEAN := 0.85
@@ -203,6 +205,7 @@ static var _bakes := {}
 static var _bakeable := {}
 static var _material: ShaderMaterial
 static var _crown_material: ShaderMaterial
+static var _impostor_material: ShaderMaterial
 static var _nature_material: ShaderMaterial
 static var _low_material: ShaderMaterial
 ## Per mesh: whether it sits on the low ground (ModelLods.sits_low: cliffs), merged into a surface of its own.
@@ -289,6 +292,8 @@ class State:
 	var groups := {}
 	## Meshes whose `groups` Array is the chunk's kept list's own (fill_from_lists): copied before adding to it.
 	var shared := {}
+	## Gathered: the frozen machines' (planet_looks.gd), as `groups`.
+	var frosted := {}
 	var tinted: Array = []
 	## Meshes of trees and plants (their solid parts merge into a surface of their own, matte: far_merged_nature).
 	var nature := {}
@@ -340,7 +345,40 @@ class Bake:
 	var shading := true
 	## What it came out as (far_chunks.gd _bake_key, --far-merge-cache), made once it is done.
 	var key := ""
+	## --tree-impostor-atlas: the model's pictures (tree_impostor.gd) and their first layer in the atlas
+	## (set on the main thread once the bake is done; -1: drawn as puffs). Not for the frosted copy.
+	var imp := {}
+	var imp_layer := -1
+	var _frosted: Bake = null
 	static var _bake_native: Object = null
+
+	## This model white with frost, made once: a merged vertex has no normal, so all of it halfway
+	## between the near shader's tops and sides (f3d_frost).
+	func with_frost() -> Bake:
+		if _frosted == null:
+			_frosted = Bake.new()
+			_frosted.verts = verts
+			_frosted.indices = indices
+			_frosted.coarse_verts = coarse_verts
+			_frosted.coarse_indices = coarse_indices
+			_frosted.colors = _frost(colors)
+			_frosted.coarse_colors = _frost(coarse_colors)
+			_frosted.crown_verts = crown_verts
+			_frosted.crown_indices = crown_indices
+			_frosted.crown_colors = _frost(crown_colors)
+			_frosted.leaf_tints = leaf_tints
+			_frosted.done = true
+			_frosted.shading = shading
+		return _frosted
+
+	## (COLOR holds square roots, far_merged.gdshader.)
+	static func _frost(from: PackedColorArray) -> PackedColorArray:
+		var out := from.duplicate()
+		for i in out.size():
+			var c := out[i]
+			out[i] = Color(lerpf(c.r, 0.86, 0.5), lerpf(c.g, 0.89, 0.5), lerpf(c.b, 0.94, 0.5), c.a)
+		return out
+
 	static var _bake_native_mutex := Mutex.new()
 
 	static func _ensure_bake_native() -> Object:
@@ -368,6 +406,8 @@ class Bake:
 			crown_verts = r["crown_verts"]
 			crown_colors = r["crown_colors"]
 			crown_indices = r["crown_indices"]
+			if TreeImpostor.enabled() and not crown_surfaces.is_empty():
+				imp = TreeImpostor.bake(surfaces, crown_surfaces, nat)
 		surfaces = []
 		crown_surfaces = []
 		usec = Time.get_ticks_usec() - t0
@@ -385,6 +425,9 @@ class Merge:
 	var nature_material: Material
 	var low_material: Material
 	var crown_material: Material
+	## --tree-impostor-atlas: the trees drawn as pictures (impostor()), and their material.
+	var impostor_material: Material
+	var quads := {}
 	var mesh: ArrayMesh
 	var triangles := 0
 	var usec := 0
@@ -445,11 +488,37 @@ class Merge:
 				0, [t[1]], t[2]])
 		return out
 
+	## --tree-impostor-atlas: the trees and plants whose pictures are in the atlas become quads (FarBakeNative,
+	## into `quads`); their entry in `groups` keeps only the ones still drawn as puffs (bare or charred).
+	func impostor() -> void:
+		if impostor_material == null:
+			return
+		var trees: Array = []
+		var at: Array = []
+		for i in groups.size():
+			var g: Array = groups[i]
+			var bake: Bake = g[0]
+			if bake.imp_layer >= 0 and g.size() > 3 and g[3]:
+				trees.append([bake.imp_layer, bake.imp["center_y"], bake.imp["half"], bake.leaf_tints, g[1]])
+				at.append(i)
+		if trees.is_empty():
+			return
+		var nat: Object = Bake._ensure_bake_native()
+		if nat == null:
+			return
+		quads = nat.call("impostor_quads", trees)
+		var rest: Array = quads["rest"]
+		for k in at.size():
+			var g: Array = (groups[at[k]] as Array).duplicate()
+			g[1] = rest[k]
+			groups[at[k]] = g
+
 	func run() -> void:
 		var t0 := Time.get_ticks_usec()
 		used_native = 0
 		NativeLibrary.ensure()
 		if ClassDB.class_exists("LodMesherNative"):
+			impostor()
 			var nat: Object = ClassDB.instantiate("LodMesherNative")
 			var r: Dictionary = nat.call("merge", _native_groups())
 			used_native = 1
@@ -471,12 +540,14 @@ class Merge:
 		var n_nf := n_indices.size()
 		var l_nf := l_indices.size()
 		var c_nf := c_indices.size()
-		triangles = (nf + n_nf + l_nf + c_nf) / 3
-		vertices = verts.size() + n_verts.size() + l_verts.size() + c_verts.size()
+		var q_verts: PackedVector3Array = quads.get("v", PackedVector3Array())
+		var q_nf: int = (quads.get("i", PackedInt32Array()) as PackedInt32Array).size()
+		triangles = (nf + n_nf + l_nf + c_nf + q_nf) / 3
+		vertices = verts.size() + n_verts.size() + l_verts.size() + c_verts.size() + q_verts.size()
 		if keep_arrays:
 			arrays = [verts, colors, indices, n_verts, n_colors, n_indices, l_verts, l_colors, l_indices,
 				c_verts, c_colors, c_uvs, c_indices]
-		if nf >= 3 or n_nf >= 3 or l_nf >= 3 or c_nf >= 3:
+		if nf >= 3 or n_nf >= 3 or l_nf >= 3 or c_nf >= 3 or q_nf >= 3:
 			mesh = ArrayMesh.new()
 			if nf >= 3:
 				var arrays := []
@@ -512,6 +583,21 @@ class Merge:
 				# Uncompressed: UVs hold full float world (x, z) coordinates for far pollution sampling.
 				mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, c_arrays, [], {}, 0)
 				mesh.surface_set_material(mesh.get_surface_count() - 1, crown_material)
+			if q_nf >= 3:
+				var q_arrays := []
+				q_arrays.resize(Mesh.ARRAY_MAX)
+				q_arrays[Mesh.ARRAY_VERTEX] = q_verts
+				q_arrays[Mesh.ARRAY_COLOR] = quads["c"]
+				q_arrays[Mesh.ARRAY_TEX_UV] = quads["uv"]
+				q_arrays[Mesh.ARRAY_TEX_UV2] = quads["uv2"]
+				q_arrays[Mesh.ARRAY_CUSTOM0] = quads["custom"]
+				q_arrays[Mesh.ARRAY_INDEX] = quads["i"]
+				# Uncompressed, as the crown: UV2 holds world (x, z).
+				mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, q_arrays, [], {},
+						Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
+				mesh.surface_set_material(mesh.get_surface_count() - 1, impostor_material)
+				# (A quad's four corners are all at the tree's middle until the shader spreads them.)
+				mesh.custom_aabb = mesh.get_aabb().grow(float(quads["half"]) * 1.42)
 			if Merge.aabb_on:
 				aabb = mesh.get_aabb()
 			RtMarks.mark(&"fm_made")  # (probe only) the render thread's work on this mesh's surfaces, queued from the job
@@ -561,6 +647,15 @@ static func forget_mesh(mesh: Mesh) -> void:
 	_low.erase(mesh)
 
 
+static func impostor_material() -> ShaderMaterial:
+	if _impostor_material == null:
+		_impostor_material = ShaderMaterial.new()
+		_impostor_material.shader = ImpostorShader
+		_impostor_material.set_shader_parameter("imp_color", TreeImpostor.color_array())
+		_impostor_material.set_shader_parameter("imp_normal", TreeImpostor.normal_array())
+	return _impostor_material
+
+
 static func crown_material() -> ShaderMaterial:
 	if _crown_material == null:
 		_crown_material = ShaderMaterial.new()
@@ -572,6 +667,8 @@ func _ready() -> void:
 	nature_material()
 	material()  # Godot sets a shader up with its first material: here rather than at the first merge
 	crown_material()
+	if TreeImpostor.enabled():
+		impostor_material()
 	for arg in Switches.args():
 		if arg.begins_with("--far-merge-from="):
 			merge_from = float(arg.get_slice("=", 1))
@@ -744,8 +841,8 @@ static func _full_shown(cv) -> Array:
 	var out: Array = []
 	for key in cv._nodes:
 		if _draws(s, key):
-			var mmi: MultiMeshInstance3D = cv._nodes[key]
-			if mmi.visible:
+			var mmi: Variant = cv._nodes[key]  # untyped: it may be freed (the view left while a fade was under way)
+			if is_instance_valid(mmi) and (mmi as MultiMeshInstance3D).visible:
 				out.append(mmi)
 	return out
 
@@ -990,6 +1087,23 @@ static func _param(sm: ShaderMaterial, name: String, default: Variant) -> Varian
 	return default if v == null else v
 
 
+## A pack's canopy is coloured as the crown's shaded inside, and far away it is all there is of the crown: the
+## close leaf cards are about 1.45 times as bright (tree-01..09). A copy of its arrays with the colour lifted.
+const CANOPY_LIFT := 1.4
+
+
+static func lifted_canopy(arrays: Array) -> Array:
+	if not arrays[Mesh.ARRAY_COLOR] is PackedColorArray:
+		return arrays
+	var out := arrays.duplicate()
+	var colours := (arrays[Mesh.ARRAY_COLOR] as PackedColorArray).duplicate()
+	for v in colours.size():
+		var c := colours[v]
+		colours[v] = Color(c.r * CANOPY_LIFT, c.g * CANOPY_LIFT, c.b * CANOPY_LIFT, c.a)
+	out[Mesh.ARRAY_COLOR] = colours
+	return out
+
+
 ## What a surface's material makes of its vertices (the uniforms factorio_material reads, with its
 ## defaults), or {} for a surface left out: see-through light that fades away (a thruster's plume).
 static func _surface_params(material: Material) -> Dictionary:
@@ -997,7 +1111,7 @@ static func _surface_params(material: Material) -> Dictionary:
 		"desaturate": 0.0, "value": 1.0, "ao_strength": 1.0, "light": 1.0, "metallic": 0.0}
 	var sm := material as ShaderMaterial
 	if sm != null:
-		if sm.shader == FactorioAlphaShader and bool(_param(sm, "glow_fades", false)):
+		if sm.shader == ModelLibrary.ThrusterPlumeShader or (sm.shader == FactorioAlphaShader and bool(_param(sm, "glow_fades", false))):
 			return {}
 		p["albedo"] = (_param(sm, "albedo", Color.WHITE) as Color).srgb_to_linear()
 		p["tint"] = (_param(sm, "model_tint", Color.WHITE) as Color).srgb_to_linear()
@@ -1057,22 +1171,12 @@ func _bake_for(mesh: Mesh) -> Bake:
 		var sm := material as ShaderMaterial
 		if sm != null and sm.shader == FactorioLeafShader:
 			if bake.leaf_tints.is_empty():
-				for r in mats:
-					var rsm := r as ShaderMaterial
-					if rsm == null:
-						continue
-					var n_tints := clampi(int(_param(rsm, "leaf_tint_count", 0)), 0, 16)
-					if n_tints <= 0:
-						continue
-					var raw: Variant = rsm.get_shader_parameter("leaf_tints")
-					if raw is PackedVector3Array:
-						bake.leaf_tints = (raw as PackedVector3Array).slice(0, n_tints)
-						break
-					if raw is Array:
-						for k in mini(n_tints, (raw as Array).size()):
-							if (raw as Array)[k] is Vector3:
-								bake.leaf_tints.append((raw as Array)[k])
-						break
+				bake.leaf_tints = ModelLods.leaf_tints_of(mats)
+			# The loader kept the authored solid crown off the visible mesh.
+			var canopies: Dictionary = mesh.get_meta(ModelLods.FAR_CANOPY_META, {})
+			if canopies.has(i):
+				a = canopies[i] if Looks.tree_far_light_old else lifted_canopy(canopies[i])
+				bake.cell = maxf(bake.cell, 0.32)
 			bake.crown_surfaces.append([a[Mesh.ARRAY_VERTEX], a[Mesh.ARRAY_NORMAL], a[Mesh.ARRAY_COLOR], a[Mesh.ARRAY_CUSTOM1],
 				a[Mesh.ARRAY_INDEX], params, a[Mesh.ARRAY_CUSTOM2] if not rows.is_empty() else null, a[Mesh.ARRAY_TEX_UV],
 				bool(_param(sm, "leaf_core", false))])
@@ -1604,6 +1708,7 @@ func _collect() -> void:
 					s.recs = cv.entities.values()
 					s.next = 0
 				s.groups = {}
+				s.frosted = {}
 				s.shared = {}
 				s.tinted = []
 				fresh.append([cv, s.serial])
@@ -1694,6 +1799,8 @@ func _collect() -> void:
 func _gathered(entry: Array) -> void:
 	var s: State = entry[0].far
 	s.shared = {}
+	if entry[0].looks != null:
+		s.frosted = entry[0].looks.split_far(entry[0], s.groups)
 	s.phase = WAITING
 	s.checked = false
 	_waiting.append([entry[0], entry[1]])
@@ -1761,7 +1868,7 @@ func _lists_job(cv, s: State) -> Array:
 			meshes.append(mesh)
 		part_start.append(part_ids.size())
 		base_ids.append(int(ids[mesh]))
-		base_xf.append(lists.far_xf[mesh])
+		base_xf.append(cv.looks.grown(lists.far_xf[mesh]) if ptype == "plant" and cv.looks != null else lists.far_xf[mesh])
 		if ptype == "tree" or ptype == "plant":
 			s.nature[mesh] = true
 		for part: ModelLibrary.AnimPart in lists.far_parts[mesh]:
@@ -1834,6 +1941,8 @@ func _gather(cv, s: State, rec) -> void:
 		if not bakeable(cmesh):
 			return
 		var cxform: Transform3D = rec.cache_xform
+		if proto.type == "plant" and cv.looks != null:
+			cxform = cv.looks.grown([cxform])[0]
 		_add(s, cmesh, cxform)
 		if proto.type == "tree" or proto.type == "plant":
 			s.nature[cmesh] = true
@@ -1857,6 +1966,8 @@ func _gather(cv, s: State, rec) -> void:
 	if not bakeable(mesh):
 		return
 	var xform: Transform3D = cv._model_transform(proto, rec)
+	if proto.type == "plant" and cv.looks != null:
+		xform = cv.looks.grown([xform])[0]
 	_add(s, mesh, xform)
 	if proto.type == "tree" or proto.type == "plant":
 		s.nature[mesh] = true
@@ -1910,6 +2021,10 @@ func _poll_bakes() -> void:
 		_task_finish(entry[0])
 		var bake: Bake = entry[1]
 		bake.done = true
+		if not bake.imp.is_empty():
+			bake.imp_layer = TreeImpostor.put(bake.imp)
+			bake.imp.erase("color")
+			bake.imp.erase("normal")
 		worker_usec += bake.usec
 		_baking.remove_at(i)
 		_progress += 1
@@ -1960,6 +2075,12 @@ func _start_merges() -> void:
 				ready = false
 			elif ready:
 				groups.append([bake, s.groups[mesh], mesh, s.nature.has(mesh), sits_low(mesh)])
+		for mesh: Mesh in s.frosted:
+			var bake := _bake_for(mesh)
+			if bake == null:
+				ready = false
+			elif ready:
+				groups.append([bake.with_frost(), s.frosted[mesh], mesh, false, sits_low(mesh)])
 		var tinted: Array = []
 		for t: Array in s.tinted:
 			var bake := _bake_for(t[0])
@@ -1975,12 +2096,13 @@ func _start_merges() -> void:
 		s.phase = MERGING
 		var counts := {}
 		for g: Array in groups:
-			counts[g[2]] = (g[1] as Array).size()
+			counts[g[2]] = int(counts.get(g[2], 0)) + (g[1] as Array).size()
 		var key := _content_key(groups, tinted, s.coarse) if FarMergeCache.on() and not s.incomplete else ""
 		var kept := cache.take(key)
 		if kept != null:
 			# The same merge (the same baked models at the same places) kept in memory: put in as it is.
 			s.groups = {}
+			s.frosted = {}
 			s.tinted = []
 			mem_hits += 1
 			_ready_from(entry[0], s, kept, counts, not tinted.is_empty())
@@ -1993,22 +2115,30 @@ func _start_merges() -> void:
 		merge.nature_material = nature_material()
 		merge.low_material = low_material()
 		merge.crown_material = crown_material()
+		if TreeImpostor.enabled():
+			merge.impostor_material = impostor_material()
 		s.counts = counts
 		s.placeholders = not tinted.is_empty()
 		s.groups = {}
+		s.frosted = {}
 		s.tinted = []
-		if key != "" and FarMergeCache.disk_on() and cache.disk_has(entry[0].coord, key):
+		if key != "" and _disk_merges() and cache.disk_has(entry[0].coord, key):
 			# On disk from an earlier merge: its arrays read (and the mesh made) on the job pool.
 			merge.disk_path = cache.path_for(entry[0].coord, key)
 			_merging.append([_task(merge.run_disk, "far merge read", merge), merge, entry[0]])
 			continue
 		merge.groups = groups
 		merge.tinted = tinted
-		merge.keep_arrays = key != "" and FarMergeCache.disk_on() and cache.disk_ready()
+		merge.keep_arrays = key != "" and _disk_merges() and cache.disk_ready()
 		merge.keep_refs = _pool_jobs()
 		_merging.append([_task(merge.run, "far merge", merge), merge, entry[0]])
 	_waiting_more = i < _waiting.size()
 	_waiting_last_len = _waiting.size()
+
+
+## The merge cache's disk files hold no impostor quads, so they aren't used with them.
+static func _disk_merges() -> bool:
+	return FarMergeCache.disk_on() and not TreeImpostor.enabled()
 
 
 ## Puts finished merges in, within its slice (at least one); kept meshes (no job) first.
@@ -2189,7 +2319,7 @@ static func _fi(step: StringName, t0: int) -> int:
 ## What the chunk is now, for its kept merge: the same ChunkView, nothing in it changed (content_rev: records
 ## and tiles; draw_rev: builds for a change, models it waited for), the same tier.
 static func _fast_key(cv) -> Array:
-	return [cv.get_instance_id(), cv.content_rev, cv.draw_rev, (cv.far as State).coarse]
+	return [cv.get_instance_id(), cv.content_rev, cv.draw_rev, cv.looks_rev, (cv.far as State).coarse]
 
 
 ## What every merge's look depends on: model pack choices and layout, quality (bakes' simplification), packs'
@@ -2208,6 +2338,7 @@ func _from_kept(cv, s: State) -> bool:
 	var e := cache.take(s.kept_key)
 	s.gather_fast = s.kept_fast
 	s.groups = {}
+	s.frosted = {}
 	s.tinted = []
 	fast_hits += 1
 	_ready_from(cv, s, e, e.counts, e.placeholders)
@@ -2258,7 +2389,7 @@ func _ensure_disk() -> void:
 	if world == null or world.protos == null:
 		return
 	var bridge := get_node_or_null("/root/Bridge")  # (the autoload; none in scripts run with -s)
-	var sid: String = str(bridge.get("save_id")) if bridge != null else ""
+	var sid: String = str(bridge.get("cache_id")) if bridge != null else ""
 	var si: int = int(world.surface_index)
 	var protos = world.protos
 	var conf := [sid, si, protos.get_instance_id(), protos.version]

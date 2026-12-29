@@ -25,19 +25,27 @@ const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const FxDemo := preload("res://scripts/fx/fx_demo.gd")
 const WeaponFx := preload("res://scripts/fx/weapon_fx.gd")
+const ScreenFlash := preload("res://scripts/fx/screen_flash.gd")
 const WeaponsDemo := preload("res://scripts/fx/weapons_demo.gd")
 const Lightning := preload("res://scripts/fx/lightning.gd")
 const BurnerFx := preload("res://scripts/fx/burner_fx.gd")
 const FlameSound := preload("res://scripts/fx/flame_sound.gd")
 const CombatSounds := preload("res://scripts/fx/combat_sounds.gd")
 const StepSounds := preload("res://scripts/fx/step_sounds.gd")
+const EventSounds := preload("res://scripts/fx/event_sounds.gd")
+const SpeakerSounds := preload("res://scripts/fx/speaker_sounds.gd")
 const VehicleSounds := preload("res://scripts/fx/vehicle_sounds.gd")
 const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
 const WorldSounds := preload("res://scripts/fx/world_sounds.gd")
+const BuildSmoke := preload("res://scripts/fx/build_smoke.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const VehicleAnim := preload("res://scripts/world/vehicle_anim.gd")
 const VehicleTracks := preload("res://scripts/fx/vehicle_tracks.gd")
+const StepMarks := preload("res://scripts/fx/step_marks.gd")
 const MachinePlumes := preload("res://scripts/fx/machine_plumes.gd")
+const StandingFx := preload("res://scripts/fx/standing_fx.gd")
+const SceneLight := preload("res://scripts/fx/scene_light.gd")
+const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ActionSounds := preload("res://scripts/player/action_sounds.gd")
@@ -90,12 +98,14 @@ const SPACE_AGE_STEPS := {
 ## "crafting" visualisation, rocket-silo-crafting-pictures.lua: 64 frames at 0.65 a tick, so its
 ## weld and turn accents come round every 1.6 s while it builds a rocket).
 const ACCENT_ANIMS := {"rocket-silo": [64.0, 0.65]}
-## I21: a step by the timer when the run cycle gives none this long (the body not animated).
+## I21: a step by the timer when the legs have stood still this long as it walks (the body not animated).
 const STEP_FALLBACK := 0.6
 const BUILD_RANGE := 16.0
 const REMNANT_SECONDS := 60.0
-const WIND := Vector3(0.35, 0.0, 0.12)  # tiles per second; Factorio's smoke drifts too
+const WIND := Vector3(0.35, 0.0, 0.12)  # the way smoke drifts while nobody says a wind (SceneLight.smoke_wind)
 const ENEMY_TYPES := ["unit", "spider-unit", "segmented-unit"]
+## Types whose `st` isn't whether they work: no machine loops for them. (A train stop hums by itself, event_sounds.gd.)
+const NOT_MACHINES := {"lamp": true, "train-stop": true}
 
 ## Smoke from working burner machines: sheet kind, chimney offset (tiles, north-facing, x east,
 ## y south), puffs per second, height as a fraction of the model's top, spread along y.
@@ -148,6 +158,7 @@ class Emitter:
 	var kind := "smoke"
 	var rate := 1.0
 	var spread := Vector3.ZERO  # puffs come from anywhere along this, both ways
+	var thrust_axis := Vector3.BACK
 	var due := 0.0
 
 
@@ -160,6 +171,11 @@ var avatar: Avatar
 var rig: CameraRig
 ## Optional hook called when `afx` arrives (addon_host.gd / api.creatures.damaged).
 var on_damaged_hook := Callable()
+## The menu backdrop's (backdrop_layers.gd), set before _ready: what the effects look like, and only with set_picture_sounds()
+## what they sound like, with no player, no camera rig and no music; `picture_focus` is the point looked at.
+var picture_only := false
+const PICTURE_BUSES := "Backdrop "  # (backdrop_sound.gd PREFIX)
+var picture_focus := Vector2.ZERO
 
 var sfx := Sfx.new()
 var sprites := SpriteFx.new()
@@ -170,16 +186,26 @@ var flame_sound := FlameSound.new()
 var combat_sounds := CombatSounds.new()
 ## The combat sounds were decoded ahead (on the first combat message, _warm_combat).
 var _combat_warmed := false
+## The fullscreen flash of blasts and lightning (screen_flash.gd).
+var flash := ScreenFlash.new()
 ## Fulgora's lightning bolts (`lt`).
 var lightning := Lightning.new()
 ## A modeller's burner inserters' wisps and crackle while they burn (burner_fx.gd).
 var burners := BurnerFx.new()
 ## The steps' sounds from the prototypes (`steps`, step_sounds.gd); the name table below without them.
 var steps := StepSounds.new()
+## What the world does with a sound of its own: doors, inserters, belts, robots, enemies, water (event_sounds.gd).
+var event_sounds := EventSounds.new()
+## The programmable speakers' notes (speaker_sounds.gd); none in the menu backdrop.
+var speaker_sounds: SpeakerSounds = null
 ## Persistent vehicle tread tracks and ballistic dirt/mud clods & dust plumes (vehicle_tracks.gd).
 var vehicle_tracks := VehicleTracks.new()
+## The character's footprints and what its steps throw up (step_marks.gd).
+var step_marks := StepMarks.new()
 ## GPU-simulated rising machine smoke/steam plumes and drill ground dust (machine_plumes.gd).
 var plumes := MachinePlumes.new()
+## What stands there and moves by itself: oil fields' pools and smoke, geysers, chimneys, lava's fires (standing_fx.gd).
+var standing := StandingFx.new()
 
 var _tracked := {}  # unit -> Tracked, from mv
 var _tracked_vehicles := {}  # unit -> Tracked, vehicle prototypes only (car/tank/locomotive)
@@ -211,6 +237,9 @@ func _ensure_native() -> Object:
 var _emitters := {}  # unit -> Emitter
 var _step_timer := 0.0
 var _footfalls := 0
+var _stride := 0.0  # where the run loop was, for STEP_FALLBACK
+var _step_at := Vector2.ZERO  # where the character was at the last footfall
+var _walk_at := Vector2.ZERO  # and in the last frame
 var _warmed := false
 var _mine_timer := 0.0
 var _mine_kind := ""
@@ -242,9 +271,11 @@ var _tile_op := {}
 func _ready() -> void:
 	FxSettings.load_settings()
 	sfx.name = "Sfx"
+	sfx.silent = picture_only
+	sfx.bus_prefix = PICTURE_BUSES if picture_only else ""
 	add_child(sfx)
 	var bridge := get_node_or_null("/root/Bridge")
-	if bridge != null and bridge.has_signal("command_sent"):
+	if bridge != null and bridge.has_signal("command_sent") and not picture_only:
 		bridge.command_sent.connect(_on_command_sent)
 	sprites.name = "Sprites"
 	sprites.visible = FxSettings.effects_enabled
@@ -256,17 +287,35 @@ func _ready() -> void:
 	combat_sounds.sfx = sfx
 	weapons.extra_sounds = combat_sounds
 	add_child(weapons)
+	event_sounds.name = "EventSounds"
+	event_sounds.fx = self
+	event_sounds.silent = picture_only
+	add_child(event_sounds)
+	if SpeakerSounds.on and not picture_only:
+		speaker_sounds = SpeakerSounds.new()
+		speaker_sounds.name = "SpeakerSounds"
+		speaker_sounds.sfx = sfx
+		add_child(speaker_sounds)
 	flame_sound.name = "FlameSound"
+	flame_sound.silent = picture_only
+	flame_sound.sfx = sfx
 	add_child(flame_sound)
+	flash.name = "ScreenFlash"
+	add_child(flash)
 	lightning.name = "Lightning"
 	add_child(lightning)
 	vehicle_tracks.name = "VehicleTracks"
 	vehicle_tracks.visible = FxSettings.effects_enabled
 	add_child(vehicle_tracks)
+	step_marks.name = "StepMarks"
+	step_marks.visible = FxSettings.effects_enabled
+	add_child(step_marks)
 	plumes.name = "MachinePlumes"
 	MachinePlumes.refresh_enabled()
 	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled
 	add_child(plumes)
+	standing.name = "StandingFx"
+	add_child(standing)
 	# After the player's input (which sets combat's aim each frame) and fx_demo.gd.
 	process_priority = 2
 	for arg in Switches.args():
@@ -287,7 +336,8 @@ func _exit_tree() -> void:
 	if bridge != null and bridge.has_signal("command_sent"):
 		if bridge.command_sent.is_connected(_on_command_sent):
 			bridge.command_sent.disconnect(_on_command_sent)
-	SoundBank.clear_cache()
+	if not picture_only:
+		SoundBank.clear_cache()
 
 
 ## The planet the character is on, for its ambience and music; `space` on a platform.
@@ -298,6 +348,30 @@ func set_planet(planet: String, space: bool) -> void:
 	if space:
 		plumes.clear()
 		plumes.visible = false
+
+
+## picture_only: whether what it shows is heard too.
+func set_picture_sounds(on: bool) -> void:
+	if on == sfx.silent:
+		sfx.set_silent(not on)
+		event_sounds.set_silent(not on)
+		flame_sound.silent = not on
+		if not on:
+			flame_sound.reset()
+		start_sounds_over()
+
+
+## The backdrop's loop starts over: machines, doors and vehicles are met anew as they stand at its start, with no sound of
+## starting or stopping for what only jumped back. What works goes on being heard.
+func start_sounds_over() -> void:
+	if sfx.silent:
+		return
+	_states = {}
+	_reset_scan_slice()  # (whole: a scan half done would take what it has seen for idle, and its hum would drop out)
+	_tracked.clear()
+	_tracked_vehicles.clear()
+	_ensure_native().call("mover_clear")
+	event_sounds.start_over()
 
 
 func _reset_scan_slice() -> void:
@@ -333,17 +407,25 @@ func reset() -> void:
 	burners.clear()
 	sprites.clear()
 	lightning.clear()
+	flash.clear()
 	vehicle_tracks.clear()
+	step_marks.clear()
 	plumes.clear()
+	standing.clear()
 	sfx.stop_all()
 	weapons.reset()
+	event_sounds.reset()
 	_burning.clear()
+	_falling.clear()
 	_tops.clear()
 	_track_proto.clear()
 
 
 ## Every message from the bridge, before main.gd routes it.
 func handle(msg: Dictionary) -> void:
+	if picture_only:
+		_handle_picture(msg)
+		return
 	match str(msg.get("t", "")):
 		"mv":
 			_track(msg)
@@ -385,6 +467,8 @@ func handle(msg: Dictionary) -> void:
 			_on_lightning(msg)
 		"guns":
 			var list = msg.get("l")
+			if list is Array:
+				weapons.warm_guns(list)
 			var sel := int(msg.get("sel", 1)) - 1
 			if list is Array and sel >= 0 and sel < list.size() and list[sel] is Array and list[sel].size() > 0:
 				_gun = str(list[sel][0])
@@ -412,19 +496,80 @@ func handle(msg: Dictionary) -> void:
 		"sky":
 			_night = clampf(int(msg.get("n", 0)) / 850.0, 0.0, 1.0)
 			sfx.ambience.darkness = int(msg.get("n", 0)) / 1000.0
+		"esnd":
+			var c := str(msg.get("c", ""))
+			if c == "bd":
+				_burnt_drop(msg)
+			elif c == "bt":
+				_on_vehicle_placed(msg)
+			else:
+				event_sounds.handle(msg)
 		"ui_sfx":
 			# A utility sound's name ("cannot-build", "entity-settings-pasted"): the install's table.
 			var s := str(msg.get("s", ""))
-			if s != "" and ActionSounds.allows(s):  # W2's wire and refusal sounds follow --action-sounds
+			if s != "" and ActionSounds.allows(s) and EventSounds.allows(s):  # W2's wire and refusal sounds follow --action-sounds
 				Sfx.play_utility(s)
 
 
+## An item dropped on lava (`esnd` "bd"): Factorio's puff of smoke where it burnt up.
+func _burnt_drop(msg: Dictionary) -> void:
+	var at := Vector3(int(msg.get("x", 0)) / 256.0, 0.1, int(msg.get("y", 0)) / 256.0)
+	var puff := sprites.emit("smoke", at, 0.45, 2.0, Color(0.3, 0.29, 0.28, 0.6))
+	if puff != null:
+		puff.size1 = 1.0
+		puff.vel = Vector3(0.0, 0.6, 0.0) + SceneLight.smoke_wind(WIND)
+
+
+## picture_only: a message of the backdrop's.
+func _handle_picture(msg: Dictionary) -> void:
+	match str(msg.get("t", "")):
+		"mv":
+			_track(msg)
+		"died":
+			_on_died(msg)
+		"afx":
+			if not sfx.silent:
+				_warm_combat()
+				combat_sounds.hit(msg, 0)
+			_on_combat_fx(msg)
+		"pj", "gf":
+			if not sfx.silent:
+				_warm_combat()
+			weapons.handle(msg)
+		"steps":
+			steps.handle(msg)
+		"eprops":
+			WorldSounds.take_eprops(msg)
+		"esnd":
+			if not sfx.silent:
+				event_sounds.handle(msg)
+		"lt":
+			_on_lightning(msg)
+
+
 func _process(delta: float) -> void:
+	if picture_only:
+		var camera := get_viewport().get_camera_3d() if not sfx.silent else null
+		if camera != null:
+			sfx.set_listener(picture_focus, camera, camera.global_position.distance_to(Vector3(picture_focus.x, 0.0, picture_focus.y)))
+		else:
+			sfx.set_listener(picture_focus, null)
+		weapons.movers = movers
+		weapons.world = world
+		_scan_step(delta)
+		if not sfx.silent:
+			if VehicleSounds.follow and is_instance_valid(movers):
+				sfx.place_loops(_vehicle_voice_at)
+			_update_accents(delta)
+		_draw_effects(delta)
+		return
 	if rig == null or avatar == null:
 		return
 	sfx.set_listener(rig.focus_point(), get_viewport().get_camera_3d(), rig.distance)
 	sprites.night = _night
 	weapons.avatar = avatar
+	weapons.flash = flash
+	weapons.looked_at = rig.focus_point()
 	weapons.movers = movers
 	weapons.world = world
 	var is_stream := CombatLayer.STREAM_WEAPONS.has(_gun)
@@ -433,6 +578,7 @@ func _process(delta: float) -> void:
 	weapons.hand_stream = avatar.firing and _gun == "flamethrower"
 	var stream_aim := is_stream and not CombatLayer.flame_lock_old
 	weapons.aim = combat.aim if combat != null and (combat.aim_mode == 1 or (combat.aim_mode == 0 and stream_aim)) else null
+	sfx.stands = event_sounds.game_stalled()  # (not a screenshot's hold: its game runs on)
 	if not Bridge.world_ready or MomentHold.on:
 		return  # a screenshot's moment: no new smoke, steps or sounds
 	_update_stamp()
@@ -459,6 +605,8 @@ func _process(delta: float) -> void:
 		if Probing.on:
 			Probing.add("fx_warm", tw)
 	var ts := Time.get_ticks_usec() if Probing.on else 0
+	var ear := sfx.listener_position()
+	step_marks.tick(delta, Vector2(ear.x, ear.z))
 	_update_steps(delta)
 	if Probing.on:
 		Probing.add("fx_steps", ts)
@@ -467,13 +615,25 @@ func _process(delta: float) -> void:
 	_update_accents(delta)
 	_update_shots(delta)
 	combat_sounds.character(delta, avatar.health, avatar.max_health, avatar.position + Vector3(0, 1, 0))
+	_draw_effects(delta)
+
+
+## The smoke, dust, exhaust and burning of what is near, as each frame shows them.
+func _draw_effects(delta: float) -> void:
+	if movers != null and movers.creatures != null:
+		_falling_now(movers.creatures.bled)
 	sprites.visible = FxSettings.effects_enabled  # the Settings window can change it in the game
 	vehicle_tracks.visible = FxSettings.effects_enabled
+	step_marks.visible = FxSettings.effects_enabled
 	if MachinePlumes.refresh_enabled() and not MachinePlumes.enabled:
 		plumes.clear()  # switched off: no puffs left standing
+	SceneLight.blow(world.protos.smoke if world != null and world.protos != null else null, delta)
 	plumes.night = _night
 	plumes.visible = FxSettings.effects_enabled and MachinePlumes.enabled and not plumes.in_space
+	standing.visible = FxSettings.effects_enabled
 	if FxSettings.effects_enabled:
+		var here_st := sfx.listener_position()
+		standing.step(world, decoratives, Vector2(here_st.x, here_st.z), delta)
 		if MachinePlumes.enabled:
 			var tp_pl := Time.get_ticks_usec() if Probing.on else 0
 			var here := sfx.listener_position()
@@ -483,13 +643,15 @@ func _process(delta: float) -> void:
 		var tp_em := Time.get_ticks_usec() if Probing.on else 0
 		_update_emitters(delta)
 		if not MachinePlumes.enabled:
-			burners.step(sprites, delta, WIND)
+			burners.step(sprites, delta, SceneLight.smoke_wind(WIND))
 		if Probing.on:
 			Probing.add("fx_emitters", tp_em)
 		var tp_vf := Time.get_ticks_usec() if Probing.on else 0
 		_update_vehicle_fx(delta)
 		if Probing.on:
 			Probing.add("fx_vehicles", tp_vf)
+	else:
+		FrameBudget.effects(&"standing", 0)  # not asked for while they are off: nothing of theirs waits for a turn
 	_update_combat_fx(delta)
 
 
@@ -502,6 +664,7 @@ func _scan(elapsed: float) -> void:
 	var emitters := {}
 	var protos := world.protos
 	var states := {}
+	var playing := sfx.active_loop_keys()
 	var accents := {}
 	# (--stutter-probe) The scan's parts in the spike log: fx_machines, fx_burners, fx_movers, fx_loops.
 	var tp := Time.get_ticks_usec() if Probing.on else 0
@@ -514,20 +677,17 @@ func _scan(elapsed: float) -> void:
 		if absf(off.x) > SMOKE_RANGE or absf(off.y) > SMOKE_RANGE:
 			continue
 		var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
-		if proto == null or proto.type == "lamp":
+		if proto == null or NOT_MACHINES.has(proto.type):
 			continue
 		if off.length() < HEARING:
 			_machine_sound(unit, r, proto, working, sources)
 			states[unit] = working
-			if working and ACCENT_ANIMS.has(proto.name):
-				var loop := SoundBank.working_sound_async(proto.name)
-				if loop != null and not loop.accents.is_empty():
-					var was: Array = _accents.get(unit, [])
-					accents[unit] = [loop, Vector3(r.pos.x, 1.0, r.pos.y), float(was[2]) if was.size() > 2 else 0.0, proto.name]
+			if working:
+				_note_accents(unit, r, proto, accents, playing)
 		if not working:
 			continue
 		if EMITTERS.has(proto.name) and emitters.size() < MAX_EMITTERS:
-			if MachinePlumes.enabled and proto.name != "thruster":
+			if _model_emits(proto.name, r.extra):
 				continue
 			var e: Emitter = _emitters.get(unit)
 			if e == null:
@@ -590,12 +750,12 @@ func _scan_step(delta: float) -> void:
 			if absf(off.x) > SMOKE_RANGE or absf(off.y) > SMOKE_RANGE:
 				continue
 			var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
-			if proto == null or proto.type == "lamp":
+			if proto == null or NOT_MACHINES.has(proto.type):
 				continue
 			var d2 := off.length_squared()
-			if d2 < hear_sq:
+			if d2 < hear_sq and not sfx.silent:
 				if nat != null:
-					var loop := _cached_working_sound(proto.name)
+					var loop := _cached_working_sound(proto.name, proto.id)
 					if loop != null:
 						if _states.has(unit) and bool(_states[unit]) != working:
 							sfx.play_def(loop.activate if working else loop.deactivate, Vector3(r.pos.x, 1.0, r.pos.y), "Environment")
@@ -608,15 +768,12 @@ func _scan_step(delta: float) -> void:
 				else:
 					_machine_sound_sliced(unit, r, proto, working, d2)
 				_sl_states[unit] = working
-				if working and ACCENT_ANIMS.has(proto.name):
-					var loop := _cached_working_sound(proto.name)
-					if loop != null and not loop.accents.is_empty():
-						var was: Array = _accents.get(unit, [])
-						_sl_accents[unit] = [loop, Vector3(r.pos.x, 1.0, r.pos.y), float(was[2]) if was.size() > 2 else 0.0, proto.name]
+				if working:
+					_note_accents(unit, r, proto, _sl_accents, _sl_playing)
 			if not working:
 				continue
 			if EMITTERS.has(proto.name) and _sl_emitters.size() < MAX_EMITTERS:
-				if MachinePlumes.enabled and proto.name != "thruster":
+				if _model_emits(proto.name, r.extra):
 					continue
 				var e: Emitter = _emitters.get(unit)
 				if e == null:
@@ -631,19 +788,21 @@ func _scan_step(delta: float) -> void:
 	_finish_sliced_scan()
 
 
-func _cached_working_sound(proto_name: String) -> SoundBank.Loop:
+func _cached_working_sound(proto_name: String, proto_id: int) -> SoundBank.Loop:
 	if _sl_loop_cache.has(proto_name):
 		var v: Variant = _sl_loop_cache[proto_name]
 		return v as SoundBank.Loop if v != null else null
 	var loop := SoundBank.working_sound_async(proto_name)
 	if loop == null and SoundBank.working_pending(proto_name):
 		return null  # still parsing on a job thread: asked again next scan, not remembered as silent
+	if loop == null:
+		loop = event_sounds.loop_of(proto_id)  # made by code in the prototypes: the bridge's list has it
 	_sl_loop_cache[proto_name] = loop
 	return loop
 
 
 func _machine_sound_sliced(unit: Variant, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, working: bool, d2: float) -> void:
-	var loop := _cached_working_sound(proto.name)
+	var loop := _cached_working_sound(proto.name, proto.id)
 	if loop == null:
 		return
 	if _states.has(unit) and bool(_states[unit]) != working:
@@ -678,7 +837,7 @@ func _append_machine_source(unit: Variant, pos: Vector2, proto_name: String, loo
 	var i := int(unit) % def.files.size()
 	sources.append({"key": unit, "pos": Vector3(pos.x, 1.0, pos.y), "path": def.files[i], "volume": def.max_volumes[i],
 		"reach": def.reach, "curve": def.attenuation, "group": proto_name, "per_group": loop.max_per_prototype,
-		"fade_in": loop.fade_in, "fade_out": loop.fade_out})
+		"fade_in": loop.fade_in, "fade_out": loop.fade_out, "doppler": loop.doppler})
 
 
 func _finish_sliced_scan() -> void:
@@ -696,7 +855,7 @@ func _finish_sliced_scan() -> void:
 				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
 				if proto == null:
 					continue
-				var loop := _cached_working_sound(proto.name)
+				var loop := _cached_working_sound(proto.name, proto.id)
 				if loop == null:
 					continue
 				var working := bool(_sl_states.get(u, false))
@@ -748,6 +907,16 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 		tp = Time.get_ticks_usec()
 	# Vehicles, from their movement since the last scan.
 	var stale := Time.get_ticks_msec() - 1000
+	if sfx.silent:
+		for unit in _tracked.keys():  # (their speed only: their dust and exhaust go by it)
+			var t: Tracked = _tracked[unit]
+			if t.seen < stale:
+				_tracked.erase(unit)
+				_tracked_vehicles.erase(unit)
+				continue
+			t.speed = lerpf(t.speed, t.pos.distance_to(t.scan_pos) / elapsed, 0.6)
+			t.scan_pos = t.pos
+		return
 	var biters: Array = []
 	var nat := _ensure_native()
 	if nat != null and not _tracked.is_empty():
@@ -778,6 +947,8 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 				var vkey := vehicle_sound_key(proto)
 				if t != null and not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
 					_vehicle_cues(t, Vector3(mx, 1.0, my), elapsed)
+				if vkey != "" or proto.type == "spider-vehicle":
+					event_sounds.vehicle(unit, proto, Vector3(mx, 1.0, my), mspd, avatar != null and avatar.vehicle == unit, elapsed, sources)
 				if vkey != "":
 					var spec: Array = VEHICLE_SOUNDS[vkey]
 					var inside: bool = avatar != null and avatar.vehicle == unit
@@ -803,7 +974,7 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 						vehicle["volume"] = float(spec[2]) * 0.7
 						sources.append(vehicle)
 				elif ENEMY_TYPES.has(proto.type) and in_biter:
-					biters.append([proto.name, Vector2(mx, my)])
+					biters.append([proto.name, Vector2(mx, my), proto.id])
 				elif proto.type == "combat-robot":
 					var robot := CombatSounds.robot_loop(proto.name, unit, Vector3(mx, 1.5, my))
 					if not robot.is_empty():
@@ -825,6 +996,8 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 			var vkey := vehicle_sound_key(proto)
 			if not WorldSounds.old and (vkey != "" or proto.type == "spider-vehicle"):
 				_vehicle_cues(t, Vector3(t.pos.x, 1.0, t.pos.y), elapsed)
+			if vkey != "" or proto.type == "spider-vehicle":
+				event_sounds.vehicle(int(unit), proto, Vector3(t.pos.x, 1.0, t.pos.y), t.speed, avatar != null and avatar.vehicle == int(unit), elapsed, sources)
 			if vkey != "":
 				var spec: Array = VEHICLE_SOUNDS[vkey]
 				var inside: bool = avatar != null and avatar.vehicle == int(unit)
@@ -850,7 +1023,7 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 					vehicle["volume"] = float(spec[2]) * 0.7
 					sources.append(vehicle)
 			elif ENEMY_TYPES.has(proto.type) and t.pos.distance_to(focus) < 24.0:
-				biters.append([proto.name, t.pos])
+				biters.append([proto.name, t.pos, proto.id])
 			elif proto.type == "combat-robot":
 				var robot := CombatSounds.robot_loop(proto.name, int(unit), Vector3(t.pos.x, 1.5, t.pos.y))
 				if not robot.is_empty():
@@ -858,8 +1031,11 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 	if Probing.on:
 		Probing.add("fx_movers", tp)
 		tp = Time.get_ticks_usec()
+	event_sounds.scan(focus, sources, elapsed)
+	event_sounds.flight_source(sources)
 	sfx.set_loops(sources)
-	_biter_chatter(biters, elapsed)
+	if not event_sounds.chatter(biters, elapsed):
+		_biter_chatter(biters, elapsed)
 	if Probing.on:
 		Probing.add("fx_loops", tp)
 
@@ -868,6 +1044,8 @@ func _scan_burners_movers_loops(focus: Vector2, sources: Array, elapsed: float) 
 ## its prototype's rules, and its activate/deactivate sound when it just started or stopped.
 func _machine_sound(unit, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, working: bool, sources: Array) -> void:
 	var loop := SoundBank.working_sound_async(proto.name)
+	if loop == null and not SoundBank.working_pending(proto.name):
+		loop = event_sounds.loop_of(proto.id)
 	if loop == null:
 		return
 	var at := Vector3(r.pos.x, 1.0, r.pos.y)
@@ -880,7 +1058,7 @@ func _machine_sound(unit, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, workin
 	var i := int(unit) % def.files.size()
 	sources.append({"key": unit, "pos": at, "path": def.files[i], "volume": def.max_volumes[i], "reach": def.reach,
 		"curve": def.attenuation, "group": proto.name, "per_group": loop.max_per_prototype,
-		"fade_in": loop.fade_in, "fade_out": loop.fade_out})
+		"fade_in": loop.fade_in, "fade_out": loop.fade_out, "doppler": loop.doppler})
 
 
 ## I25: each working machine's sound accents as its working animation passes their frames, as
@@ -889,6 +1067,9 @@ func _machine_sound(unit, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, workin
 func _update_accents(delta: float) -> void:
 	for unit in _accents:
 		var a: Array = _accents[unit]
+		if a[0] is Array:
+			event_sounds.accents(a, delta)
+			continue
 		var loop: SoundBank.Loop = a[0]
 		var anim: Array = ACCENT_ANIMS[a[3]]
 		var frames: float = anim[0]
@@ -900,6 +1081,23 @@ func _update_accents(delta: float) -> void:
 			if (before < f and after >= f) or (after >= frames and f < after - frames):
 				sfx.play_def(accent[0], a[1], "Environment")
 		a[2] = fmod(after, frames)
+
+
+## A working machine's accents, [the bridge's list of them or its Loop, place, seconds or frame, name, facing],
+## noted in `into`: the list has every machine's with the animation they go by, else only the silo's play. The
+## list's are for machines heard working (`playing`, sfx.gd's loops), so a hall of them has no more than a few.
+func _note_accents(unit: Variant, r: WorldMirror.Rec, proto: ProtoDB.EntityProto, into: Dictionary, playing: Dictionary) -> void:
+	if not playing.has(unit) and not ACCENT_ANIMS.has(proto.name):
+		return
+	var was: Array = _accents.get(unit, [])
+	var at := Vector3(r.pos.x, 1.0, r.pos.y)
+	var since := float(was[2]) if was.size() > 2 else 0.0
+	if StepSounds.events_on and steps.accents.has(proto.id):
+		into[unit] = [steps.accents[proto.id], at, since, proto.name, 1 << (int(r.dir) / 4)]
+	elif ACCENT_ANIMS.has(proto.name):
+		var loop := _cached_working_sound(proto.name, proto.id)
+		if loop != null and not loop.accents.is_empty():
+			into[unit] = [loop, at, since, proto.name]
 
 
 ## Where a burner inserter's wisp leaves (burner_fx.gd scan).
@@ -922,9 +1120,13 @@ func _make_emitter(r: WorldMirror.Rec, proto: ProtoDB.EntityProto) -> Emitter:
 	e.rate = spec[2]
 	var yaw := Visuals.direction_yaw(r.dir)
 	var off: Vector2 = spec[1]
+	if ModelLibrary.MirroredModels.drawn(proto.name, r.extra):
+		off.x = -off.x  # flipped: its chimney is on the other side
 	var local := Vector3(off.x, 0.0, off.y).rotated(Vector3.UP, yaw)
 	e.pos = Vector3(r.pos.x, _top(proto) * float(spec[3]), r.pos.y) + local
 	e.spread = Vector3(0.0, 0.0, float(spec[4])).rotated(Vector3.UP, yaw)
+	if e.kind == "thrust":
+		e.thrust_axis = Vector3.BACK.rotated(Vector3.UP, yaw)
 	e.due = randf()
 	return e
 
@@ -1093,12 +1295,12 @@ func _vehicle_cues(t: Tracked, at: Vector3, elapsed: float) -> void:
 		return
 	t.moving = moving
 	if moving:
-		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 0), at, "vehicle/start")
+		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 0), at, "vehicle/start", sfx)
 		return
-	WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 1), at, "vehicle/stop")
+	WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 1), at, "vehicle/stop", sfx)
 	var bs := WorldSounds.brake_speed(t.proto_id)
 	if bs > 0.0 and t.top >= bs * 60.0:
-		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 3), at, "vehicle/brakes")
+		WorldSounds.play(WorldSounds.vehicle_choice(t.proto_id, 3), at, "vehicle/brakes", sfx)
 	t.top = 0.0
 
 
@@ -1200,7 +1402,7 @@ func _update_vehicle_fx(delta: float) -> void:
 					randf_range(0.38, 0.58) if is_tank else randf_range(0.28, 0.42),
 					randf_range(0.7, 1.05) if is_tank else randf_range(0.55, 0.85), ex_col)
 				if puff != null:
-					puff.vel = WIND + rot * Vector3(0.0, 0.0, 0.45) + Vector3(randf_range(-0.15, 0.15), randf_range(0.4, 0.8), randf_range(-0.15, 0.15))
+					puff.vel = SceneLight.smoke_wind(WIND) + rot * Vector3(0.0, 0.0, 0.45) + Vector3(randf_range(-0.15, 0.15), randf_range(0.4, 0.8), randf_range(-0.15, 0.15))
 					puff.rise = 0.25
 		elif want_exhaust and (fuel_id != 0 or driving):
 			var fuel_name := world.protos.item_name(fuel_id) if has_fuel else ""
@@ -1232,7 +1434,11 @@ func _update_vehicle_fx(delta: float) -> void:
 				randf_range(0.45, 0.72) if is_tank else randf_range(0.32, 0.52),
 				randf_range(0.45, 0.75), tint)
 			if dp != null:
-				dp.vel = WIND * 0.5 + rot * Vector3(side * randf_range(0.15, 0.4), randf_range(0.25, 0.55), randf_range(0.2, 0.5))
+				dp.vel = SceneLight.smoke_wind(WIND) * 0.5 + rot * Vector3(side * randf_range(0.15, 0.4), randf_range(0.25, 0.55), randf_range(0.2, 0.5))
+
+
+static func _model_emits(proto_name: String, extra: Dictionary) -> bool:
+	return ModelLibrary.has_thruster_plume(extra) if proto_name == "thruster" else MachinePlumes.enabled
 
 
 func _puff(e: Emitter) -> void:
@@ -1240,14 +1446,14 @@ func _puff(e: Emitter) -> void:
 	if e.kind == "thrust":
 		var flame := sprites.emit("hit", at, randf_range(0.25, 0.45), 0.22, Color(1.0, randf_range(0.28, 0.65), 0.08, 0.85))
 		if flame != null:
-			flame.vel = Vector3(randf_range(-0.2, 0.2), -randf_range(0.3, 0.8), randf_range(-0.2, 0.2))
+			flame.vel = e.thrust_axis * randf_range(0.3, 0.8)
 		return
 	if e.kind == "steam":
 		# The smoke sheet is mid-grey; tinting above white makes it steam.
 		var c := sprites.emit("smoke", at, 0.8, randf_range(2.0, 3.0), Color(1.8, 1.8, 1.85, 0.6))
 		if c != null:
 			c.size1 = randf_range(2.0, 2.8)
-			c.vel = Vector3(randf_range(-0.2, 0.2), randf_range(0.9, 1.3), randf_range(-0.2, 0.2)) + WIND
+			c.vel = Vector3(randf_range(-0.2, 0.2), randf_range(0.9, 1.3), randf_range(-0.2, 0.2)) + SceneLight.smoke_wind(WIND)
 			c.drag = 0.4
 			c.spin_rate = randf_range(-0.4, 0.4)
 	else:
@@ -1258,7 +1464,7 @@ func _puff(e: Emitter) -> void:
 			c.rise = 0.05
 			c.drag = 0.15
 			c.spin_rate = randf_range(-0.3, 0.3)
-			c.vel += WIND
+			c.vel += SceneLight.smoke_wind(WIND)
 
 
 func _top(proto: ProtoDB.EntityProto) -> float:
@@ -1280,6 +1486,8 @@ func _on_combat_fx(msg: Dictionary) -> void:
 	var pos := Vector3(int(msg.get("x", 0)) / 256.0, 0.04, int(msg.get("y", 0)) / 256.0)
 	var unit := int(msg.get("u", 0))
 	if str(msg.get("fx", "")) == "burn":
+		if combat != null and combat.stickers.burns(unit):
+			return  # its flames are drawn as the game has them (stickers.gd)
 		_burning[unit] = [2.4, pos]
 		for i in 5:
 			var flame := sprites.emit("hit", pos + Vector3(randf_range(-0.28, 0.28), randf_range(0.25, 0.8), randf_range(-0.28, 0.28)), 0.38, 0.3, Color(1.0, randf_range(0.2, 0.55), 0.04, 0.9))
@@ -1334,6 +1542,9 @@ func _notify_damaged(msg: Dictionary) -> void:
 func _update_combat_fx(delta: float) -> void:
 	for unit in _burning.keys():
 		var entry: Array = _burning[unit]
+		if combat != null and combat.stickers.burns(int(unit)):
+			_burning.erase(unit)  # drawn as the game has them from now on
+			continue
 		entry[0] = float(entry[0]) - delta
 		var pos: Vector3 = entry[1]
 		if avatar != null and (int(unit) == 0 or int(unit) == avatar.unit):
@@ -1373,17 +1584,38 @@ func _update_steps(delta: float) -> void:
 	# whenever `walking` flickered (an angled walk's zig-zag) and drifted off the feet.
 	var falls := avatar.footfalls()
 	var fell := falls != _footfalls
+	var steps_down := falls - _footfalls
 	_footfalls = falls
+	var lifts: Array = avatar.take_lifts()
+	var walked: Vector2 = avatar.ground_position() - _walk_at
+	_walk_at += walked
 	if not avatar.walking or avatar.vehicle != 0:
 		_step_timer = 0.0
+		step_marks.stand()
 		return
+	if not lifts.is_empty() and avatar.tells_lifts() and StepMarks.on() and FxSettings.effects_enabled:
+		step_marks.lift_off(avatar, lifts, walked if walked.length() < 2.0 else Vector2.ZERO, _ground_under, weapons.in_space)
 	_step_timer += delta
+	var stride: float = avatar.stride()
+	if stride != _stride:  # the legs run: the next step is their footfall, over 0.6 s off in a slow walk (shooting)
+		_stride = stride
+		_step_timer = 0.0
 	if not fell and _step_timer < STEP_FALLBACK:
 		return
 	var ground := avatar.ground_position()
 	var surface := _ground_under(ground)
+	var marks := 0 if fell or not StepMarks.on() else StepMarks.NO_PUFF  # by the timer: no foot came down
+	if fell and StepMarks.on():
+		marks = step_marks.step(avatar, steps_down, ground - _step_at, surface, _ground_under, weapons.in_space,
+			FxSettings.effects_enabled)
+		if marks & StepMarks.IN_PUDDLE:
+			surface = ["base/sound/walking/shallow-water", null, null, false, "", true]
+	if fell:
+		_step_at = ground
 	var feet := avatar.position + avatar.lifted()  # where the feet are drawn (an add-on's lift, 1.7)
 	var at := feet + Vector3(0, 0.1, 0)
+	if fell:
+		event_sounds.armour_step(at)
 	var def: SoundBank.SoundDef = surface[2]
 	if def != null:
 		if not _def_ready(def):
@@ -1403,7 +1635,7 @@ func _update_steps(delta: float) -> void:
 		var rustle: SoundBank.SoundDef = _rustle_under(ground)
 		if rustle != null and _def_ready(rustle):
 			sfx.play_def(rustle, at, "Walking", 1.0, StepSounds.rustle_kind(rustle), true)
-	if FxSettings.effects_enabled and surface[1] is Color:
+	if FxSettings.effects_enabled and surface[1] is Color and not (marks & StepMarks.NO_PUFF):
 		var tint: Color = surface[1]
 		var c := sprites.emit("dust", feet + Vector3(randf_range(-0.15, 0.15), 0.15, randf_range(-0.15, 0.15)), 0.35, 0.7, Color(tint.r, tint.g, tint.b, 0.22))
 		if c != null:
@@ -1492,38 +1724,46 @@ func _step_warm_sounds(force_all := false) -> void:
 ## `steps`) or null, whether plants there rustle] for the ground at `p`: what the character stands on
 ## (belts, heat pipes, rails, ore), else the tile. The prototype's sound when the bridge's list has one
 ## whose files are here, else the name table (step_sounds.gd says when). The dust colour is the table's.
+## Then the name of the tile underfoot ("" on a belt, heat pipe or rails, or unknown) and whether it is water.
 func _ground_under(p: Vector2) -> Array:
 	var r := world.pick(p)
 	if r != null:
 		var proto: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
 		if proto != null:
 			if proto.type in ["transport-belt", "underground-belt", "splitter"]:
-				return ["core/sound/walking/transport-belt", null, steps.utility_sound(0), false]
+				return ["core/sound/walking/transport-belt", null, steps.utility_sound(0), false, "", false]
 			if proto.type == "heat-pipe":
 				var heat: Variant = steps.utility_sound(1)
 				if heat != null:
-					return ["", null, heat, false]
+					return ["", null, heat, false, "", false]
 			var own: Variant = steps.lookup(steps.entities, r.proto_id)
 			if "rail" in proto.type:
-				return ["base/sound/walking/rails/rails", null, own if own is SoundBank.SoundDef else null, false]
+				return ["base/sound/walking/rails/rails", null, own if own is SoundBank.SoundDef else null, false, "", false]
 			if proto.type == "resource":
 				var ore := "base/sound/walking/resources/oil" if "oil" in proto.name else "base/sound/walking/resources/ore"
 				if own is SoundBank.SoundDef:
-					return [ore, proto.color, own, true]
+					return [ore, proto.color, own, true, _tile_name(p), false]
 				# A resource the list leaves out has no walking sound of its own: the tile's, as in Factorio.
 				if not (steps.listed and not StepSounds.use_table and not steps.entities.has(r.proto_id)):
-					return [ore, proto.color, null, true]
+					return [ore, proto.color, null, true, _tile_name(p), false]
 	var id := world.tile_at(floori(p.x), floori(p.y))
 	if id < 0 or id >= world.protos.tile_names.size():
-		return ["base/sound/walking/dirt-1", null, null, false]
+		return ["base/sound/walking/dirt-1", null, null, false, "", false]
+	var tile: String = world.protos.tile_names[id]
+	var water: bool = world.protos.is_water(id)
 	var listed: Variant = steps.lookup(steps.tiles, id)
 	if listed is int:  # StepSounds.SILENT: Factorio's tile has no walking sound
-		return ["", null, null, false]
-	var surface := _table_ground(world.protos.tile_names[id], world.protos.is_water(id))
+		return ["", null, null, false, tile, water]
+	var surface := _table_ground(tile, water)
 	var dust: Variant = world.protos.tile_color(id) if surface[1] is bool else null
 	if listed is SoundBank.SoundDef:
-		return ["", dust, listed, true]
-	return [surface[0], dust, null, true]
+		return ["", dust, listed, true, tile, water]
+	return [surface[0], dust, null, true, tile, water]
+
+
+func _tile_name(p: Vector2) -> String:
+	var id := world.tile_at(floori(p.x), floori(p.y))
+	return world.protos.tile_names[id] if id >= 0 and id < world.protos.tile_names.size() else ""
 
 
 ## The name table, from before the bridge sent the prototypes' sounds (and `--steps=table`): [prefix,
@@ -1716,6 +1956,12 @@ func _mining_kind(at: Vector2) -> String:
 ## Fulgora's strikes: the bolt and the prototype's sound (space-age's lightning-effect, which its
 ## definition makes heard from far off).
 func _on_lightning(msg: Dictionary) -> void:
+	# One anywhere on the surface, with its camera effect's numbers (flashes.lua): x, y, strength in thousandths, ...
+	var far = msg.get("f")
+	if far is Array and far.size() == 9 and rig != null and not picture_only:
+		var numbers: Array = far.slice(2)
+		numbers[0] = float(numbers[0]) / 1000.0
+		flash.play(numbers, rig.focus_point().distance_to(Vector2(int(far[0]), int(far[1])) / 256.0))
 	var list = msg.get("l")
 	if not (list is Array):
 		return
@@ -1723,6 +1969,7 @@ func _on_lightning(msg: Dictionary) -> void:
 		if r is Array and r.size() >= 3:
 			var at := Vector2(int(r[0]), int(r[1])) / 256.0
 			lightning.strike(at, int(r[2]) == 1)
+			weapons.camera_effect("lightning", Vector3(at.x, 0.0, at.y))
 			sfx.play_at(SoundBank.pick("space-age/sound/explosions/lightning-effect"), Vector3(at.x, 1.0, at.y), 0.8, 0.1, 2.25)
 
 
@@ -1768,6 +2015,10 @@ func _on_add(e) -> void:
 	var pos := Vector2(int(e[2]), int(e[3])) / 256.0
 	var ghost: bool = e.size() > 5 and e[5] is Dictionary and e[5].has("gh")
 	var at := Vector3(pos.x, 0.3, pos.y)
+	if _shows_build_smoke(proto, pos):
+		var box := BuildSmoke.box_of(proto.type, proto.box_min, proto.box_max)
+		BuildSmoke.puff(sprites, WorldMirror.box_rect(box[0], box[1], pos, int(e[4])),
+			ModelLibrary.ELEVATED_TRACK if proto.type.begins_with("elevated-") else 0.0)
 	if WorldSounds.old:
 		if pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
 			return
@@ -1792,19 +2043,39 @@ func _on_add(e) -> void:
 			return
 		if pos.distance_to(avatar.ground_position()) > BUILD_RANGE:
 			return
-		var choice: Variant = WorldSounds.build_choice(proto, ghost, int(e[2]), int(e[3]), now)
+		var choice: Variant = WorldSounds.build_choice(proto, ghost, int(e[2]), int(e[3]), now, weapons.in_space and StepSounds.events_on)
 		if choice == null:
 			return  # remnants, a death's ghost: no sound, no dust
 		WorldSounds.play(choice, at, "build/ghost" if ui else "build/" + proto.name)
 		if ui:
 			return
-	if FxSettings.effects_enabled:
+	if FxSettings.effects_enabled and not BuildSmoke.on:
 		var s := proto.size()
 		for i in clampi(int(s.x * s.y), 2, 8):
 			var c := sprites.emit("dust", at + Vector3(randf_range(-0.5, 0.5) * s.x, 0.0, randf_range(-0.5, 0.5) * s.y), 0.6, 0.8, Color(0.55, 0.5, 0.42, 0.35))
 			if c != null:
 				c.size1 = 1.2
 				c.vel = Vector3(randf_range(-0.4, 0.4), 0.3, randf_range(-0.4, 0.4))
+
+
+func _shows_build_smoke(proto: ProtoDB.EntityProto, pos: Vector2) -> bool:
+	if not BuildSmoke.on or not FxSettings.effects_enabled or not BuildSmoke.has_smoke(proto.type):
+		return false
+	var focus := sfx.listener_position()
+	return pos.distance_to(Vector2(focus.x, focus.z)) <= BuildSmoke.RANGE
+
+
+## `esnd` `bt`: a car, tank, spidertron or piece of rolling stock was placed, facing `o` (thousandths of a turn).
+func _on_vehicle_placed(msg: Dictionary) -> void:
+	var proto: ProtoDB.EntityProto = world.protos.entity(int(msg.get("p", 0)))
+	if proto == null:
+		return
+	var pos := Vector2(int(msg.get("x", 0)), int(msg.get("y", 0))) / 256.0
+	if _shows_build_smoke(proto, pos):
+		var y: float = world.rail_height(pos, 0.0) if MoverLayer.ROLLING_STOCK.has(proto.type) else 0.0
+		var turn := float(msg.get("o", 0)) / 1000.0 * TAU
+		var middle := pos + ((proto.box_min + proto.box_max) * 0.5).rotated(turn)
+		BuildSmoke.puff(sprites, Rect2(middle - proto.size() * 0.5, proto.size()), y, turn)
 
 
 ## v032-snd-w3: a blueprint was stamped lately and its ghosts may still be coming.
@@ -1857,8 +2128,10 @@ func _on_tiles(msg: Dictionary) -> void:
 	var cx: float = _tile_op["x"]
 	var cy: float = _tile_op["y"]
 	var mined: bool = _tile_op["mined"]
-	var counts := {}
-	var n := 0
+	# (A brush over a chunk's edge comes as a message to each chunk, together: counted into one sound, played after them.)
+	var first := not _tile_op.has("counts")
+	var counts: Dictionary = _tile_op.get("counts", {})
+	var n := int(_tile_op.get("count", 0))
 	var i := 0
 	while i + 2 < (l as Array).size():
 		var x := int(l[i])
@@ -1870,12 +2143,21 @@ func _on_tiles(msg: Dictionary) -> void:
 		i += 3
 	if n == 0:
 		return
-	_tile_op = {}
+	_tile_op["counts"] = counts
+	_tile_op["count"] = n
+	if first:
+		_play_tiles.call_deferred(_tile_op)
+
+
+func _play_tiles(op: Dictionary) -> void:
+	if is_same(op, _tile_op):
+		_tile_op = {}
+	var counts: Dictionary = op["counts"]
 	var best := -1
 	for id in counts:
 		if best < 0 or int(counts[id]) > int(counts[best]):
 			best = int(id)
-	WorldSounds.play(WorldSounds.tile_choice(best, n, mined), Vector3(cx, 0.2, cy), "build/tile")
+	WorldSounds.play(WorldSounds.tile_choice(best, int(op["count"]), bool(op["mined"])), Vector3(float(op["x"]), 0.2, float(op["y"])), "build/tile")
 
 
 func _on_upd(e) -> void:
@@ -1968,9 +2250,41 @@ func _warm_combat() -> void:
 	CombatSounds.warm(files)
 
 
+var _falling: Array = []  # [unit, prototype, place, picture only]: enemies that died in the messages handled since the last frame
+
+
+## An enemy dies: its explosion with its sound, its blood and pieces. An add-on that draws the death hears of it only when
+## main.gd hands the same message on, so with one listening the pieces wait for the next frame, to know whose blood it is.
+func _fall_apart(unit: int, name: String, at: Vector3, picture_only: bool) -> void:
+	if movers != null and movers.creatures != null and movers.creatures.on_died_hook.is_valid():
+		if weapons.dying_explosion(name) != "":
+			weapons._record_recent(weapons.dying_explosion(name), Vector2(at.x, at.z), Time.get_ticks_msec())  # (the game's own may come sooner)
+		_falling.append([unit, name, at, picture_only])
+	else:
+		_fall_now(name, at, picture_only, false)
+
+
+func _fall_now(name: String, at: Vector3, picture_only: bool, bloodless: bool) -> void:
+	weapons.bloodless = bloodless
+	if weapons.dying_explosion(name) != "":
+		weapons.explode(weapons.dying_explosion(name), at, Vector3.ZERO, picture_only)
+	weapons.bits(name, "die", at)
+	weapons.bloodless = false
+
+
+## `bled` (creatures.gd): whether an add-on drew the blood of this unit's death.
+func _falling_now(bled: Callable) -> void:
+	if _falling.is_empty():
+		return
+	var all := _falling
+	_falling = []
+	for f: Array in all:
+		_fall_now(str(f[1]), f[2], bool(f[3]), bool(bled.call(int(f[0]))))
+
+
 func _on_attack(msg: Dictionary) -> void:
 	var proto: ProtoDB.EntityProto = world.protos.entity(int(msg.get("p", 0))) if world != null and world.protos != null else null
-	if proto != null:
+	if proto != null and not event_sounds.play(proto.id, "as", Vector3(int(msg.get("x", 0)) / 256.0, 0.6, int(msg.get("y", 0)) / 256.0), "Enemies"):
 		combat_sounds.attack(proto.name, Vector3(int(msg.get("x", 0)) / 256.0, 0.6, int(msg.get("y", 0)) / 256.0))
 
 
@@ -1988,10 +2302,14 @@ func _on_died(msg: Dictionary) -> void:
 		if ENEMY_TYPES.has(proto.type):
 			var old_big := "big" in proto.name or "behemoth" in proto.name
 			death = "base/sound/creatures/biter-death-big" if old_big else "base/sound/creatures/biter-death"
-	if death != "":
+	if Sfx.combat_limits and event_sounds.died(proto, at, death != "" or ENEMY_TYPES.has(proto.type)):
+		death = "listed"  # its own, from the prototype
+	elif death != "":
 		sfx.play_at(SoundBank.pick(death), at, 0.6, 0.06, 1.0, "Enemies")
 	if ENEMY_TYPES.has(proto.type):
-		if FxSettings.effects_enabled:
+		if FxSettings.effects_enabled and not WeaponFx.blast_old and weapons.has_bits(proto.name):
+			_fall_apart(int(msg.get("u", 0)), proto.name, at, false)
+		elif FxSettings.effects_enabled:
 			for i in 3:
 				var c := sprites.emit("dust", at + Vector3(randf_range(-0.3, 0.3), 0.3, randf_range(-0.3, 0.3)), 0.5, 0.7, Color(0.42, 0.3, 0.12, 0.6))
 				if c != null:
@@ -1999,6 +2317,9 @@ func _on_died(msg: Dictionary) -> void:
 					c.vel = Vector3(randf_range(-0.6, 0.6), 0.5, randf_range(-0.6, 0.6))
 			# The corpse itself is creatures.gd's (the enemy's corpse model).
 		return
+	var nest: bool = proto.type in ["turret", "unit-spawner"] and FxSettings.effects_enabled and weapons.dying_explosion(proto.name) != ""
+	if not nest:
+		weapons.bits(proto.name, "die", at)
 	if proto.type in ["tree", "character", "resource", "fish"]:
 		return
 	var s := proto.size()
@@ -2021,8 +2342,11 @@ func _on_died(msg: Dictionary) -> void:
 	if not FxSettings.effects_enabled:
 		return
 	# The entity's own dying explosion, as Factorio plays it.
+	if nest:
+		_fall_apart(int(msg.get("u", 0)), proto.name, at, true)
+		return
 	if dying != "":
-		weapons.explode(dying, at)
+		weapons.explode(dying, at, Vector3.ZERO, true)
 		return
 	var sheet := "explosion" if extent >= 1.5 else "small-explosion"
 	var width := clampf(extent * 0.9, 1.4, 5.0)

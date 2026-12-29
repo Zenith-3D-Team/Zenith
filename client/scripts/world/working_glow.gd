@@ -20,6 +20,10 @@ const ADD_SHADER := preload("res://shaders/fx_sprite_add.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const GlowLayers := preload("res://scripts/world/glow_layers.gd")
+const RecordScan := preload("res://scripts/world/record_scan.gd")
+const MomentHold := preload("res://scripts/world/moment_hold.gd")
+const DiscoStorm := preload("res://scripts/world/disco_storm.gd")
 
 const RADIUS := 40.0
 ## Full detail (full_detail.gd, a screenshot): fires and lab glows this far, with this many lights.
@@ -47,7 +51,16 @@ const MACHINES := {
 	"boiler": ["boiler-fire", Vector3(0.12, 0.3, 1.0), 0.3, Color(1.0, 0.5, 0.18), 1.0, 0.35],
 	"lab": ["", Vector3(0.0, 1.6, 0.0), 0.0, Color(0.35, 0.65, 1.0), 2.5, 0.0],
 	"biolab": ["", Vector3(0.0, 1.8, 0.0), 0.0, Color(0.7, 0.4, 1.0), 2.5, 0.0],
+	"centrifuge": CENTRIFUGE,
 }
+## Factorio's light round a working centrifuge (its working_visualisations: green, intensity 0.2, size 9.9), steady
+## (flicker below 0). Energy so that the ground 2 tiles from its middle is as much brighter at midnight as in
+## Factorio's picture (5 thousandths of white, linear). Not with --glow-layers=old.
+const CENTRIFUGE := ["", Vector3(0.0, 1.0, 0.0), 0.0, CENTRIFUGE_GREEN, 0.6, -1.0]
+const CENTRIFUGE_GREEN := Color(0.0, 1.0, 0.0)
+## Tiles a light reaches: the others', and the centrifuge's (half its size).
+const LIGHT_RANGE := 4.0
+const CENTRIFUGE_RANGE := 4.95
 ## Where the fire sits in models drawn one per direction (model_library.gd FACING_MODELS), by
 ## direction (north, east, south, west), each in its own model's frame: the boiler's grate, as
 ## tools/models/power.py BOILER_FITS places it in each direction's model.
@@ -103,8 +116,22 @@ var _sheet_aspect := PackedFloat32Array()
 var _sheet_frames := PackedInt32Array()
 var _sheet_fps := PackedFloat32Array()
 var _native: Variant = null
+## Factorio's glow pictures on models without a glow, and over uranium ore.
+var layers: GlowLayers
+## The mod Disco Science's labs (disco_storm.gd): their storm, and the colours their lights take.
+var disco: DiscoStorm
+var _disco_revision := 0
+## Factorio's darkness (main.gd).
+var darkness := 0.0:
+	set(v):
+		darkness = v
+		if layers != null:
+			layers.darkness = v
 var _chunk_machines := {}  # chunk Vector2i -> Array of [unit, rec, sheet_idx, offset, card_w, col, energy, flicker, seed]
 var _proto_machine := {}  # proto_id -> [MACHINES entry, proto_name] or []
+var records_read := 0  # records _refresh looked at while listing chunks (tests)
+var _ids := PackedInt32Array()  # the prototypes that may glow, here or in the layers
+var _ids_key := []  # what _ids is from
 var _timer := 0.0
 var _clock := 0.0
 
@@ -157,6 +184,13 @@ func _ready() -> void:
 		_sheet_fps.append(fps)
 		_sheets[name] = [mmi, asp, frms, fps]
 	_add_lights(MAX_LIGHTS)
+	layers = GlowLayers.new()
+	layers.name = "GlowLayers"
+	layers.world = world
+	layers.darkness = darkness
+	add_child(layers)
+	disco = DiscoStorm.new()
+	add_child(disco)
 	if world != null and world.has_signal("entities_changed"):
 		world.entities_changed.connect(_on_entities_changed)
 
@@ -164,7 +198,7 @@ func _ready() -> void:
 func _add_lights(n: int) -> void:
 	while _lights.size() < n:
 		var light := OmniLight3D.new()
-		light.omni_range = 4.0
+		light.omni_range = LIGHT_RANGE
 		light.visible = false
 		light.shadow_enabled = false
 		add_child(light)
@@ -251,6 +285,8 @@ func reset() -> void:
 	_far_glows.clear()
 	_chunk_machines.clear()
 	_proto_machine.clear()
+	if layers != null:
+		layers.reset()
 
 
 func count() -> int:
@@ -262,12 +298,18 @@ func _process(delta: float) -> void:
 		return
 	if protos == null:
 		protos = world.protos
-	_clock += delta
+	if not MomentHold.on:  # (a pause: the light stays as it is; what comes into view meanwhile still fades in)
+		_clock += delta
 	_timer += delta
+	if disco.revision != _disco_revision:  # the mod came or went, or lights other labs: list them anew
+		_disco_revision = disco.revision
+		reset()
+		_timer = REFRESH
 	if _timer >= REFRESH:
 		_timer = 0.0
 		_refresh()
 	var n := _wg_units.size()
+	disco.step(delta, world.focus(), world.working, world.entities, _wg_units, _wg_pos, _wg_card_w, _wg_col)
 	if n == 0:
 		for sheet in _sheets:
 			var mm_empty: MultiMesh = (_sheets[sheet][0] as MultiMeshInstance3D).multimesh
@@ -392,19 +434,38 @@ func _process(delta: float) -> void:
 			continue
 		light.visible = true
 		light.position = lp_arr[i]
-		light.light_color = lc_arr[i]
+		light.light_color = disco.color_at(Vector2(lp_arr[i].x, lp_arr[i].z)) if lc_arr[i] == DiscoStorm.MARK else lc_arr[i]
 		light.light_energy = le_arr[i]
+		light.omni_range = CENTRIFUGE_RANGE if lc_arr[i] == CENTRIFUGE_GREEN else LIGHT_RANGE
 	for i in range(slot_n, _lights.size()):
 		_lights[i].visible = false
 	_far_glows.clear()
 	var fp_arr: PackedVector2Array = nat.get_wg_far_pos()
 	var fc_arr: PackedColorArray = nat.get_wg_far_col()
 	var fe_arr: PackedFloat32Array = nat.get_wg_far_energy()
+	# (the far light map's Disco Science labs share one colour: no work per lab per frame)
+	var disco_far := disco.color_at(focus) if disco.active else DiscoStorm.MARK
 	for i in fp_arr.size():
-		_far_glows.append([fp_arr[i], fc_arr[i], fe_arr[i], FAR_SPLAT_RANGE])
+		var far_col: Color = disco_far if fc_arr[i] == DiscoStorm.MARK else fc_arr[i]
+		_far_glows.append([fp_arr[i], far_col, fe_arr[i], FAR_SPLAT_RANGE])
 
 
 ## Which working machines of these kinds are near the focus.
+## The records of `entities` that may glow, found in C++: a chunk's belts and the rest are not looked at.
+func _of_interest(entities: Dictionary) -> Array:
+	if protos == null or not RecordScan.can_of():
+		return entities.values()
+	var key := [protos.get_instance_id(), protos.version, GlowLayers.enabled, disco.revision]
+	if key != _ids_key:
+		_ids_key = key
+		_ids.clear()
+		for id: int in protos.entities:
+			var proto_name: String = protos.entities[id].name
+			if MACHINES.has(proto_name) or disco.labs.has(proto_name) or (GlowLayers.enabled and (GlowLayers.MACHINES.has(proto_name) or GlowLayers.ORES.has(proto_name))):
+				_ids.append(id)
+	return RecordScan.of(entities, _ids) if not _ids.is_empty() else []
+
+
 func _refresh() -> void:
 	radius = _effective_radius()
 	var focus: Vector2 = world.focus()
@@ -425,12 +486,18 @@ func _refresh() -> void:
 			var list: Variant = _chunk_machines.get(c)
 			if list == null:
 				var found: Array = []
-				for rec in cv.entities.values():
+				var layered: Array = []
+				for rec in _of_interest(cv.entities):
+					records_read += 1
 					var pid := int(rec.proto_id)
+					if GlowLayers.enabled and layers.kind(pid, protos) != null:
+						layered.append(rec)
 					var spec: Array = _proto_machine.get(pid, [])
 					if spec.is_empty() and not _proto_machine.has(pid) and protos != null:
 						var proto: ProtoDB.EntityProto = protos.entity(pid)
-						if proto != null and MACHINES.has(proto.name):
+						if proto != null and disco.labs.has(proto.name):
+							spec = [DiscoStorm.entry(disco.labs[proto.name]), proto.name]
+						elif proto != null and MACHINES.has(proto.name) and (GlowLayers.enabled or proto.name != "centrifuge"):
 							spec = [MACHINES[proto.name], proto.name]
 						_proto_machine[pid] = spec
 					if not spec.is_empty():
@@ -444,6 +511,7 @@ func _refresh() -> void:
 						found.append([rec.unit, rec, sidx, offset, float(entry[2]), entry[3] as Color,
 							float(entry[4]), float(entry[5]), fposmod(rec.pos.x * 0.37 + rec.pos.y * 0.71, 1.0)])
 				_chunk_machines[c] = found
+				layers.set_chunk(c, layered, cv.entities)
 				list = found
 			for item_var in list as Array:
 				var item: Array = item_var
@@ -473,6 +541,8 @@ func _refresh() -> void:
 		for c_old in _chunk_machines.keys():
 			if not world.chunks.has(c_old):
 				_chunk_machines.erase(c_old)
+	layers.world = world
+	layers.refresh(focus, radius)
 	var drop_r2 := (radius + 8.0) * (radius + 8.0)
 	var keep := 0
 	var cur_n := _wg_units.size()

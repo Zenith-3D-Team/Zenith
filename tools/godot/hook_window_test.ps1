@@ -26,9 +26,12 @@ param(
 	[string]$Out = "",
 	[int]$Frames = 120,
 	[int]$TimeoutSec = 240,
+	[string]$FpsCap = "auto",  # tools/frame_cap.py's switch: auto = 60 (what is judged is pictures and errors), a number, 0 = none
 	[switch]$HeadlessOnly
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "..\owner_game.ps1")
+if (-not $HeadlessOnly) { Stop-IfOwnerPlaying }
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
@@ -60,12 +63,16 @@ $text = (Get-Content $presets -Raw) -replace '(?m)^custom_template/release=""', 
 Remove-Item (Join-Path $Out "result.json"), (Join-Path $Out "godot.log") -ErrorAction SilentlyContinue
 
 function Invoke-Godot([string]$exe, [string[]]$argv, [string]$log) {
+	$window = $argv -notcontains "--headless"
+	if ($window) { Stop-IfOwnerPlaying }
 	$p = Start-Process $exe -ArgumentList $argv -PassThru -NoNewWindow
 	$null = $p.Handle
+	if ($window) { Start-OwnerGuard $p.Id }
 	if (-not $p.WaitForExit($TimeoutSec * 1000)) {
 		Stop-Process -Id $p.Id -Force  # only the process this script started
 		throw "timed out after $TimeoutSec s: $exe (log $log)"
 	}
+	if ($window) { Stop-IfOwnerPlaying }
 	return $p.ExitCode
 }
 
@@ -84,7 +91,7 @@ if (-not (Test-Path (Join-Path $export "upscalers.windows.template_release.x86_6
 $log = Join-Path $Out "godot.log"
 $argv = @("--audio-driver", "Dummy", "--log-file", "`"$log`"")
 if ($HeadlessOnly) { $argv = @("--headless") + $argv }
-else { $argv += @("--rendering-driver", "d3d12", "--gpu-validation") }
+else { $argv += @("--rendering-driver", "d3d12", "--gpu-validation", "--disable-vsync", "--max-fps", $(if ($FpsCap -eq "auto") { "60" } else { $FpsCap })) }
 $argv += @("--", "--out=`"$Out`"", "--frames=$Frames")
 $code = Invoke-Godot $exe $argv $log
 

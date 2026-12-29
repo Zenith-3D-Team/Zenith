@@ -22,7 +22,7 @@ def section(profile, horizontal):
     return PROFILES[profile]
 
 
-def coupling(part, face, normal, profile, horizontal=False):
+def coupling(part, face, normal, profile, horizontal=False, *, flush=False):
     """One grounded end casting with a recessed throat. No geometry beyond face."""
     nx, ny = normal
     height, outer, inner, count, bevel = section(profile, horizontal)
@@ -42,10 +42,16 @@ def coupling(part, face, normal, profile, horizontal=False):
                                  vertex(i+1,front,r1),vertex(i,front,r1)])
 
     neck = inner*.98
-    band('iron', .253, inner*.69, .118, neck)
-    band('iron', .118, neck, depth, neck)
-    band('iron', depth, neck, depth, outer+bevel)
-    band('rustic_steel', depth, outer+bevel, .009 if bevel else 0, outer+bevel)
+    # The heavier flush casting runs up to the bolt heads. Only the hex
+    # faces show on its back, with the same pitch and end plane as the studs.
+    back = depth + .037 if flush else depth
+    if flush:
+        band('iron', .253, inner*.69, back, neck)
+    else:
+        band('iron', .253, inner*.69, .118, neck)
+        band('iron', .118, neck, depth, neck)
+    band('iron', back, neck, back, outer+bevel)
+    band('rustic_steel', back, outer+bevel, .009 if bevel else 0, outer+bevel)
     if bevel:
         band('iron', .009, outer+bevel, 0, outer)
     band('iron', 0, outer, 0, inner)
@@ -83,8 +89,34 @@ def coupling(part, face, normal, profile, horizontal=False):
         # A single open-bottom extrusion, aligned radially on the bolt circle.
         end = [at(depth+.039,u+radius*cos(a-j*tau/sides),
                   v+radius*sin(a-j*tau/sides)) for j in range(sides)]
+        part.face('rustic_steel',end)
+        if flush:
+            continue
         root = [at(depth,u+radius*cos(a-j*tau/sides),
                    v+radius*sin(a-j*tau/sides)) for j in range(sides)]
-        part.face('rustic_steel',end)
         for j in range(sides):
             part.face('black',[root[j-1],root[j],end[j],end[j-1]])
+
+
+def heat_pipe_junction(p, x, y, dx, dy):
+    """Twin copper heat-pipe socket flush at tile edge matching orbital_infra.py heat-pipe."""
+    # Exact heat-pipe cross-section: side=+-0.09, z=0.085, r=0.076, brass saddle 0.28x0.06.
+    nx, ny = -dy, dx
+    p0 = (x - dx * 0.62, y - dy * 0.62, 0.085)
+    p1 = (x, y, 0.085)
+    is_x = abs(dx) > abs(dy)
+    # Brass saddle plate under twin copper bars (kept strictly flush at tile boundary).
+    cx_s, cy_s = x - dx * 0.31, y - dy * 0.31
+    p.box("rustic_brass", (cx_s, cy_s, 0.03), (0.62 if is_x else 0.28, 0.28 if is_x else 0.62, 0.06))
+    for side in (-0.09, 0.09):
+        a = (p0[0] + nx * side, p0[1] + ny * side, 0.085)
+        b = (p1[0] + nx * side, p1[1] + ny * side, 0.085)
+        p.cyl("rustic_copper", a, b, 0.076, 8)
+    # Bolted cast-iron socket collar slightly recessed inward so bars project flush to edge.
+    cx, cy = x - dx * 0.14, y - dy * 0.14
+    p.box("iron", (cx, cy, 0.095), (0.20 if is_x else 0.40, 0.40 if is_x else 0.20, 0.19))
+    p.box("charcoal", (cx + dx * 0.08, cy + dy * 0.08, 0.09), (0.04 if is_x else 0.30, 0.30 if is_x else 0.04, 0.15))
+    for kx in (-1, 1):
+        bx = cx + (0.0 if is_x else kx * 0.14)
+        by = cy + (kx * 0.14 if is_x else 0.0)
+        p.cyl("rustic_steel", (bx, by, 0.185), (bx, by, 0.205), 0.018, 4)

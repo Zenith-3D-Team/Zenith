@@ -29,11 +29,17 @@ from PIL import Image, ImageGrab
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from capture import DEFAULT_FACTORIO, RUN, default_save, env, factorio_cmd, main_checkout, write_setup  # noqa: E402
+from capture import DEFAULT_FACTORIO, RUN, default_save, env, factorio_cmd, fresh_save, main_checkout, write_setup  # noqa: E402
 
 user32 = ctypes.windll.user32
 W, H = 1920, 1080
-VK = {"escape": 0x1B, "grave": 0xC0, "enter": 0x0D, "e": 0x45, "alt": 0x12}
+VK = {"escape": 0x1B, "grave": 0xC0, "enter": 0x0D, "alt": 0x12, "shift": 0x10, "ctrl": 0x11, "tab": 0x09,
+      "space": 0x20, "delete": 0x2E, "backspace": 0x08}
+VK.update({c: ord(c.upper()) for c in "abcdefghijklmnopqrstuvwxyz0123456789"})
+VK.update({f"f{i}": 0x6F + i for i in range(1, 13)})
+BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040)}
+held_keys: set[int] = set()  # keys and buttons a step holds down, let go when it ends or fails
+held_buttons: set[str] = set()
 
 
 def window_of(pid: int):
@@ -71,6 +77,13 @@ def focus(hwnd) -> None:
     user32.SetForegroundWindow(hwnd)
     user32.BringWindowToTop(hwnd)
     user32.AttachThreadInput(me, fg, False)
+
+
+def borderless(hwnd) -> None:
+    """The window without its frame, W x H from the main screen's corner."""
+    style = user32.GetWindowLongW(hwnd, -16) & 0xFFFFFFFF
+    user32.SetWindowLongW(hwnd, -16, ctypes.c_long((style & ~0x00CF0000 | 0x80000000) & 0xFFFFFFFF))
+    user32.SetWindowPos(hwnd, 0, 0, 0, W, H, 0x0064)  # its place in the order stays, frame changed, shown
 
 
 class NotInFront(RuntimeError):
@@ -121,14 +134,42 @@ def type_text(text: str) -> None:
         key(vk)
 
 
+def hold(vk: int, down: bool) -> None:
+    user32.keybd_event(vk, user32.MapVirtualKeyW(vk, 0), 0 if down else 2, 0)
+    (held_keys.add if down else held_keys.discard)(vk)
+    time.sleep(0.05)
+
+
+def button(name: str, down: bool) -> None:
+    user32.mouse_event(BUTTONS[name][0 if down else 1], 0, 0, 0, 0)
+    (held_buttons.add if down else held_buttons.discard)(name)
+    time.sleep(0.05)
+
+
+def let_go() -> None:
+    for name in list(held_buttons):
+        button(name, False)
+    for vk in list(held_keys):
+        hold(vk, False)
+
+
 def click(button: str) -> None:
-    down, up = (0x0002, 0x0004) if button == "left" else (0x0008, 0x0010)
+    down, up = BUTTONS[button]
     user32.mouse_event(down, 0, 0, 0, 0)
     time.sleep(0.06)
     user32.mouse_event(up, 0, 0, 0, 0)
 
 
 def run_actions(hwnd, actions: list, out: Path) -> list[str]:
+    """One step's actions: move x y, wait s, click button, down/up button, key name, hold/release
+    key, wheel notches, type text, grab picture-name. What a step still holds is let go after it."""
+    try:
+        return do_actions(hwnd, actions, out)
+    finally:
+        let_go()
+
+
+def do_actions(hwnd, actions: list, out: Path) -> list[str]:
     grabbed = []
     focus(hwnd)
     for a in actions:
@@ -148,6 +189,17 @@ def run_actions(hwnd, actions: list, out: Path) -> list[str]:
         elif kind == "key":
             ensure_front(hwnd)
             key(VK[str(a[1])])
+        elif kind in ("down", "up"):
+            if kind == "down":
+                ensure_front(hwnd, under_cursor=True)
+            button(str(a[1]), kind == "down")
+        elif kind in ("hold", "release"):
+            if kind == "hold":
+                ensure_front(hwnd)
+            hold(VK[str(a[1])], kind == "hold")
+        elif kind == "wheel":
+            ensure_front(hwnd, under_cursor=True)
+            user32.mouse_event(0x0800, 0, 0, ctypes.c_ulong(int(a[1]) * 120 & 0xFFFFFFFF), 0)
         elif kind == "type":
             ensure_front(hwnd)
             type_text(str(a[1]))
@@ -165,9 +217,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--save", type=Path, help="save to copy and load (default: the newest save in server/saves)")
     ap.add_argument("--only", default="", help="comma-separated step names (substrings)")
+    ap.add_argument("--fresh", action="store_true", help="a new map instead of a copy of a save")
     ap.add_argument("--out", type=Path, default=None, help="where the pictures go (default: <main>/art-src/ui_reference)")
     ap.add_argument("--factorio", type=Path, default=DEFAULT_FACTORIO)
     ap.add_argument("--timeout", type=float, default=900)
+    ap.add_argument("--bridge", action="store_true", help="load Zenith's bridge mod too (a mod with settings)")
     args = ap.parse_args()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # screen coordinates in real pixels
@@ -177,10 +231,13 @@ def main() -> int:
     out = args.out or main_checkout() / "art-src" / "ui_reference"
     out.mkdir(parents=True, exist_ok=True)
     only = [s.strip() for s in args.only.split(",") if s.strip()]
-    write_setup(args.factorio, only, hover=True)
-    source = args.save or default_save()
-    save = RUN / "saves" / ("copy-" + source.name)
-    shutil.copyfile(source, save)
+    write_setup(args.factorio, only, hover=True, bridge=args.bridge)
+    if args.fresh:
+        save = fresh_save(args.factorio)
+    else:
+        source = args.save or default_save()
+        save = RUN / "saves" / ("copy-" + source.name)
+        shutil.copyfile(source, save)
     shots = RUN / "script-output" / "ui_reference"
     if shots.exists():
         shutil.rmtree(shots)

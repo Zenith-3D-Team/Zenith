@@ -53,6 +53,9 @@ var palette: Object = null
 var max_quad_tiles := INF
 var detail_tier := DETAIL_FULL
 var chunk_mask := 0
+## (--dh-buildings) Buildings drawn one by one and lines of belts, pipes, rails and walls as narrow as they
+## are, instead of the slabs their cells merge into. Only at DETAIL_FULL.
+var apart := false
 var solid_material: Material = null
 var water_material: Material = null
 var keep_arrays := false
@@ -68,6 +71,7 @@ var water_surface := -1
 var solid_tris := 0
 var water_tris := 0
 var tri_count := 0
+var aabb := AABB()
 var usec := 0
 
 
@@ -87,6 +91,10 @@ var sample_src: Array = []
 var sample_side := 0
 var sample_sec_chunks := 0
 var sample_level := 0
+## The rows start that many chunks before the section (and end as many after it), and whether cells keep narrow land
+## and rivers (far_shore.h, by the palette's kinds; off with --shore-line=old).
+var sample_margin := 0
+var sample_shores := false
 ## The worker's time sampling the grid (µs), 0 when the main thread sampled it.
 var sample_usec := 0
 
@@ -96,8 +104,8 @@ func run() -> void:
 	if not sample_src.is_empty():
 		var ts := Time.get_ticks_usec()
 		var ec: PackedByteArray = palette.ent_cat if palette != null else PackedByteArray()
-		var grid: Array = nat.call("sample_grid", grid_n, sample_sec_chunks, cell_tiles, sample_level, ec,
-			sample_src, sample_side) if nat != null else _empty_grid(grid_n)
+		var kinds: PackedByteArray = palette.tile_kind if sample_shores and palette != null else PackedByteArray()
+		var grid := _grid(nat, grid_n, sample_sec_chunks, cell_tiles, sample_level, ec, sample_src, sample_side, kinds, sample_margin)
 		tiles = grid[0]
 		protos = grid[1]
 		flags = grid[2]
@@ -113,6 +121,7 @@ func run() -> void:
 	solid_tris = 0
 	water_tris = 0
 	tri_count = 0
+	aabb = AABB()
 
 	var n := grid_n
 	if palette == null or n <= 0 or tiles.size() != n * n:
@@ -131,6 +140,8 @@ func run() -> void:
 	var ent_glow: PackedByteArray = palette.ent_glow
 	var seat_v: Variant = palette.get("ent_seat")
 	var seat: PackedByteArray = seat_v if seat_v is PackedByteArray else PackedByteArray()
+	var foot_v: Variant = palette.get("ent_foot")
+	var foot: PackedFloat32Array = foot_v if foot_v is PackedFloat32Array else PackedFloat32Array()
 
 	var sv := PackedVector3Array()
 	var sc := PackedColorArray()
@@ -150,7 +161,7 @@ func run() -> void:
 			"tile_colors": tile_colors, "tile_kind": tile_kind, "tile_rough": tile_rough,
 			"ent_top": ent_top, "ent_side": ent_side, "ent_heights": ent_heights,
 			"ent_metal": ent_metal, "ent_rough": ent_rough, "ent_cat": ent_cat,
-			"ent_glow": ent_glow, "seat": seat})
+			"ent_glow": ent_glow, "seat": seat, "ent_foot": foot, "apart": apart})
 		if res.has("si"):
 			sv = res["sv"]
 			sc = res["sc"]
@@ -159,6 +170,9 @@ func run() -> void:
 			wv = res["wv"]
 			wc = res["wc"]
 			wi = res["wi"]
+			var aabb_v: Variant = res.get("aabb")
+			if aabb_v is AABB:
+				aabb = aabb_v
 			used_native = 1
 
 	solid_tris = si.size() / 3
@@ -226,9 +240,18 @@ static func _empty_grid(n: int) -> Array:
 
 ## The section grid (n x n cells) from its chunks' tile, entity and flag rows: [tiles, protos, flags,
 ## chunk_mask] via LodMesherNative.sample_grid. Pure: reads only its arguments, so it runs on a worker.
+## `tile_kind` (the palette's): narrow land and rivers stay; empty: each cell its commonest tile. `margin`: the chunks
+## `src` has round the section.
 static func sample_grid(n: int, sec_chunks: int, cell_tiles: float, level: int, ent_cat: PackedByteArray,
-		src: Array, side: int) -> Array:
-	var nat := _native()
-	if nat != null:
+		src: Array, side: int, tile_kind := PackedByteArray(), margin := 0) -> Array:
+	return _grid(_native(), n, sec_chunks, cell_tiles, level, ent_cat, src, side, tile_kind, margin)
+
+
+## Without kinds and margin the call is the one an older library knows too (distant_horizon.gd _keeps_shores).
+static func _grid(nat: Object, n: int, sec_chunks: int, cell_tiles: float, level: int, ent_cat: PackedByteArray,
+		src: Array, side: int, tile_kind: PackedByteArray, margin: int) -> Array:
+	if nat == null:
+		return _empty_grid(n)
+	if tile_kind.is_empty() and margin == 0:
 		return nat.call("sample_grid", n, sec_chunks, cell_tiles, level, ent_cat, src, side)
-	return _empty_grid(n)
+	return nat.call("sample_grid", n, sec_chunks, cell_tiles, level, ent_cat, src, side, tile_kind, margin)

@@ -123,5 +123,56 @@ rcon.print(stop.unit_number .. ' ' .. loco.unit_number .. ' ' .. loco.position.x
     c.pump(0.3, every=hello)
     cur = lua(f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end rcon.print(e.train.get_schedule().current .. ' ' .. tostring(e.train.manual_mode))")
     print("INFO go_to on manual train (current, manual):", cur)
-    
+    # 6. a station removed or dragged: the train keeps heading for its stop, a manual one stays manual.
+    def td(*secs):
+        return [{"station": "TD two", "wait_conditions": [{"type": "time", "compare_type": "or", "ticks": n * 60}]} for n in secs]
+    for manual in ("true", "false"):
+        for what, after, keep, want in (("before it removed", (2, 3, 4), 2, 3), ("dragged", (1, 2, 4, 3), 4, 3), ("another dragged past it", (2, 3, 4, 1), 0, 3),
+                                        ("itself removed", (1, 2, 4), 0, 4)):
+            c.send({"t": "set_schedule", "u": loco_u, "records": td(1, 2, 3, 4)})
+            c.pump(0.3, every=hello)
+            lua(f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end "
+                f"e.train.get_schedule().go_to_station(3) e.train.manual_mode = {manual}")
+            c.send({"t": "set_schedule", "u": loco_u, "records": td(*after)})
+            if keep:
+                c.send({"t": "train_go", "u": loco_u, "i": keep, "keep": 1})
+            c.pump(0.2, every=hello)
+            got = lua(f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end local s = e.train.get_schedule() "
+                      "rcon.print(s.get_records()[s.current].wait_conditions[1].ticks / 60 .. ' ' .. tostring(e.train.manual_mode))")
+            live_lib.report(got == f"{want} {manual}", f"traindiff schedule: the stop {what}: goes on to its stop, manual stays {manual}", got)
+    # Two equal stops next to each other, one of them removed: it goes to the one left.
+    c.send({"t": "set_schedule", "u": loco_u, "records": td(1, 1, 2)})
+    c.pump(0.3, every=hello)
+    lua(f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end e.train.get_schedule().go_to_station(2)")
+    c.send({"t": "set_schedule", "u": loco_u, "records": td(1, 2)})
+    c.pump(0.2, every=hello)
+    got = lua(f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end rcon.print(e.train.get_schedule().current)")
+    live_lib.report(got == "1", "traindiff schedule: one of two equal stops removed: goes to the one left", got)
+    # 7. a train under way: one thing changed doesn't stop it (schedule_edit.lua).
+    mine = f"local e for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {loco_u} then e = x end end local s = e.train.get_schedule() "
+    order = "local out = {} for i, r in pairs(s.get_records()) do out[i] = tostring(r.wait_conditions[1].ticks / 60) end "
+    for what, after, want in (("a stop added", (1, 2, 3, 4), 1), ("a later stop dragged before it", (3, 1, 2), 2), ("an earlier stop dragged past it", (1, 2, 3), 1),
+                              ("a wait changed", (1, 2, 9), 1)):
+        before = (3, 1, 2) if what.startswith("an earlier") else (1, 2, 3)
+        c.send({"t": "set_schedule", "u": loco_u, "records": td(*before)})
+        c.pump(0.2, every=hello)
+        lua(mine + f"s.go_to_station({before.index(1) + 1}) e.train.manual_mode = false e.train.speed = 0.05")
+        c.send({"t": "set_schedule", "u": loco_u, "records": td(*after)})
+        c.pump(0.1, every=hello)
+        got = lua(mine + order + "rcon.print(table.concat(out, ',') .. ' ' .. s.current .. ' ' .. tostring(e.train.speed ~= 0) .. ' ' .. e.train.state)")
+        live_lib.report(got.startswith(",".join(map(str, after)) + f" {want} true"), f"traindiff under way, {what}: the list, its stop, still moving", got)
+    # 8. "rename all stops with this name" takes the schedule and the interrupts along, a single rename doesn't.
+    lua(mine + "s.set_interrupts({ { name = 'TD int', conditions = { { type = 'at_station', compare_type = 'and', station = 'TD two' } }, "
+        "targets = { { station = 'TD two' } } } })")
+    named = mine + ("local i = s.get_interrupts()[1] rcon.print(s.get_records()[1].station .. '/' .. i.conditions[1].station .. '/' .. i.targets[1].station "
+                    ".. ' ' .. s.current .. ' ' .. e.train.state)")
+    where = lua(f"for _, x in pairs(storage.f3d_traindiff) do if x.valid and x.unit_number == {stop_u} then rcon.print(x.position.x .. ' ' .. x.position.y) end end").split()
+    c.send({"t": "close"})
+    c.send({"t": "open", "u": stop_u, "p": c.proto_id("train-stop"), "x": round(float(where[0]) * 256), "y": round(float(where[1]) * 256)})
+    c.pump(0.5, every=hello)
+    for name, everywhere, want in (("TD three", 0, "TD two"), ("TD two", 0, "TD two"), ("TD four", 1, "TD four")):
+        c.send({"t": "set_stop", "u": stop_u, "name": name, "all": everywhere})
+        c.pump(0.3, every=hello)
+        got = lua(named)
+        live_lib.report(got.startswith("/".join([want] * 3) + " "), f"traindiff rename to {name}, all {everywhere}: schedule/interrupt condition/target", got)
     lua("for _, e in pairs(storage.f3d_traindiff or {}) do if e.valid then e.destroy() end end storage.f3d_traindiff = nil")

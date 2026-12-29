@@ -8,6 +8,9 @@ const ChunkView := preload("res://scripts/world/chunk_view.gd")
 const QualityMarksScript := preload("res://scripts/world/quality_marks.gd")
 const InserterArmsScript := preload("res://scripts/world/inserter_arms.gd")
 const MoversScript := preload("res://scripts/world/movers.gd")
+const RemoteFog := preload("res://scripts/world/remote_fog.gd")
+const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
+const Combat := preload("res://scripts/world/combat.gd")
 const FluidsPowerScript := preload("res://scripts/world/fluids_power.gd")
 const AltOverlayScript := preload("res://scripts/ui/factorio/alt_overlay.gd")
 const FxScript := preload("res://scripts/fx/fx.gd")
@@ -49,6 +52,7 @@ func _run() -> void:
 	_test_quality_marks_cache()
 	_test_inserter_arms_chunked()
 	_test_movers_node_pick()
+	_test_exploration_entities()
 	await _test_fluids_power_dirty_filter()
 	_test_alt_overlay_cull_and_batch()
 	_test_fx_track_filter()
@@ -289,6 +293,39 @@ func _test_movers_node_pick() -> void:
 	w.queue_free()
 
 
+func _test_exploration_entities() -> void:
+	var holder := Node3D.new()
+	add_child(holder)
+	var w := WorldMirror.new()
+	holder.add_child(w)
+	w.protos.add_entities([[1, "small-biter", "unit", -0.3, -0.3, 0.3, 0.3, 100, 100, 100, 1, 1]])
+	var dh := DistantHorizon.new()
+	holder.add_child(dh)
+	var fog := RemoteFog.new()
+	fog.distant_horizon = dh
+	holder.add_child(fog)
+	dh.handle({"t": "lodm", "q": 1, "w": [[0, 0, 1]]})
+	fog.update(false, Vector2.ZERO)
+	var ml := MoversScript.new()
+	ml.protos = w.protos
+	ml.fog = fog
+	holder.add_child(ml)
+	var combat := Combat.new()
+	combat.movers = ml
+	combat.world = w
+	holder.add_child(combat)
+	ml.handle({"t": "mv", "k": 100, "l": [[31, 1, 12 * 256, 5 * 256, 0], [32, 1, 33 * 256, 5 * 256, 0]]})
+	ml._process(0.016)
+	check(not ml.is_fogged(31) and ml.is_fogged(32) and combat._bar_position(32) == null,
+		"exploration hides a biter and its health bar one tile inside the fog")
+	dh.handle({"t": "lodm", "q": 2, "w": [[0, 0, 2]]})
+	fog.update(false, Vector2.ZERO)
+	ml._process(0.016)
+	check(not ml.is_fogged(32) and combat._bar_position(32) != null,
+		"a stationary biter and its health bar return on discovery")
+	holder.queue_free()
+
+
 func _test_fluids_power_dirty_filter() -> void:
 	var w := WorldMirror.new()
 	add_child(w)
@@ -453,6 +490,27 @@ func _test_alt_overlay_cull_and_batch() -> void:
 		"alt_overlay: --alt-flat-batch=off interleaves marks after each icon (first_m=%d < last_i=%d)"
 		% [first_m2, last_i2])
 
+	var fog := RemoteFog.new()
+	var dh := DistantHorizon.new()
+	holder.add_child(dh)
+	holder.add_child(fog)
+	fog.distant_horizon = dh
+	fake_player.remote_fog = fog
+	dh.handle({"t": "lodm", "q": 1, "w": [[0, 2, 2]]})
+	fog.update(false, Vector2.ZERO)
+	alt_collect(overlay)
+	check(overlay.drawn == 0, "mist covers Alt icons on an uncharted in-view machine")
+	check(overlay._gpu_ensure_native(), "native Alt icon batches available")
+	overlay._gpu_chunks[Vector2i.ZERO] = AltOverlayScript.GpuChunk.new()
+	overlay._gpu_sync_exploration(fog)
+	check(not overlay._gpu_chunks.has(Vector2i.ZERO) and overlay._gpu_masked.has(Vector2i.ZERO),
+		"GPU Alt icon batches are removed immediately when a chart is hidden")
+	dh.handle({"t": "lodm", "q": 2, "w": [[0, 0, 4]]})
+	fog.update(false, Vector2.ZERO)
+	overlay._gpu_sync_exploration(fog)
+	alt_collect(overlay)
+	check(overlay.drawn > 0 and overlay._gpu_check.has(Vector2i.ZERO) and overlay._gpu_masked.is_empty(),
+		"discovery restores Alt icons and queues the GPU batch")
 	for q in stand_in_marks:
 		SlotScript._quality_icons.erase(q)
 	Bridge.set_alt_contents(false)

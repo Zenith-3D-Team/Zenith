@@ -2,11 +2,15 @@
 -- Reads game entities and writes `storage.f3d.stock_ghosts` for rolling stock ghosts.
 
 local registry = require("scripts.registry")
+local corpses = require("scripts.corpses")
 local transport = require("scripts.transport")
 local alt_mode = require("scripts.alt_mode")
 local belt_switch = require("scripts.belt_switch")
 local entity_ui = require("scripts.entity_ui")
 local perf = require("scripts.perf")
+local tree_looks = require("scripts.tree_looks")
+local teams = require("scripts.map_teams")
+local circuits = require("scripts.circuits")
 
 local M = {}
 
@@ -128,11 +132,48 @@ end
 
 -- B6: whether a drop arrow's entity is flipped (2.1's `mirroring`): which lane its drop goes to where
 -- it lands right between a belt's two (LuaEntity.get_item_insert_specification's `mirrored`), and a
--- burner drill's drop the other side. Only inserters and drills carry it (`mi`).
+-- burner drill's drop the other side. Crafting machines carry it too (`mi`): a flipped recycler has its own
+-- pictures, and any flipped one's pipes leave on the other side. So do a flipped storage tank's, on its other two
+-- corners (fluid_mix.gd).
 local function mirrored(entity)
   return entity.mirroring
 end
-local DROP_MIRROR = { inserter = true, ["mining-drill"] = true }
+local DROP_MIRROR = { inserter = true, ["mining-drill"] = true, furnace = true, ["assembling-machine"] = true,
+  ["storage-tank"] = true }
+
+-- Whether a ghost stands for something destroyed whose wreck still lies there (2.1's created_by_corpse):
+-- Factorio shows the wreck with a small mark then, not the ghost.
+local function wreck_of(entity)
+  local corpse = entity.created_by_corpse
+  return corpse ~= nil and corpse.valid
+end
+
+-- A land mine not armed yet: the ticks until it is (Factorio arms it LuaEntity.timeout after it was placed). An
+-- enemy's, which Factorio draws nearly buried once armed: -1 - those ticks, so -1 when it is armed. nil: armed.
+local function mine_state(entity)
+  local left = entity.armed and 0 or math.max(entity.timeout, 1)
+  local own = teams.own_force(storage.f3d)
+  if own ~= entity.force and own.is_enemy(entity.force) then
+    return -1 - left
+  end
+  return left > 0 and left or nil
+end
+
+-- A pump the game has joined to rails up on supports (2.1's `pump_output_rail_targets`, `pump_input_rail_targets`):
+-- 1 its front, 2 its back, added up. The client can't work that out from the prototypes, as it does for rails on the
+-- ground (wagon_arms.gd): nothing published says how the game measures to a wagon up there.
+local function elevated_among(rails)
+  for _, rail in pairs(rails) do
+    if string.sub(rail.type, 1, 9) == "elevated-" then
+      return true
+    end
+  end
+  return false
+end
+
+local function elevated_ends(pump)
+  return (elevated_among(pump.pump_output_rail_targets) and 1 or 0) + (elevated_among(pump.pump_input_rail_targets) and 2 or 0)
+end
 
 local function extra_of_type(entity, t)
   if DROP_MIRROR[t] then
@@ -143,6 +184,10 @@ local function extra_of_type(entity, t)
     local ok, mask = pcall(pipe_mask, entity)
     return ok and { pc = mask } or nil
   end
+  if t == "pump" then
+    local ok, ends = pcall(elevated_ends, entity)
+    return ok and ends > 0 and { er = ends } or nil
+  end
   if t == "transport-belt" then
     return { s = string.sub(entity.belt_shape, 1, 1) }
   elseif t == "underground-belt" then
@@ -152,9 +197,16 @@ local function extra_of_type(entity, t)
   elseif t == "corpse" or t == "rail-remnants" then
     -- What the remnants were (the client draws its model broken).
     local of = registry.remnant_of(entity.name)
+    if of == 0 then
+      local was = corpses.wreck_of(entity)  -- a mod's building that leaves shared remnants
+      of = was and registry.entity_id(was) or 0
+    end
     return of and { rm = of } or nil
   elseif t == "resource" then
     return { a = entity.amount }
+  elseif t == "tree" then
+    local tv = tree_looks.extra(entity)
+    return tv and { tv = tv } or nil
   elseif t == "entity-ghost" then
     local out = { gh = registry.entity_id(entity.ghost_name) }
     local gt = entity.ghost_type
@@ -176,11 +228,21 @@ local function extra_of_type(entity, t)
         out.mi = 1
       end
     end
+    local okw, wreck = pcall(wreck_of, entity)
+    if okw and wreck then
+      out.wk = 1
+    end
     return out
   elseif t == "tile-ghost" then
     return { tg = registry.tile_id(entity.ghost_name) }
   elseif t == "train-stop" then
     return { n = entity.backer_name }
+  elseif circuits.OPERATION[t] then
+    local op = circuits.operation(entity)
+    return op and { op = op } or nil
+  elseif t == "land-mine" then
+    local ok, lm = pcall(mine_state, entity)
+    return ok and lm and { lm = lm } or nil
   elseif t == "cliff" then
     -- Which piece of a cliff chain this is ("west-to-east", "none-to-north", ...).
     return { co = entity.cliff_orientation }
@@ -201,53 +263,165 @@ local function extra_of_type(entity, t)
   return nil
 end
 
+-- (map_teams.lua) The part of a record that is a building's own form as it stands: a belt's bend, a pipe's sides,
+-- an underground's end. No state, contents or settings; nil for most.
+local SHAPED = { ["transport-belt"] = true, ["underground-belt"] = true, ["linked-belt"] = true }
+function M.shape(entity, t)
+  if SHAPED[t] or DROP_MIRROR[t] or registry.is_pipe(t) then
+    return extra_of_type(entity, t)
+  elseif t == "rail-signal" or t == "rail-chain-signal" then
+    local x = extra_of_type(entity, t)
+    return x and x.el and { el = 1 } or nil
+  end
+  return nil
+end
+
 local function quality_of(entity)
   return entity.quality.name
 end
 
--- Marked for deconstruction (d = 1) or for an upgrade (up = the target's prototype id).
+-- Marked for deconstruction (d = 1) or for an upgrade (up = the target's prototype id, upq = target quality when not normal).
 local function marks(entity)
   local out
   if entity.to_be_deconstructed() then
     out = { d = 1 }
   end
   if entity.to_be_upgraded() then
-    out = out or {}
-    out.up = registry.entity_id(entity.get_upgrade_target().name)
-  end
-  return out
-end
-
--- Copper and circuit wires from this entity, by the unit numbers at their other end:
--- {w = copper, r = red, g = green}, or nil without any. 2.x keeps wires on wire connectors.
-local WIRE_KEYS
-local function wires(entity)
-  if not WIRE_KEYS then
-    WIRE_KEYS = { [defines.wire_type.copper] = "w", [defines.wire_type.red] = "r", [defines.wire_type.green] = "g" }
-  end
-  local out
-  for _, connector in pairs(entity.get_wire_connectors(false)) do
-    local key = WIRE_KEYS[connector.wire_type]
-    for _, connection in pairs(connector.connections) do
-      local unit = connection.target.owner.unit_number
-      if key and unit then
-        out = out or {}
-        out[key] = out[key] or {}
-        table.insert(out[key], unit)
+    local ok, target, qual = pcall(function() return entity.get_upgrade_target() end)
+    if ok and target then
+      out = out or {}
+      out.up = registry.entity_id(target.name)
+      if qual and qual.name and qual.name ~= "normal" then
+        out.upq = qual.name
       end
     end
   end
   return out
 end
 
--- The entity's wires as a string, to notice when one is added or removed (no event for that).
+-- Every entity has a first wire connector for a kind of wire (a pole's, a chest's, a combinator's input, a
+-- power switch's left); only these types have a second one too (the output, the right). Connector ids of
+-- different types overlap (a combinator's input is circuit_red), so the client gets one bit an end.
+local TWO_CONNECTORS = {
+  ["arithmetic-combinator"] = true, ["decider-combinator"] = true, ["selector-combinator"] = true,
+  ["power-switch"] = true,
+}
+M.TWO_CONNECTORS = TWO_CONNECTORS
+
+local KIND_KEYS = { "w", "r", "g" }
+local KIND_OF = { w = 0, r = 1, g = 2 }
+local FAR_WIRE = 9 -- tiles: only poles that reach further say where a wire's far end is (`wf`)
+
+-- Wire type -> its key in a record; the ids of second connectors; the origin of wires the player sees
+-- (a script's and the ones between radars are hidden in Factorio too).
+local WIRE_KEYS, SECOND, PLAYER_WIRE
+local function wire_defines()
+  if not WIRE_KEYS then
+    WIRE_KEYS = { [defines.wire_type.copper] = "w", [defines.wire_type.red] = "r", [defines.wire_type.green] = "g" }
+    local ids = defines.wire_connector_id
+    SECOND = { [ids.combinator_output_red] = true, [ids.combinator_output_green] = true, [ids.power_switch_right_copper] = true }
+    PLAYER_WIRE = defines.wire_origin.player
+  end
+  return WIRE_KEYS, SECOND, PLAYER_WIRE
+end
+M.wire_defines = wire_defines
+
+-- From prototypes alone, so module-local is fine.
+local long_poles = {}
+local function long_pole(entity)
+  local name = entity.name
+  local long = long_poles[name]
+  if long == nil then
+    local ok, reach = pcall(function() return entity.prototype.get_max_wire_distance() end)
+    long = ok and type(reach) == "number" and reach > FAR_WIRE
+    long_poles[name] = long
+  end
+  return long
+end
+
+-- Adds [n, dx, dy, prototype id] to `wf` for a wire to another chunk more than FAR_WIRE away.
+local function add_far_end(wf, n, entity, owner)
+  local p, o = entity.position, owner.position
+  local dx, dy = o.x - p.x, o.y - p.y
+  if dx * dx + dy * dy <= FAR_WIRE * FAR_WIRE
+      or math.floor(p.x / 32) == math.floor(o.x / 32) and math.floor(p.y / 32) == math.floor(o.y / 32) then
+    return wf
+  end
+  local name = owner.name
+  if name == "entity-ghost" or owner.surface.index ~= entity.surface.index or teams.hides(owner) then
+    return wf
+  end
+  wf = wf or {}
+  local i = #wf
+  wf[i + 1], wf[i + 2], wf[i + 3], wf[i + 4] = n, fixed(o.x) - fixed(p.x), fixed(o.y) - fixed(p.y), registry.entity_id(name)
+  return wf
+end
+
+-- Copper and circuit wires from this entity (of type `t`), by the unit numbers at their other end:
+-- {w = copper, r = red, g = green}, or nil without any. 2.x keeps wires on wire connectors.
+-- `wn`: at * 12 + kind * 4 + far * 2 + own for each wire not from a first to a first connector (`at`: its place
+-- in that kind's list from 0; far, own: 1 for the second connector). `wf`: see add_far_end, n = at * 3 + kind.
+-- So nothing may reorder the lists on their way to the client.
+-- Wires hidden in Factorio are left out unless `all`; the second result says whether a hidden one is a circuit
+-- wire: it can still switch the entity (belt_switch.lua, alt_mode.lua).
+local function wires(entity, t, all)
+  local keys, second, player = wire_defines()
+  local two = TWO_CONNECTORS[t]
+  local long = t == "electric-pole" and long_pole(entity)
+  local out, wn, wf, hidden
+  for id, connector in pairs(entity.get_wire_connectors(false)) do
+    local key = keys[connector.wire_type]
+    for _, connection in pairs(connector.connections) do
+      local target, origin = connection.target, connection.origin
+      local owner = target.owner
+      local unit = owner.unit_number
+      if key and unit and not (all or origin == nil or origin == player) then
+        hidden = hidden or key ~= "w"
+      elseif key and unit then
+        out = out or {}
+        local list = out[key] or {}
+        out[key] = list
+        local at = #list
+        list[at + 1] = unit
+        if two then
+          local code = (second[target.wire_connector_id] and 2 or 0) + (second[id] and 1 or 0)
+          if code > 0 then
+            wn = wn or {}
+            wn[#wn + 1] = at * 12 + KIND_OF[key] * 4 + code
+          end
+        elseif long then
+          wf = add_far_end(wf, at * 3 + KIND_OF[key], entity, owner)
+        end
+      end
+    end
+  end
+  if out then
+    out.wn, out.wf = wn, wf
+  end
+  return out, hidden
+end
+
+-- The entity's wires as a string, to notice when one is added, removed or moved to another connector (no
+-- event for that), hidden ones too. tracker.lua's fast_wire_signature gives the same string.
 function M.wire_signature(entity)
-  local ok, w = pcall(wires, entity)
+  local t = entity.type
+  local ok, w = pcall(wires, entity, t, true)
   if not ok or not w then
     return ""
   end
+  if TWO_CONNECTORS[t] then
+    for _, key in ipairs(KIND_KEYS) do
+      for i, unit in ipairs(w[key] or {}) do
+        w[key][i] = unit * 4
+      end
+    end
+    for _, n in ipairs(w.wn or {}) do
+      local list, i = w[KIND_KEYS[math.floor(n / 4) % 3 + 1]], math.floor(n / 12) + 1
+      list[i] = list[i] + n % 4
+    end
+  end
   local parts = {}
-  for _, key in ipairs({ "w", "r", "g" }) do
+  for _, key in ipairs(KIND_KEYS) do
     local units = w[key] or {}
     table.sort(units)
     parts[#parts + 1] = key .. table.concat(units, ",")
@@ -262,18 +436,21 @@ local function quality_extra(entity)
 end
 
 -- Quality, marks and, for entities with a unit number, wires: the client draws a wire when
--- either end lists the other.
-local function all_extras(entity, has_unit)
+-- either end lists the other. Second: wires' own (a hidden circuit wire).
+local function all_extras(entity, has_unit, t)
   local out = quality_extra(entity) or {}
   for k, v in pairs(marks(entity) or {}) do
     out[k] = v
   end
+  local hidden
   if has_unit then
-    for k, v in pairs(wires(entity) or {}) do
+    local list
+    list, hidden = wires(entity, t)
+    for k, v in pairs(list or {}) do
       out[k] = v
     end
   end
-  return out
+  return out, hidden
 end
 
 -- What a record carries beyond its id, place and direction; painted things add their colour.
@@ -400,11 +577,14 @@ record_of = function(entity, t, id)
   -- Quality, marks and wires (2.x API) in one protected call: a record is made for every entity
   -- in a chunk snapshot, so this is the bridge's busiest path. If it fails, each is tried alone
   -- so one missing API doesn't lose the others.
-  local ok, more = pcall(all_extras, entity, rec[1] ~= 0)
+  local ok, more, hidden_circuit = pcall(all_extras, entity, rec[1] ~= 0, t)
   if not ok then
-    more = {}
+    more, hidden_circuit = {}, nil
     for _, f in ipairs({ quality_extra, marks, rec[1] ~= 0 and wires or nil }) do
-      local ok2, part = pcall(f, entity)
+      local ok2, part, hidden = pcall(f, entity, t)
+      if ok2 and f == wires then
+        hidden_circuit = hidden
+      end
       if ok2 and part then
         for k, v in pairs(part) do
           more[k] = v
@@ -422,10 +602,14 @@ record_of = function(entity, t, id)
   -- and its machine or pump arrows (part 2, extra.fa). Ghost drills over fluid-requiring ore also get fa/fc.
   local alt_t = t == "entity-ghost" and entity.ghost_type or t
   if (rec[1] ~= 0 or t == "entity-ghost") and alt_mode.TYPES[alt_t] then
-    local icon, arrows, _, spr = alt_mode.state(entity)
+    local icon, arrows, _, spr, dpm = alt_mode.state(entity)
     if icon then
       x = x or {}
       x.ai = icon
+    end
+    if dpm then
+      x = x or {}
+      x.dpm = dpm  -- a display panel's message, drawn over it (display_panel.lua)
     end
     if spr then
       x = x or {}
@@ -438,11 +622,11 @@ record_of = function(entity, t, id)
       x.fc = alt_mode.connections(entity)
     end
     if rec[1] ~= 0 and t ~= "entity-ghost" then
-      alt_mode.recorded(entity, icon, x, arrows)
+      alt_mode.recorded(entity, icon, x, arrows, hidden_circuit)
     end
   end
   if rec[1] ~= 0 and belt_switch.TYPES[t] then
-    belt_switch.recorded(entity, x)
+    belt_switch.recorded(entity, x, hidden_circuit)
   end
   if x then
     rec[6] = x

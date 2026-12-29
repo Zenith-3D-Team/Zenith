@@ -12,6 +12,7 @@ extends Button
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
@@ -44,6 +45,8 @@ var hover_lit := false
 signal clicked(button_index: int, shift: bool)
 
 var item := ""
+## The type when the slot shows a signal ("recipe", "quality"... signal_kit.gd); "": an item, or whatever has that name.
+var signal_type := ""
 ## -1 hides the count.
 var count := -1
 var ghost := false
@@ -88,6 +91,31 @@ static var picture_protos := Callable()
 const PICTURED := {"blueprint": true, "blueprint-book": true}
 ## A filter set on an empty slot: its item drawn faintly (inventory and inserter filters).
 var filter_item := ""
+## A filtered inventory / cargo / trunk slot: Factorio tints it blue (even while occupied).
+var filtered := false
+## Entity-window search highlight: 0 inactive, 1 matches search (yellow), -1 dimmed while searching.
+var search_state := 0
+## Remote-view ghost delivery request (Bug 8): faint icon + ghost count badge.
+var ghost_req_item := ""
+var ghost_req_count := 0
+var ghost_req_quality := "normal"
+## Remote-view pending bot removal (Bug 8): red X overlay over an occupied slot.
+var removing := false
+
+
+func set_ghost_request(req_item: String, req_count: int, req_quality := "normal") -> void:
+	var changed: bool = ghost_req_item != req_item or ghost_req_count != req_count or ghost_req_quality != req_quality
+	ghost_req_item = req_item
+	ghost_req_count = req_count
+	ghost_req_quality = req_quality
+	if changed:
+		queue_redraw()
+
+
+func set_removing(on: bool) -> void:
+	if removing != on:
+		removing = on
+		queue_redraw()
 ## The stack's quality ("" or "normal": none drawn) and freshness (0..1, below 0: doesn't spoil).
 var quality := ""
 var freshness := -1.0
@@ -138,6 +166,18 @@ func set_hover_lit(on: bool) -> void:
 		queue_redraw()
 
 
+func set_filtered(on: bool) -> void:
+	if on != filtered:
+		filtered = on
+		queue_redraw()
+
+
+func set_search_state(state: int) -> void:
+	if state != search_state:
+		search_state = state
+		queue_redraw()
+
+
 func _process(_delta: float) -> void:
 	if highlight_until <= Time.get_ticks_msec():
 		highlight_until = 0
@@ -152,6 +192,29 @@ func set_stack(new_item: String, new_count: int, is_ghost := false) -> void:
 	count = new_count
 	ghost = is_ghost
 	queue_redraw()
+
+
+## A signal (signal_kit.gd's SignalID), or {} for an empty slot; `new_count` -1 hides the count.
+func set_signal(sig: Dictionary, new_count := -1) -> void:
+	var q := SignalKit.quality_of(sig)
+	var type := SignalKit.type_of(sig) if not sig.is_empty() else ""
+	if type != signal_type or q != quality:
+		signal_type = type
+		quality = q
+		queue_redraw()
+	set_stack(SignalKit.name_of(sig), new_count)
+
+
+## The signal's picture is still being read (item_picker.gd): the slot is drawn without it.
+var picture_later := false:
+	set(v):
+		if v != picture_later:
+			picture_later = v
+			queue_redraw()
+
+
+func _picture() -> Texture2D:
+	return Kit.item_icon(item) if signal_type == "" else SignalKit.icon(signal_type, item)
 
 
 ## Quality, freshness and a blueprint's icons from a slot dictionary ({"item", "count",
@@ -239,6 +302,8 @@ func _draw() -> void:
 	var rect := Rect2((size - Vector2(icon_size, icon_size)) * 0.5, Vector2(icon_size, icon_size))
 	if blocked:
 		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(0.75, 0.1, 0.1, 0.55))
+	elif filtered:
+		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(0.2, 0.55, 0.9, 0.28))
 	if status_tint.a > 0.0 and Switches.on("--logistic-status", true):
 		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), status_tint)
 	if highlight_until > 0:
@@ -248,11 +313,31 @@ func _draw() -> void:
 			draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(Kit.ORANGE, a))
 	if hover_lit:
 		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(Kit.ORANGE, HOVER_LIT_ALPHA))
+	if search_state == 1:
+		var sr := Rect2(Vector2.ZERO, size).grow(-Kit.px(2))
+		draw_rect(sr, Color(1.0, 0.85, 0.2, 0.30))
+		draw_rect(sr, Color(1.0, 0.85, 0.2, 0.95), false, maxf(1.0, Kit.px(2)))
 	if item == "":
-		if filter_item != "":
+		if ghost_req_item != "":
+			draw_texture_rect(Kit.item_icon(ghost_req_item), rect, false, Color(0.75, 0.88, 1.0, 0.55))
+			var rq_icon := quality_icon(ghost_req_quality)
+			if rq_icon != null:
+				var rqs := float(Kit.px(12))
+				draw_texture_rect(rq_icon, Rect2(Vector2(Kit.px(2), size.y - rqs - Kit.px(2)), Vector2(rqs, rqs)), false, Color(1, 1, 1, 0.8))
+			if ghost_req_count > 0:
+				var gf := Kit.font("bold")
+				var gfs := Kit.px(12)
+				var gtxt := Kit.count_text(ghost_req_count)
+				var gw := gf.get_string_size(gtxt, HORIZONTAL_ALIGNMENT_LEFT, -1, gfs).x
+				var gpos := Vector2(size.x - gw - Kit.px(3), size.y - Kit.px(3))
+				draw_string_outline(gf, gpos, gtxt, HORIZONTAL_ALIGNMENT_LEFT, -1, gfs, Kit.px(2), Color(0, 0, 0, 0.9))
+				draw_string(gf, gpos, gtxt, HORIZONTAL_ALIGNMENT_LEFT, -1, gfs, Color(0.75, 0.9, 1.0, 0.95))
+		elif filter_item != "":
 			draw_texture_rect(Kit.item_icon(filter_item), rect, false, Color(1, 1, 1, 0.4))
 		elif empty_icon != null:
 			draw_texture_rect(empty_icon, rect, false, Color(1, 1, 1, 0.6))
+		if search_state == -1:
+			draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(0, 0, 0, 0.55))
 		return
 	var whole_hand := hand and hand_left < 0
 	if whole_hand:
@@ -261,10 +346,11 @@ func _draw() -> void:
 		if hand_icon != null:
 			draw_texture_rect(hand_icon, rect, false)
 		else:
-			draw_texture_rect(Kit.item_icon(item), rect, false, Color(1, 1, 1, 0.35))
+			draw_texture_rect(_picture(), rect, false, Color(1, 1, 1, 0.35))
 		return
 	var faded := ghost
-	draw_texture_rect(Kit.item_icon(item), rect, false, Color(1, 1, 1, 0.45) if faded else Color.WHITE)
+	if not picture_later:
+		draw_texture_rect(_picture(), rect, false, Color(1, 1, 1, 0.45) if faded else Color.WHITE)
 	draw_record_icons(self, record_icons, rect, Color(1, 1, 1, 0.45) if faded else Color.WHITE)
 	if progress >= 0.0:
 		_draw_pie(clampf(progress, 0.0, 1.0))
@@ -304,6 +390,15 @@ func _draw() -> void:
 		var pos := Vector2(size.x - w - Kit.px(3), size.y - Kit.px(3))
 		draw_string_outline(f, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Kit.px(3), Color(0, 0, 0, 0.9))
 		draw_string(f, pos, text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color.WHITE)
+	if removing:
+		var cancel_tex := GuiAssets.core_sprite("cancel.png")
+		if cancel_tex != null:
+			draw_texture_rect(cancel_tex, rect.grow(-Kit.px(4)), false, Color(1.0, 0.25, 0.25, 0.9))
+		else:
+			draw_line(rect.position + Vector2(6, 6), rect.end - Vector2(6, 6), Color(1, 0.2, 0.2, 0.9), 2.5)
+			draw_line(Vector2(rect.end.x - 6, rect.position.y + 6), Vector2(rect.position.x + 6, rect.end.y - 6), Color(1, 0.2, 0.2, 0.9), 2.5)
+	if search_state == -1:
+		draw_rect(Rect2(Vector2.ZERO, size).grow(-Kit.px(2)), Color(0, 0, 0, 0.55))
 
 
 ## Up to four icons over an item's picture `rect`: one alone at most of its size, more in a 2 x 2
@@ -334,6 +429,8 @@ static func pie_points(rect: Rect2, done: float) -> PackedVector2Array:
 func _make_custom_tooltip(_for_text: String) -> Object:
 	if tip_title == "":
 		return null
+	if signal_type != "" and SignalKit.MORE.has(signal_type):
+		return Kit.tooltip(tip_title, tip_lines)  # not an item's owner and stats, though one may have its name
 	var lines: Array = tip_fn.call() if tip_fn.is_valid() else preload("res://scripts/ui/factorio/mod_owners.gd").lead("item", item, tip_lines)
 	if info.is_valid() and item != "":
 		var more: Array = info.call(item)

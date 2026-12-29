@@ -6,6 +6,9 @@ in the shapes the mod sends (docs/PROTOCOL.md).
 
 import math
 
+import mock_machines
+from mock_space import PLATFORM_BLOCKED
+
 # Groups as Factorio orders its tabs, and where the mock's things go.
 GROUPS = [["logistics", "a"], ["production", "b"], ["intermediate-products", "c"], ["combat", "d"], ["fluids", "e"],
           ["environment", "f"], ["enemies", "g"], ["tiles", "h"], ["space", "i"], ["other", "z"], ["technologies", "zzz"]]
@@ -20,6 +23,8 @@ ITEM_GROUP = {
     "gun-turret": ("combat", "turret"), "stone-wall": ("combat", "defensive-structure"), "firearm-magazine": ("combat", "ammo"),
     "pistol": ("combat", "gun"),
 }
+# What these burn instead of fuel (the mod's burner usage), the subject of their `no_fuel` alert.
+FUEL_WORDS = {"biochamber": "nutrients", "captive-biter-spawner": "food"}
 # Stats Factoriopedia shows, for the mock's entities.
 ENTITY_STATS = {
     "assembling-machine-1": {"hp": 300, "craft": 0.5, "energy": 77500, "drain": 2500, "etype": "electric", "poll": {"pollution": 4},
@@ -62,12 +67,22 @@ def _group(name, entity_type=None):
     return ("intermediate-products", "raw-material")
 
 
+# Surface conditions (Space Age), [[property, min, max], ...]: of recipes (`rdet` sc) and of entities, for their pages.
+RECIPE_CONDITIONS = {"stone-furnace": [["pressure", 10, 1e9]]}
+ENTITY_CONDITIONS = {n: [[prop, lo, hi]] for n, prop, lo, hi in PLATFORM_BLOCKED}
+
+
 class InfoMixin:
     """Methods for MockServer; it provides send_now, send_parts, entities, player and the tables."""
 
     def info_command(self, t, msg, protos):
         if t == "pedia_index":
             self.send_pedia_index(protos)
+        elif t == "sig_index":
+            self.send_signal_index(protos)
+        elif t == "pedia" and msg.get("live") == 1:
+            self.send_now({"t": "pedia", "kind": str(msg.get("kind", "")), "name": str(msg.get("name", "")), "found": 1,
+                           "ev": 1234 if msg.get("name") == "nauvis" else -1})
         elif t == "pedia":
             self.send_pedia_page(str(msg.get("kind", "")), str(msg.get("name", "")), protos)
         elif t == "lnets":
@@ -125,6 +140,8 @@ class InfoMixin:
             l.append(["tile", name, "tiles", "tiles", "a"])
         for name in planets:
             l.append(["planet", name, "space", "planets", "a"])
+        if "nauvis" in planets and "vulcanus" in planets:
+            l.append(["space-connection", "nauvis-vulcanus", "space", "space-connections", "a"])
         for q in QUALITIES:
             l.append(["quality", q[0], "other", "qualities", "%03d" % q[1]])
         for name in recipes:
@@ -140,6 +157,26 @@ class InfoMixin:
             if i == 0:
                 m["g"] = GROUPS
             self.send_reliable(m)
+
+    def send_signal_index(self, protos):
+        """`sigx` as pedia.lua's M.signals: a few virtual signals, a mod's among them, and some of every other type."""
+        entity_protos, items, fluids, _tiles, _recipes, _techs, planets = protos
+        l = [["virtual", "signal-everything", "signals", "virtual-signal-special", "a1"], ["virtual", "signal-each", "signals", "virtual-signal-special", "a2"],
+             ["virtual", "signal-anything", "signals", "virtual-signal-special", "a3"], ["virtual", "signal-A", "signals", "virtual-signal-letter", "a"],
+             ["virtual", "my-mod-signal", "signals", "virtual-signal-letter", "b"], ["virtual", "signal-red", "signals", "virtual-signal-zcolor", "a"],
+             ["asteroid-chunk", "metallic-asteroid-chunk", "space", "space-material", "a"],
+             ["recipe", "uranium-processing", "intermediate-products", "uranium", "a"]]
+        l += [["item", name, *_group(name), "a"] for name in items]
+        l += [["fluid", name, "fluids", "fluid", "a"] for name, _ in fluids]
+        l += [["entity", name, *_group(name, etype), "a"] for name, etype, *_ in entity_protos
+              if name not in items and etype not in ("entity-ghost", "segment", "character", "cargo-pod")]
+        l += [["space-location", name, "space", "planets", "a"] for name in planets]
+        l += [["quality", q[0], "other", "qualities", "%03d" % q[1]] for q in QUALITIES]
+        groups = [g for g in GROUPS if g[0] not in ("tiles", "technologies")] + [["signals", "y"]]
+        groups.sort(key=lambda g: g[1])
+        order = {g[0]: g[1] for g in groups}
+        l.sort(key=lambda r: (order.get(r[2], "z"), r[3], r[4], r[1]))
+        self.send_parts("sigx", l, {"g": groups})
 
     def send_pedia_page(self, kind, name, protos):
         entity_protos, items, fluids, tiles, recipes, techs, planets = protos
@@ -158,17 +195,27 @@ class InfoMixin:
             if name in etypes:
                 d["place"] = name
                 d["entity"] = dict(ENTITY_STATS.get(name, {}), type=etypes[name], items=[name])
+                if name in ENTITY_CONDITIONS:
+                    d["entity"]["sc"] = ENTITY_CONDITIONS[name]
         elif kind == "fluid" and name in [f[0] for f in fluids]:
             d = {"group": "fluids", "sub": "fluid", "temp": 15, "max_temp": 100, "heat": 2000, "made": made, "used": used,
                  "tiles": ["water"] if name == "water" else []}
         elif kind == "entity" and name in etypes:
             g, sg = _group(name, etypes[name])
             d = dict(ENTITY_STATS.get(name, {}), group=g, sub=sg, type=etypes[name], items=[])
+            if name in ENTITY_CONDITIONS:
+                d["sc"] = ENTITY_CONDITIONS[name]
         elif kind == "recipe" and name in recipes:
             needs, (product, count) = recipes[name]
             d = {"group": "intermediate-products", "sub": "recipes", "ing": [["item", k, v] for k, v in needs.items()],
                  "prod": [["item", product, count]], "time": 0.5, "cats": ["crafting"],
                  "made_in": ["assembling-machine-1", "assembling-machine-2", "character"], "unlocked": [], "enabled": 1}
+            if name in RECIPE_CONDITIONS:
+                d["sc"] = RECIPE_CONDITIONS[name]
+        elif kind == "recipe" and name in mock_machines.CHANCE_RECIPES:
+            ings, prods, detail, seconds = mock_machines.CHANCE_RECIPES[name]
+            d = {"group": "intermediate-products", "sub": "recipes", "ing": ings, "prod": prods, "prod_detail": detail, "time": seconds,
+                 "cats": ["recycling"], "made_in": ["recycler"], "unlocked": [], "enabled": 1}
         elif kind == "technology" and name in techs:
             pre, ings, count, seconds = techs[name]
             d = {"group": "technologies", "sub": "technologies", "pre": pre, "succ": sorted(t for t, v in techs.items() if name in v[0]),
@@ -180,7 +227,14 @@ class InfoMixin:
             d = {k: v for k, v in d.items() if v is not None}
         elif kind == "planet" and name in planets:
             d = {"group": "space", "sub": "planets", "props": planets[name]["props"], "kind": "planet", "solar": 1,
+                 "times": ["day-night-cycle"], "only_recipes": [], "only_entities": [], "unlocked": [],
+                 "contains": [["entity", e] for e in ("iron-ore", "tree-01") if e in etypes] if name == "nauvis" else [],
+                 "asteroids": [["item", "metallic-asteroid-chunk"]],
                  "links": [[p, 15000] for p in planets if p != name][:2]}
+        elif kind == "space-connection" and name == "nauvis-vulcanus" and "nauvis" in planets and "vulcanus" in planets:
+            d = {"group": "space", "sub": "space-connections", "from": "nauvis", "to": "vulcanus", "length": 15000,
+                 "spawns": [["item", "metallic-asteroid-chunk", [[0.1, 0.01], [0.9, 0.02]]],
+                            ["entity", "medium-metallic-asteroid", [[0.2, 0.0], [0.5, 0.005], [0.8, 0.001]]]]}
         elif kind == "quality" and name in [q[0] for q in QUALITIES]:
             q = next(q for q in QUALITIES if q[0] == name)
             d = {"group": "other", "sub": "qualities", "level": q[1], "prob": q[3], "color": q[4], "mult": {"default_multiplier": 1 + 0.3 * q[1]}}
@@ -211,13 +265,19 @@ class InfoMixin:
         if empty:
             l.append(["no_ammo", len(empty), [rec(e) for e in empty[:40]]])
         l.append(["destroyed", 1, [[int(6.5 * 256), int(-4.5 * 256), 1, "wooden-chest", 0]]])
+        if (self.client or {}).get("spks"):
+            # A programmable speaker's alert: its message, its icon and whether it shows on the map.
+            said = [rec(e, s["al"]["msg"]) + [[s["al"]["icon"].get("type", "item"), s["al"]["icon"]["name"]]
+                                              if s["al"]["icon"].get("name") else "", s["al"]["map"]] for e, s in self.speaking()]
+            if said:
+                l.append(["custom", len(said), said])
         ghosts = [e for e in self.entities.values() if e.name == "entity-ghost"]
         if ghosts:
             l.append(["no_material", len(ghosts), [[int(e.x * 256), int(e.y * 256), 1, "transport-belt", e.unit, "transport-belt"]
                                                    for e in ghosts[:40]]])
-        furnaces = [e for e in self.entities.values() if e.name == "stone-furnace" and not self.machine(e).get("inv", {}).get("fuel")]
+        furnaces = [e for e in self.entities.values() if (e.name == "stone-furnace" or e.name in FUEL_WORDS) and not self.machine(e).get("inv", {}).get("fuel")]
         if furnaces:
-            l.append(["no_fuel", len(furnaces), [rec(e, "no_fuel") for e in furnaces[:40]]])
+            l.append(["no_fuel", len(furnaces), [rec(e, FUEL_WORDS.get(e.name, "no_fuel")) for e in furnaces[:40]]])
         # J27: a drill with no ore under its mining area (the mod's no_minable_resources): Factorio's
         # resources-depleted icon over it.
         depleted = [e for e in self.entities.values() if e.type == "mining-drill" and not self.ore_under(e)]
@@ -236,6 +296,32 @@ class InfoMixin:
             l.append(["no_network", len(lonely), [rec(e, "out_of_logistic_network") for e in lonely[:40]]])
         return {"t": "al", "l": l}
 
+    def overview_message(self):
+        """`alov`, the Alert overview's lines: each kind of alert_message's, those in chunks that touch as one line."""
+        out = []
+        for kind, _, entries in self.alert_message()["l"]:
+            if kind in ("unplugged", "no_fuel", "output_full", "depleted", "no_network", "train_dest_full"):
+                continue
+            cells = {}
+            for e in entries:
+                cells.setdefault((e[0] // 8192, e[1] // 8192, str(e[5:]) if kind == "custom" else ""), []).append(e)
+            while cells:
+                todo = [next(iter(cells))]
+                group = cells.pop(todo[0])
+                while todo:
+                    cx, cy, said = todo.pop()
+                    for near in [(cx + dx, cy + dy, said) for dx in (-1, 0, 1) for dy in (-1, 0, 1)]:
+                        if near in cells:
+                            group += cells.pop(near)
+                            todo.append(near)
+                names = {}
+                for e in group:
+                    names[e[3]] = names.get(e[3], 0) + 1
+                first = group[0]
+                out.append([kind, first[2], len(group), first[0], first[1], first[4] if len(group) == 1 else 0,
+                            [[n, c] for n, c in names.items()]] + (first[5:7] if kind == "custom" else []))
+        return {"t": "alov", "l": out, "m": 0}
+
     def ore_under(self, drill):
         """Whether any resource lies in the drill's mining area (eprops mr: 0.99 burner, 2.49 electric)."""
         r = 2.49 if drill.name == "electric-mining-drill" else 0.99
@@ -251,11 +337,27 @@ class InfoMixin:
     def stats_extra(kind, msg, rows, surface_index):
         """Building counts and pollution rows, the surface and graph lines for a `stats` reply."""
         out = {}
+        q = msg.get("q") if isinstance(msg.get("q"), str) and msg.get("q") else ""
+        if q and kind in ("item", "build", "kill", "electric"):
+            out["q"] = q
         if kind != "electric":
             si = msg.get("si")
             out["si"] = si if isinstance(si, int) else surface_index
         else:
-            out["st"] = [["accumulator", 3200000, 3400000]]
+            st = [["accumulator", 3200000, 3400000]]
+            if q and q not in ("separate", "merged", "normal"):
+                st = []
+            out["st"] = st
+            sg = msg.get("sg")
+            if isinstance(sg, list) or isinstance(msg.get("g"), list):
+                snames = [str(n) for n in sg] if isinstance(sg, list) and sg else [r[0] for r in st[:8]]
+                slines = []
+                for n in snames[:8]:
+                    row = next((r for r in st if r[0] == n), None)
+                    if row is None:
+                        continue
+                    slines.append([n, [round(row[1] * (0.85 + 0.15 * math.sin(i / 8))) for i in range(60)]])
+                out["sgr"] = slines
         g = msg.get("g")
         if isinstance(g, list):
             names = [str(n) for n in g] or [r[0] for r in rows[:5]]

@@ -116,3 +116,11 @@ tick(3)
 te_lock = of_type(take(), "plock")
 check(te_lock and te_lock[-1]["hide"] == 0 and not te_lock[-1]["l"] and g.storage.f3d.pedia_hide is None,
       "E5: shown again, nothing is listed")
+send({"t": "pedia_locked", "all": 1})
+tick(3)
+te_lock = of_type(take(), "plock")
+te_all = {(r[0], r[1]) for m in te_lock for r in m["l"]}
+check(te_lock and te_lock[-1]["hide"] == 0 and te_lock[-1].get("all") == 1
+      and ("recipe", "uranium-processing") in te_all
+      and ("space-connection", "nauvis-solar-system-edge") in te_all,
+      f"plock with all=1 still lists locked entries (including space connections) for red slots while hide=0: {sorted(te_all)}")

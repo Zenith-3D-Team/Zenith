@@ -29,14 +29,14 @@ const VENDOR := ["fsr4", "fsr3", "dlss"]
 ## version (FSR 4.1.2, 3.1.6) unless --fsr-driver-version=on lets AMD's driver supply a newer one.
 const FSR_VERSION := {"fsr4": "4.1", "fsr3": "3.1"}
 
-## NVIDIA DLSS (step 7, dlss_host.gd): drawn through the engine hook with Zenith's own Streamline build (no updater)
-## and the player's own nvngx_dlss.dll in vendor/nvidia; nothing of NVIDIA's is in the repo or the download. Whether
+## NVIDIA DLSS (step 7, dlss_host.gd): drawn through the engine hook with Zenith's own build of Streamline's open part
+## (no updater) and three files of NVIDIA's own the player puts in vendor/nvidia; none of those is in the repo or the download. Whether
 ## this build has it is caps()'s "dlss_build" (the extension built with Streamline's headers); this stands in when
 ## the capabilities don't say (faked ones in tests).
 static var dlss_in_build := false
 
 ## The runtime files each vendor entry needs beside Zenith's program (vendor/amd, vendor/nvidia, plan 4.8). DLSS's:
-## Zenith's Streamline build (tools/dlss/build_streamline.ps1) with its manifest, and NVIDIA's own nvngx_dlss.dll the
+## Zenith's sl.interposer.dll (tools/dlss/build_streamline.ps1) with its manifest, and NVIDIA's own three files the
 ## player puts there (docs/USER-GUIDE.md); DlssHost.FILES the same.
 const AMD_FILES := ["vendor/amd/amd_fidelityfx_loader_dx12.dll", "vendor/amd/amd_fidelityfx_upscaler_dx12.dll"]
 const NVIDIA_FILES := ["vendor/nvidia/sl.interposer.dll", "vendor/nvidia/sl.common.dll", "vendor/nvidia/sl.dlss.dll",
@@ -47,7 +47,14 @@ const REASON_D3D12 := "Needs Direct3D 12 (Graphics > Renderer)"
 const REASON_BUILD := "Not in this build"
 const REASON_RTX := "Needs an NVIDIA RTX graphics card"
 const REASON_RADEON := "Needs an AMD Radeon RX 6000 or newer"
-const REASON_NVIDIA_FILES := "NVIDIA's DLSS files aren't installed (vendor/nvidia/)"
+const LAUNCHER_GETS_DLSS := "Zenith's launcher can get DLSS for you: Settings > Get DLSS"  # (launcher/app/scripts/ui/dlss_view.gd)
+const REASON_NVIDIA_FILES := "Needs three files from NVIDIA. " + LAUNCHER_GETS_DLSS + ". By hand: put sl.common.dll, sl.dlss.dll and nvngx_dlss.dll in the folder vendor\\nvidia next to Zenith.exe, then start Zenith again (steps in the Player's Guide, under NVIDIA DLSS)"
+## Some of the three are there: a player with only nvngx_dlss.dll, all that 0.3.3 asked for. %s: the missing ones.
+const REASON_NVIDIA_MORE := "Still needs %s from NVIDIA: Zenith now uses NVIDIA's own files for DLSS. " + LAUNCHER_GETS_DLSS + ". By hand: put what is missing in the folder vendor\\nvidia next to Zenith.exe, then start Zenith again (steps in the Player's Guide, under NVIDIA DLSS)"
+## All are there but don't load; %s: which one and why (DlssHost.runtime_problem).
+const REASON_NVIDIA_WRONG := "The files in vendor\\nvidia can't be used: %s"
+## Zenith's own part (sl.interposer.dll) isn't in this download, so NVIDIA's files alone would change nothing.
+const REASON_ZENITH_FILES := "This download came without Zenith's own files for DLSS (vendor\\nvidia), so adding NVIDIA's files isn't enough: get the Windows download from Zenith's release page"
 ## DLSS could run but the player hasn't said yes to NVIDIA's updater yet (dlss_consent): the menu asks first
 ## (settings_window.gd's prompt), and until then nothing of Streamline or NVIDIA's is loaded or asked anything.
 const REASON_CONSENT := "Needs your OK for NVIDIA's updater"
@@ -112,7 +119,7 @@ static func config_path() -> String:
 
 
 ## What this PC and build offer, asked once: {extension, renderer ("d3d12", "vulkan"...), vendor ("amd",
-## "nvidia", "intel", "other"), adapter, rtx, fsr4_gpu, amd_files, nvidia_files, engine_hook, dlss_build,
+## "nvidia", "intel", "other"), adapter, rtx, fsr4_gpu, amd_files, nvidia_files, zenith_dlss_files, engine_hook, dlss_build,
 ## dlss_runtime_asked}. fake_caps wins (tests); missing keys there count as no, but for dlss_consent (asked live,
 ## dlss_consent(), unless a test fakes it). Detected again once the player's OK changes: before it nvidia_files is
 ## only whether DLSS's files are there, after it whether its runtime loads (dlss_runtime_asked says which).
@@ -163,7 +170,11 @@ static func _detect() -> Dictionary:
 		var dlss_host: GDScript = load("res://scripts/menu/dlss_host.gd")
 		c["dlss_build"] = dlss_host.built()
 		c["dlss_runtime_asked"] = dlss_consent()
+		c["zenith_dlss_files"] = dlss_host.own_files_there()
 		c["nvidia_files"] = dlss_host.runtime_loads() if c["dlss_runtime_asked"] else dlss_host.files_there()
+		c["nvidia_missing"] = dlss_host.missing_player_files()
+		if c["dlss_build"] and c["dlss_runtime_asked"] and not c["nvidia_files"] and dlss_host.files_there():
+			c["nvidia_problem"] = dlss_host.runtime_problem()
 		if c["dlss_build"] and not c["dlss_runtime_asked"]:
 			print("Upscaling: NVIDIA DLSS waits for the player's OK for NVIDIA's updater: nothing of Streamline or NVIDIA's DLSS loaded (files %s)"
 				% ("there" if c["nvidia_files"] else "not there"))
@@ -275,6 +286,24 @@ static func radeon_fsr4_capable(adapter: String) -> bool:
 	return igpu.search(a) != null
 
 
+## What is wrong with NVIDIA's files, from caps() (nvidia_problem, nvidia_missing): one that doesn't fit, some missing, or all.
+static func _nvidia_files_reason(c: Dictionary) -> String:
+	var problem := str(c.get("nvidia_problem", ""))
+	if problem != "":
+		return REASON_NVIDIA_WRONG % problem
+	var missing := PackedStringArray(c.get("nvidia_missing", PackedStringArray()))
+	if missing.is_empty() or missing.size() >= 3:
+		return REASON_NVIDIA_FILES
+	return REASON_NVIDIA_MORE % " and ".join(missing)
+
+
+## Whether NVIDIA's files, missing or not fitting, are what keeps DLSS from running here: then the launcher can help.
+static func wants_nvidia_files(c: Dictionary = {}) -> bool:
+	if c.is_empty():
+		c = caps()
+	return not bool(c.get("nvidia_files", false)) and unavailable_reason("dlss", c) == _nvidia_files_reason(c)
+
+
 ## Why `value` can't run on this PC and build ("" when it can, and for Godot's own upscalers). The build comes
 ## first: a stock Godot or a download without vendor/ can't run it whatever the renderer.
 static func unavailable_reason(value: String, c: Dictionary = {}) -> String:
@@ -299,7 +328,7 @@ static func unavailable_reason(value: String, c: Dictionary = {}) -> String:
 	if not bool(c.get("rtx", false)):
 		return REASON_RTX
 	if not bool(c.get("nvidia_files", false)):
-		return REASON_NVIDIA_FILES
+		return _nvidia_files_reason(c) if bool(c.get("zenith_dlss_files", true)) else REASON_ZENITH_FILES
 	if str(c.get("renderer", "")) != "d3d12":
 		return REASON_D3D12
 	# Everything else is there: the last thing is the player's OK (asked now, not cached with the capabilities).

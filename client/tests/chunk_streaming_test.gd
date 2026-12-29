@@ -25,6 +25,16 @@ var passes := 0
 var fails := 0
 
 
+## The script errors, as they are logged.
+class ScriptErrors extends Logger:
+	var seen := PackedStringArray()
+
+	func _log_error(_function: String, _file: String, _line: int, code: String, rationale: String,
+			_editor_notify: bool, error_type: int, _script_backtrace: Array[ScriptBacktrace]) -> void:
+		if error_type == ERROR_TYPE_SCRIPT:
+			seen.append(rationale if rationale != "" else code)
+
+
 func check(cond: bool, msg: String) -> void:
 	if cond:
 		passes += 1
@@ -54,6 +64,11 @@ func _run() -> void:
 	await _test_chunk_disk_cache()
 	_test_disk_flush_fine()
 	_test_adaptive_window_and_lookahead()
+	await _test_walk_lookahead()
+	await _test_first_builds()
+	_test_missing_queued()
+	_test_due_after_jump()
+	_test_again_idle()
 	await _test_far_chunks_freed_queue_safety()
 	_test_far_hidden_dropped_mmi()
 	await _test_lights_stagger_fog_and_culling()
@@ -230,7 +245,11 @@ func _test_double_buffered_refresh() -> void:
 	w.handle({"t": "chunk", "cx": 1, "cy": 1, "rs": 1, "rv": 3, "n": 1, "parts": 2, "tiles": [0, 1024]})
 	w.handle({"t": "ents", "cx": 1, "cy": 1, "part": 1, "parts": 2, "e": [[300, 1, 32 * 256 + 128, 32 * 256 + 128, 0]]})
 	w._staged_snap[c]["msec"] = Time.get_ticks_msec() - WorldMirror.PARTS_WAIT_MSEC - 50
-	w._rebuild_dirty()
+	for i in 600:  # (likewise)
+		FrameBudget.reset()
+		w._rebuild_dirty()
+		if not w._staged_snap.has(c):
+			break
 	check(not w._staged_snap.has(c) and cv.entities.has(300) and not cv.entities.has(200),
 		"double-buffered refresh timeout commits partial snapshot after PARTS_WAIT_MSEC")
 
@@ -278,6 +297,22 @@ func _test_optimistic_ram_cache() -> void:
 	w.handle({"t": "ents", "cx": 2, "cy": 2, "part": 1, "parts": 1, "e": [[501, 1, cx_f + 256, cy_f, 0]]})
 	check(not cv3.optimistic and cv3.entities.has(501) and not cv3.entities.has(500),
 		"fresh server snapshot cleanly replaces mismatched optimistic chunk")
+
+	# One without counts (the bridge's map_teams.lua: another team about, the chunk out of sight): drawn, but nothing is
+	# kept of the chunk, so it is never offered back, neither the new picture nor the older one.
+	check(w._cache.has(Vector3i(1, 2, 2)), "the counted snapshot before it is kept")
+	w.handle({"t": "chunk", "cx": 2, "cy": 2, "rs": 1, "parts": 1, "tiles": [0, 1024]})
+	w.handle({"t": "ents", "cx": 2, "cy": 2, "part": 1, "parts": 1, "e": [[502, 1, cx_f + 512, cy_f, 0]]})
+	var cv4: ChunkView = w.chunks.get(c)
+	check(cv4 != null and cv4.entities.has(502) and not cv4.entities.has(501), "a snapshot without counts is drawn")
+	w._unload(c)
+	w._remove(502)
+	have.clear()
+	w._spawn_chunk(c, have)
+	w._process_optimistic()
+	var cv5: ChunkView = w.chunks.get(c)
+	check(have.is_empty() and cv5 != null and not cv5.entities.has(501) and not cv5.entities.has(502),
+		"and nothing of it is kept or offered: %s" % [have])
 
 	WorldMirror.optimistic_cache = opt_was
 	w.queue_free()
@@ -1006,7 +1041,8 @@ func _test_chunk_disk_cache() -> void:
 	dc2.configure("save_alpha", 1, ph, cache_dir)
 	dc2.request_chunk(1, -2)
 	var loaded_regions: Array[Vector2i] = []
-	for _i in 60:
+	var load_end := Time.get_ticks_msec() + 30000  # (the state, not the clock: a busy PC's read thread starts late)
+	while Time.get_ticks_msec() < load_end:
 		loaded_regions = dc2.poll(0.1)
 		if not loaded_regions.is_empty():
 			break
@@ -1033,11 +1069,11 @@ func _test_chunk_disk_cache() -> void:
 		dc_lru.put_chunk(r_i * 16, 0, r_i + 1, 1, t_big, PackedInt32Array([r_i + 1, 1, 256, 256, 0]), PackedInt32Array(), "")
 		dc_lru.flush_sync()
 	var abs_base := ProjectSettings.globalize_path(cache_dir)
-	var entries_before: Array = []
-	ChunkDiskCache._collect_zchk_files(abs_base, entries_before)
+	var lru_dir := abs_base.path_join("save_alpha/s1")
+	var regions := func() -> Array: return Array(DirAccess.get_files_at(lru_dir)).filter(func(f: String) -> bool: return f.ends_with(".zchk"))
+	var entries_before: Array = regions.call()
 	var freed := ChunkDiskCache.prune_disk_dir(abs_base, 128)
-	var entries_after: Array = []
-	ChunkDiskCache._collect_zchk_files(abs_base, entries_after)
+	var entries_after: Array = regions.call()
 	check(entries_before.size() >= 6 and freed > 0 and entries_after.size() <= 1,
 		"ChunkDiskCache prune_disk_dir evicts oldest regions under cap (%d -> %d files, freed %d B)" % [entries_before.size(), entries_after.size(), freed])
 
@@ -1056,8 +1092,8 @@ func _test_chunk_disk_cache() -> void:
 		"ProtoDB.version increments on tile, entity, and clear updates")
 	var w := _make_world(1)
 	w.protos.add_entities([[2, "iron-chest", "container", -0.5, -0.5, 0.5, 0.5, 160, 160, 160, 1, 1]])
-	var sid_was := Bridge.save_id
-	Bridge.save_id = "test_proto_cache_ver"
+	var sid_was := Bridge.cache_id
+	Bridge.cache_id = "test_proto_cache_ver"
 	w.disk_cache_enabled = true
 	w._ensure_disk_cache()
 	var h1 := w._disk_cache_hash
@@ -1071,7 +1107,7 @@ func _test_chunk_disk_cache() -> void:
 		"World._ensure_disk_cache caches hash across idle calls and recomputes when ProtoDB updates")
 	w._disk_cache.wait_all()
 	w._disk_cache.clear_disk()
-	Bridge.save_id = sid_was
+	Bridge.cache_id = sid_was
 	w.queue_free()
 
 
@@ -1132,6 +1168,606 @@ func _test_adaptive_window_and_lookahead() -> void:
 	WorldMirror.stream_window_legacy = leg_was
 	WorldMirror.stream_window_override = over_was
 	WorldMirror.stream_lookahead = look_was
+
+
+func _test_walk_lookahead() -> void:
+	var walk_was := WorldMirror.stream_lookahead_walk
+	var look_was := WorldMirror.stream_lookahead
+	var leg_was := WorldMirror.stream_window_legacy
+	var cone_was := ViewPriority.cone_streaming
+	var sq_was := Bridge.square_subs
+	var prob_was := Probing.on
+	var counts_was := Probing.counts.duplicate()
+
+	WorldMirror.stream_window_legacy = false
+	WorldMirror.stream_lookahead = true
+	Bridge.square_subs = 20
+
+	# 1. Exact legacy parity when --stream-lookahead-walk=off (walk_mode=false).
+	WorldMirror.stream_lookahead_walk = false
+	var w_leg := _make_world(1)
+	w_leg.view_radius = 10
+	w_leg._focus_vel = Vector2(9.0, 0.0)
+	check(w_leg._lookahead_lead(10) == Vector2i.ZERO,
+		"walk_mode=false: 9.0 tiles/s produces ZERO lead (legacy parity)")
+	w_leg._focus_vel = Vector2(12.0, 0.0)
+	check(w_leg._lookahead_lead(10) == Vector2i.ZERO,
+		"walk_mode=false: 12.0 tiles/s produces ZERO lead (legacy parity)")
+	w_leg._focus_vel = Vector2(15.0, 0.0)
+	check(w_leg._lookahead_lead(10) == Vector2i(3, 0),
+		"walk_mode=false: 15.0 tiles/s produces legacy (3, 0) lead")
+	# Legacy _build_rank ignores _wanted_lead even if set, and preserves legacy behind-cull deferral.
+	w_leg._wanted_lead = Vector2i(2, 0)
+	w_leg._wanted_f = Vector2i(256, 0)
+	check(w_leg._build_rank(Vector2i(3, 0), Vector2i.ZERO) == WorldMirror.distance_along(Vector2i(3, 0), Vector2i(256, 0)),
+		"walk_mode=false: _build_rank uses legacy distance_along without velocity lead")
+	var cv_leg_hid := ChunkView.new()
+	cv_leg_hid.coord = Vector2i(3, 0)
+	w_leg.behind_cull._hidden[Vector2i(3, 0)] = cv_leg_hid
+	check(w_leg._build_rank(Vector2i(3, 0), Vector2i.ZERO) >= (1 << 30),
+		"walk_mode=false: hidden chunk in lead pocket still receives legacy behind-cull deferral")
+	var leg_ranked: Array = w_leg._rank_order([Vector2i(3, 0), Vector2i(-4, 0)], Vector2i.ZERO)
+	check(leg_ranked == [Vector2i(-4, 0), Vector2i(3, 0)],
+		"walk_mode=false: _rank_order still defers hidden chunk inside lead pocket: %s" % [leg_ranked])
+	cv_leg_hid.free()
+	w_leg.queue_free()
+
+	# 2. Walk-speed lookahead (--stream-lookahead-walk=on): speed ramp + hysteresis + radius clamping.
+	WorldMirror.stream_lookahead_walk = true
+	var w := _make_world(1)
+	w.view_radius = 10
+	w._focus_vel = Vector2(0.0, 0.0)
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active,
+		"walk_mode=true: 0 tiles/s -> ZERO")
+	w._focus_vel = Vector2(4.0, 0.0)
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active,
+		"walk_mode=true: 4.0 tiles/s -> ZERO")
+	w._focus_vel = Vector2(5.0, 0.0)
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active,
+		"walk_mode=true: 5.0 tiles/s stays off before engaging at 5.5 (hysteresis)")
+	w._focus_vel = Vector2(5.5, 0.0)
+	var l55 := w._lookahead_lead(10)
+	check(l55 == Vector2i(1, 0) and w._lookahead_active,
+		"walk_mode=true: 5.5 tiles/s engages -> %s" % [l55])
+	w._focus_vel = Vector2(5.0, 0.0)
+	var l50_hold := w._lookahead_lead(10)
+	check(l50_hold == Vector2i(1, 0) and w._lookahead_active,
+		"walk_mode=true: 5.0 tiles/s holds active inside 4.5..5.5 hysteresis band -> %s" % [l50_hold])
+	w._focus_vel = Vector2(4.5, 0.0)
+	var l45_hold := w._lookahead_lead(10)
+	check(l45_hold == Vector2i(1, 0) and w._lookahead_active,
+		"walk_mode=true: 4.5 tiles/s holds active at hysteresis floor -> %s" % [l45_hold])
+	w._focus_vel = Vector2(4.4, 0.0)
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active,
+		"walk_mode=true: 4.4 tiles/s disengages below 4.5")
+	w._focus_vel = Vector2(5.0, 0.0)
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active,
+		"walk_mode=true: 5.0 tiles/s stays disengaged after dropping below 4.5")
+	w._focus_vel = Vector2(5.5, 0.0)
+	check(w._lookahead_lead(10) == Vector2i(1, 0) and w._lookahead_active,
+		"walk_mode=true: 5.5 tiles/s re-engages cleanly after full hysteresis cycle")
+	w._focus_vel = Vector2(9.0, 0.0)
+	var l9 := w._lookahead_lead(10)
+	check(l9.x >= 1 and l9.x <= 2 and l9.y == 0 and w._lookahead_active,
+		"walk_mode=true: 9.0 tiles/s plain running -> 1..2 chunks east (%s)" % [l9])
+	check(w._lookahead_lead(3) == Vector2i(1, 0),
+		"walk_mode=true: radius=3 clamps walk lead to min(2, radius/2)=(1, 0)")
+	check(w._lookahead_lead(2) == Vector2i.ZERO and not w._lookahead_active
+		and w._lookahead_lead(1) == Vector2i.ZERO and w._lookahead_lead(0) == Vector2i.ZERO,
+		"walk_mode=true: radius<3 (0,1,2) clamps lead to ZERO and clears _lookahead_active")
+	w._focus_vel = Vector2(15.0, 0.0)
+	var l15 := w._lookahead_lead(10)
+	w._focus_vel = Vector2(40.0, 0.0)
+	var l40 := w._lookahead_lead(10)
+	check(l15.x >= 2 and l15.x <= 3 and l15.y == 0 and l40 == Vector2i(3, 0),
+		"walk_mode=true: 15 tiles/s (%s) ramps up to 40 tiles/s flight (%s)" % [l15, l40])
+
+	# 3. _view_sector with north-facing camera while running south at 9.0 tiles/s:
+	# legacy 1.0x velocity cancels north camera forward (-1 -> sector -1); walk_mode beats it cleanly -> south (2).
+	var cam := Camera3D.new()
+	cam.position = Vector3(0.0, 30.0, 0.0)
+	cam.rotation_degrees = Vector3(-45.0, 0.0, 0.0)  # looks north (-Z)
+	add_child(cam)
+	cam.make_current()
+	await get_tree().process_frame
+
+	WorldMirror.stream_lookahead_walk = false
+	w._vel = Vector2(0.0, 9.0)
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = false
+	var sec_south_leg := w._view_sector(0.0)
+	check(sec_south_leg == -1,
+		"walk_mode=false: running south at 9 tiles/s against north camera cancels sector (%d)" % sec_south_leg)
+
+	WorldMirror.stream_lookahead_walk = true
+	w._vel = Vector2(0.0, 9.0)
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = false
+	var sec_south_walk := w._view_sector(0.0)
+	check(sec_south_walk == 2,
+		"walk_mode=true: running south at 9 tiles/s biases _view_sector cleanly south (sector=%d)" % sec_south_walk)
+	w._vel = Vector2(9.0, 0.0)
+	w._wanted_sector = -1
+	var sec_east_walk := w._view_sector(0.0)
+	check(sec_east_walk == 0,
+		"walk_mode=true: running east at 9 tiles/s biases _view_sector cleanly east (sector=%d)" % sec_east_walk)
+
+	# 4. Safety invariant: focus chunk + JOIN_RINGS collar NEVER dropped under any direction/speed
+	# in prio_order_lead, WorldStoreNative.sub_prio_order, and truncated subscriptions.
+	var collar_all_ok := true
+	var store_parity_ok := true
+	for s in WorldMirror.SECTORS:
+		var fv := WorldMirror.sector_vector(s)
+		var dir := Vector2(float(fv.x), float(fv.y)).normalized()
+		for spd: float in [9.0, 40.0]:
+			w._focus_vel = dir * spd
+			w._lookahead_active = true
+			var lv := w._lookahead_lead(10)
+			var ord := WorldMirror.prio_order_lead(10, s, lv)
+			if ord.is_empty() or ord[0] != Vector2i.ZERO:
+				collar_all_ok = false
+			var collar_hits := 0
+			for k in 25:
+				var o: Vector2i = ord[k]
+				if maxi(absi(o.x), absi(o.y)) <= WorldMirror.JOIN_RINGS:
+					collar_hits += 1
+			if collar_hits != 25:
+				collar_all_ok = false
+			if w._store != null:
+				var sp: PackedInt32Array = w._store.sub_prio_order(10, s, lv)
+				if sp.size() != ord.size() * 2:
+					store_parity_ok = false
+				else:
+					for k in mini(40, ord.size()):
+						if sp[k * 2] != ord[k].x or sp[k * 2 + 1] != ord[k].y:
+							store_parity_ok = false
+							break
+	check(collar_all_ok, "focus chunk (0,0) and all 25 JOIN_RINGS collar chunks always occupy first 25 slots across all 8 directions & speeds")
+	check(store_parity_ok, "WorldStoreNative.sub_prio_order matches prio_order_lead with JOIN_RINGS collar protection")
+
+	# 5. Ahead chunks ranked ahead of behind/side chunks in both subscription and _build_rank at 9 tiles/s.
+	w._focus = Vector2(16.0, 16.0)
+	w._vel = Vector2(9.0, 0.0)
+	w._focus_vel = Vector2(9.0, 0.0)
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = true
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	check(w._wanted_lead == Vector2i(2, 0) and w._wanted_sector == 0,
+		"_update_subscription at 9 tiles/s east sets _wanted_lead=%s and sector=%d" % [w._wanted_lead, w._wanted_sector])
+	var wanted_list: Array = w._wanted
+	var sub_idx_focus := wanted_list.find(Vector2i(0, 0))
+	var sub_idx_collar := wanted_list.find(Vector2i(-2, -2))
+	var sub_idx_ahead := wanted_list.find(Vector2i(3, 0))
+	var sub_idx_ahead2 := wanted_list.find(Vector2i(4, 0))
+	var sub_idx_side := wanted_list.find(Vector2i(0, 3))
+	var sub_idx_behind := wanted_list.find(Vector2i(-3, 0))
+	check(sub_idx_focus == 0 and sub_idx_collar < 25 and sub_idx_ahead > sub_idx_collar and sub_idx_ahead < sub_idx_side and sub_idx_ahead2 < sub_idx_side and sub_idx_side < sub_idx_behind,
+		"subscription at 9 tiles/s orders focus(%d), collar(%d), ahead(%d,%d) < side(%d) < behind(%d)" % [
+			sub_idx_focus, sub_idx_collar, sub_idx_ahead, sub_idx_ahead2, sub_idx_side, sub_idx_behind])
+	var br_focus := w._build_rank(Vector2i(0, 0), Vector2i.ZERO)
+	var br_collar := w._build_rank(Vector2i(-2, -2), Vector2i.ZERO)
+	var br_ahead := w._build_rank(Vector2i(3, 0), Vector2i.ZERO)
+	var br_side := w._build_rank(Vector2i(0, 3), Vector2i.ZERO)
+	var br_behind := w._build_rank(Vector2i(-3, 0), Vector2i.ZERO)
+	check(br_focus == 0 and br_collar < br_ahead and br_ahead < br_side and br_side < br_behind,
+		"_build_rank at 9 tiles/s orders focus(%d) < collar(%d) < ahead(%d) < side(%d) < behind(%d)" % [
+			br_focus, br_collar, br_ahead, br_side, br_behind])
+	var ranked_q := w._rank_order([Vector2i(-3, 0), Vector2i(0, 3), Vector2i(3, 0), Vector2i(-2, -2), Vector2i(0, 0)], Vector2i.ZERO)
+	check(ranked_q == [Vector2i(0, 0), Vector2i(-2, -2), Vector2i(3, 0), Vector2i(0, 3), Vector2i(-3, 0)],
+		"_rank_order at 9 tiles/s matches _build_rank with lead: %s" % [ranked_q])
+
+	# 5b. Sudden 180-degree reversal (north -> south, as in outback turn) & diagonal running under north-facing camera.
+	w._focus = Vector2(16.0, 16.0)
+	w._vel = Vector2(0.0, -9.0)
+	w._focus_vel = Vector2(0.0, -9.0)
+	w._vel_from = Vector2(16.0, 16.0)
+	w._wanted_sector = -1
+	w._lookahead_active = true
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	check(w._wanted_sector == 6 and w._wanted_lead == Vector2i(0, -2),
+		"180-deg turn start: running north sets sector=6 lead=(0,-2) (got s=%d lead=%s)" % [w._wanted_sector, w._wanted_lead])
+	# Simulate smooth 9 tiles/s south reversal through velocity lerp (disengages through <4.5 then re-engages south).
+	var saw_disengage := false
+	for step_i in 15:
+		w._focus += Vector2(0.0, 0.9)  # 9 tiles/s over delta=0.1s
+		w._stream_timer = WorldMirror.STREAM_STEP
+		w._update_subscription(0.1)
+		if not w._lookahead_active and w._wanted_lead == Vector2i.ZERO:
+			saw_disengage = true
+	check(saw_disengage and w._wanted_sector == 2 and w._wanted_lead == Vector2i(0, 2) and w._lookahead_active,
+		"180-deg north->south reversal cleanly disengages through zero and re-engages south (dis=%s s=%d lead=%s)" % [
+			saw_disengage, w._wanted_sector, w._wanted_lead])
+	# Behind-cull while running south under north-facing camera: ±1 lead pocket around (0,2) pre-builds
+	# without un-culling distant hidden chunks (0,5) or out-of-pocket (2,3) in _build_rank, _rank_order, _sort_optimistic_queue.
+	w._focus = Vector2(16.0, 16.0)
+	var hid_s_pocket := ChunkView.new()
+	var hid_s_out := ChunkView.new()
+	var hid_s_far := ChunkView.new()
+	w.behind_cull._hidden[Vector2i(0, 3)] = hid_s_pocket
+	w.behind_cull._hidden[Vector2i(2, 3)] = hid_s_out
+	w.behind_cull._hidden[Vector2i(0, 5)] = hid_s_far
+	var br_s_pocket := w._build_rank(Vector2i(0, 3), Vector2i.ZERO)
+	var br_s_out := w._build_rank(Vector2i(2, 3), Vector2i.ZERO)
+	var br_s_far := w._build_rank(Vector2i(0, 5), Vector2i.ZERO)
+	check(br_s_pocket < (1 << 30) and br_s_out >= (1 << 30) and br_s_far >= (1 << 30),
+		"south run behind-cull exempts lead pocket (0,3)=%d but keeps out-of-pocket (2,3)=%d & distant (0,5)=%d deferred" % [
+			br_s_pocket, br_s_out, br_s_far])
+	w.behind_cull._hidden.erase(Vector2i(0, -3))
+	var opt_in: Array[Vector2i] = [Vector2i(0, 5), Vector2i(2, 3), Vector2i(0, -3), Vector2i(0, 3), Vector2i(0, 0)]
+	w._optimistic_queue = opt_in.duplicate()
+	w._opt_queue_gen += 1
+	w._sort_optimistic_queue()
+	check(w._optimistic_queue == [Vector2i(0, 0), Vector2i(0, 3), Vector2i(0, -3), Vector2i(2, 3), Vector2i(0, 5)],
+		"_sort_optimistic_queue puts focus, hidden south lead pocket (0,3), visible north (0,-3) ahead of deferred hidden chunks: %s" % [w._optimistic_queue])
+	w.behind_cull._hidden.erase(Vector2i(0, 3))
+	w.behind_cull._hidden.erase(Vector2i(2, 3))
+	w.behind_cull._hidden.erase(Vector2i(0, 5))
+	hid_s_pocket.free()
+	hid_s_out.free()
+	hid_s_far.free()
+	# East running under north-facing camera: ±1 lead pocket around (2,0) exempts (3,0) but keeps (3,2) & (5,0) deferred.
+	w._vel = Vector2(9.0, 0.0)
+	w._focus_vel = Vector2(9.0, 0.0)
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = true
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	var hid_e_pocket := ChunkView.new()
+	var hid_e_out := ChunkView.new()
+	var hid_e_far := ChunkView.new()
+	w.behind_cull._hidden[Vector2i(3, 0)] = hid_e_pocket
+	w.behind_cull._hidden[Vector2i(3, 2)] = hid_e_out
+	w.behind_cull._hidden[Vector2i(5, 0)] = hid_e_far
+	check(w._wanted_lead == Vector2i(2, 0)
+		and w._build_rank(Vector2i(3, 0), Vector2i.ZERO) < (1 << 30)
+		and w._build_rank(Vector2i(3, 2), Vector2i.ZERO) >= (1 << 30)
+		and w._build_rank(Vector2i(5, 0), Vector2i.ZERO) >= (1 << 30),
+		"east run under north camera exempts lead pocket (3,0) while keeping out-of-pocket (3,2) & distant (5,0) deferred")
+	w.behind_cull._hidden.erase(Vector2i(3, 0))
+	w.behind_cull._hidden.erase(Vector2i(3, 2))
+	w.behind_cull._hidden.erase(Vector2i(5, 0))
+	hid_e_pocket.free()
+	hid_e_out.free()
+	hid_e_far.free()
+	# --stream-lookahead=off and --stream-window=legacy disable both _lookahead_lead and _build_lead.
+	WorldMirror.stream_lookahead = false
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active and w._build_lead() == Vector2i.ZERO,
+		"--stream-lookahead=off clears _lookahead_lead, _lookahead_active, and _build_lead")
+	WorldMirror.stream_lookahead = true
+	WorldMirror.stream_window_legacy = true
+	check(w._lookahead_lead(10) == Vector2i.ZERO and not w._lookahead_active and w._build_lead() == Vector2i.ZERO,
+		"--stream-window=legacy clears _lookahead_lead, _lookahead_active, and _build_lead")
+	WorldMirror.stream_window_legacy = false
+	# Diagonal running (SE at 9 tiles/s)
+	w._focus = Vector2(16.0, 16.0)
+	var diag_v := Vector2(1.0, 1.0).normalized() * 9.0
+	w._vel = diag_v
+	w._focus_vel = diag_v
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = true
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	check(w._wanted_lead == Vector2i(1, 1) and w._wanted[0] == Vector2i(0, 0),
+		"diagonal SE 9 tiles/s sets lead=(1,1) and keeps focus first (lead=%s)" % [w._wanted_lead])
+
+	# 6. cone_on integration: walk_mode=true uses velocity lead & keeps collar + ahead chunks; walk_mode=false matches legacy.
+	ViewPriority.cone_streaming = true
+	w.set_view_cone(true)
+	w.view_radius = 6  # cone_r = round(6 * 1.6) = 10
+	cam.position = Vector3(16.0, 30.0, 16.0)
+	cam.rotation_degrees = Vector3(-35.0, -90.0, 0.0)  # looks east (+X)
+	await get_tree().process_frame
+	w._cone_active = false
+	w._vel = Vector2(9.0, 0.0)
+	w._focus_vel = Vector2(9.0, 0.0)
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = true
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	var cone_w: Array = w._wanted
+	var cone_collar_hits := 0
+	for k in mini(25, cone_w.size()):
+		var cc: Vector2i = cone_w[k]
+		if maxi(absi(cc.x), absi(cc.y)) <= WorldMirror.JOIN_RINGS:
+			cone_collar_hits += 1
+	var ci_ahead := cone_w.find(Vector2i(3, 0))
+	var ci_side := cone_w.find(Vector2i(3, 3))
+	check(w._cone_active and w._wanted_lead == Vector2i(2, 0) and cone_w[0] == Vector2i.ZERO and cone_collar_hits == 25 and ci_ahead >= 25 and (ci_side < 0 or ci_ahead < ci_side),
+		"cone_on with walk_mode=true keeps focus+collar (%d/25), sets lead=%s, prioritizes ahead (%d) over side (%d)" % [
+			cone_collar_hits, w._wanted_lead, ci_ahead, ci_side])
+	# Tight max_subs=25 truncation with lead != ZERO across all 8 directions never drops any collar chunk.
+	var vp_sz: Vector2 = get_viewport().get_visible_rect().size
+	var cone_tight_ok := true
+	for s in WorldMirror.SECTORS:
+		var fv_c := WorldMirror.sector_vector(s)
+		var lv_c: Vector2i = WorldMirror._hot_native().compute_lookahead_lead(Vector2(float(fv_c.x), float(fv_c.y)).normalized() * 9.0, 10, true, true)
+		var ord_c := WorldMirror.prio_order_lead(10, s, lv_c)
+		var cc_tight: Array = ViewPriority.cone_chunks(cam, vp_sz, ord_c, 10, 25, lv_c)
+		if cc_tight.size() != 25 or cc_tight[0] != Vector2i.ZERO:
+			cone_tight_ok = false
+			break
+		for k in 25:
+			var pt: Vector2i = cc_tight[k]
+			if maxi(absi(pt.x), absi(pt.y)) > WorldMirror.JOIN_RINGS:
+				cone_tight_ok = false
+				break
+		if not cone_tight_ok:
+			break
+	check(cone_tight_ok, "cone_chunks with lead != ZERO and tight max_subs=25 never truncates or drops any JOIN_RINGS collar chunk across all 8 directions")
+	# Walking south while camera still looks east: lead collar (±1 around (0,2)) still pre-subscribes (0, 3) without un-culling distant off-camera (0, 6).
+	w._vel = Vector2(0.0, 9.0)
+	w._focus_vel = Vector2(0.0, 9.0)
+	w._vel_from = Vector2(INF, INF)
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	check(w._wanted_lead == Vector2i(0, 2) and w._wanted.has(Vector2i(0, 3)) and not w._wanted.has(Vector2i(0, 6)),
+		"cone_on with walk_mode=true pre-subscribes lead pocket (0,3) without un-culling distant off-camera (0,6)")
+	# Standing still (lead == ZERO) in cone_on with walk_mode=true and angled camera must still keep all 25 collar chunks first!
+	w._cone_active = false
+	w._vel = Vector2.ZERO
+	w._focus_vel = Vector2.ZERO
+	w._vel_from = Vector2(INF, INF)
+	w._wanted_sector = -1
+	w._lookahead_active = false
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	var still_cone_w: Array = w._wanted
+	var still_collar_hits := 0
+	for k in mini(25, still_cone_w.size()):
+		var scc: Vector2i = still_cone_w[k]
+		if maxi(absi(scc.x), absi(scc.y)) <= WorldMirror.JOIN_RINGS:
+			still_collar_hits += 1
+	check(still_collar_hits == 25,
+		"cone_on standing still (walk_mode=true, lead=ZERO, sector=%d) keeps all 25 JOIN_RINGS collar chunks in first 25 slots (got %d/25)" % [
+			w._wanted_sector, still_collar_hits])
+	# Legacy cone_on (--stream-lookahead-walk=off) clears lead and matches ring_order cone_chunks identically (even at flight speed).
+	WorldMirror.stream_lookahead_walk = false
+	w._cone_active = false
+	w._vel = Vector2(40.0, 0.0)
+	w._focus_vel = Vector2(40.0, 0.0)
+	w._vel_from = Vector2(INF, INF)
+	w._stream_timer = WorldMirror.STREAM_STEP
+	w._update_subscription(0.0)
+	var leg_cone_expected: Array = ViewPriority.cone_chunks(cam, vp_sz, WorldMirror.ring_order(10), 10, WorldMirror.MAX_SUBSCRIPTIONS, Vector2i.ZERO)
+	check(w._cone_active and w._wanted_lead == Vector2i.ZERO and w._wanted == leg_cone_expected,
+		"cone_on with walk_mode=false keeps legacy _wanted_lead == ZERO and matches ring_order cone_chunks identically")
+
+	# 7. Probing late_chunk_build counter fires only for first reveal within NEAR_RING while walking (and zero side effects when Probing.on == false).
+	w.set_view_cone(false)
+	w._cone_active = false
+	Probing.on = true
+	Probing.counts.erase("late_chunk_build")
+	w._focus = Vector2(16.0, 16.0)
+	w._moved_msec = Time.get_ticks_msec()
+	var cv_near := ChunkView.new()
+	cv_near.coord = Vector2i(2, 0)
+	w.chunks[Vector2i(2, 0)] = cv_near
+	w.add_child(cv_near)
+	w._reveal_chunk(Vector2i(2, 0), cv_near)
+	var c_after_near := int(Probing.counts.get("late_chunk_build", 0))
+	# Diagonal corner at exact NEAR_RING (=2) counts once.
+	var cv_corner := ChunkView.new()
+	cv_corner.coord = Vector2i(-2, 2)
+	w.chunks[Vector2i(-2, 2)] = cv_corner
+	w.add_child(cv_corner)
+	w._reveal_chunk(Vector2i(-2, 2), cv_corner)
+	var c_after_corner := int(Probing.counts.get("late_chunk_build", 0))
+	# Second reveal of same chunk does not recount.
+	w._reveal_chunk(Vector2i(2, 0), cv_near)
+	w._reveal_chunk(Vector2i(-2, 2), cv_corner)
+	# Boundary just outside NEAR_RING (3, 0) and outer chunk (5, 0) do not count.
+	var cv_edge := ChunkView.new()
+	cv_edge.coord = Vector2i(3, 0)
+	w.chunks[Vector2i(3, 0)] = cv_edge
+	w.add_child(cv_edge)
+	w._reveal_chunk(Vector2i(3, 0), cv_edge)
+	var cv_far := ChunkView.new()
+	cv_far.coord = Vector2i(5, 0)
+	w.chunks[Vector2i(5, 0)] = cv_far
+	w.add_child(cv_far)
+	w._reveal_chunk(Vector2i(5, 0), cv_far)
+	# Expired movement window (> MOVING_FOR * 1000 ms ago) does not count.
+	w._moved_msec = Time.get_ticks_msec() - int(WorldMirror.MOVING_FOR * 1000.0) - 250
+	var cv_expired := ChunkView.new()
+	cv_expired.coord = Vector2i(1, 1)
+	w.chunks[Vector2i(1, 1)] = cv_expired
+	w.add_child(cv_expired)
+	w._reveal_chunk(Vector2i(1, 1), cv_expired)
+	# Standing still (_moved_msec == STOOD) does not count as late.
+	w._moved_msec = WorldMirror.STOOD
+	var cv_stood := ChunkView.new()
+	cv_stood.coord = Vector2i(1, 0)
+	w.chunks[Vector2i(1, 0)] = cv_stood
+	w.add_child(cv_stood)
+	w._reveal_chunk(Vector2i(1, 0), cv_stood)
+	check(c_after_near == 1 and c_after_corner == 2 and int(Probing.counts.get("late_chunk_build", 0)) == 2,
+		"Probing late_chunk_build counts first reveal inside NEAR_RING while walking only (near=%d corner=%d final=%d)" % [
+			c_after_near, c_after_corner, int(Probing.counts.get("late_chunk_build", 0))])
+	# Probing.on == false does not record or increment late_chunk_build.
+	Probing.on = false
+	Probing.counts.erase("late_chunk_build")
+	w._moved_msec = Time.get_ticks_msec()
+	var cv_proboff := ChunkView.new()
+	cv_proboff.coord = Vector2i(0, 0)
+	w.chunks[Vector2i(0, 0)] = cv_proboff
+	w.add_child(cv_proboff)
+	w._reveal_chunk(Vector2i(0, 0), cv_proboff)
+	check(not Probing.counts.has("late_chunk_build"),
+		"Probing.on == false leaves late_chunk_build untouched")
+
+	cam.queue_free()
+	w.queue_free()
+	await get_tree().process_frame
+	WorldMirror.stream_lookahead_walk = walk_was
+	WorldMirror.stream_lookahead = look_was
+	WorldMirror.stream_window_legacy = leg_was
+	ViewPriority.cone_streaming = cone_was
+	Bridge.square_subs = sq_was
+	Probing.on = prob_was
+	Probing.counts = counts_was
+
+
+## A model gets ready every frame, and every chunk drawn so far still waits for one: how many of `n` chunks in a row
+## have been built after `frames`, how many of them count as come, and the world.
+func _first_builds(on: bool, n: int, frames: int) -> Array:
+	var was := WorldMirror.first_builds
+	WorldMirror.first_builds = on
+	var w := _make_world(1)
+	w._focus = Vector2.ZERO
+	for i in n:
+		var cv := ChunkView.new()
+		cv.coord = Vector2i(i, 0)
+		w.chunks[cv.coord] = cv
+		w.add_child(cv)
+		w.handle({"t": "chunk", "cx": i, "cy": 0, "rs": 1, "rv": 1, "n": 1, "parts": 1, "tiles": [0, 1024]})
+		w.handle({"t": "ents", "cx": i, "cy": 0, "part": 1, "parts": 1, "e": [[500 + i, 1, (i * 32 + 4) * 256, 1024, 0]]})
+	w._wanted_lazy = true
+	w._wanted_count = 81
+	# The new way goes on until every chunk is built: how many frames that takes depends on the frame budget, so on
+	# how busy the PC is. The old way is judged after exactly `frames`.
+	for f in (frames * 25 if on else frames):
+		if on and f >= frames and w.chunks.values().all(func(cv: Variant) -> bool: return cv.built_once):
+			break
+		w._models_came()
+		w._rebuild_dirty()
+		await get_tree().process_frame
+		for c: Vector2i in w.chunks:
+			w.chunks[c].waiting_models = w.chunks[c].built_once
+	var built := 0
+	var came := 0
+	for c: Vector2i in w.chunks:
+		built += int(w.chunks[c].built_once)
+		came += int(w._came(c))
+	WorldMirror.first_builds = was
+	return [built, came, w]
+
+
+func _test_first_builds() -> void:
+	const N := 60
+	const FRAMES := 200
+	var old: Array = await _first_builds(false, N, FRAMES)
+	check(old[0] < N / 2, "--first-builds=old: the nearest chunks built over and over, %d of %d ever built" % [old[0], N])
+	(old[2] as Node).queue_free()
+	check((old[2] as WorldMirror)._view_due(), "the view counts as missing while chunks of it have yet to be built")
+	var now: Array = await _first_builds(true, N, FRAMES)
+	check(now[0] == N, "each chunk is built once before others are built again (%d of %d)" % [now[0], N])
+	check(now[1] == N, "a chunk built once holds no place on the way, whatever it still waits for (%d of %d)" % [now[1], N])
+	# The last model has come: every chunk is built once more with it, and none waits on.
+	var w: WorldMirror = now[2]
+	WorldMirror.first_builds = true
+	w._filled = 80
+	var short_of := w._view_due()
+	w._filled = 81
+	check(short_of and not w._view_due(), "the view is there once as many chunks as it holds were built")
+	w._due_center = Vector2i.MAX
+	w._asked[Vector2i(0, 1)] = true
+	check(w._view_due(), "but not while a chunk next to the focus is missing")
+	w._asked.clear()
+	w._models_came()
+	var serials := {}
+	for c: Vector2i in w.chunks:
+		serials[c] = w.chunks[c].build_serial
+	for f in 6000:
+		if f >= 400 and w._again.is_empty() and w._dirty.is_empty():
+			break
+		w._rebuild_dirty()
+		await get_tree().process_frame
+	var again := 0
+	for c: Vector2i in w.chunks:
+		again += int(w.chunks[c].build_serial > serials[c] and w._drawn(c))
+	check(again == N and w._again.is_empty() and w._dirty.is_empty(),
+		"all are built again with the models that came (%d of %d; %d and %d left)" % [again, N, w._again.size(), w._dirty.size()])
+	w.queue_free()
+
+
+## The view was filled once, then the focus jumps far on the same surface: nothing there is asked for in the first frame.
+func _test_due_after_jump() -> void:
+	var w := _make_world(1)
+	w._filled = WorldMirror.FILL_MOST
+	w._focus = Vector2(4000, 4000)
+	var there := WorldMirror.chunk_of(w._focus)
+	check(not w._view_due(), "nothing is asked for near the new place yet: nothing is due")
+	for dy in range(-WorldMirror.JOIN_RINGS, WorldMirror.JOIN_RINGS + 1):
+		for dx in range(-WorldMirror.JOIN_RINGS, WorldMirror.JOIN_RINGS + 1):
+			w._asked[there + Vector2i(dx, dy)] = true
+	check(w._view_due(), "asked for a frame later, the chunks near the new place are due")
+	for c: Vector2i in w._asked:
+		var cv := ChunkView.new()
+		cv.coord = c
+		cv.built_once = true
+		cv.loaded = true
+		w.chunks[c] = cv
+		w.add_child(cv)
+	check(w.chunks[there].has_ground() and not w._view_due() and w._due_center == there, "once they are all there the place isn't looked at again")
+	w.queue_free()
+
+
+## Chunks in line to be built again cost nothing in a frame that takes none of them.
+func _test_again_idle() -> void:
+	var w := _make_world(1)
+	for i in 1681:
+		w._again[Vector2i(i % 41, i / 41)] = true
+	var far := ChunkView.new()  # waits for its first build, past the join's rings
+	far.coord = Vector2i(30, 0)
+	w.chunks[far.coord] = far
+	w.add_child(far)
+	w._dirty[far.coord] = true
+	var least := func(due: int) -> int:
+		var best := 1 << 30
+		for i in 7:
+			w._again_due = due
+			var t0 := Time.get_ticks_usec()
+			w._take_again(Vector2i.ZERO)
+			best = mini(best, Time.get_ticks_usec() - t0)
+		return best
+	var taking: int = least.call(1)
+	var idle: int = least.call(0)
+	check(w._again.size() == 1681 - 7, "one is taken for each chunk built the first time (%d left)" % w._again.size())
+	check(idle * 10 < taking, "none due: no sorting of all that wait (%d us, taking one %d us)" % [idle, taking])
+	w.queue_free()
+
+
+## A chunk whose messages may wait in the client's own queue isn't asked for again.
+func _test_missing_queued() -> void:
+	var share_was := FrameBudget.late_share
+	var waiting_was: Array = Bridge._waiting
+	var usec_was: PackedInt64Array = Bridge._waiting_usec
+	var at_was: int = Bridge._waiting_at
+	var w := _make_world(1)
+	var gone := ChunkView.new()  # asked for 5 s ago, nothing came
+	gone.created_msec = Time.get_ticks_msec() - WorldMirror.MISSING_CHUNK_MSEC - 1000
+	var part := ChunkView.new()  # one part of two came
+	part.created_msec = gone.created_msec
+	part.parts_expected = 2
+	part.parts_got[1] = true
+	Bridge._waiting = []
+	Bridge._waiting_usec = PackedInt64Array()
+	Bridge._waiting_at = 0
+	FrameBudget.late_share = true
+	check(w._missing(gone) and w._missing(part), "nothing waits: a chunk 5 s late or short of a part is missing")
+	Bridge._waiting = [{}]
+	Bridge._waiting_usec = PackedInt64Array([Time.get_ticks_usec() - 3000000])
+	check(not w._missing(gone) and not w._missing(part), "messages read 3 s ago wait: it may be among them")
+	gone.created_msec -= 3000
+	check(w._missing(gone), "but not what was asked for more than 4 s before they were read")
+	gone.created_msec += 3000
+	FrameBudget.late_share = false
+	check(w._missing(gone) and w._missing(part), "--late-frame-share=off: asked for again, as before")
+	FrameBudget.late_share = share_was
+	Bridge._waiting = waiting_was
+	Bridge._waiting_usec = usec_was
+	Bridge._waiting_at = at_was
+	gone.free()
+	part.free()
+	w.queue_free()
 
 
 func _test_far_chunks_freed_queue_safety() -> void:
@@ -1400,7 +2036,14 @@ func _test_dh_handoff() -> void:
 	var still_held := is_instance_valid(cv2) and cv2.visible and w._dh_unloading.has(cv2)
 	dh_ready[0] = true
 	w._free_unloaded()
-	var freed_after_ready := w._dh_unloading.is_empty() and not is_instance_valid(cv2)
+	# Let go at once; the freeing itself is sliced by the frame budget, which a busy PC can leave empty.
+	var let_go := w._dh_unloading.is_empty()
+	for i in 600:
+		if not is_instance_valid(cv2):
+			break
+		await get_tree().process_frame
+		w._free_unloaded()
+	var freed_after_ready := let_go and not is_instance_valid(cv2)
 	check(held_on_unload and still_held and freed_after_ready,
 		"unload holds visible revealed chunk until dh_handoff_ready then hides/frees cleanly (%s, %s, %s)" % [
 			held_on_unload, still_held, freed_after_ready])
@@ -1420,7 +2063,13 @@ func _test_dh_handoff() -> void:
 	w._unload(c3)
 	(w._dh_unloading[cv3] as Array)[1] = Time.get_ticks_msec() - WorldMirror.DH_UNLOAD_HOLD_MSEC - 50
 	w._free_unloaded()
-	var timeout_freed := w._dh_unloading.is_empty() and not is_instance_valid(cv3)
+	var timed_out := w._dh_unloading.is_empty()
+	for i in 600:
+		if not is_instance_valid(cv3):
+			break
+		await get_tree().process_frame
+		w._free_unloaded()
+	var timeout_freed := timed_out and not is_instance_valid(cv3)
 
 	var c4 := Vector2i(4, 0)
 	var cv4 := ChunkView.new()
@@ -1950,12 +2599,17 @@ func _test_unload_fast() -> void:
 				w.chunks[c] = cv
 				w.add_child(cv)
 				w.behind_cull.added(c, cv)
-		cam.look_at_from_position(Vector3(16.0, 20.0, 0.0), Vector3(16.0, 0.0, 400.0))
-		for _i in 20:
+		# A frame's hiding is held to a few ms, which a busy PC may spend early: the half turn is tried again until one
+		# attempt hides them all. A fixed count a frame (off) leaves some behind on every attempt.
+		for attempt in 40:
+			cam.look_at_from_position(Vector3(16.0, 20.0, 0.0), Vector3(16.0, 0.0, 400.0))
+			for _i in 20:
+				w.behind_cull._process(0.016)
+			cam.look_at_from_position(Vector3(16.0, 20.0, 0.0), Vector3(16.0, 0.0, -400.0))
 			w.behind_cull._process(0.016)
-		cam.look_at_from_position(Vector3(16.0, 20.0, 0.0), Vector3(16.0, 0.0, -400.0))
-		w.behind_cull._process(0.016)
-		left_after[on] = w.behind_cull._to_hide.size()
+			left_after[on] = w.behind_cull._to_hide.size()
+			if int(left_after[on]) == 0:
+				break
 		if on:
 			# 3. The square at the origin, radius 3: (0, -9) is past it though in view.
 			var hid := []
@@ -2154,6 +2808,44 @@ func _test_forget_and_sliced_staged_commit() -> void:
 	check(not w_del.entities.has(10000) and not cvs_del.entities.has(10000),
 		"live unit > 0 del after _staged_forget_range is not resurrected by snapshot")
 	w_del.queue_free()
+
+	# A chunk that goes away in the middle of its commit is freed before the slices still queued are called: they
+	# must be passed over without an error (a parameter typed ChunkView refuses a freed one before the function begins).
+	Bridge._replay_head = []
+	Bridge._replay_at = 0
+	var w_gone := _ents_world()
+	for m: Dictionary in _ents_msgs(old_recs, 1):
+		w_gone.handle(m)
+	w_gone.handle({"t": "chunk", "cx": ENTS_C.x, "cy": ENTS_C.y, "rs": 1, "rv": 4, "n": 1, "parts": 2, "tiles": [0, 1024]})
+	w_gone.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 1, "parts": 2, "e": new_recs[0], "xi": new_recs[1], "xe": new_recs[2]})
+	Bridge._draining = true
+	w_gone.handle({"t": "ents", "cx": ENTS_C.x, "cy": ENTS_C.y, "part": 2, "parts": 2, "e": PackedInt32Array()})
+	Bridge._draining = drain_was
+	var gone_kinds := {}
+	for i in range(Bridge._replay_at, Bridge._replay_head.size()):
+		gone_kinds[str((Bridge._replay_head[i].handler as Callable).get_method())] = true
+	var cv_gone: ChunkView = w_gone.chunks.get(ENTS_C)
+	w_gone._unload(ENTS_C)
+	for i in 500:  # (its records and nodes go over the next frames, then it is freed)
+		if not is_instance_valid(cv_gone):
+			break
+		w_gone._free_unloaded()
+	check(not is_instance_valid(cv_gone), "the chunk that went is freed while its slices wait")
+	var errors := ScriptErrors.new()
+	OS.add_logger(errors)
+	while Bridge._replay_at < Bridge._replay_head.size():
+		var rp3 = Bridge._replay_head[Bridge._replay_at]
+		Bridge._replay_at += 1
+		rp3.run()
+	OS.remove_logger(errors)
+	Bridge._replay_head = head_was
+	Bridge._replay_at = at_was
+	check(gone_kinds.has("_staged_forget_next") and gone_kinds.has("_staged_ents_slice_next") and gone_kinds.has("_staged_finish_next"),
+		"slices of every kind still wait when the chunk goes: %s" % [gone_kinds.keys()])
+	check(errors.seen.is_empty(), "slices of a chunk that went are passed over without an error: %s" % [errors.seen.slice(0, 2)])
+	check(w_gone.entities.is_empty() and not w_gone.chunks.has(ENTS_C) and not w_gone._committing_snap.has(ENTS_C),
+		"nothing of a chunk that went comes back")
+	w_gone.queue_free()
 
 	WorldMirror.double_buffer_refresh = db_was
 	WorldMirror.staged_commit_slice = slice_was

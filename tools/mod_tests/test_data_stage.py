@@ -57,6 +57,10 @@ local raw = {
     ["goo-making"] = { type = "recipe", name = "goo-making", results = { { type = "fluid", name = "goo", amount = 10 } } },
     ["two-things"] = { type = "recipe", name = "two-things", main_product = "box", results = {
       { type = "item", name = "box", amount = 1 }, { type = "item", name = "gizmo", amount = 1 } } },
+    ["tinted-a"] = { type = "recipe", name = "tinted-a", crafting_machine_tint = { primary = { r = 1, g = 0.5, b = 0, a = 1 }, tertiary = { 0, 0, 1 } } },
+    ["tinted-b"] = { type = "recipe", name = "tinted-b", crafting_machine_tint = { primary = { r = 1, g = 0.5, b = 0, a = 1 }, tertiary = { 0, 0, 1 } } },
+    ["tinted-c"] = { type = "recipe", name = "tinted-c", crafting_machine_tint = { quaternary = { 0, 1, 0, 0.5 } } },
+    ["tinted-bad"] = { type = "recipe", name = "tinted-bad", crafting_machine_tint = { primary = { r = "red" } } },
     ["own-icon"] = { type = "recipe", name = "own-icon", icon = "__my-mod__/graphics/icons/own.png", results = {} },
   },
   technology = {
@@ -71,15 +75,67 @@ local raw = {
   ["battery-equipment"] = {
     ["big-battery"] = { type = "battery-equipment", name = "big-battery", icon = "__my-mod__/graphics/equipment/battery.png" },
   },
+  shortcut = {
+    ["my-shortcut"] = { type = "shortcut", name = "my-shortcut", action = "lua", icon = "__my-mod__/graphics/shortcut.png", icon_size = 56 },
+  },
+  resource = {
+    ["my-ore"] = { type = "resource", name = "my-ore", stage_counts = { 1000, 500, 100, 10 } },
+    ["my-oil"] = { type = "resource", name = "my-oil", stage_counts = { 0 } },
+    ["my-bad-ore"] = { type = "resource", name = "my-bad-ore", stage_counts = { "many", "few" } },
+  },
+  module = {
+    ["my-module"] = { type = "module", name = "my-module", stack_size = 50, icon = "__my-mod__/m.png",
+      beacon_tint = { primary = { 1, 0, 0 }, secondary = { 0, 128, 255 } } },
+  },
+  beacon = {
+    ["my-beacon"] = { type = "beacon", name = "my-beacon", collision_box = { { -1, -1 }, { 1, 1 } }, graphics_set = { no_modules_tint = { 1, 0, 0 } } },
+    ["odd-beacon"] = { type = "beacon", name = "odd-beacon", collision_box = { { -1, -1 }, { 1, 1 } } },
+  },
+  ["electric-pole"] = {
+    ["my-pole"] = { type = "electric-pole", name = "my-pole", collision_box = { { -0.5, -0.5 }, { 0.5, 0.5 } },
+      pictures = { filename = "__my-mod__/pole.png", size = 64, direction_count = 1 },
+      connection_points = {
+        { wire = { copper = { 0, -2.5 }, red = { 0.5, -2 }, green = { -0.5, -2 } }, shadow = {} },
+        { wire = { copper = { 0, -2.5 }, red = { x = 0.25, y = -2 } }, shadow = {} } } },
+  },
+  ["rail-signal"] = {
+    ["my-signal"] = { type = "rail-signal", name = "my-signal", collision_box = { { -0.2, -0.2 }, { 0.2, 0.2 } },
+      ground_picture_set = { structure = { filename = "__my-mod__/signal.png", size = 64, direction_count = 16 },
+        circuit_connector = { { points = { wire = { red = { 0.5, 0.5 }, green = { 0.25, 0.5 } } } }, { points = { wire = { red = { 1, 0 }, green = { 1, 1 } } } } } } },
+  },
+  ["power-switch"] = {
+    ["my-switch"] = { type = "power-switch", name = "my-switch", collision_box = { { -1, -1 }, { 1, 1 } }, draw_copper_wires = false,
+      power_on_animation = { filename = "__my-mod__/switch.png", size = 64 },
+      left_wire_connection_point = { wire = { copper = { -1, -0.5 } } }, right_wire_connection_point = { wire = { copper = { 1, -0.5 } } },
+      circuit_wire_connection_point = { wire = { red = { 0.25, 1 }, green = { 0.5, 1 } } } },
+  },
+  ["decider-combinator"] = {
+    ["my-decider"] = { type = "decider-combinator", name = "my-decider", collision_box = { { -0.4, -0.9 }, { 0.4, 0.9 } },
+      sprites = { north = { filename = "__my-mod__/decider.png", size = 64 } },
+      input_connection_points = { { wire = { red = { 0, 1 }, green = { 0.5, 1 } } } },
+      output_connection_points = { { wire = { red = { 0, -1 }, green = { 0.5, -1 } } } },
+      equal_symbol_sprites = { north = { filename = "__my-mod__/signs.png", width = 30, height = 22, scale = 0.5, shift = { 0, -0.25 } },
+        east = { filename = "__my-mod__/signs.png", width = 30, height = 22, scale = 0.5, shift = { 0, -0.5 } } },
+      greater_symbol_sprites = { north = { filename = "__my-mod__/signs.png", width = 30, height = 22, x = 30, scale = 0.5 } },
+      not_equal_symbol_sprites = { north = { filename = "__my-mod__/other.png", width = 30, height = 22, scale = 0.5 } } },
+  },
   container = {
+    ["wired-box"] = { type = "container", name = "wired-box", collision_box = { { -0.4, -0.4 }, { 0.4, 0.4 } },
+      picture = { filename = "__my-mod__/box.png", size = 64 }, draw_circuit_wires = false,
+      circuit_connector = { { points = { wire = { red = { 0.25, 0 }, green = { 0.5, 0.125 } }, shadow = {} } } },
+      circuit_connector_flipped = { { points = { wire = { red = { 0.25, 0 }, green = { 0.5, 0.125 } }, shadow = {} } } } },
     ["box"] = { type = "container", name = "box", icon = "__my-mod__/graphics/icons/box.png" },
     ["box-ruin"] = { type = "container", name = "box-ruin", icon = "__my-mod__/graphics/icons/ruin.png" },
   },
   tile = {
     ["my-floor"] = { type = "tile", name = "my-floor", layer = 70, layer_group = "ground-artificial",
-      collision_mask = { layers = { ground_tile = true } }, map_color = { 100, 50, 25 },
+      collision_mask = { layers = { ground_tile = true } }, map_color = { 100, 50, 25 }, tint = { 255, 51, 0 },
       variants = { material_background = { picture = "__my-mod__/graphics/terrain/floor.png", count = 4, scale = 0.5 } } },
     ["my-grass"] = { type = "tile", name = "my-grass", layer = 20, map_color = { r = 0.2, g = 0.5, b = 0.1 },
+      transitions = {
+        { to_tiles = { "lava" }, spritesheet = "__my-mod__/graphics/terrain/hot.png", layout = { side_y = 1152 } },
+        { to_tiles = { "water", "deepwater" }, spritesheet = "__my-mod__/graphics/terrain/bank.png", layout = { side_y = 1152, side_tile_height = 2 } },
+      },
       collision_mask = { layers = { ground_tile = true } },
       variants = { main = {
         { picture = "__my-mod__/graphics/terrain/grass.png", count = 16, size = 1, line_length = 16, scale = 0.5,
@@ -87,6 +143,7 @@ local raw = {
         { picture = "__my-mod__/graphics/terrain/grass.png", count = 8, size = 2, y = 128, probability = 0.5, scale = 0.5 },
       } } },
     ["my-swamp"] = { type = "tile", name = "my-swamp", layer = 4, layer_group = "water-overlay", effect = "my-swamp-fx",
+      effect_color = { 74, 67, 38 },
       collision_mask = { layers = { water_tile = true, floor = true } }, map_color = { 10, 40, 10 },
       variants = { main = { { picture = "__my-mod__/graphics/terrain/swamp.png", count = 1, size = 1 } } } },
     ["my-void"] = { type = "tile", name = "my-void", layer_group = "zero", map_color = { 0, 0, 0 },
@@ -99,7 +156,7 @@ local raw = {
   },
   ["tile-effect"] = {
     ["my-swamp-fx"] = { type = "tile-effect", name = "my-swamp-fx", shader = "water", water = {
-      shader_variation = "wetland-water", image_textures = { { filename = "__my-mod__/graphics/terrain/swamp-shader.png" } } } },
+      shader_variation = "wetland-water", dark_threshold = { 0.3, 0.3 }, image_textures = { { filename = "__my-mod__/graphics/terrain/swamp-shader.png" } } } },
   },
   sprite = {
     ["my-gui-sprite"] = { type = "sprite", name = "my-gui-sprite", filename = "__my-mod__/graphics/gui/icons.png", width = 32, height = 32, x = 64, y = 0, scale = 0.5 },
@@ -115,6 +172,15 @@ local raw = {
     ["flowers"] = { type = "optimized-decorative", name = "flowers",
       pictures = { { filename = "__my-mod__/graphics/decorative/flower-1.png", size = 32 },
                    { layers = { { filename = "__my-mod__/graphics/decorative/flower-2.png", width = 40, height = 20 } } } } },
+    ["stones"] = { type = "optimized-decorative", name = "stones",
+      pictures = { { filename = "__my-mod__/graphics/decorative/stone-1.png", size = 32, tint = { 0.5, 0.25, 0.125 }, tint_as_overlay = true },
+                   { filename = "__my-mod__/graphics/decorative/stone-2.png", size = 32, tint = { r = 0.5, g = 1, b = 1 } },
+                   { filename = "__my-mod__/graphics/decorative/stone-3.png", size = 32, tint = { 1, 1, 1 }, tint_as_overlay = true } } },
+    ["stains"] = { type = "optimized-decorative", name = "stains", render_layer = "decals",
+      pictures = { { filename = "__my-mod__/graphics/decorative/stain.png", size = 32, tint = { 0.5, 0.25, 0.125 }, tint_as_overlay = true } } },
+    ["boulders"] = { type = "optimized-decorative", name = "boulders",
+      pictures = { layers = { { filenames = { "__my-mod__/b-1.png", "__my-mod__/b-2.png" }, width = 10, height = 20,
+        variation_count = 4, line_length = 1, lines_per_file = 2 } } } },
     ["nothing"] = { type = "optimized-decorative", name = "nothing", pictures = {} },
   },
   ["mod-data"] = {},
@@ -133,7 +199,12 @@ local raw = {
   },
   ["assembling-machine"] = {
     ["my-anim"] = { type = "assembling-machine", name = "my-anim", collision_box = { { -1, -1 }, { 1, 1 } },
-      graphics_set = { animation = { filenames = { "__my-mod__/a-1.png", "__my-mod__/a-2.png" }, lines_per_file = 2,
+      graphics_set = { working_visualisations = {
+          { apply_recipe_tint = "tertiary", animation = { filename = "__my-mod__/smoke.png", size = 32, blend_mode = "additive" } },
+          { apply_recipe_tint = "primary", always_draw = true, north_animation = { filename = "__my-mod__/liquid.png", size = 32 },
+            east_animation = { layers = { { filename = "__my-mod__/liquid-e.png", size = 32 }, { filename = "__my-mod__/liquid.png", size = 32 } } } },
+          { apply_recipe_tint = "primary", light = { intensity = 1 } } },
+        animation = { filenames = { "__my-mod__/a-1.png", "__my-mod__/a-2.png" }, lines_per_file = 2,
         width = 100, height = 100, frame_count = 16, line_length = 4, run_mode = "forward-then-backward" } } },
     ["my-striped"] = { type = "assembling-machine", name = "my-striped", collision_box = { { -1, -1 }, { 1, 1 } },
       graphics_set = { animation = { width = 50, height = 50, frame_count = 16,
@@ -142,12 +213,19 @@ local raw = {
   },
   ["mining-drill"] = {
     ["my-drill"] = { type = "mining-drill", name = "my-drill", collision_box = { { -1, -1 }, { 1, 1 } },
+      circuit_connector = { { points = { wire = { red = { 1, 0 }, green = { 1, 0.5 } } } }, { points = { wire = { red = { 0, 1 }, green = { 0.5, 1 } } } } },
+      circuit_connector_flipped = { { points = { wire = { red = { -1, 0 }, green = { -1, 0.5 } } } }, { points = { wire = { red = { 0, -1 }, green = { 0.5, -1 } } } } },
       graphics_set = { animation = {
         north = { filename = "__my-mod__/graphics/entity/drill-N.png", size = 128, scale = 0.5 },
         east = { filename = "__my-mod__/graphics/entity/drill-E.png", size = 128, scale = 0.5 },
         south = { filename = "__my-mod__/graphics/entity/drill-N.png", size = 128, scale = 0.5 },
         west = { filename = "__my-mod__/graphics/entity/drill-W.png", size = 128, scale = 0.5, tint = { 255, 0, 0 } },
-      } } },
+      },
+      status_colors = { idle = { 1, 0, 0 }, full_output = { 1, 1, 0 }, working = { 0, 1, 0 } },
+      working_visualisations = {
+        { always_draw = true, apply_tint = "status", north_animation = { filename = "__my-mod__/lamp-N.png", size = 32, blend_mode = "additive" },
+          east_animation = { filename = "__my-mod__/lamp-E.png", size = 32 }, south_animation = { filename = "__my-mod__/lamp-N.png", size = 32 } },
+        { always_draw = true, apply_tint = "status", light = { intensity = 0.2, size = 2 }, north_position = { 0.5, -1 }, east_position = { 1, 0 } } } } },
   },
   ["storage-tank"] = {
     ["my-tank"] = { type = "storage-tank", name = "my-tank", collision_box = { { -1, -1 }, { 1, 1 } },
@@ -234,7 +312,7 @@ for p in parts:
     obj = json.loads(p)
     for sec, v in obj.items():
         merged.setdefault(sec, {})
-        if sec == "icons":
+        if sec in ("icons", "looks"):
             for kind, names in v.items():
                 merged[sec].setdefault(kind, {}).update(names)
         else:
@@ -273,6 +351,8 @@ tiles = merged.get("tiles", {})
 floor = tiles.get("my-floor", {})
 check(floor.get("mat") == ["__my-mod__/graphics/terrain/floor.png", 4, 0.5], "material background: %r" % floor)
 check(floor.get("layer") == 70 and floor.get("group") == "ground-artificial" and floor.get("water") == 0, "layer, group")
+check([round(v, 2) for v in floor.get("tint", [])] == [1, 0.2, 0] and "liq" not in floor and "tint" not in tiles.get("my-grass", {}),
+      "a tile's tint 0-1, no water colour on a floor: %r" % floor)
 check(floor.get("map") and abs(floor["map"][0] - 100 / 255) < 1e-3, "map colour 0-1")
 grass = tiles.get("my-grass", {})
 main = grass.get("main") or []
@@ -280,8 +360,11 @@ check(len(main) == 2 and main[0][:6] == ["__my-mod__/graphics/terrain/grass.png"
       and main[0][7] == [0.1, 0.2] and main[0][8] == 0.5 and main[1][2] == 2 and main[1][4] == 128 and main[1][6] == 0.5 and main[1][7] is None,
       "main variants: %r" % main)
 check(grass.get("group") == "ground-natural", "the default layer group")
+check(grass.get("bank") == ["__my-mod__/graphics/terrain/bank.png", 0] and "bank" not in floor, "its edge at water: %r" % grass)
 swamp = tiles.get("my-swamp", {})
 check(swamp.get("water") == 1 and swamp.get("fx") == "__my-mod__/graphics/terrain/swamp-shader.png", "water and its wetland picture: %r" % swamp)
+liq = swamp.get("liq", [])
+check(len(liq) == 5 and abs(liq[0] - 74 / 255) < 1e-3 and liq[3] == 1 and liq[4] == 0.3, "the colour of its water and the effect's dark threshold: %r" % liq)
 check(tiles.get("my-void", {}).get("water") == 0 and tiles.get("my-lava", {}).get("water") == 0,
       "empty space and lava carry water_tile too, but aren't water: %r %r" % (tiles.get("my-void"), tiles.get("my-lava")))
 check("no-pictures" not in tiles, "a tile without pictures is left out")
@@ -291,7 +374,7 @@ check(spr.get("my-layered-sprite") == [["__my-mod__/graphics/gui/back.png", 0, 6
       "a layered sprite, bottom first, position read: %r" % spr.get("my-layered-sprite"))
 decor = merged.get("decor", {})
 peb = decor.get("pebbles", {})
-check(len(peb.get("pics", [])) == 8, "a sheet's variations, at most 8")
+check(len(peb.get("pics", [])) == 8 and len(peb.get("more", [])) == 4, "a sheet's variations: eight in pics, the others in more")
 if peb.get("pics"):
     check(peb["pics"][5] == ["__my-mod__/graphics/decorative/pebbles.png", 64, 32, 64, 32, 0.5, 0, -0.25],
           "variation 6 of a 4-wide sheet: %r" % peb["pics"][5])
@@ -300,6 +383,14 @@ fl = decor.get("flowers", {})
 check(len(fl.get("pics", [])) == 2 and fl["pics"][0][3:5] == [32, 32] and fl["pics"][1][0].endswith("flower-2.png"),
       "a list of pictures, with size and layers: %r" % fl)
 check(fl.get("layer") == "decorative", "the default render layer")
+check(fl.get("more") == [], "more is there without further pictures: %r" % fl)
+st = decor.get("stones", {}).get("pics", [])
+check([p[8:] for p in st] == [[[0.5, 0.25, 0.125, 1, 1]], [[0.5, 1, 1, 1, 0]], []],
+      "a decorative's tint, blended as an overlay or multiplied; none for white: %r" % st)
+check([p[8:] for p in decor.get("stains", {}).get("pics", [])] == [[[0.5, 0.25, 0.125, 1, 0]]], "a decal's tint is multiplied, as the game does")
+check([[p[0], p[2]] for p in decor.get("boulders", {}).get("pics", [])]
+      == [["__my-mod__/b-1.png", 0], ["__my-mod__/b-1.png", 20], ["__my-mod__/b-2.png", 0], ["__my-mod__/b-2.png", 20]],
+      "a decorative's variants over several files: %r" % decor.get("boulders"))
 check("nothing" not in decor, "a decorative without pictures is left out")
 check(any("graphics list:" in str(s) for s in g.logged.values()), "the log says what was made")
 ents = merged.get("ents", {})
@@ -339,6 +430,36 @@ check([l[0].rsplit("/", 1)[-1] for l in mi.get("n", [])] == ["patch.png", "miner
 gu = ents.get("my-gun", {})
 check([l[0].rsplit("/", 1)[-1] for l in gu.get("n", [])] == ["gun-base.png", "gun-head.png"], "a turret's folded head over its base: %r" % gu)
 
+# FORMAT 4: where wires meet an entity (1/64 tile), status lamps, combinators' symbols, `looks`, shortcuts' icons.
+check(icons.get("shortcut", {}).get("my-shortcut") == [["__my-mod__/graphics/shortcut.png", 56, None, None, None]], "a shortcut's icon")
+check(ents.get("my-pole", {}).get("cp") == [[0, -160, 32, -128, -32, -128], [0, -160, 16, -128, None, None]], "a pole's points, a row a picture: %r" % ents.get("my-pole"))
+check(ents.get("wired-box", {}).get("cp") == [[16, 0, 32, 8]], "a chest's connector, no copper: %r" % ents.get("wired-box"))
+check(dr.get("cp") == [[64, 0, 64, 32], [0, 64, 32, 64]] and dr.get("cpf") == [[-64, 0, -64, 32], [0, -64, 32, -64]],
+      "a machine's connector, and a flipped one's: %r" % dr)
+check("cpf" not in ents.get("wired-box", {}), "none where a flipped one has it in the same places: %r" % ents.get("wired-box"))
+check(ents.get("my-signal", {}).get("cp") == [[32, 32, 16, 32], [64, 0, 64, 64]], "a rail signal's points, from its pictures on the ground: %r" % ents.get("my-signal"))
+sw = ents.get("my-switch", {})
+check(sw.get("cp") == [[-64, -32, 16, 64, 32, 64]] and sw.get("cp2") == [[64, -32, 16, 64, 32, 64]], "a power switch's two sides: %r" % sw)
+dc = ents.get("my-decider", {})
+check(dc.get("cp") == [[0, 64, 32, 64]] and dc.get("cp2") == [[0, -64, 32, -64]], "a combinator's input and output: %r" % dc)
+check(dc.get("sy") == [["__my-mod__/signs.png", 0, 0, 30, 22], [30, 0], None, ["__my-mod__/other.png", 0, 0, 30, 22], None, None]
+      and dc.get("sp") == [0.5, 0, -16, 0, -32, 0, -16, 0, -16], "its symbols in the order of `op`, and where: %r" % dc)
+lamp = dr.get("st") or {}
+check([l[0][0].rsplit("/", 1)[-1] for l in (lamp.get("n"), lamp.get("e")) if l] == ["lamp-N.png", "lamp-E.png"] and set(lamp) == {"c", "n", "e", "p"},
+      "the status lamp's pictures, additive too, only those unlike north: %r" % lamp)
+check(lamp.get("p") == [32, -64, 64, 0, 0, 0, 0, 0] and lamp.get("c") == [[1, 0, 0, 1], [1, 0, 0, 1], [1, 1, 0, 1], [1, 0, 0, 1], [1, 0, 0, 1], None,
+                                                                            [0, 1, 0, 1], [0, 1, 0, 1]],
+      "its light's places and colours, Factorio's defaults filled in (idle's, working's, none without power): %r" % lamp)
+check("st" not in ents.get("my-miner", {}) or ents["my-miner"]["st"]["c"][0] == [1, 1, 1, 1], "white without colours")
+lk = merged.get("looks", {})
+check(lk.get("rt") == {"tinted-a": 1, "tinted-b": 1, "tinted-c": 2} and lk.get("tl") == {"1": ["ff8000ff", None, "0000ffff", None], "2": [None, None, None, "00ff0080"]},
+      "recipes' tints, the same ones once, an odd one left out: %r %r" % (lk.get("rt"), lk.get("tl")))
+check(lk.get("vt") == {"my-anim": [["__my-mod__/smoke.png", 3, 0], ["__my-mod__/liquid.png", 1, 1], ["__my-mod__/liquid-e.png", 1, 1]]}, "the pictures that take them, each direction's: %r" % lk.get("vt"))
+check(lk.get("rs") == {"my-ore": [1000, 500, 100, 10]}, "ore stages, none for oil or an odd one: %r" % lk.get("rs"))
+check(lk.get("bt") == {"my-module": ["ff0000ff", "0080ffff", None, None]} and lk.get("bn") == {"my-beacon": "ff0000ff"}, "beacon tints: %r %r" % (lk.get("bt"), lk.get("bn")))
+check(lk.get("nw") == {"my-switch": 1, "wired-box": 2}, "wires not drawn: %r" % lk.get("nw"))
+check(all(set(r) <= {"n", "e", "s", "w", "kn", "ke", "ks", "kw", "cp", "cp2", "cpf", "st", "sy", "sp"} for r in ents.values()), "no other keys")
+
 # The client's validator accepts the parts as `gfx` messages.
 for i, p in enumerate(parts):
     msg = {"t": "gfx", "k": 1, "fp": str(data.fp), "part": i + 1, "parts": n, "d": json.loads(p)}
@@ -353,7 +474,7 @@ names = []
 for i in range(1, len(small) + 1):
     obj = json.loads(small[i])
     for sec, v in obj.items():
-        if sec == "icons":
+        if sec in ("icons", "looks"):
             for kind, d in v.items():
                 names += ["%s/%s/%s" % (sec, kind, k) for k in d]
         else:
@@ -370,8 +491,8 @@ check(str(g2.data.raw["mod-data"]["zenith-graphics"].data.fp) != str(data.fp), "
 # The format is in the fingerprint (no separate version field the client would have to read):
 # FORMAT 1's fingerprints stay as they were, a later format makes clients fetch the list again.
 texts = lua.table_from(["{}", "{\"a\": 1}"])
-check(data.v is None and ex.FORMAT == 3 and ex.fingerprint(texts, 1) == ex.fingerprint(texts)
-      and ex.fingerprint(texts, 2) != ex.fingerprint(texts) and ex.fingerprint(texts, 3) != ex.fingerprint(texts, 2), "the format goes into the fingerprint, not a field")
+check(data.v is None and ex.FORMAT == 4 and ex.fingerprint(texts, 1) == ex.fingerprint(texts)
+      and ex.fingerprint(texts, 2) != ex.fingerprint(texts) and ex.fingerprint(texts, 4) != ex.fingerprint(texts, 3), "the format goes into the fingerprint, not a field")
 
 # A data.raw the extractor can't read only costs the list.
 _, g4 = run("return { item = setmetatable({}, { __pairs = function() error('boom') end }) }")
@@ -391,9 +512,50 @@ _, g5 = run("""return { planet = {
 pl = g5.data.raw["mod-data"]["zenith-planets"] if g5.data.raw["mod-data"] else None
 check(pl is not None and pl.data_type == "zenith-planets" and list(pl.data.lightning.values()) == ["aaa", "fulgora"],
       "zenith-planets lists the planets whose prototype has lightning, sorted: %r" % (list(pl.data.lightning.values()) if pl else None))
+# Each planet's colour table by the time of day, and the game's own: files as "mod/path", "" for the identity; a row
+# that isn't a time and a file is left out, and a planet without a table (or with a broken one) isn't listed.
+_, g5b = run("""return { planet = {
+  mossy = { type = "planet", name = "mossy", surface_render_parameters = { day_night_cycle_color_lookup = {
+    { 0, "__my-planet__/graphics/lut/day.png" }, { 0.45, "__my-planet__/graphics/lut/night.png" }, { "x" }, { 0.8, "identity" } } } },
+  nauvis = { type = "planet", name = "nauvis" },
+  odd = { type = "planet", name = "odd", surface_render_parameters = { day_night_cycle_color_lookup = "nonsense" } },
+}, ["utility-constants"] = { default = { type = "utility-constants", name = "default",
+  daytime_color_lookup = { { 0, "identity" }, { 0.45, "__core__/graphics/color_luts/lut-night.png" } } } } }""")
+pl = g5b.data.raw["mod-data"]["zenith-planets"].data
+rows = lambda t: [list(r.values()) for r in t.values()] if t else None
+check(rows(pl.luts["mossy"]) == [[0, "my-planet/graphics/lut/day.png"], [450, "my-planet/graphics/lut/night.png"], [800, ""]],
+      "a mod's planet keeps its own colour table: %r" % rows(pl.luts["mossy"]))
+check(rows(pl.lut) == [[0, ""], [450, "core/graphics/color_luts/lut-night.png"]] and pl.luts["nauvis"] is None and pl.luts["odd"] is None,
+      "the game's own table is there for planets without one: %r" % rows(pl.lut))
 _, g6 = run("return {}")
 pl = g6.data.raw["mod-data"] and g6.data.raw["mod-data"]["zenith-planets"]
 check(pl is not None and len(list(pl.data.lightning.values())) == 0, "and an empty list without planets")
+
+# The electric energy interfaces whose window opens, and for whom.
+_, g6 = run("""return { ["electric-energy-interface"] = {
+  open = { name = "open", gui_mode = "all" }, admins = { name = "admins", gui_mode = "admins" },
+  none = { name = "none", gui_mode = "none" }, default = { name = "default" },
+} }""")
+gm = g6.data.raw["mod-data"]["zenith-gui-modes"] if g6.data.raw["mod-data"] else None
+check(gm is not None and dict(gm.data.eei.items()) == {"open": "all", "admins": "admins"}, "zenith-gui-modes lists the energy interfaces with a window")
+
+# How fast crafting machines' animations may run (machine_looks.lua); one that can't be read is left out, not the list.
+_, g7 = run("""return {
+  ["assembling-machine"] = {
+    a = { name = "a", perceived_performance = { minimum = 0.125, maximum = 2.5 } },
+    b = { name = "b", perceived_performance = { maximum = 1/0 } },
+    plain = { name = "plain" },
+    still = { name = "still", match_animation_speed_to_activity = false },
+    bad = { name = "bad", perceived_performance = 5 },
+    text = { name = "text", perceived_performance = { minimum = "slow", maximum = 3 } },
+  },
+  furnace = { f = { name = "f", perceived_performance = { minimum = 0.25 } } },
+  lab = { l = { name = "l", perceived_performance = { minimum = 1 } } },
+}""")
+looks = g7.data.raw["mod-data"]["zenith-machine-looks"]
+pp = {k: list(v.values()) for k, v in looks.data.pp.items()} if looks else None
+check(pp == {"a": [0.125, 2.5], "b": [0, 1e9], "f": [0.25, 1e9], "text": [0, 3]}, "zenith-machine-looks lists the limits: %r" % pp)
+check(looks is not None and dict(looks.data.fixed.items()) == {"still": True}, "and the machines drawn at one speed")
 
 # J11: each minable entity's own mining_sound, as the file of its first variation without its number:
 # a Sound with variations, one with a filename, and a bare list (sound_variations); none for those
@@ -570,7 +732,27 @@ return {
       moving_sound = { variations = vars("__space-age__/sound/entity/mech-armor/mech-armor-moves", 10, 0.4) } },
     ["power-armor"] = { type = "armor", name = "power-armor" },
   },
-  unit = { ["small-biter"] = { type = "unit", name = "small-biter", walking_sound = { filename = "__base__/sound/x.ogg" } } },
+  unit = { ["small-biter"] = { type = "unit", name = "small-biter", collision_box = {}, walking_sound = { filename = "__base__/sound/x.ogg" },
+    working_sound = { sound = { variations = vars("__base__/sound/creatures/biter-call", 5, 0.4) }, probability = 1 / 720, max_sounds_per_prototype = 2 },
+    dying_sound = { variations = vars("__base__/sound/creatures/biter-death", 5, 0.5) }, dying_explosion = "small-biter-die" },
+    ["odd-unit"] = { type = "unit", name = "odd-unit", collision_box = {}, warcry = 5, dying_sound = { filename = 3 } } },
+  explosion = { ["small-biter-die"] = { type = "explosion", name = "small-biter-die", created_effect = { type = "direct",
+    action_delivery = { type = "instant", target_effects = { { type = "create-particle" }, { type = "play-sound", sound = { filename = "__base__/sound/particles/small-gore-1.ogg", volume = 0.7 } } } } } } },
+  gate = { gate = { type = "gate", name = "gate", selection_box = {}, opening_sound = { variations = vars("__base__/sound/gate-open", 5, 0.5) },
+    closing_sound = { filename = "__base__/sound/gate-close-1.ogg" } } },
+  ["agricultural-tower"] = { tower = { type = "agricultural-tower", name = "tower", collision_box = {},
+    arm_extending_sound = { sound = { filename = "__x__/arm.ogg" }, stopped_sound = { filename = "__x__/arm-stop.ogg" } } } },
+  ["mining-drill"] = { ["roving-drill"] = { type = "mining-drill", name = "roving-drill", collision_box = {},
+    working_sound = { sound = { filename = "__x__/hum.ogg" }, sound_accents = { { sound = { filename = "__x__/start.ogg" }, play_for_working_visualisation = "head", frame = 8 } } },
+    drilling_sound = { sound = { filename = "__x__/drill.ogg" } }, drilling_sound_animation_start_frame = 2, drilling_sound_animation_end_frame = 5,
+    moving_sound = { sound = { filename = "__x__/move.ogg" }, stopped_sound = { filename = "__x__/move-stop.ogg" } },
+    graphics_set = { shift_animation_waypoint_stop_duration = 12, shift_animation_transition_duration = 8, working_visualisations = { { name = "head", animated_shift = true,
+      animation = { layers = { { filename = "a.png", frame_count = 2, frame_sequence = { 1, 2, 1, 2, 1, 2 }, animation_speed = 0.5 } } } } } } } },
+  car = { ["dune-car"] = { type = "car", name = "dune-car", collision_box = { { -1, -1 }, { 1, 1 } }, deliver_category = "vehicle", impact_speed_to_volume_ratio = 4 } },
+  ["deliver-impact-combination"] = { ["vehicle-tree"] = { type = "deliver-impact-combination", name = "vehicle-tree", deliver_category = "vehicle", impact_category = "tree",
+    trigger_effect_item = { type = "play-sound", sound = { filename = "__base__/sound/car-tree-wood-impact-1.ogg", volume = 0.6 } } } },
+  tree = { ["odd-tree"] = { type = "tree", name = "odd-tree", collision_box = { { -1, -1 }, { 1, 1 } }, impact_category = "tree" } },
+  fire = { ["fire-flame"] = { type = "fire", name = "fire-flame", working_sound = { sound = { filename = "__base__/sound/fire-1.ogg", volume = 0.7 } } } },
   ["night-vision-equipment"] = { ["night-vision-equipment"] = { type = "night-vision-equipment", name = "night-vision-equipment",
     activate_sound = { filename = "__base__/sound/nightvision-on.ogg", volume = 0.5 },
     deactivate_sound = { filename = "__base__/sound/nightvision-off.ogg", volume = 0.5 } } },
@@ -593,6 +775,25 @@ def py(v):
 
 
 lupa_type = lua52.lua_type
+
+# Programmable speakers (speaker_notes.lua): each note's whole file (its number is the note, not a variation) and
+# volume, how far it carries; a mod's note with variations by its first, a cyclic one by its middle, one with neither 0.
+_, gsp = run("""return { ["programmable-speaker"] = {
+  ["programmable-speaker"] = { type = "programmable-speaker", name = "programmable-speaker", audible_distance_modifier = 2, instruments = {
+    { name = "drum-kit", notes = { { name = "kick-1", sound = { filename = "__base__/sound/programmable-speaker/kit-01.ogg" } },
+                                   { name = "kick-2", sound = { filename = "__base__/sound/programmable-speaker/kit-02.ogg", volume = 0.5 } } } },
+    { name = "odd", notes = { { name = "a", sound = { variations = { { filename = "__my-mod__/a-1.ogg", volume = 0.25 }, { filename = "__my-mod__/a-2.ogg" } } } },
+                              { name = "b", cyclic_sound = { begin_sound = "__my-mod__/b-in.ogg", middle_sound = { filename = "__my-mod__/b.ogg" } } },
+                              { name = "c" } } } } },
+  mute = { type = "programmable-speaker", name = "mute" },
+} }""")
+spd = gsp.data.raw["mod-data"] and gsp.data.raw["mod-data"]["zenith-speakers"]
+spl = py(spd.data.sp) if spd is not None else {}
+check(spl.get("programmable-speaker") == {"r": 200, "n": [
+          [["base/sound/programmable-speaker/kit-01.ogg", 100], ["base/sound/programmable-speaker/kit-02.ogg", 50]],
+          [["my-mod/a-1.ogg", 25], ["my-mod/b.ogg", 100], 0]]}
+      and spl.get("mute", {}).get("r") == 100, f"zenith-speakers: every note's file and volume: {spl}")
+
 step = py(sd.data) if sd is not None else {}
 snd = step.get("s", [])
 
@@ -630,6 +831,27 @@ check([sound(i) for i in step.get("u", [])] == [["core/sound/walking/transport-b
       f"steps: the utility sounds, metal (belts) and heat pipes: {step.get('u')}")
 check([sound(i) for i in step.get("nv", [])] == [["base/sound/nightvision-on", 50, 1], ["base/sound/nightvision-off", 50, 1]],
       f"steps: the night vision equipment's activate and deactivate sounds: {step.get('nv')}")
+ev = step.get("events", {})
+biter = ev.get("small-biter", {})
+check(sound(biter.get("ws")) == ["base/sound/creatures/biter-call", 40, 5] and biter.get("wp") == 1389 and biter.get("wm") == 2
+      and sound(biter.get("dy")) == ["base/sound/creatures/biter-death", 50, 5] and sound(biter.get("dx")) == ["base/sound/particles/small-gore", 70, 1],
+      f"steps: a biter's call with its chance and cap, its death and its dying explosion's splash: {biter}")
+check(sound(ev.get("gate", {}).get("op")) == ["base/sound/gate-open", 50, 5] and sound(ev.get("gate", {}).get("cl")) == ["base/sound/gate-close", 100, 1],
+      f"steps: a gate's opening and closing: {ev.get('gate')}")
+check(sound(ev.get("tower", {}).get("ax")) == ["x/arm", 100, 1] and sound(ev.get("tower", {}).get("ay")) == ["x/arm-stop", 100, 1],
+      f"steps: an interruptible sound and what it stops with: {ev.get('tower')}")
+check("odd-unit" not in ev and "small-biter-die" not in ev, f"steps: sounds that can't be read left out, the rest kept: {set(ev)}")
+check([sound(i) for i in step.get("named", {}).get("fire-flame", [])] == [["base/sound/fire", 70, 1], None],
+      f"steps: a fire's sound by its name: {step.get('named')}")
+roving = ev.get("roving-drill", {})
+check([sound(roving.get(k))[0] for k in ("dr", "dm", "dn")] == ["x/drill", "x/move", "x/move-stop"]
+      and [roving.get(k) for k in ("da", "db", "dw", "dl")] == [4, 10, 12, 20]
+      and [r[:3] for r in step.get("accents", {}).get("roving-drill", [])] == [[10, 500, 8]],
+      f"steps: a drill's drilling and moving with their ticks, its accent once a round: {roving} {step.get('accents')}")
+crash = step.get("crash", {})
+check(crash.get("by", {}).get("dune-car") == ["vehicle", 4] and crash.get("of", {}).get("odd-tree") == "tree"
+      and sound(crash.get("s", {}).get("vehicle/tree")) == ["base/sound/car-tree-wood-impact", 60, 1],
+      f"steps: a vehicle's crash into a tree: {crash}")
 check(len({json.dumps(x) for x in snd}) == len(snd), "steps: each sound once")
 
 # One sound listing more files than a part holds keeps those that fit, with a log line.
@@ -688,6 +910,234 @@ for m in msgs2:
     m.update({"k": 1, "r": 1, "t": "steps"})
     for problem in protocol.problems(m):
         check(False, f"steps: protocol: {problem}")
+
+# --- smoke_data.lua: machines' smoke sources and standing effects (`smk`) ----------------------------------------
+SMOKE_RAW = """
+local function gas(w) return { filename = "__base__/graphics/gas-" .. w .. ".png", width = w, height = 188, frame_count = 47, line_length = 16,
+  animation_speed = 0.3, scale = 1.5, shift = { -0.0625, -4 }, tint = { r = 0.06, g = 0.06, b = 0.06, a = 0.2 } } end
+return {
+  ["trivial-smoke"] = {
+    smoke = { type = "trivial-smoke", name = "smoke", duration = 600, fade_away_duration = 600, spread_duration = 600, start_scale = 0.2,
+      color = { r = 0.4, g = 0.4, b = 0.4, a = 0.4 }, animation = { filename = "__base__/graphics/smoke.png", width = 152, height = 120, frame_count = 60, line_length = 5 } },
+    still = { type = "trivial-smoke", name = "still", duration = 60, affected_by_wind = false, movement_slow_down_factor = 0,
+      color = { 128, 128, 128 }, animation = { filename = "__base__/graphics/smoke.png", width = 152, height = 120, frame_count = 60, line_length = 5 } } },
+  furnace = {
+    ["stone-furnace"] = { type = "furnace", name = "stone-furnace", collision_box = { { -1, -1 }, { 1, 1 } }, energy_source = { type = "burner",
+      smoke = { { name = "smoke", deviation = { 0.1, 0.1 }, frequency = 5, position = { 0.5, -0.8 }, starting_vertical_speed = 0.08 } } } },
+    ["odd-furnace"] = { type = "furnace", name = "odd-furnace", collision_box = {}, energy_source = { type = "burner", smoke = { 7, { name = "none", frequency = 3 } } } } },
+  boiler = { boiler = { type = "boiler", name = "boiler", collision_box = {}, energy_source = { type = "burner", smoke = { { name = "still", frequency = 15,
+      north_position = { -1, -1.5 }, east_position = { 0.6, -2 }, south_position = { 1, -1 }, west_position = { -0.6, -0.25 } } } } } },
+  generator = { ["steam-engine"] = { type = "generator", name = "steam-engine", collision_box = {}, energy_source = { type = "electric" },
+      smoke = { { name = "smoke", north_position = { 0.9, 0 }, east_position = { -2, -2 }, frequency = 10 / 32, starting_vertical_speed = 0.08 } } } },
+  car = { car = { type = "car", name = "car", collision_box = {}, energy_source = { type = "burner", smoke = { { name = "smoke", frequency = 200 } } } } },
+  ["assembling-machine"] = { ["chemical-plant"] = { type = "assembling-machine", name = "chemical-plant", collision_box = {}, energy_source = { type = "electric" },
+      graphics_set = { working_visualisations = { { animation = { filename = "__base__/graphics/chemical-plant-smoke-outer.png" } } } } },
+    lathe = { type = "assembling-machine", name = "lathe", collision_box = {}, energy_source = { type = "electric" } } },
+  ["furnace-mod"] = { ["flare-stack"] = { type = "furnace", name = "flare-stack", collision_box = {}, energy_source = { type = "electric" },
+      graphics_set = { working_visualisations = {
+        { animation = { layers = {
+          { filename = "__Flare Stack__/graphics/fire.png", frame_count = 29, width = 48, height = 105, shift = { 0, -4.3 }, scale = 0.5, draw_as_glow = true },
+          { filename = "__Flare Stack__/graphics/glow-top.png", repeat_count = 29, width = 320, height = 320, draw_as_light = true } } } },
+        { animation = { layers = { { filename = "__Flare Stack__/graphics/smoke.png", frame_count = 29, width = 48, height = 105 } } } },
+        { always_draw = true, animation = { filename = "__Flare Stack__/graphics/smoke.png", frame_count = 29, width = 48, height = 105 } },
+        { apply_recipe_tint = "primary", animation = { filename = "__Flare Stack__/graphics/smoke.png", frame_count = 29, width = 48, height = 105 } },
+        { animation = { filename = "__Flare Stack__/graphics/gears.png", frame_count = 29, width = 48, height = 105 } },
+        { animation = { filename = "__base__/graphics/smoke.png", frame_count = 29, width = 48, height = 105 } },
+        { animation = { filename = "__recycler__/graphics/smoke.png", frame_count = 29, width = 48, height = 105 } },
+        { animation = { filename = "__Flare Stack__/graphics/smoke-still.png", width = 48, height = 105 } } } } } },
+  resource = { ["crude-oil"] = { type = "resource", name = "crude-oil", collision_box = {}, draw_stateless_visualisation_under_building = false,
+      stateless_visualisation = { { count = 1, render_layer = "decorative", animation = { filename = "__base__/graphics/pool.png", width = 62, height = 46, frame_count = 32, line_length = 8, scale = 0.5 } },
+        { count = 1, render_layer = "smoke", animation = gas(90) } } } },
+  ["simple-entity"] = { chimney = { type = "simple-entity", name = "chimney", collision_box = {}, stateless_visualisation_variations = {
+      { { count = 1, render_layer = "smoke", offset_x = 0.3, offset_y = -3.5, animation = gas(90) } }, {} } },
+    ruin = { type = "simple-entity", name = "ruin", collision_box = {}, stateless_visualisation = { period = 0, animation = { sheet = { filename = "__base__/graphics/ruin.png", width = 90, height = 90 } } } },
+    odd = { type = "simple-entity", name = "odd", collision_box = {}, stateless_visualisation = { animation = 5, positions = "x" } } },
+  ["burner-generator"] = { ["burner-generator"] = { type = "burner-generator", name = "burner-generator", collision_box = {}, energy_source = { type = "electric" },
+      burner = { type = "burner", smoke = { { name = "smoke", north_position = { 0.9, 0 }, east_position = { -2, -2 }, frequency = 9 } } } } },
+  ["optimized-decorative"] = { iceberg = { type = "optimized-decorative", name = "iceberg", stateless_visualisation = {
+      animation = { { filename = "__base__/graphics/iceberg.png", width = 740, height = 460, frame_count = 31, line_length = 8, animation_speed = 0.1 } } } },
+    ["lava-fire"] = { type = "optimized-decorative", name = "lava-fire", stateless_visualisation = {
+      min_count = 1, max_count = 2, offset_x = { -0.05, 0.05 }, scale = { 0.6, 1 }, positions = { { 0.5, -1 }, { 0, -2 } },
+      animation = { { filename = "__base__/graphics/flame.png", width = 84, height = 94, frame_count = 90, line_length = 10, animation_speed = 0.2, draw_as_glow = true } },
+      nested_visualisations = { { count = 10, period = 120, particle_tick_offset = 4, probability = 0.5, begin_scale = 0.5, end_scale = 1.5, speed_z = 8 / 240,
+        movement_slowdown_factor_z = 0.985, affected_by_wind = true, fade_in_progress_duration = 0.1, fade_out_progress_duration = 0.3, animation = gas(253) } } } } },
+}
+"""
+_, g_sm = run(SMOKE_RAW)
+smd = g_sm.data.raw["mod-data"] and g_sm.data.raw["mod-data"]["zenith-smoke"]
+sm = py(smd.data) if smd is not None else {}
+check(sm != {}, "smoke: zenith-smoke is a mod-data prototype")
+sm_e = sm.get("entity", {})
+check(sorted(sm_e) == ["boiler", "burner-generator", "steam-engine", "stone-furnace"], f"smoke: burners and generators with a source, no vehicle, no odd shape: {sorted(sm_e)}")
+check(sm_e.get("stone-furnace", [[0]])[0][1:] == [5000, 500, -800, 800, 500, -500, 800, -800, -500, 100, 100, 0, 8000, 0, 965],
+      f"smoke: `position` turned with the machine: {sm_e.get('stone-furnace')}")
+check(sm_e.get("boiler", [[0]])[0][1:10] == [15000, -1000, -1500, 600, -2000, 1000, -1000, -600, -250], f"smoke: a place of its own a direction: {sm_e.get('boiler')}")
+check(sm_e.get("steam-engine", [[0]])[0][1:10] == [313, 900, 0, -2000, -2000, 900, 0, -2000, -2000], f"smoke: a generator the same both ways along: {sm_e.get('steam-engine')}")
+check(sm_e.get("burner-generator", [[0]])[0][2:10] == [900, 0, -2000, -2000, 900, 0, -2000, -2000], f"smoke: a burner generator too: {sm_e.get('burner-generator')}")
+check(sorted(sm.get("decor", {})) == ["lava-fire"] and not any("iceberg" in r[0] for r in sm.get("an", [])),
+      f"smoke: a decorative that is nothing but its picture is left out: {sorted(sm.get('decor', {}))}")
+sm_smokes = {tuple(r[:12]) for r in sm.get("sm", [])}
+check(sm_smokes == {(600, 0, 600, 600, 200, 1000, 400, 400, 400, 400, 1, 995), (60, 0, 0, 0, 1000, 1000, 502, 502, 502, 1000, 0, 0)},
+      f"smoke: life, fades, scales, colour (0 to 255 too), wind and slowing: {sm_smokes}")
+sm_work = sm.get("working", {})
+sm_flare = [sm["vs"][i - 1] for i in sm_work.get("flare-stack", [])]
+sm_files = [[sm["an"][i - 1][0] for i in v["a"][0]] for v in sm_flare]
+check(sorted(sm_work) == ["flare-stack"] and sm_files == [["Flare Stack/graphics/fire.png"], ["Flare Stack/graphics/smoke.png"]],
+      f"smoke: a mod machine's fire and smoke while it works, no light layer, no still or tinted or own-game picture: {sm_work} {sm_files}")
+check(sm.get("picture") == {"chemical-plant": 1, "flare-stack": 1}, f"smoke: a machine whose smoke is a picture of its own: {sm.get('picture')}")
+sm_an, sm_vs = sm.get("an", []), sm.get("vs", [])
+check(sorted(sm.get("standing", {})) == ["chimney", "crude-oil"], f"smoke: standing effects that move, no still ruin, no odd one: {sorted(sm.get('standing', {}))}")
+oil = sm["standing"]["crude-oil"]
+check(oil[1] == 1 and len(oil[0][0]) == 2 and sm_vs[oil[0][0][0] - 1].get("g") == 1 and "g" not in sm_vs[oil[0][0][1] - 1]
+      and sm_an[sm_vs[oil[0][0][1] - 1]["a"][0][0] - 1] == ["base/graphics/gas-90.png", 90, 188, 47, 16, 300, 1500, -62, -4000, 60, 60, 60, 200, 0, 0, 0],
+      f"smoke: oil's pool lies on the ground, its gas stands, none under a building: {oil}, {sm_an}")
+chim = sm["standing"]["chimney"]
+check(len(chim[0]) == 2 and not chim[0][1] and sm_vs[chim[0][0][0] - 1]["o"] == [300, 300, -3500, -3500, 0, 0], f"smoke: a chimney by variation: {chim}")
+fire = sm_vs[sm["decor"]["lava-fire"][0][0] - 1]
+check(fire["n"] == [1, 2] and fire["ps"] == [500, -1000, 0, -2000] and sm_an[fire["a"][0][0] - 1][13] == 1 and fire["u"][0]["n"] == [10, 10]
+      and fire["u"][0]["p"] == 120 and fire["u"][0]["pr"] == 500 and fire["u"][0]["v"] == [0, 0, 0, 0, 3333, 3333] and fire["u"][0]["d"][2] == 985
+      and fire["u"][0]["w"] == 1, f"smoke: a decorative's flames with their own smoke: {fire}")
+sm_rt = lua52.LuaRuntime(unpack_returned_tuples=True)
+sm_rt.globals().package.path = str(MOD / "?.lua") + ";" + sm_rt.globals().package.path
+sm_mod = sm_rt.execute('return require("scripts.smoke_data")')
+sm_rt.globals().prototypes = sm_rt.table_from({"mod_data": {"zenith-smoke": {"get": lambda key: sm_rt.table_from(sm.get(key, {}), recursive=True)}}}, recursive=True)
+sm_reg = sm_rt.eval("{ entity_id = function() return 7 end, decorative_id = function() return 3 end }")
+for m in [py(m) for m in sm_mod.messages(sm_reg).values()]:
+    m.update({"k": 1, "r": 1})
+    check(len(json.dumps(m, separators=(",", ":"))) < 4096, "smk: a part under the smallest byte budget")
+    for problem in protocol.problems(m):
+        check(False, f"smk: protocol: {problem}")
+
+# --- flashes.lua: every camera effect (the fullscreen flash) gets a `script` effect that says where it goes off -----------
+flash_rt = lua52.LuaRuntime(unpack_returned_tuples=True)
+flash_rt.globals().package.path = str(MOD / "?.lua") + ";" + flash_rt.globals().package.path
+flash_raw = flash_rt.execute(r"""
+local shared = { { type = "damage" }, { type = "camera-effect", strength = 0.75, duration = 20, max_distance = 70 } }
+return {
+  projectile = {
+    bomb = { action = { type = "direct", action_delivery = { type = "instant", target_effects = { { type = "create-entity", entity_name = "x" },
+      { type = "camera-effect", strength = 6, duration = 60, ease_in_duration = 5, ease_out_duration = 60, delay = 0,
+        full_strength_max_distance = 200, max_distance = 800 } } } } },
+    one = { action = { type = "direct", action_delivery = { target_effects = shared } } },
+    two = { action = { { type = "direct", action_delivery = { target_effects = shared } } } },
+    bullet = { action = { type = "direct", action_delivery = { target_effects = { { type = "damage" } } } } },
+  },
+  lightning = { lightning = { created_effect = { type = "direct", action_delivery = { target_effects = { type = "camera-effect", strength = 1, duration = 9 } } } } },
+}
+""")
+flash_mark = flash_rt.eval('require("scripts.flashes").mark')
+check(flash_mark(flash_raw) == 3, "flashes: three marked, a list two prototypes share once")
+flash_of = lambda t: [e["effect_id"] if e["type"] == "script" else e["type"] for e in t.values()]
+check(flash_of(flash_raw.projectile.bomb.action.action_delivery.target_effects)[0] == "zenith-flash/6000/60/5/60/0/200/800",
+      "flashes: a bomb's numbers in its mark")
+check(flash_of(flash_raw.projectile.two.action[1].action_delivery.target_effects) == ["zenith-flash/750/20/0/0/0/0/70", "damage", "camera-effect"],
+      "flashes: what isn't given is 0")
+check(flash_of(flash_raw.lightning.lightning.created_effect.action_delivery.target_effects) == ["zenith-flash/1000/9/0/0/0/0/0", "camera-effect"],
+      "flashes: a single effect becomes a list of two")
+check(len(flash_of(flash_raw.projectile.bullet.action.action_delivery.target_effects)) == 1 and flash_mark(flash_raw) == 0,
+      "flashes: a bullet is left alone, and a second walk marks nothing again")
+
+# --- blasts.lua: every trigger that changes the ground gets a `script` effect before it, any mod's too ---------
+BLAST_RAW = r"""
+local shared = { { type = "destroy-decoratives", radius = 3 } }
+return {
+  projectile = {
+    grenade = { type = "projectile", name = "grenade", action = { { type = "direct", action_delivery = { type = "instant", target_effects = {
+      { type = "create-entity", entity_name = "x" }, { type = "destroy-decoratives", radius = 2.25 } } } } } },
+    atomic = { type = "projectile", name = "atomic", action = { type = "direct", action_delivery = { type = "instant", target_effects = {
+      { type = "destroy-cliffs", radius = 9 }, { type = "destroy-decoratives", radius = 14 },
+      { type = "create-decorative", spawn_max_radius = 15 } } } } },
+    bullet = { type = "projectile", name = "bullet", action = { type = "direct", action_delivery = { type = "instant", target_effects = {
+      { type = "damage" } } } } },
+    one = { type = "projectile", name = "one", action = { type = "direct", action_delivery = { type = "instant", target_effects = shared } } },
+    two = { type = "projectile", name = "two", action = { type = "direct", action_delivery = { type = "instant", target_effects = shared } } },
+  },
+  explosion = { burnt = { type = "explosion", name = "burnt", created_effect = { type = "direct", action_delivery = { type = "instant",
+    target_effects = { type = "set-tile", tile_name = "nuclear-ground", radius = 12 } } } } },
+  ["segmented-unit"] = { worm = { type = "segmented-unit", name = "worm", update_effects = {
+    { distance_cooldown = 1, effect = { type = "destroy-cliffs", radius = 4 } } } } },
+  plant = { gleba = { type = "plant", name = "gleba", created_effect = { type = "direct", action_delivery = { type = "instant",
+    source_effects = { { type = "create-decorative", spawn_max_radius = 3 } } } } } },
+  capsule = { ["cliff-explosives"] = { type = "capsule", name = "cliff-explosives", capsule_action = { type = "destroy-cliffs", radius = 1.5,
+    attack_parameters = { type = "projectile" } } } },
+}
+"""
+blast_rt = lua52.LuaRuntime(unpack_returned_tuples=True)
+blast_rt.globals().package.path = str(MOD / "?.lua") + ";" + blast_rt.globals().package.path
+blast_raw = blast_rt.execute(BLAST_RAW)
+blast_n = blast_rt.eval('require("scripts.blasts").mark')(blast_raw)
+
+
+def effects_of(t):
+    return [(e["type"], e["effect_id"]) if e["type"] == "script" else e["type"] for e in t.values()]
+
+
+proj = blast_raw.projectile
+check(blast_n == 5, f"blasts: five lists marked, one of them shared by two prototypes: {blast_n}")
+check(effects_of(proj.grenade.action[1].action_delivery.target_effects) == [("script", "zenith-blast/d/-/225"), "create-entity", "destroy-decoratives"],
+      "blasts: a grenade says where it goes off before it clears the grass")
+check(effects_of(proj.atomic.action.action_delivery.target_effects)[0] == ("script", "zenith-blast/cd/-/1500"),
+      "blasts: one mark for a bomb's cliffs and plants, as far as the furthest of them")
+check(effects_of(proj.bullet.action.action_delivery.target_effects) == ["damage"], "blasts: a bullet is left alone")
+check(effects_of(proj.two.action.action_delivery.target_effects) == [("script", "zenith-blast/d/-/300"), "destroy-decoratives"],
+      "blasts: a list two prototypes share is marked once")
+check(effects_of(blast_raw.explosion.burnt.created_effect.action_delivery.target_effects) == [("script", "zenith-blast/t/-/1200"), "set-tile"],
+      "blasts: a single effect becomes a list of two")
+check(effects_of(blast_raw["segmented-unit"].worm.update_effects[1].effect) == [("script", "zenith-blast/c/-/400"), "destroy-cliffs"],
+      "blasts: a demolisher's way through cliffs too")
+check(effects_of(blast_raw.plant.gleba.created_effect.action_delivery.source_effects) == ["create-decorative"],
+      "blasts: plants that only make decoratives aren't marked (thousands as a map is generated)")
+check(blast_raw.capsule["cliff-explosives"].capsule_action["type"] == "destroy-cliffs", "blasts: the capsule's own action stays as it is")
+
+# Every field that takes effects (prototype-api.json: each property of type TriggerEffect), with one effect or a list.
+# Factorio's own data has the four in target_effects, source_effects and update_effects' `effect` (2.1's base and space-age).
+EFFECT_FIELDS = """alarm_trigger clamps_off_trigger clamps_on_trigger close_door_trigger_effect crash_trigger damaged_trigger_effect
+doors_trigger drive_over_elevated_tie_trigger drive_over_tie_trigger dying_trigger_effect effect ended_in_water_trigger_effect
+ended_on_ground_trigger_effect flying_trigger leg_hit_the_ground_trigger leg_hit_the_ground_when_attacking_trigger
+open_door_trigger_effect placed_effect raise_rocket_trigger range_effects regular_trigger_effect source_effects stop_trigger
+target_effects trigger_effect trigger_effect_item""".split()
+# ... and every one that holds a Trigger, whose deliveries hold the effects.
+TRIGGER_FIELDS = """action attractor_hit_effect created_effect default_destroyed_dropped_item_trigger destroy_action destroyed_by_dropping_trigger
+explosion_effect final_action impact_trigger initial_action meltdown_action mining_trigger non_colliding_fail_result on_damage_tick_effect
+on_fuel_added_action player_effects spawn_blocked_trigger strike_effect tool_attack_result trigger""".split()
+mark_of = blast_rt.eval('require("scripts.blasts").mark')
+for kind, letter in (("set-tile", "t"), ("damage-tile", "t"), ("destroy-cliffs", "c"), ("destroy-decoratives", "d")):
+    effect = f'{{ type = "{kind}", radius = 4 }}'
+    for shape, body in (("alone", effect), ("in a list", f'{{ {{ type = "damage" }}, {effect} }}')):
+        for field in EFFECT_FIELDS:
+            raw = blast_rt.execute(f'return {{ thing = {{ one = {{ type = "thing", name = "one", {field} = {body} }} }} }}')
+            got = effects_of(raw.thing.one[field]) if mark_of(raw) == 1 else []
+            side = "s" if field == "source_effects" else "-"
+            check(got[:1] == [("script", f"zenith-blast/{letter}/{side}/400")] and kind in got, f"blasts: {kind} {shape} in {field}: {got}")
+        for field in TRIGGER_FIELDS:
+            for deep in (f'{{ type = "direct", action_delivery = {{ type = "instant", target_effects = {body} }} }}',
+                         f'{{ {{ type = "area", action_delivery = {{ {{ type = "instant", target_effects = {{ {{ type = "nested-result", action = '
+                         f'{{ type = "direct", action_delivery = {{ type = "delayed", source_effects = {body} }} }} }} }} }} }} }} }}'):
+                raw = blast_rt.execute(f'return {{ thing = {{ one = {{ type = "thing", name = "one", {field} = {deep} }} }} }}')
+                check(mark_of(raw) == 1, f"blasts: {kind} {shape} somewhere in {field}")
+# damage-tile without its radius (optional: it hits one tile), and what other mods keep in mod-data for themselves.
+raw = blast_rt.execute('return { projectile = { p = { target_effects = { { type = "damage-tile", damage = { amount = 1, type = "fire" } } } } }, '
+                       '["mod-data"] = { m = { data = { target_effects = { { type = "set-tile", radius = 3 } } } } } }')
+check(mark_of(raw) == 1 and effects_of(raw.projectile.p.target_effects) == [("script", "zenith-blast/t/-/50"), "damage-tile"]
+      and effects_of(raw["mod-data"].m.data.target_effects) == ["set-tile"], "blasts: damage-tile without a radius is marked, mod-data isn't")
+# The startup setting off: data-final-fixes.lua leaves the prototypes alone.
+for value, want in (("true", True), ("false", False)):
+    lua2, g2 = run('return { projectile = { g = { type = "projectile", name = "g", target_effects = { { type = "set-tile", radius = 3 } } } }, item = {}, recipe = {} }',
+                   f'settings = {{ startup = {{ ["f3d-blast-marks"] = {{ value = {value} }} }} }}')[:2]
+    first = lua2.eval('data.raw.projectile.g.target_effects[1].type')
+    check((first == "script") == want, f"blasts: f3d-blast-marks {value}: the first effect is {first}")
+    lua2, g2 = run('return { projectile = { b = { type = "projectile", name = "b", target_effects = { { type = "camera-effect", strength = 6, duration = 60 } } } }, '
+                   'item = {}, recipe = {} }', f'settings = {{ startup = {{ ["f3d-blast-marks"] = {{ value = {value} }} }} }}')[:2]
+    first = lua2.eval('data.raw.projectile.b.target_effects[1].type')
+    check((first == "script") == want, f"flashes: f3d-blast-marks {value}: the first effect is {first}")
+# Tables that point back at themselves, and one already marked (another mod ran our walk's result through its own copy).
+raw = blast_rt.execute('local p = { type = "projectile", name = "loop", target_effects = { { type = "set-tile", radius = 2 } } } p.self = p p.target_effects.up = p '
+                       'return { projectile = { loop = p } }')
+check(mark_of(raw) == 1 and mark_of(raw) == 0, "blasts: a table that holds itself is walked once, a marked one is left alone")
+# A reactor's meltdown only makes the bomb, whose own trigger is the one marked.
+raw = blast_rt.execute('return { reactor = { r = { meltdown_action = { type = "direct", action_delivery = { type = "instant", target_effects = { '
+                       '{ type = "create-entity", entity_name = "atomic-rocket" } } } } } } }')
+check(mark_of(raw) == 0, "blasts: a trigger that makes the bomb isn't one that changes the ground")
 
 print("DATA STAGE FAILS: %d" % len(failures))
 sys.exit(1 if failures else 0)

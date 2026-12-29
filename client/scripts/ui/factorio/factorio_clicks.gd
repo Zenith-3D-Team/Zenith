@@ -12,6 +12,7 @@
 ## answers every frame while clicks wait (poll): unread, they would fill the helper's output pipe
 ## after a hundred clicks or so and block it.
 
+const Programs := preload("res://scripts/menu/programs.gd")
 const HELPER := """
 Add-Type @'
 using System; using System.Runtime.InteropServices;
@@ -144,5 +145,5 @@ static func poll() -> PackedStringArray:
 static func stop() -> void:
 	waiting = 0
 	if not _pipe.is_empty():
-		OS.kill(int(_pipe.get("pid", -1)))
+		Programs.stop(int(_pipe.get("pid", -1)))
 		_pipe = {}

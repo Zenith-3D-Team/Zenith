@@ -115,6 +115,22 @@ func _ready() -> void:
 	b.receive(_bytes({"t": "sky", "d": 1, "n": 0, "k": 9}))
 	b.receive(_bytes({"t": "add", "r": 3, "e": [1, 2, 0, 0, 0]}))
 	check(seen[0] == before + 2 and b.server_tick == 9, "messages still arrive in order")
+	# The save's names: pins, building models and look-only turns under `wid`, which a bridge update keeps; the copies
+	# of chunks under `sid`, which it changes. A bridge from before `wid`: both under `sid`.
+	var names: Array = []
+	for w: Dictionary in [{"sid": "7-100"}, {"sid": "7-900", "wid": "7-100"}, {}]:
+		var welcome := {"t": "welcome", "r": 1, "v": 1}
+		welcome.merge(w)
+		b.receive(_bytes(welcome))
+		names.append([b.save_id, b.cache_id])
+		b.save_id = "stale"
+		b.cache_id = "stale"
+		b._handle(welcome)
+		names.append([b.save_id, b.cache_id])
+	check(names == [["7-100", "7-100"], ["7-100", "7-100"], ["7-100", "7-900"], ["7-100", "7-900"], ["", ""], ["", ""]],
+		"a bridge update keeps the save's name and changes the cache's: %s" % [names])
+	b.receive(_bytes({"t": "ready", "r": 2}))
+	b.receive(_bytes({"t": "add", "r": 3, "e": [1, 2, 0, 0, 0]}))
 	before = seen[0]
 	b._expected_r = 12  # the fixture's reliable messages start at r 12 (a gap before them is held until filled)
 	b.receive(frames)

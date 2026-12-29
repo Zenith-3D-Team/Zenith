@@ -6,6 +6,7 @@
 -- is left out.
 
 local entity_ui = require("scripts.entity_ui")
+local products = require("scripts.products")
 
 local M = {}
 
@@ -25,6 +26,10 @@ local function inner_proto(e)
   return e.type == "entity-ghost" and e.ghost_prototype or e.prototype
 end
 
+local function inner_name(e)
+  return e.type == "entity-ghost" and e.ghost_name or e.name
+end
+
 local function thousandths(v)
   return math.max(0, math.min(1000, math.floor(v * 1000 + 0.5)))
 end
@@ -36,27 +41,15 @@ local function name_of(v)
   return v and try(function() return v.name end) or nil
 end
 
--- [[type, name, amount], ...]; products with a range or a probability give their average.
-local function amounts(list)
-  local out = {}
-  for _, x in ipairs(list or {}) do
-    local amount = x.amount
-    if not amount and x.amount_min then
-      amount = (x.amount_min + (x.amount_max or x.amount_min)) / 2
-    end
-    amount = (amount or 0) * (x.probability or 1)
-    out[#out + 1] = { x.type or "item", x.name, math.floor(amount * 100 + 0.5) / 100 }
-  end
-  return out
-end
-
--- A recipe (LuaRecipe or LuaRecipePrototype) -> {i, o, e}.
+-- A recipe (LuaRecipe or LuaRecipePrototype) -> {i, o, e, od?}: ingredients, products (their average), seconds, and
+-- the products' chances and amount ranges when they have any (products.detail).
 function M.recipe_details(recipe)
   if not recipe then
     return nil
   end
   return try(function()
-    return { i = amounts(recipe.ingredients), o = amounts(recipe.products), e = recipe.energy }
+    return { i = products.amounts(recipe.ingredients), o = products.amounts(recipe.products), e = recipe.energy,
+      od = products.detail(recipe.products) }
   end)
 end
 
@@ -96,7 +89,12 @@ local function drill_fields(msg, e)
     end
     local normal = target.prototype.normal_resource_amount
     local yield = normal and normal > 0 and target.amount / normal or 1
-    return e.prototype.mining_speed * yield * (product.amount or product.amount_max or 1) / (mp.mining_time or 1)
+    -- The entity's own speed and productivity bonuses (modules, beacons, the force's mining productivity),
+    -- the same figures modules.lua's hover rate uses; absent when the API gives none.
+    local sb = try(function() return e.speed_bonus end) or 0
+    local pb = math.max(0, try(function() return e.productivity_bonus end) or 0)
+    local speed = e.prototype.mining_speed * math.max(0.2, 1 + sb)
+    return speed * yield * products.expected(product, pb) / (mp.mining_time or 1)
   end)
   if type(rate) == "number" then
     msg.mr = math.floor(rate * 100 + 0.5)
@@ -107,7 +105,7 @@ end
 local REQUESTER_POINTS = {
   ["logistic-container"] = "logistic_container", ["cargo-landing-pad"] = "cargo_landing_pad_requester",
   ["rocket-silo"] = "rocket_silo_requester", ["spider-vehicle"] = "spidertron_requester",
-  roboport = "roboport_requester",
+  car = "car_requester", roboport = "roboport_requester",
 }
 
 -- {tu (trash unrequested), no_tu?, on?, mv?, rb? (request from buffers), sec, del?, pick?, in_net?}
@@ -153,10 +151,7 @@ local function chest_logistics(e, space)
     info.in_net = try(function() return point.logistic_network ~= nil end) and 1 or 0
   end
   if t == "spider-vehicle" then
-    local mv = try(function() return e.enable_logistics_while_moving end)
-    if mv ~= nil then
-      info.mv = mv and 1 or 0
-    end
+    info.mv = try(function() return e.enable_logistics_while_moving end) and 1 or 0
   end
   if t == "logistic-container" and try(function() return proto.logistic_mode end) == "requester" then
     info.rb = try(function() return e.request_from_buffers end) and 1 or 0
@@ -206,6 +201,35 @@ local function lab_durability(e)
   return out
 end
 
+-- Whether the force has any mining productivity technology researched (or bonus > 0),
+-- for Factorio's empty productivity bar on mining drills.
+local function has_mining_productivity(force)
+  if not force then
+    return false
+  end
+  local fb = try(function() return force.mining_drill_productivity_bonus end)
+  if type(fb) == "number" and fb > 0 then
+    return true
+  end
+  local techs = try(function() return force.technologies end)
+  if type(techs) ~= "table" then
+    return false
+  end
+  for _, tech in pairs(techs) do
+    if try(function() return tech.researched end) == true then
+      local effects = try(function() return tech.prototype.effects end)
+      if type(effects) == "table" then
+        for _, eff in ipairs(effects) do
+          if eff and eff.type == "mining-drill-productivity-bonus" then
+            return true
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
 function M.fill(msg, e, kind, space, with_lists)
   local t = inner_type(e)
   local proto = inner_proto(e)
@@ -233,14 +257,20 @@ function M.fill(msg, e, kind, space, with_lists)
   end
   if kind == "crafter" or kind == "furnace" or t == "mining-drill" or kind == "silo" then
     local bonus = try(function() return e.productivity_bonus end)
-    if type(bonus) == "number" and bonus > 0 then
-      msg.pb = math.floor(bonus * 1000 + 0.5)
+    local force_bonus = t == "mining-drill" and try(function() return e.force.mining_drill_productivity_bonus end) or 0
+    local total = type(bonus) == "number" and bonus or 0
+    if type(force_bonus) == "number" and force_bonus > total then
+      total = force_bonus
+    end
+    local show_empty = t == "mining-drill" and total == 0 and has_mining_productivity(e.force)
+    if total > 0 or show_empty then
+      msg.pb = math.floor(total * 1000 + 0.5)
       local progress = try(function() return e.bonus_progress end)
       if t == "mining-drill" then
         local target = try(function() return e.mining_target end)
         local raw = try(function() return e.bonus_mining_progress end)
         local time = target and try(function() return target.prototype.mineable_properties.mining_time end)
-        progress = raw and time and time > 0 and raw / time or nil
+        progress = raw and time and time > 0 and raw / time or 0
       end
       if type(progress) == "number" then
         msg.bp = thousandths(progress)
@@ -256,7 +286,7 @@ function M.fill(msg, e, kind, space, with_lists)
   local temperature = try(function() return e.temperature end)
   if type(temperature) == "number" then
     msg.tc = math.floor(temperature * 100 + 0.5)
-    msg.tmax = try(function() return proto.heat_buffer_prototype.max_temperature end)
+    msg.tmax = try(function() return (proto.heat_buffer_prototype or proto.heat_energy_source_prototype).max_temperature end)
   end
   if with_lists and (t == "lab") then
     msg.li = try(function() return proto.lab_inputs end)
@@ -271,9 +301,19 @@ function M.fill(msg, e, kind, space, with_lists)
   if kind == "silo" then
     msg.rw = rocket_weight(e)
   end
+  -- Health [hp, max_hp] for entities showing health pips in their preview (captive biter spawner
+  -- always, and any damaged entity).
+  if e.type ~= "entity-ghost" then
+    local hp, mhp = try(function() return e.health end), try(function() return e.max_health end)
+    if type(hp) == "number" and type(mhp) == "number" and mhp > 0
+        and (hp < mhp or inner_name(e) == "captive-biter-spawner") then
+      msg.hp = { math.floor(hp + 0.5), math.floor(mhp + 0.5) }
+    end
+  end
   -- The force's logistic groups, for the section header's group picker (with the recipe list).
   if with_lists and (t == "constant-combinator" or try(function() return e.get_logistic_sections() end)) then
     msg.lgs = try(function() return e.force.get_logistic_groups() end)
+    msg.lgd = msg.lgs and space.group_details(e.force, msg.lgs) or nil
   end
   if (msg.lc or msg.lg or t == "constant-combinator") and not msg.ql then
     local q = space.qualities(e.force)

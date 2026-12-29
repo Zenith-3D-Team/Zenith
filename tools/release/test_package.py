@@ -6,6 +6,7 @@ import contextlib
 import io
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -386,7 +387,29 @@ def test_copy_vendor_runtimes():
     check(package.PRESETS["windows"][1] == "Zenith.exe", "windows preset unchanged")
 
 
+def unmarked(elf):
+    """A Linux library as built without -z nodelete: that bit of its DT_FLAGS_1 taken away."""
+    out, (table,), (size, count) = bytearray(elf), struct.unpack_from("<Q", elf, 40), struct.unpack_from("<HH", elf, 58)
+    for i in range(count):
+        kind, _flags, _addr, at, length = struct.unpack_from("<IQQQQ", elf, table + i * size + 4)
+        for entry in range(at, at + length if kind == 6 else at, 16):  # SHT_DYNAMIC
+            tag, value = struct.unpack_from("<QQ", elf, entry)
+            if tag == 0x6FFFFFFB:
+                struct.pack_into("<Q", out, entry + 8, value & ~0x8)
+    return bytes(out)
+
+
 def test_native_libraries():
+    """(The committed libraries by their format only: on a branch whose C++ changed they are older than the sources until
+    all five are built again, which test_native_check.py says and package.py itself refuses.)"""
+    sources, package.NATIVE_SOURCES = package.NATIVE_SOURCES, None
+    try:
+        _native_libraries()
+    finally:
+        package.NATIVE_SOURCES = sources
+
+
+def _native_libraries():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         bin_dir, out = tmp / "bin", tmp / "out"
@@ -429,6 +452,11 @@ def test_native_libraries():
                   + (", and the upscalers" if platform == "windows" else ", no upscalers"))
             check(package.native_library_problem(bin_dir / name, archs) == "",
                   f"{name}: {'/'.join(archs)}, exports belt_sim_library_init")
+            if platform.startswith("linux"):
+                (bin_dir / name).write_bytes(unmarked(real.read_bytes()))
+                check("can be unloaded" in package.native_library_problem(bin_dir / name, archs),
+                      f"{name} without the mark that it stays loaded is refused (Zenith would die with signal 11 at its end)")
+                shutil.copy2(real, bin_dir / name)
         # A wrong file under a platform's name stops it.
         linux, linux_arm = package.NATIVE_LIBS["linux"][0], package.NATIVE_LIBS["linux-arm64"]
         if (bin_dir / linux).is_file():
@@ -603,9 +631,11 @@ def test_v1_launcher():
             made.append(out)
             check((folder / name).is_file(), f"package() {platform}: {name} beside the program")
             start = (folder / "START HERE.txt").read_text(encoding="utf-8")
-            check(name in start and "--belt-engine=v1" in start and "Belt V2, its new default engine" in start
+            check(name in start and "--belt-engine=v1" in start and "Belt V2, its default engine since 0.3.3" in start
                   and "more belt\nwork is planned before 0.4.0" in start,
                   f"package() {platform}: START HERE.txt says belt v2 is the default and names {name}")
+            check("Your worlds are in Factorio's own saves folder." in start and "worlds made with\n0.3.3 or older are in Zenith's user folder" in start,
+                  f"package() {platform}: START HERE.txt says where the worlds are")
             check("applies only while Zenith\nis started with this launch file" in start and "experimental" not in start,
                   f"package() {platform}: START HERE.txt says the v1 launch file lasts only while it runs")
             with zipfile.ZipFile(out) as z:
@@ -615,6 +645,8 @@ def test_v1_launcher():
                       f"package() {platform}: the zip holds {name} as written")
                 if platform != "windows":
                     check(mode == 0o755 and info.create_system == 3, f"package() {platform}: {name} executable (0755) in the zip")
+                rest = [i for i in z.infolist() if ".app/" not in i.filename and not i.filename.endswith(package.EXECUTABLE)]
+                check(rest and all((i.external_attr >> 16) & 0o777 == 0o644 for i in rest), f"package() {platform}: only the owner may write the other files (0644)")
     finally:
         package.export, package.export_with_etc2 = saved
         for m in made:
@@ -624,19 +656,20 @@ def test_v1_launcher():
                 m.unlink()
 
 
-NVIDIA_FILES = ["vendor/nvidia/" + n for n in ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "license.txt")]
+NVIDIA_FILES = ["vendor/nvidia/" + n for n in ("sl.interposer.dll", "zenith-sl-manifest.txt", "license.txt", "THIRD-PARTY-NOTICES.txt")]
+PLAYER_FILES = ("sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll")  # NVIDIA's own: never in a zip
 
 
 def test_nvidia_vendor_rules():
     top = "Zenith-1.0.0-windows/"
     vp = leak_scan.vendor_problems
     sl = [top + n for n in NVIDIA_FILES]
-    check(len(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl)) == 5,
+    check(len(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl)) == 4,
           "Streamline's files fail without BUILD.json saying nvidia (one problem a file)")
     check(vp("Zenith-1.0.0-windows.zip", [top + n for n in AMD_FILES] + sl, True) == [],
           "exactly Zenith's Streamline build passes when BUILD.json ships nvidia")
-    check(len(vp("Zenith-1.0.0-windows.zip", sl + [top + "vendor/nvidia/nvngx_dlss.dll"], True)) == 1,
-          "nvngx_dlss.dll never passes, even with nvidia shipped")
+    for n in PLAYER_FILES:
+        check(len(vp("Zenith-1.0.0-windows.zip", sl + [top + "vendor/nvidia/" + n], True)) == 1, f"{n} never passes, even with nvidia shipped")
     check(len(vp("Zenith-1.0.0-windows.zip", sl + [top + "vendor/nvidia/sub/x.dll"], True)) == 1, "nor any other nvidia file")
     check(len(vp("Zenith-1.0.0-windows.zip", sl[:3], True)) == 1, "part of the Streamline build fails")
     check(len(vp("Zenith-1.0.0-linux.zip", ["Zenith-1.0.0/" + n for n in NVIDIA_FILES], True)) == 1,
@@ -675,7 +708,7 @@ def test_copy_nvidia_runtimes():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = pathlib.Path(tmp)
         src, out = tmp / "src", tmp / "out"
-        built = src / "streamline-built"
+        built = src / "streamline-interposer"
         built.mkdir(parents=True)
         out.mkdir()
         try:
@@ -683,15 +716,16 @@ def test_copy_nvidia_runtimes():
             check(False, "copy_nvidia_runtimes stops when files are missing")
         except SystemExit as e:
             check("lacks" in str(e) and not (out / "vendor").exists(), "copy_nvidia_runtimes stops when files are missing")
-        dlls = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll")
-        for n in dlls:
-            (built / n).write_bytes(n.encode())
-        (built / "nvngx_dlss.dll").write_bytes(b"nvidia's own")
+        dll = "sl.interposer.dll"
+        (built / dll).write_bytes(dll.encode())
+        for n in PLAYER_FILES:
+            (built / n).write_bytes(b"nvidia's own")
+        (built / "LINKED.txt").write_text("what was linked", encoding="utf-8")
+        (built / "THIRD-PARTY-NOTICES.txt").write_text("MIT", encoding="utf-8")
         (built / "BUILD.txt").write_text("build notes", encoding="utf-8")
         (built / "license.txt").write_text("MIT", encoding="utf-8")
-        lines = ["# Zenith's self-built Streamline. sha256  file"]
-        lines += [f"{hashlib.sha256(n.encode()).hexdigest()}  {n}" for n in dlls]
-        (built / "zenith-sl-manifest.txt").write_text("\n".join(lines[:-1]) + "\n0000  sl.dlss.dll\n", encoding="ascii")
+        lines = ["# Zenith's self-built Streamline. sha256  file", f"{hashlib.sha256(dll.encode()).hexdigest()}  {dll}"]
+        (built / "zenith-sl-manifest.txt").write_text(f"{lines[0]}\n0000  {dll}\n", encoding="ascii")
         try:
             package.copy_nvidia_runtimes(src, out)
             check(False, "a DLL not matching the manifest stops the copy")
@@ -700,9 +734,32 @@ def test_copy_nvidia_runtimes():
         (built / "zenith-sl-manifest.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
         package.copy_nvidia_runtimes(src, out)
         got = sorted(p.name for p in (out / "vendor" / "nvidia").iterdir())
-        check(got == sorted(list(dlls) + ["zenith-sl-manifest.txt", "license.txt"]),
-              f"the Streamline build's five files are copied, not nvngx_dlss.dll or BUILD.txt ({got})")
+        check(got == sorted([dll, "zenith-sl-manifest.txt", "license.txt", "THIRD-PARTY-NOTICES.txt"]),
+              f"the interposer's four files are copied, none of NVIDIA's own, no BUILD.txt or LINKED.txt ({got})")
     check(package.vendor_label("v", False) == "amd", "without --ship-nvidia BUILD.json says amd")
+
+
+def test_dlss_problems():
+    import hashlib
+    import io
+    dll = "sl.interposer.dll"
+    good = {dll: dll.encode(), "license.txt": b"MIT", "THIRD-PARTY-NOTICES.txt": b"MIT", "zenith-sl-manifest.txt":
+            f"# sha256  file\n{hashlib.sha256(dll.encode()).hexdigest()}  {dll}".encode()}
+
+    def problems(files):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w") as z:
+            for n, data in files.items():
+                z.writestr("Zenith-1.0.0-windows/vendor/nvidia/" + n, data)
+        with zipfile.ZipFile(b) as z:
+            return package.dlss_problems(z)
+    check(problems(good) == [], "a zip with Zenith's whole own part is fine")
+    check(len(problems({})) == 1, "a Windows zip without vendor/nvidia fails")
+    for n in good:
+        check(len(problems({k: v for k, v in good.items() if k != n})) == 1, f"without {n} it fails")
+    check(len(problems(good | {dll: b"other"})) == 1, "a DLL not matching the manifest fails")
+    for n in PLAYER_FILES:
+        check(len(problems(good | {n: b"x"})) == 1, f"NVIDIA's own {n} in the zip fails")
 
 
 def test_default_pack_matches_owner_zip():
@@ -762,12 +819,12 @@ def test_fetch_vendor_runtimes():
             f.AMD_FILES, f.AMD_ARCHIVE_SHA256 = old
 
 
-# The downloads' add-ons as before the move to the Zenith-3D-Team repos (0.3.1: five, all on),
-# and since 0.3.2's respin the three look add-ons, all on (owner: every add-on on in the release).
+# The downloads' add-ons as before the move to the Zenith-3D-Team repos (0.3.1: five, all on); Tooltips has its own repo too
+# and is bundled off. The looks Cozy, Grim Industrial and Cell Shaded are installed by the player (owner).
 EXPECTED_BUNDLED = [("cinematic-shaders", "v0.6.3", True), ("immersive-enemies", "v0.1.4", True),
                     ("immersive-weather", "v0.3.6", True), ("cinematic-camera", "v0.3.4", True),
-                    ("terrain-elevation", "v0.1.14", True), ("cozy-shaders", "v0.7.0", True),
-                    ("cell-shaded-shaders", "v0.1.0", True), ("grim-industrial", "v0.1.0", True)]
+                    ("terrain-elevation", "v0.1.14", True),
+                    ("tooltips", "v0.1.0", False)]
 
 
 def test_org_addons():
@@ -776,11 +833,12 @@ def test_org_addons():
     check(all(e["repo"].startswith("Zenith-3D-Team/") for e in package.BUNDLED + package.OTHER_ADDONS),
           "every add-on repo is in the Zenith-3D-Team organization")
     check(all(e["tag"].startswith("v") for e in package.BUNDLED + package.OTHER_ADDONS), "every add-on repo has a pinned tag")
-    check(package.IN_REPO_ADDONS == {"tooltips": {"path": "addons/tooltips", "default_on": False}},
-          f"IN_REPO_ADDONS packages optional in-repo tooltips add-on off by default ({package.IN_REPO_ADDONS})")
+    check(package.IN_REPO_ADDONS == {}, f"IN_REPO_ADDONS is empty: Tooltips has its own repo too ({package.IN_REPO_ADDONS})")
+    check(not (package.ROOT / "addons" / "tooltips").exists(), "addons/tooltips/ is not in this repo any more")
     others = {package.bundled_id(e["repo"]) for e in package.OTHER_ADDONS}
-    check(others == set() and
-          not others & {i for i, _, _ in EXPECTED_BUNDLED}, f"OTHER_ADDONS: empty at present ({sorted(others)})")
+    check(others == {"cozy-shaders", "grim-industrial", "cell-shaded-shaders"} and
+          not others & {i for i, _, _ in EXPECTED_BUNDLED} and not any(e["on"] for e in package.OTHER_ADDONS),
+          f"the three looks are known, not in the downloads and on by no default ({sorted(others)})")
     check(package.bundled_id("Zenith-3D-Team/Terrain-Elevation") == "terrain-elevation"
           and package.bundled_id("Zenith-3D-Team/Zenith-Cinematic-Camera") == "cinematic-camera", "bundled_id")
     moved = ["addons-src/" + i for i in ("cinematic-shaders", "immersive-enemies", "immersive-weather")]
@@ -811,28 +869,35 @@ def test_org_addons():
               f"addons_plan: --addon replaces the bundled one and includes IN_REPO_ADDONS ({plan})")
         check(all(a["source"].startswith("github:Zenith-3D-Team/") for a in plan[:len(EXPECTED_BUNDLED) - 1]),
               "addons_plan: pinned sources")
-        check(len(tt_plan) == 1 and tt_plan[0]["source"] == "local:addons/tooltips"
-              and tt_plan[0]["on"] is False and tt_plan[0]["checked"] is True,
-              f"addons_plan: optional tooltips bundled off ({tt_plan})")
+        check(len(tt_plan) == 1 and tt_plan[0]["source"] == "github:Zenith-3D-Team/Zenith-Tooltips@v0.1.0"
+              and tt_plan[0]["on"] is False
+              and tt_plan[0]["version"] == ("0.1.0" if tt_plan[0]["checked"] else "?"),  # (read from a clone, where there is one)
+              f"addons_plan: tooltips from its repo, bundled off ({tt_plan})")
         unchecked = [a for a in plan if not a["checked"]]
         print(f"  addons_plan: {len(plan) - len(unchecked)} of {len(plan)} checked against a local clone")
 
-    # gather_addons zips IN_REPO_ADDONS (tooltips) off by default, allows --addon override, and respects --no-addons.
-    real_bundled = package.BUNDLED
-    package.BUNDLED = []
-    try:
-        g_def = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": []})())
-        check(len(g_def) == 1 and g_def[0]["id"] == "tooltips" and g_def[0]["filename"] == "tooltips_0.1.0.zip"
-              and g_def[0]["source"] == "local:addons/tooltips" and g_def[0]["on"] is False,
-              f"gather_addons packages IN_REPO_ADDONS tooltips off by default ({g_def})")
-        tt_ovr = package.ROOT / "addons" / "tooltips"
-        g_ovr = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": [f"{tt_ovr}:on"]})())
-        check(len(g_ovr) == 1 and g_ovr[0]["id"] == "tooltips" and g_ovr[0]["on"] is True,
-              f"gather_addons --addon tooltips:on overrides default_on without duplicating ({g_ovr})")
-        g_none = package.gather_addons(type("Args", (), {"no_addons": True, "channel": "public", "addon": []})())
-        check(g_none == [], f"gather_addons --no-addons omits IN_REPO_ADDONS ({g_none})")
-    finally:
-        package.BUNDLED = real_bundled
+    # The IN_REPO_ADDONS mechanism (empty now) still works: gather_addons zips an entry off by default, allows
+    # --addon override, and respects --no-addons.
+    real_bundled, real_in_repo = package.BUNDLED, package.IN_REPO_ADDONS
+    with tempfile.TemporaryDirectory() as tmp:
+        inrepo = pathlib.Path(tmp) / "example-addon"
+        inrepo.mkdir()
+        (inrepo / "addon.json").write_text('{"id": "example-addon", "version": "0.1.0", "api": 1.8, "entry": "main.gd"}', encoding="utf-8")
+        (inrepo / "main.gd").write_text("extends Node\n", encoding="utf-8")
+        package.BUNDLED = []
+        package.IN_REPO_ADDONS = {"example-addon": {"path": str(inrepo), "default_on": False}}
+        try:
+            g_def = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": []})())
+            check(len(g_def) == 1 and g_def[0]["id"] == "example-addon" and g_def[0]["filename"] == "example-addon_0.1.0.zip"
+                  and g_def[0]["on"] is False,
+                  f"gather_addons packages an IN_REPO_ADDONS entry off by default ({g_def})")
+            g_ovr = package.gather_addons(type("Args", (), {"no_addons": False, "channel": "public", "addon": [f"{inrepo}:on"]})())
+            check(len(g_ovr) == 1 and g_ovr[0]["id"] == "example-addon" and g_ovr[0]["on"] is True,
+                  f"gather_addons --addon <id>:on overrides default_on without duplicating ({g_ovr})")
+            g_none = package.gather_addons(type("Args", (), {"no_addons": True, "channel": "public", "addon": []})())
+            check(g_none == [], f"gather_addons --no-addons omits IN_REPO_ADDONS ({g_none})")
+        finally:
+            package.BUNDLED, package.IN_REPO_ADDONS = real_bundled, real_in_repo
 
 
 def test_fetch_addons():
@@ -865,7 +930,7 @@ def test_fetch_addons():
         before = len(calls)
         again = fetch_addons.fetch(out, fetcher=fake)
         check(len(calls) == before and all(w.endswith("(kept)") for _, _, w in again), "fetch_addons: a fetched version is kept")
-        # OTHER_ADDONS is empty at present: inject a made-up entry so the code path stays tested.
+        # A made-up entry, so the test doesn't hang on which add-ons OTHER_ADDONS has.
         real_other = package.OTHER_ADDONS
         package.OTHER_ADDONS = [{"repo": "Zenith-3D-Team/Zenith-Extra-Example", "tag": "v0.1.0", "on": False}]
         try:
@@ -879,7 +944,92 @@ def test_fetch_addons():
             package.OTHER_ADDONS = real_other
 
 
+def test_zip_links():
+    z = package.zip_links
+    check(z("[a](LICENSE) [b](docs/ADDONS.md#x)", "CREDITS.md") == "[a](LICENSE.txt) [b](ADDONS.md#x)",
+          "zip links: a doc the download carries is linked beside it, by its name there")
+    check(z("[a](../ARCHITECTURE.md) [b](RUNNING.md#y) [c](../client/tests)", "docs/ADDONS.md") ==
+          f"[a]({package.PUBLIC_REPO}/blob/main/ARCHITECTURE.md) [b]({package.PUBLIC_REPO}/blob/main/docs/RUNNING.md#y) "
+          f"[c]({package.PUBLIC_REPO}/tree/main/client/tests)", "zip links: the others go to the public repo")
+    same = "[a](https://example.org/x.md) [b](#here) [c](mailto:x) [d](nope.md) [e](../../outside.md)"
+    check(z(same, "docs/ADDONS.md") == same, "zip links: web links, anchors and unknown files stay")
+    left = []
+    for src, _dst in package.DOCS:
+        if src.endswith(".md"):
+            text = z((package.ROOT / src).read_text(encoding="utf-8"), src)
+            left += [f"{src}: {m.group(2)}" for m in package.MD_LINK.finditer(text)
+                     if ":" not in m.group(2) and m.group(2) not in [d for _s, d in package.DOCS]]
+    check(not left, f"zip links: no doc of a download has a link that leads nowhere there {left[:4]}")
+
+
+def test_godot_licence():
+    src = dict((d, s) for s, d in package.DOCS).get("GODOT-COPYRIGHT.txt")
+    text = (package.ROOT / src).read_text(encoding="utf-8") if src else ""
+    check("Godot Engine contributors" in text and "Permission is hereby granted" in text,
+          "licences: the download carries Godot's MIT notice")
+
+
+def test_server_scripts():
+    check(package.missing_server_files() == [], f"server: every file a packed script calls is packed too {package.missing_server_files()}")
+    without = [n for n in package.SERVER_FILES if n != "core_split.ps1"]
+    check(package.missing_server_files(without) == ["run-server.ps1: core_split.ps1", "factorio-with-zenith.ps1: core_split.ps1"],
+          "server: a script left out is named, with those that call it")
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = pathlib.Path(tmp)
+        (folder / "a.ps1").write_text('# . (Join-Path $here "comment.ps1")\n. (Join-Path $PSScriptRoot "b.ps1")\n& "$here\\lib\\c.ps1"\n'
+                                      '$m = Join-Path $here "data\\mods"\n$r = Join-Path $repo "tools\\rcon.py"\n')
+        (folder / "d.sh").write_text('# "$here/comment.sh"\nsource "$here/e.sh"\nbash f.sh\nln -s "$repo/mod/x" "$here/data"\npython3 "${here}/g.py"\n')
+        (folder / "f.sh").write_text("echo\n")
+        got = package.missing_server_files(["a.ps1", "d.sh"], folder)
+        check(got == ["a.ps1: ../tools/rcon.py", "a.ps1: b.ps1", "a.ps1: lib/c.ps1", "d.sh: e.sh", "d.sh: f.sh", "d.sh: g.py"],
+              f"server: calls are found in PowerShell and shell, not in comments {got}")
+    if sys.platform != "win32":
+        return
+    # As in a download: only the packed files, and a stand-in for Factorio that writes down how it was started.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / "mod" / "factorio-3d-bridge").mkdir(parents=True)
+        (root / "server").mkdir()
+        for name in package.SERVER_FILES:
+            shutil.copy2(package.ROOT / "server" / name, root / "server" / name)
+        (root / "server" / "saves").mkdir()
+        (root / "server" / "saves" / "world.zip").write_bytes(b"")
+        (root / "game" / "data").mkdir(parents=True)
+        (root / "game" / "bin" / "x64").mkdir(parents=True)
+        fake = root / "game" / "bin" / "x64" / "factorio.cmd"
+        fake.write_text("@echo started %*\n")
+        try:
+            run = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(root / "server" / "run-server.ps1"),
+                                  "-Factorio", str(fake)], capture_output=True, text=True, errors="replace", timeout=120)
+            check(run.returncode == 0 and "started " in run.stdout and "--start-server" in run.stdout and "[core-split]" in run.stdout,
+                  f"server: run-server.ps1 starts Factorio with only the packed files {(run.stdout + run.stderr)[-300:] if run.returncode else ''}")
+        finally:
+            link = root / "server" / "data" / "mods" / "factorio-3d-bridge"
+            if link.exists():
+                link.rmdir()  # the junction itself, before the folder is emptied
+
+
+def test_launcher_options():
+    """client/data/launcher.json tells the launcher, out of Zenith.pck, which of its options this Zenith knows."""
+    import fnmatch
+    import json
+    import re
+    root = pathlib.Path(__file__).resolve().parents[2]
+    options = json.loads((root / "client/data/launcher.json").read_text(encoding="utf-8"))["options"]
+    switches = (root / "client/scripts/switches.gd").read_text(encoding="utf-8")
+    check("play-in-place" in options and all(f'"--{o}": true' in switches for o in options), f"launcher.json names options Zenith has: {options}")
+    presets = (root / "client/export_presets.cfg").read_text(encoding="utf-8")
+    taken = [[p.strip() for p in line.split(",")] for line in re.findall(r'^include_filter="(.*)"', presets, re.M)]
+    left_out = [[p.strip() for p in line.split(",")] for line in re.findall(r'^exclude_filter="(.*)"', presets, re.M)]
+    there = [any(fnmatch.fnmatch("data/launcher.json", p) for p in f) for f in taken]
+    check(len(there) >= 5 and all(there) and not any(fnmatch.fnmatch("data/launcher.json", p) for f in left_out for p in f if p), "and every download has the file")
+
+
 if __name__ == "__main__":
+    test_launcher_options()
+    test_server_scripts()
+    test_zip_links()
+    test_godot_licence()
     test_items_folder()
     test_character_folder()
     test_extra_pack()
@@ -897,6 +1047,7 @@ if __name__ == "__main__":
     test_v1_launcher()
     test_nvidia_vendor_rules()
     test_copy_nvidia_runtimes()
+    test_dlss_problems()
     test_default_pack_matches_owner_zip()
     test_org_addons()
     test_fetch_addons()

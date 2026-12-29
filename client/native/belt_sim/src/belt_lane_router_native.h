@@ -228,6 +228,7 @@ public:
 	PackedInt64Array stop_ops() const;
 	void set_stopped_v2(bool v) { stopped_v2_ = v; }
 	void set_lane_splitter_v2(bool v) { lane_splitter_v2_ = v; }
+	void set_ug_join(bool v) { ug_join_ = v; }
 	void set_linked_belt_v2(bool v) { linked_belt_v2_ = v; }
 	bool lane_splitter(int64_t unit) const;
 	bool has_unread(int64_t key) const { return unread_.has(key); }
@@ -304,6 +305,7 @@ private:
 	LrIndex stopped_;
 	bool stopped_v2_ = true;
 	bool lane_splitter_v2_ = true;
+	bool ug_join_ = false; // (--belt-v2-ug-join) side joins onto an underground's visible half are predicted
 	bool linked_belt_v2_ = true;
 	LrOrderedSet on_v1_, on_v2_;
 	LrOrderedSet unread_, pc_dirty_, lc_dirty_, jsides_;

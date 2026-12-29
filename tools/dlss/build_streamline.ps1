@@ -3,25 +3,22 @@
 Builds NVIDIA Streamline (MIT source, pinned v2.14.16) without its updater, for Zenith's NVIDIA DLSS (tools/dlss/README.md).
 
 .DESCRIPTION
-Fetches Streamline at the pinned tag into a git-ignored folder (art-src/streamline-build/ of the main checkout by
-default) and checks its commit and its Git LFS files, puts the source back to the tag, applies every patch in
-tools/dlss/patches/ in name order (0001: no OTA, the NGX updater nvngx_update.exe never started, no downloaded
-plugins, no NGX feature update; 0002: plugins load by the SHA-256 manifest this script writes, in place of the
-NVIDIA-signer check), fetches the three build tools Streamline's own setup pulls with its own packman (premake,
-the Vulkan SDK headers, slang; pinned in its project.xml; packman's cache stays in the build folder and no user
-environment variable is set), generates its Visual Studio solution with its own premake.lua and builds
-sl.interposer, sl.common and sl.dlss in its Production configuration with MSVC.
-The three DLLs, zenith-sl-manifest.txt (their SHA-256s, read by the patched interposer and by Zenith) and BUILD.txt
-are copied to <OutDir> (art-src/vendor-runtimes/streamline-built/ by default). Copy all four files into Zenith's
-vendor/nvidia/ beside the player's own nvngx_dlss.dll (docs/RUNNING.md).
-The DLLs link NVIDIA's closed NGX SDK and NVAPI libraries from Streamline's external/ folder: they are for local
-testing and are never committed.
-Runs at below-normal priority with jobs limited so cores and >= -MinFreeGB of RAM stay free, and stops its own build
-if free RAM drops under -AbortFreeGB.
+Builds one file, sl.interposer.dll, from Streamline's MIT source. Streamline's other two parts (sl.common.dll and
+sl.dlss.dll, which hold NVIDIA's closed NGX code) are not built here: the player takes NVIDIA's own signed ones.
 
-.EXAMPLE
-powershell -ExecutionPolicy Bypass -File tools\dlss\build_streamline.ps1
-powershell -ExecutionPolicy Bypass -File tools\dlss\build_streamline.ps1 -Jobs 4 -OutDir D:\sl-built
+Fetches Streamline at the pinned tag into a git-ignored folder (art-src/streamline-interposer-build/ of the main
+checkout by default) without its Git LFS files (so NVIDIA's closed libraries aren't even there), checks its commit,
+puts the source back to the tag, applies every patch in tools/dlss/patches/ in name order (0001: no OTA, the updater
+nvngx_update.exe never started, no downloaded plugins; 0002: NVAPI not linked; 0003: paths with spaces), deletes any *.lib in
+external/, fetches the two build tools it needs with Streamline's own packman (premake and the Vulkan headers, pinned
+in its project.xml; packman's cache stays in the build folder and no user environment variable is set), generates the
+Visual Studio solution with its premake.lua and builds sl.interposer in its Production configuration with MSVC.
+Then it proves what was linked: the link command and the linker's map may name no library but Windows' and MSVC's
+own, and the DLL may hold no NGX or NVAPI name. LINKED.txt lists every library and object the map names.
+sl.interposer.dll, zenith-sl-manifest.txt (its SHA-256, read by Zenith), Streamline's license.txt,
+THIRD-PARTY-NOTICES.txt, LINKED.txt and BUILD.txt go to <OutDir> (art-src/vendor-runtimes/streamline-interposer/ by default).
+
+    powershell -ExecutionPolicy Bypass -File tools\dlss\build_streamline.ps1 [-Jobs 4] [-OutDir <dir>] [-SkipDeps]
 #>
 param(
 	[string]$BuildDir = "",
@@ -40,16 +37,16 @@ $Version = "2.14.16"
 $Tag = "v$Version"
 $Commit = "625db07d4bca5abc67d781c42af7e7fb0761f1b6"
 $RepoUrl = "https://github.com/NVIDIA-RTX/Streamline.git"
-# The three DLLs Zenith loads (and the projects that make them).
-$Dlls = @("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll")
-$Targets = "core\sl_interposer;plugins\sl_common;plugins\sl_dlss"  # msbuild names them by solution folder
-# The build tools from Streamline's own project.xml that these three need (packman, NVIDIA's package host).
-$Packages = @("premake", "VulkanSDK", "slang")
+# The one DLL Zenith ships (and the project that makes it).
+$Dll = "sl.interposer.dll"
+$Target = "core\sl_interposer"  # msbuild names it by solution folder
+# The build tools from Streamline's own project.xml that it needs (packman, NVIDIA's package host).
+$Packages = @("premake", "VulkanSDK")
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
-if (-not $BuildDir) { $BuildDir = Join-Path $Main "art-src\streamline-build" }
-if (-not $OutDir) { $OutDir = Join-Path $Main "art-src\vendor-runtimes\streamline-built" }
+if (-not $BuildDir) { $BuildDir = Join-Path $Main "art-src\streamline-interposer-build" }
+if (-not $OutDir) { $OutDir = Join-Path $Main "art-src\vendor-runtimes\streamline-interposer" }
 $Src = Join-Path $BuildDir "src"
 $PackmanRepo = Join-Path $BuildDir "packman-repo"
 $Patches = Join-Path $PSScriptRoot "patches"
@@ -61,11 +58,10 @@ function Free-GB {  # free + standby (reclaimable); the CIM figure if the counte
 	catch { (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB }
 }
 
-# 1. Source at the pinned tag, commit checked, LFS files real (the NGX and NVAPI libraries are in Git LFS).
+# 1. Source at the pinned tag, commit checked, its Git LFS files left as pointers (the closed libraries are there).
+$env:GIT_LFS_SKIP_SMUDGE = "1"
 if (-not (Test-Path (Join-Path $Src ".git"))) {
 	Write-Host "Fetching Streamline $Tag ..."
-	git lfs version | Out-Null
-	if ($LASTEXITCODE) { throw "Git LFS is needed (Streamline keeps its libraries in LFS): git lfs install" }
 	git -c advice.detachedHead=false -c core.autocrlf=true clone --depth 1 --branch $Tag $RepoUrl $Src
 	if ($LASTEXITCODE) { throw "git clone failed" }
 }
@@ -77,11 +73,8 @@ if ($head -ne $Commit) { throw "Streamline tag $Tag is ${head}, expected ${Commi
 git -C $Src config core.autocrlf true
 git -C $Src reset --quiet --hard $Commit
 if ($LASTEXITCODE) { throw "git reset failed" }
-git -C $Src lfs pull
-foreach ($lib in @("external\ngx-sdk\lib\Windows_x86_64\nvsdk_ngx_d.lib", "external\nvapi\amd64\nvapi64.lib")) {
-	$f = Join-Path $Src $lib
-	if (-not (Test-Path $f) -or (Get-Item $f).Length -lt 100KB) { throw "$lib is missing or an LFS pointer: git -C `"$Src`" lfs pull" }
-}
+Get-ChildItem (Join-Path $Src "external") -Directory | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+	ForEach-Object { Get-ChildItem $_.FullName -Recurse -File -Filter *.lib } | Remove-Item -Force  # pointers or not: gone
 $applied = @()
 Get-ChildItem $Patches -Filter *.patch | Sort-Object Name | ForEach-Object {
 	git -C $Src apply --check $_.FullName
@@ -96,7 +89,7 @@ if ($applied.Count -lt 3) { throw "expected the three patches in $Patches" }
 $left = git -C $Src grep -n -e "checkForOTA(m_api" -e "readServerManifest();" -e "NVSDK_NGX_UpdateFeature(" -e "execThread(execThreadProc" -- source
 if ($left) { throw "updater calls left after patching:`n$left" }
 
-# 3. Build tools from Streamline's own project.xml, only the three needed (pinned versions), with its packman.
+# 3. Build tools from Streamline's own project.xml, only the two needed (pinned versions), with its packman.
 # PM_PACKAGES_ROOT set here keeps packman's cache in the build folder and stops it from setx-ing one for the user.
 if (-not $SkipDeps) {
 	[xml]$project = Get-Content (Join-Path $Src "project.xml")
@@ -112,7 +105,7 @@ if (-not $SkipDeps) {
 		if ($LASTEXITCODE) { throw "packman pull failed" }
 	} finally { Pop-Location }
 }
-foreach ($need in @("tools\premake5\premake5.exe", "external\vulkan\Include\vulkan\vk_layer_dispatch_table.h", "external\slang\bin\windows-x64\release\slangc.exe")) {
+foreach ($need in @("tools\premake5\premake5.exe", "external\vulkan\Include\vulkan\vk_layer_dispatch_table.h")) {
 	if (-not (Test-Path (Join-Path $Src $need))) { throw "missing $need (run without -SkipDeps)" }
 }
 
@@ -140,7 +133,9 @@ if ($Jobs -lt 1 -or $free - $Jobs * $GBPerJob -lt $MinFreeGB) {
 # _CL_ is appended to cl.exe's command line: /d1trimfile cuts the source folder off __FILE__ (a trailing \\ before
 # the closing quote is one \). _LINK_ the same for link.exe: the DLLs name their PDB without its folder.
 $env:_CL_ = '/d1trimfile:"' + $Src + '\\"'
-$env:_LINK_ = '/PDBALTPATH:%_PDB%'
+$Map = Join-Path $BuildDir "sl.interposer.map"
+Remove-Item -LiteralPath $Map -ErrorAction SilentlyContinue
+$env:_LINK_ = '/PDBALTPATH:%_PDB% /MAP:"' + $Map + '"'
 $bat = Join-Path $BuildDir "build-$Version.cmd"
 @(
 	"@echo off",
@@ -148,7 +143,7 @@ $bat = Join-Path $BuildDir "build-$Version.cmd"
 	"call `"$vcvars`" >nul || exit /b 1",
 	"cd /d `"$Src`" || exit /b 1",
 	"tools\premake5\premake5.exe vs2022 --file=premake.lua --with-nvllvk=no || exit /b 1",
-	("msbuild _project\vs2022\streamline.sln -nologo -v:m -m:1 -t:$Targets -p:Configuration=Production -p:Platform=x64" +
+	("msbuild _project\vs2022\streamline.sln -nologo -v:m -m:1 -t:$Target -p:Configuration=Production -p:Platform=x64" +
 		" -p:PlatformToolset=$Toolset -p:CL_MPCount=$Jobs")
 ) | Set-Content $bat -Encoding ascii
 Write-Host ("Building with {0} job(s), toolset {1}, {2:N1} GB RAM free, log {3}" -f $Jobs, $Toolset, $free, $Log)
@@ -171,22 +166,51 @@ Remove-Item Env:_CL_, Env:_LINK_
 if ($aborted) { throw "Stopped the build: free RAM fell under $AbortFreeGB GB" }
 if ($p.ExitCode) { Get-Content $Log -Tail 30; Get-Content "$Log.err" -Tail 20; throw "build failed (exit $($p.ExitCode)); log $Log" }
 
-# 7. Result: the DLLs, their SHA-256 manifest (the patched interposer and Zenith read it) and BUILD.txt.
-$manifest = @("# Zenith's self-built Streamline $Tag ($Commit), patched: tools/dlss/patches. sha256  file")
-foreach ($dll in $Dlls) {
-	$name = [IO.Path]::GetFileNameWithoutExtension($dll)
-	$built = Join-Path $Src "_artifacts\$name\Production_x64\$dll"
-	if (-not (Test-Path $built)) { throw "not built: $built" }
-	Copy-Item $built (Join-Path $OutDir $dll) -Force
-	$manifest += "$((Get-FileHash $built -Algorithm SHA256).Hash.ToLower())  $dll"
+# 7. Proof: nothing of NVIDIA's closed code is linked in. The link command MSBuild recorded, every library the linker's
+# map takes an object from, and the finished file's own text.
+$built = Join-Path $Src "_artifacts\sl.interposer\Production_x64\$Dll"
+if (-not (Test-Path $built)) { throw "not built: $built" }
+$tlog = @(Get-ChildItem (Join-Path $Src "_artifacts\sl.interposer") -Recurse -Filter "link.command*.tlog")
+if (-not $tlog) { throw "no record of the link command" }
+$command = ($tlog | ForEach-Object { Get-Content $_.FullName -Raw }) -join "`n"
+$inputs = $command -replace '(?i)/IMPLIB:("[^"]*"|\S+)', ''  # the import library it writes, not one it reads
+$onLine = @([regex]::Matches($inputs, '(?i)[^\s"]+\.lib') | ForEach-Object { [IO.Path]::GetFileName($_.Value).ToLower() } | Sort-Object -Unique)
+$objects = @([regex]::Matches($command, '(?i)[^\s"\\]+\.(obj|res)') | ForEach-Object { $_.Value.ToLower() } | Sort-Object -Unique)
+if (-not (Test-Path $Map)) { throw "no linker map" }
+# "0001:00000000  symbol  address  f i  Lib:object.obj": the library a symbol came from, or our own object alone.
+$fromMap = @{}
+foreach ($line in [IO.File]::ReadLines($Map)) {
+	if ($line -match '^\s+[0-9a-f]{4}:[0-9a-f]{8}\s+.*\s(\S+):(\S+\.(obj|dll|o))\s*$') { $fromMap[$Matches[1].ToLower()] = $true }
 }
+$linked = @($fromMap.Keys | Sort-Object)
+if ($linked.Count -eq 0) { throw "the linker's map names no library: can't prove what was linked" }
+# Windows' import libraries and MSVC's runtime, by name; anything else stops the build.
+$allowed = @("kernel32", "user32", "gdi32", "winspool", "comdlg32", "advapi32", "shell32", "ole32", "oleaut32", "uuid", "odbc32", "odbccp32",
+	"dbghelp", "shlwapi", "version", "d3d11", "d3d12", "dxgi", "dxguid", "msvcrt", "msvcprt", "vcruntime", "ucrt", "oldnames", "libcpmt", "crypt32", "wintrust")
+$strange = @(@($onLine + $linked) | ForEach-Object { $_ -replace '\.lib$', '' } | Sort-Object -Unique | Where-Object { $allowed -notcontains $_ })
+if ($strange) { throw "linked libraries that aren't Windows' or MSVC's: $($strange -join ', ')" }
+$bytes = [IO.File]::ReadAllBytes($built)
+$text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+$wideText = [Text.Encoding]::Unicode.GetString($bytes)
+foreach ($name in @("NVSDK_NGX", "nvapi_QueryInterface", "nvapi64", "NvAPI_", "NvLowLatencyVk")) {
+	if ($text.Contains($name) -or $wideText.Contains($name)) { throw "$Dll holds '$name'" }
+}
+
+# 8. Result: the DLL, its SHA-256 manifest (Zenith reads it), Streamline's licence, LINKED.txt and BUILD.txt.
+Copy-Item $built (Join-Path $OutDir $Dll) -Force
+Copy-Item (Join-Path $Src "license.txt") (Join-Path $OutDir "license.txt") -Force
+Copy-Item (Join-Path $PSScriptRoot "THIRD-PARTY-NOTICES.txt") $OutDir -Force
+$manifest = @("# Zenith's self-built Streamline $Tag interposer ($Commit), patched: tools/dlss/patches. sha256  file",
+	"$((Get-FileHash $built -Algorithm SHA256).Hash.ToLower())  $Dll")
 $manifest | Set-Content (Join-Path $OutDir "zenith-sl-manifest.txt") -Encoding ascii
+@("Libraries on the link command: $($onLine -join ' ')", "Libraries the linker's map takes code or imports from: $($linked -join ' ')",
+	"Objects, all compiled from Streamline's MIT source: $($objects -join ' ')") | Set-Content (Join-Path $OutDir "LINKED.txt") -Encoding ascii
 $msvc = (Get-ChildItem (Join-Path $vs "VC\Tools\MSVC") | Sort-Object Name | Select-Object -Last 1).Name
 @(
-	"Streamline $Tag ($Commit), configuration Production x64, premake --with-nvllvk=no",
+	"Streamline $Tag ($Commit), sl.interposer only, configuration Production x64, premake --with-nvllvk=no",
 	"MSVC $msvc (toolset $Toolset), $Jobs job(s), $([Math]::Round($minutes, 1)) min",
 	"patches: $($applied -join '; ')",
 	"packman packages: $($Packages -join ', ') (versions as in Streamline's project.xml)"
 ) + $manifest | Set-Content (Join-Path $OutDir "BUILD.txt") -Encoding utf8
-Write-Host ("Built in {0:N1} min into {1}:" -f $minutes, $OutDir)
-$manifest | Select-Object -Skip 1 | ForEach-Object { Write-Host "  $_" }
+Write-Host ("Built in {0:N1} min into {1}: $($manifest[1])" -f $minutes, $OutDir)
+Write-Host "Linked: only Windows' and MSVC's libraries ($($linked -join ' '))"

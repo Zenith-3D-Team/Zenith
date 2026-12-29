@@ -1,4 +1,65 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.3.4
+  Features:
+    - Sounds: gates, inserters, robots, trains, crashes, turrets, creatures and idle machines tell Zenith when they make theirs.
+    - Remote view: requests and removals of items and modules in any inventory, and stacks out of the platform hub's trash.
+    - Display panels' messages, and an upgrade mark's target and quality.
+    - Explored around you (/f3d-setting): 5 x 5 chunks as in Factorio, up to 11 x 11.
+    - Saves in place: a world is written back so that Factorio opens it with its own player.
+    - Facts about the world (time played, planets, platforms, rockets, research, mods) for Zenith on the same PC.
+    - Blueprint books of any size, sent a few parts at a time.
+    - /f3d-first: whose the server's first Zenith character is.
+    - The science packs something was researched with, in the facts about the world.
+    - Chat from Zenith under the player's own name, to their own force; /whisper, /reply and /shout; join, leave, death and kick lines.
+    - Space platforms can be renamed, deleted and brought back.
+    - Machines' status and speed, frozen machines, growing plants and each wire's connector, for Zenith to draw.
+    - A paste can be flipped or forced, and one paste drag is one undo step.
+    - Machine windows: the tank's logistics, recipe limits, the collector's limit, and what a logistic group or request holds.
+    - Alerts: other mods' own, enemy expansions, unclaimed cargo, blocked platform tiles and mixed fluids.
+    - Other mods: the fire and smoke of their machines at work, what is left of them when destroyed, and recipe lists of any length.
+    - Planes: which of other mods' vehicles fly and from what speed (AircraftRealism's take-off speeds), so Zenith draws them in the air; a plane that takes off or lands is sent at once.
+    - Disco Science: the labs' colours of the current research, from the mod as it runs, for Zenith to light them.
+    - Beacons: the module in each slot, for its colour.
+    - Refusals come in Factorio's own words where it has them.
+  Bugfixes:
+    - Rocket silo: a plain launch works without Space Age.
+    - A nest built out of sight is shown once your force sees it.
+    - Undo keeps to the surface a thing was built or mined on, and to what was really built.
+    - Ghosts stay when trees, rocks, cliffs or rails arrive, as in the game.
+    - Inserter and splitter filters show and set quality; splitters with a quality or comparison filter are followed exactly.
+    - Quickbar pins, rails, thrown capsules, alerts and starter packs keep to the quality chosen.
+    - Undo and redo: ghosts keep their modules, wires and settings, and none is put on a building or water.
+    - Remote view stays while the character travels.
+    - Health bars: damage taken out of view is told too, and what can't be selected has none.
+    - Pipes beside a machine are sent again after a paste, a blueprint or a circuit's recipe.
+    - Schedules: an edit keeps a temporary stop on its own rail.
+    - Mining by hand: what doesn't fit from an ore that gives several lies on the ground.
+    - Items moved by hand keep their spoilage, health, rounds and equipment; crafting by hand counts only what reached the inventory.
+    - Several Zenith players in one world each keep their own character, quickbar, clipboard and undo.
+    - A death keeps the logistic requests, and the surface it happened on is read until the respawn.
+    - A blueprint over a machine with another recipe, or over a train or vehicle, loses no items or settings.
+    - Schedules, conditions, combinators and logistic sections: a change to one row changes only that row.
+    - Space Age's rocket isn't launched without a platform to go to.
+    - Pumpjack rates count modules, beacons and mining productivity.
+    - A belt turned in place no longer looks up every inserter again.
+    - The paced memory clean-up no longer gets stuck.
+    - Far pollution is read in parts: no tick goes through every chunk of the map any more (/f3d-perf pol_spread).
+    - Hold 60: an autosave no longer counts as a slow game, so the bridge keeps its pace after one.
+    - Multiplayer: a player who joins while others have the map or minimap open no longer falls out of step (desync).
+    - Multiplayer: mining, opening or changing a vehicle that has moved on since it was last pointed at no longer puts a player who has just joined out of step.
+    - Multiplayer: a player who joins while the coverage of a very large roboport network is being sent no longer falls out of step (desync).
+    - Multiplayer: a player who joins while belts are being mined and built no longer falls out of step (desync).
+    - Opening an armour's or vehicle's equipment grid no longer stops the watch on chests and machines and the belts they use.
+    - Building: items on the ground under a new building or a filled ghost are kept, each once.
+    - Building: items under a new chest or machine go to the bag, as when a Factorio player builds.
+    - Recipes: changed out of the character's reach (window, pasted settings, blueprint), a machine's items go on the ground beside it, marked for robots.
+    - Capsules: the bridge keeps their cooldown, one per character for every kind.
+  Changes:
+    - The map, pollution and the far view show only ground your force has explored.
+    - Belts: every belt in view is checked every few seconds, belts on screen keep their pace when Hold 60 slows the rest, and one tick takes in no more belt requests than can wait.
+    - Finished testing switches are gone from /f3d-bs and /f3d-perf.
+    - plat_board goes up to a platform only with cheat mode or the map editor; /f3d-platform board (admins) still does.
+---------------------------------------------------------------------------------------------------
 Version: 0.3.3
   Features:
     - Belts: the reads, schedules and edge updates Zenith's new belt engine works from; static snapshots of far belts cover both sides of the simulated area; splitters released and paired outputs sent as they happen.

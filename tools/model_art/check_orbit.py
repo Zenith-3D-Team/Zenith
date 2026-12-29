@@ -56,6 +56,7 @@ def contract(path=None):
     values = {}
     if path and (path / "pack.json").exists():
         doc = json.loads((path / "pack.json").read_text(encoding="utf-8-sig"))
+        args["sink"] = doc.get("rocket_sink", args["sink"])
         values = doc.get("animations", {}).get("rocket-silo", {})
     launch = values.get("launch", {})
     parts = values.get("parts", {})
@@ -391,6 +392,7 @@ def sequence(cargo, gap, config):
     k = np.clip((time-c["stage_door"])/c["RISE_TIME"],0.,1.)
     y = -sink-c["RISE_DEPTH_3D"]*(1.-k*k*(3.-2.*k))+c["CLIMB_SCALE"]*np.maximum(t-lift,0.)**c["CLIMB_POWER"]
     opening = np.minimum.reduce([np.clip(np.minimum(time,d+close-t)/d,0.,1.) for d in durations])
+    opening = opening**2 * (3. - 2. * opening)  # Blast-door smoothstep in anim_vertex.
     tight = (y+cargo[:,:,1].max()>=gap["low_y"]) & (y+cargo[:,:,1].min()<=gap["high_y"])
     return dict(hz=60, poses=len(time), order_time=c["stage_open"]+wait,
                 rise_start=c["stage_open"]+c["stage_door"], door_duration=max(durations),
@@ -455,7 +457,7 @@ def inspect(path, candidate):
     parts, pivots, silo_stats = mesh(path/"rocket-silo.glb")
     vehicle, _, cargo_stats = mesh(path/"rocket-silo-rocket.glb")
     cargo = np.concatenate(list(vehicle.values()))
-    cfg = contract(path if candidate else None)
+    cfg = contract(path)
     gap = aperture(parts,pivots,cfg)
     arms = arm_contacts(cargo,gap["radius"],cfg)
     arms.update(arm_sweep(cargo,gap,cfg))
@@ -473,6 +475,9 @@ def inspect(path, candidate):
             limits.append(f"{name} triangle budget")
     if abs(cargo_stats["min_xyz"][1])>.0001:
         limits.append("base origin")
+    cargo_stats["nose_at_ready"] = cargo_stats["max_xyz"][1]-cfg["sink"]
+    if candidate and abs(cargo_stats["nose_at_ready"]-6.78)>.001:
+        limits.append("ready rocket height over deck")
     if any(error is None or abs(error)>.001 for group in arms["vertical_errors"] for error in group):
         limits.append("clamp contacts")
     if arms["radial_margin_below_pad"] < 0 or arms["shell_margin"] < 0:

@@ -36,8 +36,8 @@ Factorio 2.0.59's `helpers.send_udp` / `recv_udp` (`--enable-lua-udp <port>`) un
 ```mermaid
 flowchart LR
     MOD["<b>Factorio 2.1 Engine (Unchanged)</b><br/>mod: factorio-3d-bridge<br/><br/>data-final-fixes: mod gfx &amp; step sounds<br/>handshake: protos, recipes, eprops, gfx<br/>sliced chunks &amp; Distant Horizon tiles<br/>belt_sim + robots deltas, 256-frame NACK ring<br/>commands -> puppet/player actions"]
-    CL["<b>Zenith 3D Client (Godot 4.8)</b><br/><br/>Bridge + WireDecodeNative + C++ Belt/Mover Sim<br/>MultiMesh chunks + Distant Horizon 2.5D<br/>FSR 2.2 / LookPass shaders / PBR packs<br/>Add-on Host (API 1.91 + api.game link)<br/>Factorio-matched UI (ui_model.gd)"]
-    MOD == "Binary Wire v1-9 / JSON over UDP :34200<br/>(or TCP :34200 via server/relay.py)" ==> CL
+    CL["<b>Zenith 3D Client (Godot 4.8)</b><br/><br/>Bridge + WireDecodeNative + C++ Belt/Mover Sim<br/>MultiMesh chunks + Distant Horizon 2.5D<br/>FSR / DLSS / LookPass shaders / PBR packs<br/>Add-on Host (versioned API + api.game link)<br/>Factorio-matched UI (ui_model.gd)"]
+    MOD == "Binary Wire v1-10 / JSON over UDP :34200<br/>(or TCP :34200 via server/relay.py)" ==> CL
     CL == "Commands &amp; NACK/Resync -> recv_udp" ==> MOD
     GLB[("Model Packs<br/>Zenith.zip, FUE5, Wube3DP, Placeholders")] --> CL
     INST[("Player's Factorio Install<br/>sprites, icons, sounds, fonts, config.ini")] -.-> CL
@@ -71,7 +71,7 @@ flowchart LR
 | Machines & atmosphere | `status`, `is_crafting()`, `crafting_progress`, `daytime`, `darkness` |
 | Character control | `walking_state`, `mining_state`, `build_from_cursor`, `rotate`, `opened` |
 
-Key transport constraints: Factorio UDP listens on `127.0.0.1` (`server/relay.py` handles LAN TCP bridging); packets arrive asynchronously via input actions; batching + Binary Wire `v1–10` (`0xF3`) keep datagrams under `65,507` bytes; reliable sequence numbers (`r`) use a `256`-frame retransmit ring (`nack`) backed by chunk `resync` ([PROTOCOL.md](PROTOCOL.md)).
+Key transport constraints: Factorio UDP listens on `127.0.0.1` (`server/relay.py` handles LAN TCP bridging); packets arrive asynchronously via input actions; batching + Binary Wire `v1–12` (`0xF3`) keep datagrams under `65,507` bytes; reliable sequence numbers (`r`) use a `256`-frame retransmit ring (`nack`) backed by chunk `resync` ([PROTOCOL.md](PROTOCOL.md)).
 
 ---
 
@@ -86,15 +86,15 @@ Key transport constraints: Factorio UDP listens on `127.0.0.1` (`server/relay.py
 
 ## 5. Where it stands
 
-Public `0.2.1` is out and `0.3.0` is the active dev-channel pre-release:
+Public `0.3.4` is out:
 
 | Area | Status |
 |---|---|
-| **UDP bridge & binary wire** | Built & live-verified: Binary Wire `v1–10`, `nack` ring, `budget`/`rate` throttling, `server/relay.py` LAN TCP relay |
-| **World & simulation** | Headless + hybrid loops, C++ `BeltSimNative` / `WireDecodeNative` (`11`-module GDExtension), `rb` robot sim, `sx` splitter hints |
-| **Rendering & views** | MultiMesh chunks, GPU shaders, **Distant Horizon** (to `512` chunks), **AMD FSR 2.2**, per-pack PBR shading, fitted sun shadows |
-| **3D models & packs** | **`811` built-in `.glb` files** across `Placeholders` (`575`), `FUE5` (`142`), and `Wube3DP` (`94`), plus `198` 3D items, pack-supplied 3D/2D decoratives, and optional Vasillo PBR `Zenith.zip` |
-| **UI & modding** | Factorio 2.1 key parity, all core screens, `gfx` mod sprites/icons/tiles, **Add-on API `1.91`** (Zenith's add-ons each in their own Zenith-3D-Team repo, bundled from pinned releases) |
+| **UDP bridge & binary wire** | Built & live-verified: Binary Wire `v1–12`, `nack` ring, `budget`/`rate` throttling, `server/relay.py` LAN TCP relay |
+| **World & simulation** | Headless + hybrid loops, C++ belts (`BeltLinesNative`, `BeltSimNative`) and `WireDecodeNative`, `rb` robot sim, `sx` splitter hints |
+| **Rendering & views** | MultiMesh chunks, GPU shaders, **Distant Horizon** (to `512` chunks), **AMD FSR 4.1 / 3.1 / 2.2**, optional NVIDIA DLSS, per-pack PBR shading, fitted sun shadows |
+| **3D models & packs** | Over **`800` built-in `.glb` files** across `Placeholders`, `FUE5` and `Wube3DP`, plus `198` 3D items, pack-supplied 3D/2D decoratives, and optional Vasillo PBR `Zenith.zip` |
+| **UI & modding** | Factorio 2.1 key parity, all core screens, `gfx` mod sprites/icons/tiles, **Add-on API** (Zenith's add-ons each in their own Zenith-3D-Team repo, bundled from pinned releases) |
 
 Remaining polish sits in `STATUS.md` and `PROGRESS.md` (dense forest GPU cost, UI last-mile differences, FUE5 missing glow/moving parts, and overhaul mod testing).
 
@@ -104,7 +104,7 @@ Remaining polish sits in `STATUS.md` and `PROGRESS.md` (dense forest GPU cost, U
 
 ### 6.1 Scope & exclusions
 
-Factorio + Space Age + Elevated Rails cover ~`190` model families (`811` built-in `.glb` variants/pieces tracked in [ASSET-INVENTORY.md](ASSET-INVENTORY.md)). Terrain tiles, item icons/cards, particle sprite sheets (`weapon_fx.gd`), and shader-deformed remnants are handled procedurally rather than standalone entity `.glb`s.
+Factorio + Space Age + Elevated Rails cover ~`190` model families (the built-in `.glb` variants and pieces are counted in [ASSET-INVENTORY.md](ASSET-INVENTORY.md)). Terrain tiles, item icons/cards, particle sprite sheets (`weapon_fx.gd`), and shader-deformed remnants are handled procedurally rather than standalone entity `.glb`s.
 
 ### 6.2 Model pipeline & workflow
 
@@ -142,7 +142,7 @@ flowchart TD
 | Risk | Mitigation |
 |---|---|
 | Lua UPS cost on megabases | Event deltas, focus-radius culling, sliced `budget.lua`, client `rate` governor (`60 UPS` hold), `C++` belt/robot offloading |
-| Packet loss or datagram caps | Binary Wire `v1–10` under `60 KB`, `256`-frame `nack` ring + `resync`, TCP `relay.py` over LAN |
+| Packet loss or datagram caps | Binary Wire `v1–12` under `60 KB`, `256`-frame `nack` ring + `resync`, TCP `relay.py` over LAN |
 | Multiplayer desync | Pure deterministic `storage` updates in ticks/events; input travels via Factorio input actions |
 | Legal / IP boundaries | Never redistribute Factorio assets; load sprites/sounds/fonts from player install at runtime; GPL-3.0 code + upstream NC credits ([CREDITS.md](../CREDITS.md)) |
 

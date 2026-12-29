@@ -94,7 +94,7 @@ BATCH_005_NOTES = {
         "Cut triangles 21.0% vs placeholder (7,136 -> 5,638 tris) cleanly inside 3x2 overhang with authentic directional variants."),
     "heat-exchanger": ("Heat exchanger", [17, 6, 8, 4, 8, 8], [24, 19, 14, 14, 15, 9],
         "3x2 weathered tarnish/grey thermal pressure drum sharing Factorio's boiler silhouette, NW pressure accumulator dome + braided blue & yellow sensor cables, raised twin copper serpentine radiator windows, SE sight cap, 3 Zenith couplings, central twin-tube copper heat-pipe interface matching nuclear.py, and 12:24 relief valve gear.",
-        "All 3 fluid ports (W/E water + N steam) pass check_ports.py; twin south copper heat pipes align at (0, -1.0, 0.075); exact -12/24 regulator gear ratio.",
+        "The water and steam ports pass check_ports.py. The south copper pipes meet the heat connection at (0, -1.0, 0.085). The regulator gear ratio is -12/24.",
         "Tarnish/grey drum plate, cast-iron saddles, bare copper heat-pipe & serpentine coils, blue/ochre cables, and gated thermal glow.",
         "Cut triangles 13.5% vs placeholder (7,332 -> 6,342 tris) with raised serpentine windows and true heat-pipe seating."),
     "steam-turbine": ("Steam turbine", [18, 7, 9, 6, 9, 8], [24, 19, 14, 14, 14, 9],

@@ -343,9 +343,57 @@ func _bench() -> void:
 	print("BENCH FrameBudget 10k frames (3 grants+spents+predict): native=%.2f ms, wrapper=%.2f ms" % [dt_fb_nat / 1000.0, dt_fb_wrap / 1000.0])
 
 
+## What building is granted when the frame's scripts are far past their time and all that asks before it takes its floor;
+## the last frames took `lengths` ms.
+func _late_build(lengths: Array, due := false) -> int:
+	FrameBudget.reset()
+	FrameBudget.world_due = due
+	FrameBudget.test_other_usec = 250000
+	FrameBudget.test_no_deadline = false
+	for ms: int in lengths:
+		FrameBudget.late_note(ms * 1000)
+	FrameBudget.test_next_frame()
+	for sys: StringName in [&"states", &"terrain", &"models", &"effects"]:
+		FrameBudget.waiting(sys, 5)
+		FrameBudget.grant(sys)
+	FrameBudget.waiting(&"build", 32)
+	return FrameBudget.grant(&"build")
+
+
+## --late-frame-share: chunks are built on a PC whose every frame is late too.
+func _test_late_share() -> void:
+	var share_was := FrameBudget.late_share
+	var other_was := FrameBudget.test_other_usec
+	var nodl_was := FrameBudget.test_no_deadline
+	FrameBudget.late_share = false
+	var floors := _late_build([280, 300, 290, 285])
+	check(floors <= 1000, "late: without the share building has a crumb of a frame of 280 ms (%d us)" % floors)
+	FrameBudget.late_share = true
+	var got := _late_build([280, 300, 290, 285])
+	check(got == 22400, "late: with it 8%% of the shortest of the last frames (%d us)" % got)
+	check(_late_build([16, 17, 290, 16]) == floors, "late: one long frame among short ones is a hitch, nothing changes")
+	check(_late_build([33, 40, 50, 45]) == floors, "late: at 20 frames a second and more nothing changes")
+	check(_late_build([280, 300, 290]) == floors, "late: nor before four frames are known")
+	# The view not filled yet, frames of 34-60 ms (the Second PC's first start).
+	var most := int(FrameBudget.SYSTEMS[&"build"][1])
+	check(_late_build([34, 60, 35, 50]) == floors, "due: building has a crumb of such frames once the view is there")
+	check(_late_build([34, 60, 35, 50], true) == most, "due: its whole slice while the view isn't")
+	FrameBudget.waiting(&"messages", 3000)
+	check(FrameBudget.grant(&"messages", 1, true) == 2 * int(FrameBudget.SYSTEMS[&"messages"][1]), "due: messages behind get twice theirs")
+	check(_late_build([16, 17, 17, 16], true) == floors, "due: nothing changes at 60 frames a second")
+	check(_late_build([280, 300, 290, 285], true) == 22400, "due: the share of a long frame where that is more")
+	FrameBudget.late_share = false
+	check(_late_build([34, 60, 35, 50], true) == floors, "due: --late-frame-share=off, as before")
+	FrameBudget.late_share = share_was
+	FrameBudget.reset()
+	FrameBudget.test_other_usec = other_was
+	FrameBudget.test_no_deadline = nodl_was
+
+
 func _initialize() -> void:
 	_test_game_clock()
 	_test_frame_budget()
+	_test_late_share()
 	_bench()
 	print("clock_budget_native_test: %d checked, %d failures" % [checked, fails])
 	quit(1 if fails > 0 else 0)

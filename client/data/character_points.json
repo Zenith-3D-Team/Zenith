@@ -3,5 +3,5 @@
  "character": {"back": 0.33, "chest": 0.2, "eyes": 0.09, "eye_height": 0.5, "hip": 0.1},
  "character-armor-2": {"back": 0.33, "chest": 0.21, "eyes": 0.14, "eye_height": 0.5, "hip": 0.1},
  "character-armor-3": {"back": 0.46, "chest": 0.2, "eyes": 0.17, "eye_height": 0.5, "hip": 0.1},
- "character-mech-armor": {"back": 0.36, "chest": 0.36, "eyes": 0.32, "eye_height": 0.5, "hip": 0.15}
+ "character-mech-armor": {"back": 0.36, "chest": 0.4, "eyes": 0.36, "eye_height": 0.5, "hip": 0.15}
 }

@@ -1240,8 +1240,11 @@ func move_pack(id: String, by: int) -> void:
 
 
 func _save_order() -> void:
-	Settings.set_value("model_packs", "order", ModelPacks.saved_order(_packs))
-	Settings.set_value("model_packs", "off", ModelPacks.saved_off(_packs))
+	var present := ModelPacks.saved_order(_packs)
+	for key in ["order", "off"]:
+		var saved: Variant = Settings.get_value("model_packs", key)
+		var now: Array = present if key == "order" else ModelPacks.saved_off(_packs)
+		Settings.set_value("model_packs", key, ModelPacks.keep_absent_addons(now, saved if saved is Array else [], present))
 	ModelLibrary.apply_packs()
 	if world != null:
 		world.models_changed([])
@@ -1925,6 +1928,18 @@ func choose_tile(tile_name: String, pack: String) -> void:
 	_say()
 
 
+## Why a pack's tile isn't on the ground while packs' ground textures are off (a choice is kept but shows only once
+## they are on), or while the look decides (ModelPacks.tiles_by_look).
+func _tiles_off_note() -> void:
+	if ModelPacks.tiles_on and not ModelPacks.tiles_by_look:
+		return
+	var note := _wrapped("The look brings its own ground. Of the other packs only the tiles you choose here are used."
+		if ModelPacks.tiles_on else
+		"Ground textures from model packs are off, so the ground stays Factorio's. Turn them on in Settings > Graphics > World & models.")
+	note.name = "TilesOffNote"
+	_info.add_child(note)
+
+
 func _show_tile() -> void:
 	_preview.show_model("")
 	var compare_row := _icon_view.get_child(0)
@@ -1935,6 +1950,7 @@ func _show_tile() -> void:
 		var hint := _wrapped("Click a tile to see it beside Factorio's, and to take it from a pack of your choice whatever the order.")
 		hint.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 		_info.add_child(hint)
+		_tiles_off_note()
 		return
 	var having: Array = []
 	var factorio_own := factorio_tile_cached(_tile)
@@ -1984,6 +2000,7 @@ func _show_tile() -> void:
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.custom_minimum_size.x = Kit.px(60)
 	_info.add_child(title)
+	_tiles_off_note()
 	var chosen := ModelPacks.tile_choice(_tile)
 	var cards := VBoxContainer.new()
 	cards.name = "Versions"
@@ -2630,7 +2647,7 @@ static func main_model(fam: String) -> String:
 ## (a tier drawn from its base recoloured: the base's pack).
 static func _pack_in_use(fam: String) -> Dictionary:
 	# An ore scattered as a pack's numbered rocks: that pack (ModelLibrary.drawing_pack's rule).
-	if ModelLibrary.ORE_STAGES.has(fam) and ModelLibrary.ore_scatter != "off" and ModelPacks.is_ready():
+	if ModelLibrary.staged_ores.has(fam) and ModelLibrary.ore_scatter != "off" and ModelPacks.is_ready():
 		var found := ModelLibrary.ore_scatter_names(fam)
 		if not (found[1] as Array).is_empty():
 			return found[0]
@@ -3486,8 +3503,25 @@ func _pack_details(p: Dictionary) -> void:
 	var title := Kit.label(str(p["title"]), "FHeading")
 	title.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	title.custom_minimum_size.x = Kit.px(60)
-	details.add_child(title)
 	var info: Dictionary = p["info"]
+	var page := str(info.get("homepage", ""))
+	if page == "":
+		details.add_child(title)
+	else:  # the pack's own page, beside its name
+		var head := HBoxContainer.new()
+		head.add_theme_constant_override("separation", Kit.px(8))
+		title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		head.add_child(title)
+		var link := MenuKit.button(ModelPacks.site_name(page))
+		link.name = "PackLink"
+		link.custom_minimum_size.x = 0
+		link.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+		link.tooltip_text = "Opens in your browser: " + page
+		link.pressed.connect(func() -> void:
+			Sfx.play_ui("gui-click")
+			OS.shell_open(page))
+		head.add_child(link)
+		details.add_child(head)
 	var n := int(p["count"])
 	var icons := int(p.get("icon_count", 0))
 	var sounds := int(p.get("sound_count", 0))

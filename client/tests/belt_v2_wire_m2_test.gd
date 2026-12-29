@@ -52,6 +52,7 @@ const END_DEAD := 0
 const END_SINK := 1
 const END_OBSERVED := 2
 const END_NEXT := 3
+const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
 const END_SPLIT := 4
 const END_SIDE := 5
 const SHAPE_STRAIGHT := 0
@@ -91,8 +92,23 @@ func _init() -> void:
 	_standing_science_queue(false)
 	_standing_science_queue(true)
 	_row_fates()
+	_row_with_hint()
+	_row_told_again()
+	_wall_rename()
+	_read_slip()
+	_read_slip_real()
+	_shift_room()
+	_stand_fill()
+	_stand_fill_not()
+	_names_leave()
+	_shift_far()
+	_shift_touch()
+	_ring_far()
+	_ring_far_run()
+	_creep_rule()
 	_row_holds()
 	_row_mid()
+	_row_since_max()
 	_sh()
 	_absent_out()
 	_switches()
@@ -215,7 +231,7 @@ func _relabel() -> void:
 	_check(_outcomes(res) != [OUT_RELABEL] and _outcomes(res) != [OUT_SAME], "another kind is not a relabel: %s" % [_outcomes(res)])
 	_check(h0 != 0, "(state hash taken)")
 	# (--belt-v2-read-rekind, bus round 5) the same places with another kind and an id the engine has on another line:
-	# renamed and re-kinded in place, the other line's item takes the freed id; nothing removed or added
+	# renamed and re-kinded in place, the other line's item takes the freed id, or an unknown one when that is of another kind; nothing removed or added
 	for rk: bool in [true, false]:
 		var e2 := _side([[OUT0, 20, 11, 7, 1], [OUT0, 84, 12, 7, 1], [OUT1, 40, 13, 9, 1]])
 		e2.call("set_bus_fix", 8 if rk else 0)
@@ -230,8 +246,8 @@ func _relabel() -> void:
 		if rk:
 			_check(_outcomes(res) == [OUT_RELABEL] and a2.size() == 8 and int(a2[0]) == 13 and int(a2[1]) == 8 and int(a2[3]) == q0 and
 					int(a2[4]) == 12 and int(a2[7]) == q1, "read-rekind: renamed and re-kinded in place (%s %s)" % [_outcomes(res), a2])
-			_check(b2.size() == 4 and int(b2[0]) == 11 and int(b2[1]) == 9 and int(b2[3]) == int(o1[3]),
-					"read-rekind: the other line's item takes the freed id, kind and place kept (%s)" % [b2])
+			_check(b2.size() == 4 and int(b2[0]) >= (1 << 51) and int(b2[1]) == 9 and int(b2[3]) == int(o1[3]),
+					"read-rekind: the other line's item keeps kind and place; the freed id is another kind's, so it gets an unknown one (%s)" % [b2])
 			_check(bool(e2.call("ledger_ok")), "ledger ok after a re-kind")
 		else:
 			_check(_outcomes(res) != [OUT_RELABEL], "read-rekind off: not done in place (%s)" % [_outcomes(res)])
@@ -283,6 +299,41 @@ func _hint_pair_direction() -> void:
 					var offset := 4 if extra else 0
 					_check(seen.size() == offset + 4 and seen[offset] == (11 if source0 else 21) and seen[offset + 1] == (7 if source0 else 8),
 							"hint with both new fronts: output %d swap %s flags %d got %s" % [dest, swap, flags, seen])
+
+
+## (`/f3d-bs let_repeat`) The row that lets a side go, said again by the bridge in its next two updates: with the shipped bus
+## fixes (row-holds, row-flow, row-hint-fronts, row-teach; the adapter's set_hold_end_all).
+func _row_told_again() -> void:
+	var fix := 4096 | 8192 | 524288 | 1048576
+	for lost: bool in [false, true]:
+		var e := _side([[IN0, 5, 21, 7, 1], [IN1, 5, 22, 7, 1]])
+		e.call("set_bus_fix", fix)
+		e.call("step_to", 104)
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 104, 100, 21, 22]), 104)
+		_check(_open_holds(e) == 2, "told again: both inputs held first")
+		_calls(e)
+		if not lost:
+			e.call("observe", arr([OBS_ROW, UNIT_SIDE, 110, 108, 0, 0]), 110)
+			_check(_open_holds(e) == 0, "told again: the row itself lets go")
+			_calls(e)
+		else:
+			e.call("observe", arr([]), 110)
+			_check(_open_holds(e) == 2, "told again: the row lost, still held")
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 116, 108, 0, 0]), 116)
+		var calls := _calls(e)
+		_check(_open_holds(e) == 0 and int(e.call("wire_stats")["open_holds"]) == 0, "told again (first lost: %s): nothing held" % lost)
+		_check(calls.size() == (2 if lost else 0) and calls.all(func(c: Dictionary) -> bool: return c.kind == CALL_END_HOLD and c.a >= 108 and c.a < 116),
+				"told again (first lost: %s): let go from its `since`, else nothing done: %s" % [lost, calls])
+	# Within one tick the rows count in the order they stand: let go, then held anew, holds; the other way round lets go.
+	for held_last: bool in [false, true]:
+		var e := _side([[IN0, 5, 21, 7, 1]])
+		e.call("set_bus_fix", fix)
+		e.call("step_to", 104)
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 104, 100, 21, 0]), 104)
+		var let := [OBS_ROW, UNIT_SIDE, 110, 108, 0, 0]
+		var hold := [OBS_ROW, UNIT_SIDE, 110, 109, 21, 0]
+		e.call("observe", arr(let + hold if held_last else hold + let), 110)
+		_check(_open_holds(e) == (1 if held_last else 0), "two rows of one tick, the hold last: %s, %d held" % [held_last, _open_holds(e)])
 
 
 func _hint_front() -> void:
@@ -526,6 +577,638 @@ func _shift_front() -> void:
 		_check(bool(e.call("ledger_ok")), "shift-front %d: ledger ok" % [mode])
 
 
+func _wall_rename() -> void:
+	# (--belt-v2-wall-rename) a standing line of 16 whose front stands where the game's does, the `ew` names the item 12 places
+	# back: off takes the 12 ahead of it off, on swaps the two names; another kind at the front: as before
+	for c: Array in [[false, 7], [true, 7], [true, 8]]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		var items: Array = []
+		for i in 16:
+			items.append_array([901 + i / 4, (i % 4) * 64, 11 + i, int(c[1]) if i == 0 else 7, 1])
+		e.call("build", arr([901, 256, 8, -1, END_DEAD, SHAPE_STRAIGHT, 902, 256, 8, 901, END_DEAD, SHAPE_STRAIGHT,
+				903, 256, 8, 902, END_DEAD, SHAPE_STRAIGHT, 904, 256, 8, 903, END_DEAD, SHAPE_STRAIGHT]), arr(items), 100)
+		e.call("set_bus_fix", 2097152 if c[0] else 0)
+		e.call("step_to", 110)
+		e.call("observe", arr([OBS_WALL, 901, 110, 23, 0]), 110)
+		var n := 0
+		for k in [901, 902, 903, 904]:
+			n += (e.call("piece_items", k) as PackedInt64Array).size() / 4
+		var front: PackedInt64Array = e.call("piece_items", 901)
+		var renamed: bool = c[0] and c[1] == 7
+		_check(n == (16 if renamed else 4), "wall-rename %s: %d items left" % [c, n])
+		_check(front.size() >= 4 and int(front[0]) == 23, "wall-rename %s: the named item is the front (%s)" % [c, front])
+		_check(bool(e.call("ledger_ok")), "wall-rename %s: ledger ok" % [c])
+
+
+func _read_slip() -> void:
+	# (--belt-v2-read-slip) a full standing line of 24, its second belt read while the game's line is in a step (every item 48
+	# back), the names 6 places off: off goes by the names and takes the 6 items ahead off (the room runs up the line); on renames.
+	# One place off (the client late by a quarter of an item) isn't a wrong name: no rename.
+	for c: Array in [[false, 6], [true, 6], [true, 1]]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		var items: Array = []
+		var lines: Array = []
+		for i in 24:
+			items.append_array([901 + i / 4, (i % 4) * 64, 11 + i, 7, 1])
+		for i in 6:
+			lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr(items), 100)
+		e.call("set_bus_fix", (8 | 32) | (4194304 if c[0] else 0))
+		e.call("step_to", 110)
+		var first: int = 15 + int(c[1])
+		e.call("observe", arr(_read(902, 110, [[first, 7, 48, 1], [first + 1, 7, 112, 1], [first + 2, 7, 176, 1],
+				[first + 3, 7, 240, 1]])), 110)
+		var at: Array[int] = []
+		for i in 6:
+			var v: PackedInt64Array = e.call("piece_items", 901 + i)
+			for q in range(0, v.size(), 4):
+				at.append(i * 256 + int(v[q + 3]))
+		at.sort()
+		var gap := 0
+		for q in range(1, at.size()):
+			gap = maxi(gap, at[q] - at[q - 1])
+		var slips := int(e.call("wire_stats").get("read_slips", -1))
+		_check(slips == (1 if c[0] and c[1] == 6 else 0), "read-slip %s: counted %d" % [c, slips])
+		if c[1] == 6:
+			_check(at.size() == (24 if c[0] else 18) and gap < 128, "read-slip %s: %d items, largest step %d" % [c, at.size(), gap])
+		_check(bool(e.call("ledger_ok")), "read-slip %s: ledger ok" % [c])
+
+
+func _slip_line(on: bool, holes: Array = []) -> RefCounted:
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e.call("set_window", 32)
+	var items: Array = []
+	var lines: Array = []
+	for i in 24:
+		if not i in holes:
+			items.append_array([901 + i / 4, (i % 4) * 64, 11 + i, 7, 1])
+	for i in 6:
+		lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+	e.call("build", arr(lines), arr(items), 100)
+	e.call("set_bus_fix", (8 | 32) | (4194304 if on else 0))
+	e.call("step_to", 110)
+	return e
+
+
+func _slip_ids(e: RefCounted) -> Array:
+	var out: Array = []
+	for i in 6:
+		var v: PackedInt64Array = e.call("piece_items", 901 + i)
+		for q in range(0, v.size(), 4):
+			out.append(int(v[q]))
+	return out
+
+
+func _names_leave() -> void:
+	# (--belt-v2-names-leave) a full line of 24, the third belt read with its names two places further on and one item gone: the
+	# line's names go two places back. The last two (33, 34) are beyond the back then; off: they stood at the front, 5 belts off.
+	for on: bool in [false, true]:
+		var e := _slip_line(false)
+		e.call("set_bus_fix", 8388608 if on else 0)
+		e.call("observe", arr(_read(903, 110, [[17, 7, 0, 1], [18, 7, 64, 1], [19, 7, 128, 1], [21, 7, 192, 1]])), 110)
+		var ids := _slip_ids(e)
+		_check(ids.size() == 24 and ids.slice(8, 12) == [17, 18, 19, 21], "names-leave %s: 24 places, the belt read is right (%s)" % [on, ids])
+		var ring: bool = ids.find(33) in [0, 1] and ids.find(34) in [0, 1]
+		_check(ring != on, "names-leave %s: names off the back at the front: %s" % [on, ring])
+		_check(int(e.call("wire_stats").get("names_left", -1)) == int(on), "names-leave %s: counted" % on)
+		_check(bool(e.call("ledger_ok")), "names-leave %s: ledger ok" % on)
+	# a longer one (120 places), read in the middle: not turned. The belt read is put right, the two
+	# names pushed out at the back are unknown now, all others stay
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e.call("set_window", 32)
+	var items: Array = []
+	var lines: Array = []
+	for i in 120:
+		items.append_array([901 + i / 4, (i % 4) * 64, 1001 + i, 7, 1])
+	for i in 30:
+		lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+	e.call("build", arr(lines), arr(items), 100)
+	e.call("set_bus_fix", 8388608)
+	e.call("step_to", 110)
+	e.call("observe", arr(_read(916, 110, [[1059, 7, 0, 1], [1060, 7, 64, 1], [1061, 7, 128, 1], [1063, 7, 192, 1]])), 110)
+	var got: PackedInt64Array = e.call("line_items", int(e.call("line_of", 901)))
+	var names := {}
+	var far := 0  # names away from the belt read (and the one ahead) that changed
+	for i in 120:
+		names[int(got[i * 3])] = true
+		far += int((i < 56 or i >= 64) and i < 118 and int(got[i * 3]) != 1001 + i)
+	_check(got.size() == 360 and names.size() == 120 and far == 0, "names-leave, long run: %d names, %d changed away from the belt read" % [names.size(), far])
+	_check(not names.has(1119) and not names.has(1120), "names-leave, long run: the names pushed out are gone")
+	_check(int(got[180]) == 1059 and int(got[183]) == 1060 and int(got[186]) == 1061 and int(got[189]) == 1063, "names-leave, long run: the belt read is right")
+
+
+func _shift_far() -> void:
+	# (--belt-v2-shift-far) a full line of 24 standing at a held end, a read at 105 that agrees. At 110 the last belt's read names
+	# the front item, 20 places away: 5 belts in 5 ticks no lane runs (16 a tick). Off: the line moves by that and is empty but
+	# for that belt. Real ones still move it: 4 ids agreeing, the lane last read 20 ticks before, one belt back.
+	# (--belt-v2-edge-names: every item stands where the read has it, so neither may move the full lane: only names change)
+	for c: Array in [[false, true, false], [true, true, false], [false, false, false], [true, false, false], [true, true, true], [true, false, true]]:
+		var on: bool = c[0]
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		e.call("set_relabel", true)
+		e.call("set_edge_names", c[2])
+		var items: Array = []
+		var lines: Array = []
+		for i in 24:
+			items.append_array([901 + i / 4, (i % 4) * 64, 11 + i, 7, 1])
+		for i in 6:
+			lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_SINK, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr(items), 80)
+		e.call("set_bus_fix", (8 | 32 | 16384) | (16777216 if on else 0))
+		e.call("sink", 80, 901, 0, 0, false)
+		var seen: int = 105 if c[1] else 90
+		e.call("step_to", seen)
+		e.call("observe", arr(_read(906, seen, [[31, 7, 0, 1], [32, 7, 64, 1], [33, 7, 128, 1], [34, 7, 192, 1]])
+				+ _read(901, seen, [[11, 7, 0, 1], [12, 7, 64, 1], [13, 7, 128, 1], [14, 7, 192, 1]])
+				+ _read(905, seen, [[27, 7, 0, 1], [28, 7, 64, 1], [29, 7, 128, 1], [30, 7, 192, 1]])), seen)
+		e.call("step_to", 110)
+		var last: Array = [[11, 7, 0, 1], [91, 7, 64, 1], [92, 7, 128, 1], [93, 7, 192, 1]] if c[1] \
+				else [[27, 7, 0, 1], [28, 7, 64, 1], [29, 7, 128, 1], [30, 7, 192, 1]]
+		e.call("observe", arr(_read(906, 110, last)), 110)
+		var ids := _slip_ids(e)
+		var far := int(e.call("wire_stats").get("shifts_far", -1))
+		if c[2]:
+			_check(ids.size() == 24 and ids.slice(-4) == last.map(func(x: Array) -> int: return x[0]), "edge-names, %s: the lane stays full, the belt read is right (%s)" % ["wrong name" if c[1] else "really back one belt", ids])
+		elif c[1]:
+			_check(ids.size() == (24 if on else 4), "shift-far %s, wrong name: %d items (%s)" % [on, ids.size(), ids])
+			_check(far == int(on), "shift-far %s, wrong name: counted %d" % [on, far])
+			_check(ids.slice(-4) == [11, 91, 92, 93], "shift-far %s, wrong name: the belt read is right" % on)
+		else:
+			_check(ids.size() == 20 and ids[0] == 11 and far == 0, "shift-far %s, really back one belt: %s, %d" % [on, ids, far])
+		_check(bool(e.call("ledger_ok")), "shift-far %s: ledger ok" % on)
+
+
+## A loop of 36 belts, `n` items `step` apart from place 0, moving 8 a tick; the names of
+## the items a and b are swapped.
+func _ring_far_eng(on: bool, n: int, step: int, a: int, b: int, off_by: int) -> RefCounted:
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e.call("set_window", 32)
+	var lines: Array = []
+	var items: Array = []
+	for i in 36:
+		lines.append_array([901 + i, 256, 8, 901 + (i + 35) % 36, END_NEXT, SHAPE_STRAIGHT])
+	for q in n:
+		var pl := posmod(q * step + off_by, 36 * 256)
+		items.append_array([901 + pl / 256, pl % 256, 11 + (b if q == a else a if q == b else q), 7, 1])
+	e.call("build", arr(lines), arr(items), 100)
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ring-far=%s" % ("on" if on else "off")]))
+	e.call("set_bus_fix", BeltV2.bus_fix_mask())
+	return e
+
+
+## What the game has on belt k at tick t: item q at q * step - 8 * (t - 100).
+func _ring_far_read(k: int, t: int, n: int, step: int) -> Array:
+	var its: Array = []
+	for q in n:
+		var pl := posmod(q * step - 8 * (t - 100), 36 * 256)
+		if pl / 256 == k:
+			its.append([pl % 256, 11 + q])
+	its.sort()
+	return _read(901 + k, t, its.map(func(x: Array) -> Array: return [x[1], 7, x[0], 1]))
+
+
+## Items of the game that the engine has nothing within an eighth of a tile of, and items with the right name there.
+func _ring_far_off(e: RefCounted, t: int, n: int, step: int) -> Array:
+	var have := {}
+	var snap: PackedInt64Array = e.call("snapshot")
+	for i in range(0, snap.size(), 5):
+		have[(int(snap[i]) - 901) * 256 + int(snap[i + 1])] = int(snap[i + 2])
+	var none := 0
+	var named := 0
+	for q in n:
+		var pl := posmod(q * step - 8 * (t - 100), 36 * 256)
+		var found := false
+		for d in range(-32, 33):
+			var at: int = have.get(posmod(pl + d, 36 * 256), -1)
+			if at >= 0:
+				found = true
+				named += int(at == 11 + q)
+		none += int(not found)
+	return [none, named]
+
+
+func _ring_far() -> void:
+	# (--belt-v2-ring-far) the 0.3.4 fault: a full loop, all right but for two names 60 places apart. A read of a belt whose only
+	# known name is one of the two: the loop must not move by those 15 belts.
+	for on: bool in [false, true]:
+		var e := _ring_far_eng(on, 140, 64, 41, 101, 0)
+		e.call("step_to", 104)
+		# belt 10 holds items 41..44 at tick 104 (32 on); the game has put another in place of 42 and 43, and 44 is not told
+		e.call("observe", arr(_read(911, 104, [[52, 7, 32, 1], [901, 7, 96, 1], [902, 7, 160, 1]])), 104)
+		var r := _ring_far_off(e, 104, 140, 64)
+		_check(int(e.call("wire_stats").get("shifts_ring_far", -1)) == int(on), "ring-far %s: counted" % on)
+		_check(int(r[1]) >= 134 if on else int(r[1]) < 20, "ring-far %s: %d of 140 items still have their place and name" % [on, r[1]])
+		_check(bool(e.call("ledger_ok")), "ring-far %s: ledger ok" % on)
+	# a loop a quarter full that really is 3 belts back, last read long ago: moved as a whole as before
+	var was: Array = []
+	for on: bool in [false, true]:
+		var back := _ring_far_eng(on, 36, 256, 0, 0, 768)
+		back.call("step_to", 220)
+		back.call("observe", arr(_ring_far_read(10, 220, 36, 256)), 220)
+		was.append(_ring_far_off(back, 220, 36, 256))
+		_check(int(back.call("wire_stats").get("shifts_ring_far", -1)) == 0, "ring-far %s: a loop that is really 3 belts back is not held" % on)
+	_check(int(was[1][0]) == 0 and int(was[1][1]) >= 33 and was[0] == was[1], "ring-far: a loop that is really 3 belts back is moved (%s)" % [was])
+
+
+func _ring_far_run() -> void:
+	# (--belt-v2-ring-far) the same going on, on a loop of 120 belts with inner corners (106 long) and the little gaps a game's loop
+	# has: a run of 100 names 8 places off, about six belts read every 6 ticks, 600 ticks, 4 runs. A full lane must not get a hole
+	# of 8 items; before, up to 91.
+	var worst := [0, 0]
+	for sd: int in [0, 1, 7, 12]:
+		for on in 2:
+			worst[on] = maxi(worst[on], int(_ring_far_hole(on == 1, 1000 + sd)[0]))
+	_check(worst[0] >= 8, "ring-far false, 4 runs: the fault shows, a hole of %d items" % worst[0])
+	_check(worst[1] < 8, "ring-far true, 4 runs: the widest hole is %d items" % worst[1])
+	# three kinds in turn, the wrong names with their kinds: no big hole either, and not more items of a wrong kind
+	var hole := 0
+	var kinds := [0, 0]
+	for sd: int in [0, 1, 7, 12]:
+		for on in 2:
+			var r := _ring_far_hole(on == 1, 1000 + sd, 3)
+			kinds[on] += int(r[1])
+			hole = maxi(hole, int(r[0])) if on == 1 else hole
+	_check(hole < 8, "ring-far true, mixed loop: the widest hole is %d items" % hole)
+	_check(kinds[1] <= kinds[0], "ring-far, mixed loop: wrong kinds on / off %d / %d" % [kinds[1], kinds[0]])
+	# the known weak case: 85 % full, the client really 6 belts behind. The loop comes right belt by belt, so that takes longer than
+	# with the switch off (docs/SWITCHES.md). Only asked: once every belt was read, at most 40 of its about 395 items aren't right
+	# (19 with three kinds at speed 32, none in the others when this was written)
+	for k: int in [1, 3]:
+		for speed: int in [8, 32]:
+			var r := _ring_far_hole(true, 1000, k, 15, 1536, speed)
+			_check(int(r[2]) <= 40, "ring-far true, 85 %% full and 6 belts behind, %d kinds, speed %d: %d items not right at the end" % [k, speed, r[2]])
+
+
+## One run of _ring_far_run: [the widest hole (items) that came to be, items of a wrong kind over all updates, items without one
+## of their kind in their place after every belt was read once more at the end]. `kinds` in turn, `drop` % of the items left out,
+## the client `behind` (1/256 tile; no wrong names then).
+func _ring_far_hole(on: bool, rng_seed: int, kinds := 1, drop := 0, behind := 0, speed := 8) -> Array:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = rng_seed
+	var n := 120
+	var lines: Array = []
+	var off := PackedInt32Array()
+	var length := 0
+	for i in n:
+		var corner: bool = i in [0, 1, n / 2, n / 2 + 1]
+		off.append(length)
+		lines.append_array([1000 + i, 106 if corner else 256, speed, 1000 + (i + n - 1) % n, END_NEXT, 1 if corner else 0])
+		length += 106 if corner else 256
+	off.append(length)
+	var gaps := {30: 38, 200: 612, 330: 44, 331: 30}
+	var at := PackedInt32Array()
+	var slot := 0
+	var x := 0
+	while x < length - 63:
+		x += int(gaps.get(slot, 0))
+		slot += 1
+		if drop == 0 or rng.randi_range(1, 100) > drop:
+			at.append(x)
+		x += 64
+	var m := at.size()
+	var first := rng.randi_range(0, m - 1)
+	var phase := behind if behind != 0 else rng.randi_range(-20, 20)
+	var items: Array = []
+	for q in m:
+		var pl := posmod(at[q] + phase, length)
+		var pk := off.bsearch(pl, false) - 1
+		var rel := posmod(q - first, m)
+		var id: int = (first + (rel + 8) % 100) % m if rel < 100 and behind == 0 else q
+		items.append_array([1000 + pk, pl - off[pk], 5000 + id, 7 + id % kinds, 1])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ring-far=%s" % ("on" if on else "off")]))
+	var e: RefCounted = BeltV2.new().eng
+	e.call("set_bus_fix", BeltV2.bus_fix_mask())
+	e.call("build", arr(lines), arr(items), 1000)
+	var widest := 0
+	var wrong := 0
+	var left := 0
+	for t in range(1006, 1606, 6):
+		var belts := {}
+		var from := rng.randi_range(0, n - 1)
+		for q in 6:
+			belts[(from + q) % n if rng.randf() < 0.7 else rng.randi_range(0, n - 1)] = true
+		if t == 1600:
+			for k in n:
+				belts[k] = true
+		var obs: Array = []
+		for k: int in belts:
+			var its: Array = []
+			for q in m:
+				var pl := posmod(at[q] - (t - 1000) * speed, length)
+				if pl >= off[k] and pl < off[k + 1]:
+					its.append([pl - off[k], 5000 + q])
+			its.sort()
+			obs += _read(1000 + k, t, its.map(func(i: Array) -> Array: return [i[1], 7 + (int(i[1]) - 5000) % kinds, i[0], 1]))
+		e.call("observe", arr(obs), t)
+		var snap: PackedInt64Array = e.call("snapshot")
+		var have := PackedInt32Array()
+		var kind_at := {}
+		for i in range(0, snap.size(), 5):
+			have.append(off[int(snap[i]) - 1000] + int(snap[i + 1]))
+			kind_at[have[-1]] = int(snap[i + 3])
+		have.sort()
+		for i in have.size():
+			var step := have[i] - have[i - 1] if i > 0 else have[0] + length - have[have.size() - 1]
+			widest = maxi(widest, (step - 612) / 64 - 1) # 612: the loop's own gap
+		left = 0
+		for q in m:
+			var pl := posmod(at[q] - (t - 1000) * speed, length)
+			var bi := have.bsearch(pl)
+			var got := -1
+			for h: int in [bi % have.size(), bi - 1]:
+				var d := absi(have[h] - pl)
+				if mini(d, length - d) <= 32 and got != 7 + q % kinds:
+					got = kind_at[have[h]]
+			wrong += int(got >= 0 and got != 7 + q % kinds)
+			left += int(got != 7 + q % kinds)
+	return [widest, wrong, left]
+
+
+func _shift_touch() -> void:
+	# (--belt-v2-shift-touch) four items packed near the end, five more behind them 128 apart, all moving. The read of the end belt
+	# shows it one item further on: the four move up; those behind weren't late and stay where they are. Off: they move too.
+	for on: bool in [false, true]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		var items: Array = []
+		var lines: Array = []
+		for i in 4:
+			items.append_array([901 + (i * 64 + 80) / 256, (i * 64 + 80) % 256, 11 + i, 7, 1])
+		for i in 5:
+			items.append_array([902 + (i * 128 + 144) / 256, (i * 128 + 144) % 256, 15 + i, 7, 1])
+		for i in 6:
+			lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr(items), 100)
+		e.call("set_shift_run", true)
+		e.call("set_shift_keep", true)
+		e.call("set_bus_fix", 33554432 if on else 0)
+		e.call("step_to", 101)
+		var before := _touch_places(e)
+		e.call("observe", arr(_read(901, 101, [[11, 7, 0, 1], [12, 7, 64, 1], [13, 7, 128, 1], [14, 7, 192, 1]])), 101)
+		var after := _touch_places(e)
+		var moved := 0
+		for u in range(15, 20):
+			moved += int(int(after.get(u, -1)) != int(before[u]))
+		_check(int(after.get(14, -1)) == 192, "shift-touch %s: the end belt is the game's (%s)" % [on, after])
+		_check(moved == (0 if on else 5), "shift-touch %s: %d of the 5 behind moved (%s -> %s)" % [on, moved, before, after])
+		_check(int(e.call("wire_stats").get("shifts_touch", -1)) == int(on), "shift-touch %s: counted" % on)
+		_check(bool(e.call("ledger_ok")), "shift-touch %s: ledger ok" % on)
+
+
+func _touch_places(e: RefCounted) -> Dictionary:
+	var out := {}
+	for i in 6:
+		var v: PackedInt64Array = e.call("piece_items", 901 + i)
+		for q in range(0, v.size(), 4):
+			out[int(v[q])] = i * 256 + int(v[q + 3])
+	return out
+
+
+func _shift_room() -> void:
+	# (--belt-v2-shift-room) a moving packed line of 16, one update reads its first belt as the engine has it and its third belt
+	# 3 and a half places further back: off tears the belt between them open, on fills the room; a gap that was there stays;
+	# with the second belt read too (empty), nothing is put on it
+	for c: Array in [[false, false, false], [true, false, false], [true, true, false], [true, false, true]]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		e.call("set_cross_piece_ask", true)  # (as in the client)
+		var items: Array = []
+		var lines: Array = []
+		for i in 16:
+			var at := 256 + i * 64 - (128 if c[1] and i < 3 else 0)
+			items.append_array([901 + at / 256, at % 256, 11 + i, 7, 1])
+		for i in 6:
+			lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr(items), 100)
+		e.call("set_bus_fix", 67108864 if c[0] else 0)
+		e.call("set_shift_keep", true)  # (as in the client)
+		e.call("step_to", 104)
+		var was := _slip_places(e)
+		var first: Array = []
+		for i in 16:
+			if was[i] < 256:
+				first.append([11 + i, 7, was[i], 1])
+		var third: int = was[3]
+		var read: Array = []
+		for i in range(3, 16):
+			var p := third + (i - 3) * 64 + 224
+			if p >= 512 and p < 768:
+				read.append([11 + i, 7, p - 512, 1])
+		e.call("observe", arr(_read(901, 104, first) + (_read(902, 104, []) if c[2] else []) + _read(903, 104, read)), 104)
+		var at := _slip_places(e)
+		var gap := 0
+		for q in range(1, at.size()):
+			gap = maxi(gap, at[q] - at[q - 1])
+		var st: Dictionary = e.call("wire_stats")
+		var fills: bool = c[0] and not c[1] and not c[2]
+		_check(int(st.get("shift_rooms", -1)) == (1 if fills else 0), "shift-room %s: counted (%s)" % [c, st.get("shift_rooms")])
+		_check(gap < 128 if fills else gap >= 256, "shift-room %s: largest step %d (%s -> %s)" % [c, gap, was, at])
+		if not c[2]:
+			_check(at.size() == (19 if fills else 16), "shift-room %s: %d items" % [c, at.size()])
+		_check(bool(e.call("ledger_ok")), "shift-room %s: ledger ok" % [c])
+
+
+func _stand_fill() -> void:
+	# (--belt-v2-stand-fill) the game's lane is full and stands; ours has a standing row on its first belt and nothing behind it
+	# but the two items a read put on the last belt. The same read again ("same", or "late": it comes 6 ticks after its tick):
+	# off, they run off into the empty belts and the hole stays; on, the lane is full up to the row, and when the row goes on it
+	# goes along. Nothing is filled when the lane ran: other items of the kind at the same places ("others"), one slot on
+	# ("slot"), a little on ("moved"); nor when the belt read has a gap ("loose") or a belt on the way was read empty ("gap")
+	var again := {"same": [[31, 0], [32, 64]], "late": [[31, 0], [32, 64]], "others": [[41, 0], [42, 64]], "slot": [[32, 0], [33, 64]],
+			"moved": [[31, 0], [32, 64]], "loose": [[31, 0], [32, 96]], "gap": [[31, 0], [32, 64]]}
+	for c: Array in [[false, "same"], [true, "same"], [true, "late"], [true, "others"], [true, "slot"], [true, "moved"], [true, "loose"], [true, "gap"]]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		var lines: Array = []
+		for i in 6:
+			lines.append_array([901 + i, 256, 16, -1 if i == 0 else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr([901, 0, 11, 7, 1, 901, 64, 12, 7, 1, 901, 128, 13, 7, 1, 901, 192, 14, 7, 1]), 100)
+		e.call("set_bus_fix", 134217728 if c[0] else 0)
+		e.call("step_to", 104)
+		var second: Array = []
+		for p: Array in again[c[1]]:
+			second.append([p[0], 7, p[1], 1])
+		var first: Array = [[31, 7, 8 if c[1] == "moved" else 0, 1], [32, 7, 96 if c[1] == "loose" else (72 if c[1] == "moved" else 64), 1]]
+		e.call("observe", arr(_read(906, 104, first)), 104)
+		e.call("step_to", 116 if c[1] == "late" else 110)
+		var said: Array = _read(904, 109, []) if c[1] == "gap" else []
+		e.call("observe", arr(said + _read(906, 110, second)), 116 if c[1] == "late" else 110)
+		e.call("step_to", 120)
+		var at := _slip_places(e)
+		var gap := 0
+		for q in range(1, at.size()):
+			gap = maxi(gap, at[q] - at[q - 1])
+		var fills: bool = c[0] and c[1] in ["same", "late"]
+		var st: Dictionary = e.call("wire_stats")
+		_check(int(st.get("stand_fills", -1)) == int(fills), "stand-fill %s: counted (%s)" % [c, st.get("stand_fills")])
+		_check(gap == 64 and at.size() == 22 if fills else gap > 500, "stand-fill %s: largest step %d, %d items (%s)" % [c, gap, at.size(), at])
+		if fills:
+			e.call("take", 121, 11, 901)
+			e.call("step_to", 130)
+			var on := _slip_places(e)
+			_check(on.size() == 21 and on[20] == 1280, "stand-fill %s: goes along when the row goes on (%s)" % [c, on])
+		_check(bool(e.call("ledger_ok")), "stand-fill %s: ledger ok" % [c])
+
+
+func _stand_fill_not() -> void:
+	# (--belt-v2-stand-fill) what stands with nothing ahead of it: at a belt a circuit or frost stopped ("stopped", told at the
+	# update's tick, after the read's), also when it runs again by the second read ("runs again") and when it stopped before
+	# with the lanes ("held"); and at the end of a line that a belt was built onto since, a read from before it coming after
+	# ("built"). The room there is a real gap: it stays. "restart": the row ahead went on after the second read and before it
+	# came: filled as it was at the read's tick, and all of it goes along
+	for c: String in ["stopped", "runs again", "held", "built", "restart"]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		var lines: Array = []
+		for i in 6:
+			if c != "built" or i != 4:
+				lines.append_array([901 + i, 256, 16, -1 if i == 0 or (c == "built" and i == 5) else 900 + i, END_DEAD, SHAPE_STRAIGHT])
+		e.call("build", arr(lines), arr([901, 0, 11, 7, 1, 901, 64, 12, 7, 1, 901, 128, 13, 7, 1, 901, 192, 14, 7, 1]), 100)
+		e.call("set_bus_fix", 134217728)
+		if c in ["runs again", "held"]:
+			e.call("schedule", arr([9, 101, 904, 1, 0, 0, 0, 0]))
+		e.call("step_to", 104)
+		var row: Array = [[31, 7, 0, 1], [32, 7, 64, 1]]
+		e.call("observe", arr(_read(906, 104, row)), 104)
+		e.call("step_to", 109)
+		if c == "built":
+			e.call("patch", arr([905, 256, 16, 904, END_DEAD, SHAPE_STRAIGHT, 906, 256, 16, 905, END_DEAD, SHAPE_STRAIGHT]), arr([]), arr([]), arr([905]), 109)
+		if c == "restart":
+			e.call("take", 112, 11, 901)
+		e.call("step_to", 116 if c == "restart" else 110)
+		if c == "stopped":
+			e.call("schedule", arr([9, 110, 904, 1, 0, 0, 0, 0]))
+		elif c == "runs again":
+			e.call("schedule", arr([9, 110, 904, 0, 0, 0, 0, 0]))
+		e.call("observe", arr(_read(906, 110 if c == "restart" else 108, row)), 116 if c == "restart" else 110)
+		var st: Dictionary = e.call("wire_stats")
+		_check(int(st.get("stand_fills", -1)) == int(c == "restart"), "stand-fill not, %s: counted (%s)" % [c, st.get("stand_fills")])
+		e.call("step_to", 130)
+		var at := _slip_places(e)
+		var gap := 0
+		for q in range(1, at.size()):
+			gap = maxi(gap, at[q] - at[q - 1])
+		_check(at.size() == (21 if c == "restart" else 6), "stand-fill not, %s: %d items (%s)" % [c, at.size(), at])
+		if c == "restart":
+			_check(gap == 64, "stand-fill not, restart: largest step %d (%s)" % [gap, at])
+		_check(bool(e.call("ledger_ok")), "stand-fill not, %s: ledger ok" % c)
+
+
+func _slip_places(e: RefCounted) -> Array:
+	var out: Array = []
+	for i in 6:
+		var v: PackedInt64Array = e.call("piece_items", 901 + i)
+		for q in range(0, v.size(), 4):
+			out.append(i * 256 + int(v[q + 3]))
+	out.sort()
+	return out
+
+
+func _read_slip_real() -> void:
+	# (--belt-v2-read-slip) lines that really changed. The belt read must hold what the game has on it (ids, kinds, within an
+	# item's length of the place) and no other belt may lose or gain a place because of a rename
+	for c: Array in [
+		# an inserter took two items off the second belt, the line behind closed up and is in a step; the first belt, read at the
+		# same tick, still has its names: they stay
+		["taken ahead", [], _read(901, 110, [[11, 7, 0, 1], [12, 7, 64, 1], [13, 7, 128, 1], [14, 7, 192, 1]]),
+				903, [[21, 7, 16, 1], [22, 7, 80, 1], [23, 7, 144, 1], [24, 7, 208, 1]], 1],
+		# another item in between, of another kind
+		["another kind", [], [], 902, [[17, 7, 48, 1], [99, 8, 112, 1], [18, 7, 176, 1], [19, 7, 240, 1]], 1],
+		# taken by hand from the belt itself: a gap in the read, on a line that is full here, and on one with its own gap
+		["a real gap", [], [], 902, [[17, 7, 48, 1], [18, 7, 112, 1], [21, 7, 240, 1]], 0],
+		["a gap in both", [6], [], 902, [[18, 7, 48, 1], [19, 7, 112, 1], [21, 7, 240, 1]], 0],
+	]:
+		var e := _slip_line(true, c[1])
+		var before := _slip_ids(e).size()
+		e.call("observe", arr((c[2] as Array) + _read(int(c[3]), 110, c[4])), 110)
+		_check(int(e.call("wire_stats").get("read_slips", -1)) == int(c[5]), "read-slip real, %s: taken for names only %d" % [c[0], c[5]])
+		if c[5] == 0:
+			var off := _slip_line(false, c[1])
+			off.call("observe", arr((c[2] as Array) + _read(int(c[3]), 110, c[4])), 110)
+			_check(_slip_ids(e) == _slip_ids(off), "read-slip real, %s: as with the switch off" % c[0])
+			continue
+		var v: PackedInt64Array = e.call("piece_items", int(c[3]))
+		var right: bool = v.size() == (c[4] as Array).size() * 4
+		for q in (c[4] as Array).size() if right else 0:
+			var it: Array = c[4][q]
+			right = right and int(v[q * 4]) == it[0] and int(v[q * 4 + 1]) == it[1] and absi(int(v[q * 4 + 3]) - int(it[2])) < 64
+		_check(right, "read-slip real, %s: the belt read is the game's (%s)" % [c[0], v])
+		_check(_slip_ids(e).size() == before, "read-slip real, %s: no place lost or gained (%s)" % [c[0], _slip_ids(e)])
+		if c[0] == "taken ahead":
+			_check(_slip_ids(e).slice(0, 4) == [11, 12, 13, 14], "read-slip real, taken ahead: the first belt's names stay")
+		_check(bool(e.call("ledger_ok")), "read-slip real, %s: ledger ok" % c[0])
+	# two taken with no read further ahead to tell: renamed (the read can't be told from late names), and right again, nothing
+	# too many, once the line's other belts are read
+	var e := _slip_line(true)
+	e.call("observe", arr(_read(903, 110, [[21, 7, 16, 1], [22, 7, 80, 1], [23, 7, 144, 1], [24, 7, 208, 1]])), 110)
+	e.call("step_to", 112)
+	var ids: Array = [11, 12, 13, 14, 15, 16]
+	ids.append_array(range(19, 35))
+	var truth: Array = []
+	for i in 6:
+		var on_belt: Array = []
+		for q in range(i * 4, mini(i * 4 + 4, ids.size())):
+			on_belt.append([ids[q], 7, (q % 4) * 64, 1])
+		truth.append_array(_read(901 + i, 112, on_belt))
+	e.call("observe", arr(truth), 112)
+	_check(_slip_ids(e) == ids, "read-slip real, unseen: right after the next reads (%s)" % [_slip_ids(e)])
+	_check(bool(e.call("ledger_ok")), "read-slip real, unseen: ledger ok")
+
+
+func _creep_rule() -> void:
+	# (--belt-v2-creep-budget) a full lane leading out stood, then its walls name the same front item nearer the end. A yellow
+	# one 4 on in 6 ticks creeps: it goes those 4 and stands. A blue one 16 on ran two items and 16 (the wall keeps the name
+	# till the next read): it must run on, as with the rule off. Without that, undergrounds and side-loads had twice the holes
+	for c: Array in [[8, 44, true, true], [24, 32, true, false], [24, 32, false, false], [24, 44, true, true]]:
+		var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+		e.call("set_window", 32)
+		e.call("set_creep_budget", c[2])
+		var items: Array = []
+		for i in 16:
+			items.append_array([901 + i / 4, 48 + (i % 4) * 64, 11 + i, 7, 1])
+		e.call("build", arr([901, 256, c[0], -1, END_SINK, SHAPE_STRAIGHT, 902, 256, c[0], 901, END_DEAD, SHAPE_STRAIGHT,
+				903, 256, c[0], 902, END_DEAD, SHAPE_STRAIGHT, 904, 256, c[0], 903, END_DEAD, SHAPE_STRAIGHT]), arr(items), 100)
+		for t: int in [100, 106, 112]:
+			e.call("step_to", t)
+			e.call("observe", arr([OBS_WALL, 901, t, 11, 48]), t)
+		var held := (e.call("piece_items", 901) as PackedInt64Array).duplicate()
+		e.call("step_to", 118)
+		e.call("observe", arr([OBS_WALL, 901, 118, 11, c[1]]), 118)
+		e.call("step_to", 136)
+		var v: PackedInt64Array = e.call("piece_items", 901)
+		var st: Dictionary = e.call("wire_stats")
+		_check(held.size() >= 4 and int(held[0]) == 11, "creep rule %s: held before (%s)" % [c, held])
+		_check(v.size() >= 4 and (int(v[0]) == 11) == bool(c[3]), "creep rule %s: %s (%s)" % [c, "goes a bit and stands" if c[3] else "runs on", v])
+		_check(int(st.get("creep_lets", -1)) == (1 if c[3] else 0) and int(st.get("creep_runs", -1)) == (1 if c[2] and not c[3] else 0),
+				"creep rule %s: counted (%s, %s)" % [c, st.get("creep_lets"), st.get("creep_runs")])
+
+
+func _row_with_hint() -> void:
+	# (--belt-v2-row-hint-fronts) the bridge ends a side's rows with a row of no fronts beside the hint of a crossing: off lets
+	# both inputs go, on holds the fronts the hint names
+	for on: bool in [false, true]:
+		var e := _side([[IN0, 5, 21, 7, 1], [IN1, 5, 22, 7, 1]])
+		e.call("set_bus_fix", 524288 if on else 0)
+		e.call("step_to", 110)
+		e.call("observe", arr([OBS_HINT, UNIT_SIDE, 110, 0, 0, 21, 22, OBS_ROW, UNIT_SIDE, 110, 100, 0, 0]), 110)
+		_check(_open_holds(e) == (2 if on else 0), "row-hint-fronts=%s: %d open holds" % [on, _open_holds(e)])
+		_check(int(e.call("wire_stats").get("row_hint_fronts", -1)) == (1 if on else 0), "row-hint-fronts=%s counted" % on)
+		# a row of no fronts at another tick than the hint's still lets them go
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 116, 112, 0, 0]), 116)
+		_check(_open_holds(e) == 0, "row-hint-fronts=%s: a later empty row ends the holds" % on)
+	# (--belt-v2-row-teach) the engine has 20 ahead of the front a row names: off leaves it, on lets it cross as a hint would
+	for on: bool in [false, true]:
+		var e := _side([[IN0, 5, 20, 7, 1], [IN0, 69, 21, 7, 1]])
+		e.call("set_bus_fix", 1048576 if on else 0)
+		e.call("step_to", 110)
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 110, 100, 21, 0]), 110)
+		var fates := _calls(e).filter(func(c: Dictionary) -> bool: return c.kind == CALL_FATE and c.uid == 20)
+		_check(fates.size() == (1 if on else 0), "row-teach=%s: %d fates of the item ahead" % [on, fates.size()])
+
+
 func _row_fates() -> void:
 	for mode: int in [0, 1024, 1024 | 2048]:
 		var e := _side([[IN0, 5, 21, 7, 1], [IN0, 69, 22, 7, 1], [IN0, 133, 23, 7, 1]])
@@ -676,6 +1359,30 @@ func _row_mid() -> void:
 		var ends := _calls(e).filter(func(x: Dictionary) -> bool: return x.kind == CALL_END_HOLD)
 		_check(ends.size() == 1 and ends[0].a == int(c[3]),
 				"row-mid %d since %d tick %d: hold ends at %d (got %s)" % [c[0], c[1], c[2], c[3], ends])
+
+
+## (--belt-v2-row-since-max) a row that last saw the old front long ago lets it go at most that many ticks before the row
+## (0 = at `since`, before); a younger one as the row says; row-mid takes its share of what is left.
+func _row_since_max() -> void:
+	var cases := [
+		[0, 0, 112, 136, 112],
+		[6, 0, 112, 136, 130],
+		[6, 0, 132, 136, 132],
+		[6, 50, 112, 136, 133],
+	]
+	for c: Array in cases:
+		var e := _side([[IN0, 5, 21, 7, 1]])
+		e.call("set_bus_fix", 4096)
+		e.call("set_row_since_max", int(c[0]))
+		e.call("set_row_mid", int(c[1]))
+		e.call("step_to", 110)
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, 110, 105, 21, 0]), 110)
+		_calls(e)
+		e.call("step_to", int(c[3]))
+		e.call("observe", arr([OBS_ROW, UNIT_SIDE, int(c[3]), int(c[2]), 0, 0]), int(c[3]))
+		var ends := _calls(e).filter(func(x: Dictionary) -> bool: return x.kind == CALL_END_HOLD)
+		_check(ends.size() == 1 and ends[0].a == int(c[4]),
+				"row-since-max %d mid %d since %d tick %d: hold ends at %d (got %s)" % [c[0], c[1], c[2], c[3], c[4], ends])
 
 
 func _sh() -> void:

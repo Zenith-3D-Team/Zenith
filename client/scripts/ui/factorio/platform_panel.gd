@@ -10,6 +10,11 @@ extends "res://scripts/ui/factorio/platform_info.gd"
 
 const Wire := preload("res://scripts/util/wire.gd")
 
+## The platforms there are, their names, or those being deleted changed (or whether they can be edited).
+signal list_changed
+## Somebody's Zenith had a platform deleted, since this client connected (Factorio writes it in the chat).
+signal deletion_ordered(platform_name: String, by: String)
+
 ## Space locations that aren't planets: nothing to drop to.
 const NOT_PLANETS := ["solar-system-edge", "shattered-planet"]
 
@@ -19,6 +24,14 @@ var on := 0
 var here := ""
 var destinations: Array = []
 var platforms := {}  # index -> Dictionary
+## The bridge can delete and rename platforms: an older one sends no `dl` and knows neither command.
+var editable := false
+## Those being deleted: index -> {"n" (name), "ends" (the game's tick it is gone), "by" ("" unknown)}.
+var deleting := {}
+## How many ticks a deletion can be undone (0: the bridge doesn't know).
+var deletion_ticks := 0
+var _list_sig := ""
+var _heard := false
 ## The platform the view is on, set by factorio_ui.gd every frame: -1 the character's (`on`), 0 none
 ## (a planet, or the map or space map, whose frame has its own panel), else the platform watched
 ## in the remote view.
@@ -62,8 +75,11 @@ func _drop_if_there() -> void:
 
 ## A new surface (`welcome` or `surface`): the next `plat` fills in.
 func surface_changed(platform_index: int, planet: String) -> void:
+	var moved := on != platform_index
 	on = platform_index
 	here = planet
+	if moved:
+		list_changed.emit()
 	if on == 0:
 		dropping_to = ""
 		choose_drop([])
@@ -77,6 +93,11 @@ func reset() -> void:
 	choose_drop([])
 	platforms.clear()
 	destinations = []
+	deleting = {}
+	editable = false
+	_list_sig = ""
+	_heard = false
+	list_changed.emit()
 	refresh()
 
 
@@ -88,10 +109,33 @@ func handle(msg: Dictionary) -> void:
 	for rec in Wire.array(msg.get("l")):
 		if rec is Dictionary:
 			platforms[int(rec.get("i", 0))] = rec
+	_take_deleting(msg)
 	if on == 0:
 		dropping_to = ""
 	refresh()
 	_drop_if_there()
+
+
+func _take_deleting(msg: Dictionary) -> void:
+	var was := deleting
+	editable = msg.has("dl")
+	deletion_ticks = int(msg.get("dt", 0))
+	deleting = {}
+	for r in Wire.array(msg.get("dl")):
+		if r is Array and r.size() >= 4:
+			deleting[int(r[0])] = {"n": str(r[1]), "ends": int(msg.get("k", 0)) + int(r[2]), "by": str(r[3])}
+	var names := {}
+	for i: int in platforms:
+		names[i] = str(platforms[i].get("n", ""))
+	var sig := "%s|%s|%s|%d" % [editable, names, deleting.keys(), on]  # (`on`: its bin is grey)
+	if sig != _list_sig:
+		_list_sig = sig
+		list_changed.emit()
+	if _heard:
+		for i: int in deleting:
+			if not was.has(i) and str(deleting[i]["by"]) != "":
+				deletion_ordered.emit(str(deleting[i]["n"]), str(deleting[i]["by"]))
+	_heard = true
 
 
 ## How big the nearest planet of a route is in the sky, 0 to 1, at `t` (0 at its start, 1 at its

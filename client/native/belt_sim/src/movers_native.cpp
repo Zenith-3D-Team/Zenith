@@ -1705,8 +1705,9 @@ Array MoversNative::mv_ingest(const Variant &p_list, bool p_deltas, int p_puppet
 		double p_grid_size, bool p_fogging, const Ref<MoversNative> &p_store) {
 	PackedInt32Array fallback;
 	PackedInt32Array grid_moves;
-	PackedFloat32Array creature_placed;
-	PackedFloat32Array fog_checks;
+	// (float64: a unit number above 16,777,216 doesn't fit a float32 exactly)
+	PackedFloat64Array creature_placed;
+	PackedFloat64Array fog_checks;
 
 	auto process_one = [&](int32_t unit, int32_t proto_id, int32_t x, int32_t y, int32_t orient) {
 		if (unit == p_puppet_unit) {
@@ -1846,15 +1847,15 @@ Array MoversNative::mv_ingest(const Variant &p_list, bool p_deltas, int p_puppet
 						grid_moves.push_back(ncz);
 					}
 				} else if (tr.is_creature) {
-					creature_placed.push_back((float)unit);
-					creature_placed.push_back((float)tr.target_x);
-					creature_placed.push_back((float)tr.height);
-					creature_placed.push_back((float)tr.target_z);
+					creature_placed.push_back((double)unit);
+					creature_placed.push_back(tr.target_x);
+					creature_placed.push_back(tr.height);
+					creature_placed.push_back(tr.target_z);
 				}
 				if (p_fogging) {
-					fog_checks.push_back((float)unit);
-					fog_checks.push_back((float)tr.target_x);
-					fog_checks.push_back((float)tr.target_z);
+					fog_checks.push_back((double)unit);
+					fog_checks.push_back(tr.target_x);
+					fog_checks.push_back(tr.target_z);
 				}
 			}
 		}
@@ -2766,7 +2767,253 @@ Array MoversNative::pack_health_bars(const Basis &p_cam_basis, const PackedVecto
 	return out;
 }
 
+// Factorio's pip is 7 pixels at 32 pixels a tile (core utility-sprites, health_bar_*_pip), and a bar has as many as fit
+// into the entity's selection box, counted down (measured in its pictures: 22 on 5 tiles, 18 on 4, 13 on 3, 9 on 2, 7 on
+// 1.6), filled as far as whole pips go (a quarter of 22, 18, 13, 9 and 7: 5, 4, 3, 2 and 1).
+static const float PIP_TILES = 7.0f / 32.0f;
+
+// The camera's axes, and `down`: down the picture along the ground, towards the camera, or towards its foot when it looks
+// straight down.
+struct BarAxes {
+	Vector3 right, up, back, down;
+	explicit BarAxes(const Basis &b) :
+			right(b.get_column(0).normalized()), up(b.get_column(1).normalized()), back(b.get_column(2).normalized()) {
+		down = Vector3(back.x - up.x, 0.0f, back.z - up.z);
+		down = down.length_squared() > 1e-6f ? down.normalized() : Vector3(0, 0, 1);
+	}
+};
+
+static void write_pips(float *o, const BarAxes &a, const Vector3 &foot, float rx, float rz, float width, int row, float ratio, bool shield) {
+	float reach = rz < 0.0f ? rx : std::fabs(a.down.x) * rx + std::fabs(a.down.z) * rz;
+	int pips = std::max(1, (int)std::floor(width / PIP_TILES + 1e-3f));
+	ratio = std::clamp(ratio, 0.0f, 1.0f);
+	// (What still lives shows a pip.)
+	int filled = std::clamp((int)std::floor(ratio * pips + 1e-3f), shield ? 0 : 1, pips);
+	float colour = shield ? 3.0f : (ratio < 1.0f / 3.0f ? 0.0f : (ratio < 2.0f / 3.0f ? 1.0f : 2.0f));
+	float wide = pips * PIP_TILES;
+	// From the selection box's left edge, its top at the box's lower edge.
+	Vector3 at = foot + a.down * reach + a.right * ((wide - width) * 0.5f) - a.up * (PIP_TILES * (0.5f + row));
+	o[0] = a.right.x * wide; o[1] = a.up.x * PIP_TILES; o[2] = a.back.x; o[3] = at.x;
+	o[4] = a.right.y * wide; o[5] = a.up.y * PIP_TILES; o[6] = a.back.y; o[7] = at.y;
+	o[8] = a.right.z * wide; o[9] = a.up.z * PIP_TILES; o[10] = a.back.z; o[11] = at.z;
+	o[12] = (float)pips;
+	o[13] = (float)filled;
+	o[14] = colour;
+}
+
+PackedInt64Array MoversNative::bars_heard(const Dictionary &p_health, const Dictionary &p_shields, int p_most, int p_again) {
+	bars.clear();
+	std::unordered_map<int64_t, BarPlace> kept;
+	PackedInt64Array ask;
+	std::vector<int64_t> known, unknown;
+	auto met = [&](int64_t unit) {
+		if (kept.find(unit) != kept.end()) {
+			return;
+		}
+		auto it = bar_places.find(unit);
+		if (it == bar_places.end()) {
+			unknown.push_back(unit);
+			return;
+		}
+		kept[unit] = it->second;
+		if (it->second.moving) {
+			ask.push_back(unit);
+		} else {
+			known.push_back(unit);
+		}
+	};
+	Array units = p_health.keys();
+	for (int64_t i = 0; i < units.size(); i++) {
+		Bar b;
+		b.unit = (int64_t)units[i];
+		b.ratio = (float)(double)p_health[units[i]];
+		bars.push_back(b);
+		met(b.unit);
+	}
+	units = p_shields.keys();
+	for (int64_t i = 0; i < units.size(); i++) {
+		Bar b;
+		b.unit = (int64_t)units[i];
+		b.ratio = (float)(double)p_shields[units[i]];
+		b.shield = true;
+		b.row = p_health.has(units[i]) ? 1 : 0;
+		bars.push_back(b);
+		if (b.row == 0) {
+			met(b.unit);
+		}
+	}
+	bar_places.swap(kept);
+	// (In turn, so that one that can't be placed doesn't keep the others waiting.)
+	size_t take = std::min(unknown.size(), (size_t)std::max(p_most, 0));
+	for (size_t i = 0; i < take; i++) {
+		ask.push_back(unknown[(bars_next_unknown + i) % unknown.size()]);
+	}
+	bars_next_unknown = unknown.empty() ? 0 : (bars_next_unknown + take) % unknown.size();
+	take = std::min(known.size(), (size_t)std::max(p_again, 0));
+	for (size_t i = 0; i < take; i++) {
+		ask.push_back(known[(bars_next_known + i) % known.size()]);
+	}
+	bars_next_known = known.empty() ? 0 : (bars_next_known + take) % known.size();
+	bars_dirty = true;
+	return ask;
+}
+
+void MoversNative::bars_place(int64_t p_unit, const Vector3 &p_foot, const Vector3 &p_dims) {
+	bars_dirty = true;
+	if (p_dims.z <= 0.0f) {
+		bar_places.erase(p_unit);
+		return;
+	}
+	BarPlace &b = bar_places[p_unit];
+	b.foot = p_foot;
+	b.dims = p_dims;
+	b.moving = false;
+}
+
+void MoversNative::bars_moving(int64_t p_unit) {
+	bar_places[p_unit].moving = true;
+}
+
+void MoversNative::bars_remove(int64_t p_unit) {
+	bar_places.erase(p_unit);
+	bars_dirty = true;
+}
+
+void MoversNative::bars_clear() {
+	bar_places.clear();
+	bars.clear();
+	bars_next_known = 0;
+	bars_next_unknown = 0;
+	bars_dirty = true;
+}
+
+int MoversNative::bars_count() {
+	int n = 0;
+	for (const Bar &b : bars) {
+		auto it = bar_places.find(b.unit);
+		n += it != bar_places.end() && !it->second.moving ? 1 : 0;
+	}
+	return n;
+}
+
+PackedFloat32Array MoversNative::bars_pack(const Basis &p_cam_basis, int p_capacity) {
+	const int stride = 16;
+	int cap = std::max(p_capacity, 0);
+	PackedFloat32Array out;
+	out.resize((int64_t)cap * stride);
+	float *w = out.ptrw();
+	std::memset(w, 0, (size_t)cap * stride * sizeof(float));
+	BarAxes a(p_cam_basis);
+	int n = 0;
+	for (const Bar &b : bars) {
+		auto it = bar_places.find(b.unit);
+		if (it == bar_places.end() || it->second.moving || n >= cap) {
+			continue;
+		}
+		const BarPlace &p = it->second;
+		write_pips(w + (int64_t)n * stride, a, p.foot, p.dims.x, p.dims.y, p.dims.z, b.row, b.ratio, b.shield);
+		n++;
+	}
+	bars_dirty = false;
+	return out;
+}
+
+PackedFloat32Array MoversNative::pack_health_pips(const Basis &p_cam_basis, const PackedVector3Array &p_feet, const PackedInt32Array &p_slots,
+		const PackedFloat32Array &p_dims, const PackedFloat32Array &p_ratios, const PackedByteArray &p_kinds, int p_capacity) const {
+	const int stride = 16;
+	int64_t n = std::min(std::min((int64_t)p_feet.size(), (int64_t)p_slots.size()), (int64_t)p_dims.size() / 4);
+	n = std::min(n, std::min((int64_t)p_ratios.size(), (int64_t)p_kinds.size()));
+	int64_t cap = std::max(p_capacity, 0);
+	n = std::min(n, cap);
+	PackedFloat32Array out;
+	out.resize(cap * stride);
+	float *w = out.ptrw();
+	std::memset(w, 0, (size_t)cap * stride * sizeof(float));
+	BarAxes a(p_cam_basis);
+	const Vector3 *feet = p_feet.ptr();
+	const int32_t *slots = p_slots.ptr();
+	const float *dims = p_dims.ptr();
+	const float *ratios = p_ratios.ptr();
+	const uint8_t *kinds = p_kinds.ptr();
+	for (int64_t i = 0; i < n; i++) {
+		if (slots[i] < -1) {
+			continue;  // gone: an instance without size
+		}
+		const float *d = dims + i * 4;
+		write_pips(w + i * stride, a, slots[i] >= 0 ? rec_position(slots[i]) : feet[i], d[0], d[1], d[2], (int)d[3], ratios[i], kinds[i] == 1);
+	}
+	return out;
+}
+
+// A repeatable 0..1 for card `k` of a sticker.
+static float sticker_rand(float seed, int k, float salt) {
+	double v = std::sin((double)seed * 12.9898 + k * 78.233 + salt * 37.719) * 43758.5453;
+	return (float)(v - std::floor(v));
+}
+
+PackedFloat32Array MoversNative::pack_stickers(const PackedVector3Array &p_feet, const PackedInt32Array &p_slots,
+		const PackedFloat32Array &p_owners, const PackedInt32Array &p_counts, const Vector3 &p_eye, const Vector2 &p_size,
+		const Color &p_tint, int p_frames, double p_frame, double p_elapsed, int p_capacity) const {
+	const int stride = 20;
+	int64_t owners = std::min(std::min((int64_t)p_feet.size(), (int64_t)p_slots.size()),
+			std::min((int64_t)p_owners.size() / 6, (int64_t)p_counts.size()));
+	const Vector3 *feet = p_feet.ptr();
+	const int32_t *slots = p_slots.ptr();
+	const float *own = p_owners.ptr();
+	const int32_t *counts = p_counts.ptr();
+	int cap = std::max(p_capacity, 0);
+	PackedFloat32Array out;
+	out.resize((int64_t)cap * stride);
+	float *w = out.ptrw();
+	std::memset(w, 0, (size_t)cap * stride * sizeof(float));
+	int frames = std::max(p_frames, 1);
+	int at = 0;
+	for (int64_t i = 0; i < owners; i++) {
+		const float *s = own + i * 6;
+		if (slots[i] < -1 || p_elapsed > s[4]) {
+			at += counts[i];  // (instances without size)
+			continue;
+		}
+		Vector3 foot = slots[i] >= 0 ? rec_position(slots[i]) : feet[i];
+		// On the side the camera sees, not inside the body.
+		foot += (p_eye - foot).normalized() * s[5];
+		for (int k = 0; k < counts[i]; k++, at++) {
+			if (at >= cap) {
+				return out;
+			}
+			float *o = w + (int64_t)at * stride;
+			// (A lone card sits in the middle.)
+			float turn = sticker_rand(s[3], k, 1.0f) * (float)TAU_D;
+			float out_by = counts[i] > 1 ? std::sqrt(sticker_rand(s[3], k, 2.0f)) * s[0] : 0.0f;
+			float high = counts[i] > 1 ? sticker_rand(s[3], k, 3.0f) : 0.5f;
+			o[0] = p_size.x;
+			o[5] = p_size.y;
+			o[10] = 1.0f;
+			o[3] = foot.x + std::cos(turn) * out_by;
+			o[7] = foot.y + s[1] + (s[2] - s[1]) * high;
+			o[11] = foot.z + std::sin(turn) * out_by;
+			o[12] = p_tint.r;
+			o[13] = p_tint.g;
+			o[14] = p_tint.b;
+			o[15] = p_tint.a;
+			double frame = p_frame + sticker_rand(s[3], k, 4.0f) * frames;
+			o[16] = (float)std::floor(frame - std::floor(frame / frames) * frames);
+		}
+	}
+	return out;
+}
+
 void MoversNative::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("bars_heard", "health", "shields", "most", "again"), &MoversNative::bars_heard);
+	ClassDB::bind_method(D_METHOD("bars_place", "unit", "foot", "dims"), &MoversNative::bars_place);
+	ClassDB::bind_method(D_METHOD("bars_moving", "unit"), &MoversNative::bars_moving);
+	ClassDB::bind_method(D_METHOD("bars_remove", "unit"), &MoversNative::bars_remove);
+	ClassDB::bind_method(D_METHOD("bars_clear"), &MoversNative::bars_clear);
+	ClassDB::bind_method(D_METHOD("bars_count"), &MoversNative::bars_count);
+	ClassDB::bind_method(D_METHOD("bars_changed"), &MoversNative::bars_changed);
+	ClassDB::bind_method(D_METHOD("bars_pack", "cam_basis", "capacity"), &MoversNative::bars_pack);
+	ClassDB::bind_method(D_METHOD("pack_health_pips", "cam_basis", "feet", "slots", "dims", "ratios", "kinds", "capacity"), &MoversNative::pack_health_pips);
+	ClassDB::bind_method(D_METHOD("pack_stickers", "feet", "slots", "owners", "counts", "eye", "size", "tint", "frames", "frame", "elapsed", "capacity"), &MoversNative::pack_stickers);
 	ClassDB::bind_method(D_METHOD("cargo_dropped", "data", "slots", "live", "c_even", "c_odd"), &MoversNative::cargo_dropped);
 	ClassDB::bind_method(D_METHOD("write_xforms", "data", "slots", "count", "buf", "c_even", "c_odd", "inv_rate", "mode"), &MoversNative::write_xforms);
 	ClassDB::bind_method(D_METHOD("skipped"), &MoversNative::skipped);

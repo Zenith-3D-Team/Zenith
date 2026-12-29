@@ -12,6 +12,13 @@ local profile = require("scripts.profile")
 local corpses = require("scripts.corpses")
 local world_chunk = require("scripts.world_chunk")
 local change_detect = require("scripts.change_detect")
+local nests = require("scripts.nests")
+local tree_looks = require("scripts.tree_looks")
+local blasts = require("scripts.blasts")
+local remains = require("scripts.remains")
+local circuits = require("scripts.circuits")
+local loaded = require("scripts.loaded")
+local bs_options = require("scripts.belt_sim_options")
 
 local M = {}
 
@@ -21,9 +28,8 @@ local function cev034()
 end
 
 local function hand034()
-  local opts = package.loaded["scripts.belt_sim_options"]
-  local o = opts and opts.O
-  return o ~= nil and o.opt_034_master ~= false and o.hand_geom_034 == true
+  local o = bs_options.O
+  return o.opt_034_master ~= false and o.hand_geom_034 == true
 end
 
 local function obs034()
@@ -31,65 +37,60 @@ local function obs034()
   return f ~= nil and f.opt_034_master == true and f.obs_cache_034 == true
 end
 
-local function notify_hand_geom(si, unit, e)
+local function notify_hand_geom(si, unit)
   if obs034() then
-    local obs = package.loaded["scripts.obs_cache"]
-    if obs and obs.invalidate_geometry then
-      obs.invalidate_geometry(si, unit)
-    elseif obs and obs.invalidate_entity then
-      obs.invalidate_entity(e or unit, si)
-    end
+    loaded.tell("obs_cache", "invalidate_geometry", si, unit)
   end
   if hand034() then
-    local ins = package.loaded["scripts.inserters"]
-    if ins and ins.invalidate_geometry then
-      ins.invalidate_geometry(si, unit)
-    else
-      local bs = package.loaded["scripts.belt_sim"]
-      if bs and bs.hand and bs.hand.invalidate_geometry then
-        bs.hand.invalidate_geometry(si, unit)
-      end
-    end
+    loaded.tell("inserters", "invalidate_geometry", si, unit)  -- (which tells belt_sim_hand.lua)
   end
 end
 
-local WIRE_KEYS
 local function get_wire_connectors_false(e) return e.get_wire_connectors(false) end
 local function read_conn_count(c) return c.connection_count end
 local function read_wire_type(c) return c.wire_type end
 local function read_connections(c) return c.connections end
 local function read_conn_target_unit(conn) return conn.target.owner.unit_number end
+local function read_conn_target(conn)
+  local target = conn.target
+  return target.owner.unit_number, target.wire_connector_id
+end
 
 -- Avoids allocating connector.connections tables for unwired connectors while falling back to
 -- world.wire_signature if any connector property is missing or raises an error.
 local function fast_wire_signature(entity)
-  if not WIRE_KEYS then
-    WIRE_KEYS = { [defines.wire_type.copper] = "w", [defines.wire_type.red] = "r", [defines.wire_type.green] = "g" }
-  end
+  local wire_keys, second = world_chunk.wire_defines()
+  local two -- does the entity have second connectors: its type, read once it has a wire
   local ok_c, conns = pcall(get_wire_connectors_false, entity)
   if not ok_c or type(conns) ~= "table" then
     return world.wire_signature(entity)
   end
   local out = nil
-  for _, connector in pairs(conns) do
+  for id, connector in pairs(conns) do
     local ok_n, cnt = pcall(read_conn_count, connector)
     if not ok_n or type(cnt) ~= "number" then
       return world.wire_signature(entity)
     end
     if cnt > 0 then
       local ok_w, wt = pcall(read_wire_type, connector)
-      local key = ok_w and WIRE_KEYS[wt] or nil
+      local key = ok_w and wire_keys[wt] or nil
       if key then
         local ok_list, list = pcall(read_connections, connector)
         if not ok_list or type(list) ~= "table" then
           return world.wire_signature(entity)
         end
+        if two == nil then
+          two = world_chunk.TWO_CONNECTORS[entity.type] or false
+        end
         for _, connection in pairs(list) do
-          local ok_u, unit = pcall(read_conn_target_unit, connection)
+          local ok_u, unit, far = pcall(two and read_conn_target or read_conn_target_unit, connection)
           if not ok_u then
             return world.wire_signature(entity)
           end
           if unit then
+            if two then
+              unit = unit * 4 + (second[far] and 2 or 0) + (second[id] and 1 or 0)
+            end
             out = out or {}
             local bucket = out[key]
             if not bucket then
@@ -125,8 +126,10 @@ local WIRE_INTERVAL = 30
 -- Belt shapes depend on their neighbours, so a change to one belt can bend the ones next to it.
 local BELT_TYPES = registry.BELT_SET
 
+-- (Not another team's out of sight, world.hidden.)
 local function watched(entity)
   return entity and entity.valid and registry.is_static(entity.type) and world.is_subscribed(entity.surface, entity.position)
+    and not world.hidden(entity)
 end
 
 -- The wires the client was just sent with an entity's record, as the wire look's last look
@@ -233,6 +236,20 @@ local function refresh_neighbour_belts(entity)
   end
 end
 
+-- A pump's record says when it is joined to rails on supports (world_chunk.lua `er`), so those beside such a rail just
+-- built are told again. (Once the rail is gone no wagon stands there: nothing to tell.)
+local function refresh_pumps_near(entity)
+  local p = entity.position
+  for _, pump in pairs(entity.surface.find_entities_filtered({
+    area = { { p.x - 5, p.y - 5 }, { p.x + 5, p.y + 5 } }, type = "pump",
+  })) do
+    world.bump(pump.surface.index, pump.position, pump) -- (its chunk may be another than the rail's, and out of the client's square)
+    if watched(pump) then
+      refresh_send(pump)
+    end
+  end
+end
+
 -- Pipes next to an entity with fluid boxes connect to it (or stop connecting when it goes), so
 -- their records change. Removals are looked at next tick, once the entity is gone.
 local function refresh_pipes_near(surface, box)
@@ -275,6 +292,13 @@ local function fluid_neighbours_changed(entity, later)
   end
 end
 
+-- A circuit network's recipe raises no event: alt_mode's watch of wired machines sees it (it can't require this module).
+alt_mode.on_watched_change = function(e)
+  if e.type == "assembling-machine" or e.type == "rocket-silo" then
+    fluid_neighbours_changed(e, false)
+  end
+end
+
 -- Functions called with each entity built, changed or removed (map.lua forgets its charts there).
 M.listeners = {}
 -- Functions called with an entity whose settings were set again (pasted, its window closed, Zenith's own screen):
@@ -285,6 +309,9 @@ M.configure_listeners = {}
 M.remove_listeners = {}
 -- Called when rolling stock is recoloured (trains.lua M.mark_dirty, Q20; avoids circular require).
 M.on_stock_recoloured = nil
+-- Called with a client's state and the unit of a machine that lives on where the client is sent its `del`: a mod moved
+-- it (machine_state.lua, which reaches this module by way of obs_cache.lua).
+M.on_moved_away = nil
 
 local function run_configure_listeners(entity)
   for _, f in ipairs(M.configure_listeners) do
@@ -294,6 +321,8 @@ end
 
 function M.configured(entity, geom_reason)
   if entity and entity.valid then
+    -- A recipe set in the game's window or pasted there can give or take a machine's pipe connections.
+    fluid_neighbours_changed(entity, false)
     if geom_reason ~= false and cev034() then
       local si = entity.surface and entity.surface.index or nil
       change_detect.notify_geometry(si, entity.unit_number, geom_reason or "configured", entity)
@@ -302,23 +331,17 @@ function M.configured(entity, geom_reason)
       change_detect.update_settings_sig(entity)
     end
     run_configure_listeners(entity)
-    local bs = package.loaded["scripts.belt_sim"]
-    if bs and bs.on_world_mutated then
-      bs.on_world_mutated(entity, "configured")
-    end
+    loaded.tell("belt_sim", "on_world_mutated", entity, "configured")
   end
 end
 
-local function tell(entity)
-  world.touched(entity)
+local function tell(entity, force_shared)
+  world.touched(entity, force_shared)
   alt_mode.on_entity_changed(entity)
   for _, f in ipairs(M.listeners) do
     f(entity)
   end
-  local bs = package.loaded["scripts.belt_sim"]
-  if bs and bs.on_world_mutated then
-    bs.on_world_mutated(entity, "entity")
-  end
+  loaded.tell("belt_sim", "on_world_mutated", entity, "entity")
 end
 
 -- events_enqueue (perf.lua, the bridge UPS plan's step 5): a game event about an entity the client watches
@@ -456,8 +479,9 @@ added_work = function(entity)
   fluid_neighbours_changed(entity, false)
   -- Building removes the decoratives under the entity: in every chunk its box reaches (a rocket
   -- silo by a chunk's edge cleared its neighbour's too, which wasn't sent again).
-  if entity and entity.valid then
+  if entity and entity.valid and not world.hidden(entity) then
     world.decoratives_changed_in(entity.surface, entity.bounding_box)
+    remains.built(entity)
   end
   if watched(entity) then
     send_entity("add", entity)
@@ -466,16 +490,19 @@ added_work = function(entity)
       refresh_neighbour_belts(entity)
     end
   end
+  if entity and entity.valid and string.sub(entity.type, 1, 9) == "elevated-" then
+    refresh_pumps_near(entity)
+  end
 end
 
 local RECOLOURED = { locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
   ["train-stop"] = true }
 
-function M.changed(entity)
+function M.changed(entity, force_shared)
   if cev034() and entity and entity.valid then
     change_detect.update_settings_sig(entity)
   end
-  tell(entity)
+  tell(entity, force_shared)
   changed_work(entity, take_pending(entity))
 end
 
@@ -488,6 +515,22 @@ changed_work = function(entity, pending)
     if BELT_TYPES[entity.type] then
       refresh_neighbour_belts(entity)
     end
+  end
+end
+
+-- Runs fn(...) for every client; session.lua puts its own in (it requires this module).
+M.everyone = function(fn, ...)
+  fn(...)
+end
+
+-- A command of this client's set an entity's settings: M.changed, for every client. `told`: Factorio's own event told the
+-- others, so for this client alone, unless the operation on a combinator's display (`before`: circuits.operation until
+-- then) is another one now.
+function M.settings_changed(entity, before, told)
+  if told and circuits.operation(entity) == before then
+    M.changed(entity)
+  else
+    M.everyone(M.changed, entity)
   end
 end
 
@@ -511,10 +554,7 @@ end
 -- the client drew only the one turned).
 local function rotated(entity, changed)
   if obs034() and entity and entity.valid then
-    local obs = package.loaded["scripts.obs_cache"]
-    if obs and obs.invalidate_entity then
-      obs.invalidate_entity(entity)
-    end
+    loaded.tell("obs_cache", "invalidate_entity", entity)
   end
   if cev034() and entity and entity.valid then
     local si = entity.surface and entity.surface.index or nil
@@ -537,19 +577,19 @@ end
 
 -- The events' side (events_enqueue): the listeners told now, the rest queued for M.tick. An entity the client
 -- doesn't watch has nothing to queue (no record goes): the old path, which reads nothing more for it.
-local function event_with(entity, kind)
+local function event_with(entity, kind, force_shared)
   if not (perf.on("events_enqueue") and watched(entity)) then
     if kind == "add" then
       M.added(entity)
     else
-      M.changed(entity)
+      M.changed(entity, force_shared)
     end
     return
   end
   if cev034() and entity and entity.valid then
     change_detect.update_settings_sig(entity)
   end
-  tell(entity)
+  tell(entity, force_shared)
   enqueue(entity, kind)
 end
 
@@ -557,8 +597,8 @@ function M.event_added(entity)
   event_with(entity, "add")
 end
 
-function M.event_changed(entity)
-  event_with(entity, "upd")
+function M.event_changed(entity, force_shared)
+  event_with(entity, "upd", force_shared)
 end
 
 function M.event_rotated(entity)
@@ -682,6 +722,44 @@ function M.removal_message(entity)
   }
 end
 
+-- Entities the bridge itself is about to take away where Factorio raises nothing. Returns what to call once it has: each
+-- client that saw one that is gone gets its `del`. Read before, as only a valid entity says where it is and who sees it.
+-- `mined`: by this client's character, for the others a player's mining (`by`).
+function M.leaving(list, mined)
+  local acting, msgs, units = storage.f3d, {}, {}
+  for i, e in ipairs(list) do
+    units[i] = e.unit_number
+  end
+  M.everyone(function()
+    local s = storage.f3d
+    for i, e in ipairs(list) do
+      local msg = M.removal_message(e)
+      if msg then
+        msg.by = mined and s ~= acting and "p" or nil
+        msgs[s] = msgs[s] or {}
+        msgs[s][i] = msg
+      end
+    end
+  end)
+  return function()
+    M.everyone(function()
+      local s = storage.f3d
+      local own, colors = msgs[s], s.turret_colors
+      for i, e in ipairs(list) do
+        if not e.valid then
+          if colors and units[i] then
+            colors[units[i]] = nil
+          end
+          local msg = own and own[i]
+          if msg then
+            transport.send_reliable_priority(msg, math.floor(msg.x / 8192), math.floor(msg.y / 8192))
+          end
+        end
+      end
+    end)
+  end
+end
+
 -- (K22, /f3d-perf mined_tell) An entity the bridge itself is about to remove where Factorio raises nothing (a
 -- player-less character's mining): what listens hears of it now, as M.removed's listeners do (the belt simulation
 -- drops its lanes next tick). The removal message is the caller's, once it happened: should the mining fail, what
@@ -689,6 +767,8 @@ end
 function M.removing(entity)
   if entity and entity.valid then
     tell(entity)
+    remains.going(entity)
+    tree_looks.gone(entity)
   end
 end
 
@@ -718,6 +798,7 @@ function M.removed(entity, by)
     changed_work(entity, nil)
   end
   tell(entity)
+  remains.going(entity)
   if entity.valid then
     for _, f in ipairs(M.remove_listeners) do
       f(entity)
@@ -849,7 +930,7 @@ function M.on_object_destroyed(event)
       return
     end
     local pos = { x = wc.x, y = wc.y }
-    world.bump(wc.s, pos)
+    world.bump(wc.s, pos, nil, nil, "watched_cliff")
     local surface = game.get_surface(wc.s)
     if surface and world.is_subscribed(surface, pos) then
       transport.send_reliable_priority({
@@ -867,20 +948,9 @@ end
 -- Deconstructing an area (planner, shortcut, cut) deletes the ghosts in it at once and raises no
 -- event for them, so `act` runs between a look at the ghosts before and after: those gone get `del`.
 function M.deconstructing(surface, area, force, act)
-  local before = {}
-  for _, g in pairs(surface.find_entities_filtered({ area = area, type = { "entity-ghost", "tile-ghost" }, force = force })) do
-    local msg = M.removal_message(g)
-    if msg then
-      local p = g.position
-      before[#before + 1] = { g, msg, math.floor(p.x / 32), math.floor(p.y / 32) }
-    end
-  end
+  local gone = M.leaving(surface.find_entities_filtered({ area = area, type = { "entity-ghost", "tile-ghost" }, force = force }))
   act()
-  for _, b in ipairs(before) do
-    if not b[1].valid then
-      transport.send_reliable_priority(b[2], b[3], b[4])
-    end
-  end
+  gone()
 end
 
 -- Wires added or removed between existing poles and combinators near the focus raise no event in
@@ -905,9 +975,12 @@ local function watch_wires(s)
       local before = s.wire_sigs[unit]
       seen[unit] = sig
       if before and before ~= sig then
+        local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
         if cev034() then
-          local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
           change_detect.notify_geometry(si, unit, "wires", e)
+        end
+        if perf.on("rev_extra_events") and si then
+          world.bump(si, e.position, e, nil, "watch_wires", true)
         end
         if watched(e) then
           send_entity("upd", e)
@@ -958,9 +1031,12 @@ local function watch_wire_strip(s)
       local before = sigs[unit]
       sigs[unit], at[unit], mine[unit] = sig, strip, true
       if before and before ~= sig then
+        local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
         if cev034() then
-          local si = (e.surface and e.surface.index) or (storage and storage.f3d and storage.f3d.surface_index) or (world.surface() and world.surface().index)
           change_detect.notify_geometry(si, unit, "wires", e)
+        end
+        if perf.on("rev_extra_events") and si then
+          world.bump(si, e.position, e, nil, "watch_wires", true)
         end
         if watched(e) then
           send_entity("upd", e)
@@ -1063,7 +1139,7 @@ local function refresh_cliffs_at(at)
     type = "cliff",
   })
   for _, cliff in pairs(cliffs) do
-    world.bump(at.surface, cliff.position)
+    world.bump(at.surface, cliff.position, nil, nil, "refresh_cliffs")
     if watched(cliff) then
       refresh_send(cliff)
     end
@@ -1079,6 +1155,7 @@ function M.tick()
     end
   end
   drain_events(s)
+  blasts.tick()
   if rate.due("wires", WIRE_INTERVAL) then
     if perf.on("wire_strips") then
       watch_wire_strip(s)
@@ -1128,8 +1205,7 @@ function M.refresh_turrets(force, player, new_col)
               end
             end
             if matched then
-              world.bump(surf.index, e.position)
-              M.event_changed(e)
+              M.event_changed(e, "refresh_turrets")
             end
           end
         end
@@ -1204,7 +1280,10 @@ local function on_entity_settings_pasted(event)
     M.configured(e, c_on and "entity_paste" or nil)
   else
     M.configured(e, false)
-    notify_hand_geom(si, e.unit_number, e)
+    notify_hand_geom(si, e.unit_number)
+  end
+  if circuits.OPERATION[e.type] then
+    M.event_changed(e) -- its record has the symbol on its display
   end
   if si then
     world.bump(si, e.position)
@@ -1214,7 +1293,8 @@ end
 local function on_blueprint_settings_pasted(event)
   local c_on = cev034()
   local h_on = hand034()
-  if not (c_on or h_on) or not event then
+  local rev_on = perf.on("rev_extra_events")
+  if not event then
     return
   end
   local ok_e, e = pcall(read_ev_field, event, "entity")
@@ -1225,10 +1305,21 @@ local function on_blueprint_settings_pasted(event)
   if not (e and e.valid) then
     return
   end
+  if not (c_on or h_on) then
+    fluid_neighbours_changed(e, false) -- (a blueprint's recipe; the paths below send the pipes themselves)
+    if rev_on then
+      world.touched(e, nil, true)
+    end
+    return
+  end
   local ok_s, surf = pcall(read_ev_field, e, "surface")
   local si = (ok_s and surf and surf.valid) and surf.index or nil
   if not c_on then
-    notify_hand_geom(si, e.unit_number, e)
+    fluid_neighbours_changed(e, false)
+    if rev_on then
+      world.touched(e, nil, true)
+    end
+    notify_hand_geom(si, e.unit_number)
     return
   end
   local ok_pd, prev_dir = pcall(read_ev_field, event, "previous_direction")
@@ -1312,7 +1403,7 @@ local function notify_teleport_old(s, e, old_si, new_si, ox, oy, moved)
     return
   end
   world.bump(old_si, old_p)
-  if registry.is_static(e.type) and world.is_subscribed(old_surf, old_p) then
+  if registry.is_static(e.type) and world.is_subscribed(old_surf, old_p) and not world.hidden(e, old_surf, old_p) then
     transport.send_reliable_priority({
       t = "del",
       u = e.unit_number or 0,
@@ -1320,6 +1411,9 @@ local function notify_teleport_old(s, e, old_si, new_si, ox, oy, moved)
       x = world.fixed(ox),
       y = world.fixed(oy),
     }, math.floor(ox / 32), math.floor(oy / 32))
+    if s and e.unit_number and M.on_moved_away then
+      M.on_moved_away(s, e.unit_number)
+    end
     if s and BELT_TYPES[e.type] then
       s.belt_refresh = s.belt_refresh or {}
       s.belt_refresh[#s.belt_refresh + 1] = { surface = old_si, x = ox, y = oy }
@@ -1339,11 +1433,11 @@ end
 local function on_script_raised_teleported(event)
   local c_on = cev034()
   local h_on = hand034()
-  local bs_opts = package.loaded["scripts.belt_sim_options"]
-  local bso = bs_opts and bs_opts.O or nil
-  local bs_tel = h_on or (bso ~= nil and bso.opt_034_master ~= false
+  local bso = bs_options.O
+  local bs_tel = h_on or (bso.opt_034_master ~= false
       and (bso.anchor_034 == true or bso.anchor_chest_034 == true or bso.hand_geom_034 == true))
-  if not (c_on or bs_tel) or not event then
+  local rev_on = perf.on("rev_extra_events")
+  if not (c_on or bs_tel or rev_on) or not event then
     return
   end
   local ok_e, e = pcall(read_ev_field, event, "entity")
@@ -1363,20 +1457,23 @@ local function on_script_raised_teleported(event)
   local oy = old_pos and (old_pos.y or old_pos[2]) or nil
   local pos = e.position
   local nx, ny = pos and pos.x or nil, pos and pos.y or nil
+  local moved = (old_si ~= new_si) or (ox ~= nil and oy ~= nil and nx ~= nil and ny ~= nil and (ox ~= nx or oy ~= ny))
   if not c_on then
+    if rev_on then
+      if moved and old_si and ox and oy then
+        world.bump(old_si, { x = ox, y = oy }, e, nil, nil, true)
+      end
+      world.touched(e, nil, true)
+    end
     if h_on then
       if old_si and old_si ~= new_si then
-        notify_hand_geom(old_si, u, e)
+        notify_hand_geom(old_si, u)
       end
-      notify_hand_geom(new_si, u, e)
+      notify_hand_geom(new_si, u)
     end
-    local bs = package.loaded["scripts.belt_sim"]
-    if bs and bs.on_entity_teleported then
-      bs.on_entity_teleported(e, old_si, ox, oy, new_si, nx, ny)
-    end
+    loaded.tell("belt_sim", "on_entity_teleported", e, old_si, ox, oy, new_si, nx, ny)
     return
   end
-  local moved = (old_si ~= new_si) or (ox ~= nil and oy ~= nil and nx ~= nil and ny ~= nil and (ox ~= nx or oy ~= ny))
 
   take_pending(e, old_si, ox, oy)
   if s and s.evq and s.evq.sa_u and u then
@@ -1401,10 +1498,7 @@ local function on_script_raised_teleported(event)
         s.wire_at[u] = nil
       end
     end
-    local bs = package.loaded["scripts.belt_sim"]
-    if bs and bs.on_entity_teleported then
-      bs.on_entity_teleported(e, old_si, ox, oy, new_si, nx, ny)
-    end
+    loaded.tell("belt_sim", "on_entity_teleported", e, old_si, ox, oy, new_si, nx, ny)
     for _, f in ipairs(M.remove_listeners) do
       f(e)
     end
@@ -1424,8 +1518,18 @@ local function on_script_raised_teleported(event)
 end
 
 function M.register()
+  nests.init({ built = M.event_added })
+  -- Blasts that change the ground (blasts.lua).
+  blasts.init({ world = world, budget = budget, perf = perf, registry = registry, profile = profile,
+    watch_cliffs = M.watch_cliffs_around })
+  if defines.events.on_script_trigger_effect then
+    script.on_event(defines.events.on_script_trigger_effect, blasts.on_effect)
+  end
   local function on_added(event)
-    M.event_added(event.entity or event.destination)
+    local entity = event.entity or event.destination
+    if not nests.built(entity) then
+      M.event_added(entity)
+    end
   end
   script.on_event({
     defines.events.on_built_entity,
@@ -1435,6 +1539,14 @@ function M.register()
     defines.events.script_raised_revive,
     defines.events.on_entity_cloned,
   }, on_added)
+
+  -- Biters settled (event_sounds.lua's handler runs this one first). In sight the nest is sent at once; Factorio
+  -- raises nothing else for it.
+  script.on_event(defines.events.on_biter_base_built, function(event)
+    if perf.on("nests_seen") then
+      on_added(event)
+    end
+  end)
 
   script.on_event({
     defines.events.on_space_platform_mined_entity,
@@ -1454,11 +1566,14 @@ function M.register()
   -- Q6: robot exploded a cliff: send `del` now and refresh surviving neighbours' cliff_orientation next tick.
   if defines.events.on_pre_robot_exploded_cliff then
     script.on_event(defines.events.on_pre_robot_exploded_cliff, function(event)
-      if not perf.on("cliff_destroy") then
-        return
-      end
       local cliff = event.cliff
       if not (cliff and cliff.valid) then
+        return
+      end
+      if not perf.on("cliff_destroy") then
+        if perf.on("rev_extra_events") then
+          world.touched(cliff, nil, true)
+        end
         return
       end
       local si = cliff.surface.index
@@ -1511,8 +1626,17 @@ function M.register()
         world.bump(corpse.surface.index, corpse.position)
       end
       if corpse.valid and registry.remnant_of(corpse.name)
-          and world.is_subscribed(corpse.surface, corpse.position) then
+          and world.is_subscribed(corpse.surface, corpse.position)
+          and not world.dark(corpse.surface, corpse.position) then
         send_entity("add", corpse)
+      end
+    end
+    -- The ghost left for the robots to rebuild it (its record says it stands on a wreck, extra.wk).
+    local ghost = event.ghost
+    if ghost and ghost.valid then
+      world.bump(ghost.surface.index, ghost.position)
+      if watched(ghost) then
+        send_entity("add", ghost)
       end
     end
   end)
@@ -1559,6 +1683,9 @@ function M.register()
       alt_mode.check(e)
       belt_switch.configured(e)
       M.configured(e)
+      if e.valid and circuits.OPERATION[e.type] then
+        M.event_changed(e) -- its record has the symbol on its display
+      end
       if e.valid then
         world.bump(e.surface.index, e.position)
       end
@@ -1610,7 +1737,8 @@ function M.register()
     end
     local positions = {}
     for _, t in pairs(event.tiles) do
-      positions[#positions + 1] = t.position
+      -- (script_raised_set_tiles names the new tile only)
+      positions[#positions + 1] = { x = t.position.x, y = t.position.y, old = t.old_tile and t.old_tile.name }
     end
     world.tiles_changed(surface, positions)
   end
@@ -1626,6 +1754,73 @@ function M.register()
 
   script.on_event(defines.events.on_chunk_generated, function(event)
     world.on_chunk_generated(event.surface, event.position)
+  end)
+
+  -- Row 1.7 (`/f3d-perf rev_extra_events`): additional Factorio 2.1 world-mutating events that
+  -- bump chunk revisions without duplicating existing `script.on_event` registrations.
+  local function hook_extra_rev(ev_name, fn)
+    local ok_ev, ev_id = pcall(function() return defines.events[ev_name] end)
+    if ok_ev and ev_id then
+      hook_event(ev_id, fn)
+    end
+  end
+  local function on_extra_entity(event)
+    if not perf.on("rev_extra_events") or not event then
+      return
+    end
+    local ok_e, e = pcall(read_ev_field, event, "entity")
+    if ok_e and e and e.valid then
+      world.touched(e, nil, true)
+    end
+  end
+  local function on_extra_ghost(event)
+    if not perf.on("rev_extra_events") or not event then
+      return
+    end
+    local ok_g, g = pcall(read_ev_field, event, "ghost")
+    if ok_g and g and g.valid then
+      world.touched(g, nil, true)
+    end
+  end
+  -- (nests_seen's handler above sends a settled nest and counts it, once: this one only without it.)
+  hook_extra_rev("on_biter_base_built", function(event)
+    if not perf.on("nests_seen") then
+      on_extra_entity(event)
+    end
+  end)
+  hook_extra_rev("on_trigger_created_entity", on_extra_entity)
+  hook_extra_rev("on_pre_ghost_deconstructed", on_extra_ghost)
+  hook_extra_rev("on_pre_ghost_upgraded", on_extra_ghost)
+  hook_extra_rev("on_area_cloned", function(event)
+    if not perf.on("rev_extra_events") or not event then
+      return
+    end
+    local ok_s, surf = pcall(read_ev_field, event, "destination_surface")
+    local ok_a, area = pcall(read_ev_field, event, "destination_area")
+    if ok_s and surf and surf.valid and ok_a and area then
+      world.bump_area(surf.index, area)
+    end
+  end)
+  hook_extra_rev("on_brush_cloned", function(event)
+    if not perf.on("rev_extra_events") or not event then
+      return
+    end
+    local ok_s, surf = pcall(read_ev_field, event, "destination_surface")
+    local ok_p, positions = pcall(read_ev_field, event, "source_positions")
+    if ok_s and surf and surf.valid and ok_p and positions then
+      local ok_so, src_off = pcall(read_ev_field, event, "source_offset")
+      local ok_do, dst_off = pcall(read_ev_field, event, "destination_offset")
+      world.bump_brush(surf.index, positions, ok_so and src_off or nil, ok_do and dst_off or nil)
+    end
+  end)
+  hook_extra_rev("on_surface_imported", function(event)
+    if not perf.on("rev_extra_events") or not event then
+      return
+    end
+    local ok_si, si = pcall(read_ev_field, event, "surface_index")
+    if ok_si and si then
+      world.invalidate_surface_revs(si)
+    end
   end)
 end
 

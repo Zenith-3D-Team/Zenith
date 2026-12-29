@@ -28,7 +28,7 @@ func _resolution_scaling() -> void:
 		"3D scaling uses FSR 2.2 at/below 1.0 by default and bilinear above 1.0 (FSR 1 explicit below native)")
 	# The interface: as at the picked resolution, on the monitor's own pixels.
 	check(is_equal_approx(Settings.ui_scale_for("auto", 2160, 0.5), 2.0), "automatic UI scale for 1080p on a 4K monitor: 1080p's 100%, twice the pixels")
-	check(is_equal_approx(Settings.ui_scale_for("auto", 2160, 1.0 / 3.0), 3.0), "720p's 100%, three times the pixels")
+	check(is_equal_approx(Settings.ui_scale_for("auto", 2160, 1.0 / 3.0), 2.25), "720p's 75%, three times the pixels")
 	check(is_equal_approx(Settings.ui_scale_for("1.5", 2160, 0.5), 3.0), "a chosen UI scale means what it would at that resolution")
 	check(is_equal_approx(Settings.ui_scale_for("auto", 1440, 1.0), 1.25) and is_equal_approx(Settings.ui_scale_for("1.5", 1440, 1.0), 1.5), "at the monitor's own, as before")
 	check(is_equal_approx(2160.0 / Settings.ui_scale_for("1.0", 2160, 0.5), 1080.0), "so the interface has the room of 1080 lines")
@@ -283,6 +283,7 @@ func _streaming() -> void:
 	w.queue_free()
 	# An item seen for the first time. --item-models-later=off: its model is read there and then on the main thread
 	# (item_models.gd), drawn at once. On (default): a pack's .glb is read on a worker, the kind drawn once it is in.
+	# The mesh drawn is dressed()'s: a copy with its file's materials for a model with its own look, else the model.
 	var IM := preload("res://scripts/world/item_models.gd")
 	var later_was: bool = IM.later
 	var fresh: Array = []
@@ -299,7 +300,7 @@ func _streaming() -> void:
 	add_child(cards)
 	cards.draw({77: [Vector3(1, 0, 1)]})
 	check(fresh_item != "" and cards._kinds[77].visible
-		and cards._kinds[77].multimesh.mesh == IM.mesh_for(fresh_item)
+		and cards._kinds[77].multimesh.mesh == IM.dressed(IM.mesh_for(fresh_item), IM.ItemOwnShader)
 		and cards._kinds[77].multimesh.visible_instance_count == 1,
 		"--item-models-later=off: an item's model is read on the main thread the first time it is seen (%s), drawn at once" % fresh_item)
 	cards.queue_free()
@@ -317,7 +318,8 @@ func _streaming() -> void:
 		if cards._kinds[78].visible:
 			break
 		await get_tree().process_frame
-	check(later_item != "" and cards._kinds[78].visible and cards._kinds[78].multimesh.mesh == IM.mesh_for(later_item)
+	check(later_item != "" and cards._kinds[78].visible
+		and cards._kinds[78].multimesh.mesh == IM.dressed(IM.mesh_for(later_item), IM.ItemOwnShader)
 		and (not on_worker or IM.reads_later == reads_before + 1),
 		"item models later: a new item's model read on a worker (%s, %s), its kind drawn with it once in" % [later_item, on_worker])
 	cards.queue_free()
@@ -580,6 +582,7 @@ func _shot_release() -> void:
 		"L14: a slice a frame (longest %.1f ms), the view's chunks still drawn, every one let go freed over %d frames" % [on["longest"] / 1000.0, on["calls"]])
 	# The governor: slow ticks while full detail is on take no step; after it, START_DELAY before judging.
 	var g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var tick := [1000.0]
@@ -596,6 +599,7 @@ func _shot_release() -> void:
 	var rest_was: bool = UpsGovernor.rest_lifted
 	UpsGovernor.rest_lifted = false
 	var g_old = UpsGovernor.new()
+	g_old.recover_fast = false
 	add_child(g_old)
 	g_old.set_process(false)
 	var tick_old := [1000.0]
@@ -720,7 +724,11 @@ func _hotfix_021() -> void:
 	hw._rebuild_dirty()
 	var waited := hw.entity_builds == builds
 	hcv.snapshot_msec -= WorldMirror.PARTS_WAIT_MSEC + 1
-	hw._rebuild_dirty()
+	for i in 600:  # (one call may find the frame budget spent, on a busy PC: until it is built)
+		FrameBudget.reset()
+		hw._rebuild_dirty()
+		if hw.entity_builds != builds:
+			break
 	check(waited and hw.entity_builds == builds + 1, "and a snapshot with a part lost is built after %d ms" % WorldMirror.PARTS_WAIT_MSEC)
 	hw.queue_free()
 	WorldMirror.double_buffer_refresh = dbr_was
@@ -950,6 +958,8 @@ func _hotfix_021() -> void:
 
 func _pipeline_warm() -> void:
 	const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
+	const FreeLater := preload("res://scripts/world/free_later.gd")
+	const Switches := preload("res://scripts/switches.gd")
 	PipelineWarm._read_args()
 	var was_enabled := PipelineWarm.enabled
 	var was_hold := PipelineWarm.hold_msec
@@ -984,8 +994,18 @@ func _pipeline_warm() -> void:
 	check(first_held and same_held and PipelineWarm.mesh_ready(a) and PipelineWarm.mesh_ready(b) and PipelineWarm.generation > gen
 		and PipelineWarm.mesh_ready(c) and PipelineWarm.instances_made == instances + 1,
 		"pipelines: a new shader and vertex format waits out of view, then counts as met; a mesh like it is drawn at once")
+	var pw_root: Node = holder.get_child(0)
+	var hidden_before_step := true
+	if Switches.pipe_warm_complete() and FreeLater.on:
+		for ch: Node in pw_root.get_children():
+			if ch is Node3D and (ch as Node3D).visible:
+				hidden_before_step = false
+		var drain_steps := 0
+		while FreeLater.waiting() > 0 and drain_steps < 64:
+			FreeLater.step()
+			drain_steps += 1
 	await get_tree().process_frame
-	check(holder.get_child(0).get_child_count() == 0, "and its warming instance is gone")
+	check(hidden_before_step and pw_root.get_child_count() == 0, "and its warming instance is gone")
 	const ShaderWarmup := preload("res://scripts/world/shader_warmup.gd")
 	const FarChunks := preload("res://scripts/world/far_chunks.gd")
 	var far_m: ArrayMesh = ShaderWarmup._far_chunk_mesh()
@@ -1047,10 +1067,7 @@ func _bridge_parsing() -> void:
 			lines.append('{"t":"sky","k":%d}' % (2 + d * 50 + i))
 		tx.put_packet("\n".join(lines).to_utf8_buffer())
 	tx.put_packet('{"t":"sky","k":202,"x":inf}'.to_utf8_buffer())
-	var waited := 0
-	while got.size() < 201 and waited < 120:
-		await get_tree().process_frame
-		waited += 1
+	await _wait_for(func() -> bool: return got.size() >= 201)
 	var in_order := got.size() == 201
 	for i in got.size():
 		in_order = in_order and got[i] == 2 + i
@@ -1061,10 +1078,7 @@ func _bridge_parsing() -> void:
 	var early: Array = []
 	b.answer_read.connect(func(msg: Dictionary) -> void: early.append([int(msg.get("id", 0)), b.server_tick]))
 	tx.put_packet('{"t":"sky","k":300}\n{"t":"cmdr","k":301,"id":7,"l":[]}'.to_utf8_buffer())
-	waited = 0
-	while early.is_empty() and waited < 120:
-		await get_tree().process_frame
-		waited += 1
+	await _wait_for(func() -> bool: return not early.is_empty())
 	check(early.size() == 1 and early[0][0] == 7 and early[0][1] < 300 and b.newest_tick >= 301,
 		"a console answer is handed over as its datagram is read, before its turn; the newest tick read is kept: %s, newest %d" % [early, b.newest_tick])
 	b.disconnect_from()
@@ -1127,10 +1141,7 @@ func _bridge_relay() -> void:
 	await get_tree().process_frame
 	peer.put_data(batch.slice(700))
 	peer.put_data(_relay_framed('{"t":"sky","k":52}'))
-	var waited := 0
-	while got.size() < 51 and waited < 180:
-		await get_tree().process_frame
-		waited += 1
+	await _wait_for(func() -> bool: return got.size() >= 51)
 	var in_order := got.size() == 51
 	for i in got.size():
 		in_order = in_order and got[i] == 2 + i
@@ -1151,16 +1162,23 @@ func _bridge_relay() -> void:
 	if again != null:
 		again.put_data("ZRL!".to_ascii_buffer())
 		again.put_data(_relay_framed("the relay has 8 Zeniths connected already (--max-clients)"))
-	waited = 0
-	while not b.relay_status().begins_with("refused") and waited < 180:
-		await get_tree().process_frame
-		waited += 1
+	await _wait_for(func() -> bool: return b.relay_status().begins_with("refused"))
 	check(b.relay_status() == "refused: the relay has 8 Zeniths connected already (--max-clients)",
 		"a refusal's reason is kept: %s" % b.relay_status())
 	b.disconnect_from()
 	check(b._io_thread == null and not b.via_relay and b.relay_status() == "", "... and the link closes with the connection")
 	server.stop()
 	b.queue_free()
+
+
+## Frames until `done` says so, or `msec` have passed: what another thread does takes time, not a number of
+## frames (headless frames are short, and a busy PC gives the threads few of them).
+
+
+func _wait_for(done: Callable, msec := 10000) -> void:
+	var until := Time.get_ticks_msec() + msec
+	while not done.call() and Time.get_ticks_msec() < until:
+		await get_tree().process_frame
 
 
 func _relay_accept(server: TCPServer, msec := 4000) -> StreamPeerTCP:
@@ -1643,26 +1661,20 @@ func _far_chunks() -> void:
 		and not crown_uvs.is_empty() and crown_uvs[0].is_equal_approx(tree_pos),
 		"far, buildings become surface 0, tree trunks surface 1 and tree crowns surface 2 with uncompressed world UV (%s)" % [
 			crown_uvs[0] if not crown_uvs.is_empty() else Vector2.ZERO])
-	# Outward clockwise winding on baked crown octahedron puffs.
+	# Outward clockwise winding on the baked crown (a closed shape: its signed volume is below zero).
 	var tree_bake: FarChunks.Bake = FarChunks._bakes.get(tree_mesh)
-	var puffs_ok := tree_bake != null and tree_bake.crown_verts.size() >= 6 and tree_bake.crown_indices.size() >= 24
+	var puffs_ok := tree_bake != null and tree_bake.crown_verts.size() >= 6 and tree_bake.crown_indices.size() >= 24 and tree_bake.crown_indices.size() % 3 == 0
 	if puffs_ok:
 		var bv := tree_bake.crown_verts
 		var bi := tree_bake.crown_indices
-		for off in range(0, bv.size(), 6):
-			var center := Vector3.ZERO
-			for vi in 6:
-				center += bv[off + vi]
-			center /= 6.0
-			var tri_base := (off / 6) * 24
-			for ti in range(tri_base, tri_base + 24, 3):
-				var a := bv[bi[ti]]
-				var b := bv[bi[ti + 1]]
-				var d := bv[bi[ti + 2]]
-				if (b - a).cross(d - a).dot((a + b + d) / 3.0 - center) >= 0.0:
-					puffs_ok = false
-					break
-	check(puffs_ok, "far tree crown octahedron puffs wind clockwise outward")
+		var center := Vector3.ZERO
+		for v in bv:
+			center += v / bv.size()
+		var volume := 0.0
+		for ti in range(0, bi.size(), 3):
+			volume += (bv[bi[ti]] - center).dot((bv[bi[ti + 1]] - center).cross(bv[bi[ti + 2]] - center)) / 6.0
+		puffs_ok = volume < 0.0
+	check(puffs_ok, "the far tree crown winds clockwise outward")
 	var tree_mmi: MultiMeshInstance3D = cv._nodes.get(tree_mesh)
 	check(shown.call() == full_shown - 3 and tree_mmi != null and not tree_mmi.visible and cv.far.hidden.has(tree_mmi)
 		and cv.far.hidden.size() == 3 and not w._dirty.has(c),
@@ -1951,6 +1963,7 @@ func _perf_warning(hud: Hud) -> void:
 		"perf warning: in the Factorio button's place while it is hidden (%s), right of it while shown (%s, the button at %s)" % [alone, beside, fb.position])
 	# A governor driven with made-up ticks, as _ups_governor does.
 	var g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var tick := [1000.0]
@@ -2136,6 +2149,7 @@ func _perf_warning(hud: Hud) -> void:
 
 func _budget_fast() -> void:
 	var g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var tick := [1000.0]
@@ -2143,6 +2157,7 @@ func _budget_fast() -> void:
 	check(g.budget == UpsGovernor.BUDGET_DEFAULT and g.fast_cuts == 0, "budget fast: at 60 UPS the budget stays (%d)" % g.budget)
 	# A stall (a save): its first quarter second reads as a long tick; once no tick is in the window nothing more is cut.
 	var stalled = UpsGovernor.new()
+	stalled.recover_fast = false
 	add_child(stalled)
 	stalled.set_process(false)
 	var tick3 := [1000.0]
@@ -2164,6 +2179,7 @@ func _budget_fast() -> void:
 		"budget fast: ticks at 30 UPS cut the budget within 0.3 s (%d, %d cut, sent %s)" % [g.budget, g.fast_cuts, str(sent)])
 	g.queue_free()
 	var off = UpsGovernor.new()
+	off.recover_fast = false
 	add_child(off)
 	off.set_process(false)
 	off.budget_fast = false
@@ -2180,6 +2196,7 @@ func _ups_governor() -> void:
 	check(bool(Settings.get_value("graphics", "hold_ups")), "Hold the game at 60 UPS is on by default")
 	check(not bool(Settings.get_value("graphics", "server_first")), "Give the server the CPU first is off by default (owner: the client keeps its own priority)")
 	var g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var tick := [1000.0]
@@ -2203,6 +2220,7 @@ func _ups_governor() -> void:
 	check(g.limit("updates", 1000.0) == 1000.0 and g.limit("fps", 30.0) == 30.0, "a player's setting under the floor stays theirs")
 	# --ups-updates-steps=on: the Moving belt items steps are taken as before (a bridge whose square the cap bounds).
 	var g2 = UpsGovernor.new()
+	g2.recover_fast = false
 	add_child(g2)
 	g2.set_process(false)
 	g2.updates_steps = true
@@ -2219,6 +2237,7 @@ func _ups_governor() -> void:
 	Settings.set_value("graphics", "view_radius", 10, false)
 	Settings.set_value("graphics", "entity_radius", 192, false)
 	var g3 = UpsGovernor.new()
+	g3.recover_fast = false
 	add_child(g3)
 	g3.set_process(false)
 	# Every step up to the outer belt item distance (`far`), by name: a step the player's own values already meet is
@@ -2276,6 +2295,7 @@ func _ups_governor() -> void:
 		"v2 NO_GAIN: unwinds distance/view/fps/map while keeping rate held: reached %d, level %d" % [reached, g.level])
 	g.queue_free()
 	var g_v1 = UpsGovernor.new()
+	g_v1.recover_fast = false
 	add_child(g_v1)
 	g_v1.set_process(false)
 	g_v1.governor_v2 = false
@@ -2292,6 +2312,7 @@ func _ups_governor() -> void:
 	# A setting the player already has low is skipped; switched off, nothing is held back.
 	Settings.set_value("graphics", "entity_radius", 64)
 	g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	_govern(g, tick, 60.0, 60.0)
@@ -2307,6 +2328,7 @@ func _ups_governor() -> void:
 	# The bridge's work budget is kept to the room the game has before anything is asked, so the next
 	# big request (a map zoom, a jump) is paced to it rather than reacted to once the UPS has dropped.
 	g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var sent: Array = []
@@ -2321,6 +2343,7 @@ func _ups_governor() -> void:
 	_govern(g, tick, 30.0, 40.0)
 	check(g.budget == UpsGovernor.BUDGET_FLOOR_V2, "and under FAR_BELOW down to v2 floor: %d" % g.budget)
 	var g_b1 = UpsGovernor.new()
+	g_b1.recover_fast = false
 	add_child(g_b1)
 	g_b1.set_process(false)
 	g_b1.governor_v2 = false
@@ -2348,6 +2371,7 @@ func _ups_governor() -> void:
 	# lasts nor AFTER_LOAD after, the budget not cut under BUDGET_LOAD_FLOOR meanwhile and back at
 	# its default when it ends; steady at 59.0-59.4 after it the bridge keeps 6-tick updates.
 	g = UpsGovernor.new()
+	g.recover_fast = false
 	add_child(g)
 	g.set_process(false)
 	var loading_now := [false]
@@ -2367,6 +2391,7 @@ func _ups_governor() -> void:
 	check(g.budget == UpsGovernor.BUDGET_DEFAULT and g.level == 0 and g.limit("rate", 0.0) == 0.0,
 		"steady at 59.2 UPS after the load budget recovers to default and nothing is held back: budget %d, level %d" % [g.budget, g.level])
 	var g_l1 = UpsGovernor.new()
+	g_l1.recover_fast = false
 	add_child(g_l1)
 	g_l1.set_process(false)
 	g_l1.governor_v2 = false

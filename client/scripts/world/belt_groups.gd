@@ -129,7 +129,7 @@ func take(msg: Dictionary, k: int) -> void:
 		var gid := int(lg[i])
 		var fl := int(lg[i + 1])
 		var n := int(lg[i + 2])
-		if n < 1 or i + 3 + n > size:
+		if n < 1 or n > size - i - 3:
 			return
 		var keys := PackedInt64Array()
 		keys.resize(n)
@@ -438,7 +438,7 @@ func take_gr(msg: Dictionary, sim: Object) -> void:
 		var total := int(gr[i + 2])
 		var seq := int(gr[i + 3])
 		var n := int(gr[i + 5])
-		if n < 0 or i + 6 + n * 4 > size or total < 1 or seq < 0 or seq >= total:
+		if n < 0 or n > (size - i - 6) / 4 or total < 1 or seq < 0 or seq >= total:
 			return
 		var lane := PackedInt64Array()
 		lane.resize(2 + n * 4)

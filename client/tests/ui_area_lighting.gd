@@ -193,33 +193,33 @@ func _lamps() -> void:
 		"N6: a lamp's light reaches %.1f tiles (a tenth of its foot's), was %.1f; range %.0f, attenuation %.2f"
 		% [reach_new, reach_old, light.omni_range, light.omni_attenuation])
 	# K10: a lamp its circuit network (or its window) colours, `st` `lc`: its glow and light take the colour, a
-	# white one keeps the warm look. The glow's albedo multiplies its instance colour in linear light, so the
+	# white one stays white. The glow's albedo multiplies its instance colour in linear light, so the
 	# drawn glow is the lamp's colour (in linear light) at the white glow's brightest channel.
 	var white_tint: Color = lamps._tints[0]
 	var white_light := light.light_color
 	w.handle({"t": "st", "l": [961, 1], "lc": [961, 0x2060FF]})
 	lamps._process(LampLights.REFRESH)
 	var want := Color8(0x20, 0x60, 0xFF)
-	var g_lin := LampLights.GLOW_COLOR.srgb_to_linear()
+	var g_lin := lamps.glow_color.srgb_to_linear()
 	var tint: Color = lamps._tints[0]
 	var drawn := Vector3(g_lin.r * tint.r, g_lin.g * tint.g, g_lin.b * tint.b)
 	var w_lin := want.srgb_to_linear()
 	var expect := Vector3(w_lin.r, w_lin.g, w_lin.b) * g_lin.r
-	check(white_tint == Color.WHITE and white_light == LampLights.LIGHT_COLOR and lamps.lit_count() == 1
+	check(white_tint == Color.WHITE and white_light == lamps.light_color and white_light == Color.WHITE and lamps.lit_count() == 1
 		and drawn.is_equal_approx(expect) and light.light_color.is_equal_approx(want)
 		and is_equal_approx(light.omni_range, LampLights.COLORED_RANGE),
-		"K10: a coloured lamp's glow and light take its colour (%s, light %s), a white one is warm (%s)" % [drawn, light.light_color, white_light])
+		"K10: a coloured lamp's glow and light take its colour (%s, light %s), a white one is white (%s)" % [drawn, light.light_color, white_light])
 	# A state for it without `lc`: the bridge sends the colour with every state of a coloured lamp, so none is white.
 	w.handle({"t": "st", "l": [961, 1]})
 	lamps._process(LampLights.REFRESH)
-	var back_white: bool = lamps._tints[0] == Color.WHITE and light.light_color == LampLights.LIGHT_COLOR \
+	var back_white: bool = lamps._tints[0] == Color.WHITE and light.light_color == lamps.light_color \
 		and is_equal_approx(light.omni_range, LampLights.LIGHT_RANGE)
 	w.handle({"t": "st", "l": [], "lc": [961, 0xFF0000]})
 	lamps._process(LampLights.REFRESH)
 	var red: bool = light.light_color.is_equal_approx(Color(1, 0, 0))
 	w.handle({"t": "st", "l": [], "lc": [961, -1]})
 	lamps._process(LampLights.REFRESH)
-	var minus_one: bool = lamps._tints[0] == Color.WHITE and light.light_color == LampLights.LIGHT_COLOR
+	var minus_one: bool = lamps._tints[0] == Color.WHITE and light.light_color == lamps.light_color
 	w.handle({"t": "st", "l": [], "lc": [961, 0]})
 	lamps._process(LampLights.REFRESH)
 	var black_dark: bool = lamps.lit_count() == 0 and not light.visible
@@ -365,6 +365,11 @@ func _lamps() -> void:
 	wg._process(WorkingGlowScript.REFRESH)
 	var wg_glows_ok: bool = not wg.far_glows().is_empty()
 	w.set_focus(Vector2.ZERO)
+	# No camera for the fade: one an earlier section left, looking elsewhere, leaves this lamp without a
+	# light (out of view, --tight-cull), so the check read 0.00 in some mixes of sections.
+	var cam_left := get_viewport().get_camera_3d()
+	if cam_left != null:
+		cam_left.clear_current(false)
 	lamps.working_glow = wg
 	lamps.focus = Vector2.ZERO
 	lamps._process(LampLights.REFRESH)
@@ -380,6 +385,8 @@ func _lamps() -> void:
 	var far_off_ok: bool = not lamps._map_active and lamps._map_splat_count == 0
 	lamps.set_far_lights_enabled(true)
 	lamps._process(LampLights.REFRESH)
+	if cam_left != null:
+		cam_left.make_current()
 	check(fade_rw > 0.01 and fade_rw < 0.99 and wg_glows_ok and far_on_ok and far_off_ok and wg_floor_low and wg_scaled_low and wg_floor_med and wg_low_ok and wg_med_ok and wg_high_ok,
 		"far lamps: fade band %.2f, WorkingGlow far_glows %s (%s/%s/%s; %s/%s/%s), lightmap on %s (splats %d), off %s"
 		% [fade_rw, wg_glows_ok, wg_floor_low, wg_scaled_low, wg_floor_med, wg_low_ok, wg_med_ok, wg_high_ok, far_on_ok, lamps._map_splat_count, far_off_ok])
@@ -649,7 +656,14 @@ func _vehicle_lights() -> void:
 	# A car at (20, 20) facing north, a tank and a spidertron beside it, nobody of ours in them.
 	cars.handle({"t": "mv", "k": 1, "l": [[960, 8, 20 * 256, 20 * 256, 0], [961, 9, 40 * 256, 20 * 256, 0], [962, 10, 60 * 256, 20 * 256, 0]]})
 	cars.set_night(1.0)
-	cars._process(1.0 / 60.0)
+	# (Frames until all three are there and have their models: a slow frame's dressing budget, dress_usec, can run out
+	# before the last one.)
+	for _f in 300:
+		cars._process(1.0 / 60.0)
+		if cars._movers.size() == 3 and cars._pending.is_empty() and cars._to_dress.is_empty():
+			break
+	if cars._movers.size() != 3:
+		print("N1: vehicles still missing: there %s, kept for later %s" % [cars._movers.keys(), cars._pending.keys()])
 	var car = cars._movers[960]
 	var tank = cars._movers[961]
 	var spider = cars._movers[962]
@@ -887,6 +901,9 @@ func _hill_lights() -> void:
 		"hills: the ridden pod's flame (%.2f) burns under the pod over the hill" % jet_y)
 	# Explosions', fires' and rockets' lights.
 	var wf := WeaponFx.new()
+	wf.sprites = SpriteFx.new()
+	wf.sprites.night = 1.0  # (a fire lights nothing by day)
+	wf.add_child(wf.sprites)
 	holder.add_child(wf)
 	wf.explode("big-demolisher-fissure", Vector3(12.0, 0.0, 12.0))
 	var fire_ground := WeaponFx.Ground.new()
@@ -970,11 +987,9 @@ func _hill_lights() -> void:
 	holder.queue_free()
 
 
-## L1 (the owner's playtest, 4:50): F6, then the wheel out of Factorio's view left the normal view
-## orthographic, and F7's first press said "Normal view: orthographic" and changed nothing. Now zooming,
-## turning or tilting out of Factorio's view puts the normal view's own projection back, F7 switches what
-## is on screen (in Factorio's view too) and says so, and F6 still snaps back and returns (G5);
-## --f6-leave=old is the old behaviour, the bug.
+## F6 turns orthographic on in every view, from Factorio's angle, and it stays on until F6 again. Factorio's
+## view on its own (the map's, --f6-ortho=off's): L1, zooming, turning or tilting out of it puts the normal
+## view's own projection back, and it still snaps back and returns (G5); --f6-leave=old is the old behaviour.
 
 
 func _f6_projection() -> void:
@@ -995,20 +1010,11 @@ func _f6_projection() -> void:
 		rig._process(1.0 / 60.0)
 		return rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
 	var before := [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal]
-	# Legacy per-view F7 mode (--f7-ortho=per-view).
-	CameraRig.f7_global = false
 	rig.toggle_factorio_view()
 	var f6: bool = ortho_shown.call() and rig.in_factorio_view()
 	rig.zoom(1.1)
-	var zoomed_ortho: bool = ortho_shown.call()
-	var said: String = rig.toggle_projection()
-	var f7_ortho: bool = ortho_shown.call()
-	var said2: String = rig.toggle_projection()
-	var f7_back: bool = ortho_shown.call()
-	check(f6 and not zoomed_ortho and not rig.in_factorio_view() and not rig._saved_view.is_empty()
-		and said == "Normal view: orthographic" and f7_ortho and said2 == "Normal view: perspective" and not f7_back
-		and not bool(Settings.get_value("camera", "orthographic")),
-		"L1: zoomed out of Factorio's view the normal view is perspective again, and F7's first press switches it (%s, %s)" % [said, said2])
+	check(f6 and not ortho_shown.call() and not rig.in_factorio_view() and not rig._saved_view.is_empty()
+		and not bool(Settings.get_value("camera", "orthographic")), "L1: zoomed out of Factorio's view the normal view is perspective again")
 	var nudged := true
 	for nudge in ["turn", "tilt"]:
 		rig.toggle_factorio_view()
@@ -1023,28 +1029,6 @@ func _f6_projection() -> void:
 	check(nudged and again and not ortho_shown.call() and [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal] == before
 		and rig._saved_view.is_empty(),
 		"L1: turned or tilted out of Factorio's view it is perspective too; F6 snaps back to it and once more returns to the view before (G5)")
-	# F7 in Factorio's view itself: what is on screen goes perspective, where it is; F6 snaps back.
-	rig.toggle_factorio_view()
-	var in_f6: bool = ortho_shown.call()
-	var said3: String = rig.toggle_projection()
-	var persp_there: bool = not ortho_shown.call() and not rig.in_factorio_view() and rig.pitch_degrees == CameraRig.FACTORIO_PITCH
-	rig.toggle_factorio_view()
-	var snapped_back: bool = ortho_shown.call() and rig.in_factorio_view()
-	rig.toggle_factorio_view()
-	check(in_f6 and said3 == "Normal view: perspective" and persp_there and snapped_back and not ortho_shown.call()
-		and not bool(Settings.get_value("camera", "orthographic")),
-		"L1: F7 in Factorio's view shows perspective where it stands (%s); F6 snaps back to Factorio's view" % said3)
-	# A normal view set to orthographic keeps it after Factorio's view, and F7 there goes perspective.
-	Settings.set_value("camera", "orthographic", true)
-	rig.apply_settings()
-	rig.toggle_factorio_view()
-	rig.zoom(0.9)
-	var own_ortho: bool = ortho_shown.call()
-	var said4: String = rig.toggle_projection()
-	check(own_ortho and said4 == "Normal view: perspective" and not ortho_shown.call() and not bool(Settings.get_value("camera", "orthographic")),
-		"L1: a normal view set orthographic stays so out of Factorio's view, and F7 switches it (%s)" % said4)
-	rig.toggle_factorio_view()
-	rig.toggle_factorio_view()
 	# --f6-leave=old: the bug as the video shows it.
 	Settings.set_value("camera", "orthographic", false)
 	rig.apply_settings()
@@ -1052,22 +1036,31 @@ func _f6_projection() -> void:
 	rig.toggle_factorio_view()
 	rig.zoom(1.1)
 	var old_ortho: bool = ortho_shown.call()
-	var old_said: String = rig.toggle_projection()
-	var old_still: bool = ortho_shown.call()
 	CameraRig.f6_leave_fix = true
-	check(old_ortho and old_said == "Normal view: orthographic" and old_still,
-		"L1: --f6-leave=old: zoomed out of Factorio's view it stays orthographic, F7's first press changes nothing on screen (%s)" % old_said)
+	check(old_ortho, "L1: --f6-leave=old: zoomed out of Factorio's view it stays orthographic")
 	rig.toggle_factorio_view()
 	rig.toggle_factorio_view()
-	# Global F7 orthographic mode (default): stays on across orbit, tilt, wheel zoom, F6, remote, and first-person until F7 again.
-	CameraRig.f7_global = true
+	# F6 itself: orthographic from Factorio's angle, on across orbit, tilt, wheel zoom, the map's view, remote and first person until F6 again.
 	var map_ortho_was = Settings.get_value("camera", "map_orthographic")
 	var fp_ortho_was = Settings.get_value("camera", "first_person_orthographic")
 	Settings.set_value("camera", "orthographic", false)
 	Settings.set_value("camera", "map_orthographic", false)
 	Settings.set_value("camera", "first_person_orthographic", false)
 	rig.apply_settings()
-	var g_on: String = rig.toggle_projection()
+	var g_before := [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal]
+	var g_first: String = rig.toggle_ortho_view()
+	var g_snapped: bool = ortho_shown.call() and rig.in_factorio_view() and rig.pitch_degrees == CameraRig.FACTORIO_PITCH
+	var g_second: String = rig.toggle_ortho_view()
+	check(g_first == "Orthographic view: on" and g_snapped and g_second == "Orthographic view: off" and not ortho_shown.call()
+		and [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal] == g_before and rig._saved_view.is_empty(),
+		"F6: orthographic from Factorio's angle, and F6 again straight away: the view before, in perspective")
+	rig.toggle_first_person()
+	rig.toggle_ortho_view()
+	var g_from_fp: bool = ortho_shown.call() and rig.in_factorio_view() and not rig.first_person
+	rig.toggle_ortho_view()
+	check(g_from_fp and rig.first_person and not ortho_shown.call(), "F6 in first person: Factorio's angle, orthographic; again: first person, perspective")
+	rig.toggle_first_person()
+	var g_on: String = rig.toggle_ortho_view()
 	var g_angled: bool = ortho_shown.call() and rig.orthographic and rig.remote_orthographic and rig.first_person_orthographic
 	rig.rotate_free(20.0)
 	rig.tilt(-40.0)
@@ -1091,7 +1084,7 @@ func _f6_projection() -> void:
 	var g_fp: bool = ortho_shown.call() and fp_sz_in < fp_sz0
 	rig.toggle_first_person()
 	var g_after_fp: bool = ortho_shown.call()
-	# F7 ortho enforces ORTHO_MIN_PITCH (20°) across tilt, _process, toggle, remote, and --camera=.
+	# Orthographic enforces ORTHO_MIN_PITCH (20°) across tilt, _process, toggle, remote, and --camera=.
 	var omp_was: float = CameraRig.ortho_min_pitch
 	var ortho_clamp_ok := is_equal_approx(CameraRig.ORTHO_MIN_PITCH, 20.0) and is_equal_approx(CameraRig.ortho_min_pitch, 20.0)
 	rig.tilt(-100.0)
@@ -1099,11 +1092,11 @@ func _f6_projection() -> void:
 	rig.pitch_degrees = 2.0
 	rig._process(0.1)
 	ortho_clamp_ok = ortho_clamp_ok and is_equal_approx(rig.pitch_degrees, 20.0)
-	# Switching from perspective at 5° into ortho (F7 or remote) clamps pitch to 20°.
-	rig.toggle_projection()
+	# Switching from perspective at 5° into ortho (F6 or remote) clamps pitch to 20°.
+	rig.set_orthographic(false)
 	rig.tilt(-100.0)
 	var persp_low_ok: bool = is_equal_approx(rig.pitch_degrees, CameraRig.min_pitch)
-	rig.toggle_projection()
+	rig.set_orthographic(true)
 	ortho_clamp_ok = ortho_clamp_ok and persp_low_ok and is_equal_approx(rig.pitch_degrees, 20.0)
 	rig.configure_from(PackedStringArray(["--camera=45,5,30,ortho"]))
 	ortho_clamp_ok = ortho_clamp_ok and is_equal_approx(rig.pitch_degrees, 20.0)
@@ -1133,13 +1126,15 @@ func _f6_projection() -> void:
 	rig._distance_goal = rig.distance
 	rig._process(0.0)
 	var g_sz_steady: bool = is_equal_approx(rig.camera.size, sz_before)
-	var g_off: String = rig.toggle_projection()
+	var g_stood := [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal]
+	var g_off: String = rig.toggle_ortho_view()
+	var g_stays: bool = [rig._yaw_goal, rig.pitch_degrees, rig._distance_goal] == g_stood
 	var g_off_ok: bool = not ortho_shown.call() and not rig.orthographic and not rig.remote_orthographic and not rig.first_person_orthographic
 	check(g_on == "Orthographic view: on" and g_angled and g_moved and g_f6_left and g_f6_back
-		and g_remote and g_fp and g_after_fp and ortho_clamp_ok and g_back_ok and g_sz_steady and g_off == "Orthographic view: off" and g_off_ok,
-		"Global F7 ortho stays on across orbit/tilt/zoom/F6/remote/first-person, clamps downward pitch at 20° (off restores 2° pullback), and turns off on second F7")
-	# F7 ortho sun shadow seam regression: 1 useful split without blend_splits so no cascade seam or
-	# fade band bisects the F7 ortho viewport; switching back to perspective restores spec blend/fade.
+		and g_remote and g_fp and g_after_fp and ortho_clamp_ok and g_back_ok and g_sz_steady and g_off == "Orthographic view: off" and g_off_ok and g_stays,
+		"F6's orthographic stays on across orbit/tilt/zoom/the map's view/remote/first-person, clamps downward pitch at 20° (off restores 2° pullback), and F6 turns it off where the view stands")
+	# Orthographic sun shadow seam regression: 1 useful split without blend_splits so no cascade seam or
+	# fade band bisects the orthographic viewport; switching back to perspective restores spec blend/fade.
 	var sun := DirectionalLight3D.new()
 	sun.shadow_enabled = true
 	sun.rotation_degrees = Vector3(-60.0, -30.0, 0.0)
@@ -1192,8 +1187,70 @@ func _f6_projection() -> void:
 	fitter.queue_free()
 	sun.queue_free()
 	check(shadow_seam_ok and persp_restored and ortho_reapplied and casc_on_ok and low_no_casc_ok,
-		"F7 ortho shadows use 1 useful split without blend_splits or mid-screen seams, restore spec on perspective, and honor --ortho-shadow-cascades=on (%s %s %s %s %s; %s)"
+		"orthographic shadows use 1 useful split without blend_splits or mid-screen seams, restore spec on perspective, and honor --ortho-shadow-cascades=on (%s %s %s %s %s; %s)"
 		% [shadow_seam_ok, persp_restored, ortho_reapplied, casc_on_ok, low_no_casc_ok, shadow_fail_info])
+	# A game started in Factorio's view: no setting is written, first person and the map keep their own projection,
+	# and the angled view stays orthographic until F6 (any other setting changed meanwhile applies them all again).
+	Settings.set_value("camera", "orthographic", false)
+	Settings.set_value("camera", "map_orthographic", true)
+	Settings.set_value("camera", "first_person_orthographic", false)
+	var projections := func() -> Array:
+		return ["orthographic", "map_orthographic", "first_person_orthographic"].map(
+			func(key: String) -> bool: return bool(Settings.get_value("camera", key)))
+	var start_rig := CameraRig.new()
+	start_rig.target = me
+	vp.add_child(start_rig)
+	start_rig.apply_settings()
+	var start_ortho := func() -> bool:
+		start_rig._process(1.0 / 60.0)
+		return start_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
+	start_rig._start_in_factorio_view()
+	var s_shown: bool = start_ortho.call() and start_rig.in_factorio_view()
+	check(s_shown and projections.call() == [false, true, false],
+		"a game started in Factorio's view writes none of the three projection settings: %s" % [projections.call()])
+	start_rig.apply_settings()
+	start_rig.zoom(1.1)
+	start_rig.rotate_free(10.0)
+	start_rig.apply_settings()
+	var s_moved: bool = start_ortho.call() and not start_rig.in_factorio_view()
+	start_rig.toggle_first_person()
+	var s_fp: bool = start_ortho.call()
+	start_rig.toggle_first_person()
+	start_rig.in_remote = true
+	var s_map: bool = start_ortho.call()
+	start_rig.in_remote = false
+	var s_back: bool = start_ortho.call()
+	var s_said: String = start_rig.toggle_ortho_view()
+	start_rig.apply_settings()
+	check(s_moved and not s_fp and s_map and s_back and s_said == "Orthographic view: off" and not start_ortho.call(),
+		"started in Factorio's view: orthographic turned and zoomed too, first person in perspective, F6 turns it off: %s"
+		% [[s_moved, s_fp, s_map, s_back, s_said]])
+	# The projection chosen in the settings after such a start wins, both ways.
+	start_rig._start_in_factorio_view()
+	start_rig.zoom(1.1)
+	Settings.set_value("camera", "orthographic", true)
+	start_rig.apply_settings()
+	var s_chosen: bool = start_ortho.call()
+	Settings.set_value("camera", "orthographic", false)
+	start_rig.apply_settings()
+	check(s_chosen and not start_ortho.call(), "started in Factorio's view: Perspective chosen again in the settings is perspective")
+	# Orthographic stored already, and Perspective the first thing changed after the start (the settings are applied
+	# before the start, not between): perspective at once, chosen in Factorio's view or zoomed out of it.
+	var s_first: Array = []
+	for zoomed_first: bool in [true, false]:
+		Settings.set_value("camera", "orthographic", true)
+		start_rig.apply_settings()
+		start_rig._start_in_factorio_view()
+		if zoomed_first:
+			start_rig.zoom(1.1)
+		s_first.append(start_ortho.call())
+		Settings.set_value("camera", "orthographic", false)
+		start_rig.apply_settings()
+		if not zoomed_first:
+			start_rig.zoom(1.1)
+		s_first.append(start_ortho.call())
+	check(s_first == [true, false, true, false],
+		"started in Factorio's view with Orthographic stored: Perspective chosen first is perspective: %s" % [s_first])
 	Settings.set_value("camera", "map_orthographic", map_ortho_was)
 	Settings.set_value("camera", "first_person_orthographic", fp_ortho_was)
 	Settings.set_value("camera", "orthographic", ortho_was)

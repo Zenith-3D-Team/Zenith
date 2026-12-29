@@ -18,6 +18,12 @@ func _process(_delta: float) -> bool:
 		StallWatchdog.mark("test: blocking")
 		OS.delay_msec(2500)
 		StallWatchdog.mark("test: after")
+		OS.delay_msec(300)
+		StallWatchdog.mark("test: over")
+		var steps := StallWatchdog.slow_steps(0)
+		if not (steps.begins_with("test: blocking 2.5 s") and steps.contains("test: after 0.3 s")) or StallWatchdog.slow_steps(Time.get_ticks_msec() + 1) != "":
+			push_error("STALL_WATCHDOG_TEST FAIL: the steps it stood in: %s" % steps)
+			quit(1)
 	if _frames == 8:
 		StallWatchdog.stop()
 		print("STALL_WATCHDOG_TEST done")

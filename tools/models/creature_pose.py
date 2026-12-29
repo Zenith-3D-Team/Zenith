@@ -2,14 +2,13 @@
 """Poses of Nauvis's enemies (attacking, dead) made from their own rigged walking model, fitted
 to Factorio's sprites.
 
-    python tools/models/creature_pose.py --fit big-biter-corpse    # search the pose, write the .glb
-    python tools/models/creature_pose.py big-biter-corpse          # write the .glb from the stored pose
+    python tools/models/creature_pose.py --fit big-biter-attack    # search the pose, write the .glb
+    python tools/models/creature_pose.py big-biter-attack          # write the .glb from the stored pose
     python tools/models/creature_pose.py                           # every posed model
     python tools/models/creature_pose.py --table                   # only client/data/creature_poses.json
 
 Wube printed a biter attacking and dead, and a spitter dead, but those statues don't take the
-sprites' poses: Factorio's dead biter lies rolled on its side with its legs drawn up, about as big
-as a live one (the dead print is curled and two thirds the size: IoU 0.33). So each pose here is
+sprites' poses (creature_corpses.py makes the biters' and spitters' corpses from the walking models too). So each pose here is
 the walking model (Wube's print, rigged by wube_rig.py, long legs and all) posed on the same rig
 the client animates: every leg turned about its joint by a swing and a lift (as the shader's
 rig_mode 1) and folded at a knee, the body rolled, pitched and turned about its middle, set on the
@@ -69,30 +68,23 @@ def targets(raw):
     spitter_attack = u["big-spitter"]["attack_parameters"]["animation"]
     wriggler_attack = u["big-wriggler-pentapod"]["attack_parameters"]["animation"]
     wriggler_death = c["big-wriggler-pentapod-corpse"]["animation"]
-    out = {}
-    # A dead spitter lies burst open on its belly, its plates up (the silhouette alone would as
-    # soon roll it on its side, which shows its legs instead): its roll is kept within 40 degrees.
+    # A dead wriggler lies on its belly: its roll is kept within 40 degrees.
     belly = math.radians(40)
-    for family in ("biter", "spitter"):
-        anim = c["big-%s-corpse" % family]["animation"]
-        for v in range(CORPSE_VARIANTS):
-            opts = {"coarse": lying, "limit": 1.6, "scale": (0.85, 1.1), "dirs": list(range(v, 16, CORPSE_VARIANTS))}
-            if family == "spitter":
-                opts.update(coarse=[s for s in lying if abs(s[0]) <= belly], roll=(-belly, belly))
-            out[corpse_model("big-%s-corpse" % family, v)] = ("big-" + family, anim, cs.frame_count(anim) - 1, opts)
-    return dict(out, **{
-        # The worm fallen out of its hole (one picture: its turn is searched too).
+    # (The biters' and spitters' corpses: creature_corpses.py.)
+    return {
+        # The worm fallen out of its hole (one picture: its turn is searched too). It lies flat: from above, one
+        # pointing up at the camera has the same outline, and looked alive.
         "big-worm-turret-corpse": ("big-worm-turret", c["big-worm-corpse"]["animation"],
                                    cs.frame_count(c["big-worm-corpse"]["animation"]) - 1,
                                    {"coarse": [(r, p, y) for r in np.radians((0, 90, -90)) for p in np.radians((-90, -70, 70, 90))
                                                for y in np.radians(np.arange(0, 360, 45))],
-                                    "limit": 0.1, "scale": (0.8, 1.1)}),
+                                    "pitch": (1.5, 1.75), "roll": (-0.1, 0.1), "limit": 0.1, "scale": (0.8, 1.1)}),
         # The bite at its furthest (frame 5 of 11), the spit at the top of the rear (frame 13 of 14).
         "big-biter-attack": ("big-biter", biter_attack, 5, {"coarse": standing, "limit": 1.2, "scale": (0.9, 1.1)}),
         "big-spitter-attack": ("big-spitter", spitter_attack, 13,
                                {"coarse": standing + [(0.0, p) for p in np.radians((-50, -65))], "limit": 1.2,
                                 "scale": (0.9, 1.1)}),
-        # Gleba's wriggler (gleba.py, five legs on the walking rig): rearing on its back legs with the
+        # Gleba's wriggler (gleba_creatures.py, five legs on the walking rig): rearing on its back legs with the
         # front two raised to strike (frame 3 of its 19), and dead on its belly with its legs flung out
         # (the last of its 17 dying frames; one fall in every direction).
         "big-wriggler-pentapod-attack": ("big-wriggler-pentapod", wriggler_attack, WRIGGLER_STRIKE,
@@ -101,7 +93,7 @@ def targets(raw):
         "big-wriggler-pentapod-corpse": ("big-wriggler-pentapod", wriggler_death, cs.frame_count(wriggler_death) - 1,
                                          {"coarse": [s for s in lying if abs(s[0]) <= belly], "roll": (-belly, belly),
                                           "limit": 1.6, "scale": (0.85, 1.15)}),
-    })
+    }
 
 
 class PoseRig:
@@ -237,6 +229,8 @@ def fit(name, raw):
     rig = PoseRig(source, tris.reshape(-1, 3), opts["limit"])
     if "roll" in opts:  # e.g. a corpse that lies on its belly, not on its side
         rig.lo[-3], rig.hi[-3] = opts["roll"]
+    if "pitch" in opts:
+        rig.lo[-4], rig.hi[-4] = opts["pitch"]
     ndirs = cs.direction_count(anim)
     every = opts.get("dirs", list(range(ndirs)))
     mk = masks(anim, frame, every)
@@ -307,6 +301,9 @@ def write_posed(name, entry, palette, alpha, copyright_text, out_dir=None):
     it, or (None) from the packs into the source's pack."""
     import trimesh
     import wube
+    if "biter-corpse" in name or "spitter-corpse" in name:
+        import creature_corpses
+        return creature_corpses.write_print(name, out_dir)
     source = os.path.join(out_dir, entry["source"] + ".glb") if out_dir else packs.model_path(entry["source"])
     src = _read_glb(source)
     allv = np.concatenate([v for _, v, _, _ in src])
@@ -324,7 +321,7 @@ def write_posed(name, entry, palette, alpha, copyright_text, out_dir=None):
         at += len(v)
         groups.append((material, wube.shaded(mesh)))
     path = os.path.join(out_dir, name + ".glb") if out_dir else packs.out_path(name, beside=entry["source"])
-    # Materials the kit's palette doesn't have (Gleba's, gleba.py's own) come from the source model.
+    # Materials the kit's palette doesn't have (gleba_creatures.py's own) come from the source model.
     palette = dict(palette, **{k: v for k, v in _materials_of(source).items() if k not in palette})
     wube.write_glb(path, groups, palette, alpha, copyright_text)
     if not out_dir:

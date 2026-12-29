@@ -139,6 +139,7 @@ local FN = {
   ug_nb_old = function(e) return e.neighbours end,
   linked_nb = function(e) return e.linked_belt_neighbour end,
   linked_type = function(e) return e.linked_belt_type end,
+  loader_type = function(e) return e.loader_type end,
   belt_shape = function(e) return e.belt_shape end,
   line_gc = function(l) return l.get_contents end,
   cb = function(e) return e.get_control_behavior() end,
@@ -153,7 +154,42 @@ local FN = {
   belt_nb = function(e) return e.belt_neighbours end,
 }
 
+-- (belt_playback.lua) The lanes playback read whole this tick, by lane key: get_dc takes a reading from here instead of
+-- asking the game again. Open only while M.tick runs (share_close): an event later in the tick reads for itself.
+local pb_got, pb_open = {}, false  -- (pb_open: the tick it is open for)
+local function share_open(now)
+  for k in pairs(pb_got) do
+    pb_got[k] = nil
+  end
+  pb_open = now
+  return pb_got
+end
+
+-- The lanes in tick_dc, listed as they come in: a table emptied by hand keeps its size, so going over it with pairs each
+-- tick costs what its fullest tick (a first load's thousands of lanes) held, for ever.
+local tick_dc_list, tick_dc_n = {}, 0
+local function drop_tick_dc()
+  for j = 1, tick_dc_n do
+    local k = tick_dc_list[j]
+    tick_dc[k], tick_dc_line[k], tick_dc_topo[k], tick_dc_list[j] = nil, nil, nil, nil
+  end
+  tick_dc_n = 0
+end
+
+local function share_close()
+  pb_open = false
+end
+
 local function clear_tick_dc(unit, count_topo_evict)
+  if pb_open then
+    if unit then
+      for k = unit * LANE_KEYS + 1, unit * LANE_KEYS + LANE_KEYS do
+        pb_got[k] = nil
+      end
+    else
+      share_open(pb_open)
+    end
+  end
   if unit then
     local base = unit * LANE_KEYS
     local evict_n = 0
@@ -171,12 +207,8 @@ local function clear_tick_dc(unit, count_topo_evict)
     if evict_n > 0 then
       note_c1("dc_topo_evict", evict_n)
     end
-  else
-    for k in pairs(tick_dc) do
-      tick_dc[k] = nil
-      tick_dc_line[k] = nil
-      tick_dc_topo[k] = nil
-    end
+  elseif tick_dc_t ~= -1 then  -- (-1: empty already. A blueprint's thousands of events clear it once a tick, not each.)
+    drop_tick_dc()
     tick_dc_t = -1
   end
 end
@@ -236,7 +268,7 @@ local function bump_belt_topo(b, unit, include_neighbors)
 end
 
 local function mark_sp_wake(b, u)
-  if not (O.split_pulse_audit and b and u) then
+  if not (b and u) then
     return
   end
   local br = b.belts and b.belts[u]
@@ -292,11 +324,7 @@ local function count_dc_api(key, cause, skip_p34)
   end
   local now = game and game.tick or 0
   if now ~= tick_dc_t then
-    for k in pairs(tick_dc) do
-      tick_dc[k] = nil
-      tick_dc_line[k] = nil
-      tick_dc_topo[k] = nil
-    end
+    drop_tick_dc()
     tick_dc_t = now
   end
   if M and M.counts then
@@ -304,12 +332,52 @@ local function count_dc_api(key, cause, skip_p34)
     M.counts.det_dc_api = (M.counts.det_dc_api or 0) + 1
     if key and tick_dc[key] == nil then
       tick_dc[key] = false
+      tick_dc_n = tick_dc_n + 1
+      tick_dc_list[tick_dc_n] = key
       M.counts.det_dc_lanes = (M.counts.det_dc_lanes or 0) + 1
     end
   end
   if H and H.viewer_dc then
     H.viewer_dc(key, false, cause)
   end
+end
+
+-- (dc_lean) get_dc for a caller that knows the belt: the same tables, the same counters, in one call. Nil when something
+-- wants more (the viewer, prof_034's counts, the bytes' count, tick_dc off): the caller goes the long way.
+local function dc_quick(key, unit, line, f)
+  local F = perf.F
+  if not O.tick_dc or H.viewer_dc or (F and F.prof_034) or write.bytes.on or not (O.det_split and O.det_fullread_opt and O.det_dedup_reads) then
+    return nil
+  end
+  local now = game.tick
+  if now ~= tick_dc_t then
+    drop_tick_dc()
+    tick_dc_t = now
+  end
+  local b = storage.f3d.bs
+  local topo = b and cur_topo_of(b, b.belts and b.belts[unit]) or 0
+  local counts = M.counts
+  counts.det_dc_req = (counts.det_dc_req or 0) + 1
+  local c = tick_dc[key]
+  if c and tick_dc_line[key] == line and tick_dc_topo[key] == topo then
+    counts.tick_dc_hits = (counts.tick_dc_hits or 0) + 1
+    counts.det_dc_reused = (counts.det_dc_reused or 0) + 1
+    return c
+  end
+  if c == nil then
+    counts.det_dc_lanes = (counts.det_dc_lanes or 0) + 1
+    tick_dc_n = tick_dc_n + 1
+    tick_dc_list[tick_dc_n] = key
+  end
+  c = pb_open == now and pb_got[key] or nil
+  if c then
+    counts.pb_saved = (counts.pb_saved or 0) + 1
+  else
+    c = f and f[3]() or line.get_detailed_contents()
+  end
+  counts.det_dc_api = (counts.det_dc_api or 0) + 1
+  tick_dc[key], tick_dc_line[key], tick_dc_topo[key] = c, line, topo
+  return c
 end
 
 local function get_dc(key, line, f, cause, b_opt)
@@ -321,11 +389,7 @@ local function get_dc(key, line, f, cause, b_opt)
   if O.tick_dc and key then
     local now = game and game.tick or 0
     if now ~= tick_dc_t then
-      for k in pairs(tick_dc) do
-        tick_dc[k] = nil
-        tick_dc_line[k] = nil
-        tick_dc_topo[k] = nil
-      end
+      drop_tick_dc()
       tick_dc_t = now
     end
     if attr and M and M.counts then
@@ -350,7 +414,12 @@ local function get_dc(key, line, f, cause, b_opt)
     if line_match and not topo_ok and p34 then
       note_c1("dc_topo_evict", 1)
     end
-    local c = f and f[3]() or line.get_detailed_contents()
+    local c = pb_open == now and pb_got[key] or nil
+    if c then
+      M.counts.pb_saved = (M.counts.pb_saved or 0) + 1
+    else
+      c = f and f[3]() or line.get_detailed_contents()
+    end
     if attr and M and M.counts then
       M.counts.det_dc_api = (M.counts.det_dc_api or 0) + 1
       if cached == nil then
@@ -363,6 +432,10 @@ local function get_dc(key, line, f, cause, b_opt)
       note_c1("dc_items_sum", c and #c or 0)
     end
     if H and H.viewer_dc then H.viewer_dc(key, false, cause) end
+    if tick_dc[key] == nil then
+      tick_dc_n = tick_dc_n + 1
+      tick_dc_list[tick_dc_n] = key
+    end
     tick_dc[key] = c
     tick_dc_line[key] = line
     tick_dc_topo[key] = cur_topo
@@ -416,7 +489,36 @@ local function kind_of(belt, i, shape)
 end
 
 
--- A splitter's priorities and filter: input + 3 * output + 9 * filter item id.
+-- Whether a splitter filter's comparator takes a quality of level `a` against the filter's `b`.
+local COMPARATORS = {
+  ["="] = function(a, b) return a == b end,
+  [">"] = function(a, b) return a > b end,
+  ["<"] = function(a, b) return a < b end,
+  [">="] = function(a, b) return a >= b end,
+  ["\226\137\165"] = function(a, b) return a >= b end,
+  ["<="] = function(a, b) return a <= b end,
+  ["\226\137\164"] = function(a, b) return a <= b end,
+  ["!="] = function(a, b) return a ~= b end,
+  ["\226\137\160"] = function(a, b) return a ~= b end,
+}
+
+-- For a client that predicts them (hello `sf`): the mask of the qualities the filter takes, bit i the i-th of
+-- registry.qualities(). Nil when there are more than 8 or none is taken (the sentinel then).
+local function quality_mask(qname, cmp)
+  local names, level = registry.qualities()
+  local test = COMPARATORS[(cmp == nil or cmp == "") and "=" or cmp]
+  local at = level[qname]
+  if #names > 8 or not test or not at then return nil end
+  local mask, bit = 0, 1
+  for i = 1, #names do
+    if test(level[names[i]], at) then mask = mask + bit end
+    bit = bit * 2
+  end
+  return mask > 0 and mask or nil
+end
+
+-- A splitter's priorities and filter: input + 3 * output + 9 * filter item id. A quality rule the client can't read
+-- from that is -(1 + input + 3 * output), or for a client with `sf` -(1 + input + 3 * output + 9 * (mask + 256 * id)).
 local function splitter_extra_raw(belt)
   local inp = H.PRIORITY[belt.splitter_input_priority] or 0
   local out = H.PRIORITY[belt.splitter_output_priority] or 0
@@ -429,6 +531,15 @@ local function splitter_extra_raw(belt)
     local qname = type(q) == "table" and q.name or q
     local cmp = flt.comparator
     local name = type(flt.name) == "table" and flt.name.name or flt.name
+    local client = storage.f3d and storage.f3d.client
+    if client and client.sf and type(qname) == "string" and qname ~= "" and name ~= "deconstruction"
+        and (name == nil or qname ~= "normal" or (cmp ~= nil and cmp ~= "" and cmp ~= "=")) then
+      local mask = quality_mask(qname, cmp)
+      local id = type(name) == "string" and registry.item_id(name) or 0
+      if mask and (name == nil or id > 0) then
+        return -(1 + inp + 3 * out + 9 * (mask + 256 * id))
+      end
+    end
     if (type(qname) == "string" and qname ~= "" and qname ~= "normal")
         or (cmp ~= nil and cmp ~= "" and cmp ~= "=")
         or name == "deconstruction" then
@@ -513,6 +624,10 @@ local function geom_of(belt, unit, i, line)
     elseif t == "linked-belt" then
       local ok_l, lt = pcall(FN.linked_type, belt)
       sub = ok_l and lt or ""
+    elseif H.LOADERS[t] then
+      -- (Its lanes are on its belt's half: the front one filling, the back one draining.)
+      local ok_t, lt = pcall(FN.loader_type, belt)
+      sub = ok_t and lt or ""
     end
     local lc = line_cache[unit]
     local gkey = (belt.name or t) .. "|" .. tostring(belt.direction) .. "|" .. tostring(sub) .. "|" .. tostring(i) .. "|" .. tostring(lc and #lc or "") .. "|" .. tostring(len)
@@ -772,7 +887,7 @@ end
 -- Bounded front unique_id check for recently-woken splitter outputs whose cheap check matched rec[1..4]
 -- (catches 3-tick same-kind pulses completing within one 6-tick poll without touching steady interior lines).
 local function audit_split_pulse(line, rec, f, n, p1, pn, total)
-  if not O.split_pulse_audit or n <= 0 or rec[10] == nil then
+  if n <= 0 or rec[10] == nil then
     return nil
   end
   local key = sp_out_meta[line]
@@ -881,20 +996,83 @@ local function one_kind(line, f)
   return nil
 end
 
+-- (kind_lean) What stands on a line, told by one call that makes no game objects: the kind when all items are one kind of
+-- normal quality (else nil), and whether all are of normal quality. (Measured in 2.1: an item's `quality` is a new game
+-- object at every read and takes longer than this whole call.) nil, nil: can't be told, or off.
+local function line_kinds(line, f)
+  if not O.kind_lean then
+    return nil, nil
+  end
+  if has_totals == nil then
+    has_totals = pcall(FN.line_gc, line) or false
+  end
+  if not has_totals then
+    return nil, nil
+  end
+  local gc = f and f[4]
+  if f and not gc then
+    gc = line.get_contents
+    f[4] = gc
+  end
+  gc = gc or line.get_contents
+  if not gc then
+    return nil, nil
+  end
+  local c = gc()
+  local n = #c
+  if n == 0 then
+    return nil, nil
+  end
+  for k = 1, n do
+    local q = c[k].quality
+    if q ~= nil and q ~= "normal" then
+      return nil, false
+    end
+  end
+  M.counts.kl_lanes = (M.counts.kl_lanes or 0) + 1
+  return n == 1 and registry.item_id(c[1].name) or nil, true
+end
+
 -- What is sent this update (module-local; see the header), by client state: storage.f3d is swapped
 -- per client (session.serve) and two clients' rounds start on the same ticks, so one keyed by the
 -- tick alone sent the first client both clients' lanes and the second nothing. lm and sl lanes by
 -- key once each.
-local function payload(b)
-  local round = b.round
-  local pay = H.pays[storage.f3d]
-  if pay and round and pay.id == round.start then
-    return pay
+-- A peer that joined in the middle of a round gets one here with what the round keeps in storage for it (round_fields):
+-- nothing is decided by whether a peer has a payload, or by what it holds of earlier ticks.
+local new_payload
+local function payload_of(s, b)
+  local round = b and b.round
+  if not round or round.v ~= H.ROUND_V then
+    return nil
   end
-  return nil
+  local pay = H.pays[s]
+  if not (pay and pay.id == round.start) then
+    pay = new_payload(round.start)
+    pay.pf = round.pf and {} or nil
+    pay.dl, pay.of = round.dl, round.of
+    H.pays[s] = pay
+  end
+  return pay
 end
 
-local function new_payload(id)
+local function payload(b)
+  return payload_of(storage.f3d, b)
+end
+
+-- What later ticks of a round go by, in storage for as long as it lasts: dl and of are the payload's own lists (repeat_drops),
+-- pf whether it carries fingerprints, sl whether lanes were read into it, lm the belts whose meta it holds (nil: none).
+-- (Its `sent`, `sent_sl` and `msent` are only ever compared with the tick they are written on, which no peer joins within.)
+local function round_fields(round, pay)
+  round.dl, round.of, round.pf = pay.dl, pay.of, pay.pf ~= nil or nil
+  round.sl = #pay.sl > 0 or nil
+  round.lm = nil
+  for x = 1, #pay.lm, 12 do
+    round.lm = round.lm or {}
+    round.lm[floor((tonumber(pay.lm[x]) - 1) / LANE_KEYS)] = true
+  end
+end
+
+function new_payload(id)
   -- (sent: lane key -> the tick its sl went; msent, lane_next: the tick its lm went.)
   -- JSON supports optional fields. Older binary bs frames cannot carry pf.
   local fingerprints = (O.pf_verify ~= false) and (not transport.binary(2) or transport.binary(10))
@@ -1448,6 +1626,17 @@ local function wake_upstream(b, unit, max_depth, lane_side, wake_kind)
 end
 
 
+-- What an error in the middle of a read left in the marks above: gone before the next tick's work, as on a peer that
+-- joined since, which has none (M.tick calls it first).
+local function clear_marks()
+  read_cause = "other"
+  wake_after_last_of = M.counts.of or 0
+  for i = #wu_vis_list, 1, -1 do
+    wu_vis[wu_vis_list[i]] = nil
+    wu_vis_list[i] = nil
+  end
+end
+
 -- (split_quiet) A splitter removed: its last-set tick is forgotten (belt_sim_splitq.lua).
 tracker.remove_listeners[#tracker.remove_listeners + 1] = function(entity)
   if H.splitq and (entity.type == "splitter" or entity.type == "lane-splitter") then
@@ -1569,7 +1758,7 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
       if n == 0 then
         items, p1, pn, total = EMPTY_LANE, -1, -1, 0
       else
-        items = get_dc(key, line, f, cause, b)
+        items = O.dc_lean and dc_quick(key, unit, line, f) or get_dc(key, line, f, cause, b)
         used_dc = true
         if #items == n then
           p1, pn, total = fixed(items[1].position), fixed(items[n].position), f[1]()
@@ -1657,6 +1846,15 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
     if p and (meta_not_sent or (why == "meta" and p.msent[key] ~= now) or (O.lane_next and (p.msent[key] ~= now or changed))) then
       p.msent[key] = now
       write_meta(p.lm, belt, unit, i, line, lines.v, edge)
+      local rd = b.round
+      if rd then
+        local lm = rd.lm
+        if not lm then
+          lm = {}
+          rd.lm = lm
+        end
+        lm[unit] = true
+      end
       if grp then
         H.group.sent(p, key)
       end
@@ -1676,6 +1874,9 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
       M.counts.det_sl_sent = (M.counts.det_sl_sent or 0) + 1
     end
     local sl = p.sl
+    if b.round then
+      b.round.sl = true
+    end
     local m = #sl
     local at = m + 3
     -- (The count stays a number: emit walks the list by it.)
@@ -1689,7 +1890,7 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
       if not items then
         used_dc = true
       end
-      contents = items or get_dc(key, line, f, cause, b)
+      contents = items or O.dc_lean and dc_quick(key, unit, line, f) or get_dc(key, line, f, cause, b)
     end
     if items and n > 0 then
       used_dc = true
@@ -1697,7 +1898,13 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
     rec[10] = contents[1] and contents[1].unique_id or nil
     rec[11] = contents[#contents] and contents[#contents].unique_id or nil
     local kind = false
-    if dedup_on and n == 1 and contents[1] then
+    local one_id, plain
+    if n >= 1 then
+      one_id, plain = line_kinds(line, f)
+    end
+    if plain ~= nil then
+      kind = total == n and one_id or false
+    elseif dedup_on and n == 1 and contents[1] then
       if total == 1 then
         local st1 = contents[1].stack
         if st1 and st1.valid_for_read then
@@ -1729,18 +1936,21 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
       for _, item in pairs(contents) do
         local st = item.stack
         local c = st.count
-        local id = registry.item_id(st.name)
+        local id = one_id or registry.item_id(st.name)
         sl[m + 1], sl[m + 2], sl[m + 3], sl[m + 4] = S(item.unique_id), S(id), S(fixed(item.position)), S(c > 4 and 4 or c)
         m = m + 4
-        local okq, q = pcall(get_stack_quality, st)
-        q = (okq and q) or "normal"
+        local q = "normal"
+        if not plain then
+          local okq, qn = pcall(get_stack_quality, st)
+          q = (okq and qn) or "normal"
+        end
         local special = false
         if q ~= "normal" then
           qu[#qu + 1] = S(item.unique_id)
           qu[#qu + 1] = q
           special = true
         end
-        if sp and spoilage.spoils(st.name) then
+        if sp and spoilage.spoils(one_id and registry.item_name(one_id) or st.name) then
           local oksp, spt = pcall(FN.spoil_tick, st)
           if oksp and type(spt) == "number" and spt > 0 then
             sp[#sp + 1] = S(item.unique_id)
@@ -1781,14 +1991,20 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
     if not items then
       used_dc = true
     end
-    local contents = items or get_dc(key, line, f, cause, b)
+    local contents = items or O.dc_lean and dc_quick(key, unit, line, f) or get_dc(key, line, f, cause, b)
     if items then
       used_dc = true
     end
     rec[10] = contents[1] and contents[1].unique_id or nil
     rec[11] = contents[#contents] and contents[#contents].unique_id or nil
     local kind = false
-    if dedup_on and n == 1 and contents[1] then
+    local one_id, plain
+    if n >= 1 then
+      one_id, plain = line_kinds(line, f)
+    end
+    if plain ~= nil then
+      kind = total == n and one_id or false
+    elseif dedup_on and n == 1 and contents[1] then
       if total == 1 then
         local st1 = contents[1].stack
         if st1 and st1.valid_for_read then
@@ -1814,10 +2030,13 @@ local function read_lane(b, belt, unit, i, lines, meta, p, n, p1, pn, total, why
       for _, item in pairs(contents) do
         local st = item.stack
         local c = st.count
-        local id = registry.item_id(st.name)
-        local okq, q = pcall(get_stack_quality, st)
-        q = (okq and q) or "normal"
-        if q ~= "normal" or spoilage.spoils(st.name) then
+        local id = one_id or registry.item_id(st.name)
+        local q = "normal"
+        if not plain then
+          local okq, qn = pcall(get_stack_quality, st)
+          q = (okq and qn) or "normal"
+        end
+        if q ~= "normal" or spoilage.spoils(one_id and registry.item_name(one_id) or st.name) then
           same_id, same_stack = false, false
           break
         end
@@ -2300,9 +2519,9 @@ local function catch_up_fn(b, unit, dt, p, depth, only_side, force, seen, allow_
               if n == 0 and total == 0 and (lr[1] or 0) == 0 then
                 proven = true
               elseif n > 0 and type(lr[17]) == "number" and lr[17] > 0 and type(lr[18]) == "number" and lr[18] > 0 and total == n * lr[18] then
-                local ok3, f_name, f_cnt, b_name, b_cnt = gmod.probe_l3_ends(lines[i], n, true)
+                local ok3, f_name, f_cnt, b_name, b_cnt, uni = gmod.probe_l3_ends(lines[i], n, true, f, total)
                 if ok3 and registry.item_id(f_name) == lr[17] and f_cnt == lr[18] and registry.item_id(b_name) == lr[17] and b_cnt == lr[18] then
-                  if n <= 2 or gmod.verify_uniform_kind(lines[i], f, lr[17]) then
+                  if n <= 2 or uni == lr[17] or gmod.verify_uniform_kind(lines[i], f, lr[17]) then
                     proven = true
                   end
                 end
@@ -2408,6 +2627,7 @@ local function load_belt(b, belt, unit, x, y, p, pre)
     end
   end
   b.belts[unit] = rec
+  H.ahead.changed(b, unit, rec)
   b.wver = (b.wver or 0) + 1
   -- (sched_loader: a loader, or the belt next to a scheduled one, (re)armed; belt_sim_sched.lua.)
   if rec[22] then
@@ -2415,6 +2635,9 @@ local function load_belt(b, belt, unit, x, y, p, pre)
   end
   if H.sched and H.sched.belt_added then
     H.sched.belt_added(b, unit, rec)
+  end
+  if b.pb then
+    H.play.note(b, unit)
   end
   local was_w, was_i = b.wset[unit], b.iset[unit]
   b.wset[unit] = rec[4] or nil
@@ -2462,6 +2685,7 @@ local function load_belt(b, belt, unit, x, y, p, pre)
   if old and reload_opt then
     local meta_changed = old[14] ~= rec[14]
       or (old[25] or nil) ~= (rec[25] or nil)
+      or (old[26] or false) ~= (rec[26] or false)
       or old[2] ~= rec[2] or old[3] ~= rec[3]
       or (old[20] or 0) ~= (rec[20] or 0)
       or (old[5] or false) ~= (rec[5] or false)
@@ -2664,6 +2888,7 @@ end
 -- Drops a loaded belt: its lanes leave (`dl`).
 local function drop_belt(b, unit, p)
   clear_tick_dc(unit)
+  H.forget_ends(unit)
   local rec = b.belts[unit]
   if not rec then
     return
@@ -2685,6 +2910,9 @@ local function drop_belt(b, unit, p)
     b.wlver = (b.wlver or 0) + 1
   end
   b.belts[unit], b.wset[unit], b.cset[unit], b.oset[unit], b.iset[unit] = nil, nil, nil, nil, nil
+  if b.pb then
+    H.play.note(b, unit)
+  end
   if b.wake then
     b.wake[unit] = nil
   end
@@ -2716,6 +2944,7 @@ local function drop_belt(b, unit, p)
   if b.out_at then
     b.out_at[unit] = nil
   end
+  H.ahead.changed(b, unit)
   b.wver = (b.wver or 0) + 1
   -- The loaded belts it fed are fed from outside what is sent now: watched.
   for _, u in ipairs(rec[7] or EMPTY_T) do
@@ -2765,6 +2994,7 @@ local function drop_belt(b, unit, p)
   end
   line_cache[unit] = nil
   if b.sp_wake then b.sp_wake[unit] = nil end
+  if b.dwake then b.dwake[unit] = nil end
   for i = 1, LANE_KEYS do
     local key = unit * LANE_KEYS + i
     meta_cache[key] = nil
@@ -3055,6 +3285,7 @@ function mod.init(m, h)
   wake_after_last_of = M and M.counts and (M.counts.of or 0) or 0
   clear_tick_dc()
   H.get_dc = get_dc_public
+  H.share_open, H.share_close = share_open, share_close
   H.count_dc_api = count_dc_api
   H.clear_tick_dc = clear_tick_dc
   H.geom_of = geom_of
@@ -3082,6 +3313,7 @@ function mod.init(m, h)
     RU_KEY[c] = "ru_" .. c
   end
   H.cur_topo_of = cur_topo_of
+  H.dc_quick = dc_quick
   H.bump_belt_topo = bump_belt_topo
   H.mark_wake_side = mark_wake_side
   H.compute_belt_sig = compute_belt_sig
@@ -3112,6 +3344,7 @@ function mod.init(m, h)
   H.leads_out = leads_out
   H.line_len = line_len
   H.lines_of = lines_of
+  H.forget_lines = function(unit) line_cache[unit] = nil end
   H.cached_lines = function(unit) return line_cache[unit] end
   H.load_belt = load_belt
   H.new_payload = new_payload
@@ -3120,11 +3353,18 @@ function mod.init(m, h)
   H.next_refresh = next_refresh
   H.off_status = off_status
   H.one_kind = one_kind
+  H.line_kinds = line_kinds
+  H.item_name = registry.item_name
   H.out_ahead = out_ahead
   H.payload = payload
+  H.payload_of = payload_of
+  -- (The shape of `b.round`: another one, from an older bridge's save, is started again.)
+  H.ROUND_V = 3
+  H.round_fields = round_fields
   H.read_exits = read_exits
   H.read_lane = read_lane
   H.set_cause = set_cause
+  H.clear_marks = clear_marks
   H.splitter_extra = splitter_extra
   H.two_call_line = two_call_line
   H.wake = wake

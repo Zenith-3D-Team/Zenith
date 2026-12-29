@@ -530,13 +530,16 @@ local function make_ctx(b, cert, now, ceil_ticks)
   CTX.fs_lim = fs_lim
   CTX.far_edge = far_edge
   CTX.sp_tier = O.splitter_tier == true
-  CTX.sp_near = tonumber(O.splitter_near) or 56
+  CTX.sp_near = options.splitter_near()
   CTX.pf_on = O.det_split == true and H ~= nil and H.pflow ~= nil and H.pflow.on ~= nil and H.pflow.on() == true
   CTX.sq_on = H ~= nil and H.splitq ~= nil and H.splitq.steady ~= nil
   return CTX
 end
 
 local function is_splitter_far(b, u, rec, ctx)
+  if ctx.fs_lim == nil and H.ahead.has(b, u) then
+    return false
+  end
   if ctx.far_edge ~= nil then
     local j = b.scan.idx[u]
     if j and b.scan.rings[j] >= ctx.far_edge then

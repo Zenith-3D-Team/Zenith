@@ -17,6 +17,8 @@ extends RefCounted
 ## and Factorio's recipe chooser ("Select a recipe for assembling": group tabs, a 10-wide grid, the
 ## ingredient quality row). machine_screen.gd calls these with itself as `screen`.
 
+const Info := preload("res://scripts/ui/factorio/info_text.gd")
+const OwnWorld := preload("res://scripts/world/own_world.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
@@ -27,10 +29,15 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
 const AnimLayer := preload("res://scripts/world/anim.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
+const ModelLods := preload("res://scripts/world/model_lods.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
+const AltArrows := preload("res://scripts/world/alt_arrows.gd")
 
 static var _nat_inst: RefCounted = null
 
@@ -46,6 +53,10 @@ static func _nat() -> RefCounted:
 ## Press T." (core.cfg's research-finished) with that technology's icon and a full bar, where ours said
 ## "No research in progress. Press T." (docs/UI-DIFFERENCES.md, Biolab). `--lab-finished=old`: as before.
 static var lab_finished := not (Switches.has("--lab-finished=old"))
+## The rocket silo's window laid out as Factorio 2.1's (Nauvis review): the launch's bar above the rocket parts',
+## the rocket in the picture once it stands ready, Deliver cargo / Build new space platform / Travel to space
+## platform, and the requests under their one check box. `--silo-window=old`: as before.
+static var silo_as_factorio := not (Switches.has("--silo-window=old"))
 
 ## Factorio's colours: production_progressbar (green), heat_progressbar (red), burning_progressbar,
 ## bonus_progressbar (purple).
@@ -57,6 +68,12 @@ const BONUS_PURPLE := Color(0.8, 0.1, 0.8)
 const PREVIEW_HEIGHT := 148
 const PREVIEW_TILE := 32.0
 const CHECKER := [Color8(46, 46, 46), Color8(57, 57, 57)]
+const ROCKET := "rocket-silo-rocket"
+## How far down the silo's shaft the rocket is drawn in the picture (tiles): what the opening shows. There is no ground
+## there to hide the rest of it under the silo.
+const SHAFT_SEEN := 3.5
+static var _rocket_top: Mesh = null  # the rocket cut there (_rocket_of: the mesh and height it was cut from)
+static var _rocket_of: Array = []
 ## Entity types each layout covers (the rest keep machine_screen.gd's generic rows).
 const DRILL_TYPES := ["mining-drill"]
 const BURNER_TYPES := ["boiler", "reactor", "burner-generator", "fusion-reactor", "generator"]
@@ -100,6 +117,28 @@ static func faint_cell() -> Control:
 	p.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	m.add_child(p)
 	return m
+
+
+## Factorio's empty inventory rows below a grid (character inventory, car/tank/spidertron trunk):
+## faint recessed stripes filling the spare vertical space of the panel, one per slot row.
+class EmptyRows extends Control:
+	func _ready() -> void:
+		mouse_filter = Control.MOUSE_FILTER_IGNORE
+		size_flags_vertical = Control.SIZE_EXPAND_FILL
+		resized.connect(queue_redraw)
+
+	func _draw() -> void:
+		var row := float(Kit.px(Kit.SLOT))
+		var inset := float(Kit.px(3))
+		var y := 0.0
+		while y + row <= size.y + 0.5:
+			draw_rect(Rect2(inset, y + Kit.px(10), size.x - 2.0 * inset, Kit.px(3)), Color(0, 0, 0, 0.1))
+			draw_rect(Rect2(inset, y + Kit.px(29), size.x - 2.0 * inset, Kit.px(1)), Color(1, 1, 1, 0.025))
+			y += row
+
+
+static func empty_rows() -> Control:
+	return EmptyRows.new()
 
 
 static func bold(text: String, color := Color.WHITE) -> Label:
@@ -198,6 +237,8 @@ static func bare_row(screen, role: String, columns := Kit.COLUMNS, ghosts: Array
 			s.filter_item = str(ghosts[i])
 		elif (stacks[i] as Dictionary).is_empty() and i < requested.size() and str(requested[i]) != "":
 			s.filter_item = str(requested[i])
+			if s.ghost_req_item == "":  # (`irq` gave it already, with its quality)
+				s.set_ghost_request(str(requested[i]), 1, "normal")
 			s.set_tip(Kit.pretty(str(requested[i])), [["Requested: the robots bring it"],
 				["Right click: cancel the request", "", Kit.DISABLED_TEXT]])
 		grid.add_child(s)
@@ -209,6 +250,36 @@ static func bare_row(screen, role: String, columns := Kit.COLUMNS, ghosts: Array
 
 
 # --- the entity preview ------------------------------------------------------------------------------
+
+## The rocket's mesh standing `height` over the ground, without what is deeper in the shaft than the opening shows;
+## null without a model (or with a library that can't cut it).
+static func rocket_top(mesh: Mesh, height: float) -> Mesh:
+	if not (mesh is ArrayMesh) or _nat() == null or not _nat().has_method("prod_triangles_above"):
+		return null
+	if _rocket_of.size() == 2 and is_same(_rocket_of[0], mesh) and _rocket_of[1] == height:
+		return _rocket_top
+	var whole := mesh as ArrayMesh
+	var out := ArrayMesh.new()
+	for i in whole.get_surface_count():
+		if whole.surface_get_primitive_type(i) != Mesh.PRIMITIVE_TRIANGLES:
+			continue
+		var arrays: Array = ModelLods.arrays_of(whole, i)
+		if arrays.is_empty() or not (arrays[Mesh.ARRAY_VERTEX] is PackedVector3Array):
+			continue
+		var indices := PackedInt32Array()
+		if arrays[Mesh.ARRAY_INDEX] is PackedInt32Array:
+			indices = arrays[Mesh.ARRAY_INDEX]
+		var kept: PackedInt32Array = _nat().prod_triangles_above(arrays[Mesh.ARRAY_VERTEX], indices, -SHAFT_SEEN - height)
+		if kept.is_empty():
+			continue
+		arrays[Mesh.ARRAY_INDEX] = kept
+		var at := out.get_surface_count()
+		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, whole.surface_get_format(i) & ModelLods.CUSTOM_FORMATS)
+		out.surface_set_material(at, whole.surface_get_material(i))
+	_rocket_of = [mesh, height]
+	_rocket_top = out if out.get_surface_count() > 0 else null
+	return _rocket_top
+
 
 class _PreviewView:
 	extends SubViewportContainer
@@ -264,6 +335,8 @@ class _PreviewView:
 		var box := AABB()
 		var first := true
 		for child in holder.get_children():
+			if child.has_meta("rocket"):
+				continue  # the silo keeps its size in the picture
 			var b: AABB
 			var mi := child as MeshInstance3D
 			if mi != null and mi.mesh != null:
@@ -290,6 +363,35 @@ class _PreviewView:
 		return ClassDB.instantiate(&"FactorioUiNative").prod_fit_preview_camera(box, Vector2(vp.size), footprint, PREVIEW_HEIGHT, PREVIEW_TILE) if _nat_preview == null else _nat_preview.prod_fit_preview_camera(box, Vector2(vp.size), footprint, PREVIEW_HEIGHT, PREVIEW_TILE)
 
 	var _nat_preview: RefCounted = null
+	## A rocket silo with its rocket up: the part of it that shows (rocket_top) and where it stands; its open doors are left out.
+	var rocket_mesh: Mesh = null
+	var rocket_at := Vector3.ZERO
+	## Fluid connection arrows [[kind, Vector2 at, Vector2 way], ...] drawn flat over the model (oil refinery, chemical plant...).
+	var pipe_arrows: Array = []
+
+	func set_pipe_arrows(arrows: Array) -> void:
+		if arrows == pipe_arrows:
+			return
+		pipe_arrows = arrows.duplicate(true)
+		build_pieces()
+
+	static func _arrow_mesh(kind: int) -> QuadMesh:
+		var q := QuadMesh.new()
+		q.orientation = PlaneMesh.FACE_Y
+		q.size = Vector2.ONE * float(AltArrows.SPRITES[kind][1])
+		var mat := StandardMaterial3D.new()
+		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		mat.no_depth_test = true
+		mat.render_priority = 10
+		var tex := GuiAssets.core_sprite(str(AltArrows.SPRITES[kind][0]))
+		if tex != null:
+			mat.albedo_texture = tex
+		else:
+			mat.albedo_color = Color(0.25, 0.72, 1.0, 0.9)
+		q.material = mat
+		return q
 
 	func build_pieces() -> void:
 		apart_version = GroundHeight.version()
@@ -304,7 +406,13 @@ class _PreviewView:
 		for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity(proto_name, proto_type, {}, 0):
 			if part.mesh == null or part.lit:
 				continue
+			if rocket_mesh != null and ModelLibrary.is_silo_door(part):
+				continue  # open: in the world they go under the rim, where the shader cuts them off (anim.gd)
 			holder.add_child(_part_node(part.mesh, Transform3D.IDENTITY, part))
+		if rocket_mesh != null:
+			var piece := _part_node(rocket_mesh, Transform3D(Basis.IDENTITY, rocket_at), null)
+			piece.set_meta("rocket", true)
+			holder.add_child(piece)
 		var wait := false
 		var check_name := resolved if resolved != "" else proto_name
 		var arm: Variant = InserterArms.resting_pieces(check_name)
@@ -325,6 +433,14 @@ class _PreviewView:
 		elif stubs is Array:
 			for p: Array in (stubs as Array):
 				holder.add_child(_part_node(p[0], p[1], null))
+		for arrow in pipe_arrows:
+			if arrow is Array and (arrow as Array).size() >= 3:
+				var mi := MeshInstance3D.new()
+				mi.mesh = _arrow_mesh(int(arrow[0]))
+				mi.transform = AltArrows.transform(arrow[1] as Vector2, arrow[2] as Vector2)
+				mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				mi.set_meta("preview_arrow", true)
+				holder.add_child(mi)
 		pending_pieces = wait
 		_pin_seeds()
 		_fit_camera()
@@ -381,9 +497,101 @@ class _PreviewView:
 					vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
 
 
+## Factorio's health bar / pips overlaid along the bottom of an entity preview (captive biter
+## spawner always, and any damaged entity).
+class _PreviewHealth extends Control:
+	var hp := 0
+	var max_hp := 0
+
+	func _ready() -> void:
+		name = "PreviewHealth"
+		mouse_filter = Control.MOUSE_FILTER_PASS
+		visible = false
+
+	func set_health(cur: int, cap: int) -> void:
+		if cur == hp and cap == max_hp:
+			return
+		hp = cur
+		max_hp = cap
+		visible = max_hp > 0
+		tooltip_text = "Health: %d / %d" % [hp, max_hp] if max_hp > 0 else ""
+		queue_redraw()
+
+	func _draw() -> void:
+		if max_hp <= 0 or size.x <= 4.0 or size.y <= 2.0:
+			return
+		var ratio := clampf(float(hp) / float(max_hp), 0.0, 1.0)
+		var bar := Rect2(Vector2.ZERO, size)
+		draw_rect(bar, Color8(18, 18, 18, 225))
+		draw_rect(bar, Color8(70, 70, 70, 220), false, 1.0)
+		var pips := clampi(ceili(float(max_hp) / 25.0), 5, 20)
+		var pad := float(Kit.px(2))
+		var gap := maxf(1.0, float(Kit.px(2)))
+		var inner_w := maxf(1.0, size.x - pad * 2.0 - gap * float(pips - 1))
+		var pip_w := inner_w / float(pips)
+		var pip_h := maxf(2.0, size.y - pad * 2.0)
+		var filled := int(ceil(ratio * float(pips))) if hp > 0 else 0
+		var col := Color8(60, 215, 55) if ratio > 0.5 else (Color8(235, 195, 45) if ratio > 0.25 else Color8(225, 55, 45))
+		for i in pips:
+			var x := pad + float(i) * (pip_w + gap)
+			var r := Rect2(Vector2(x, pad), Vector2(pip_w, pip_h))
+			draw_rect(r, col if i < filled else Color8(48, 48, 48, 200))
+
+
+## Computes pipe connection arrows [[FLUID|FLUID_BOTH, at, way], ...] for an entity preview from
+## prototype eprops `x` and current recipe details `rd`.
+static func preview_pipe_arrows(ptype: String, x: Dictionary, rd: Dictionary) -> Array:
+	if x.is_empty() or not x.has("fb"):
+		return []
+	var fa := 3
+	if ptype in AltArrows.CRAFTERS:
+		var has_in := false
+		var has_out := false
+		for entry in (rd.get("i", []) if rd.get("i") is Array else []):
+			if entry is Array and (entry as Array).size() >= 1 and str(entry[0]) == "fluid":
+				has_in = true
+				break
+		for entry in (rd.get("o", []) if rd.get("o") is Array else []):
+			if entry is Array and (entry as Array).size() >= 1 and str(entry[0]) == "fluid":
+				has_out = true
+				break
+		fa = (1 if has_in else 0) + (2 if has_out else 0)
+		if fa == 0 and rd.is_empty():
+			fa = 3
+	var out: Array = []
+	for a in AltArrows.arrows_for(ptype, x, Vector2.ZERO, 0, fa):
+		if a is Array and (a as Array).size() >= 3 and (int(a[0]) == AltArrows.FLUID or int(a[0]) == AltArrows.FLUID_BOTH):
+			out.append(a)
+	return out
+
+
+## Updates the preview's pipe connection arrows (in 3D when the preview has a model, and metadata for
+## fallback / tests).
+static func set_preview_arrows(preview_ctrl: Control, arrows: Array) -> void:
+	if preview_ctrl == null or not is_instance_valid(preview_ctrl):
+		return
+	preview_ctrl.set_meta("pipe_arrows", arrows.duplicate(true))
+	var view := preview_ctrl.find_child("PreviewView", true, false)
+	if view != null and view.has_method("set_pipe_arrows"):
+		view.call("set_pipe_arrows", arrows)
+
+
+## Updates the preview's health pips bar in place (`hp_data` is `[hp, max_hp]` or null to hide).
+static func set_preview_health(preview_ctrl: Control, hp_data) -> void:
+	if preview_ctrl == null or not is_instance_valid(preview_ctrl):
+		return
+	var bar := preview_ctrl.find_child("PreviewHealth", true, false) as _PreviewHealth
+	if bar == null:
+		return
+	if hp_data is Array and (hp_data as Array).size() >= 2 and int(hp_data[1]) > 0:
+		bar.set_health(int(hp_data[0]), int(hp_data[1]))
+	else:
+		bar.set_health(0, 0)
+
+
 ## The entity on Factorio's checkerboard: its 3D model, seen from the game's angle, in a world of its
 ## own (only the model and a light), or its icon without a model.
-static func preview(proto_name: String, proto_type: String, footprint: Vector2) -> Control:
+static func preview(proto_name: String, proto_type: String, footprint: Vector2, rocket := false) -> Control:
 	var frame := Kit.panel("FDeepFrame")
 	frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	var holder := Control.new()
@@ -399,6 +607,12 @@ static func preview(proto_name: String, proto_type: String, footprint: Vector2) 
 				holder.draw_rect(Rect2(Vector2(x, y) * cell, Vector2(cell, cell)), CHECKER[(x + y) % 2])
 	holder.draw.connect(checker)
 	frame.add_child(holder)
+	var hp_bar := _PreviewHealth.new()
+	hp_bar.set_anchors_and_offsets_preset(Control.PRESET_BOTTOM_WIDE)
+	hp_bar.offset_left = Kit.px(8)
+	hp_bar.offset_right = -Kit.px(8)
+	hp_bar.offset_top = -Kit.px(16)
+	hp_bar.offset_bottom = -Kit.px(6)
 	var mesh: Mesh = null
 	var resolved := ""
 	if proto_name != "":
@@ -411,13 +625,15 @@ static func preview(proto_name: String, proto_type: String, footprint: Vector2) 
 		var t := icon(Kit.item_icon(proto_name), 48)
 		t.set_anchors_and_offsets_preset(Control.PRESET_CENTER)
 		holder.add_child(t)
+		holder.add_child(hp_bar)
 		return frame
 	var view := _PreviewView.new()
+	view.name = "PreviewView"
 	view.stretch = true
 	view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	view.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var vp := SubViewport.new()
-	vp.own_world_3d = true
+	OwnWorld.give(vp)
 	vp.transparent_bg = true
 	vp.msaa_3d = Viewport.MSAA_4X
 	vp.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
@@ -453,9 +669,14 @@ static func preview(proto_name: String, proto_type: String, footprint: Vector2) 
 	view.footprint = footprint
 	view.base_mesh = mesh
 	view.resolved = resolved
+	if rocket:
+		var hole := ModelLibrary.silo_hole_spec(resolved)
+		view.rocket_at = Vector3(hole.x, Visuals.flying_height(ROCKET), hole.y)
+		view.rocket_mesh = rocket_top(ModelLibrary.mesh_for(ROCKET), view.rocket_at.y)
 	view.add_child(vp)
 	view.build_pieces()
 	holder.add_child(view)
+	holder.add_child(hp_bar)
 	return frame
 
 
@@ -471,7 +692,9 @@ static func recipe_details(screen, recipe: String) -> Dictionary:
 		var r: Dictionary = screen.model.recipe(recipe)
 		if not r.is_empty() and not (r["ingredients"] as Array).is_empty():
 			var to_rd := func(l: Array) -> Array: return l.map(func(p): return ["item", str(p[0]), float(p[1])])
-			return {"i": to_rd.call(r["ingredients"]), "o": to_rd.call(r["products"])}
+			var products: Array = r["products"]
+			return {"i": to_rd.call(r["ingredients"]), "o": to_rd.call(products),
+				"od": products.map(func(p): return p[2] if (p as Array).size() > 2 else [1.0, p[1], p[1]])}
 	return {}
 
 
@@ -522,12 +745,19 @@ static func _slot_of(screen, role: String, name: String) -> int:
 	return int(_nat().prod_slot_of(screen.knows_slots(role), slots, name))
 
 
+## Machines standing for another reason than their ingredients: Factorio leaves an empty ingredient slot grey then
+## (measured: a full assembling machine and a silo with its rocket waiting).
+const NOT_SHORT := ["full_output", "waiting_to_launch_rocket"]
+
+
 ## One ingredient or product of the recipe as a slot: what the machine holds of it (a ghost when
 ## nothing), red when an ingredient is short, gold when a product is waiting.
-static func recipe_slot(screen, role: String, entry: Array, product: bool) -> Slot:
+## `fine`: a product's [chance, lowest, highest]: "0.7% per craft".
+static func recipe_slot(screen, role: String, entry: Array, product: bool, fine: Array = []) -> Slot:
 	var type := str(entry[0])
 	var name := str(entry[1])
 	var need := float(entry[2]) if entry.size() > 2 else 1.0
+	var per := Info.amount_text(need, fine).trim_suffix(" × ") if fine.size() >= 3 else _num(need)
 	var have := _have(screen, role, type, name)
 	var index := 0 if type == "fluid" else _slot_of(screen, role, name)
 	var stack: Dictionary = {} if have <= 0 or type == "fluid" else {"item": name, "count": int(have)}
@@ -537,15 +767,15 @@ static func recipe_slot(screen, role: String, entry: Array, product: bool) -> Sl
 		s.mouse_filter = Control.MOUSE_FILTER_PASS
 		if have > 0:
 			s.set_stack(name, roundi(have))
-		s.set_tip(Kit.pretty(name), [["%s / %s per craft" % [str(roundi(have)), _num(need)]]])
+		s.set_tip(Kit.pretty(name), [["%s / %s per craft" % [str(roundi(have)), per]]])
 	else:
 		s = screen._stack_slot(role, index, stack)
 	if have <= 0:
 		s.filter_item = name  # Factorio's ghost of what goes there
 		if s.tip_title == "":
-			s.set_tip(Kit.pretty(name), [["%s per craft" % _num(need), "", Kit.DISABLED_TEXT]])
+			s.set_tip(Kit.pretty(name), [["%s per craft" % per, "", Kit.DISABLED_TEXT]])
 	if not product and have < need:
-		s.theme_type_variation = "FRedSlot"
+		s.theme_type_variation = "FRedSlot" if not (str(screen._last.get("status", "")) in NOT_SHORT) else s.theme_type_variation
 	elif product and have > 0:
 		s.theme_type_variation = "FYellowSlot"
 	if type != "fluid":
@@ -563,8 +793,32 @@ static func _num(v: float) -> String:
 	return _nat().prod_format_num(v)
 
 
+## Whether the force has any mining productivity technology researched, for Factorio's empty
+## productivity bar on mining drills (even when the drill's own bonus is 0).
+static func _has_mining_productivity(screen) -> bool:
+	if screen == null:
+		return false
+	var m = screen.get("model")
+	if m == null:
+		return false
+	var techs = m.get("techs")
+	if not (techs is Dictionary):
+		return false
+	for k in techs:
+		var t = techs[k]
+		if t is Dictionary and int((t as Dictionary).get("state", 0)) == 2:
+			var effs = (t as Dictionary).get("effects")
+			if effs is Array:
+				for eff in effs:
+					if eff is Array and (eff as Array).size() >= 1 and str(eff[0]) == "mining-drill-productivity-bonus":
+						return true
+			if str(k).begins_with("mining-productivity"):
+				return true
+	return false
+
+
 ## The middle of a production row: the progress bar with %, and the purple productivity bar under
-## it when the machine has a bonus. Returns [column, progress bar].
+## it when the machine has a bonus (or a mining drill when mining productivity is researched). Returns [column, progress bar].
 static func progress_column(screen, value: float) -> Array:
 	var col := VBoxContainer.new()
 	col.add_theme_constant_override("separation", Kit.px(2))
@@ -574,9 +828,15 @@ static func progress_column(screen, value: float) -> Array:
 	bar.name = "ProgressBar"
 	set_percent(bar, value)
 	col.add_child(bar)
-	if int(screen._last.get("pb", 0)) > 0:
+	# Factorio draws the productivity bar when bonus > 0, on mining drills whenever the force has
+	# mining productivity research (even empty at 0%), and on a rocket silo with no bonus too.
+	var is_drill: bool = screen.has_method("proto_type") and (str(screen.proto_type()) in DRILL_TYPES)
+	var show_bonus: bool = int(screen._last.get("pb", 0)) > 0 \
+		or (is_drill and (screen._last.has("pb") or _has_mining_productivity(screen))) \
+		or (silo_as_factorio and str(screen._last.get("kind", "")) == "silo")
+	if show_bonus:
 		var bonus := thin_bar(BONUS_PURPLE, int(screen._last.get("bp", 0)) / 1000.0)
-		bonus.tooltip_text = "Productivity bonus: +%d%%" % roundi(int(screen._last["pb"]) / 10.0)
+		bonus.tooltip_text = "%s: +%d%%" % [LocaleNames.words("gui-bonus.productivity-bonus", "Productivity bonus"), roundi(int(screen._last.get("pb", 0)) / 10.0)]
 		bonus.mouse_filter = Control.MOUSE_FILTER_PASS
 		bonus.name = "BonusBar"
 		if screen is Control:
@@ -607,9 +867,11 @@ static func crafter(screen, body: Control, recipe: String, on_gear: Callable) ->
 	var products := _row(0)
 	if rd.is_empty():
 		products.add_child(bare_row(screen, "output", maxi(1, (screen._slot_list("output") as Array).size())))
-	for e in outs:
+	var od: Array = rd.get("od", []) if rd.get("od") is Array else []
+	for i in outs.size():
+		var e = outs[i]
 		if e is Array and e.size() >= 3:
-			products.add_child(recipe_slot(screen, "output", e, true))
+			products.add_child(recipe_slot(screen, "output", e, true, od[i] if i < od.size() else []))
 	row.add_child(products)
 	body.add_child(row)
 	body.add_child(line())
@@ -719,12 +981,19 @@ static func _fuel_placeholder(screen) -> Texture2D:
 	return GuiAssets.core_sprite("icons/mip/empty-fuel-slot.png")
 
 
+## A temperature as Factorio's windows write it: "Temperature: 671.69 °C", from a thousand "Temperature: 1.0 k°C"
+## (seen on a nuclear reactor at its most).
+static func temperature_text(t: float) -> String:
+	return "%s: %s" % [LocaleNames.words("description.temperature", "Temperature"),
+		"%.1f k°C" % (t / 1000.0) if t >= 1000.0 else "%.2f °C" % t]
+
+
 ## Factorio's heat bar: red, full width, "Temperature: 671.69 °C" inside it.
 static func temperature_bar(screen) -> Control:
 	var t := int(screen._last.get("tc", int(screen._last.get("temp", 0)) * 100)) / 100.0
 	var top := float(screen._last.get("tmax", 1000.0))
 	# From the 15 °C everything starts at to the maximum, as Factorio fills it.
-	var bar := text_bar(HEAT_RED, (t - 15.0) / maxf(1.0, top - 15.0), "Temperature: %.2f °C" % t)
+	var bar := text_bar(HEAT_RED, (t - 15.0) / maxf(1.0, top - 15.0), temperature_text(t))
 	bar.name = "TemperatureBar"
 	return bar
 
@@ -880,27 +1149,37 @@ static func chest_grid(screen, role: String, x_button: Control, scroll_rows := 0
 		var scroll := ScrollContainer.new()
 		scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 		scroll.focus_mode = Control.FOCUS_NONE
+		scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		scroll.custom_minimum_size = Vector2(0, Kit.px(Kit.SLOT * scroll_rows))
 		scroll.add_child(grid)
 		return scroll
 	return grid
 
 
-## Factorio's "Rocket progress": the rocket parts built, then the rocket's way to ready (both green
-## with their %).
+## Factorio's "Rocket progress": the rocket's way to ready, then the rocket parts built (both green with their
+## %); `--silo-window=old`: the other way round.
 const LAUNCH_STEPS := ["building_rocket", "create_rocket", "lights_blinking_open", "doors_opening", "doors_opened",
 	"rocket_rising", "arms_advance", "rocket_ready"]
+
+
+## Whether a silo's rocket stands up in it (`gui.rk` st).
+static func rocket_stands(last: Dictionary) -> bool:
+	if not silo_as_factorio or not (last.get("rk") is Dictionary):
+		return false
+	return str((last["rk"] as Dictionary).get("st", "")) in ["arms_advance", "rocket_ready", "launch_starting",
+		"launch_started", "engine_starting", "arms_retract"]
 
 
 static func rocket_progress(rk: Dictionary) -> Control:
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", Kit.px(6))
 	box.add_child(line())
-	box.add_child(Kit.label("Rocket progress", "FHeading"))
+	box.add_child(Kit.label(LocaleNames.words("gui-rocket-silo.rocket-progress", "Rocket progress"), "FHeading"))
 	var parts := float(rk.get("parts", 0)) / maxf(1.0, float(rk.get("need", 1)))
 	var built := text_bar(PRODUCTION_GREEN, parts, "0%")
 	set_percent(built, parts)
 	built.tooltip_text = "Rocket parts: %d / %d" % [int(rk.get("parts", 0)), int(rk.get("need", 1))]
+	built.name = "PartsBar"
 	built.mouse_filter = Control.MOUSE_FILTER_PASS
 	box.add_child(built)
 	var st := str(rk.get("st", ""))
@@ -909,15 +1188,18 @@ static func rocket_progress(rk: Dictionary) -> Control:
 	var launch := text_bar(PRODUCTION_GREEN, ready, "0%")
 	set_percent(launch, ready)
 	launch.tooltip_text = "The rocket on its way to the launch"
+	launch.name = "LaunchBar"
 	launch.mouse_filter = Control.MOUSE_FILTER_PASS
 	box.add_child(launch)
+	if silo_as_factorio:
+		box.move_child(launch, built.get_index())
 	return box
 
 
 ## "Rocket capacity usage" with its bar ("0 g/1 ton", `gui.rw`: grams in the rocket, grams it lifts).
 static func rocket_capacity(rw: Array) -> Control:
 	var r := _row(8)
-	r.add_child(Kit.label("Rocket capacity usage"))
+	r.add_child(Kit.label(LocaleNames.words("gui-rocket-silo.rocket-capacity-used", "Rocket capacity usage")))
 	var used := float(rw[0]) if rw.size() > 0 else 0.0
 	var lift := maxf(1.0, float(rw[1]) if rw.size() > 1 else 1000000.0)
 	var bar := text_bar(PRODUCTION_GREEN, used / lift, "%s/%s" % [_weight_text(used), _weight_text(lift)], 20)
@@ -930,13 +1212,14 @@ static func _weight_text(grams: float) -> String:
 	return _nat().prod_weight_text(grams)
 
 
-## A heading with the logistic network dot at the right (green: in a network, red: not).
+## A heading with the logistic network dot at the right (green: in a network, grey: not, as 2.1's silo and requester
+## chest show it).
 static func network_heading(text: String, connected: bool) -> Control:
 	var r := _row(8)
 	var l := Kit.label(text, "FHeading")
 	l.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r.add_child(l)
-	var dot_tex := GuiAssets.status_dot("green" if connected else "red")
+	var dot_tex := GuiAssets.status_dot("green" if connected else "grey")
 	if dot_tex != null:
 		var dot := icon(dot_tex, 16)
 		dot.tooltip_text = "Connected to a logistic network" if connected else "Not connected to a logistic network"
@@ -977,11 +1260,12 @@ static func chest_requests(screen, lg: Dictionary, lc: Dictionary, sections: Con
 	return box
 
 
-## "Trash slots": 2 rows of 10, each empty one with the trash can.
-static func trash_slots(screen) -> Control:
+## "Trash slots": 2 rows of 10, each empty one with the trash can. A hub's are Factorio's "Orbital drop slots"
+## (`heading`).
+static func trash_slots(screen, heading := "Trash slots") -> Control:
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", Kit.px(8))
-	box.add_child(Kit.label("Trash slots", "FHeading"))
+	box.add_child(Kit.label(heading, "FHeading"))
 	var grid := Kit.slot_grid(Kit.COLUMNS)
 	var stacks: Array = screen._slot_list("trash")
 	var can := GuiAssets.core_sprite("icons/mip/empty-trash-slot.png")
@@ -1005,31 +1289,81 @@ static func logistic_groups(screen) -> Array:
 	return screen.get_meta("logistic_groups") if screen.has_meta("logistic_groups") else []
 
 
-## Factorio's group picker under a section's header (the pencil): a name box (Enter: that group, a
-## new name makes one, empty: no group; Esc: cancel) and the force's groups to pick from.
-static func group_editor(screen, index: int, current: String) -> Control:
+## Logistic group details (`gui.lgd` / `clog.lgd`): group name -> [member_count, [preview_icon_names...]].
+static func logistic_group_details(screen) -> Dictionary:
+	var lgd = screen._last.get("lgd")
+	if lgd is Dictionary:
+		screen.set_meta("logistic_group_details", lgd)
+	return screen.get_meta("logistic_group_details") if screen.has_meta("logistic_group_details") else {}
+
+
+## Places a `top_level` popup near `anchor` (or centered if no anchor), clamped inside the viewport.
+static func place_popup(pop: Control, anchor: Control = null) -> void:
+	if not pop.is_inside_tree():
+		return
+	pop.reset_size()
+	var vp := pop.get_viewport_rect().size
+	var sz := pop.get_combined_minimum_size()
+	var at := (vp - sz) * 0.5
+	if anchor != null and is_instance_valid(anchor) and anchor.is_inside_tree():
+		var r := anchor.get_global_rect()
+		at = Vector2(r.position.x, r.end.y + Kit.px(4))
+	at.x = clampf(at.x, Kit.px(8), maxf(Kit.px(8), vp.x - sz.x - Kit.px(8)))
+	at.y = clampf(at.y, Kit.px(8), maxf(Kit.px(8), vp.y - sz.y - Kit.px(8)))
+	pop.position = at
+
+
+## Factorio's "Select a logistic group" popup (the pencil): a floating FFrame with a title bar,
+## name box + green tick, and a deep list of the force's groups showing each group's rich-text name,
+## preview item icons, and member count `[N]`. `before_change` is called as a group is chosen.
+static func group_editor(screen, index: int, current: String, before_change := Callable()) -> Control:
 	var unit: int = screen.unit
+	var pop := PanelContainer.new()
+	pop.name = "GroupEditor"
+	pop.theme = MenuKit.theme()
+	pop.theme_type_variation = "FFrame"
+	pop.top_level = true
+	pop.z_index = 15
+	pop.visible = false
+	var outer := VBoxContainer.new()
+	outer.add_theme_constant_override("separation", Kit.px(6))
+	pop.add_child(outer)
+	var title_bar := Kit.title_bar("Select a logistic group", true)
+	(title_bar.get_child(title_bar.get_child_count() - 1) as Button).pressed.connect(func() -> void: pop.visible = false)
+	outer.add_child(title_bar)
+	var shallow := Kit.panel("FShallowFrame")
+	outer.add_child(shallow)
+	var pad := MarginContainer.new()
+	for side_name in ["left", "right"]:
+		pad.add_theme_constant_override("margin_" + side_name, Kit.px(8))
+	for side_name in ["top", "bottom"]:
+		pad.add_theme_constant_override("margin_" + side_name, Kit.px(6))
+	shallow.add_child(pad)
 	var box := VBoxContainer.new()
-	box.name = "GroupEditor"
-	box.visible = false
-	box.add_theme_constant_override("separation", Kit.px(4))
+	box.add_theme_constant_override("separation", Kit.px(6))
+	pad.add_child(box)
 	var set_group := func(g: String) -> void:
+		if before_change.is_valid():
+			before_change.call()
 		Bridge.send({"t": "set_section", "u": unit, "i": index, "g": g.strip_edges()})
-		box.visible = false
+		pop.visible = false
 	var r := _row(6)
-	var name_box := MenuKit.textbox(current, "Group name ([No group assigned] when empty)")
+	var name_box := MenuKit.textbox(current, "[No group assigned]")
 	name_box.name = "GroupName"
+	name_box.custom_minimum_size.x = Kit.px(260)
 	name_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	name_box.text_submitted.connect(func(t: String) -> void: set_group.call(t))
 	var on_key := func(ev: InputEvent) -> void:
 		var k := ev as InputEventKey
 		if k != null and k.pressed and k.physical_keycode == KEY_ESCAPE:
-			box.visible = false
+			pop.visible = false
 			name_box.release_focus()
 			name_box.accept_event()
 	name_box.gui_input.connect(on_key)
+	LogicKit.icon_textbox(name_box, screen, "logistic_group")
 	r.add_child(name_box)
 	var ok := Button.new()
+	ok.name = "ApplyGroup"
 	ok.theme_type_variation = "FGreenButton"
 	ok.focus_mode = Control.FOCUS_NONE
 	ok.custom_minimum_size = Kit.pxv(28, 28)
@@ -1044,20 +1378,128 @@ static func group_editor(screen, index: int, current: String) -> Control:
 	r.add_child(ok)
 	box.add_child(r)
 	var groups := logistic_groups(screen)
-	if not groups.is_empty():
-		var list := HFlowContainer.new()
-		list.add_theme_constant_override("h_separation", Kit.px(4))
-		list.add_theme_constant_override("v_separation", Kit.px(4))
-		for g in groups:
-			var name := str(g)
-			var b := MenuKit.button(name)
-			RichText.decorate_button(b, name)
-			b.toggle_mode = true
-			b.button_pressed = name == current
-			b.pressed.connect(func() -> void: set_group.call(name))
-			list.add_child(b)
-		box.add_child(list)
-	return box
+	var details := logistic_group_details(screen)
+	var frame := Kit.panel("FDeepFrame")
+	var list := VBoxContainer.new()
+	list.name = "Groups"
+	list.add_theme_constant_override("separation", 0)
+	var rows := {}
+	var entries: Array = [""]
+	for g in groups:
+		var gn := str(g)
+		if gn != "" and not entries.has(gn):
+			entries.append(gn)
+	for gname_v in entries:
+		var gname := str(gname_v)
+		var active := gname == current
+		var b := Button.new()
+		b.name = "Group_" + (gname if gname != "" else "none")
+		b.text = gname if gname != "" else "[No group assigned]"
+		# Keep b.text readable by tests (_find_button) while the rich-text + icons + count row draws over it.
+		for col_name in ["font_color", "font_hover_color", "font_pressed_color", "font_hover_pressed_color", "font_focus_color"]:
+			b.add_theme_color_override(col_name, Color(0, 0, 0, 0))
+		b.toggle_mode = true
+		b.focus_mode = Control.FOCUS_NONE
+		b.button_pressed = active
+		b.custom_minimum_size = Kit.pxv(300, 28)
+		var bg := StyleBoxFlat.new()
+		bg.bg_color = LogicKit.ACTIVE if active else Color8(36, 35, 36)
+		var hover := bg.duplicate() as StyleBoxFlat
+		hover.bg_color = LogicKit.ACTIVE.lightened(0.15) if active else Color8(60, 59, 60)
+		for state in ["normal", "pressed", "focus"]:
+			b.add_theme_stylebox_override(state, bg)
+		b.add_theme_stylebox_override("hover", hover)
+		b.add_theme_stylebox_override("hover_pressed", hover)
+		var line := _row(6)
+		line.set_anchors_preset(Control.PRESET_FULL_RECT)
+		line.offset_left = Kit.px(8)
+		line.offset_right = -Kit.px(8)
+		line.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		var ink := Kit.BLACK if active else Kit.WHITE
+		var nl: Control = RichText.text_label(gname, "", ink) if gname != "" else Kit.label("[No group assigned]")
+		if nl is Label:
+			(nl as Label).vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+			(nl as Label).add_theme_color_override("font_color", ink)
+		nl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		line.add_child(nl)
+		var sp := Control.new()
+		sp.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		sp.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		line.add_child(sp)
+		var extras := _row(6)
+		extras.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		line.add_child(extras)
+		fill_group_details(extras, details.get(gname) if gname != "" else null, active)
+		rows[gname] = [extras, active]
+		b.add_child(line)
+		var chosen_name := gname
+		b.pressed.connect(func() -> void: set_group.call(chosen_name))
+		list.add_child(b)
+	if entries.size() > 6:
+		var sc := ScrollContainer.new()
+		sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+		sc.focus_mode = Control.FOCUS_NONE
+		sc.custom_minimum_size = Kit.pxv(312, 28 * 6)
+		sc.add_child(list)
+		frame.add_child(sc)
+	else:
+		frame.add_child(list)
+	box.add_child(frame)
+	# The character's window has no details until asked (`lg_info`); the rows are filled as they come.
+	var m = screen.get("model")
+	if unit == 0 and m != null and m.has_signal("group_details_changed"):
+		var refill := func() -> void:
+			for gn in rows:
+				fill_group_details(rows[gn][0], m.logistic_group_details.get(gn), rows[gn][1])
+		m.group_details_changed.connect(refill)
+		pop.tree_exiting.connect(func() -> void: m.group_details_changed.disconnect(refill))
+	return pop
+
+
+## A group row's preview icons and member count, from `[count, [item, ...]]` (nothing without it).
+static func fill_group_details(into: Control, det, active: bool) -> void:
+	for c in into.get_children():
+		into.remove_child(c)
+		c.queue_free()
+	if not (det is Array and (det as Array).size() >= 2):
+		return
+	if det[1] is Array:
+		for iname in det[1]:
+			var ic := icon(Kit.item_icon(str(iname)), 18)
+			ic.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			into.add_child(ic)
+	var cl := Kit.label("[%d]" % int(det[0]))
+	cl.name = "GroupCount"
+	cl.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	cl.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cl.add_theme_color_override("font_color", Kit.BLACK if active else Color8(128, 206, 240))
+	into.add_child(cl)
+
+
+## `set_section`'s delete of the section as it was drawn: sections go by index, which shifts when another player removes
+## one, so the bridge also gets its group, request count and first request shown.
+static func section_delete(unit: int, sec: Dictionary) -> Dictionary:
+	var msg := {"t": "set_section", "u": unit, "i": int(sec.get("i", 0)), "del": 1, "was_g": str(sec.get("g", ""))}
+	var shown: Array = sec.get("f") if sec.get("f") is Array else []
+	if sec.has("n"):
+		msg["was_n"] = int(sec["n"])
+	if not shown.is_empty():
+		msg["was_1"] = shown[0]
+	return msg
+
+
+## The one request that differs between a section's shown list and the list after a click, as set_section takes it:
+## `was` (absent: a new one) and `now` (absent: taken away). Empty when nothing changed.
+static func request_change(before: Array, after: Array) -> Dictionary:
+	if after.size() > before.size():
+		return {"now": after[-1]}
+	for i in before.size():
+		if after.size() < before.size():
+			if i >= after.size() or after[i] != before[i]:
+				return {"was": before[i]}
+		elif after[i] != before[i]:
+			return {"was": before[i], "now": after[i]}
+	return {}
 
 
 ## Factorio's logistic sections: a header per section (on/off box, its group or "[No group
@@ -1068,6 +1510,15 @@ static func sections(screen, secs: Array, slots: Callable) -> Control:
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", Kit.px(4))
 	var unit: int = screen.unit
+	# An open request editor holds a list from when it was opened, and the refresh of the character's Logistics tab
+	# (`_logistics_editing`): every change to the sections closes it. (By id: the item chooser may answer after the
+	# window was redrawn.)
+	var box_id := box.get_instance_id()
+	var close_requests := func() -> void:
+		var shown := instance_from_id(box_id) as Node
+		if shown != null:
+			for re in shown.find_children("RequestEditor", "Control", true, false):
+				(re as Control).visible = false
 	for sec in secs:
 		if not (sec is Dictionary):
 			continue
@@ -1101,10 +1552,13 @@ static func sections(screen, secs: Array, slots: Callable) -> Control:
 				pencil.icon = pen
 				pencil.expand_icon = true
 			pencil.name = "GroupButton"
-			editor = group_editor(screen, i, group)
+			editor = group_editor(screen, i, group, close_requests)
 			var toggle_editor := func() -> void:
 				editor.visible = not editor.visible
 				if editor.visible:
+					if int(screen.unit) == 0:
+						Bridge.send({"t": "lg_info"})
+					place_popup(editor, pencil)
 					(editor.find_child("GroupName", true, false) as LineEdit).grab_focus()
 			pencil.pressed.connect(toggle_editor)
 			hr.add_child(pencil)
@@ -1132,6 +1586,7 @@ static func sections(screen, secs: Array, slots: Callable) -> Control:
 				send_mult.call(mult_box.text)
 			mult_box.text_submitted.connect(on_mult_submit)
 			mult_box.focus_exited.connect(on_mult_exit)
+			mult_box.set_meta("sends_when_left", true)  # (machine_screen.gd)
 			hr.add_child(mult_box)
 		else:
 			var auto_lbl := Kit.label("Circuit / Automatic")
@@ -1161,24 +1616,38 @@ static func sections(screen, secs: Array, slots: Callable) -> Control:
 			var on_delete := func() -> void:
 				if editor != null:
 					editor.visible = false
-				for re in box.find_children("RequestEditor", "Control", true, false):
-					(re as Control).visible = false
+				close_requests.call()
 				if del.is_inside_tree():
 					del.get_viewport().gui_release_focus()
-				Bridge.send({"t": "set_section", "u": unit, "i": i, "del": 1})
+				Bridge.send(section_delete(unit, sec))
 			del.pressed.connect(on_delete)
 			hr.add_child(del)
 		box.add_child(head)
 		if editor != null:
-			box.add_child(editor)
+			box.add_child(editor, true)  # readable: a second section's is "GroupEditor2"
 		var filters: Array = (sec.get("f") as Array).duplicate(true) if sec.get("f") is Array else []
 		var send := Callable()
 		if manual:
-			send = func(l: Array) -> void: Bridge.send({"t": "set_section", "u": unit, "i": i, "f": l})
+			# Only the request that changed: the section may hold more than is shown (`n`), or others by now. A
+			# bridge mod that doesn't count them (before 0.3.4) takes the whole list.
+			send = func(l: Array) -> void:
+				close_requests.call()
+				var msg := {"t": "set_section", "u": unit, "i": i}
+				if sec.has("n"):
+					var change := request_change(filters, l)
+					if change.is_empty():
+						return
+					msg.merge(change)
+				else:
+					msg["f"] = l
+				Bridge.send(msg)
 		box.add_child(slots.call(sec, filters, send))
 	var add := MenuKit.button("Add section")
 	add.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	add.pressed.connect(func() -> void: Bridge.send({"t": "set_section", "u": unit, "i": 0}))
+	var on_add := func() -> void:
+		close_requests.call()
+		Bridge.send({"t": "set_section", "u": unit, "i": 0})
+	add.pressed.connect(on_add)
 	box.add_child(add)
 	return box
 
@@ -1263,6 +1732,18 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 	var grid := Kit.slot_grid()
 	scroll.add_child(grid)
 	inner.add_child(scroll)
+	# A recipe the machine can't make (surface conditions, machine limits, or non-normal quality on
+	# a fluid-only / no-quality recipe) gets Factorio's red slot tint and can't be picked.
+	var ru: Dictionary = screen.get("_recipes_uncraftable") if screen.get("_recipes_uncraftable") is Dictionary else {}
+	var rnq: Dictionary = screen.get("_recipes_no_quality") if screen.get("_recipes_no_quality") is Dictionary else {}
+	var cant_reason := func(name: String) -> String:
+		if chooser_model != null and bool(chooser_model.forbids_recipe(name, false)):
+			return str(chooser_model.cant_craft_reason(name, false))
+		if ru.has(name):
+			return "This machine cannot craft this recipe"
+		if quality != "normal" and rnq.has(name):
+			return "Cannot craft this recipe with %s quality ingredients" % quality
+		return ""
 	# The recipes of the group, or with a search every recipe whose name has the text, Factorio's way.
 	var fill := func(query: String) -> void:
 		for child in grid.get_children():
@@ -1276,17 +1757,26 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 				grid.add_child(Kit.empty_cell())
 				cells += 1
 				continue
+			var reason: String = str(cant_reason.call(name))
+			var is_forbidden := reason != ""
 			var s := Slot.new()
-			s.theme_type_variation = "FSlotButton"
+			s.theme_type_variation = "FRedSlotButton" if is_forbidden else "FSlotButton"
 			s.toggle_mode = true
 			s.button_pressed = name == current
-			s.set_stack(name, -1)
+			s.set_stack(name, -1, is_forbidden)
+			if s.ghost:  # a refused click leaves it as it was
+				s.toggled.connect(func(_on: bool) -> void: s.set_pressed_no_signal(name == current))
 			# J14: Factorio's recipe tooltip (ingredients, time, products, Total raw), from the hand
 			# recipe's details or the recipe's Factoriopedia page, asked for as the mouse comes on it.
 			s.set_tip("%s (Recipe)" % Kit.recipe_name(name))
 			var m = screen.get("model")
 			if m != null:
-				s.tip_fn = func() -> Array: return CraftingPanel.recipe_tip_lines(m, m.recipe_info(name), false)
+				var tip_lines_fn := func() -> Array:
+					var lines: Array = CraftingPanel.recipe_tip_lines(m, m.recipe_info(name), false)
+					if is_forbidden and not bool(m.forbids_recipe(name, false)):
+						lines.append([reason, "", Kit.RED_TEXT])
+					return lines
+				s.tip_fn = tip_lines_fn
 				s.mouse_entered.connect(func() -> void: m.recipe_info(name))
 				# H2: a research's new recipe is marked here too until hovered (crafting_panel.gd).
 				if notes is Dictionary and CraftingPanel.notes_shown() and (notes as Dictionary).has(name):
@@ -1298,8 +1788,12 @@ static func recipe_chooser(screen, recipes: Array, groups: Array, current: Strin
 							CraftingPanel.mark_group_tabs(tabs, noted_groups.call())
 					s.mouse_entered.connect(seen)
 			var on_pick := func(button_index: int, _shift: bool) -> void:
-				if button_index == MOUSE_BUTTON_LEFT:
-					pick.call(name)
+				if button_index != MOUSE_BUTTON_LEFT:
+					return
+				if is_forbidden:
+					CraftingPanel.show_notice(grid, reason, true)
+					return
+				pick.call(name)
 			s.clicked.connect(on_pick)
 			grid.add_child(s)
 			cells += 1

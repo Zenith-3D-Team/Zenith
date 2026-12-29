@@ -348,7 +348,7 @@ func _pbr_untextured() -> void:
 	ModelLibrary.Load.pbr_all = true
 	check(not bool(on_path.call(false, false)[0]), "pbr untextured: a modeller's pack without \"shading\": \"pbr\" stays off it")
 	var non_pbr_on := false
-	for f in ["res://assets/models/packs/wube3dp/transport-belt.glb", "res://assets/models/packs/placeholders/character-mech-armor.glb"]:
+	for f in ["res://assets/models/packs/wube3dp/transport-belt.glb", "res://assets/models/packs/placeholders/big-biter.glb"]:
 		var ld := ModelLibrary.Load.new()
 		ld.path = f
 		ld.pbr = ModelLibrary.ModelPacks.pbr(f)

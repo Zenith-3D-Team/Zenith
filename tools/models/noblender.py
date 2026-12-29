@@ -379,8 +379,9 @@ def _bevel(bm, geom=(), offset=0.0, **_):
         f1, f2 = e.link_faces
         n1, n2 = np.array(f1.normal.v), np.array(f2.normal.v)
         in1, in2 = np.cross(n1, d), np.cross(n2, d)
-        in1 = in1 if np.dot(in1, centre - a) > 0 else -in1
-        in2 = in2 if np.dot(in2, centre - a) > 0 else -in2
+        # Into its own face: a slanted face's middle can lie the other way than the solid's.
+        in1 = in1 if np.dot(in1, np.mean([v.co.v for v in f1.verts], axis=0) - a) > 0 else -in1
+        in2 = in2 if np.dot(in2, np.mean([v.co.v for v in f2.verts], axis=0) - a) > 0 else -in2
         p1, p2 = a + in1 * offset, a + in2 * offset
         n = np.cross(d, p2 - p1)
         n = n / max(np.linalg.norm(n), 1e-12)

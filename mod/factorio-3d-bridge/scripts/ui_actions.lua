@@ -1,7 +1,7 @@
 -- Factorio's world controls that a player gets from the game's own GUI and cursor, rebuilt for
 -- the bridge's player-less character: dropping an item (Z), fast transfer (Ctrl+click), copying
 -- and pasting entity settings (Shift+right/left click), flipping (H/V), the clipboard (Ctrl+C /
--- Ctrl+X / Ctrl+V, Alt+B), Alt-mode's icons, chat, and the statistics windows. A player keeps the
+-- Ctrl+X / Ctrl+V, Alt+B), Alt-mode's icons, and the statistics windows. A player keeps the
 -- cursor stack, clipboard and statistics GUI state per player; here the client holds what it can
 -- and the mod keeps the clipboard in a script inventory in `storage`.
 --
@@ -13,16 +13,22 @@ local transport = require("scripts.transport")
 local world = require("scripts.world")
 local puppet = require("scripts.puppet")
 local tracker = require("scripts.tracker")
+local circuits = require("scripts.circuits")
 local screens = require("scripts.screens")
 local map = require("scripts.map")
+local teams = require("scripts.map_teams")
 local history = require("scripts.history")
+local area_jobs = require("scripts.area_jobs")
+
 local alt_mode = require("scripts.alt_mode")
 local inventory = require("scripts.inventory")
 local ground_items = require("scripts.ground_items")
 local mining_sounds = require("scripts.mining_sounds")
+local flight = require("scripts.flight")
 local belt_sim = require("scripts.belt_sim")
 local inserters = require("scripts.inserters")
 local perf = require("scripts.perf")
+local stacks = require("scripts.stacks")
 
 local M = {}
 
@@ -38,25 +44,10 @@ local drop_into_seen = setmetatable({}, { __mode = "k" }) -- client state -> { t
 local ALT_INTERVAL = 60 -- Alt-mode icons once a second while it is on
 local ALT_MAX = 400
 local STATS_MAX = 60 -- items per statistics reply, most produced or consumed first
-local CHAT_MAX = 500 -- characters
-
-local function distance(a, b)
-  local dx, dy = a.x - b.x, a.y - b.y
-  return math.sqrt(dx * dx + dy * dy)
-end
 
 local function stack_size(name)
   local proto = prototypes.item[name]
   return proto and proto.stack_size or 1
-end
-
--- Gives items to the character; what doesn't fit is spilled at its feet.
-local function give(c, stack)
-  local inserted = stack.count > 0 and c.insert(stack) or 0
-  if inserted < stack.count then
-    stack.count = stack.count - inserted
-    pcall(function() c.surface.spill_item_stack({ position = c.position, stack = stack }) end)
-  end
 end
 
 local function position_of(cmd)
@@ -180,10 +171,6 @@ local function dropped_on_belt(belt, at)
   inserters.put_by_hand(belt, at.x, at.y)
 end
 
--- Takes `count` of the item out of the main inventory, from slot `hs` (the client's held stack)
--- first: Factorio's Ctrl+click empties the cursor's stack, not another stack of the item (I1).
-local remove_held = puppet.take_held
-
 local HAND_ROLES = { main = true, guns = true, ammo = true, armor = true, trash = true }
 
 local function hand_inventory(c, main, cmd, item, quality)
@@ -202,6 +189,39 @@ end
 -- entity at that spot if it takes it (Factorio's Z over a machine or chest), else onto a belt or the
 -- ground there. `hs`: the slot the client's hand holds it from, the stack it comes off (and whose
 -- quality goes), L7.
+-- The smokes a trigger (an array of TriggerItem) makes at its source: what the game shows where an item burns up.
+local function trigger_smokes(trigger, out)
+  for _, item in pairs(trigger or {}) do
+    for _, delivery in pairs(item.action_delivery or {}) do
+      for _, effect in pairs(delivery.source_effects or {}) do
+        if effect.type == "create-trivial-smoke" and effect.smoke_name then
+          out[#out + 1] = effect.smoke_name
+        end
+      end
+    end
+  end
+end
+
+-- Whether the ground at `at` destroys what is dropped on it (lava, by its prototype); then its puff, for whoever
+-- looks on in Factorio and, as `esnd` "bd", for the client. A script's spill looks for land beside it instead.
+local function burns_up(surface, at, item)
+  local ok, proto = pcall(function() return surface.get_tile(math.floor(at.x), math.floor(at.y)).prototype end)
+  local okd, destroys = pcall(function() return proto.destroys_dropped_items end)
+  if not (ok and okd and destroys) then
+    return false
+  end
+  local smokes = {}
+  pcall(function() trigger_smokes(prototypes.item[item].destroyed_by_dropping_trigger, smokes) end)
+  if #smokes == 0 then
+    pcall(function() trigger_smokes(proto.default_destroyed_dropped_item_trigger, smokes) end)
+  end
+  for _, name in ipairs(smokes) do
+    pcall(surface.create_trivial_smoke, { name = name, position = at })
+  end
+  transport.send_now({ t = "esnd", p = 0, c = "bd", x = world.fixed(at.x), y = world.fixed(at.y) })
+  return true
+end
+
 function M.drop(cmd)
   local c = puppet.get()
   local at = c and position_of(cmd)
@@ -210,29 +230,27 @@ function M.drop(cmd)
     return
   end
   local main = c.get_main_inventory()
-  local src_inv = hand_inventory(c, main, cmd, item)
-  if not src_inv or src_inv.get_item_count(item) == 0 then
+  -- The held stack's quality first: the game counts a bare name as the normal quality alone.
+  local hs = math.floor(tonumber(cmd.hs) or 0)
+  local held = type(cmd.hr) == "string" and cmd.hr ~= "main" and HAND_ROLES[cmd.hr]
+    and inventory.character_inventory(c, cmd.hr) or main
+  local quality = puppet.held_quality(held, hs, item) or "normal"
+  local src_inv = hand_inventory(c, main, cmd, item, quality)
+  if not src_inv or src_inv.get_item_count({ name = item, quality = quality }) == 0 then
     return puppet.refuse_any("You have no " .. item)
   end
-  if distance(c.position, at) > c.drop_item_distance + 0.5 then
+  if puppet.reach_to(c, at.x, at.y, at.x, at.y) > c.drop_item_distance then
     return puppet.refuse("Out of reach")
   end
-  local hs = math.floor(tonumber(cmd.hs) or 0)
-  local quality = puppet.held_quality(src_inv, hs, item) or "normal"
   local stack = { name = item, count = 1 }
   if quality ~= "normal" then
     stack.quality = quality
   end
   for _, e in pairs(c.surface.find_entities_filtered({ position = at })) do
     if e.valid and e.unit_number and e.force == c.force and e ~= c then
-      local ok, inserted = pcall(function()
-        if e.can_insert(stack) then
-          return e.insert(stack)
-        end
-        return 0
-      end)
-      if ok and inserted > 0 then
-        remove_held(src_inv, hs, item, 1, quality)
+      local ok, can = pcall(function() return e.can_insert(stack) end)
+      if ok and can and stacks.move_item(src_inv, item, quality, 1, stacks.into(e), hs) > 0 then
+        inventory.mark_dirty()
         alt_mode.touch(e) -- (alt_now) a chest's Alt-mode icons on the next tick
         puppet.send_inventory_now()
         if registry.BELT_SET[e.type] then
@@ -243,9 +261,22 @@ function M.drop(cmd)
       end
     end
   end
-  remove_held(src_inv, hs, item, 1, quality)
-  c.surface.spill_item_stack({ position = at, stack = stack, allow_belts = true, max_radius = 0, use_start_position_on_failure = true })
+  local burnt = false
+  local put = stacks.move_item(src_inv, item, quality, 1, function(one)
+    burnt = burns_up(c.surface, at, item)
+    if burnt then
+      return 1
+    end
+    c.surface.spill_item_stack({ position = at, stack = one, allow_belts = true, max_radius = 0, use_start_position_on_failure = true })
+    return 1
+  end, hs)
+  if put == 0 then
+    return puppet.refuse_any("You have no " .. item)
+  end
   inventory.mark_dirty()
+  if burnt then
+    return puppet.send_inventory_now()
+  end
   ground_items.mark_dirty()
   puppet.send_inventory_now()
   local types = registry.belt_types()
@@ -363,17 +394,7 @@ local function take_from_inventory(c, inv, half)
   local moved = 0
   for _, entry in pairs(inv.get_contents()) do
     local n = half and math.ceil(entry.count / 2) or entry.count
-    local stack = { name = entry.name, count = n, quality = entry.quality }
-    local removed = inv.remove(stack)
-    if removed > 0 then
-      stack.count = removed
-      local inserted = c.insert(stack)
-      if inserted < removed then
-        stack.count = removed - inserted
-        inv.insert(stack)
-      end
-      moved = moved + inserted
-    end
+    moved = moved + stacks.move_item(inv, entry.name, entry.quality, n, stacks.into(c))
   end
   return moved
 end
@@ -389,29 +410,27 @@ local function belt_transfer(c, e, main, item, n, quality, hs)
     for i = 1, lines do
       local line = e.get_transport_line(i)
       while moved < n and line.can_insert_at_back() do
-        if not line.insert_at_back({ name = item, count = 1, quality = quality }) then
+        local put = stacks.move_item(main, item, quality, 1, function(one)
+          return line.insert_at_back(one) and 1 or 0
+        end, hs)
+        if put == 0 then
           break
         end
-        moved = moved + 1
+        moved = moved + put
       end
     end
     if moved == 0 then
       return puppet.refuse_any("No room on the belt")
     end
-    remove_held(main, hs, item, moved, quality)
+    inventory.mark_dirty()
     return
   end
   local moved = 0
   for i = 1, lines do
     local line = e.get_transport_line(i)
     for _, entry in pairs(line.get_contents()) do
-      local stack = { name = entry.name, count = n > 0 and math.ceil(entry.count / 2) or entry.count, quality = entry.quality }
-      local inserted = c.insert(stack)
-      if inserted > 0 then
-        stack.count = inserted
-        line.remove_item(stack)
-        moved = moved + inserted
-      end
+      moved = moved + stacks.move_line_item(line, entry.name, entry.quality,
+        n > 0 and math.ceil(entry.count / 2) or entry.count, stacks.into(c))
     end
   end
   if moved == 0 then
@@ -474,35 +493,17 @@ function M.fast(cmd)
     if n <= 0 then
       return puppet.refuse_any("You have no " .. item)
     end
-    local ok, inserted = pcall(function() return e.insert({ name = item, count = n, quality = quality }) end)
-    if not ok or inserted == 0 then
+    if stacks.move_item(src_inv, item, quality, n, stacks.into(e), hs) == 0 then
       return puppet.refuse_any("Can't put " .. item .. " in there")
     end
-    remove_held(src_inv, hs, item, inserted, quality)
+    inventory.mark_dirty()
   else
     local moved = 0
     if e.type == "inserter" then
       local okh, held = pcall(function() return e.held_stack end)
       if okh and held and held.valid_for_read then
         local n = half and math.ceil(held.count / 2) or held.count
-        local okq, q = pcall(function() return held.quality end)
-        local qname = okq and (type(q) == "string" and q or (q and q.name)) or nil
-        local stack = { name = held.name, count = n }
-        if qname and qname ~= "normal" then
-          stack.quality = qname
-        end
-        local inserted = c.insert(stack)
-        if inserted > 0 then
-          if inserted >= held.count then
-            local okc = pcall(function() held.clear() end)
-            if not okc then
-              pcall(function() e.held_stack = { valid_for_read = false } end)
-            end
-          else
-            pcall(function() held.count = held.count - inserted end)
-          end
-          moved = moved + inserted
-        end
+        moved = stacks.move(held, n, stacks.into(c))
       end
     end
     for _, inv in ipairs(take_inventories(e)) do
@@ -576,6 +577,56 @@ local function try_read(fn)
   return nil
 end
 
+-- A prototype's name, from the prototype or the name; "" for nil.
+local function name_of(v)
+  if type(v) == "string" or v == nil then
+    return v or ""
+  end
+  return tostring(try_read(function() return v.name end) or "")
+end
+
+-- A filter slot's content: name, quality ("" any) and comparator. (A name alone means normal quality.)
+local function filter_sig(f)
+  if type(f) == "string" then
+    return f .. "/normal/="
+  elseif f == nil then
+    return ""
+  end
+  return name_of(f) .. "/" .. name_of(try_read(function() return f.quality end)) .. "/"
+    .. tostring(try_read(function() return f.comparator end) or "=")
+end
+
+-- The settings of a loader's, an infinity chest's, an infinity pipe's, a linked chest's or an energy interface's window
+-- (its loader's filters are with the other filters in paste_sig).
+local function editor_sig(e, parts)
+  local lm = try_read(function() return e.loader_filter_mode end)
+  if lm ~= nil then
+    parts[#parts + 1] = "lm:" .. tostring(lm)
+  end
+  local filters = try_read(function() return e.infinity_container_filters end)
+  if filters then
+    local list = { try_read(function() return e.remove_unfiltered_items end) and "1" or "0" }
+    for i, f in ipairs(filters) do
+      list[#list + 1] = table.concat({ f.index or i, name_of(f), name_of(f.quality), f.count or 0, f.mode or "" }, "/")
+    end
+    parts[#parts + 1] = "inf:" .. table.concat(list, ",")
+  end
+  local pipe = try_read(function() return e.get_infinity_pipe_filter() end)
+  if pipe then
+    parts[#parts + 1] = "ipf:" .. table.concat({ name_of(pipe), pipe.percentage or "", pipe.mode or "", pipe.temperature or "" }, "/")
+  end
+  local link = try_read(function() return e.link_id end)
+  if link ~= nil then
+    parts[#parts + 1] = "li:" .. tostring(link)
+  end
+  local power = inner_type(e) == "electric-energy-interface" and try_read(function()
+    return table.concat({ e.power_production, e.power_usage, e.electric_buffer_size }, "/")
+  end)
+  if power then
+    parts[#parts + 1] = "eei:" .. power
+  end
+end
+
 local function paste_sig(e)
   local parts = { tostring(e.direction or 0) }
   parts[#parts + 1] = try_read(function() return e.mirroring end) and "1" or "0"
@@ -608,7 +659,7 @@ local function paste_sig(e)
     parts[#parts + 1] = "ao:" .. (ao and "1" or "0")
   end
   local sf = try_read(function() return e.splitter_filter end)
-  parts[#parts + 1] = "sf:" .. tostring(type(sf) == "table" and sf.name or sf or "") .. ":"
+  parts[#parts + 1] = "sf:" .. filter_sig(sf) .. ":"
     .. tostring(try_read(function() return e.splitter_input_priority end) or "") .. ":"
     .. tostring(try_read(function() return e.splitter_output_priority end) or "")
   local uf = try_read(function() return e.use_filters end)
@@ -620,23 +671,24 @@ local function paste_sig(e)
     }
     for i = 1, 5 do
       local f = try_read(function() return e.get_filter(i) end)
-      fl[#fl + 1] = tostring(type(f) == "table" and f.name or f or "")
+      fl[#fl + 1] = filter_sig(f)
     end
     parts[#parts + 1] = "in:" .. table.concat(fl, ",")
   end
   local stf = try_read(function() return e.storage_filter end)
   if stf ~= nil then
-    parts[#parts + 1] = "stf:" .. tostring(type(stf) == "table" and stf.name or stf or "")
+    parts[#parts + 1] = "stf:" .. filter_sig(stf)
   end
   local fsc = try_read(function() return e.filter_slot_count end)
   if uf == nil and type(fsc) == "number" and fsc > 0 then
     local ef = {}
     for i = 1, math.min(fsc, 40) do
       local f = try_read(function() return e.get_filter(i) end)
-      ef[#ef + 1] = tostring(type(f) == "table" and f.name or f or "")
+      ef[#ef + 1] = filter_sig(f)
     end
     parts[#parts + 1] = "ef:" .. table.concat(ef, ",")
   end
+  editor_sig(e, parts)
   local bar = try_read(function()
     local inv = e.get_inventory(1)
     return inv and inv.supports_bar() and inv.get_bar() or nil
@@ -656,8 +708,7 @@ local function paste_sig(e)
       if sec then
         sp[#sp + 1] = tostring(sec.group or "") .. "/" .. (sec.active and "1" or "0") .. "/" .. tostring(sec.multiplier or 1)
         for _, f in pairs(sec.filters or {}) do
-          local v = f.value
-          sp[#sp + 1] = tostring(type(v) == "table" and v.name or v or "") .. "=" .. tostring(f.min or "") .. ":" .. tostring(f.max or "")
+          sp[#sp + 1] = filter_sig(f.value) .. "=" .. tostring(f.min or "") .. ":" .. tostring(f.max or "")
         end
       end
     end
@@ -708,6 +759,8 @@ local function paste_compatible_rotation(source, dest)
   end
   return sp and dp and sp.tile_width == sp.tile_height and dp.tile_width == dp.tile_height and sp.tile_width == dp.tile_width
 end
+
+local CRAFTERS = { ["assembling-machine"] = true, furnace = true, ["rocket-silo"] = true }
 
 local NON_COLLIDING_ROTATE = { resource = true, ["entity-ghost"] = true, ["tile-ghost"] = true, character = true,
   ["item-entity"] = true, corpse = true, ["rail-remnants"] = true, ["construction-robot"] = true,
@@ -771,9 +824,11 @@ function M.paste_settings(cmd)
     end
     return
   end
-  local before_sig = paste_sig(dest)
+  local before_sig, operation = paste_sig(dest), circuits.operation(dest)
   -- As the player when there is one, so mods get on_entity_settings_pasted (as_player.lua).
   local by = as_player.by(c)
+  -- (What a machine's old recipe gives back is named only; what it was, its age, is read before.)
+  local was = stacks.copies(CRAFTERS[dest.type] and stacks.machine_stacks(dest) or {})
   local ok, removed = pcall(function()
     if by then
       return dest.copy_settings(source, by)
@@ -798,6 +853,7 @@ function M.paste_settings(cmd)
     end
   end
   if not ok and not rotated then
+    was.destroy()
     if cmd.drag ~= 1 then
       transport.send_now({ t = "ui_sfx", s = "cannot-build" })
       puppet.message("Can't paste those settings here")
@@ -806,6 +862,7 @@ function M.paste_settings(cmd)
   end
   local has_removed = type(removed) == "table" and next(removed) ~= nil
   if not rotated and not has_removed and paste_sig(dest) == before_sig then
+    was.destroy()
     -- A pair only the engine was asked about, and it took nothing: Factorio can't paste these.
     if not strict and cmd.drag ~= 1 then
       transport.send_now({ t = "ui_sfx", s = "cannot-build" })
@@ -813,11 +870,12 @@ function M.paste_settings(cmd)
     end
     return
   end
-  -- Items the old settings held (an assembler's ingredients) come back to the character.
+  -- Items the old settings held (an assembler's ingredients) come back to the character if it reaches the machine.
   for _, stack in pairs(ok and removed or {}) do
-    give(c, { name = stack.name, count = stack.count, quality = stack.quality })
+    stacks.give_back(c, was, stack.name, stack.count, stack.quality, dest)
   end
-  tracker.changed(dest)
+  was.destroy()
+  tracker.settings_changed(dest, operation, by ~= nil and not rotated)
   screens.refresh()
   transport.send_now({ t = "ui_sfx", s = "entity-settings-pasted" })
 end
@@ -865,11 +923,11 @@ function M.flip(cmd)
   if not ok then
     return puppet.refuse_any("This can't be flipped")
   end
-  tracker.changed(e)
+  tracker.everyone(tracker.changed, e)
   -- An underground's other end turns with it.
   local okn, other = pcall(function() return e.type == "underground-belt" and e.neighbours or nil end)
   if okn and other and other.valid then
-    tracker.changed(other)
+    tracker.everyone(tracker.changed, other)
   end
 end
 
@@ -934,7 +992,7 @@ function M.toggle_entity(cmd)
     end
     train.manual_mode = not train.manual_mode
   end
-  tracker.changed(e)
+  tracker.everyone(tracker.changed, e)
   screens.refresh()
 end
 
@@ -1092,17 +1150,69 @@ local function clip_extra(b, proto)
   return next(x) and x or nil
 end
 
+-- Bytes of entities a part of `clip` holds at most. Whole, a copy of about 3,000 buildings is over UDP's 65,507
+-- bytes and never arrived, while a cut took them down all the same. A client that doesn't say `clp` in its hello
+-- (before 0.3.4) can't join parts: it gets the copy whole, up to CLIP_WHOLE_BYTES.
+M.CLIP_PART_BYTES = 20000
+M.CLIP_WHOLE_BYTES = 65000
+local TOO_BIG = "That copy is too big for this version of Zenith: copy smaller areas, or update Zenith"
+
+-- The number the client gave the copy that the clipboard now holds (`copy`, `clip_cycle`: `q`), on every `clip`:
+-- by it the client knows this copy from an older one still on its way.
+local function clip_number(q)
+  q = tonumber(q)
+  return q and q >= 1 and q <= 0x7fffffff and math.floor(q) or nil
+end
+
+-- Queues `clip` with these entities (each its JSON text), in parts when it is too big for one. `g`: the number of
+-- the `clip_get` it answers. Nil when the client got none of it: an older client and a copy too big for it, which
+-- gets an empty clipboard instead (it would show the copy before, and build this one).
+local function send_clip_texts(texts, g)
+  local s = storage.f3d
+  local client = s.client
+  if not client then
+    return nil
+  end
+  local tail = (s.clip_q and string.format(',"q":%d', s.clip_q) or "") .. (g and string.format(',"g":%d', g) or "")
+  local function send(first, last, head)
+    transport.send_reliable_priority({ t = "clip", __text = head .. tail .. ',"l":[' .. table.concat(texts, ",", first, last) .. "]" })
+  end
+  local cuts, size, all = { 0 }, 0, 0  -- the last entity of each part, after a 0
+  for i, text in ipairs(texts) do
+    local b = #text + 1
+    if size > 0 and size + b > M.CLIP_PART_BYTES then
+      cuts[#cuts + 1] = i - 1
+      size = 0
+    end
+    size, all = size + b, all + b
+  end
+  cuts[#cuts + 1] = #texts
+  local parts = #cuts - 1
+  if parts == 1 or not client.clp then
+    if all > M.CLIP_WHOLE_BYTES then
+      send(1, 0, "")
+      return nil
+    end
+    send(1, #texts, "")
+    return true
+  end
+  for i = 1, parts do
+    send(cuts[i] + 1, cuts[i + 1], string.format(',"part":%d,"parts":%d', i, parts))
+  end
+  return true
+end
+
 -- The clipboard's entities for the client to draw while pasting: [[proto id, x, y, d, extra?], ...],
 -- positions relative to the blueprint's centre in 1/256 tiles.
 -- The blueprint keeps the copied entities at their map positions (2.1.23), so they are moved to
 -- be around the middle of their footprints, where Factorio holds a blueprint at the cursor.
-local function send_clip(bp)
-  local l = {}
-  local ok, entities = pcall(function() return bp.get_blueprint_entities() end)
-  local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
-  for _, b in pairs(ok and entities or {}) do
+-- Adds the entities' rows to clip.l, their footprints to its bounds; keep(position): which of them.
+local function clip_rows(clip, entities, keep)
+  local l = clip.l
+  local x1, y1, x2, y2 = clip.x1, clip.y1, clip.x2, clip.y2
+  for _, b in pairs(entities) do
     local id = registry.entity_id(b.name)
-    if id > 0 then
+    if id > 0 and (not keep or keep(b.position)) then
       local proto = prototypes.entity[b.name]
       local w, h = proto.tile_width, proto.tile_height
       if (b.direction or 0) % 8 == 4 then
@@ -1118,11 +1228,32 @@ local function send_clip(bp)
       l[#l + 1] = entry
     end
   end
-  local cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-  for _, e in ipairs(l) do
-    e[2], e[3] = world.fixed(e[2] - cx), world.fixed(e[3] - cy)
+  clip.x1, clip.y1, clip.x2, clip.y2 = x1, y1, x2, y2
+end
+
+local function new_clip()
+  return { l = {}, x1 = math.huge, y1 = math.huge, x2 = -math.huge, y2 = -math.huge }
+end
+
+-- Rows `from` to `to` of a clip as JSON text, each in its row's place, their positions from the middle of it all.
+local function clip_texts(clip, from, to)
+  local l = clip.l
+  local cx, cy = (clip.x1 + clip.x2) / 2, (clip.y1 + clip.y2) / 2
+  for i = from, to do
+    local e = l[i]
+    l[i] = string.format("[%d,%d,%d,%d", e[1], world.fixed(e[2] - cx), world.fixed(e[3] - cy), e[4])
+      .. (e[5] and "," .. helpers.table_to_json(e[5]) or "") .. "]"
   end
-  transport.send_reliable_priority({ t = "clip", l = l })
+end
+
+-- Returns true when the client can paste it, false when nothing in it is an entity it knows (a floor alone), nil
+-- when it is too big for an older client.
+local function send_clip(bp, g)
+  local clip = new_clip()
+  local ok, entities = pcall(function() return bp.get_blueprint_entities() end)
+  clip_rows(clip, ok and entities or {})
+  clip_texts(clip, 1, #clip.l)
+  return send_clip_texts(clip.l, g) and #clip.l > 0
 end
 
 -- B3, the clipboard history: Factorio keeps a player's last 20 copies (Ctrl+C / Ctrl+X) with the map
@@ -1181,6 +1312,185 @@ local function restore_clip(stack)
   return stack.valid_for_read
 end
 
+local BP_OPTIONS = { include_modules = true, include_station_names = true, include_trains = true, include_fuel = true }
+
+-- Sets the stack up as a blueprint of the area.
+local function make_blueprint(stack, surface, force, area)
+  stack.set_stack({ name = "blueprint", count = 1 })
+  local spec = { surface = surface, force = force, area = area }
+  for k, v in pairs(BP_OPTIONS) do
+    spec[k] = v
+  end
+  stack.create_blueprint(spec)
+end
+
+-- Takes out of a fresh blueprint of an area what the force doesn't see (create_blueprint has no skip_fog_of_war). Its
+-- entities are still at their places on the map (2.1.23). The wires and couplings between those that stay are kept.
+local function drop_hidden(stack, surface)
+  local function seen(p)
+    return map.in_view(surface, math.floor((p.x or p[1]) / 32), math.floor((p.y or p[2]) / 32))
+  end
+  local entities, tiles = {}, {}
+  local number = {}
+  for _, b in pairs(stack.get_blueprint_entities() or {}) do
+    if seen(b.position) then
+      entities[#entities + 1] = b
+      number[b.entity_number] = #entities
+    end
+  end
+  for i, b in ipairs(entities) do
+    b.entity_number = i
+    if b.wires then
+      local wires = {}
+      for _, w in pairs(b.wires) do
+        if number[w[1]] and number[w[3]] then
+          wires[#wires + 1] = { number[w[1]], w[2], number[w[3]], w[4] }
+        end
+      end
+      b.wires = #wires > 0 and wires or nil
+    end
+    local coupled = b.stock_connections
+    if coupled then
+      local front, back = number[coupled.front or 0], number[coupled.back or 0]
+      b.stock_connections = (front or back) and { stock = i, front = front, back = back } or nil
+    end
+  end
+  for _, tile in pairs(stack.get_blueprint_tiles() or {}) do
+    if seen(tile.position) then
+      tiles[#tiles + 1] = tile
+    end
+  end
+  stack.set_stack({ name = "blueprint", count = 1 })
+  if #entities > 0 then
+    stack.set_blueprint_entities(entities, false) -- (their places as they are: the tiles beside them keep theirs)
+  end
+  if #tiles > 0 then
+    stack.set_blueprint_tiles(tiles)
+  end
+end
+
+-- What a copy may hold: the game makes the blueprint in one go (its own C++), and one partly under the fog of war is
+-- gone through in Lua at once.
+local MAX_COPY = 50000
+local MAX_HIDDEN = 2000
+-- More of the force's things than this, or a bigger area than area_jobs.AT_ONCE, and the copy is made in slices.
+local COPY_AT_ONCE = 500
+
+-- The copy is in `stack`: into the clipboard's history or the inventory, and a cut's marks. `job`: the big copy that made
+-- it, whose place among the jobs was `at`; its rows go to the client a slice at a time (`send`), but not to an older one,
+-- which has to have them in one message.
+local function copied(c, cmd, surface, area, stack, job, at)
+  if cmd.bp == 1 then
+    M.copy_to_blueprint(c, cmd, stack)
+    return
+  end
+  remember_clip(stack)
+  local client = storage.f3d.client
+  local pastes
+  if job and client and client.clp then
+    job.send = 1
+    pastes = #job.clip.l > 0
+  else
+    pastes = send_clip(stack)
+  end
+  if pastes == nil then
+    puppet.refuse_any(TOO_BIG)
+  end
+  if cmd.cut ~= 1 then
+    return
+  elseif not pastes then
+    return puppet.refuse_any(pastes == nil and "Nothing was cut: Zenith couldn't paste it again"
+      or "Nothing was cut: Zenith can't paste a floor alone. Use the deconstruction planner")
+  end
+  -- (A big one's undo entry was told as it began: it is the marks' from here.)
+  local told = job and { entry = job.entry, h = job.h, at = at } or {}
+  if job then
+    job.entry, job.h = nil, nil
+  end
+  area_jobs.start(surface, c.force, "decon", area, told)
+end
+
+-- No copy came of it: the clipboard keeps the one it had.
+local function no_copy(cmd, stack, why)
+  stack.clear()
+  if cmd.bp ~= 1 then
+    if restore_clip(stack) then
+      send_clip(stack)
+    else
+      send_clip_texts({})
+    end
+  end
+  if why then
+    puppet.refuse_any(why)
+  end
+end
+
+-- Nothing was copied (it has been said why): the client gets the clipboard as it is, also when a big copy it was waiting for
+-- has just been dropped.
+local function kept(cmd)
+  if cmd.bp == 1 then
+    return
+  end
+  local now = clipboard()
+  if now.valid_for_read and now.is_blueprint_setup() then
+    send_clip(now)
+  else
+    no_copy(cmd, now)
+  end
+end
+
+local CLIP_ROWS = 300 -- rows of a big copy written in one go
+
+-- (area_jobs.lua's big copies: a slice's rows, the end, and the rows' messages.)
+area_jobs.copy = {
+  slice = function(job, surface, force, area, keep)
+    make_blueprint(job.stack[1], surface, force, area)
+    if job.cmd.bp ~= 1 and job.stack[1].is_blueprint_setup() then
+      clip_rows(job.clip, job.stack[1].get_blueprint_entities() or {}, keep)
+    end
+  end,
+  finish = function(job, surface, force, at)
+    local cmd = job.cmd
+    local c = puppet.get()
+    local stack = cmd.bp == 1 and history.scratch() or clipboard()
+    if not (job.seen and c) then
+      return no_copy(cmd, stack)
+    end
+    local area = { { job.x1, job.y1 }, { job.x2, job.y2 } }
+    make_blueprint(stack, surface, force, area)
+    if job.hidden and stack.is_blueprint_setup() then
+      if stack.get_blueprint_entity_count() > MAX_HIDDEN then
+        return no_copy(cmd, stack, "That is too much to copy at once with a part of it in the fog of war")
+      end
+      drop_hidden(stack, surface)
+    end
+    if not stack.is_blueprint_setup() then
+      return no_copy(cmd, stack, "Nothing to copy there")
+    end
+    copied(c, cmd, surface, area, stack, job, at)
+    if cmd.bp == 1 then
+      stack.clear()
+    end
+  end,
+  -- The end above failed: the client gets the clipboard it had.
+  failed = function(job)
+    no_copy(job.cmd, job.cmd.bp == 1 and history.scratch() or clipboard(), "The copy failed")
+  end,
+  -- Writes the next of the rows, and once all are written they go out together; its price in units.
+  send = function(job)
+    local l = job.clip.l
+    local to = math.min(#l, job.send + CLIP_ROWS - 1)
+    clip_texts(job.clip, job.send, to)
+    if to < #l then
+      job.send = to + 1
+    else
+      send_clip_texts(l)
+      job.send = nil
+    end
+    return math.ceil(CLIP_ROWS / 4)
+  end,
+}
+
 -- {x1, y1, x2, y2, cut, bp}: copies the area into the clipboard (cut = 1 also marks it for
 -- deconstruction, as Factorio's cut does), or with bp = 1 makes a new blueprint of it in the main
 -- inventory.
@@ -1189,64 +1499,85 @@ function M.copy(cmd)
   if not c then
     return
   end
+  local waiting = area_jobs.copying()
+  area_jobs.drop_copy()
+  if cmd.bp ~= 1 then
+    storage.f3d.clip_q = clip_number(cmd.q)  -- (a copy of nothing too: the answer is to this one)
+  elseif waiting then
+    storage.f3d.clip_q = nil
+    no_copy({}, clipboard())  -- (Alt+B's selection ended a big copy that wasn't made yet)
+  end
   local area, why = area_of(cmd)
   if not area then
-    local now = cmd.bp ~= 1 and perf.on("clip_history") and clipboard()
-    if now and now.valid_for_read and now.is_blueprint_setup() then
-      send_clip(now)  -- the clipboard keeps its copy
-    else
-      transport.send_reliable_priority({ t = "clip", l = {} })
-    end
+    kept(cmd)
     return puppet.refuse_any(why)
+  end
+  local surface, force = puppet.surface(c), c.force
+  local count = surface.count_entities_filtered({ area = area, force = force, limit = MAX_COPY + 1 })
+  if count > MAX_COPY then
+    kept(cmd)
+    return puppet.refuse_any("That is too much to copy at once (at most " .. MAX_COPY .. " things)")
   end
   if cmd.bp ~= 1 and perf.on("clip_history") then
     clip_history()  -- (made before the clipboard is written: an older save's copy starts it)
+  end
+  local big = perf.on("area_slices") and (count > COPY_AT_ONCE or not area_jobs.small(area))
+  local seen
+  if not big then
+    seen = area_jobs.look(surface, force, area)
+  end
+  if big or seen == "wait" then
+    if cmd.bp ~= 1 then
+      -- Nothing to paste until it is made. (A client that numbers its copies has emptied its own already, and waits.)
+      clipboard().clear()
+      if not storage.f3d.clip_q then
+        send_clip_texts({})
+      end
+    end
+    return area_jobs.start_copy(surface, force, area, { clip = new_clip(),
+      cmd = { bp = cmd.bp == 1 and 1 or nil, cut = cmd.cut == 1 and cmd.bp ~= 1 and 1 or nil, to = tonumber(cmd.to),
+        no = tonumber(cmd.no) } })
+  end
+  if seen == "none" or seen == "dark" then
+    return kept(cmd)
   end
   -- Alt+B (bp = 1) makes its blueprint in the scratch stack (history.lua's): Factorio's clipboard
   -- isn't touched by it.
   local scratch = cmd.bp == 1 and perf.on("clip_history")
   local stack = scratch and history.scratch() or clipboard()
-  stack.set_stack({ name = "blueprint", count = 1 })
-  stack.create_blueprint({ surface = puppet.surface(c), force = c.force, area = area, include_modules = true,
-    include_station_names = true, include_trains = true, include_fuel = true })
+  make_blueprint(stack, surface, force, area)
+  if seen == "some" and stack.is_blueprint_setup() then
+    drop_hidden(stack, surface)
+  end
   if not stack.is_blueprint_setup() then
     stack.clear()
-    if not scratch and restore_clip(stack) then
-      send_clip(stack)
-    else
-      transport.send_reliable_priority({ t = "clip", l = {} })
+    if not scratch then -- (Alt+B's: the clipboard wasn't touched, so the client's isn't either)
+      if restore_clip(stack) then
+        send_clip(stack)
+      else
+        send_clip_texts({})
+      end
     end
     return puppet.refuse_any("Nothing to copy there")
   end
-  if cmd.bp == 1 then
-    M.copy_to_blueprint(c, cmd, stack)
-    if scratch then
-      stack.clear()
-    end
-    return
-  end
-  remember_clip(stack)
-  send_clip(stack)
-  if cmd.cut == 1 then
-    local surface = puppet.surface(c)
-    local rich_before = perf.on("undo_planners_rich") and history.decon_snapshot(c, surface, area, false) or nil
-    tracker.deconstructing(surface, area, c.force, function()
-      surface.deconstruct_area({ area = area, force = c.force })
-    end)
-    if rich_before then
-      history.decon_finish(c, surface, rich_before, false)
-    end
+  copied(c, cmd, surface, area, stack)
+  if scratch then
+    stack.clear()
   end
 end
 
 -- Q11: sends the saved clipboard entry on join / handshake so Ctrl+V and Shift+wheel cycling work
--- immediately after reconnecting to a save that already has a clipboard.
-function M.send_initial_clip()
+-- immediately after reconnecting to a save that already has a clipboard. `g`: as send_clip_texts'. True when
+-- there was one to send.
+function M.send_initial_clip(g)
   local s = storage.f3d
+  if s and area_jobs.copying() then
+    return true -- (a big one still being made comes by itself; the history's newest is not it)
+  end
   local stack = s and s.clipboard and s.clipboard.valid and s.clipboard[1]
   if stack and stack.valid_for_read and stack.is_blueprint_setup() then
-    send_clip(stack)
-    return
+    send_clip(stack, g)
+    return true
   end
   if perf.on("clip_history") and s and s.clip_history and s.clip_history.valid and (s.clip_count or 0) > 0 then
     local hist_stack = s.clip_history[clip_slot(s.clip_at or 0)]
@@ -1254,42 +1585,74 @@ function M.send_initial_clip()
       local dst = clipboard()
       dst.set_stack(hist_stack)
       if dst.valid_for_read and dst.is_blueprint_setup() then
-        send_clip(dst)
+        send_clip(dst, g)
+        return true
       end
     end
+  end
+  return false
+end
+
+-- {q?}: the clipboard once more, for a client whose copy hasn't arrived (`q`: that copy's number). An answer with
+-- another copy's `q` tells it that the game never made that one. A big one still being made: `w` 1, wait.
+function M.clip_get(cmd)
+  local g = clip_number(cmd.q)
+  if area_jobs.copying() then
+    transport.send_reliable_priority({ t = "clip", l = {}, w = 1, q = storage.f3d.clip_q, g = g })
+    return
+  end
+  if not M.send_initial_clip(g) then
+    send_clip_texts({}, g)
   end
 end
 
 -- {s}: while pasting, the next (s = 1, cycle-clipboard-forwards: the copy made after it, round to the
 -- oldest) or previous (s = -1, backwards: the one made before) copy in the history goes into the
 -- clipboard, and its entities to the client (`clip`).
+-- A step that changes nothing is answered too when the client numbered it: its clicks wait for the answer.
 function M.clip_cycle(cmd)
   local s = storage.f3d
-  if not perf.on("clip_history") then
+  local n = 0
+  if perf.on("clip_history") then
+    clip_history()
+    n = s.clip_count or 0
+    if n == 0 then
+      puppet.message("The clipboard is empty")
+    end
+  end
+  if n == 0 then
+    if clip_number(cmd.q) then
+      M.clip_get(cmd)
+    end
     return
   end
-  clip_history()
-  local n = s.clip_count or 0
-  if n == 0 then
-    return puppet.message("The clipboard is empty")
-  end
+  area_jobs.drop_copy()
+  s.clip_q = clip_number(cmd.q)
   local step = tonumber(cmd.s) == -1 and 1 or -1
   s.clip_at = ((s.clip_at or 0) + step) % n
   local stack = clipboard()
   stack.set_stack(s.clip_history[clip_slot(s.clip_at)])
-  send_clip(stack)
+  if send_clip(stack) == nil then
+    puppet.refuse_any(TOO_BIG)
+  end
 end
 
 -- Alt+B's selection (`copy` with bp = 1) from the blueprint made in `stack`: into the main inventory,
--- or with `to` into that blueprint.
+-- or with `to` into that blueprint. When `no` names one that has left the inventory, a new one keeps the selection.
 function M.copy_to_blueprint(c, cmd, stack)
   local main = c.get_main_inventory()
   local slot, index
   local to = math.floor(tonumber(cmd.to) or 0)
+  local gone = false
   if to ~= 0 then
+    if M.blueprint_stack then
+      slot, index = M.blueprint_stack(c, to, cmd.no)
+    end
+    gone = not slot and (tonumber(cmd.no) or 0) > 0
+  end
+  if to ~= 0 and not gone then
     -- Select new contents: into that blueprint (a main slot, or -1 the library one), keeping its
-    -- name and description.
-    slot, index = M.blueprint_stack and M.blueprint_stack(c, to), to
+    -- name and description. With `no` (its item number) wherever it is in the inventory now.
     if not (slot and slot.valid_for_read and slot.is_blueprint) then
       return puppet.refuse_any("That isn't a blueprint")
     end
@@ -1312,15 +1675,34 @@ function M.copy_to_blueprint(c, cmd, stack)
   puppet.send_inventory_now()
   -- Its slot, so the client can open the blueprint's window as Factorio does after a selection.
   transport.send_reliable_priority({ t = "bp_ok", q = 0, i = index or 0, item = "blueprint", new = 1 })
-  return puppet.message("Blueprint added to the inventory")
+  return puppet.message(gone and "That blueprint isn't in the inventory any more: a new one was added"
+    or "Blueprint added to the inventory")
 end
 
--- {x, y, d}: the clipboard's ghosts, centred there.
+-- True when the client draws another copy than the clipboard holds (`q` on `paste`: the number of the copy it
+-- draws, 0 for one that came without). A step through the history lost or overtaken on the way does that: nothing is
+-- built then, and the clipboard goes to the client again. An older client says no `q`.
+local function other_copy(cmd)
+  if cmd.q == nil or clip_number(cmd.q) == storage.f3d.clip_q then
+    return false
+  end
+  M.clip_get(cmd)
+  puppet.refuse_any("The clipboard has changed: click again to paste it")
+  return true
+end
+
+-- {x, y, d, q?, bm? (0 normal, 1 forced, 2 super-forced; without it forced), m? (1: flipped east-west), st? (the
+-- client's number for a drag: one undo entry for all of its pastes)}: the clipboard's ghosts, centred there, placed as a
+-- held blueprint's (planners.lua place_blueprint).
+-- /f3d-perf paste_modes off: always forced, never flipped, each paste its own undo entry, as before.
 function M.paste(cmd)
   local c = puppet.get()
   local at = c and position_of(cmd)
   local s = storage.f3d
   if not at then
+    return
+  end
+  if other_copy(cmd) then
     return
   end
   local stack = s.clipboard and s.clipboard.valid and s.clipboard[1]
@@ -1330,9 +1712,9 @@ function M.paste(cmd)
   if not map.check_charted(c, at) then
     return
   end
-  local ghosts = history.place(c, stack, { at.x, at.y }, math.floor(tonumber(cmd.d) or 0) % 16,
-    defines.build_mode.forced)
-  if #ghosts == 0 then
+  local how = perf.on("paste_modes") and cmd or { d = cmd.d }
+  local ghosts = M.place_blueprint(c, stack, { at.x, at.y }, how)
+  if ghosts and #ghosts == 0 then
     puppet.refuse_any("Nothing to place there")
   end
 end
@@ -1377,7 +1759,7 @@ function M.tick()
   local found = world.surface().find_entities_filtered({
     area = { { f.x - f.r, f.y - f.r }, { f.x + f.r, f.y + f.r } }, type = alt_types,
   })
-  for _, e in pairs(found) do
+  for _, e in pairs(teams.only(found, true)) do
     if #l >= ALT_MAX then
       break
     end
@@ -1390,41 +1772,13 @@ function M.tick()
 end
 
 ---------------------------------------------------------------------------------------------
--- Chat
-
--- {text}: says it in the game's chat, as Zenith's character (it has no player name).
-function M.chat(cmd)
-  local text = tostring(cmd.text or ""):sub(1, CHAT_MAX)
-  if text == "" then
-    return
-  end
-  game.print({ "", "[color=0.6,0.8,1][Zenith][/color]: ", text })
-  transport.send_now({ t = "chat", from = "Zenith", text = text })
-end
-
--- What players type in the game's chat reaches the client, with the player's colour (Factorio
--- draws the name in it).
-function M.on_console_chat(event)
-  if not storage.f3d.client then
-    return
-  end
-  local player = event.player_index and game.get_player(event.player_index)
-  local msg = { t = "chat", from = player and player.name or "", text = tostring(event.message or "") }
-  local ok, color = pcall(function() return player and player.chat_color end)
-  if ok and color then
-    msg.c = { math.floor((color.r or color[1] or 1) * 1000 + 0.5) / 1000, math.floor((color.g or color[2] or 1) * 1000 + 0.5) / 1000,
-      math.floor((color.b or color[3] or 1) * 1000 + 0.5) / 1000 }
-  end
-  transport.send_now(msg)
-end
-
----------------------------------------------------------------------------------------------
 -- Statistics (P, K, and an electric pole's network)
 
 local PRECISIONS = { "five_seconds", "one_minute", "ten_minutes", "one_hour", "ten_hours", "fifty_hours",
   "two_hundred_fifty_hours", "one_thousand_hours" }
 local GRAPH_POINTS = 60 -- of the 300 samples each time scale keeps
 local GRAPH_MAX = 8 -- lines
+local QUALITY_STATS = { item = true, build = true, kill = true, electric = true }
 
 local function sum_over(flows, f)
   local total = 0
@@ -1434,24 +1788,184 @@ local function sum_over(flows, f)
   return total
 end
 
--- [[name, in per minute, out per minute, in total, out total], ...] from flow statistics (summed
--- over several surfaces' when there are several), most first (by all-time totals when `by_total`:
--- Factorio's "All").
-local function flow_rows(flows, precision, by_total)
-  local names, rows = {}, {}
-  for _, flow in ipairs(flows) do
-    for name in pairs(flow.input_counts) do
-      names[name] = true
-    end
-    for name in pairs(flow.output_counts) do
-      names[name] = true
+-- Quality prototype names in Factorio's level order (fallback: {"normal"}).
+local function stats_qualities()
+  local ok, quals = pcall(function() return prototypes.quality end)
+  if not ok or type(quals) ~= "table" then
+    return { "normal" }
+  end
+  local list = {}
+  for name, proto in pairs(quals) do
+    local ok_h, hidden = pcall(function() return proto.hidden end)
+    if not (ok_h and hidden) then
+      local ok_l, lvl = pcall(function() return proto.level end)
+      list[#list + 1] = { name, ok_l and tonumber(lvl) or 0 }
     end
   end
-  for name in pairs(names) do
-    local rate_in = sum_over(flows, function(f) return f.get_flow_count({ name = name, category = "input", precision_index = precision }) end)
-    local rate_out = sum_over(flows, function(f) return f.get_flow_count({ name = name, category = "output", precision_index = precision }) end)
-    rows[#rows + 1] = { name, rate_in, rate_out, sum_over(flows, function(f) return f.get_input_count(name) end),
-      sum_over(flows, function(f) return f.get_output_count(name) end) }
+  if #list == 0 then
+    return { "normal" }
+  end
+  table.sort(list, function(a, b)
+    if a[2] ~= b[2] then
+      return a[2] < b[2]
+    end
+    return a[1] < b[1]
+  end)
+  local out = {}
+  for i, q in ipairs(list) do
+    out[i] = q[1]
+  end
+  return out
+end
+
+-- Wire key for a (name, quality) pair: plain name for normal quality, "name@quality" otherwise.
+local function stat_key(name, qual)
+  if qual and qual ~= "" and qual ~= "normal" then
+    return name .. "@" .. qual
+  end
+  return name
+end
+
+local function parse_stat_key(key)
+  local at = string.find(key, "@", 1, true)
+  if at then
+    return string.sub(key, 1, at - 1), string.sub(key, at + 1)
+  end
+  return key, "normal"
+end
+
+local function flow_id(name, qual, supports_q)
+  if supports_q and qual and qual ~= "" and qual ~= "normal" then
+    return { name = name, quality = qual }
+  end
+  return name
+end
+
+-- Safely reads LuaFlowStatistics.{input,output,storage}_quality_counts when 2.1 exposes them.
+local function quality_counts_map(flow, field)
+  local ok, m = pcall(function() return flow[field] end)
+  return (ok and type(m) == "table") and m or nil
+end
+
+local function safe_count(flow, method, id)
+  local ok, v = pcall(function() return flow[method](id) end)
+  return (ok and type(v) == "number") and v or 0
+end
+
+local function safe_flow(flow, id, category, precision, sample)
+  local params = { name = id, category = category, precision_index = precision }
+  if sample then
+    params.sample_index = sample
+  end
+  local ok, v = pcall(function() return flow.get_flow_count(params) end)
+  return (ok and type(v) == "number") and v or 0
+end
+
+-- [[key, in per minute, out per minute, in total, out total], ...] from flow statistics (summed
+-- over several surfaces' when there are several), most first (by all-time totals when `by_total`:
+-- Factorio's "All"). `q_mode`: "separate" (default, each (name, quality) its own row with
+-- "name@quality" for non-normal), "merged" (all qualities summed per prototype), or a quality name.
+local function flow_rows(flows, precision, by_total, supports_q, q_mode)
+  q_mode = (type(q_mode) == "string" and q_mode ~= "") and q_mode or "separate"
+  local rows = {}
+  if not supports_q then
+    local names = {}
+    for _, flow in ipairs(flows) do
+      for name in pairs(flow.input_counts) do
+        names[name] = true
+      end
+      for name in pairs(flow.output_counts) do
+        names[name] = true
+      end
+    end
+    for name in pairs(names) do
+      local rate_in = sum_over(flows, function(f) return f.get_flow_count({ name = name, category = "input", precision_index = precision }) end)
+      local rate_out = sum_over(flows, function(f) return f.get_flow_count({ name = name, category = "output", precision_index = precision }) end)
+      rows[#rows + 1] = { name, rate_in, rate_out, sum_over(flows, function(f) return f.get_input_count(name) end),
+        sum_over(flows, function(f) return f.get_output_count(name) end) }
+    end
+  elseif q_mode == "merged" then
+    local names, quals = {}, stats_qualities()
+    for _, flow in ipairs(flows) do
+      for name in pairs(flow.input_counts) do
+        names[name] = true
+      end
+      for name in pairs(flow.output_counts) do
+        names[name] = true
+      end
+      for _, field in ipairs({ "input_quality_counts", "output_quality_counts" }) do
+        local qm = quality_counts_map(flow, field)
+        if qm then
+          for _, by_name in pairs(qm) do
+            if type(by_name) == "table" then
+              for name in pairs(by_name) do
+                names[name] = true
+              end
+            end
+          end
+        end
+      end
+    end
+    for name in pairs(names) do
+      local rate_in, rate_out, tot_in, tot_out = 0, 0, 0, 0
+      for _, qual in ipairs(quals) do
+        local id = flow_id(name, qual, true)
+        rate_in = rate_in + sum_over(flows, function(f) return safe_flow(f, id, "input", precision) end)
+        rate_out = rate_out + sum_over(flows, function(f) return safe_flow(f, id, "output", precision) end)
+        tot_in = tot_in + sum_over(flows, function(f) return safe_count(f, "get_input_count", id) end)
+        tot_out = tot_out + sum_over(flows, function(f) return safe_count(f, "get_output_count", id) end)
+      end
+      rows[#rows + 1] = { name, rate_in, rate_out, tot_in, tot_out }
+    end
+  else
+    -- "separate" or a single quality name.
+    local want_quals = q_mode == "separate" and stats_qualities() or { q_mode }
+    local pairs_seen = {} -- key -> {name, qual}
+    local base_names = {}
+    local saw_qmap = false
+    for _, flow in ipairs(flows) do
+      for _, field in ipairs({ "input_quality_counts", "output_quality_counts" }) do
+        local qm = quality_counts_map(flow, field)
+        if qm then
+          saw_qmap = true
+          for _, qual in ipairs(want_quals) do
+            local by_name = qm[qual]
+            if type(by_name) == "table" then
+              for name in pairs(by_name) do
+                pairs_seen[stat_key(name, qual)] = { name, qual }
+              end
+            end
+          end
+        end
+      end
+      for name in pairs(flow.input_counts) do
+        base_names[name] = true
+      end
+      for name in pairs(flow.output_counts) do
+        base_names[name] = true
+      end
+    end
+    for name in pairs(base_names) do
+      for _, qual in ipairs(want_quals) do
+        if qual == "normal" or not saw_qmap then
+          local k = stat_key(name, qual)
+          if not pairs_seen[k] then
+            pairs_seen[k] = { name, qual }
+          end
+        end
+      end
+    end
+    for key, pair in pairs(pairs_seen) do
+      local name, qual = pair[1], pair[2]
+      local id = flow_id(name, qual, true)
+      local rate_in = sum_over(flows, function(f) return safe_flow(f, id, "input", precision) end)
+      local rate_out = sum_over(flows, function(f) return safe_flow(f, id, "output", precision) end)
+      local tot_in = sum_over(flows, function(f) return safe_count(f, "get_input_count", id) end)
+      local tot_out = sum_over(flows, function(f) return safe_count(f, "get_output_count", id) end)
+      if rate_in > 0 or rate_out > 0 or tot_in > 0 or tot_out > 0 then
+        rows[#rows + 1] = { key, rate_in, rate_out, tot_in, tot_out }
+      end
+    end
   end
   table.sort(rows, function(a, b)
     local wa, wb = math.max(a[2], a[3]), math.max(b[2], b[3])
@@ -1471,50 +1985,169 @@ local function flow_rows(flows, precision, by_total)
   return out
 end
 
--- [[name, [in...], [out...]], ...]: Factorio's graph lines, GRAPH_POINTS samples each, oldest first.
-local function graph(flows, precision, names)
+-- [[key, [in...], [out...]], ...]: Factorio's graph lines, GRAPH_POINTS samples each, oldest first.
+local function graph(flows, precision, names, supports_q, q_mode)
+  q_mode = (type(q_mode) == "string" and q_mode ~= "") and q_mode or "separate"
   local out = {}
   local step = math.floor(300 / GRAPH_POINTS)
+  local quals = (supports_q and q_mode == "merged") and stats_qualities() or nil
   for i = 1, math.min(#names, GRAPH_MAX) do
-    local name = names[i]
+    local key = names[i]
+    local pname, qual = parse_stat_key(key)
+    if supports_q and q_mode ~= "separate" and q_mode ~= "merged" and not string.find(key, "@", 1, true) then
+      qual = q_mode
+    end
     local series = { {}, {} }
     -- A name the statistics don't know (or that isn't a prototype) gets no line.
     local ok = pcall(function()
+      if key == "-" then
+        error("none")
+      end
       for c, category in ipairs({ "input", "output" }) do
         -- Each point averages the samples it stands for, oldest first.
         for p = GRAPH_POINTS, 1, -1 do
           local v = 0
           for k = 1, step do
             local sample = (p - 1) * step + k
-            v = v + sum_over(flows, function(f)
-              return f.get_flow_count({ name = name, category = category, precision_index = precision, sample_index = sample })
-            end)
+            if quals then
+              for _, q in ipairs(quals) do
+                local id = flow_id(pname, q, true)
+                v = v + sum_over(flows, function(f) return safe_flow(f, id, category, precision, sample) end)
+              end
+            else
+              local id = flow_id(pname, qual, supports_q)
+              v = v + sum_over(flows, function(f)
+                return f.get_flow_count({ name = id, category = category, precision_index = precision, sample_index = sample })
+              end)
+            end
           end
           series[c][#series[c] + 1] = math.floor(v / step * 100 + 0.5) / 100
         end
       end
     end)
     if ok then
-      out[#out + 1] = { name, series[1], series[2] }
+      out[#out + 1] = { key, series[1], series[2] }
     end
   end
   return out
 end
 
--- An electric network's accumulators, Factorio's third panel: [[name, stored joules (averaged over
+-- An electric network's accumulators, Factorio's third panel: [[key, stored joules (averaged over
 -- the time scale), stored joules now]], at most STATS_MAX. Statistics without storage give [].
-local function storage_rows(flow, precision)
+local function storage_rows(flow, precision, q_mode)
+  q_mode = (type(q_mode) == "string" and q_mode ~= "") and q_mode or "separate"
   local out = {}
   local ok, counts = pcall(function() return flow.storage_counts end)
-  if not ok or type(counts) ~= "table" then
+  local qm = quality_counts_map(flow, "storage_quality_counts")
+  if (not ok or type(counts) ~= "table") and not qm then
     return out
   end
+  counts = (ok and type(counts) == "table") and counts or {}
+  if q_mode == "merged" then
+    local names, quals = {}, stats_qualities()
+    for name in pairs(counts) do
+      names[name] = true
+    end
+    if qm then
+      for _, by_name in pairs(qm) do
+        if type(by_name) == "table" then
+          for name in pairs(by_name) do
+            names[name] = true
+          end
+        end
+      end
+    end
+    for name in pairs(names) do
+      local avg, now = 0, 0
+      for _, q in ipairs(quals) do
+        local id = flow_id(name, q, true)
+        avg = avg + safe_flow(flow, id, "storage", precision)
+        now = now + safe_count(flow, "get_storage_count", id)
+      end
+      out[#out + 1] = { name, math.floor(avg + 0.5), math.floor(now + 0.5) }
+      if #out >= STATS_MAX then
+        break
+      end
+    end
+    return out
+  end
+  local want_quals = q_mode == "separate" and stats_qualities() or { q_mode }
+  local seen = {}
+  if qm then
+    for _, qual in ipairs(want_quals) do
+      local by_name = qm[qual]
+      if type(by_name) == "table" then
+        for name in pairs(by_name) do
+          seen[stat_key(name, qual)] = { name, qual }
+        end
+      end
+    end
+  end
   for name in pairs(counts) do
-    local got, avg = pcall(function() return flow.get_flow_count({ name = name, category = "storage", precision_index = precision }) end)
-    local now = flow.get_storage_count(name)
-    out[#out + 1] = { name, got and math.floor(avg + 0.5) or 0, math.floor(now + 0.5) }
-    if #out >= STATS_MAX then
-      break
+    for _, qual in ipairs(want_quals) do
+      if qual == "normal" or not qm then
+        local k = stat_key(name, qual)
+        if not seen[k] then
+          seen[k] = { name, qual }
+        end
+      end
+    end
+  end
+  for key, pair in pairs(seen) do
+    local id = flow_id(pair[1], pair[2], true)
+    local avg = safe_flow(flow, id, "storage", precision)
+    local now = safe_count(flow, "get_storage_count", id)
+    if avg > 0 or now > 0 then
+      out[#out + 1] = { key, math.floor(avg + 0.5), math.floor(now + 0.5) }
+      if #out >= STATS_MAX then
+        break
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a[3] ~= b[3] then
+      return a[3] > b[3]
+    end
+    return a[1] < b[1]
+  end)
+  return out
+end
+
+-- [[key, [stored...]], ...]: Factorio's accumulator graph lines, GRAPH_POINTS samples each, oldest first.
+local function storage_graph(flow, precision, names, q_mode)
+  q_mode = (type(q_mode) == "string" and q_mode ~= "") and q_mode or "separate"
+  local out = {}
+  local step = math.floor(300 / GRAPH_POINTS)
+  local quals = q_mode == "merged" and stats_qualities() or nil
+  for i = 1, math.min(#names, GRAPH_MAX) do
+    local key = names[i]
+    local pname, qual = parse_stat_key(key)
+    if q_mode ~= "separate" and q_mode ~= "merged" and not string.find(key, "@", 1, true) then
+      qual = q_mode
+    end
+    local series = {}
+    local ok = pcall(function()
+      if key == "-" then
+        error("none")
+      end
+      for p = GRAPH_POINTS, 1, -1 do
+        local v = 0
+        for k = 1, step do
+          local sample = (p - 1) * step + k
+          if quals then
+            for _, q in ipairs(quals) do
+              v = v + safe_flow(flow, flow_id(pname, q, true), "storage", precision, sample)
+            end
+          else
+            local id = flow_id(pname, qual, true)
+            v = v + flow.get_flow_count({ name = id, category = "storage", precision_index = precision, sample_index = sample })
+          end
+        end
+        series[#series + 1] = math.floor(v / step + 0.5)
+      end
+    end)
+    if ok then
+      out[#out + 1] = { key, series }
     end
   end
   return out
@@ -1582,11 +2215,30 @@ function M.stats(cmd)
   else
     return
   end
-  local rows = flow_rows(flows, precision, prec > #PRECISIONS)
+  local supports_q = QUALITY_STATS[kind] == true
+  local q_mode = (supports_q and type(cmd.q) == "string" and cmd.q ~= "") and cmd.q or "separate"
+  local rows = flow_rows(flows, precision, prec > #PRECISIONS, supports_q, q_mode)
   local msg = { t = "stats", kind = kind, prec = prec, si = kind ~= "electric" and si or nil, l = rows }
+  if supports_q and type(cmd.q) == "string" and cmd.q ~= "" then
+    msg.q = q_mode
+  end
   if kind == "electric" then
-    msg.st = storage_rows(flows[1], precision)
+    msg.st = storage_rows(flows[1], precision, q_mode)
     msg.ef = electric_flow(pole)
+    if type(cmd.sg) == "table" or type(cmd.g) == "table" then
+      local snames = {}
+      if type(cmd.sg) == "table" then
+        for _, n in ipairs(cmd.sg) do
+          snames[#snames + 1] = tostring(n)
+        end
+      end
+      if #snames == 0 then
+        for i = 1, math.min(GRAPH_MAX, #msg.st) do
+          snames[i] = msg.st[i][1]
+        end
+      end
+      msg.sgr = storage_graph(flows[1], precision, snames, q_mode)
+    end
   end
   if type(cmd.g) == "table" then
     local names = {}
@@ -1598,7 +2250,7 @@ function M.stats(cmd)
         names[i] = rows[i][1]
       end
     end
-    msg.gr = graph(flows, precision, names)
+    msg.gr = graph(flows, precision, names, supports_q, q_mode)
   end
   transport.send_now(msg)
 end
@@ -1655,6 +2307,26 @@ local function fluid_joins(proto)
   return pipe_connections(proto, false)
 end
 
+-- Its heat connections (`hc`): [[x, y (from the centre, facing north), direction it leaves by], ...] of its heat
+-- buffer (heat pipes, reactors, heat interfaces) or its heat energy source (heat exchangers), or nil.
+local function heat_connections(proto)
+  local ok, list = pcall(function()
+    local from = proto.heat_buffer_prototype or proto.heat_energy_source_prototype
+    return from and from.connections
+  end)
+  if not ok or type(list) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for _, c in pairs(list) do
+    if c.position and c.direction and #out < 16 then
+      local p = vec(c.position)
+      out[#out + 1] = { p[1], p[2], c.direction }
+    end
+  end
+  return #out > 0 and out or nil
+end
+
 -- A collision mask's tile kind as the client tells tiles apart: "w" water tiles, "g" ground
 -- tiles, "" neither (or none).
 local function tile_kind(mask)
@@ -1698,7 +2370,7 @@ end
 -- Alt-mode puts its icons (K1, K2). nil when none.
 local function overlay(proto)
   local t = proto.type
-  local x = {}
+  local x = { air = flight.air(proto) }  -- (a mod's plane: how it flies)
   if t == "inserter" then
     local ok, p, d = pcall(function() return proto.inserter_pickup_position, proto.inserter_drop_position end)
     if ok and p and d then
@@ -1773,6 +2445,7 @@ local function overlay(proto)
   end
   x.fb = fluid_connections(proto)
   x.fj = fluid_joins(proto)
+  x.hc = heat_connections(proto)
   -- Wire tools: how far a circuit wire reaches from it (and a power switch's copper wire).
   local okc, cw = pcall(function() return proto.get_max_circuit_wire_distance() end)
   if okc and type(cw) == "number" and cw > 0 then
@@ -1882,7 +2555,7 @@ local function overlay(proto)
 end
 
 -- `eprops`: [[proto id, underground belt or pipe-to-ground reach (tiles, 0 none), pole wire reach,
--- pole supply area (half side, tiles), overlay?], ...] for the prototypes that have any.
+-- pole supply area (half side, tiles; a beacon's: how far past its edges it reaches), overlay?], ...] for the prototypes that have any.
 -- Prototypes only, so read once per load (7 ms on Space Age, every handshake).
 local eprops_cache
 
@@ -1931,11 +2604,28 @@ function M.eprops_messages(l)
   return out
 end
 
+-- A map setting a plane's take-off speed comes from (flight.lua) was changed: what is kept is no longer so, and every
+-- client hears of it (`everyone`: session.each_client). The same on every peer, whether or not it had made its list yet
+-- (one that has just joined hasn't): what is sent is counted in `storage`.
+function M.on_setting(event, everyone)
+  if not flight.sets(event.setting) then
+    return
+  end
+  eprops_cache = nil
+  everyone(function()
+    if storage.f3d and storage.f3d.client then
+      M.send_eprops()
+    end
+  end)
+end
+
 local function send_eprops_messages(l)
   for _, msg in ipairs(M.eprops_messages(l)) do
     transport.send_reliable(msg)
   end
 end
+
+M.overlay_of = overlay  -- (tools/live/building_joins_live.py)
 
 function M.send_eprops(warm_only)
   if eprops_cache then
@@ -1949,7 +2639,7 @@ function M.send_eprops(warm_only)
   for name, proto in pairs(prototypes.entity) do
     local t = proto.type
     local extra = overlay(proto)
-    if t == "underground-belt" or t == "pipe-to-ground" or t == "electric-pole" then
+    if t == "underground-belt" or t == "pipe-to-ground" or t == "electric-pole" or t == "beacon" then
       local under, wire, supply = 0, 0, 0
       if t == "underground-belt" then
         local ok, d = pcall(function() return proto.max_underground_distance end)

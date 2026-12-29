@@ -12,6 +12,7 @@ local puppet = require("scripts.puppet")
 local screens = require("scripts.screens")
 local perf = require("scripts.perf")
 local alt_mode = require("scripts.alt_mode")
+local stacks = require("scripts.stacks")
 
 local M = {}
 
@@ -111,52 +112,46 @@ local function vehicle_ammo(c)
   return ok and inv or nil
 end
 
+-- The "trash" slots a command means, and whether they are the character's own: with `u` the open
+-- building's, unless the client says they are the character's (`own`, from the command's fc / tc). A
+-- client from before those says nothing: in a building without trash slots it can only mean its own.
+local function trash_for(c, cmd, own, intra_hub)
+  if not own and (tonumber(cmd.u) or 0) > 0 then
+    if not screens.entity(cmd, intra_hub) then
+      return nil, false
+    end
+    local inventory = screens.inventory("trash", cmd, intra_hub)
+    if inventory then
+      return inventory, false
+    end
+  end
+  return character_inventory(c, "trash"), true
+end
+
 -- A character inventory, the vehicle's ammo, or the open machine screen's inventory with that
--- role (chest, input...).
-local function inventory_for(c, role, cmd)
+-- role (chest, input, hub trash...). `own`: for "trash", the character's own (trash_for).
+local function inventory_for(c, role, cmd, intra_hub, own)
   if role == "vammo" then
     return vehicle_ammo(c)
   end
-  return character_inventory(c, role) or screens.inventory(role, cmd)
+  if role == "trash" then
+    return (trash_for(c, cmd, own, intra_hub))
+  end
+  return character_inventory(c, role) or screens.inventory(role, cmd, intra_hub)
 end
 
-local function quality_of(stack)
-  local ok, q = pcall(function() return stack.quality.name end)
-  return ok and q or "normal"
-end
+local quality_of = stacks.quality_of
 
 local function same_item(a, b)
   return a.name == b.name and quality_of(a) == quality_of(b)
 end
 
-local function take_from(src, n)
-  if n >= src.count then
-    src.clear()
-  else
-    src.count = src.count - n
-  end
-end
-
--- Moves up to `n` from one stack into another (as much as fits), keeping the item's own data
--- (ammo, health, spoilage) where the game allows. LuaItemStack::transfer_stack takes an amount
--- in 2.x; if it doesn't, a part is moved by counts.
+-- Moves up to `n` from one stack into a slot (as much as fits), as the game does it (LuaItemStack.transfer_stack):
+-- the items keep their age, health, rounds and data. Whether any went.
 local function transfer(dst, src, n)
-  if n >= src.count then
-    dst.transfer_stack(src)
-    return
-  end
-  if pcall(function() dst.transfer_stack(src, n) end) then
-    return
-  end
-  if dst.valid_for_read then
-    local room = math.min(n, dst.prototype.stack_size - dst.count)
-    if room > 0 then
-      dst.count = dst.count + room
-      take_from(src, room)
-    end
-  elseif dst.set_stack({ name = src.name, count = n, quality = quality_of(src) }) then
-    take_from(src, n)
-  end
+  local before = src.count
+  local ok = pcall(dst.transfer_stack, src, n)
+  return ok and (not src.valid_for_read or src.count < before)
 end
 
 ---------------------------------------------------------------------------------------------
@@ -274,7 +269,7 @@ local function role_signature(list)
 end
 
 local function send_slots(c, s, force_check)
-  local gate = perf.on("event_gate")
+  local gate = perf.gate_waits()
   local fast_sig = nil
   if gate then
     local queue_size = 0
@@ -471,6 +466,26 @@ local function player_slot(p, i)
   return ok2 and name or ""
 end
 
+-- The quality in the player's slot i, or nil (no item, or a filter that names none).
+local function player_quality(p, i)
+  local ok, q = pcall(function()
+    local f = p.get_quick_bar_slot(page_and_slot(i)).filter
+    local q = f.quality
+    return type(q) == "string" and q or q.name
+  end)
+  return ok and q or nil
+end
+
+local function qual_sig(quals)
+  local parts = {}
+  for i = 1, QUICKBAR_SIZE do
+    if quals[i] then
+      parts[#parts + 1] = i .. ":" .. quals[i]
+    end
+  end
+  return table.concat(parts, ",")
+end
+
 local function rec_sig(recs)
   local parts = {}
   for i = 1, QUICKBAR_SIZE do
@@ -485,7 +500,7 @@ end
 local function quickbar_state()
   local qb = quickbar()
   local p = quickbar_player()
-  local list, recs = {}, {}
+  local list, recs, quals = {}, {}, {}
   qb.recs = qb.recs or {}
   for i = 1, QUICKBAR_SIZE do
     if p then
@@ -495,9 +510,11 @@ local function quickbar_state()
         qb.recs[i] = nil  -- the player's slot holds something else now (Factorio's window)
       end
       recs[i] = rec or qb.recs[i]
+      quals[i] = name ~= "" and player_quality(p, i) or nil
     else
       list[i] = qb.items[i] or ""
       recs[i] = qb.recs[i]
+      quals[i] = list[i] ~= "" and qb.quals and qb.quals[i] or nil
     end
   end
   local page = qb.page
@@ -505,14 +522,23 @@ local function quickbar_state()
     local ok, active = pcall(p.get_active_quick_bar_page, 1)
     page = ok and active or page
   end
-  return list, page, recs
+  return list, page, recs, quals
 end
 
 local function send_quickbar()
   local qb = quickbar()
-  local list, page, recs = quickbar_state()
-  qb.sig = table.concat(list, ",") .. "|" .. page .. "|" .. qb.sel .. "|" .. rec_sig(recs)
+  local list, page, recs, quals = quickbar_state()
+  qb.sig = table.concat(list, ",") .. "|" .. page .. "|" .. qb.sel .. "|" .. rec_sig(recs) .. "|" .. qual_sig(quals)
   local msg = { t = "qb", p = page, sel = qb.sel, held = list[qb.sel] or "", l = list }
+  local lq = {}
+  for i = 1, QUICKBAR_SIZE do
+    if quals[i] then
+      lq[#lq + 1] = { i, quals[i] }
+    end
+  end
+  if #lq > 0 then
+    msg.lq = lq
+  end
   local r = {}
   for i = 1, QUICKBAR_SIZE do
     local rec = recs[i]
@@ -590,30 +616,6 @@ local function belt_lane_of(role)
   return nil
 end
 
-local function remove_from_line_stack(line, st, name, q, count, taken)
-  local ok, shrunk = pcall(function()
-    if taken >= count then
-      st.clear()
-      return not st.valid_for_read
-    end
-    st.count = count - taken
-    return st.count == count - taken
-  end)
-  if not (ok and shrunk) then
-    pcall(line.remove_item, { name = name, count = taken, quality = q })
-  end
-end
-
-local function take_from_held_stack(held, before, taken)
-  pcall(function()
-    if taken >= before then
-      held.clear()
-    else
-      held.count = before - taken
-    end
-  end)
-end
-
 -- Moves the stack in slot `fi` of inventory `from` to slot `ti` of inventory `to`, like clicking
 -- in Factorio: into an empty slot or onto the same item (as much as fits), or swapping with a
 -- different item. `n` moves only that many (0 or absent: the whole stack). Roles are the
@@ -626,9 +628,11 @@ function M.move(cmd)
   end
   local from_role, to_role = tostring(cmd.from or ""), tostring(cmd.to or "")
   local fi, ti = math.floor(tonumber(cmd.fi) or 0), math.floor(tonumber(cmd.ti) or 0)
+  local own_from, own_to = cmd.fc == 1, cmd.tc == 1 -- the character's own trash slots, with a building open
   -- A machine's output and burnt-result slots only give: the script API's transfer_stack would
   -- fill a furnace's result slot with anything (an assembler's has a filter from its recipe).
-  if READ_ONLY[to_role] then
+  local corpse = screens.is_corpse(cmd)
+  if READ_ONLY[to_role] or (corpse and to_role == "chest") then
     return puppet.refuse_any("Can't put that there")
   end
   if from_role == "hand" or to_role == "hand" then
@@ -641,7 +645,7 @@ function M.move(cmd)
       return
     end
     if from_role == "hand" and to_role ~= "hand" then
-      local to = inventory_for(c, to_role, cmd)
+      local to = inventory_for(c, to_role, cmd, nil, own_to)
       if not (to and fi == 1 and ti >= 1 and ti <= #to and held.valid_for_read) then
         return
       end
@@ -657,26 +661,8 @@ function M.move(cmd)
           local oks, swapped = pcall(function() return held.swap_stack(dst) end)
           moved = oks and swapped == true
         end
-      elseif not dst.valid_for_read then
-        local ok_tr = pcall(transfer, dst, held, n)
-        if ok_tr and (not held.valid_for_read or held.count < before) then
-          moved = true
-        elseif dst.set_stack({ name = held.name, count = n, quality = quality_of(held) }) then
-          take_from_held_stack(held, before, n)
-          moved = true
-        end
       else
-        local room = math.min(n, dst.prototype.stack_size - dst.count)
-        if room > 0 then
-          local ok_tr = pcall(transfer, dst, held, room)
-          if ok_tr and (not held.valid_for_read or held.count < before) then
-            moved = true
-          else
-            dst.count = dst.count + room
-            take_from_held_stack(held, before, room)
-            moved = true
-          end
-        end
+        moved = transfer(dst, held, n)
       end
       if not moved then
         puppet.refuse_any("Can't put that there")
@@ -684,7 +670,7 @@ function M.move(cmd)
       changed()
       return
     elseif to_role == "hand" and from_role ~= "hand" then
-      local from = inventory_for(c, from_role, cmd)
+      local from = inventory_for(c, from_role, cmd, nil, own_from)
       if not (from and ti == 1 and fi >= 1 and fi <= #from) then
         return
       end
@@ -699,15 +685,7 @@ function M.move(cmd)
         if n <= 0 or n > before then
           n = before
         end
-        local ok_tr = pcall(transfer, held, src, n)
-        moved = ok_tr and (not src.valid_for_read or src.count < before)
-        if not moved then
-          local q = quality_of(src)
-          if pcall(function() return held.set_stack({ name = src.name, count = n, quality = q }) end) then
-            take_from(src, n)
-            moved = true
-          end
-        end
+        moved = transfer(held, src, n)
       end
       if not moved then
         puppet.refuse_any("Can't put that there")
@@ -720,7 +698,7 @@ function M.move(cmd)
   local from_lane = belt_lane_of(from_role)
   if from_lane then
     local e = cmd.u and screens.entity(cmd) or nil
-    local to = inventory_for(c, to_role, cmd)
+    local to = inventory_for(c, to_role, cmd, nil, own_to)
     if not (e and e.type == "transport-belt" and to and ti >= 1 and ti <= #to) then
       return
     end
@@ -742,22 +720,7 @@ function M.move(cmd)
     if n <= 0 or n > before then
       n = before
     end
-    local q = quality_of(st)
-    local name = st.name
-    local moved = false
-    if not dst.valid_for_read then
-      if dst.set_stack({ name = name, count = n, quality = q }) then
-        remove_from_line_stack(line, st, name, q, before, n)
-        moved = true
-      end
-    elseif dst.name == name and quality_of(dst) == q then
-      local room = math.min(n, dst.prototype.stack_size - dst.count)
-      if room > 0 then
-        dst.count = dst.count + room
-        remove_from_line_stack(line, st, name, q, before, room)
-        moved = true
-      end
-    end
+    local moved = transfer(dst, st, n)
     if moved then
       screens.belt_lanes_changed(e)
     else
@@ -770,8 +733,12 @@ function M.move(cmd)
     puppet.refuse_any("Can't put that there")
     return
   end
-  local from = inventory_for(c, from_role, cmd)
-  local to = inventory_for(c, to_role, cmd)
+  -- (Between a hub's own two inventories, from any distance; never with the character's trash on one side.)
+  local intra_hub = (tonumber(cmd.u) or 0) > 0 and not own_from and not own_to
+    and (from_role == "chest" or from_role == "trash")
+    and (to_role == "chest" or to_role == "trash")
+  local from = inventory_for(c, from_role, cmd, intra_hub, own_from)
+  local to = inventory_for(c, to_role, cmd, intra_hub, own_to)
   if not (from and to and fi >= 1 and fi <= #from and ti >= 1 and ti <= #to) then
     return
   end
@@ -786,11 +753,10 @@ function M.move(cmd)
   end
   local moved
   if dst.valid_for_read and not same_item(src, dst) then
-    -- (Not out of an output slot: the other stack would land in it.)
-    moved = n == before and not READ_ONLY[tostring(cmd.from or "")] and src.swap_stack(dst)
+    -- (Not out of an output slot or a corpse: the other stack would land in it.)
+    moved = n == before and not READ_ONLY[from_role] and not (corpse and from_role == "chest") and src.swap_stack(dst)
   else
-    transfer(dst, src, n)
-    moved = not src.valid_for_read or src.count < before
+    moved = transfer(dst, src, n)
   end
   if not moved then
     puppet.refuse_any("Can't put that there")
@@ -844,10 +810,7 @@ function M.xfer(cmd)
     end
     local before = held.count
     local n = (kind == "half" or kind == "allhalf") and half_of(before) or before
-    local inserted = c.insert({ name = held.name, count = n, quality = quality_of(held) })
-    if inserted > 0 then
-      take_from_held_stack(held, before, inserted)
-    else
+    if stacks.move(held, n, stacks.into(c)) == 0 then
       puppet.refuse_any("Inventory full")
     end
     changed()
@@ -877,13 +840,7 @@ function M.xfer(cmd)
       had = true
       local count = st.count
       local n = kind == "half" and half_of(count) or count
-      local q = quality_of(st)
-      local name = st.name
-      local inserted = c.insert({ name = name, count = n, quality = q })
-      if inserted > 0 then
-        remove_from_line_stack(line, st, name, q, count, inserted)
-        moved = inserted
-      end
+      moved = stacks.move_line_stack(line, fi, n, stacks.into(c))
     else
       local target_name, target_q
       if fi >= 1 and fi <= line_len then
@@ -898,13 +855,7 @@ function M.xfer(cmd)
         if not target_name or (entry.name == target_name and eq == target_q) then
           had = true
           local n = kind == "allhalf" and half_of(entry.count) or entry.count
-          local stack = { name = entry.name, count = n, quality = eq }
-          local inserted = c.insert(stack)
-          if inserted > 0 then
-            stack.count = inserted
-            line.remove_item(stack)
-            moved = moved + inserted
-          end
+          moved = moved + stacks.move_line_item(line, entry.name, eq, n, stacks.into(c))
         end
       end
     end
@@ -916,8 +867,55 @@ function M.xfer(cmd)
     changed()
     return
   end
-  local mine = character_inventory(c, role)
-  local from = mine or screens.inventory(role, cmd)
+  local unit_u = tonumber(cmd.u) or 0
+  local sc = storage.f3d.screen
+  local own = role == "trash" and cmd.fc == 1 -- the character's own trash slots, with a building open
+  -- Only a hub's own screen is asked for its entity here: any other one out of reach refuses, and would again below.
+  local hub_open = unit_u > 0 and not own and (role == "chest" or role == "trash")
+    and sc ~= nil and sc.entity.valid and sc.entity.type == "space-platform-hub"
+  local hub_e = hub_open and screens.entity(cmd, true) or nil
+  local hub_intra = hub_e ~= nil and (cmd.trash == 1 or sc.remote or not puppet.can_reach(c, hub_e))
+  if hub_intra then
+    local from = screens.inventory(role, cmd, true)
+    local dst_role = role == "chest" and "trash" or "chest"
+    local dst = screens.inventory(dst_role, cmd, true)
+    if not (from and dst and fi >= 1 and fi <= #from) then
+      return
+    end
+    local first = from[fi]
+    local slots = {}
+    if kind == "stack" or kind == "half" then
+      if first.valid_for_read then
+        slots[1] = fi
+      end
+    else
+      for i = 1, #from do
+        local st = from[i]
+        if st.valid_for_read and (not first.valid_for_read or same_item(st, first)) then
+          slots[#slots + 1] = i
+        end
+      end
+    end
+    local moved = 0
+    for _, i in ipairs(slots) do
+      local st = from[i]
+      local n = (kind == "half" or kind == "allhalf") and half_of(st.count) or st.count
+      moved = moved + stacks.move(st, n, stacks.into(dst))
+    end
+    if moved == 0 and #slots > 0 then
+      puppet.refuse_any(dst_role == "trash" and "Trash slots full" or "Inventory full")
+    end
+    changed()
+    return
+  end
+  local mine, from = nil, nil
+  if role == "trash" then
+    from, own = trash_for(c, cmd, own)
+    mine = own and from or nil
+  else
+    mine = character_inventory(c, role)
+    from = mine or screens.inventory(role, cmd)
+  end
   if not (from and fi >= 1 and fi <= #from) then
     return
   end
@@ -929,6 +927,9 @@ function M.xfer(cmd)
   end
   if not mine and not e then
     return
+  end
+  if mine and e and screens.is_corpse(cmd) then
+    return puppet.refuse_any("Can't put that in there")
   end
   local p = puppet.player_of(c)
   if p then
@@ -959,24 +960,9 @@ function M.xfer(cmd)
   for _, i in ipairs(slots) do
     local st = from[i]
     local n = (kind == "half" or kind == "allhalf") and half_of(st.count) or st.count
-    local dst = (mine and e) or trash_inv or (not mine and c) or nil
-    local inserted = 0
-    local before = st.count
-    local ok = pcall(function()
-      if dst then
-        inserted = dst.insert(n == st.count and st or { name = st.name, count = n, quality = quality_of(st) })
-      else
-        local inv = toolbelt_target(c, role, st)
-        inserted = inv and inv.insert(n == st.count and st or { name = st.name, count = n, quality = quality_of(st) }) or 0
-      end
-    end)
-    if ok and inserted > 0 then
-      -- Inserting a LuaItemStack itself (to keep its spoilage and the like) already takes the
-      -- items out of it in 2.1.23; a table doesn't.
-      if st.valid_for_read and st.count == before then
-        take_from(st, inserted)
-      end
-      moved = moved + inserted
+    local dst = (mine and e) or trash_inv or (not mine and c) or toolbelt_target(c, role, st)
+    if dst then
+      moved = moved + stacks.move(st, n, stacks.into(dst))
     end
   end
   if moved == 0 and #slots > 0 then
@@ -1010,20 +996,15 @@ end
 
 -- I1: Factorio's copy-inventory-filter and paste-inventory-filter (Shift+right / Shift+left click
 -- on an empty slot): one slot's filter kept for the paste, between the character's main inventory
--- and an open cargo wagon (`inv` "main" or "cargo" with its `u`). The whole ItemFilter is kept,
+-- and an open cargo wagon or vehicle (`inv` "main", or "cargo" or "trunk" with its `u`). The whole ItemFilter is kept,
 -- quality and comparator too; a slot without a filter copies "none", whose paste clears one. The
 -- clipboard is the bridge character's, in storage (it changes only from these commands).
-local FILTER_ROLES = { main = true, cargo = true }
-
 local function filter_inventory(c, cmd)
   local role = tostring(cmd.inv or "main")
-  if not FILTER_ROLES[role] then
-    return nil
-  end
   local inv
   if role == "main" then
     inv = main_inventory(c)
-  elseif cmd.u then
+  elseif cmd.u and screens.FILTERED_ROLES[role] then
     inv = screens.inventory(role, cmd)
   end
   local i = math.floor(tonumber(cmd.i) or 0)
@@ -1120,7 +1101,7 @@ function M.sort(cmd)
 end
 
 -- Puts an item in quickbar slot i (1-100), or clears it with "". With `rec` (I3), a library record
--- instead of an item (see clean_rec).
+-- instead of an item (see clean_rec). `q`: the pin's quality; without one the pin has none, as before.
 function M.qb_set(cmd)
   local qb = quickbar()
   local i = math.floor(tonumber(cmd.i) or 0)
@@ -1138,6 +1119,9 @@ function M.qb_set(cmd)
   end
   qb.recs = qb.recs or {}
   qb.recs[i] = nil
+  local quality = item ~= "" and type(cmd.q) == "string" and prototypes.quality[cmd.q] and cmd.q or nil
+  qb.quals = qb.quals or {}
+  qb.quals[i] = nil
   local p = quickbar_player()
   if p then
     local page, slot = page_and_slot(i)
@@ -1151,7 +1135,13 @@ function M.qb_set(cmd)
         qb.recs[i] = rec  -- the client's own record (or one gone from the game): the mod keeps it
       end
     end
+    if quality and quality ~= "normal" then -- (a bare name is the normal quality's filter)
+      value = { type = "filter", filter = { name = item, quality = quality } }
+    end
     local ok, err = pcall(p.set_quick_bar_slot, page, slot, value)
+    if not ok and quality and quality ~= "normal" then
+      ok, err = pcall(p.set_quick_bar_slot, page, slot, item) -- (a Factorio that takes no quality here)
+    end
     if not ok and rec and not qb.recs[i] then
       -- A Factorio whose quickbar takes no records: the mod keeps this one, the player's slot stays empty.
       qb.recs[i] = rec
@@ -1162,6 +1152,7 @@ function M.qb_set(cmd)
     end
   else
     qb.items[i] = item ~= "" and item or nil
+    qb.quals[i] = quality
     qb.recs[i] = rec
   end
   send_quickbar()
@@ -1200,9 +1191,9 @@ function M.tick()
     send_slots(c, storage.f3d)
     -- In hybrid mode the player can change the quickbar in the Factorio window too.
     if quickbar_player() then
-      local list, page, recs = quickbar_state()
+      local list, page, recs, quals = quickbar_state()
       local qb = quickbar()
-      if table.concat(list, ",") .. "|" .. page .. "|" .. qb.sel .. "|" .. rec_sig(recs) ~= qb.sig then
+      if table.concat(list, ",") .. "|" .. page .. "|" .. qb.sel .. "|" .. rec_sig(recs) .. "|" .. qual_sig(quals) ~= qb.sig then
         send_quickbar()
       end
     end

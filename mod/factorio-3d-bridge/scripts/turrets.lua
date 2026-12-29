@@ -7,6 +7,8 @@ local world = require("scripts.world")
 local map = require("scripts.map")
 local rate = require("scripts.rate")
 local perf = require("scripts.perf")
+local teams = require("scripts.map_teams")
+local shots = require("scripts.shots")
 
 local M = {}
 
@@ -48,15 +50,19 @@ table.sort(TYPES)
 
 local function near_focus(entity)
   local s = storage.f3d
-  if not s.client or entity.surface.index ~= s.surface_index then
+  if not s.client or entity.surface_index ~= s.surface_index then
     return false
   end
   local f, p = s.focus, entity.position
   return math.abs(p.x - f.x) <= f.r and math.abs(p.y - f.y) <= f.r
 end
 
+local function index(e, key)
+  return e[key]
+end
+
 local function read(e, key)
-  local ok, v = pcall(function() return e[key] end)
+  local ok, v = pcall(index, e, key)
   if ok then
     return v
   end
@@ -65,6 +71,14 @@ end
 
 -- Rounds in an ammo inventory: whole magazines plus what is left in each one in use. Only its
 -- going down matters (a shot), so an inserter's refill in the same sweep can hide one.
+local magazines = {}  -- item name -> magazine size (prototype data: the same on every peer)
+local function left_of(stack)
+  return stack.ammo
+end
+local function size_of(stack)
+  return stack.prototype.magazine_size
+end
+
 local function rounds(e, kind)
   if not kind.inv then
     return nil
@@ -78,9 +92,15 @@ local function rounds(e, kind)
   for i = 1, #inv do
     local stack = inv[i]
     if stack.valid_for_read then
-      local ok, left = pcall(function() return stack.ammo end)
-      local ok2, size = pcall(function() return stack.prototype.magazine_size end)
-      if ok and ok2 and left and size then
+      local ok, left = pcall(left_of, stack)
+      local name = stack.name
+      local size = magazines[name]
+      if size == nil then
+        local ok2, v = pcall(size_of, stack)
+        size = ok2 and v or false
+        magazines[name] = size
+      end
+      if ok and left and size then
         n = n + (stack.count - 1) * size + left
       else
         n = n + stack.count
@@ -178,12 +198,17 @@ local function record(e, kind, last, hits, fire_ticks, full)
     target = t and t.valid and t.position or nil
   end
   local ammo_check = perf.on("turret_ammo_check") ~= false
-  local shots = 0
+  local fired = 0
   local now = rounds(e, kind)
   local prev = last[unit]
   if now then
     if prev and prev.rounds and now < prev.rounds then
       local delta = prev.rounds - now
+      -- A shell fired into the quiet: shots.lua, which then looks only once a second, looks again at once, or a hit
+      -- close by would be over (a tank shell's fireball lasts 34 ticks). A shell that hits nothing makes no other event.
+      if kind.projectile then
+        shots.wake()
+      end
       if ammo_check then
         local fired_recently = target ~= nil or prev.had_target == true or hits[unit] == true
           or (fire_ticks and fire_ticks[unit] and game.tick - fire_ticks[unit] <= SWEEP)
@@ -191,23 +216,23 @@ local function record(e, kind, last, hits, fire_ticks, full)
           fired_recently = projectile_near(e, game.tick - (prev.tick or (game.tick - SWEEP)))
         end
         if fired_recently then
-          shots = math.min(delta, MAX_AMMO_SHOTS_PER_SWEEP)
+          fired = math.min(delta, MAX_AMMO_SHOTS_PER_SWEEP)
         end
       else
-        shots = delta
+        fired = delta
       end
     end
   elseif kind.hits and hits[unit] then
-    shots = 1
+    fired = 1
   end
   hits[unit] = nil
   last[unit] = { rounds = now, o = o_fixed, had_target = target ~= nil, tick = game.tick }
-  if not (full or target or shots > 0 or (prev and prev.o ~= o_fixed)) then
+  if not (full or target or fired > 0 or (prev and prev.o ~= o_fixed)) then
     return nil
   end
   local gun = kind.vehicle and (read(e, "selected_gun_index") or 1) or 0
-  local rec = { unit, o_fixed, math.min(shots, 50), gun }
-  if target then
+  local rec = { unit, o_fixed, math.min(fired, 50), gun }
+  if target and not teams.unknown_at(e.surface, target, true) then
     rec[5] = world.fixed(target.x)
     rec[6] = world.fixed(target.y)
   end
@@ -231,10 +256,11 @@ function M.tick()
   local list = {}
   -- The remote view leaves out what no radar sees (only what is sent; `record` keeps counting).
   local seen = map.view_filter()
+  local hidden = teams.filter(true)
   for unit, e in pairs(s.turrets) do
     if e.valid and near_focus(e) then
       local rec = record(e, KINDS[e.type], s.turret_last, s.turret_hits, s.turret_fire_ticks, full)
-      if rec and seen and not seen(e.position.x, e.position.y) then
+      if rec and (seen and not seen(e.position.x, e.position.y) or hidden and hidden(e)) then
         rec = nil
       end
       if rec then
@@ -259,15 +285,23 @@ end
 -- shot for the next report of turrets that have no ammo to count (lasers, tesla, flamethrowers).
 function M.on_hit(event)
   local cause = event.cause
-  if not (cause and cause.valid and cause.unit_number and near_focus(cause)) then
+  if not (cause and cause.valid) then
+    return
+  end
+  -- The type first: most hits in a fight are an enemy's, which need nothing more here.
+  local t = cause.type
+  if t ~= "ammo-turret" and t ~= "electric-turret" and t ~= "fluid-turret" then
+    return
+  end
+  if not (cause.unit_number and near_focus(cause)) then
     return
   end
   local kind
-  if cause.type == "ammo-turret" then
+  if t == "ammo-turret" then
     kind = "bullet"
-  elseif cause.type == "electric-turret" then
+  elseif t == "electric-turret" then
     kind = "laser"
-  elseif cause.type == "fluid-turret" and event.source and event.source.valid and event.source.type == "stream" then
+  elseif event.source and event.source.valid and event.source.type == "stream" then
     -- Ignore lingering ground fire: only the live stream is the turret firing now.
     kind = "flame"
   end
@@ -288,7 +322,7 @@ function M.on_hit(event)
     if not (target and target.valid) then target = event.entity end
     local p = target.position
     local seen = map.view_filter()
-    if seen and not seen(cause.position.x, cause.position.y) then
+    if seen and not seen(cause.position.x, cause.position.y) or teams.hides(cause, true) or teams.unknown_at(cause.surface, p, true) then
       return
     end
     transport.send_now({ t = "tf", u = unit, x = world.fixed(p.x), y = world.fixed(p.y) })

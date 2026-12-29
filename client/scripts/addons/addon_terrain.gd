@@ -8,6 +8,7 @@ extends RefCounted
 ## add-on is switched off or the game ends.
 
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const Visuals := preload("res://scripts/world/visuals.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Switches := preload("res://scripts/switches.gd")
 ## The native height-field maths (client/native/belt_sim/src/terrain_field_native.cpp).
@@ -37,7 +38,7 @@ func set_heights(heights: Image, origin: Vector2, tiles_per_texel: float) -> voi
 
 
 ## (0.2.3, `has_method("native")`) Zenith's C++ for a height field's hot loops, a TerrainFieldNative,
-## or null where the native library isn't (Linux, macOS, ARM64) or `--terrain-native=off`. Stateless:
+## or null where the native library isn't (a source run that hasn't built it) or `--terrain-native=off`. Stateless:
 ## one object serves any number of worker threads. Its methods are the Terrain Elevation add-on's
 ## heights.gd stages (hills, cliffs, water_distance, base, pads, interleave; docs/ADDONS.md), giving
 ## the same floats as that GDScript. Main thread only (the library loads on it).
@@ -56,11 +57,24 @@ func channels() -> int:
 	return 3
 
 
-## Back to flat ground (only if this add-on's field is the one shown).
+## (1.99, `has_method("set_paving_borders")`) The border along the edges of stone path, concrete and refined concrete
+## (their hazard, coloured and frozen kinds with them) as real stones standing `height` tiles over the paving (up
+## to 0.12; 0: painted, as ever), in each kind's own style; they belong to the higher kind where two meet. The paving
+## itself and everything on it stay where they are. Works with a height field or without one. The height may change
+## every frame; going to or from 0 meshes the paved ground again. Main thread only.
+func set_paving_borders(height: float) -> void:
+	Visuals.set_paving_borders(height)
+	_host.set("_borders_owner", _api.id if Visuals.paving_borders > 0.0 else "")
+
+
+## Back to flat ground and painted borders (only if this add-on's field is the one shown).
 func clear() -> void:
 	if str(_host.get("_terrain_owner")) == _api.id:
 		GroundHeight.clear()
 		_host.set("_terrain_owner", "")
+	if str(_host.get("_borders_owner")) == _api.id:
+		Visuals.set_paving_borders(0.0)
+		_host.set("_borders_owner", "")
 	if _watched != 0:
 		if is_instance_id_valid(_watched):
 			var watched_obj: Object = instance_from_id(_watched)
@@ -69,6 +83,8 @@ func clear() -> void:
 					watched_obj.disconnect(&"entities_changed", _on_entities_changed)
 				if watched_obj.has_signal(&"cliff_changed") and watched_obj.is_connected(&"cliff_changed", mark_cliff_changed):
 					watched_obj.disconnect(&"cliff_changed", mark_cliff_changed)
+				if watched_obj.has_signal(&"world_reset") and watched_obj.is_connected(&"world_reset", _on_world_reset):
+					watched_obj.disconnect(&"world_reset", _on_world_reset)
 		_watched = 0
 	_changed.clear()
 	_cliff_changed.clear()
@@ -160,6 +176,16 @@ func _ensure_watched(w) -> void:
 		w.entities_changed.connect(_on_entities_changed)
 		if w.has_signal("cliff_changed"):
 			w.cliff_changed.connect(mark_cliff_changed)
+		if w.has_signal("world_reset"):
+			w.world_reset.connect(_on_world_reset)
+
+
+## The world was forgotten: every chunk read is gone (reported as changed, as one unloaded is), and a new one
+## at its place counts revisions from the start again.
+func _on_world_reset() -> void:
+	for c: Vector2i in _read_revs:
+		_changed[c] = true
+	_read_revs.clear()
 
 
 func _remember_rev(chunk: Vector2i, cv) -> void:

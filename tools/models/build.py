@@ -4,7 +4,8 @@ name where it is, a new one into client/assets/models/packs/placeholders/<name>.
     blender --background --factory-startup --python tools/models/build.py -- [names...] [--out=DIR]
 
 With no names it rebuilds every registered model, except those already replaced by a model
-converted from Wube's printable files (tools/models/wube.py); name one to rebuild it anyway. Then
+converted from Wube's printable files (tools/models/wube.py) or made by a later generator
+(tools/model_art/, nature/surface_rocks.py); name one to rebuild it anyway. Then
 run `python tools/models/check.py` and `godot --headless --path client --import`.
 """
 
@@ -28,24 +29,29 @@ import specs  # noqa: E402
 MODULES = ["belts", "chests", "machines", "power", "defence", "fluids", "electric", "oil", "vehicles",
            "circuits", "logistics", "rails", "railway", "crash_site", "fish", "military", "nuclear", "rocket",
            "space_platform", "vulcanus", "fulgora", "space_nature"]
-MODULES += ["gleba", "aquilo"]  # Space Age: Gleba and Aquilo (m-space2)
+MODULES += ["gleba", "gleba_creatures", "aquilo"]  # Space Age: Gleba and Aquilo (m-space2)
 MODULES += ["placeholders"]  # entities the client drew as boxes (placeholders.py)
 MODULES += ["mech_armor"]  # the character in Space Age's mech armour
+MODULES += ["gleba_pentapods_old"]  # what --pentapod-models=old draws
 
-# The glTF generator tag tools/models/wube.py writes into the models it converts.
-WUBE_GENERATOR = "factorio-3d tools/models/wube.py"
+# The glTF generator tags of what replaced a model built here: who wrote the file in its place.
+KEPT = {
+    "Zenith tools/models/wube.py": "converted from Wube's model",
+    "Zenith Foundry": "made by tools/model_art",
+    "Zenith / Surface Rocks": "made by tools/models/nature/surface_rocks.py",
+}
 
 
-def converted_from_wube(path):
-    """True if the .glb at path was made by tools/models/wube.py."""
+def replaced_by(path):
+    """Who made the .glb at path, when that is one of KEPT; else ""."""
     try:
         with open(path, "rb") as f:
             head = f.read(20)
             size = struct.unpack_from("<I", head, 12)[0]
             doc = json.loads(f.read(size))
     except (OSError, ValueError, struct.error):
-        return False
-    return doc.get("asset", {}).get("generator") == WUBE_GENERATOR
+        return ""
+    return KEPT.get(doc.get("asset", {}).get("generator"), "")
 
 
 def out_path(out_dir, name):
@@ -68,8 +74,9 @@ def main():
     if not names:
         names = []
         for name in sorted(kit.REGISTRY):
-            if converted_from_wube(out_path(out_dir, name)):
-                print("build: keep %-28s converted from Wube's model; name it to rebuild" % name)
+            maker = replaced_by(out_path(out_dir, name))
+            if maker:
+                print("build: keep %-28s %s; name it to rebuild" % (name, maker))
             else:
                 names.append(name)
     unknown = [n for n in names if n not in kit.REGISTRY]

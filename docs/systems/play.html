@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up and play</title>
+<meta name="zenith-doc" content="group=Start here; order=102; summary=Install it, start a game, the main keys, and fixes for common problems.">
+<style>
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+
+</style>
+</head>
+<body>
+<main>
+<h1>Set up and play</h1>
+<p class="lead"><span data-web>Unzip Zenith, start it,</span><template data-launcher>Install Zenith, start it,</template> and pick a save. It finds Factorio and connects by itself.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
+
+<div class="short"><h2>In short</h2><ul>
+<li><span data-web>Run <strong>Zenith.exe</strong>, choose</span><template data-launcher>Press the green <strong>Play</strong> button, choose</template> <strong>Single player</strong>, then <strong>New game</strong> or <strong>Load game</strong>.</li>
+<li>The keys are Factorio's own. <strong>Settings &gt; Interface &gt; Show mouse and keyboard control hints</strong> shows a list in the game.</li>
+<li>If it runs slowly, use <strong>Settings &gt; Graphics &gt; Recommended</strong>.</li>
+</ul></div>
+
+<h2>Start your first game</h2>
+<ol>
+<template data-launcher><li>On the launcher's <span data-go="play">Play</span> page, press <strong>Install</strong>. The download is about 1 GB.</li><li>Press the green <strong>Play</strong> button.</li></template>
+<li data-web>The easiest way is the launcher, <strong>Zenith-Launcher</strong> for Windows or Linux, from <strong>github.com/Zenith-3D-Team/Zenith/releases</strong>: unzip it, start it and press <strong>Install</strong>. Without it, download Zenith itself there and go on here. Linux has had less testing. The downloads marked <strong>unsupported</strong> (macOS and ARM) have not been tested at all.</li>
+<li data-web>Unzip it into a normal folder, such as Documents.</li>
+<li data-web>Run <strong>Zenith.exe</strong> (Windows) or <strong>Zenith.x86_64</strong> (Linux).</li>
+<li>Wait for the loading screen. The first start takes longest, because Zenith prepares its graphics. <strong>Skip</strong> starts sooner, but expect short stutters while you play.</li>
+<li>Choose <strong>Single player</strong>, then <strong>New game</strong> for a new map or <strong>Load game</strong> for one of your Factorio saves.</li>
+</ol>
+<template data-launcher><p>You can also go straight into a world: <strong>Continue</strong>, <strong>New world</strong> and <strong>Factorio saves</strong> are on the launcher's <span data-go="play">Play</span> page.</p></template>
+<p>Next time, <strong>Continue</strong> on the main menu loads the save you played last.</p>
+<p><kbd>Esc</kbd> opens the game menu. A game you play alone pauses while the menu is open.</p>
+<p data-web><strong>To update,</strong> unzip the new version and run it. Your settings and Zenith's saves are in your user folder, so they stay. Copy over what you added to the old Zenith folder yourself: add-ons, model packs or NVIDIA's file.</p>
+<template data-launcher><p><strong>To update,</strong> press <strong>Update</strong> on the launcher's Play page. Your settings and worlds stay. See <a href="../../launcher/docs/USER-GUIDE.md#updates-and-going-back">The launcher</a>.</p></template>
+
+<h3>Play a Factorio save you have</h3>
+<p>In Zenith, choose <strong>Single player</strong>, then <strong>Load game</strong>. Pick your save and press <strong>Load</strong>. Zenith plays your save itself, and asks before it first writes into it. <a href="frontend.html#is-my-save-safe">More about that</a></p>
+<template data-launcher><p>The launcher's <span data-go="worlds">Worlds</span> page lists your Factorio saves with Zenith's worlds. Choose one and press <strong>Play</strong>.</p></template>
+
+<h2>The keys you need</h2>
+<p>If you changed a key in Factorio, Zenith uses your key too. You can also change keys in <strong>Settings &gt; Controls</strong>.</p>
+<div class="tablewrap"><table>
+<tr><th>Key</th><th>What it does</th></tr>
+<tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></td><td>Move</td></tr>
+<tr><td>Left click</td><td>Build, or open a machine</td></tr>
+<tr><td>Right click (hold)</td><td>Mine</td></tr>
+<tr><td><kbd>E</kbd></td><td>Inventory and crafting</td></tr>
+<tr><td><kbd>R</kbd></td><td>Rotate</td></tr>
+<tr><td><kbd>Q</kbd></td><td>Copy the building under the mouse, or empty your hand</td></tr>
+<tr><td><kbd>F</kbd></td><td>Pick up items</td></tr>
+<tr><td><kbd>Space</kbd></td><td>Shoot</td></tr>
+<tr><td><kbd>Enter</kbd></td><td>Get in or out of a vehicle</td></tr>
+<tr><td><kbd>T</kbd></td><td>Research</td></tr>
+<tr><td><kbd>M</kbd> or <kbd>Tab</kbd></td><td>Map</td></tr>
+<tr><td><kbd>Alt</kbd></td><td>Show recipes and other details on buildings</td></tr>
+</table></div>
+
+<h3>Camera</h3>
+<div class="tablewrap"><table>
+<tr><th>Key</th><th>What it does</th></tr>
+<tr><td>Mouse wheel</td><td>Zoom. Keep scrolling out to open the map</td></tr>
+<tr><td>Middle mouse (drag)</td><td>Turn and tilt</td></tr>
+<tr><td><kbd>,</kbd> and <kbd>.</kbd></td><td>Turn by 90 degrees</td></tr>
+<tr><td><kbd>F5</kbd></td><td>First person</td></tr>
+<tr><td><kbd>F6</kbd></td><td>Factorio's own flat view (orthographic), on or off</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>F9</kbd></td><td>Show the same game in Factorio's own window, and back. The first time this starts Factorio, which may ask to get the same mods.</td></tr>
+</table></div>
+<p>More about the views: <a href="camera.html">Camera and views</a>.</p>
+
+<h2 id="trouble">If something goes wrong</h2>
+<div class="tablewrap"><table>
+<tr><th>What you see</th><th>What to try</th></tr>
+<tr><td>Zenith can't find Factorio</td><td>Set its folder in <strong>Settings &gt; Factorio install</strong>, then restart Zenith.</td></tr>
+<tr><td>Flat ground, missing icons or no sound</td><td>Check the folder in <strong>Settings &gt; Factorio install</strong>, then restart Zenith. Pictures and sounds come from your copy of Factorio.</td></tr>
+<tr><td>Slow or stuttering</td><td>Use <strong>Settings &gt; Graphics &gt; Recommended</strong>, then lower <strong>View distance</strong> and <strong>Distant horizon</strong>. See <a href="rendering.html">Frame rate and smoothness</a>.</td></tr>
+<tr><td>"Can't open UDP port"</td><td>Another Zenith is still open. Close it.</td></tr>
+<tr><td>The game won't start</td><td>Read the message on screen, and close any other copy of Zenith. It needs Factorio 2.1: an older one can't load Zenith's mod. If a mod is missing, load the save once in Factorio to download it.</td></tr>
+<tr><td>Black screen or crash at the start (Windows)</td><td>Make a shortcut to Zenith.exe and add <code>--rendering-driver vulkan</code> to the end of its <strong>Target</strong>. <template data-launcher>The launcher's <span data-go="versions">Versions</span> page opens the folder with Zenith.exe.</template> If that helps, open <strong>Settings &gt; Graphics</strong>. <span>In <strong>System &amp; cache</strong> press <strong>More</strong>, set <strong>Renderer</strong> to <strong>Vulkan</strong> and restart.</span></td></tr>
+<tr><td>The game crashes or closes by itself</td><td>Start it again. <strong>Continue</strong> loads the world you played last. If an autosave is newer than your save, it asks which to go on from. The autosaves are in <strong>Load game</strong>. If it happens again, an add-on or a model pack may be the cause.<span data-web> Switch the add-ons off in <strong>Add-ons</strong> to find out.</span><template data-launcher> <strong>Safe start</strong> on the launcher's <span data-go="report">Report a bug</span> page starts Zenith without them.</template></td></tr>
+<tr><td>Belts look wrong</td><td>Close Zenith and start <strong>Zenith (belt v1)</strong>, the launch file beside the program.<template data-launcher> <strong>Open folder</strong> on the launcher's <span data-go="versions">Versions</span> page takes you there.</template> See <a href="belt-v2.html">Belts</a>.</td></tr>
+</table></div>
+<p data-web>Still stuck? Choose <strong>Report a bug</strong> on the main menu. It packs your newest log files into a zip, then opens the bug report page and the zip's folder. Drag the zip into the report. You need a GitHub account. Passwords, your user name and folders, your computer's name and public internet addresses are taken out of the copies; players' names stay.</p>
+<template data-launcher><p>Still stuck? <a href="problems.html">What you see, and what to do</a> has the problems of every page. Or use the launcher's <span data-go="report">Report a bug</span> page. It takes passwords, your user name and folders, your computer's name and public internet addresses out of the copies of the logs; players' names stay.</p></template>
+
+<h2>Optional: play beside your own Factorio window (hybrid)</h2>
+<p>Normally Zenith runs Factorio for you, out of sight. In hybrid play you use your own open Factorio, and Zenith shows the same character and world beside it. <span>In hybrid play your changes are in your real game at once. In normal play they reach your save when you save.</span></p>
+<ol>
+<li>Copy the <code>factorio-3d-bridge</code> folder from the <strong>mod</strong> folder of the Zenith download into Factorio's mods folder. On Windows that is <code>%APPDATA%\Factorio\mods</code>, on Linux <code>~/.factorio/mods</code>. Copy it again each time you update Zenith.</li>
+<li>Add <code>--enable-lua-udp 34200</code> to Factorio's launch options. In Steam: Properties, then Launch Options.</li>
+<li>Start Factorio and load a save.</li>
+<li>In Zenith, choose <strong>Single player</strong>, <strong>Single-player (hybrid)</strong>, then <strong>Connect</strong>.</li>
+</ol>
+
+<h2>Optional: DLSS on NVIDIA RTX cards</h2>
+<p>DLSS can raise the frame rate. It needs three files from NVIDIA that don't come with Zenith, so you add them yourself.</p>
+<p><strong>With the launcher:</strong> in its <strong>Settings</strong>, press <strong>Get DLSS</strong> and let your browser download NVIDIA's zip (276 MB). Then press <strong>Find</strong> and choose it, and then <strong>Turn on DLSS</strong>.</p>
+<p><strong>By hand:</strong></p>
+<ol>
+<li>Download <strong>streamline-sdk-v2.14.16.zip</strong> (276 MB) from <a href="https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16">NVIDIA's Streamline page</a>, under <strong>Assets</strong>.</li>
+<li>From the folder <code>bin\x64</code> in that zip, copy <code>sl.common.dll</code>, <code>sl.dlss.dll</code> and <code>nvngx_dlss.dll</code> into the <code>vendor\nvidia</code> folder beside Zenith.exe. If the launcher installed Zenith, <strong>Open folder</strong> on its <strong>Versions</strong> page opens the folder with Zenith.exe.</li>
+<li>Start Zenith and choose <strong>Settings &gt; Graphics &gt; Upscaling &gt; NVIDIA DLSS</strong>. <strong>Renderer</strong> must be <strong>Direct3D 12</strong>, which is the default.</li>
+</ol>
+<p>Zenith and the launcher ask before they turn DLSS on, because NVIDIA's driver then runs its own updater, which may connect to NVIDIA. <strong>Withdraw</strong>, under Upscaling, undoes your answer, and so does <strong>Turn off DLSS</strong> in the launcher. The first time DLSS starts, the picture can stand still for up to a minute.</p>
+<p>If you added <code>nvngx_dlss.dll</code> for Zenith 0.3.3, add the other two files as well. If the entry stays grey, hold the mouse over it: it names the file that is missing or doesn't fit.</p>
+
+<p class="next"><strong>Read next:</strong> <a href="camera.html">Camera and views</a> · <a href="settings.html">Settings</a> · <a href="multiplayer.html">Playing with others</a></p>
+</main>
+<script>
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
+</body>
+</html>

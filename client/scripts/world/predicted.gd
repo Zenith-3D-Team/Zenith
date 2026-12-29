@@ -72,12 +72,6 @@ var refused := 0
 ## predicts nothing past what is left (player_input.gd items_left), as Factorio places nothing then.
 ## `--build-spend=off`: as before.
 static var spend_fix := Switches.on("--build-spend")
-## Whether a build spends is judged by the bridge's own reach (building.lua: the build distance plus
-## 1.5 tiles to the building's middle), not the cursor's (to the footprint's edge): a small building
-## up to a tile past the cursor's reach has a red preview and the bridge still builds it, so a drag
-## begun there sent one or two more than the hand held, shown and taken away again (seen in a
-## window with 6 belts: 7 drawn). `--build-spend-reach=cursor`: the cursor's reach, as before.
-static var spend_bridge_reach := not (Switches.has("--build-spend-reach=cursor"))
 
 class Spend:
 	var item := ""
@@ -267,8 +261,9 @@ func count() -> int:
 
 ## Draws `proto` at `pos` (its footprint's centre, as sent to the mod), turned `dir`. False when it
 ## isn't predicted (a type the mod shapes, or something already drawn or predicted there).
+## `flipped`: put down flipped (H / V), drawn mirrored where Factorio has mirrored pictures (mirrored_models.gd).
 ## `look_turned`: one Factorio can't turn, built turned for the look (K21, visual_turns.gd), drawn so.
-func build(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, look_turned := false) -> bool:
+func build(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, look_turned := false, flipped := false) -> bool:
 	if proto == null or proto.type in NOT_PREDICTED:
 		return false
 	# Factorio puts a crafting machine down facing north while it has no recipe (2.1.24: an
@@ -278,7 +273,7 @@ func build(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, look_turned := fa
 		dir = 0
 	# A model not made yet would be a grey box where the building is about to appear: nothing is
 	# better (the first of a kind only; asking starts it loading).
-	if not ModelLibrary.entity_ready(proto.name, proto.type, {}, dir):
+	if not ModelLibrary.entity_ready(proto.name, proto.type, {"mi": 1} if flipped else {}, dir):
 		return false
 	var rect := WorldMirror.selection_rect(proto, pos, dir).grow(-0.05)
 	for p in _pending:
@@ -287,13 +282,13 @@ func build(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, look_turned := fa
 				# Built again over itself (the belt where a drag turns): the mod turns it.
 				p.dir = dir
 				p.node.queue_free()
-				p.node = _make_node(proto, pos, dir)
+				p.node = _make_node(proto, pos, dir, flipped)
 				add_child(p.node)
 				return true
 			return false
 	if _taken(rect):
 		return false  # a belt turned or replaced in place: the world's own update shows that
-	var node := _make_node(proto, pos, dir)
+	var node := _make_node(proto, pos, dir, flipped)
 	if node == null:
 		return false
 	var p := Pending.new()
@@ -330,19 +325,20 @@ func _taken(rect: Rect2) -> bool:
 	return false
 
 
-func _make_node(proto: ProtoDB.EntityProto, pos: Vector2, dir: int) -> Node3D:
+func _make_node(proto: ProtoDB.EntityProto, pos: Vector2, dir: int, flipped := false) -> Node3D:
+	var extra := {"mi": 1} if flipped else {}
 	var root := Node3D.new()
 	var lift := Visuals.flight_lift(proto.type)
 	var at := Vector3(pos.x, lift, pos.y)
-	if ModelLibrary.entity_ready(proto.name, proto.type, {}, dir):
-		var mesh := ModelLibrary.mesh_for_entity(proto.name, proto.type, {}, dir)
+	if ModelLibrary.entity_ready(proto.name, proto.type, extra, dir):
+		var mesh := ModelLibrary.mesh_for_entity(proto.name, proto.type, extra, dir)
 		if mesh != null:
-			root.transform = ModelLibrary.placed(proto.name, proto.type, dir, {}, at)
+			root.transform = ModelLibrary.placed(proto.name, proto.type, dir, extra, at)
 			var mi := MeshInstance3D.new()
 			mi.mesh = mesh
 			root.add_child(mi)
 			# Moving parts at rest: their meshes are in model space.
-			for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity(proto.name, proto.type, {}, dir):
+			for part: ModelLibrary.AnimPart in ModelLibrary.parts_for_entity(proto.name, proto.type, extra, dir):
 				var part_mi := MeshInstance3D.new()
 				part_mi.mesh = part.mesh
 				if part.kind == "turret_head" and Turrets.head_front(part) == Vector3.LEFT:

@@ -13,9 +13,15 @@ job builds the .so (0.3.0: GCC 13 stopped on `std::cosf`). This catches the know
 - `long` as a type (32 bits on Windows, 64 on Linux): use int32_t / int64_t.
 - `%ld` / `%lu` / `%I64d` in format strings (the same LLP64 / LP64 split).
 - exceptions (`try`, `throw`, `catch`): godot-cpp builds with -fno-exceptions on GCC, which rejects them.
+- `__DATE__` / `__TIME__`: the cross builds' Clang refuses them (-Wdate-time); zenith_source_mark tells builds apart.
 - a standard name without its header in the file (or a header of ours it includes): MSVC's headers pull in
   each other far more than libstdc++'s (<vector> alone gives no std::sort there).
 - `#include "..."` whose case differs from the file on disk, or with a backslash (Linux is case-sensitive).
+
+And one that every compiler takes: a Dictionary that is there already given a new value that isn't a named Dictionary
+(`a = Dictionary()`, `a = made()`, `a = variant`), or a std::sort of Dictionaries or structs
+with one. godot-cpp 4.5's move assignment
+leaks the old one (belt_sim/src/dict_set.h: use set_dict(a, ...), sort Variants).
 
 Exit code 0 when clean, 1 with one line per finding (file:line: what).
 """
@@ -48,6 +54,7 @@ MSVC_HEADERS = re.compile(r"#\s*include\s*<(intrin\.h|windows\.h|winsock2?\.h|ws
 LONG_TYPE = re.compile(r"\blong\b")
 LONG_FORMAT = re.compile(r"%[-+ #0-9.*]*(l[diuxXo]|I64[diuxX]|I32[diuxX])")
 EXCEPTIONS = re.compile(r"\b(try\s*\{|throw\b|catch\s*\()")
+BUILD_TIME = re.compile(r"\b(__DATE__|__TIME__|__TIMESTAMP__)\b")
 
 # std::name -> the headers any of which declares it.
 _HEADERS: dict[str, tuple[str, ...]] = {}
@@ -130,6 +137,85 @@ for _n in ("sqrtf cosf sinf tanf acosf asinf atanf atan2f floorf ceilf roundf tr
 STD_NAME = re.compile(r"\bstd::(\w+)")
 C_NAME = re.compile(r"(?<![\w:.>])(" + "|".join(sorted(_C_NAMES, key=len, reverse=True)) + r")\b")
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.M)
+
+
+# (dict_set.h) `Type name` in code: a variable, a member or a parameter; and `Dictionary a[2], b, c;`.
+DECL = re.compile(r"(?<![\w.>:])([A-Za-z_][\w:]*(?:<[^;(){}\n]*>)?)[ \t]*([&*]*[ \t]+[&*]*)(\w+)[ \t]*(\[\w+\])?[ \t]*(?=[=;,){:(])")
+DECL_LIST = re.compile(r"\bDictionary[ \t]+([\w\[\]]+(?:[ \t]*,[ \t]*[\w\[\]]+)+)[ \t]*;")
+STRUCT = re.compile(r"\b(?:struct|class)\s+\w+[^;(){}]*\{")
+NOT_A_TYPE = {"return", "else", "delete", "new", "case", "goto", "const", "typedef", "using"}
+DICT_SET = re.compile(r"\b(\w+)(\[\w+\])?[ \t]*=(?!=)")
+DICT_SORT = re.compile(r"\bstd::(?:stable_|partial_)?sort\(\s*(\w+)\.begin\(\)")
+
+
+def _types(code: str) -> dict[str, list[tuple[int, str, bool]]]:
+    """name -> [(where it is declared, its type, then "*" for a pointer, "[]" for an array,
+    whether it is a member: `Type name;` in a struct), ...] in order."""
+    out: dict[str, list[tuple[int, str, bool]]] = {}
+    structs = []
+    for m in STRUCT.finditer(code):
+        depth, end = 1, m.end()
+        while depth and end < len(code):
+            depth += {"{": 1, "}": -1}.get(code[end], 0)
+            end += 1
+        structs.append((m.start(), end))
+
+    def in_struct(at: int) -> bool:
+        return any(a < at < b for a, b in structs)
+
+    for m in DECL.finditer(code):
+        if m.group(1) not in NOT_A_TYPE:
+            kind = m.group(1) + ("*" if "*" in m.group(2) else "") + ("[]" if m.group(4) else "")
+            out.setdefault(m.group(3), []).append((m.start(), kind, code[m.end():m.end() + 1] == ";" and in_struct(m.start())))
+    for m in DECL_LIST.finditer(code):
+        for name, many in re.findall(r"(\w+)(\[\w+\])?(?:,|$)", re.sub(r"\s", "", m.group(1))):
+            out.setdefault(name, []).append((m.start(), "Dictionary[]" if many else "Dictionary", in_struct(m.start())))
+    for found in out.values():
+        found.sort()
+    return out
+
+
+def _holds_dictionary(element: str, code: str) -> bool:
+    """Whether the vector type `element` is one of Dictionaries, or of structs of `code` with one as a member."""
+    if re.search(r"\bDictionary\b", element):
+        return True
+    for name in set(re.findall(r"\w+", element)) - {"std", "vector", "pair"}:
+        for m in re.finditer(r"\bstruct\s+%s\b[^;(){}]*\{([^{}]*)\}" % re.escape(name), code):
+            if re.search(r"\bDictionary\s+\w+", m.group(1)):
+                return True
+    return False
+
+
+def dictionary_moves(code: str, headers: str) -> list[tuple[int, str]]:
+    """(line, name) of each Dictionary written over by a move assignment. A name's type is that of its nearest
+    declaration before the line; a member's (`a.name`, or a name that has none) only where all declarations agree."""
+    here, there = _types(code), _types(headers)
+
+    def type_of(name: str, at: int) -> str:
+        before = [t for pos, t, _ in here.get(name, ()) if pos < at]
+        if before and code[at - 1:at] != "." and code[at - 2:at] != "->":
+            return before[-1]
+        kinds = {t for _, t, member in here.get(name, []) + there.get(name, []) if member}
+        return kinds.pop() if len(kinds) == 1 else ""
+
+    out = []
+    for m in DICT_SET.finditer(code):
+        name = m.group(1)
+        if type_of(name, m.start()) != ("Dictionary[]" if m.group(2) else "Dictionary"):
+            continue
+        before = code[code.rfind("\n", 0, m.start()) + 1:m.start()]
+        if re.search(r"[\w>&*,][ \t]+[&*]*$", before) and not re.search(r"\belse[ \t]+$", before):
+            continue  # a declaration: `Dictionary a = ...`
+        end = code.find(";", m.end())
+        value = code[m.end():end].strip()
+        named = re.fullmatch(r"(?:\w+(?:\.|->))*(\w+)", value)
+        if named and (named.group(1) == "second" or type_of(named.group(1), end - len(named.group(1))) == "Dictionary"):
+            continue  # a named one is copied (a map's `it->second`: what it holds can't be told here)
+        out.append((code.count("\n", 0, m.start()) + 1, name))
+    for m in DICT_SORT.finditer(code):
+        if _holds_dictionary(type_of(m.group(1), m.start()), code + headers):
+            out.append((code.count("\n", 0, m.start()) + 1, m.group(1)))
+    return sorted(out)
 
 
 def strip_code(text: str) -> tuple[str, str]:
@@ -286,6 +372,9 @@ def check_file(path: pathlib.Path, text: str | None = None) -> list[str]:
                 continue  # long long, long double
             hit(no, "`long` is 32 bits on Windows and 64 on Linux: use int32_t / int64_t")
             break
+        m = BUILD_TIME.search(line)
+        if m:
+            hit(no, f"`{m.group(1)}`: the cross builds refuse it (-Wdate-time): use zenith_source_mark")
         m = EXCEPTIONS.search(line)
         if m:
             hit(no, f"`{m.group(1).split()[0].rstrip('{(')}`: godot-cpp builds with -fno-exceptions on GCC/Clang")
@@ -296,6 +385,13 @@ def check_file(path: pathlib.Path, text: str | None = None) -> list[str]:
                     break
                 hit(no, f"format `{fm.group(0)}` differs between Windows and Linux: use PRId64 or a cast "
                         "to long long with %lld")
+
+    if "Dictionary" in code:
+        headers = "\n".join(strip_code((path.parent / name).read_text(encoding="utf-8", errors="replace"))[0]
+                            for kind, name, _ in _includes(path, text) if kind == '"' and (path.parent / name).is_file())
+        for no, name in dictionary_moves(code, headers):
+            hit(no, f"the Dictionary `{name}` is moved into: godot-cpp leaks the old one (dict_set.h: set_dict, or "
+                    "sort Variants)")
 
     # Includes: case on disk, backslashes.
     for kind, name, no in _includes(path, text):

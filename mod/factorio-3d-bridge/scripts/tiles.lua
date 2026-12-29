@@ -17,14 +17,15 @@ local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
 local world = require("scripts.world")
 local map = require("scripts.map")
+local teams = require("scripts.map_teams")
 local tracker = require("scripts.tracker")
 local history = require("scripts.history")
 local perf = require("scripts.perf")
+local build_refusal = require("scripts.build_refusal")
 
 local M = {}
 
 M.MAX_BRUSH = 32 -- the client clamps too; a bigger brush only costs more script time
-local REACH_SLACK = 1.5
 
 local function placement(item_name)
   local item = prototypes.item[item_name]
@@ -99,8 +100,7 @@ local function in_reach(c, p)
   if storage.f3d.act_si then
     return false -- from the remote view on another surface only ghosts go down
   end
-  local dx, dy = p.x + 0.5 - c.position.x, p.y + 0.5 - c.position.y
-  return math.sqrt(dx * dx + dy * dy) <= c.build_distance + REACH_SLACK
+  return puppet.in_build_reach(c, { x = p.x + 0.5, y = p.y + 0.5 }, 1, 1)
 end
 
 -- An entity in the way of the new tile (an entity that collides with it), so the tile isn't laid.
@@ -139,15 +139,13 @@ local function ghost_tile(surface, force, name, p)
   return ok
 end
 
--- Takes the force's tile ghosts (of `name` only, when given) off a tile, telling the client.
+-- Takes the force's tile ghosts (of `name` only, when given) off a tile, telling every client.
 local function remove_ghosts(surface, force, p, name)
   for _, g in pairs(surface.get_tile(p.x, p.y).get_tile_ghosts(force)) do
     if g.valid and (name == nil or g.ghost_name == name) then
-      local removal = tracker.removal_message(g)
+      local gone = tracker.leaving({ g })
       g.destroy()
-      if removal then
-        transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
-      end
+      gone()
     end
   end
 end
@@ -282,15 +280,18 @@ function M.place(cmd)
   local tiles, ghosts, refunds = {}, {}, {}
   local olds = {} -- the tile each of `ghosts` and `tiles` goes over, for undo
   local skipped_reach = false
+  local laid, why = false, nil -- some of the brush has the tile (or its ghost) already; the first place refused
   for _, p in pairs(M.brush(x / 256, y / 256, n)) do
     local old = surface.get_tile(p.x, p.y)
-    local old_proto = old.valid and old.prototype
+    local old_proto = old.valid and not teams.unknown_at(surface, p) and old.prototype
     if old_proto and old_proto.name ~= tile.name and allowed_on(result, old_proto)
         and not blocked(surface, tile, p) then
       if ghost then
         if not old.has_tile_ghost(c.force) then
           ghosts[#ghosts + 1] = p
           olds[p] = old_proto.name
+        else
+          laid = true
         end
       elseif not in_reach(c, p) then
         skipped_reach = true
@@ -307,6 +308,10 @@ function M.place(cmd)
           end
         end
       end
+    elseif old_proto and old_proto.name == tile.name then
+      laid = true
+    elseif old_proto and not why then
+      why = { p = p, tile = old_proto, blocked = allowed_on(result, old_proto) }
     end
   end
   local undo = {}
@@ -327,13 +332,22 @@ function M.place(cmd)
     end
   end
   remember("tiles", c, undo, cmd.st)
-  if #tiles > 0 then
+  if #tiles > 0 or #ghosts > 0 then
     return
-  elseif not ghost and #ghosts == 0 then
-    if have == 0 then
-      puppet.refuse_any("You have no " .. item_name)
-    elseif skipped_reach then
-      puppet.refuse("Out of reach")
+  elseif not ghost and have == 0 then
+    puppet.refuse_any("You have no " .. item_name)
+  elseif skipped_reach then
+    puppet.refuse("Out of reach")
+  elseif why and not laid then
+    -- Nothing of the brush could go down: Factorio's reason, once a drag (the brush asks again while it is held).
+    local s = storage.f3d
+    if cmd.st == nil or s.tile_refused ~= cmd.st then
+      s.tile_refused = cmd.st
+      if why.blocked then
+        puppet.refuse(build_refusal.tile_blocked(surface, tile, why.p, c.force))
+      else
+        puppet.refuse(build_refusal.tile_on(surface, why.tile, why.p, c.force))
+      end
     end
   end
 end
@@ -356,12 +370,10 @@ function M.mine(cmd)
   for _, p in pairs(M.brush(x / 256, y / 256, n)) do
     local tile = surface.get_tile(p.x, p.y)
     for _, g in pairs(tile.get_tile_ghosts(c.force)) do
-      local removal = tracker.removal_message(g)
+      local gone = tracker.leaving({ g })
       local ok_name, ghost_name = pcall(function() return g.ghost_name end)
       g.destroy()
-      if removal then
-        transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
-      end
+      gone()
       if ok_name and ghost_name then
         undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, ghost = ghost_name, nm = ghost_name }
       end
@@ -369,15 +381,18 @@ function M.mine(cmd)
     local mp = tile.valid and tile.prototype.mineable_properties
     if mp and mp.minable and in_reach(c, p) then
       local was = tile.name
+      local calls = world.tile_calls
       local ok, mined = pcall(c.mine_tile, tile)
       if ok and mined then
-        changed[#changed + 1] = p
+        if world.tile_calls == calls then -- (else on_player_mined_tile told every client)
+          changed[#changed + 1] = { x = p.x, y = p.y, old = was }
+        end
         undo[#undo + 1] = { x = p.x, y = p.y, s = surface.index, old = was, under = surface.get_tile(p.x, p.y).name, nm = was }
       end
     end
   end
   if #changed > 0 then
-    world.tiles_changed(surface, changed)
+    world.everyone(world.tiles_changed, surface, changed)
   end
   remember("tile removal", c, undo, cmd.st)
 end

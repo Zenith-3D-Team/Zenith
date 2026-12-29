@@ -8,7 +8,8 @@
 # 5) /f3d-perf event_gate off restores original polling;
 # 6) shots peaceful backoff (60t flying/ground), shots.wake() & combat.on_damaged snap back to 2t, off restores 6t/15t;
 # 7) pollution numeric chunk keys (incl. negative coords), flat sw.list, 240t sweep & reuse, off restores 60t;
-# 8) planets seg 120t idle / 2t busy, pg/sp empty cache & on_tower_planted_seed clear, off restores 2t.
+# 8) planets seg 120t idle / 2t busy, pg/sp empty cache & on_tower_planted_seed clear, off restores 2t;
+# 9) event_gate_exact: what no event announces is told at the gate-off cadence, unchanged lists are not sent.
 
 
 def test_event_gated_polling():
@@ -45,6 +46,13 @@ def test_event_gated_polling():
     tick(60)  # ticks 41..100: crosses two 30t phases (67, 97) and zero 120t phase (37)
     check(len(of_type(take(), "tr")) == 0,
           "event_gate trains: stationary train backs off from 30t to 120t")
+    loco.set_driver(eg_puppet)
+    tick(35)
+    check(len(of_type(take(), "tr")) >= 1, "event_gate trains: no backoff while the player is in a train")
+    loco.set_driver(None)
+    send({"t": "hello", "v": 1, "sid": "eg1", "w": 1})  # (a client silent for 600 ticks is gone, and the rounds below with it)
+    tick(130)
+    take()
 
     v0 = int(g.storage.f3d.trains_ver or 0)
     F["raise"]("on_train_changed_state", lua.table_from({"train": train}))
@@ -54,6 +62,19 @@ def test_event_gated_polling():
     tr_wake = of_type(take(), "tr")
     check(len(tr_wake) >= 1 and g.storage.f3d.trains_dirty is None,
           f"event_gate trains: wakes immediately to 30t cadence on event and clears trains_dirty: {tr_wake}")
+
+    # Leaving a stop near the focus goes out on the next tick, far away it waits its turn (the wagon doors go by it).
+    wait_station = int(g.defines.train_state.wait_station)
+    F["raise"]("on_train_changed_state", lua.table_from({"train": train, "old_state": wait_station}))
+    tick(1)
+    check(len(of_type(take(), "tr")) == 1, "a train leaving a stop near the focus is sent at once")
+    send({"t": "focus", "x": fixed(500.5), "y": fixed(500.5), "r": 48})
+    tick(2)
+    F["raise"]("on_train_changed_state", lua.table_from({"train": train, "old_state": wait_station}))
+    check(g.storage.f3d.trains_now is None, "one far from the focus isn't hurried")
+    send({"t": "focus", "x": fixed(10.5), "y": fixed(10.5), "r": 48})
+    tick(35)
+    take()
 
     # --- 2. inventory: fast-path skips slot_list/planner_icons/filter_list, catches headless + 120t sweep ---
     lua.execute("""
@@ -67,6 +88,8 @@ def test_event_gated_polling():
     """)
     try:
         tick(20)
+        while int(g.game.tick) - int(g.storage.f3d.inv_filter_tick) > 20:  # (the filters' own round of 120 ticks, not in between)
+            tick(1)
         take()
         sl0 = int(g.eg_slot_list_calls)
         fs0 = int(eg_inv.counts.fast_skips)
@@ -376,6 +399,8 @@ def test_event_gate_expansion():
         end
         """)
         try:
+            # (The list made anew, /f3d-perf pol_spread off; the sweep by the far view's list: 99_pollution_spread.py.)
+            F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "pol_spread off"}))
             eg_pol.reset()
             F.pollution = lua.table_from({"-1,-2": 180.0})
             tick(2)
@@ -424,6 +449,7 @@ def test_event_gate_expansion():
                   f"event_gate off pollution: restores 60t sweep interval: {pols_off}")
             F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate default"}))
         finally:
+            F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "pol_spread default"}))
             F.pollution = lua.eval("{}")
             lua.execute("game.surfaces[1].get_chunks = eg_pol_saved_chunks; F.charted = eg_pol_saved_charted; eg_pol_saved_chunks = nil; eg_pol_saved_charted = nil")
 
@@ -474,6 +500,7 @@ def test_event_gate_expansion():
             F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate default"}))
 
             # pg / sp empty cache skips repeat searches within 300t and clears pg on on_tower_planted_seed
+            F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "life_sp on"}))  # (spawners: off without it)
             eg_planets.territories_soon()
             while int(g.game.tick) % 60 != 0:
                 tick(1)
@@ -490,6 +517,7 @@ def test_event_gate_expansion():
             finally:
                 plant.destroy()
         finally:
+            F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "life_sp default"}))
             F.surface.segmented = lua.table_from([])
             lua.execute("F.surface.get_segmented_units = eg_orig_get_seg; eg_orig_get_seg = nil")
     finally:
@@ -499,3 +527,72 @@ def test_event_gate_expansion():
 
 
 test_event_gate_expansion()
+
+
+def test_event_gate_exact():
+    fresh_world()
+    send({"t": "hello", "v": 1, "sid": "eg3", "w": 1})
+    tick(10)
+    take()
+
+    eg_perf = g.package.loaded["scripts.perf"]
+    eg_inv = g.package.loaded["scripts.inventory"]
+    eg_puppet = g.storage.f3d.puppet
+    px, py = float(eg_puppet.position.x), float(eg_puppet.position.y)
+    send({"t": "focus", "x": fixed(px), "y": fixed(py), "r": 48})
+
+    check(bool(eg_perf.on("event_gate_exact")) is False, "event_gate_exact: off by default")
+    F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate_exact on"}))
+    try:
+        F.network = F.make_network(9, lua.table_from([5, 5, 2, 2]), lua.table_from([]))
+        loco = spawn("locomotive", 10.5, 10.5, force="player")
+        F["raise"]("script_raised_built", lua.table_from({"entity": loco}))
+        tick(300)
+        send({"t": "hello", "v": 1, "sid": "eg3", "w": 1})
+        send({"t": "focus", "x": fixed(px), "y": fixed(py), "r": 48})
+        tick(200)
+        take()
+
+        # An item put on the ground with no event: told at the next 30t look, then not sent again.
+        item = spawn("item-on-ground", px + 3.5, py + 0.5, stack={"name": "iron-plate", "count": 1})
+        tick(31)
+        gi = of_type(take(), "gi")
+        check(len(gi) == 1 and fixed(px + 3.5) in gi[0]["l"],
+              f"event_gate_exact gi: an item with no event is told within 30 ticks: {gi}")
+        tick(90)
+        check(not of_type(take(), "gi"), "event_gate_exact gi: an unchanged list is not sent again")
+        item.destroy()
+        tick(31)
+        gi = of_type(take(), "gi")
+        check(len(gi) == 1 and fixed(px + 3.5) not in gi[0]["l"],
+              f"event_gate_exact gi: an item gone with no event is told within 30 ticks: {gi}")
+
+        # Robot counts: read every 60t, sent when they change.
+        tick(61)
+        take()
+        F.network = F.make_network(9, lua.table_from([4, 5, 2, 2]), lua.table_from([]))
+        tick(61)
+        ln = of_type(take(), "ln")
+        check(len(ln) >= 1 and ln[0]["log"] == [4, 5],
+              f"event_gate_exact ln: a robot leaving is told within 60 ticks: {ln}")
+
+        # Inventory: no fast skip.
+        fs = int(eg_inv.counts.fast_skips)
+        full = int(eg_inv.counts.full_scans)
+        tick(50)
+        check(int(eg_inv.counts.fast_skips) == fs and int(eg_inv.counts.full_scans) >= full + 5,
+              "event_gate_exact inv: the slots are read every 10 ticks")
+
+        # A stationary train that starts with no event: told within 30 ticks.
+        take()
+        F.train_data[loco.train].speed = 0.5
+        tick(31)
+        tr = of_type(take(), "tr")
+        check(len(tr) >= 1 and any(r[3] == 500 for m in tr for r in m["l"]),
+              f"event_gate_exact tr: a train driven with no event is told within 30 ticks: {tr}")
+    finally:
+        F.network = None
+        F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate_exact default"}))
+
+
+test_event_gate_exact()

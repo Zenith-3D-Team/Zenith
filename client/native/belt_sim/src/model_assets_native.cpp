@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "model_assets_native.h"
 
+#include "model_check_native.h"
+
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -36,6 +38,8 @@ constexpr int SKIN_MAX_FRAMES = 4096;
 constexpr int SKIN_OLD_MAX_FRAMES = 512;
 constexpr double SKIN_SNAP = 0.866;
 constexpr double SKIN_STILL = 0.0005;
+constexpr int64_t SKIN_MAX_BYTES = 268435456; // of the bones' picture: 1365 bones at the most frames
+constexpr float LOD_MAX_CELLS = 64.0f; // of a belt piece's grid, along each side: 16 tiles
 
 constexpr float CAP_MAX_SIZE = 0.25f;
 constexpr int CAP_MAX_CORNERS = 12;
@@ -1034,8 +1038,8 @@ LodGrid make_lod_grid(const LodContext &ctx, const String &kind, bool mid) {
 			return make_rect_grid({ x0, x0 + 0.13f, x1 - 0.13f, x1 },
 					{ z0, -0.3f, -0.1f, 0.1f, 0.32f, 0.43f, z1 }, true);
 		}
-		const int n = std::max(2, static_cast<int>(std::round((x1 - x0) / 0.25f)));
-		const int m = std::max(2, static_cast<int>(std::round((z1 - z0) / 0.25f)));
+		const int n = std::max(2, static_cast<int>(std::min(std::round((x1 - x0) / 0.25f), LOD_MAX_CELLS)));
+		const int m = std::max(2, static_cast<int>(std::min(std::round((z1 - z0) / 0.25f), LOD_MAX_CELLS)));
 		std::vector<float> xs(static_cast<size_t>(n + 1));
 		std::vector<float> zs(static_cast<size_t>(m + 1));
 		for (int k = 0; k <= n; k++) {
@@ -1921,8 +1925,12 @@ Dictionary ModelAssetsNative::skin_bake(const Dictionary &p_doc, const PackedByt
 	const int max_f = p_old_anim ? SKIN_OLD_MAX_FRAMES : SKIN_MAX_FRAMES;
 	const int frames = clamp_i(static_cast<int>(std::ceil(duration * fps - 0.01)) + 1, 2, max_f);
 	const int tex_w = count * 3;
+	const int64_t image_bytes = static_cast<int64_t>(tex_w) * static_cast<int64_t>(frames) * 16;
+	if (image_bytes > SKIN_MAX_BYTES) {
+		return out; // (drawn still)
+	}
 	PackedByteArray img_bytes;
-	img_bytes.resize(static_cast<int64_t>(tex_w) * static_cast<int64_t>(frames) * 16);
+	img_bytes.resize(image_bytes);
 	float *px = reinterpret_cast<float *>(img_bytes.ptrw());
 
 	std::vector<Transform3D> first(static_cast<size_t>(count));
@@ -2001,6 +2009,28 @@ int ModelAssetsNative::tex_source(const Variant &p_tex) const {
 	return static_cast<int>(td.get("source", -1));
 }
 
+namespace {
+
+/// Whether picture `pic` of `doc` is a part of the file's own binary chunk and names nothing else: the only pictures
+/// read from it here. Godot's reader takes a `uri` before a view, and gltf_check counts what the reader takes.
+bool in_own_chunk(const Dictionary &doc, const Dictionary &pic) {
+	if (pic.has("uri") || !pic.has("bufferView")) {
+		return false;
+	}
+	const Array buffers = doc.get("buffers", Array());
+	if (!buffers.is_empty() && buffers[0].get_type() == Variant::DICTIONARY && Dictionary(buffers[0]).has("uri")) {
+		return false;
+	}
+	const Array views = doc.get("bufferViews", Array());
+	const int v = static_cast<int>(pic["bufferView"]);
+	if (v < 0 || v >= views.size() || views[v].get_type() != Variant::DICTIONARY) {
+		return false;
+	}
+	return static_cast<int>(Dictionary(views[v]).get("buffer", 0)) == 0;
+}
+
+} // namespace
+
 bool ModelAssetsNative::tex_can_wire(const Dictionary &p_doc, int p_bin_at, bool p_webp_wire) const {
 	if (p_doc.is_empty() || p_bin_at < 0) {
 		return false;
@@ -2021,7 +2051,7 @@ bool ModelAssetsNative::tex_can_wire(const Dictionary &p_doc, int p_bin_at, bool
 			return false;
 		}
 		const Dictionary pic = pictures[i];
-		if (!pic.has("bufferView")) {
+		if (!in_own_chunk(p_doc, pic)) {
 			return false;
 		}
 		const String mime = pic.get("mimeType", "");
@@ -2074,6 +2104,10 @@ Dictionary ModelAssetsNative::tex_parse_glb(const PackedByteArray &p_bytes) cons
 	return out;
 }
 
+Dictionary ModelAssetsNative::gltf_check(const Dictionary &p_doc, const PackedByteArray &p_bytes, int64_t p_bin_at, int64_t p_bin_len) const {
+	return zenith::gltf_check(p_doc, p_bytes, p_bin_at, p_bin_len);
+}
+
 Dictionary ModelAssetsNative::tex_extract_glb_images(const Dictionary &p_doc, const PackedByteArray &p_bytes,
 		int p_bin_at, bool p_with_pictures) const {
 	Dictionary out;
@@ -2119,13 +2153,10 @@ Dictionary ModelAssetsNative::tex_extract_glb_images(const Dictionary &p_doc, co
 				continue;
 			}
 			const Dictionary pic = pictures[src];
-			if (!pic.has("bufferView")) {
+			if (!in_own_chunk(p_doc, pic)) {
 				continue;
 			}
 			const int bv_idx = static_cast<int>(pic["bufferView"]);
-			if (bv_idx < 0 || bv_idx >= views.size() || views[bv_idx].get_type() != Variant::DICTIONARY) {
-				continue;
-			}
 			const Dictionary view = views[bv_idx];
 			const int64_t start = static_cast<int64_t>(p_bin_at) + static_cast<int64_t>(view.get("byteOffset", 0));
 			const int64_t blen = static_cast<int64_t>(view.get("byteLength", 0));
@@ -3032,6 +3063,116 @@ Array ModelAssetsNative::belt_return_joined(const Array &p_arrays, const Array &
 	return out;
 }
 
+Array ModelAssetsNative::mirror_surface(const Array &p_arrays) const {
+	Array out = p_arrays.duplicate();
+	if (out.size() < Mesh::ARRAY_MAX || out[Mesh::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY) {
+		return out;
+	}
+	PackedVector3Array verts = out[Mesh::ARRAY_VERTEX];
+	const int64_t n = verts.size();
+	Vector3 *v = verts.ptrw();
+	for (int64_t i = 0; i < n; i++) {
+		v[i].x = -v[i].x;
+	}
+	out[Mesh::ARRAY_VERTEX] = verts;
+	if (out[Mesh::ARRAY_NORMAL].get_type() == Variant::PACKED_VECTOR3_ARRAY) {
+		PackedVector3Array norms = out[Mesh::ARRAY_NORMAL];
+		Vector3 *w = norms.ptrw();
+		for (int64_t i = 0; i < norms.size(); i++) {
+			w[i].x = -w[i].x;
+		}
+		out[Mesh::ARRAY_NORMAL] = norms;
+	}
+	if (out[Mesh::ARRAY_TANGENT].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+		// The tangent is mirrored, and cross(normal, tangent) turns over with it: the sign too.
+		PackedFloat32Array tangs = out[Mesh::ARRAY_TANGENT];
+		float *w = tangs.ptrw();
+		for (int64_t i = 0; i + 3 < tangs.size(); i += 4) {
+			w[i] = -w[i];
+			w[i + 3] = -w[i + 3];
+		}
+		out[Mesh::ARRAY_TANGENT] = tangs;
+	}
+	// CUSTOM0: how much Factorio's camera sees of the vertex with the model facing north, east, south and west
+	// (factorio_material.gdshaderinc); mirrored, east and west change places.
+	const Variant seen = out[Mesh::ARRAY_CUSTOM0];
+	if (seen.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+		PackedFloat32Array c = seen;
+		if (n > 0 && c.size() == n * 4) {
+			float *w = c.ptrw();
+			for (int64_t i = 0; i < n; i++) {
+				std::swap(w[i * 4 + 1], w[i * 4 + 3]);
+			}
+			out[Mesh::ARRAY_CUSTOM0] = c;
+		}
+	} else if (seen.get_type() == Variant::PACKED_BYTE_ARRAY) {
+		PackedByteArray c = seen;
+		const int64_t unit = n > 0 ? c.size() / (n * 4) : 0;
+		if (unit > 0 && c.size() == n * 4 * unit) {
+			uint8_t *w = c.ptrw();
+			for (int64_t i = 0; i < n; i++) {
+				uint8_t *at = w + i * 4 * unit;
+				std::swap_ranges(at + unit, at + 2 * unit, at + 3 * unit);
+			}
+			out[Mesh::ARRAY_CUSTOM0] = c;
+		}
+	}
+	PackedInt32Array index;
+	if (out[Mesh::ARRAY_INDEX].get_type() == Variant::PACKED_INT32_ARRAY) {
+		index = out[Mesh::ARRAY_INDEX];
+	}
+	if (index.is_empty()) {
+		index.resize(n);
+		int32_t *w = index.ptrw();
+		for (int64_t i = 0; i < n; i++) {
+			w[i] = (int32_t)i;
+		}
+	}
+	int32_t *w = index.ptrw();
+	for (int64_t i = 0; i + 2 < index.size(); i += 3) {
+		std::swap(w[i + 1], w[i + 2]);
+	}
+	out[Mesh::ARRAY_INDEX] = index;
+	return out;
+}
+
+Ref<Image> ModelAssetsNative::mirror_bake(const Ref<Image> &p_image) const {
+	if (p_image.is_null() || p_image->is_empty()) {
+		return p_image;
+	}
+	const int w = p_image->get_width() / 3 * 3;
+	const int h = p_image->get_height();
+	if (p_image->get_format() == Image::FORMAT_RGBAF && !p_image->has_mipmaps()) {
+		PackedByteArray data = p_image->get_data();
+		const int64_t row = (int64_t)p_image->get_width() * 4;
+		if (data.size() == row * h * (int64_t)sizeof(float)) {
+			float *f = reinterpret_cast<float *>(data.ptrw());
+			for (int y = 0; y < h; y++) {
+				for (int x = 0; x < w; x++) {
+					// A bone's matrix as three rows (r, g, b its axes, a its place): mirrored before and after.
+					float *c = f + y * row + (int64_t)x * 4;
+					if (x % 3 == 0) {
+						c[1] = -c[1];
+						c[2] = -c[2];
+						c[3] = -c[3];
+					} else {
+						c[0] = -c[0];
+					}
+				}
+			}
+			return Image::create_from_data(p_image->get_width(), h, false, Image::FORMAT_RGBAF, data);
+		}
+	}
+	Ref<Image> out = p_image->duplicate();
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			const Color c = out->get_pixel(x, y);
+			out->set_pixel(x, y, x % 3 == 0 ? Color(c.r, -c.g, -c.b, -c.a) : Color(-c.r, c.g, c.b, c.a));
+		}
+	}
+	return out;
+}
+
 void ModelAssetsNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("version"), &ModelAssetsNative::version);
 
@@ -3056,6 +3197,7 @@ void ModelAssetsNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("tex_can_wire", "doc", "bin_at", "webp_wire"),
 			&ModelAssetsNative::tex_can_wire, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("tex_parse_glb", "bytes"), &ModelAssetsNative::tex_parse_glb);
+	ClassDB::bind_method(D_METHOD("gltf_check", "doc", "bytes", "bin_at", "bin_len"), &ModelAssetsNative::gltf_check);
 	ClassDB::bind_method(D_METHOD("tex_extract_glb_images", "doc", "bytes", "bin_at", "with_pictures"),
 			&ModelAssetsNative::tex_extract_glb_images, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("tex_pixel_counts", "img"), &ModelAssetsNative::tex_pixel_counts);
@@ -3078,4 +3220,212 @@ void ModelAssetsNative::_bind_methods() {
 			&ModelAssetsNative::belt_return_build);
 	ClassDB::bind_method(D_METHOD("belt_return_joined", "arrays", "ret", "first"),
 			&ModelAssetsNative::belt_return_joined, DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("wreck_soot", "broken", "rows", "target", "keeps", "spread", "cell", "seed"),
+			&ModelAssetsNative::wreck_soot);
+	ClassDB::bind_method(D_METHOD("mirror_surface", "arrays"), &ModelAssetsNative::mirror_surface);
+	ClassDB::bind_method(D_METHOD("mirror_bake", "image"), &ModelAssetsNative::mirror_bake);
+}
+
+// --- model_library.gd, remnants ---
+
+namespace {
+
+struct SootRow {
+	Color colour;
+	PackedByteArray pixels;
+	int width = 0;
+	int height = 0;
+	float share = 0.0f;
+	float held = 1.0f;
+	Color tint;
+};
+
+struct SootSurface {
+	int64_t key = 0;
+	Array arrays;
+	PackedVector3Array verts;
+	PackedInt32Array index;
+	PackedColorArray had;
+	PackedFloat32Array row_of;
+	std::vector<SootRow> rows;
+	std::vector<float> own; // each triangle's brightness, area from above, wanted brightness
+	std::vector<float> area;
+	std::vector<float> want;
+
+	const SootRow &row(int p_vertex) const {
+		const int r = p_vertex < row_of.size() ? (int)row_of[p_vertex] : 0;
+		return rows[(size_t)clamp_i(r, 0, (int)rows.size() - 1)];
+	}
+};
+
+inline double soot_luminance(double r, double g, double b) {
+	return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+// 0 to 1 from a piece's place, the same everywhere.
+inline double soot_random(int64_t p_x, int64_t p_z, int64_t p_seed) {
+	uint64_t h = (uint64_t)p_x * 0x9E3779B97F4A7C15ull ^ (uint64_t)p_z * 0xC2B2AE3D27D4EB4Full ^ (uint64_t)p_seed * 0x165667B19E3779F9ull;
+	h ^= h >> 30;
+	h *= 0xBF58476D1CE4E5B9ull;
+	h ^= h >> 27;
+	h *= 0x94D049BB133111EBull;
+	h ^= h >> 31;
+	return (double)(h >> 11) / 9007199254740992.0;
+}
+
+// CUSTOM1 of a vertex (factorio_material.gdshaderinc: linear, a quarter of it, the share a quarter too; older files as
+// they are): alpha the share, 0 without.
+Color soot_part(const Variant &p_custom, int p_vertex) {
+	Color c(0, 0, 0, 0);
+	if (p_custom.get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+		const PackedFloat32Array f = p_custom;
+		if (f.size() >= p_vertex * 4 + 4) {
+			c = Color(f[p_vertex * 4], f[p_vertex * 4 + 1], f[p_vertex * 4 + 2], f[p_vertex * 4 + 3]);
+		}
+	} else if (p_custom.get_type() == Variant::PACKED_BYTE_ARRAY) {
+		const PackedByteArray b = p_custom;
+		if (b.size() >= p_vertex * 4 + 4) {
+			c = Color(b[p_vertex * 4] / 255.0f, b[p_vertex * 4 + 1] / 255.0f, b[p_vertex * 4 + 2] / 255.0f, b[p_vertex * 4 + 3] / 255.0f);
+		}
+	}
+	const float headroom = c.a <= 0.2501f ? 4.0f : 1.0f;
+	return Color(std::max(c.r, 0.0f) * headroom, std::max(c.g, 0.0f) * headroom, std::max(c.b, 0.0f) * headroom, clamp_f(c.a * headroom, 0.0f, 1.0f));
+}
+
+} // namespace
+
+Dictionary ModelAssetsNative::wreck_soot(const Dictionary &p_broken, const Array &p_rows, double p_target, double p_keeps,
+		double p_spread, double p_cell, int64_t p_seed) const {
+	Dictionary out;
+	std::vector<SootSurface> surfaces;
+	double sum = 0.0;
+	double area = 0.0;
+	const Array keys = p_broken.keys();
+	for (int k = 0; k < keys.size(); k++) {
+		SootSurface s;
+		s.key = keys[k];
+		s.arrays = p_broken[keys[k]];
+		if (s.arrays.size() < Mesh::ARRAY_MAX || s.key < 0 || s.key >= p_rows.size()) {
+			continue;
+		}
+		s.verts = s.arrays[Mesh::ARRAY_VERTEX];
+		s.index = s.arrays[Mesh::ARRAY_INDEX];
+		const Array rows = p_rows[s.key];
+		for (int i = 0; i < rows.size(); i++) {
+			const Array r = rows[i];
+			if (r.size() < 7) {
+				continue;
+			}
+			SootRow row;
+			row.colour = r[0];
+			row.pixels = r[1];
+			row.width = r[2];
+			row.height = r[3];
+			row.share = r[4];
+			row.held = r[5];
+			row.tint = r[6];
+			if (row.width <= 0 || row.height <= 0 || row.pixels.size() < (int64_t)row.width * row.height * 4) {
+				row.width = 0;
+			}
+			s.rows.push_back(row);
+		}
+		if (s.rows.empty() || s.verts.is_empty() || s.index.size() < 3) {
+			continue;
+		}
+		PackedVector2Array uv;
+		if (s.arrays[Mesh::ARRAY_TEX_UV].get_type() == Variant::PACKED_VECTOR2_ARRAY) {
+			uv = s.arrays[Mesh::ARRAY_TEX_UV];
+		}
+		if (s.arrays[Mesh::ARRAY_COLOR].get_type() == Variant::PACKED_COLOR_ARRAY) {
+			s.had = s.arrays[Mesh::ARRAY_COLOR];
+		}
+		if (s.rows.size() > 1 && s.arrays[Mesh::ARRAY_CUSTOM2].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+			s.row_of = s.arrays[Mesh::ARRAY_CUSTOM2];
+		}
+		const Variant custom = s.arrays[Mesh::ARRAY_CUSTOM1];
+		const int n = s.verts.size();
+		const Vector3 *vp = s.verts.ptr();
+		const int32_t *ip = s.index.ptr();
+		const int tris = s.index.size() / 3;
+		s.own.assign(tris, 0.0f);
+		s.area.assign(tris, 0.0f);
+		s.want.assign(tris, 0.0f);
+		for (int t = 0; t < tris; t++) {
+			const int a = ip[t * 3], b = ip[t * 3 + 1], c = ip[t * 3 + 2];
+			if (a < 0 || b < 0 || c < 0 || a >= n || b >= n || c >= n) {
+				continue;
+			}
+			const SootRow &row = s.row(a);
+			Color shown = row.colour;
+			if (row.width > 0 && uv.size() == n) {
+				const Vector2 at = (uv[a] + uv[b] + uv[c]) / 3.0f;
+				const int px = clamp_i((int)((at.x - std::floor(at.x)) * row.width), 0, row.width - 1);
+				const int py = clamp_i((int)((at.y - std::floor(at.y)) * row.height), 0, row.height - 1);
+				const uint8_t *pix = row.pixels.ptr() + ((int64_t)py * row.width + px) * 4;
+				const Color texel = Color(pix[0] / 255.0f, pix[1] / 255.0f, pix[2] / 255.0f).srgb_to_linear();
+				shown = Color(shown.r * texel.r, shown.g * texel.g, shown.b * texel.b);
+			} else if (row.share > 0.0f) {
+				const Color part = soot_part(custom, a);
+				shown = shown.lerp(Color(part.r, part.g, part.b, shown.a), clamp_f(part.a * row.share, 0.0f, 1.0f));
+			}
+			double y = soot_luminance(shown.r * row.tint.r, shown.g * row.tint.g, shown.b * row.tint.b);
+			if (s.had.size() == n) {
+				y *= soot_luminance(s.had[a].r, s.had[a].g, s.had[a].b);
+			}
+			const Vector3 u = vp[b] - vp[a];
+			const Vector3 v = vp[c] - vp[a];
+			s.own[t] = (float)std::max(y, 0.001);
+			s.area[t] = (float)std::max(std::abs((double)u.x * v.z - (double)v.x * u.z) * 0.5, 1e-6);
+			sum += (double)s.own[t] * s.area[t];
+			area += s.area[t];
+		}
+		surfaces.push_back(s);
+	}
+	if (area <= 0.0) {
+		return out;
+	}
+	const double mean = sum / area;
+	double total = 0.0;
+	for (SootSurface &s : surfaces) {
+		const Vector3 *vp = s.verts.ptr();
+		const int32_t *ip = s.index.ptr();
+		for (size_t t = 0; t < s.own.size(); t++) {
+			if (s.own[t] <= 0.0f) {
+				continue;
+			}
+			const Vector3 c = (vp[ip[t * 3]] + vp[ip[t * 3 + 1]] + vp[ip[t * 3 + 2]]) / 3.0f;
+			const double soot = soot_random((int64_t)std::floor(c.x / p_cell), (int64_t)std::floor(c.z / p_cell), p_seed) * 2.0 - 1.0;
+			s.want[t] = (float)(std::pow(s.own[t] / mean, p_keeps) * std::exp(p_spread * soot));
+			total += (double)s.want[t] * s.area[t];
+		}
+	}
+	const double scale = p_target * area / std::max(total, 1e-9);
+	for (const SootSurface &s : surfaces) {
+		const int n = s.verts.size();
+		const int32_t *ip = s.index.ptr();
+		// A vertex has the mean of its triangles'.
+		std::vector<double> share((size_t)n, 0.0);
+		std::vector<double> weight((size_t)n, 0.0);
+		for (size_t t = 0; t < s.own.size(); t++) {
+			if (s.own[t] <= 0.0f) {
+				continue;
+			}
+			const double held = std::max((double)s.row(ip[t * 3]).held, 0.05);
+			const double gain = std::min((double)s.want[t] * scale / s.own[t] / held, 1.0);
+			for (int k = 0; k < 3; k++) {
+				share[(size_t)ip[t * 3 + k]] += gain * s.area[t];
+				weight[(size_t)ip[t * 3 + k]] += s.area[t];
+			}
+		}
+		PackedColorArray tint;
+		tint.resize(n);
+		Color *w = tint.ptrw();
+		for (int v = 0; v < n; v++) {
+			const Color had = s.had.size() == n ? s.had[v] : Color(1, 1, 1, 1);
+			const float g = weight[(size_t)v] > 0.0 ? (float)(share[(size_t)v] / weight[(size_t)v]) : 1.0f;
+			w[v] = Color(had.r * g, had.g * g, had.b * g, had.a);
+		}
+		out[s.key] = tint;
+	}
+	return out;
 }

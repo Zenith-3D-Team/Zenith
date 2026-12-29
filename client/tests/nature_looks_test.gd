@@ -126,8 +126,65 @@ func _placed() -> void:
 	check(heights[0] < 0.8 and heights[heights.size() - 1] > 0.97, "heights from the young ones' (%.2f) to the tallest (%.2f)" % [heights[0], heights[heights.size() - 1]])
 	var rock: Variant = NatureLooks.placed("big-rock", hash(Vector2i(3, 4)), at)
 	check(rock is Transform3D and ((rock as Transform3D).basis * Vector3.UP).normalized().y > 0.99, "a rock stands")
+	_game_looks(at)
 	check(NatureLooks.placed("tree-unknown", 1234, at) == null, "a tree without data: placed as before")
 	check(NatureLooks.placed("iron-chest", 1234, at) == null, "not a tree or rock: placed as before")
+
+
+## A tree as the game has it (the record's `tv`): its own picture, and the rest carried in the transform exactly.
+func _game_looks(at: Vector3) -> void:
+	var entry := NatureLooks.tree("tree-01")
+	var turned := NatureLooks.placed("tree-01", 77777, at) as Transform3D
+	for look in 12:
+		var tv := look | 5 << 5 | 10 << 13 | 5 << 17
+		var t := NatureLooks.placed("tree-01", 77777, at, tv) as Transform3D
+		var shape: Array = (entry["shapes"] as Array)[look]
+		if look < 10:
+			check(absf(t.basis.y.length() / (float(shape[1]) * (0.95 + 0.1 * float((77777 >> 16) & 0xff) / 255.0)) - 1.0) < 1e-3,
+				"picture %d has its own height" % look)
+			check(absf(t.basis.x.normalized().dot(turned.basis.x.normalized())) > 0.9999 or turned.basis.y.normalized().y < 0.9,
+				"turned as ever by where it stands")
+		else:
+			check(t.basis.y.normalized().y < 0.2, "picture %d lies" % look)
+		var code := int(t.basis.z.y * 1073741824.0 + 0.5)
+		check(code & 1 == 1 and (code >> 1) & 255 == 5 and (code >> 9) & 15 == 10 and (code >> 13) & 15 == 5,
+			"colour, leaves and grey read back as they were put in (%d)" % code)
+		check(t.origin.y == 0.0, "not charred")
+	var burnt_log := NatureLooks.placed("tree-01", 77777, at, 1 << 21 | 11) as Transform3D
+	check(burnt_log.basis.y.normalized().y < 0.2 and burnt_log.origin.y == burnt_log.basis.z.y and burnt_log.origin.y > 0.0, "a lying one chars too")
+	var charred := NatureLooks.placed("tree-01", 77777, at, 1 << 21 | 15 << 13) as Transform3D
+	check(charred.origin.y == charred.basis.z.y and charred.basis.z.y > 0.0 and charred.basis.z.y < 0.00013, "a charred one says so twice")
+	_own_pictures(at)
+	check((NatureLooks.placed("tree-01", 77777, at, 0) as Transform3D).basis.z.y > 0.0, "tv 0 (first picture, first colour, whole) is known too")
+	check((NatureLooks.placed("tree-01", 77777, at) as Transform3D).basis.z.y == 0.0, "without tv the transform is as before")
+
+
+## With our own model a tree stands as its picture shows it: the fitted basis, turned 8 degrees and sized 2 % at most.
+func _own_pictures(at: Vector3) -> void:
+	var plain := NatureLooks.placed("tree-02", 4242, at) as Transform3D
+	NatureLooks.note_model("tree-02", true)
+	var rows: Array = NatureLooks.tree("tree-02")["pictures"]
+	check(rows.size() == (NatureLooks.tree("tree-02")["shapes"] as Array).size(), "a fitted row for each picture")
+	var most := 0.0
+	for look in rows.size():
+		var p: Array = rows[look]
+		for i in 40:
+			var t := NatureLooks.placed("tree-02", hash(Vector2i(i * 31, look)), at, look | 3 << 5) as Transform3D
+			var code := t.basis.z.y
+			check(code > 0.0 and code < 0.00013 and t.origin.y == 0.0, "the leaves' look has its place in every picture's basis")
+			var fitted := Basis(Vector3(p[0], p[3], p[6]), Vector3(p[1], p[4], p[7]), Vector3(p[2], p[5], p[8]))
+			check(absf(t.basis.y.length() / fitted.y.length() - 1.0) < 0.021, "its height is the picture's")
+			var a := Vector2(t.basis.x.x, t.basis.x.z).angle_to(Vector2(fitted.x.x, fitted.x.z))
+			most = maxf(most, absf(a))
+			check(t.basis.determinant() > 0.0, "never inside out")
+	check(most > deg_to_rad(5.0) and most < deg_to_rad(8.1), "turned a little either way (%.1f degrees)" % rad_to_deg(most))
+	check((NatureLooks.placed("tree-02", 4242, at) as Transform3D).is_equal_approx(plain), "without its picture known it stands as before")
+	NatureLooks.note_model("tree-02-3@some-pack", false)
+	var several := NatureLooks.placed("tree-02", 4242, at, 7) as Transform3D
+	check(absf(several.basis.y.y - 1.0) < 0.021 and absf(several.basis.x.length() - 1.0) < 0.021, "a pack with several models: each as it is")
+	check(NatureLooks.picture_seed({"tv": 7 | 5 << 5}, 99) >> 4 == 7 and NatureLooks.picture_seed({}, 99) == 99, "and picked by the picture's number")
+	NatureLooks.note_model("tree-02", false)
+	check((NatureLooks._shapes.get("tree-02", [0, 0]) as Array).size() == 2, "another pack's one model: as before")
 
 
 ## A picture of our own: leaves (bright) and gaps (dark) in a checker, a half see-through shadow.
@@ -201,6 +258,22 @@ func _synthetic_grain() -> void:
 	check(NatureLooks.grain_layers([{"file": "missing", "rect": [0, 0, 4, 4]}], 64, {}).is_empty(), "a missing picture: no grain at all")
 
 
+## Merged rocks and trunks keep their grain on each material row, not on the batch.
+func _has_grain(mesh: ArrayMesh, material_name := "", expected_layer := -1) -> bool:
+	for i in mesh.get_surface_count():
+		var m := mesh.surface_get_material(i) as ShaderMaterial
+		if m == null:
+			continue
+		var rows := MaterialRows.rows(m)
+		for row: ShaderMaterial in ([m] if rows.is_empty() else rows):
+			if material_name != "" and row.resource_name != material_name:
+				continue
+			var grain: Variant = row.get_shader_parameter("nature_grain")
+			if grain is float and grain > 1.0 and (expected_layer < 0 or int(grain) == expected_layer + 1):
+				return true
+	return false
+
+
 ## The real models: their leaf materials dressed with their colours, and (with an install) the atlas.
 func _dressed(dump: String) -> void:
 	for name in ["tree-05", "tree-08-brown"]:
@@ -232,24 +305,19 @@ func _dressed(dump: String) -> void:
 		if m != null and m.get_shader_parameter("leaf_atlas") is Texture2D:
 			dressed = float(m.get_shader_parameter("leaf_atlas_cells")) == 4.0
 	check(dressed, "tree-05's leaf cards wear the atlas of its leaves")
-	var rock := ModelLibrary.mesh_for("big-rock") as ArrayMesh
-	var grained := false
-	for i in rock.get_surface_count():
-		var m := rock.surface_get_material(i) as ShaderMaterial
-		if m != null and float(m.get_shader_parameter("nature_grain")) > 1.0:
-			grained = true
-	check(grained, "big-rock's stone has its grain")
-	var bark := false
-	for i in mesh.get_surface_count():
-		var m := mesh.surface_get_material(i) as ShaderMaterial
-		if m == null:
-			continue
-		for row: ShaderMaterial in MaterialRows.rows(m):
-			if row.resource_name == "bark-05" and float(row.get_shader_parameter("nature_grain")) > 1.0:
-				bark = true
-		if m.resource_name == "bark-05" and float(m.get_shader_parameter("nature_grain")) > 1.0:
-			bark = true
-	check(bark, "tree-05's bark has its grain")
+	for name: String in ["big-rock", "huge-rock", "big-sand-rock"]:
+		var rock := ModelLibrary.mesh_for(name + "@builtin:placeholders") as ArrayMesh
+		check(rock != null and not _has_grain(rock), name + " has its own pictures, no sprite grain over them")
+	check(not _has_grain(mesh), "tree-05's bark has its own pictures, no sprite grain over them")
+	# A pack's model with the older material names still takes it.
+	for pair: Array in [["big-rock", "rock"], ["big-sand-rock", "sand-rock"], ["tree-05", "bark-05"]]:
+		var plain := ArrayMesh.new()
+		plain.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BoxMesh.new().get_mesh_arrays())
+		var material := ShaderMaterial.new()
+		material.resource_name = pair[1]
+		plain.surface_set_material(0, material)
+		NatureLooks.prepare(plain, pair[0])
+		check(_has_grain(plain, pair[1], int(NatureLooks._grain.materials[pair[1]][0])), "%s's %s takes its grain" % pair)
 	t0 = Time.get_ticks_msec()
 	while Time.get_ticks_msec() - t0 < 20000 and not NatureLooks._grain_job.is_empty():
 		NatureLooks.poll()

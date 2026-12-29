@@ -31,6 +31,8 @@ const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const Switches := preload("res://scripts/switches.gd")
 const RIGS_PATH := "res://data/creature_rigs.json"
+const MECH_MODEL := "character-mech-armor"
+const MECH_ENAMEL := "mech_enamel"
 ## Stride in tiles per full walk cycle. Keep this on the resolved mesh so pack
 ## previews and different tiers never write into the shared limb table.
 const STRIDE_META := &"f3d_creature_stride"
@@ -206,7 +208,12 @@ static func prepare(mesh: ArrayMesh, name: String, gait: Dictionary = {}) -> Arr
 				# Bent and raised in the shader from the instance's state (anim.gd sets it,
 				# through the same custom data a machine's glow uses).
 				copy = MaterialRows.edit_all(copy, glowing) as ShaderMaterial
-			if not (pose_mode and textured_gltf):
+			# Only this material opts a textured mech into the packed pose rig.
+			# Other packs' skinned characters keep their glTF skeletons.
+			var enamel := model == MECH_MODEL and copy.resource_name == MECH_ENAMEL and textured_gltf
+			if enamel:
+				copy.set_shader_parameter("albedo", Color(0.869, 0.5, 0.13))
+			if enamel or not (pose_mode and textured_gltf):
 				_set_rig(copy, limbs, scale, model, gait)
 			if str(limbs.get("mode", "")) == "worm":
 				copy.set_shader_parameter("rig_mode", 4)

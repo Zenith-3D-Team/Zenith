@@ -149,7 +149,123 @@ inline float value_noise_2d(float fx, float fy, int period, uint32_t seed) {
 	return a + (b - a) * uy;
 }
 
+// Unpainted local materials are eight 8-tile variants at 64 pixels per tile.
+// Resolve elevations once on the loading worker, never from hazard colours.
+constexpr int SLAB_SIZE = 512;
+constexpr int SLAB_COUNT = SLAB_SIZE * SLAB_SIZE;
+constexpr int FACE = 138; // 0.54 in the shader
+
+// The small interlocking units have half-course offsets. Test each possible
+// shared edge against its two faces: a thin dark valley separates blocks,
+// broad stains do not. Keep the course straight across isolated worn pixels.
+int seam_contrast(const uint8_t *src, int along, int across, int length) {
+	int valley = 255 * length;
+	int face = 0;
+	for (int t = 1; t < length - 1; ++t) {
+		const uint8_t *p = src + t * along;
+		face += p[-4 * across] + p[3 * across];
+	}
+	for (int d = -2; d <= 1; ++d) {
+		int sum = 0;
+		for (int t = 1; t < length - 1; ++t) sum += src[t * along + d * across];
+		valley = std::min(valley, sum);
+	}
+	return (face / 2 - valley) / (length - 2);
+}
+
+void interlocking_levels(const uint8_t *src, int stride, std::vector<int> &level) {
+	constexpr int cols = 48, rows = 68;
+	auto px = [=](int c) { return (c * SLAB_SIZE + cols / 2) / cols; };
+	auto py = [=](int r) { return (r * SLAB_SIZE + rows / 2) / rows; };
+	int parent[rows * cols];
+	auto root = [&](int i) {
+		while (parent[i] >= 0) i = parent[i];
+		return i;
+	};
+	auto join = [&](int a, int b) {
+		a = root(a);
+		b = root(b);
+		if (a == b || parent[a] + parent[b] < -8) return;
+		if (parent[a] > parent[b]) std::swap(a, b);
+		parent[a] += parent[b];
+		parent[b] = a;
+	};
+	for (int r = 0; r < rows; ++r) {
+		for (int c = 0; c < cols; ++c) {
+			int i = r * cols + c;
+			parent[i] = -1;
+			const uint8_t *p = src + py(r) * stride + px(c) * 4 + 1;
+			if (c && seam_contrast(p, stride, 4, py(r + 1) - py(r)) < 14) join(i, i - 1);
+			if (r && seam_contrast(p, 4, stride, px(c + 1) - px(c)) < 14) join(i, i - cols);
+		}
+	}
+	for (int r = 0; r < rows; ++r) {
+		for (int c = 0; c < cols; ++c) {
+			int id = root(r * cols + c);
+			int h = FACE - 95 + (int)(hash_2d_u32(id % cols, id / cols, 721) % 191);
+			for (int y = py(r); y < py(r + 1); ++y) {
+				std::fill_n(&level[y * SLAB_SIZE + px(c)], px(c + 1) - px(c), h);
+			}
+		}
+	}
+}
+
+// The larger precast panels have a regular stagger and a four-pixel tongue.
+// Carry one height over the tab, including the half panels at either side.
+void refined_levels(std::vector<int> &level) {
+	for (int y = 0; y < SLAB_SIZE; ++y) {
+		for (int x = 0; x < SLAB_SIZE; ++x) {
+			int quarter = (2 * x + 1) * 20 / SLAB_SIZE;
+			int row = (y + 2) / 32;
+			if ((y + 2) % 32 < 4 && ((quarter + 2 * row + 1) % 4 < 2)) --row;
+			int col = (quarter + 2 * (row & 1)) / 4;
+			level[y * SLAB_SIZE + x] = FACE - 66 + (int)(hash_2d_u32(col, row, 257) % 133);
+		}
+	}
+}
+
+void bake_slab(uint8_t *dst, int stride, std::vector<int> &level, float depth) {
+	// Ease to the reference plane at the variant perimeter. A different
+	// randomly selected variant can touch any side, even across chunks.
+	for (int i = 0; i < SLAB_COUNT; ++i) {
+		int x = i % SLAB_SIZE, y = i / SLAB_SIZE;
+		int margin = std::min({x, y, SLAB_SIZE - 1 - x, SLAB_SIZE - 1 - y, 5});
+		level[i] = FACE + (level[i] - FACE) * margin / 5;
+	}
+	const float scale = depth * 64.0f / (2.0f * 255.0f * 0.75f);
+	for (int i = 0; i < SLAB_COUNT; ++i) {
+		int x = i % SLAB_SIZE, y = i / SLAB_SIZE;
+		uint8_t *px = dst + y * stride + x * 4;
+		float sx = 0, sy = 0;
+		if (x && y && x < SLAB_SIZE - 1 && y < SLAB_SIZE - 1) {
+			sx = (level[i - 1] - level[i + 1]) * scale;
+			sy = (level[i + SLAB_SIZE] - level[i - SLAB_SIZE]) * scale;
+		}
+		float norm = 127.5f / std::sqrt(1.0f + sx * sx + sy * sy);
+		px[0] = (uint8_t)(128 + sx * norm);
+		px[1] = (uint8_t)(128 + sy * norm);
+		px[2] = 0;
+		px[3] = (uint8_t)level[i];
+	}
+}
+
 } // namespace
+
+Ref<Image> TerrainTexGenNative::concrete_relief(const Ref<Image> &atlas, bool refined, float depth) const {
+	if (atlas.is_null() || atlas->get_width() != 4 * SLAB_SIZE || atlas->get_height() != 2 * SLAB_SIZE ||
+			atlas->get_format() != Image::FORMAT_RGBA8 || !(depth > 0.0f && depth < 1.0f)) return {};
+	PackedByteArray data = atlas->get_data(), out;
+	int stride = atlas->get_width() * 4;
+	if (out.resize(stride * atlas->get_height()) != OK) return {};
+	for (int slot = 0; slot < 8; ++slot) {
+		int offset = SLAB_SIZE * (slot / 4 * stride + slot % 4 * 4);
+		std::vector<int> level(SLAB_COUNT);
+		if (refined) refined_levels(level);
+		else interlocking_levels(data.ptr() + offset, stride, level);
+		bake_slab(out.ptrw() + offset, stride, level, depth);
+	}
+	return Image::create_from_data(atlas->get_width(), atlas->get_height(), false, Image::FORMAT_RGBA8, out);
+}
 
 PackedByteArray TerrainTexGenNative::pack_pbr_rgba8(const PackedByteArray &p_normal, const PackedByteArray &p_height,
 		const PackedByteArray &p_roughness, int p_width, int p_height_px, bool p_flip_x, bool p_flip_y) const {
@@ -468,6 +584,62 @@ void TerrainTexGenNative::tint_image_rgb(const Ref<Image> &p_img, const Color &p
 	p_img->set_data(w, h, false, Image::FORMAT_RGBA8, data);
 }
 
+void TerrainTexGenNative::swamp_layer(const Ref<Image> &p_img, const Color &p_mean, float p_lo, float p_hi) const {
+	if (p_img.is_null() || p_img->is_empty() || p_img->get_format() != Image::FORMAT_RGBA8 || p_img->has_mipmaps()) {
+		return;
+	}
+	const int w = p_img->get_width();
+	const int h = p_img->get_height();
+	PackedByteArray data = p_img->get_data();
+	const int64_t pixels = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+	if (data.size() < pixels * 4) {
+		return;
+	}
+	uint8_t *buf = data.ptrw();
+	// How much each alpha lets through, of 255: never quite all, there is always some water over it.
+	int show[256];
+	for (int a = 0; a < 256; a++) {
+		const float t = (a / 255.0f - p_lo) / std::max(p_hi - p_lo, 0.01f);
+		show[a] = static_cast<int>(std::min(1.0f, std::max(0.0f, t)) * 0.9f * 255.0f + 0.5f);
+	}
+	int64_t covered = 0;
+	int64_t sum[3] = { 0, 0, 0 };
+	for (int64_t i = 0; i < pixels; i++) {
+		const uint8_t *p = buf + i * 4;
+		const int m = show[p[3]];
+		covered += m;
+		for (int c = 0; c < 3; c++) {
+			sum[c] += m * p[c];
+		}
+	}
+	const float all = static_cast<float>(pixels) * 255.0f;
+	const float cover = static_cast<float>(covered) / all;
+	const float mean[3] = { p_mean.r * 255.0f, p_mean.g * 255.0f, p_mean.b * 255.0f };
+	// A picture so bright that it alone is over the mean is taken down until half of the light is the water's.
+	float gain = 1.0f;
+	float seen[3];
+	for (int c = 0; c < 3; c++) {
+		seen[c] = static_cast<float>(sum[c]) / all;
+		if (seen[c] > 0.5f * mean[c]) {
+			gain = std::min(gain, 0.5f * mean[c] / seen[c]);
+		}
+	}
+	float water[3];
+	for (int c = 0; c < 3; c++) {
+		water[c] = (mean[c] - gain * seen[c]) / std::max(1.0f - cover, 0.05f);
+	}
+	for (int64_t i = 0; i < pixels; i++) {
+		uint8_t *p = buf + i * 4;
+		const float m = show[p[3]] / 255.0f;
+		for (int c = 0; c < 3; c++) {
+			const float v = water[c] * (1.0f - m) + gain * p[c] * m;
+			p[c] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, v + 0.5f)));
+		}
+		p[3] = 255;
+	}
+	p_img->set_data(w, h, false, Image::FORMAT_RGBA8, data);
+}
+
 double TerrainTexGenNative::mean_luma(const Ref<Image> &p_img) const {
 	if (p_img.is_null() || p_img->is_empty()) {
 		return 0.0;
@@ -720,6 +892,7 @@ Ref<Image> TerrainTexGenNative::build_leaf_atlas(const Ref<Image> &p_src, int p_
 
 void TerrainTexGenNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("version"), &TerrainTexGenNative::version);
+	ClassDB::bind_method(D_METHOD("concrete_relief", "atlas", "refined", "depth"), &TerrainTexGenNative::concrete_relief);
 	ClassDB::bind_method(D_METHOD("pack_pbr_rgba8", "normal", "height", "roughness", "width", "height_px",
 			"flip_x", "flip_y"), &TerrainTexGenNative::pack_pbr_rgba8, DEFVAL(false), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("build_pbr_image", "normal", "height", "roughness", "width", "height_px",
@@ -740,6 +913,7 @@ void TerrainTexGenNative::_bind_methods() {
 			&TerrainTexGenNative::blit_slots);
 	ClassDB::bind_method(D_METHOD("tint_image_rgb", "img", "tint"),
 			&TerrainTexGenNative::tint_image_rgb);
+	ClassDB::bind_method(D_METHOD("swamp_layer", "img", "mean", "lo", "hi"), &TerrainTexGenNative::swamp_layer);
 	ClassDB::bind_method(D_METHOD("mean_luma", "img"), &TerrainTexGenNative::mean_luma);
 	ClassDB::bind_method(D_METHOD("box_blur_4f", "data", "w", "h", "radius", "rows"),
 			&TerrainTexGenNative::box_blur_4f);

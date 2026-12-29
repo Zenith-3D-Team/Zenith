@@ -284,6 +284,8 @@ func _icons(hud: Hud) -> void:
 	mcache._pending.clear()
 	mm._preloading = false
 	mm._preloaded_at = -1e9
+	mm._spot = Rect2i()  # (train cards' of the sections before)
+	mcache.spots.clear()
 	var own := Rect2i(-1, -1, 3, 3)
 	mm._ask(own, 4, Vector2.ZERO)
 	var big: Rect2i = mcache._goal
@@ -1152,7 +1154,7 @@ func _icons(hud: Hud) -> void:
 		"Projection setting: orthographic when chosen, F6 always orthographic, back to the setting after; no O key")
 	Settings.set_value("camera", "orthographic", ortho_was)
 	cam_rig.apply_settings()
-	# Global F7 orthographic mode stays on from remote view back to normal view until pressed again.
+	# F6 turns orthographic on in every view, from Factorio's angle, until F6 again; F7 is gone.
 	var map_ortho_was = Settings.get_value("camera", "map_orthographic")
 	var fp_ortho_was = Settings.get_value("camera", "first_person_orthographic")
 	Settings.set_value("camera", "map_orthographic", false)
@@ -1161,39 +1163,54 @@ func _icons(hud: Hud) -> void:
 	cam_rig.apply_settings()
 	ui._zoom_into_world(Vector2(40, 12))
 	cam_rig._process(0.0)
-	var g_map_said: String = cam_rig.toggle_projection()
+	var g_map_said: String = cam_rig.toggle_ortho_view()
 	cam_rig._process(0.0)
 	var g_map_ortho: bool = cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
 	ui.end_remote_view()
 	cam_rig._process(0.0)
 	var g_stays_ortho: bool = not cam_rig.in_remote and cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL
-	var g_off_said: String = cam_rig.toggle_projection()
+	var g_off_said: String = cam_rig.toggle_ortho_view()
 	cam_rig._process(0.0)
 	var g_back_persp: bool = cam_rig.camera.projection == Camera3D.PROJECTION_PERSPECTIVE
 	check(g_map_said == "Orthographic view: on" and g_map_ortho and g_stays_ortho
-		and g_off_said == "Orthographic view: off" and g_back_persp,
-		"Global F7: toggling ortho in remote view stays ortho after leaving remote until F7 is pressed again")
-	# Owner's H17 (--f7-ortho=per-view): the map's remote view has a projection of its own, and F7 switches the one in use.
-	CameraRig.f7_global = false
-	Settings.set_value("camera", "map_orthographic", false)
-	Settings.set_value("camera", "orthographic", false)
-	cam_rig.apply_settings()
+		and g_off_said == "Orthographic view: off" and g_back_persp
+		and not Controls.LIST.any(func(a: Array) -> bool: return a[0] == "toggle_projection" or KEY_F7 in a[1]),
+		"F6 in the remote view: orthographic, and still so after leaving it, until F6 again; no F7 key")
+	# Another surface's view the player's permission group doesn't allow (main.gd, `msg` with `pm`): back to the character.
+	ui._enter_platform_3d(ui.model.character_si + 7, Vector2(40, 12))
+	var refused_was: bool = ui.remote and ui.viewing_si == ui.model.character_si + 7
+	ui.view_refused()
+	check(refused_was and not ui.remote and ui.viewing_si == 0, "permissions: a refused view of another surface leaves the remote view")
+	# The watched platform is deleted: the bridge sends the character's surface by itself (main.gd `surface`).
+	ui._enter_platform_3d(ui.model.character_si + 7, Vector2(40, 12))
+	ui.view_lost(ui.model.character_si + 7)
+	var lost_stayed: bool = ui.remote and ui.viewing_si == ui.model.character_si + 7
+	ui.view_lost(ui.model.character_si)
+	check(lost_stayed and not ui.remote and ui.viewing_si == 0, "a watched surface that is gone leaves the remote view")
+	var home_si: int = ui.model.character_si
+	ui._enter_platform_3d(home_si + 7, Vector2(40, 12))
+	ui.model.character_moved(home_si + 3)
+	var moved_kept: bool = ui.viewing_si == home_si + 7 and ui.model.map_si == home_si + 7
+	ui._enter_platform_3d(home_si)
+	check(moved_kept and ui.viewing_si == home_si, "the character travelled while watched: the surface it left is picked at once")
+	ui.end_remote_view()
+	ui.model.character_moved(home_si)
+	check(ui.screen._panel_sig({"hub": {"reqc": 0}}) != ui.screen._panel_sig({"hub": {"reqc": 1}}),
+		"hub window: construction requests switched elsewhere rebuild it")
+	# Orthographic on and then turned and zoomed: the map's view and back leaves it as it was.
+	cam_rig.toggle_ortho_view()
+	cam_rig.rotate_free(30.0)
+	cam_rig.zoom(1.3)
+	var g_own := [cam_rig._yaw_goal, cam_rig.pitch_degrees, cam_rig._distance_goal]
 	ui._zoom_into_world(Vector2(40, 12))
 	cam_rig._process(0.0)
-	var map_persp: bool = cam_rig.camera.projection == Camera3D.PROJECTION_PERSPECTIVE
-	var h17_map_said: String = cam_rig.toggle_projection()
-	cam_rig._process(0.0)
-	var map_f7: bool = cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL and bool(Settings.get_value("camera", "map_orthographic"))
+	var g_map_angle: bool = cam_rig.in_factorio_view()
 	ui.end_remote_view()
 	cam_rig._process(0.0)
-	var normal_back: bool = not cam_rig.in_remote and cam_rig.camera.projection == Camera3D.PROJECTION_PERSPECTIVE
-	var h17_normal_said: String = cam_rig.toggle_projection()
-	var normal_f7: bool = cam_rig.orthographic and bool(Settings.get_value("camera", "orthographic"))
-	cam_rig.toggle_projection()
-	CameraRig.f7_global = true
-	check(map_persp and map_f7 and h17_map_said.begins_with("Map view") and normal_back and normal_f7 and h17_normal_said.begins_with("Normal view")
-		and Controls.LIST.any(func(a: Array) -> bool: return a[0] == "toggle_projection" and a[1] == [KEY_F7]),
-		"H17 (--f7-ortho=per-view): the map's view keeps its own projection, F7 switches the one in use (map, then normal) and saves it")
+	check(g_map_angle and [cam_rig._yaw_goal, cam_rig.pitch_degrees, cam_rig._distance_goal] == g_own
+		and cam_rig.camera.projection == Camera3D.PROJECTION_ORTHOGONAL,
+		"the map's view and back: the turned orthographic view is where it was: %s, was %s" % [[cam_rig._yaw_goal, cam_rig.pitch_degrees, cam_rig._distance_goal], g_own])
+	cam_rig.toggle_ortho_view()
 	Settings.set_value("camera", "map_orthographic", map_ortho_was)
 	Settings.set_value("camera", "first_person_orthographic", fp_ortho_was)
 	Settings.set_value("camera", "orthographic", ortho_was)
@@ -1211,6 +1228,14 @@ func _icons(hud: Hud) -> void:
 	cam_rig.zoom(100.0)
 	check(is_equal_approx(far_goal, 300.0) and is_equal_approx(near_goal, 60.0) and is_equal_approx(cam_rig._distance_goal, 60.0),
 		"H19: the furthest zoom follows its setting (300 lets the wheel out to 300, 60 pulls the view in): %.0f, %.0f" % [far_goal, near_goal])
+	Settings.set_value("camera", "max_zoom", 999)
+	cam_rig._arg_distance = 0.0
+	cam_rig.apply_settings()
+	cam_rig.zoom(100.0)
+	check(is_equal_approx(cam_rig.max_distance, 400.0) and is_equal_approx(cam_rig._distance_goal, 400.0),
+		"H19: Furthest zoom setting still clamps at MAX_ZOOM_RANGE.y (400) without --camera=: %.0f, %.0f" % [cam_rig.max_distance, cam_rig._distance_goal])
+	Settings.set_value("camera", "max_zoom", 60)
+	cam_rig.apply_settings()
 	# A `--camera=` view further out than Furthest zoom starts and stays there (RUNNING.md: "start in
 	# that view"); it had glided in to the setting's distance.
 	var view_was := [cam_rig._yaw_goal, cam_rig.yaw_degrees, cam_rig.pitch_degrees, cam_rig.distance, cam_rig.orthographic]
@@ -1219,6 +1244,15 @@ func _icons(hud: Hud) -> void:
 	cam_rig.zoom(1.1)
 	check(is_equal_approx(cam_rig._distance_goal, 300.0) and is_equal_approx(cam_rig.distance, 300.0) and is_equal_approx(cam_rig.pitch_degrees, 30.0),
 		"--camera=0,30,300 starts and stays 300 tiles out (zoomed out too) with Furthest zoom at 60: %.0f, %.0f" % [cam_rig._distance_goal, cam_rig.distance])
+	cam_rig.configure_from(PackedStringArray(["--camera=0,25,480"]))
+	cam_rig.apply_settings()
+	cam_rig.zoom(1.1)
+	check(is_equal_approx(cam_rig._distance_goal, 480.0) and is_equal_approx(cam_rig.distance, 480.0) and is_equal_approx(cam_rig.pitch_degrees, 25.0),
+		"--camera=0,25,480 holds 480 tiles out for far-view shots beyond MAX_ZOOM_RANGE: %.0f, %.0f" % [cam_rig._distance_goal, cam_rig.distance])
+	cam_rig.configure_from(PackedStringArray(["--camera=0,25,2000"]))
+	cam_rig.apply_settings()
+	check(is_equal_approx(cam_rig._distance_goal, 1200.0) and is_equal_approx(cam_rig.distance, 1200.0),
+		"--camera=0,25,2000 clamps to ARG_MAX_DISTANCE (1200): %.0f, %.0f" % [cam_rig._distance_goal, cam_rig.distance])
 	cam_rig._arg_distance = 0.0
 	cam_rig._yaw_goal = view_was[0]
 	cam_rig.yaw_degrees = view_was[1]
@@ -1528,7 +1562,7 @@ func _icons(hud: Hud) -> void:
 	_planet_spin()
 	# F4: a travelling platform's sky has the planet it left only over the route's first 12% and
 	# the next one only over the last; `d` is thousandths of the route.
-	var MainSky = load("res://scripts/main.gd")
+	var MainSky := SpaceSkyScript
 	var route := {"from": "nauvis", "to": "vulcanus", "len": 15000}
 	var sky_at := func(d: int) -> Array: return MainSky.planet_in_sky(route.merged({"d": d}))
 	var early: Array = sky_at.call(30)
@@ -1685,17 +1719,16 @@ func _icons(hud: Hud) -> void:
 		var tex := Kit.item_icon(e)
 		check(tex != null and not Kit._swatches.has(e), "%s's tooltip shows its icon, not a coloured square (C3)" % e)
 	# #15: the planet below a platform is Factorio's own picture of it.
-	var MainScript = load("res://scripts/main.gd")
-	check(MainScript.planet_picture("nauvis") != null and MainScript.planet_picture("vulcanus") != null and MainScript.planet_picture("") == null,
+	check(SpaceSkyScript.planet_picture("nauvis") != null and SpaceSkyScript.planet_picture("vulcanus") != null and SpaceSkyScript.planet_picture("") == null,
 		"the real planets' pictures for space's sky (owner's #15)")
 	# Their whole-surface maps for the sphere below the platform, read on a worker thread.
-	var first_maps: Dictionary = MainScript.planet_maps_soon("vulcanus")
+	var first_maps: Dictionary = SpaceSkyScript.planet_maps_soon("vulcanus")
 	var maps_until := Time.get_ticks_msec() + 10000
-	while MainScript.planet_maps_soon("vulcanus").is_empty() and Time.get_ticks_msec() < maps_until:
+	while SpaceSkyScript.planet_maps_soon("vulcanus").is_empty() and Time.get_ticks_msec() < maps_until:
 		await get_tree().process_frame
-	var vmaps: Dictionary = MainScript.planet_maps_soon("vulcanus")
+	var vmaps: Dictionary = SpaceSkyScript.planet_maps_soon("vulcanus")
 	check(first_maps.is_empty() and vmaps.has("map") and vmaps.has("clouds") and vmaps.has("emission")
-		and (vmaps["map"] as Texture2D).get_width() >= 2048 and MainScript.planet_maps_soon("space-location-x").is_empty(),
+		and (vmaps["map"] as Texture2D).get_width() >= 2048 and SpaceSkyScript.planet_maps_soon("space-location-x").is_empty(),
 		"a planet's 2048-wide surface, cloud and glow maps load on a worker for the sphere below a platform")
 	var missing := []
 	for t in techs:

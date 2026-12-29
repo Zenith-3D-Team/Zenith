@@ -17,6 +17,9 @@ local INTERVAL = 60
 local IDLE_INTERVAL = 600 -- without any platforms, just now and then so the client knows
 local MAX_PLATFORMS = 32
 local MAX_RECORDS = 16
+-- How long a deletion can be cancelled, in ticks. Factorio takes 5 minutes unless the server's
+-- /space-platform-delete-time says otherwise, which a script can't read. nil: destroy() decides.
+M.DELETE_TICKS = 5 * 60 * 60
 local STARTER_PACK = "space-platform-starter-pack"
 
 local state_names
@@ -42,6 +45,21 @@ end
 function M.of_surface(surface)
   local ok, p = pcall(function() return surface.platform end)
   return ok and p or nil
+end
+
+-- Whether Factorio's surface list has the platform: not one being deleted (those stand in its window "Deleted
+-- platforms"), nor one a mod hid.
+function M.listed(p)
+  if p.scheduled_for_deletion ~= 0 then
+    return false
+  end
+  local ok, hidden = pcall(function() return p.hidden end)
+  return not (ok and hidden)
+end
+
+-- Who had platform `p` deleted, for that window (storage.f3d_deleted_by, the game's and not a client's: platform_edit.lua).
+function M.deleter_key(p)
+  return p.force.index .. ":" .. p.index
 end
 
 -- The planet a surface belongs to, by name, or nil (platforms and script surfaces).
@@ -203,7 +221,7 @@ local function planet_days(names)
   return out
 end
 
--- {t = "plat", on, here?, k, l = [...], dest = [...], days = [...]}
+-- {t = "plat", on, here?, k, l = [...], dl = [...], dt?, dest = [...], days = [...]}
 function M.message()
   local c = puppet.get()
   local force = c and c.force or game.forces.player
@@ -213,20 +231,36 @@ function M.message()
   end
   local surface = c and c.surface or world.surface()
   local on = M.of_surface(surface)
-  local out = { t = "plat", on = on and on.valid and on.index or 0, l = {}, dest = destinations(force) }
+  local out = { t = "plat", on = on and on.valid and on.index or 0, l = {}, dl = {}, dt = M.DELETE_TICKS, dest = destinations(force) }
   local here = M.planet_of(surface)
   if here then
     out.here = here
   end
+  local by, there = storage.f3d_deleted_by or {}, {}
   for _, p in pairs(list) do
-    if #out.l >= MAX_PLATFORMS then
-      break
+    if p.valid then
+      there[M.deleter_key(p)] = true
     end
-    -- Platforms waiting for their starter pack have no surface yet; the panel lists them too.
-    if p.valid and p.scheduled_for_deletion == 0 then
-      out.l[#out.l + 1] = summary(p)
+    local left = p.valid and p.scheduled_for_deletion or 0
+    if left > 0 then
+      if #out.dl < MAX_PLATFORMS then
+        out.dl[#out.dl + 1] = { p.index, p.name, left, by[M.deleter_key(p)] or "" }
+      end
+    elseif p.valid then
+      by[M.deleter_key(p)] = nil -- (brought back in Factorio: whoever deletes it next is somebody else)
+      -- Platforms waiting for their starter pack have no surface yet; the panel lists them too.
+      if M.listed(p) and #out.l < MAX_PLATFORMS then
+        out.l[#out.l + 1] = summary(p)
+      end
     end
   end
+  local ours = force.index .. ":"
+  for key in pairs(by) do
+    if key:sub(1, #ours) == ours and not there[key] then
+      by[key] = nil -- (deleted by now)
+    end
+  end
+  table.sort(out.dl, function(a, b) return a[1] < b[1] end)
   table.sort(out.l, function(a, b) return a.i < b.i end)
   local names = {}
   for _, rec in ipairs(out.l) do
@@ -260,10 +294,12 @@ function M.tick()
     local list = c and platforms_of(c.force)
     busy = list and next(list) ~= nil
   end
-  if busy or game.tick - (s.plat_sent or -IDLE_INTERVAL) >= IDLE_INTERVAL then
+  -- (s.plat_busy: once more when the last platform has just gone, so the client's list empties at once.)
+  if busy or s.plat_busy or game.tick - (s.plat_sent or -IDLE_INTERVAL) >= IDLE_INTERVAL then
     s.plat_sent = game.tick
     M.send()
   end
+  s.plat_busy = busy or nil
 end
 
 ---------------------------------------------------------------------------------------------
@@ -307,7 +343,7 @@ function M.descend(c, planet)
 end
 
 ---------------------------------------------------------------------------------------------
--- Commands from the client: plat_go, plat_sched, plat_pause, plat_board
+-- Commands from the client: plat_pause, plat_board
 
 local function command_platform(cmd)
   local c = puppet.get()
@@ -322,71 +358,7 @@ local function command_platform(cmd)
   return p, c
 end
 
-local function set_records(p, names)
-  local records = {}
-  for _, name in ipairs(names) do
-    records[#records + 1] = { station = name }
-  end
-  if #records == 0 then
-    p.schedule = nil
-  else
-    p.schedule = { current = 1, records = records }
-  end
-end
-
-local function known_destination(force, name)
-  for _, d in ipairs(destinations(force)) do
-    if d == name then
-      return true
-    end
-  end
-  return false
-end
-
--- {i, to}: travel to one place and stay there (a one-stop schedule), and stop pausing.
-function M.go(cmd)
-  local p, c = command_platform(cmd)
-  if not p then
-    return
-  end
-  local to = tostring(cmd.to or "")
-  if not known_destination(c.force, to) then
-    return puppet.refuse_any("Can't travel to " .. to)
-  end
-  local ok, err = pcall(function()
-    set_records(p, { to })
-    p.paused = false
-  end)
-  if not ok then
-    puppet.refuse_any("Can't set the destination: " .. tostring(err))
-  end
-  M.send()
-end
-
--- {i, l = [location names], c?}: the platform's schedule as a list of stops (no wait conditions).
-function M.set_schedule(cmd)
-  local p, c = command_platform(cmd)
-  if not p or type(cmd.l) ~= "table" then
-    return
-  end
-  local names = {}
-  for _, name in ipairs(cmd.l) do
-    if #names < MAX_RECORDS and known_destination(c.force, tostring(name)) then
-      names[#names + 1] = tostring(name)
-    end
-  end
-  local ok, err = pcall(function()
-    set_records(p, names)
-    local current = math.floor(tonumber(cmd.c) or 1)
-    if #names > 0 and current >= 1 and current <= #names then
-      p.get_schedule().go_to_station(current)
-    end
-  end)
-  if not ok then
-    puppet.refuse_any("Can't set the schedule: " .. tostring(err))
-  end
-  M.send()
-end
+M.command_platform = command_platform
 
 -- {i, p = 1 pause / 0 resume}
 function M.pause(cmd)
@@ -397,9 +369,19 @@ function M.pause(cmd)
   end
 end
 
--- {i}: i > 0 boards platform i, which must orbit the character's planet (where a rocket would
--- take it); i = 0 drops to the planet the character's platform is stopped at. The surface change
--- itself is noticed by session.tick, which tells the client.
+-- Whether Factorio itself lets the player the character belongs to cheat: cheat mode, or the map editor. (Both are the
+-- game's own state; a client saying it is a test build proves nothing.)
+local function may_cheat(c)
+  local p = puppet.player_of(c) or puppet.held_for()
+  local ok, yes = pcall(function()
+    return p ~= nil and (p.cheat_mode or p.controller_type == defines.controllers.editor)
+  end)
+  return ok and yes == true
+end
+
+-- {i}: i > 0 boards platform i, which must orbit the character's planet, for a player who may cheat: in the game only a
+-- rocket goes up (`ride`; for tests /f3d-platform board, an admin's); i = 0 drops to the planet the character's platform
+-- is stopped at. The surface change itself is noticed by session.tick, which tells the client.
 function M.board_command(cmd)
   local c = puppet.get()
   if not c then
@@ -422,10 +404,16 @@ function M.board_command(cmd)
     if not p then
       return puppet.refuse_any("No such platform")
     end
+    if p.scheduled_for_deletion ~= 0 then
+      return puppet.refuse_any("That platform is being deleted")
+    end
     local here = M.planet_of(c.surface)
     local loc = p.space_location
     if not (here and loc and loc.name == here) then
       return puppet.refuse_any("That platform isn't in orbit here")
+    end
+    if not may_cheat(c) then
+      return puppet.refuse_any("Only a rocket goes up to a platform: take one at a rocket silo")
     end
     ok, err = M.board(c, p)
   end

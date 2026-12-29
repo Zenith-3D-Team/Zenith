@@ -12,6 +12,7 @@ const Looks := preload("res://scripts/world/looks.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
+const ModelLods := preload("res://scripts/world/model_lods.gd")
 
 var _fails := 0
 
@@ -70,7 +71,9 @@ func _initialize() -> void:
 	_test_downsample()
 	_test_bake_from_world_chunk()
 	_test_palette()
+	_test_cliff_shelf_left_out()
 	_test_palette_refresh()
+	_test_tree_cones()
 	_test_cache()
 	_test_async_cache_and_bake_cap()
 	TestEnv.clean()
@@ -79,6 +82,22 @@ func _initialize() -> void:
 	else:
 		print("FAILS %d" % _fails)
 	quit(1 if _fails > 0 else 0)
+
+
+class FakeBake extends RefCounted:
+	var verts := PackedVector3Array([Vector3(0, -1, 0), Vector3(1, -0.6, 0), Vector3(0, 0.2, 0), Vector3(0, 2, 0)])
+	var colors := PackedColorArray([Color(0, 1, 0, 0), Color(0, 1, 0, 0), Color(1, 0, 0, 0), Color(0, 0, 1, 0)])
+
+
+## The shelf behind a thin cliff (below GroundHeight.CLIFF_SHELF_FROM) gives the horizon's cliff no colour.
+func _test_cliff_shelf_left_out() -> void:
+	var from: float = LodData.GroundHeight.CLIFF_SHELF_FROM
+	var all: Array = LodData.LodPalette._sample_bake(FakeBake.new())
+	var seen: Array = LodData.LodPalette._sample_bake(FakeBake.new(), from)
+	_check((all[1] as Color).g > 0.5 and (seen[1] as Color).is_equal_approx(Color(1, 0, 0)) and (seen[0] as Color).is_equal_approx(Color(0, 0, 1)),
+		"a cliff's sides without its buried shelf (%s, before %s)" % [seen, all])
+	_check(_approx(float(seen[2]), 1.8), "its height from its foot (%s)" % seen[2])
+	_check(LodData.LodPalette._sample_bake(FakeBake.new(), 5.0).is_empty(), "nothing left: no colours")
 
 
 func _test_from_msg_and_rle() -> void:
@@ -614,6 +633,54 @@ func _test_palette_refresh() -> void:
 		and (dh_old._sections[k_belt] as DistantHorizon.SectionState).dirty, "--dh-palette=old dirties every section, no worker")
 	dh.free()
 	dh_old.free()
+
+
+## A tree with leaf cards: its Distant horizon cone takes their colour (the face's mean, as the cone's
+## shading darkens it), asked for when its model isn't made yet; --tree-far-light=old: as before.
+func _test_tree_cones() -> void:
+	var leaf := ShaderMaterial.new()
+	leaf.shader = ModelLods.LeafShader
+	leaf.set_shader_parameter("leaf_tint_count", 1)
+	leaf.set_shader_parameter("leaf_tints", PackedVector3Array([Vector3(1.0, 0.5, 1.0)]))
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3.ZERO, Vector3.RIGHT, Vector3.UP])
+	arrays[Mesh.ARRAY_COLOR] = PackedColorArray([Color(0.4, 0.6, 0.2, 1.0), Color(0.2, 0.2, 0.2, 0.0), Color(0.2, 0.2, 0.2, 0.0)])
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	mesh.surface_set_material(0, leaf)
+	mesh.set_meta(ModelLods.ARRAYS_META, [arrays])
+	var db := _make_protos()
+	var had := ModelLibrary._cache.has("tree-01")
+	var prev: Variant = ModelLibrary._cache.get("tree-01")
+	ModelLibrary._cache.erase("tree-01")
+	var waiting := LodData.LodPalette.build(db, {})
+	_check(waiting.trees_waiting == PackedStringArray(["tree-01"]), "a tree model not made yet is asked for (%s)" % [waiting.trees_waiting])
+
+	ModelLibrary._cache["tree-01"] = mesh
+	var dh := DistantHorizon.new()
+	dh._palette = waiting
+	_check(dh._trees_arrived(), "the palette is rebuilt once the model is there")
+	dh.free()
+	# Vertex colour x 0.65 of the occlusion, over three vertices, x the tint x the leaf pictures' 0.85.
+	var want := Vector3(0.54, 0.74 * 0.5, 0.34) * (0.85 / 3.0)
+	for cached in [false, true]:
+		var pal := LodData.LodPalette.from_snapshot(LodData.LodPalette.snapshot(db, {}, cached))
+		var top: Color = pal.ent_top_colors[2] * LodData.CONE_MEAN
+		var side: Color = pal.ent_side_colors[2]
+		_check(pal.trees_waiting.is_empty() and _approx(top.r, want.x, 0.002) and _approx(top.g, want.y, 0.002)
+			and _approx(top.b, want.z, 0.002) and _approx(side.g, want.y * 0.65, 0.002),
+			"the cone's mean is the leaf cards' colour (cached %s: %s, want %s)" % [cached, top, want])
+
+	Looks.tree_far_light_old = true
+	var old := LodData.LodPalette.build(db, {})
+	Looks.tree_far_light_old = false
+	_check(old.trees_waiting.is_empty() and not _approx(old.ent_top_colors[2].r * LodData.CONE_MEAN, want.x, 0.002),
+		"--tree-far-light=old: not the leaves' colour (%s)" % old.ent_top_colors[2])
+	if had:
+		ModelLibrary._cache["tree-01"] = prev
+	else:
+		ModelLibrary._cache.erase("tree-01")
 
 
 func _test_cache() -> void:

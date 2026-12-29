@@ -139,7 +139,11 @@ def main():
     ap.add_argument("--rcon", action="append", default=[], help="an RCON command before each case (repeatable)")
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "hand-load"))
     ap.add_argument("--ports", default="%d,%d,%d" % PORTS)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Inserter hands under several players", "hand_load", now=a.now, turn_wait=a.turn_wait)
     if a.home is None and not a.save:
         a.home = T.STATIONS["M"]
     out = pathlib.Path(a.out)
@@ -156,6 +160,7 @@ def main():
         try:
             srv.start(wait_timeout=600.0 if a.save else 180.0)
             srv.rcon("/sc rcon.print(1)", timeout=60)
+            print("  ", srv.all_ground(), flush=True)  # ground nobody explored is sent too, as before the switch: figures stay comparable
             if not a.save:
                 for c in T.build_commands():
                     reply = srv.rcon(c, timeout=120)
@@ -187,4 +192,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

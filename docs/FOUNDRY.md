@@ -54,11 +54,27 @@ Run the audit against the checkout that has the installed packs and local snapsh
 
 The working videos use one idle second followed by nine active seconds. The test factory uses real client chunks with synthetic entities. No live Factorio save or ports are involved. Recheck live speed changes, inputs and pause/resume before considering default integration. The steam engine's exposed 24-tooth wheel and pinion retain too much distant geometry. Revisit moving-part detail and the furnace body LOD after the art review.
 
+## Space Age machine finishes
+
+The built-in and optional Foundry packs share six machines. Each GLB contains a 512 × 512 base colour atlas, tangent-space normals and packed occlusion, roughness and metalness. The build bakes contact shading into the stationary casing. Moving parts and the collector's stowed links never cast permanent shadows on it. The Biochamber uses a glossy opaque culture vessel to avoid sorting transparent layers.
+
+The Foundry uses paired ports on each side so the fixed casting can serve either recipe axis. The Cryogenic Plant has six ports and the Biochamber has four. Use the default `zenith` build for both current pipe sets. The `builtin` check compares the capped pipe ends in the client. The `placeholders` build profile targets the older overlapping sleeves.
+
+```powershell
+$machines = "foundry,recycler,cryogenic-plant,biochamber,biolab,asteroid-collector"
+$ports = "foundry,cryogenic-plant,biochamber"
+python tools/model_art/build.py --models $machines
+python tools/model_art/check_ports.py --profile zenith --models $ports
+python tools/model_art/check_ports.py --profile builtin --models $ports
+```
+
+The pack manifests control five working clips. The collector keeps its head, two jaws and 24 links under the control of `collectors.gd`. After importing the updated GLBs, run `model_load_test.gd` on the six built-in machines to check their material bindings and animation parts.
+
 ## Foundry Orbital
 
 Use `-- --models="<absolute path to model-packs/foundry-orbital>" --models-first` to preview the opt-in pair. Omit both options to restore normal pack selection. The downloadable ZIP includes only the manifest and two original GLBs.
 
-Factorio reports the silo phase and launch order. The [pack manifest](../model-packs/foundry-orbital/pack.json) supplies the visual timing, arm layout and effect settings through [animation profiles](PACK-ANIMATIONS.md). The doors take 3.85 seconds to open and the lift takes 6.5 seconds to rise. Smoke uses 0.2 times the default intensity and shake uses 0.7 times the default amplitude. The GLB defines the meshes and pivots for `anim_door_silo_e`, `anim_door_silo_w`, `anim_fan_silo` and `anim_lift_silo`. Keep the rocket as one rigid mesh with its base at zero. The launcher uses the door bounds to locate the shaft and reads the lower rocket geometry for the four side plumes. The pack's 15.5-tile sink leaves 6.78 tiles of the current model above ground when raised.
+Factorio reports the silo phase and launch order. The [pack manifest](../model-packs/foundry-orbital/pack.json) supplies the visual timing, arm layout and effect settings through [animation profiles](MODEL-PACK-STANDARD.md#84-profiles-in-packjson). The doors take 3.85 seconds to open and the lift takes 6.5 seconds to rise. Smoke uses 0.2 times the default intensity and shake uses 0.7 times the default amplitude. The GLB defines the meshes and pivots for `anim_door_silo_e`, `anim_door_silo_w`, `anim_fan_silo` and `anim_lift_silo`. Keep the rocket as one rigid mesh with its base at zero. The launcher uses the door bounds to locate the shaft and reads the lower rocket geometry for the four side plumes. The pack's 15.5-tile sink leaves 6.78 tiles of the current model above ground when raised.
 
 Use Python with Pillow and NumPy, the custom editor, FFmpeg and ffprobe. The review uses local, staged events. Retain reference images in ignored review folders only.
 
@@ -76,7 +92,19 @@ python tools/model_art/gallery_orbit.py $review --compare
 
 Review the service arms, smoke density, full rocket proportions and mid-distance pad LOD before promotion. Smoke is hidden only in the inspection clip. The clearance proof excludes the concealed pit floor. Live and ridden launches still need verification.
 
+### The thruster's jet
+
+`thruster.parts` in the Foundry manifest gives `spin_fan` and `spin_rotor` opposite speeds and a 0.53 second period round their local Y axes. The reported working state drives both pumps and the glowing throat. The bridge sends only on or off, so the ignition and cooldown curves are Zenith's own: as the pumps spin up, the nozzle lights first and a pink plume with a blue-violet wake grows behind it.
+
+The optional `anim_glow_orbital` node is an emissive glTF *Blend* surface for that jet. Its shader is written for the Foundry nozzle alone: the lip at (0, -0.25, 5.07) and a 12.4-tile tapered sleeve straight aft along local +Z, parallel to the deck. The sleeve counts towards the triangle budget, and stays out of the shadow mesh, the far terrain batches and the preview's framing. A thruster of another shape leaves the node out and gets the usual spark effect.
+
+### Checking pack motion
+
+`python tools/check.py --done --area models --downstream` runs the `pack_*_test.gd` scripts: choosing a profile, baking clips, rigid parts, the launch, vehicles, the character and gaits. Start the client with `-- --pack-animations=off` to see the same models with Zenith's own motion.
+
 ## Batch 003 (core production and fluid processing)
+
+The blue and yellow-green assemblers use a diagonal shaft with upright gears, a guided press and a cooling fan. Tier 3 adds a second pinion and gear rim on the common shaft. The `working` clips retain five and six moving parts respectively. The pack sets their cycle times to 0.8 and 0.6 seconds. The client selects fluid covers per recipe. Keep both centre ports clear when changing the frame.
 
 `tools/model_art/mechanisms.py` provides shared parametric gears (with tooth-clearance and exact `-N1/N2` speed-ratio validation), constant-length crank-slider linkages, motors, flanges, ladders and handrails used by `assemblers.py`, `chemical.py`, `refinery.py` and `lab.py` (`assembling-machine-2`, `assembling-machine-3`, `chemical-plant` in 4 directions, `oil-refinery` with 5 fluid ports, and `lab`).
 
@@ -89,7 +117,7 @@ python tools/model_art/gallery.py $review --hub
 
 ## Batch 004 (Factorio 4-direction fidelity rework)
 
-`tools/model_art/foundry_machine.py` (`foundry`, `7,762` tris), `tools/model_art/em_plant.py` (`electromagnetic-plant`, `9,832` tris), and 4-direction Factorio HR geometry overhauls of `tools/model_art/chemical.py` (`chemical-plant` across all 4 directional GLBs, `7,312` tris) and `tools/model_art/refinery.py` (`oil-refinery`, `8,930` tris). Adds Factorio-calibrated dielectric/emissive swatches + two-tone rust/soot procedural weathering in `finish.py`, `curved_pipe`/`dome`/`corrugated_hose`/`truss_cage` helpers in `mechanisms.py`, and `client/tests/art_4dir.gd` + `tools/model_art/compare_4dir.py` for 45-degree orthographic 4-direction comparisons against local Factorio 2.1 HR sprites.
+`tools/model_art/foundry_machine.py` (`foundry`, `12,584` tris), `tools/model_art/em_plant.py` (`electromagnetic-plant`, `9,832` tris), and 4-direction Factorio HR geometry overhauls of `tools/model_art/chemical.py` (`chemical-plant` across all 4 directional GLBs, `7,312` tris) and `tools/model_art/refinery.py` (`oil-refinery`, `8,930` tris). Adds Factorio-calibrated dielectric/emissive swatches + two-tone rust/soot procedural weathering in `finish.py`, `curved_pipe`/`dome`/`corrugated_hose`/`truss_cage` helpers in `mechanisms.py`, and `client/tests/art_4dir.gd` + `tools/model_art/compare_4dir.py` for 45-degree orthographic 4-direction comparisons against local Factorio 2.1 HR sprites.
 
 ```powershell
 $review = "art-src/model-review/batch-004"
@@ -143,9 +171,9 @@ python tools/model_art/gallery.py $review --batch 007 --hub
 ## Batches 008–011 (20-model circuits, Space Age, orbital, rail & heat wave)
 
 - **Batch 008 (`tools/model_art/circuits_signals.py`):** `arithmetic-combinator` (`1,402` tris), `decider-combinator` (`1,356` tris), `constant-combinator` (`816` tris), `small-lamp` (`412` tris matching `lamp_lights.gd` height `0.60`), and `programmable-speaker` (`1,016` tris). Uses slot 64 `'signal_red'` LED emissive swatch.
-- **Batch 009 (`tools/model_art/space_industrial.py`):** `crusher` (`3,276` tris + `crusher-east` `2,974` tris), `recycler` (`4,162` tris), `big-mining-drill` (`7,308` tris, 4 Zenith ports), `cryogenic-plant` (`7,736` tris, 6 Zenith ports), and `biochamber` (`5,520` tris, 4 Zenith ports).
-- **Batch 010 (`tools/model_art/space_orbital.py`):** `asteroid-collector` (`5,004` tris preserving `collectors.gd` reach pivots), `thruster` (`7,310` tris, 4 Zenith fuel/oxidizer ports), `agricultural-tower` (`5,012` tris), `biolab` (`6,114` tris), and `train-stop` (`2,920` tris).
-- **Batch 011 (`tools/model_art/orbital_infra.py`):** `space-platform-hub` (`8,364` tris preserving cargo-pod hatch hooks), `cargo-bay` + 12 modular autotile variants (`2,172` base tris), `rail-signal` (`912` tris) and `rail-chain-signal` (`708` tris) preserving `anim_lit_*` nodes, and all 17 `heat-pipe` tile pieces (`184–440` tris preserving `'hot'` thermal glow).
+- **Batch 009 (`tools/model_art/space_industrial.py`):** `crusher` (`3,276` tris + `crusher-east` `2,974` tris), `recycler` (`8,170` tris), `big-mining-drill` (`7,308` tris, 4 Zenith ports), `cryogenic-plant` (`13,716` tris, 6 Zenith ports), and `biochamber` (`5,998` tris, 4 Zenith ports).
+- **Batch 010 (`tools/model_art/space_orbital.py`):** `asteroid-collector` (`9,922` tris preserving `collectors.gd` reach pivots), `thruster` (`12,918` tris including the animated exhaust, 4 Zenith fuel/oxidizer ports), `agricultural-tower` (`5,012` tris), `biolab` (`10,954` tris), and `train-stop` (`2,920` tris).
+- **Batch 011 (`tools/model_art/orbital_infra.py`):** `space-platform-hub` (`15,012` tris preserving cargo-pod hatch hooks), `cargo-bay` + 12 modular autotile variants (`5,572` base tris), `rail-signal` (`912` tris) and `rail-chain-signal` (`708` tris) preserving `anim_lit_*` nodes, and all 17 `heat-pipe` tile pieces (`184–440` tris preserving `'hot'` thermal glow).
 
 ## Batches 012–015 (11 Wube3DP replacements + 9 Space Age & grid entities)
 

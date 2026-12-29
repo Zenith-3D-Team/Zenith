@@ -16,6 +16,7 @@ extends RefCounted
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const FreeLater := preload("res://scripts/world/free_later.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 
@@ -332,6 +333,8 @@ class Codec:
 			return []
 		var unc := hdr.decode_u32(12)
 		if unc < 12 or unc > MAX_FILE_BYTES:
+			return []
+		if not SafeFile.is_whole_compressed(path):
 			return []
 		var f := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 		if f == null:

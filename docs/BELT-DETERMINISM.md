@@ -493,6 +493,12 @@ hand's last 16 positions. Of 2,107 takes, 2,101 have their item on the belt the 
 not: an item fed and taken on one tick, not looked into):
 - **Lane:** always the hand's near lane (the lane on the inserter's side: line 2 of an east belt with the hand south of
   it, line 1 of a west one; the long-handed hands' too), never the other: 2,101 of 2,101.
+- **Which lane, on every piece (`python tools/belt_live/hand_lanes.py run`; headless 2.1, a fast inserter, 24 pieces in 4 directions,
+  up to 20 takes or puts each, every direction alike):** the lane whose middle is nearest the inserter; a belt running straight
+  towards or away from the hand ties: line 1. On a splitter only the output lines (5-8) count. 96 of 96 cases. With nothing the
+  hand wants on that lane of the belt (empty, or another item with a filter or a machine that has no use for it): the other lane
+  of the pair, every take. Both lanes mixed: either, by what is there. **Puts** go on the other lane of that pair, on a splitter's
+  input lines (1-4), 96 of 96 onto an empty piece; on a turn at the lane's middle less a step.
 - **Item:** the hindmost item of that lane on that belt (the highest line position, the one that came onto the belt
   last) as the lane stood the tick before the take: **2,101 of 2,101 (100%)**, every row: flowing, standing, sparse,
   packed, yellow / fast / express, basic / fast / bulk / long-handed, across / towards / away, a curve. Not by distance
@@ -660,7 +666,7 @@ with what the game did):
 3. A blocked record: the forecast is void; nothing is put until a landed record or a read of the belt.
 4. A landed record: the put happened in `(tick - ticks, tick]`; the read of the belt that comes in the same update is
    the truth (place the items by it).
-5. A take record: take `count` of `item` off `belt` at a tick in `(tick - ticks, tick]`: the bridge cannot name
+5. A take record (`count`: what the hand holds more than at its last look, also for one that fills a machine): take `count` of `item` off `belt` at a tick in `(tick - ticks, tick]`: the bridge cannot name
    which (rule 6 above), so take the one nearest the inserter's pickup point on either lane and let the next read of
    the lane put the ids right.
 6. An `ie` record of the same inserter (it came inside the square) takes over: drop what the hand records left

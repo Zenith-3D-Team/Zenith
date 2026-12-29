@@ -52,11 +52,14 @@ func _run() -> void:
 	_sweep_parity()
 	_test_store_and_epoch(nat)
 	_test_mv_ingest()
+	_test_mv_ingest_large_units()
 	_test_robot_swarm_and_docking(nat)
 	_test_robot_items_packing(nat)
 	_test_creatures_packing(nat)
 	_test_demolishers_packing()
 	_test_combat_health_bars(nat)
+	_test_health_pips(nat)
+	_test_stickers(nat)
 	print("movers_native_test: %d failures" % _fails)
 	quit(1 if _fails > 0 else 0)
 
@@ -311,6 +314,25 @@ func _test_mv_ingest() -> void:
 	print("BENCH mv_ingest (1500 movers): stationary = %d us, all_moved = %d us" % [stat_us, move_us])
 
 
+## A large old save's unit numbers (above 16,777,216, where float32 no longer holds every whole number)
+## come back from mv_ingest exactly, in the creatures-moved and fog lists.
+func _test_mv_ingest_large_units() -> void:
+	var nat := MoverRecords.new_store()
+	var recs := MoverRecords.new()
+	recs.frame(100.0, 60.0, 0.016)
+	recs.reserve(1)
+	var sl := recs.alloc()
+	var unit := 16777217
+	var sp: Array[Vector3] = [Vector3.ZERO]
+	var tk: Array[float] = [100.0]
+	recs.write(sl, sp, tk, MoverRecords.ANIMATED, 2.0, 0.0, 0.0, 100.0, 4.0, 2.0, 2.0, 2.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+	nat.mv_register(unit, 5, 0, 0, 0, true, sl, MoverRecords.ANIMATED, 2.0, Vector4.ZERO,
+		100.0, 0.0, 2.0, 4.0, 0.0, false, true, false, true, tk, sp, Vector3.ZERO, Vector3.ZERO, 0, 0)
+	var res: Array = nat.mv_ingest(PackedInt32Array([unit, 5, 512, 0, 0]), false, 0, 102.0, 60.0, 102.0, 2.0, 2.0, 0.25, 2.0, 12.0, 1.6, 40.0, 8.0, true, recs.store())
+	_check(res[2].size() == 4 and int(res[2][0]) == unit, "mv_ingest creature list keeps unit %d (got %s)" % [unit, res[2]])
+	_check(res[3].size() == 3 and int(res[3][0]) == unit, "mv_ingest fog list keeps unit %d (got %s)" % [unit, res[3]])
+
+
 func _test_robot_swarm_and_docking(nat: RefCounted) -> void:
 	var n := 1000
 	var slots := PackedInt32Array()
@@ -505,6 +527,66 @@ func _test_demolishers_packing() -> void:
 	_check(parts.size() == segs_per and is_equal_approx((parts[0][1] as Vector3).z, 2.0 - 2.2) and is_equal_approx((parts[1][1] as Vector3).z, 4.0),
 		"demolisher_parts_of returns head-lead & mid-lerp positions (%s, %s)" % [parts[0][1], parts[1][1]])
 	print("BENCH Demolishers: %d units x %d segs = %d us" % [units, segs_per, dm_us])
+
+
+## Factorio's bars: as many pips as fit the selection box, filled and coloured as measured in its pictures.
+func _test_health_pips(nat: RefCounted) -> void:
+	if not nat.has_method("pack_health_pips"):
+		_check(false, "pack_health_pips missing (DLL not rebuilt)")
+		return
+	# Widths 5, 4, 3, 2, 1.6 and 1.8 tiles at a quarter (the tank's 0.2) of their health; then a shield, yellow, green, dead low.
+	var wide := [5.0, 4.0, 3.0, 2.0, 1.6, 1.8, 0.8, 2.0, 2.0, 2.0]
+	var ratios := PackedFloat32Array([0.25, 0.25, 0.25, 0.25, 0.25, 0.2, 0.82, 0.5, 0.78, 0.001])
+	var kinds := PackedByteArray([0, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+	var want := [[22, 5, 0], [18, 4, 0], [13, 3, 0], [9, 2, 0], [7, 1, 0], [8, 1, 0], [3, 2, 3], [9, 4, 1], [9, 7, 2], [9, 1, 0]]
+	var feet := PackedVector3Array()
+	var dims := PackedFloat32Array()
+	for i in wide.size():
+		feet.append(Vector3(i * 10.0, 0.0, 7.0))
+		dims.append_array(PackedFloat32Array([wide[i] * 0.5, wide[i] * 0.5, wide[i], 1.0 if kinds[i] == 1 else 0.0]))
+	var pitch := Basis(Vector3.RIGHT, -PI / 2.0)  # straight down, north up
+	var slots := PackedInt32Array()
+	slots.resize(wide.size())
+	slots.fill(-1)
+	var buf: PackedFloat32Array = nat.pack_health_pips(pitch, feet, slots, dims, ratios, kinds, 20)
+	_check(buf.size() == 20 * 16, "pack_health_pips fills the capacity: %d" % buf.size())
+	for i in wide.size():
+		var o := i * 16
+		_check([int(buf[o + 12]), int(buf[o + 13]), int(buf[o + 14])] == want[i], "pips of bar %d: %s, not %s" % [i, buf.slice(o + 12, o + 15), want[i]])
+		var bar := float(want[i][0]) * 7.0 / 32.0
+		var row := 1.5 if kinds[i] == 1 else 0.5
+		_check(absf(buf[o + 3] - (i * 10.0 - wide[i] * 0.5 + bar * 0.5)) < 1e-4 and absf(buf[o + 11] - (7.0 + wide[i] * 0.5 + row * 7.0 / 32.0)) < 1e-4,
+			"bar %d hangs from the box's lower left corner: %s" % [i, [buf[o + 3], buf[o + 11]]])
+		_check(absf(Vector3(buf[o], buf[o + 4], buf[o + 8]).length() - bar) < 1e-4, "bar %d is its pips wide" % i)
+
+
+func _test_stickers(nat: RefCounted) -> void:
+	if not nat.has_method("pack_stickers"):
+		_check(false, "pack_stickers missing (DLL not rebuilt)")
+		return
+	# (half width, lowest, highest, seed, ticks left, towards the camera): five cards, a lone one, one gone, one run out.
+	var feet := PackedVector3Array([Vector3(10.0, 0.0, 20.0), Vector3(50.0, 1.0, 60.0), Vector3.ZERO, Vector3.ZERO])
+	var slots := PackedInt32Array([-1, -1, -2, -1])
+	var owners := PackedFloat32Array([0.3, 0.2, 1.0, 100.0, 900.0, 0.0, 0.5, 0.0, 2.0, 101.0, 900.0, 0.0,
+		0.5, 0.0, 2.0, 102.0, 900.0, 0.0, 0.5, 0.0, 2.0, 103.0, 3.0, 0.0])
+	var counts := PackedInt32Array([5, 1, 1, 1])
+	var eye := Vector3(10.0, 30.0, 20.0)
+	var buf: PackedFloat32Array = nat.pack_stickers(feet, slots, owners, counts, eye, Vector2(1.05, 1.6), Color(2.0, 2.0, 2.0, 0.5), 90, 12.0, 5.0, 10)
+	var again: PackedFloat32Array = nat.pack_stickers(feet, slots, owners, counts, eye, Vector2(1.05, 1.6), Color(2.0, 2.0, 2.0, 0.5), 90, 13.0, 6.0, 10)
+	_check(buf.size() == 10 * 20, "pack_stickers fills the capacity: %d" % buf.size())
+	var inside := true
+	var stepped := true
+	for i in 5:
+		var o := i * 20
+		inside = inside and Vector2(buf[o + 3] - 10.0, buf[o + 11] - 20.0).length() <= 0.3001 and buf[o + 7] >= 0.2 and buf[o + 7] <= 1.0
+		stepped = stepped and int(again[o + 16]) == (int(buf[o + 16]) + 1) % 90 and buf[o + 3] == again[o + 3]
+	_check(inside, "the cards lie within the owner's box")
+	_check(stepped, "each plays on by one frame where it is")
+	_check(buf[5 * 20 + 3] == 50.0 and is_equal_approx(buf[5 * 20 + 7], 2.0) and is_equal_approx(buf[5 * 20 + 15], 0.5), "a lone card sits in the middle, in its tint")
+	_check(buf[6 * 20] == 0.0 and buf[7 * 20] == 0.0, "nothing for one that is gone or whose time is up")
+	owners[5] = 2.0
+	buf = nat.pack_stickers(feet, slots, owners, counts, eye, Vector2(1.05, 1.6), Color.WHITE, 90, 12.0, 5.0, 10)
+	_check(buf[7] >= 2.2 - 1e-4, "pushed out of the body, towards the camera above: %.2f" % buf[7])
 
 
 func _test_combat_health_bars(nat: RefCounted) -> void:

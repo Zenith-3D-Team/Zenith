@@ -7,6 +7,7 @@ local mp = require("scripts.mp")
 local rate = require("scripts.rate")
 local write = require("scripts.belt_sim_write")
 local launch = require("scripts.launch_session")
+local loaded = require("scripts.loaded")
 
 local M = {}
 
@@ -36,7 +37,7 @@ M.OPTIONS = { feed_edges = true, full_area = true, inputs_first = true, line_rer
   ins_driven = true, ins_ho = true, ins_window = 4, quiet_pc = true, quiet_pc_max = 3600,
   two_call_full = 16, settled_flow_only = true, watch_lean = true, scan_incremental = true, wake_strict = true,
   bre_bump = true, dl_repeat = 2, drift_quiet = true, machine_sleep = true, splitter_sleep = true,
-  drift_ins_quiet = true, splitter_tier = true, splitter_near = 56, splitter_far_skip = 3,
+  drift_ins_quiet = true, splitter_tier = true, splitter_near = 56, splitter_far_skip = 3, splitter_screen = true,
   step_dc = true, spool_clients = true,
   fs_bands = true, fs_near = 64, fs_band = 48, fs_growth = 2, fs_max = 3600, fs_tails_band = 2, fs_squeeze_max = 8,
   fs_cap = 200000, fs_parts = 4, fs_reload_far = 64, fs_subs = true, grp = false, sx_packed = true, sx_beat = 300, sx_units = 3000,
@@ -48,13 +49,14 @@ M.OPTIONS = { feed_edges = true, full_area = true, inputs_first = true, line_rer
   sched_seek_lean = true, sched_shed = true, sched_shed_p = 12, sched_plain_reads = true, sched_world = true,
   sched_hold_prog = true, sched_find_newest = true, sched_observe = false, sched_status_lazy = true,
   put_log = false, walk_far_fix = true, walk_load_prio = false,
-  hand_puts = true, hand_takes = true, hand_verify = 600, hand_p = 6,
+  hand_puts = true, hand_takes = true, hand_held = true, hand_verify = 600, hand_p = 6,
   split_quiet = false, split_quiet_packed = true, split_teach = 2, split_verify = 300, split_verify_max = 3600, split_hold = 1800, split_p = 6,
-  sxp_fix = false, sxp_fine = 0, sxp_fine_units = 600,
-  cert_reads = true, cert_ceil = 48, cert_p = 6, cert_confirm = 20, cert_high = 850, cert_units = 60, cert_reserve = 40,
+  sxp_fix = false, sxp_fine = 0, sxp_fine_units = 600, sx_turns = 6, view_pace = 1, sx_leave_now = true, anchor_view = 2,
+  cert_reads = true, cert_ceil = 48, cert_p = 6, cert_confirm = 20, cert_high = 850, cert_units = 60, cert_reserve = 40, cert_view = 300, view_turn = true,
   edge_flow = true, edge_flow_cap = 512, edge_flow_open = 1, edge_flow_dead = true,  -- edge flow on by default (owner)
-  edge_flow_lean = true, edge_flow_late = 300, edge_flow_flush_even = true, edge_watch_lean = true, edge_next_dirty = true,
-  ins_eager = false, event_lean = false,
+  edge_flow_lean = true, edge_flow_late = 300, edge_flow_flush_even = true, edge_watch_lean = true, edge_next_dirty = true, edge_flow_list = true,
+  ins_eager = false, event_lean = false, cert_whole = false, dc_lean = true, kind_lean = true, id_handles = true, id_handles_check = false, hand_keep = true, edge_keep = 128, edge_keep_ids = true, edge_empty_free = true,
+  let_repeat = 2, bre_keep_left = true, bre_gone = true, prune_carry = true, edge_gap_tick = true,
   mach_anchor = true, anchor_cap = 256, anchor_swing_sleep = true, anchor_pnet = true, anchor_no_win = true, anchor_put_ir = false,
   sxp_stand_skip = false, sxp_stand_sleep = false, bre_run_v2 = true, tail_lean = true,
   pace = true, freeze_watch = true, walk_lead = 0, walk_scan_finds = 2,
@@ -67,8 +69,12 @@ M.OPTIONS = { feed_edges = true, full_area = true, inputs_first = true, line_rer
   opt_034_master = true, cert_sched_034 = true, split_evid_034 = true, lane_wake_034 = true,
   scan_retain_034 = true, anchor_034 = true, anchor_chest_034 = true,
   craft_events_034 = true, craft_events_count_only = false, hand_geom_034 = true, drill_sched_034 = true,
-  settled_packed_noread = true, anchor_retry_backoff = true, skip_flow_loader_guard = true,
-  split_pulse_audit = true, edge_heartbeat = true }
+  settled_packed_noread = true,
+  edge_heartbeat = true,
+  -- (belt_sim_edge.lua, belt_sim_ahead.lua: Experimental, owner belts, off, graduation 0.3.4)
+  edge_flow_end = false, splitter_ahead = 0,
+  -- (belt_playback.lua: Experimental, owner belts, off, graduation 0.3.5)
+  playback = false, playback_every = 6, playback_lanes = 900, playback_lanes_1 = 450, playback_lanes_2 = 0 }
 M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "bound", "actor_backoff", "drift_far",
   "bre_cap", "quiet_backoff", "pc_ids", "hold_inputs", "area", "trace_near", "trace_hops", "trace_down",
   "checkpoints", "crossings", "own_rate", "period_max", "drift_watched", "walk_load", "walk_near", "send_cap",
@@ -77,7 +83,7 @@ M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "b
   "far_units", "target_spots", "drill_tails", "built_now", "lane_next", "near_spool", "ins_driven", "ins_ho",
   "ins_window", "quiet_pc", "quiet_pc_max", "two_call_full", "settled_flow_only", "watch_lean", "scan_incremental",
   "wake_strict", "bre_bump", "dl_repeat", "drift_quiet", "machine_sleep", "splitter_sleep",
-  "drift_ins_quiet", "splitter_tier", "splitter_near", "splitter_far_skip", "step_dc", "spool_clients",
+  "drift_ins_quiet", "splitter_tier", "splitter_near", "splitter_far_skip", "splitter_screen", "step_dc", "spool_clients",
   "fs_bands", "fs_near", "fs_band", "fs_growth", "fs_max", "fs_tails_band", "fs_squeeze_max",
   "fs_cap", "fs_parts", "fs_reload_far", "fs_subs", "grp", "sx_packed", "sx_beat", "sx_units",
   "sched", "sched_send", "sched_cap", "sched_verify_max", "grp_beat",
@@ -86,13 +92,14 @@ M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "b
   "grp_nopc", "grp_norun", "sched_noread",
   "sched_seek_lean", "sched_shed", "sched_shed_p", "sched_plain_reads", "sched_world",
   "sched_hold_prog", "sched_find_newest", "sched_observe", "sched_status_lazy", "put_log", "walk_far_fix",
-  "walk_load_prio", "hand_puts", "hand_takes", "hand_verify", "hand_p",
+  "walk_load_prio", "hand_puts", "hand_takes", "hand_held", "hand_verify", "hand_p",
   "split_quiet", "split_quiet_packed", "split_teach", "split_verify", "split_verify_max", "split_hold", "split_p",
-  "sxp_fix", "sxp_fine", "sxp_fine_units",
-  "cert_reads", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve",
+  "sxp_fix", "sxp_fine", "sxp_fine_units", "sx_turns", "view_pace", "sx_leave_now", "anchor_view",
+  "cert_reads", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve", "cert_view", "view_turn",
   "edge_flow", "edge_flow_cap", "edge_flow_open", "edge_flow_dead",
-  "edge_flow_lean", "edge_flow_late", "edge_flow_flush_even", "edge_watch_lean", "edge_next_dirty",
-  "ins_eager", "event_lean",
+  "edge_flow_lean", "edge_flow_late", "edge_flow_flush_even", "edge_watch_lean", "edge_next_dirty", "edge_flow_list",
+  "ins_eager", "event_lean", "cert_whole", "dc_lean", "kind_lean", "id_handles", "id_handles_check", "hand_keep", "edge_keep", "edge_keep_ids", "edge_empty_free",
+  "let_repeat", "bre_keep_left", "bre_gone", "prune_carry", "edge_gap_tick",
   "mach_anchor", "anchor_cap", "anchor_swing_sleep", "anchor_pnet", "anchor_no_win", "anchor_put_ir",
   "sxp_stand_skip", "sxp_stand_sleep", "bre_run_v2", "tail_lean",
   "pace", "freeze_watch", "walk_lead", "walk_scan_finds",
@@ -104,8 +111,9 @@ M.OPTION_ORDER = { "feed_edges", "full_area", "inputs_first", "line_rereads", "b
   "opt_034_master", "cert_sched_034", "split_evid_034", "lane_wake_034",
   "scan_retain_034", "anchor_034", "anchor_chest_034",
   "craft_events_034", "craft_events_count_only", "hand_geom_034", "drill_sched_034",
-  "settled_packed_noread", "anchor_retry_backoff", "skip_flow_loader_guard",
-  "split_pulse_audit", "edge_heartbeat" }
+  "settled_packed_noread",
+  "edge_heartbeat", "edge_flow_end", "splitter_ahead",
+  "playback", "playback_every", "playback_lanes", "playback_lanes_1", "playback_lanes_2" }
 -- The values a word switch takes.
 M.OPTION_VALUES = { area = { square = true, trace = true }, crossings = { sim = true, game = true, hints = true } }
 -- Numbers allowed past the usual 100000 (`/f3d-bs`).
@@ -434,7 +442,7 @@ function M.option_command(param, bs)
       .. (raw_bs[k] == nil and "" or " (set)")
   end
   out[#out + 1] = "[Zenith] belt simulation switches: " .. table.concat(parts, ", ")
-  local rev = package.loaded["scripts.recipe_events"]
+  local rev = loaded.get("recipe_events")
   if O.craft_events_034 == true and rev and rev.enabled and not rev.enabled() then
     out[#out + 1] = "[Zenith] note: craft_events_034 is on, but startup setting f3d-craft-events is off"
   end
@@ -524,6 +532,18 @@ function M.screen_ring()
   return vr and math.max(16, math.min(vr, max_r)) or def_r
 end
 
+-- How far from the focus a splitter is told of (its rows, hints and held inputs): splitter_near, but with splitter_screen
+-- no further than the client's view. Those past it are checked too seldom for that: told late, an input stands or runs on
+-- in the client and a gap opens after the splitter; not told at all, the client's own rules keep it full. A splitter_near
+-- set by hand counts as it is.
+function M.splitter_near()
+  local near = tonumber(O.splitter_near) or 56
+  if O.splitter_screen and not (storage.f3d_bs and storage.f3d_bs.splitter_near ~= nil) then
+    return math.min(near, M.screen_ring())
+  end
+  return near
+end
+
 -- Effective far_tier settings (enabled, far_ring, far_units): honors an explicit
 -- `/f3d-bs far_tier` choice; otherwise auto-engages under `bs_budget_yield` when `rate >= 1`
 -- (and at `rate == 0` when `splitter_fix` has a viewport `focus.vr` smaller than `wanted_radius`).
@@ -539,6 +559,10 @@ function M.effective_far_tier()
       r = M.pace_level()
       if fix then
         local sr = M.screen_ring()
+        if r >= 2 and M.view_level(r) < r then
+          -- (view_pace: every belt on screen stays in the near tier, the rest is cut as the level says.)
+          return true, sr, r >= 3 and 120 or 280
+        end
         if r >= 3 then
           return true, math.min(sr, 28), 120
         elseif r == 2 then
@@ -638,7 +662,7 @@ function M.fs_cap_share()
     return math.huge
   end
   local me = storage.f3d
-  local session = package.loaded["scripts.session"]
+  local session = loaded.get("session")
   local first = session and session.first_state and session.first_state() or me
   local n, others = 0, 0
   local function count(st)
@@ -672,7 +696,9 @@ function M.bound_units(bound_override)
     return math.huge
   end
   if perf.on("bs_budget_yield") then
-    local r = mp.belt_level()
+    -- (view_pace: at levels 2 and 3 the bound of a shrunk budget cut the square from 320 tiles to 30, and the belts outside
+    -- it went from the drawing: what the last lines here say of levels 0 and 1 holds for them too.)
+    local r = M.view_level(mp.belt_level())
     if perf.on("call_pace") then
       if r >= 3 then
         local floor_u = math.max(240, floor(budget.FLOOR_PACE * share * UNITS_PER_BUDGET_UNIT))
@@ -716,7 +742,8 @@ function M.bound(b, units, period, loading, bs)
   -- (area trace: the near square is what is cut and grown; the belts traced from it follow.)
   local want = M.trace_on() and math.max(1, floor(tonumber(O.trace_near) or 48)) or M.wanted_radius()
   local bmin = bs.bound_min
-  if perf.on("bs_budget_yield") and mp.belt_level() >= 3 then
+  local bl = mp.belt_level()
+  if perf.on("bs_budget_yield") and (bl >= 3 or M.view_level(bl) < bl) then
     bmin = math.max(bmin, perf.on("splitter_fix") and M.screen_ring() or 32)
   end
   local cur = math.min(b.cut or want, want)
@@ -760,7 +787,7 @@ end
 function M.rate_cap()
   if O.own_rate then
     if perf.on("bs_budget_yield") and (not storage.f3d_bs or storage.f3d_bs.period_max == nil) then
-      local r = mp.belt_level()
+      local r = M.view_level(mp.belt_level())
       if perf.on("call_pace") then
         if r >= 3 then
           return (budget.limit() <= 90 or (storage.f3d and storage.f3d.gov_belts == 3)) and 24 or 18
@@ -788,11 +815,41 @@ function M.pace_level()
   return bp > r and bp or r
 end
 
+-- (belts_after) The rate levels that pass before the belts feel one: at levels 1 and 2 only other things give way.
+local BELTS_AFTER = 2
+
+-- The level the edge's and the queues' caps go by: the pace level, or with belts_after the belts' own on screen
+-- (these caps cut lanes, machines and hands the view shows too).
+function M.queue_level()
+  local r = M.pace_level()
+  if perf.on("call_pace") and perf.on("belts_after") then
+    return M.view_level(r)
+  end
+  return r
+end
+
+-- (view_pace) The level the belts on screen go by at level r: never past view_pace (1; 3: as before). call_pace's deeper
+-- levels made their updates 12 to 24 ticks apart and cut the splitters' reads to 30 and 15 %, which opened gaps of up to
+-- 16 tiles in the drawing. Belts lose last (the owner's rule): what is off screen is still cut by the level itself. The
+-- governor's own belt level (gov_belts, several players) counts in full: it is its last step, everything else went first.
+function M.view_level(r)
+  local most = perf.on("call_pace") and tonumber(O.view_pace) or 3
+  -- (belts_after, perf.lua: the belts on screen feel level r - BELTS_AFTER, so none until level 3.)
+  if perf.on("call_pace") and perf.on("belts_after") then
+    local late = math.max(0, math.min(most, r - BELTS_AFTER))
+    return math.max(late, math.min(r, storage.f3d and storage.f3d.gov_belts or 0))
+  end
+  if r <= most then
+    return r
+  end
+  return math.max(most, math.min(r, storage.f3d and storage.f3d.gov_belts or 0))
+end
+
 function M.extra_scale()
   if not perf.on("call_pace") then
     return 1
   end
-  local r = M.pace_level()
+  local r = M.view_level(M.pace_level())
   if r >= 3 then
     return 0.15
   elseif r == 2 then
@@ -803,14 +860,40 @@ function M.extra_scale()
   return 1
 end
 
+-- (edge_keep) How many lanes leading out are still reported at levels 2 and 3 (0: none, as before). Without the reports the
+-- client goes by its reads, and takes a full line that creeps (another front item at every read) for one that runs: it
+-- ran off at the edge, and the hole opened behind the first splitter whose input waits for news, in the middle of the view.
+function M.edge_kept()
+  return math.max(0, floor(tonumber(O.edge_keep) or 0))
+end
+
+-- (edge_keep_ids) Whether a lane kept by edge_keep is still checked by its end items, and its wall sent, although its runs are:
+-- at levels 2 and 3. The runs go by the front's place, so an item an inserter takes or a side-load puts there counts as the
+-- belt moving, and at these levels the read that would put it right is seconds away.
+function M.edge_ids()
+  return O.edge_keep_ids and M.edge_kept() > 0 and perf.on("call_pace") and M.pace_level() >= 2
+end
+
+-- (With edge_keep the edge goes by the level the belts on screen go by: they are what runs off with it.)
 function M.edge_shed()
-  return perf.on("call_pace") and M.pace_level() >= 2
+  if not perf.on("call_pace") then
+    return false
+  end
+  local r = M.pace_level()
+  if M.edge_kept() > 0 then
+    r = M.view_level(r)
+  end
+  return r >= 2
 end
 
 function M.edge_cap(raw_cap)
   local cap = floor(tonumber(raw_cap) or 0)
-  if perf.on("call_pace") and M.pace_level() >= 1 then
-    return cap > 0 and math.min(cap, 128) or 128
+  local r = perf.on("call_pace") and M.queue_level() or 0
+  if r >= 1 then
+    cap = cap > 0 and math.min(cap, 128) or 128
+    if r >= 2 and M.edge_kept() > 0 then
+      cap = math.min(cap, M.edge_kept())
+    end
   end
   return cap
 end
@@ -820,7 +903,7 @@ function M.anchor_cap(raw_cap)
   if not perf.on("call_pace") then
     return cap
   end
-  local r = M.pace_level()
+  local r = M.queue_level()
   if r >= 3 then
     return math.min(cap, budget.limit() <= 60 and 16 or 24)
   elseif r == 2 then
@@ -839,7 +922,7 @@ function M.actq_cap()
   if not perf.on("call_pace") then
     return nil
   end
-  local r = M.pace_level()
+  local r = M.queue_level()
   if r >= 3 then
     return 24
   elseif r == 2 then
@@ -855,7 +938,7 @@ function M.sched_cap(raw_cap)
   if not perf.on("call_pace") then
     return cap
   end
-  local r = M.pace_level()
+  local r = M.queue_level()
   if r >= 3 then
     return math.min(cap, 24)
   elseif r == 2 then
@@ -870,12 +953,15 @@ function M.sched_solo_shed()
   return perf.on("call_pace") and mp.count() <= 1 and mp.belt_level() >= 3 and budget.limit() <= 40
 end
 
+-- (view_pace holds for the belts about to come into view too, the only ones this is asked for (b.thin: less than walk_near
+-- tiles loaded). At level 3's 80 units a tick a running character's view overtook the loading: with a work budget of 42 units
+-- 27 % of the lanes came into view untold at a belt distance of 64 tiles, 68 % at 48.)
 function M.walk_load_cap(raw_walk)
   local walk = floor(tonumber(raw_walk) or 0)
   if walk <= 0 or not perf.on("call_pace") then
     return walk, nil
   end
-  local r = M.pace_level()
+  local r = M.view_level(M.pace_level())
   if r >= 3 then
     return math.min(walk, 150), 80
   elseif r == 2 then
@@ -890,7 +976,7 @@ function M.scan_cap(raw_limit)
   if not perf.on("call_pace") then
     return raw_limit
   end
-  local r = M.pace_level()
+  local r = M.view_level(M.pace_level())
   if r >= 2 then
     return math.min(raw_limit, 128)
   elseif r == 1 then
@@ -900,7 +986,7 @@ function M.scan_cap(raw_limit)
 end
 
 function M.walk_finds_cap(raw_finds)
-  if perf.on("call_pace") and M.pace_level() >= 2 then
+  if perf.on("call_pace") and M.view_level(M.pace_level()) >= 2 then
     return 1
   end
   return raw_finds

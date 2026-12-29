@@ -1,4 +1,10 @@
-# Cross-PC Benchmark Matrix (`0.2.2` vs `0.3.0`)
+# Benches
+
+In use now: [`walk_bench.py`](#walk-bench-walk_benchpy-how-smooth-walking-the-bus-is) (how smooth walking is) and the
+Python tools under ["as shipped" by default](#python-benches-as-shipped-by-default). The matrix comes first below, but it
+was made for one comparison, `0.2.2` against `0.3.0`.
+
+## Cross-PC benchmark matrix (`0.2.2` vs `0.3.0`)
 
 Standalone Windows PowerShell 5.1+ scripts (`run_matrix.ps1`, `combine_matrix.ps1`) to run identical multi-preset / multi-look benchmarks on every test PC and merge the results into one cross-PC report. Zero Python, Git, or Godot install is required on PCs running packaged Zenith builds.
 
@@ -88,6 +94,9 @@ and spacing) and the worst 10 frames' parts, `summary.json` in the run folder (`
 .venv\Scripts\python tools\bench\walk_bench.py --summarize <run>\probe.json
 ```
 
+`--fps-cap auto` (the default) leaves the frame cap and V-Sync as the view has them; a number caps the run
+(docs/RUNNING.md "Frame caps for tests").
+
 `--view 4k-dlss` writes the run's own settings file (never the player's): `window_mode="fullscreen"`,
 `resolution="3840x2160"`, `upscaler="dlss"`, `render_scale=0.66`, `dlss_consent=true` (and `--dlss-consent=yes`),
 `fps_cap=0`, `vsync=false`, render thread separate, `--camera free`. `--camera top|free|<yaw>,<pitch>,<dist>[,ortho]`
@@ -114,6 +123,9 @@ library only):
 3. Bring back `results\walk-4k\summary.json` (and `client.out` if a run failed); no probe dump needs copying.
 
 ## Multiplayer bridge load (`bridge_load.py`): how far one server's bridge holds
+
+A server of its own runs with `/f3d-perf chart_gate off` unless `--chart-gate on`: ground nobody explored is sent too, as in every figure
+from before the switch. The output and both summaries say how it stood. `hand_load.py`, `split_load.py` and `sched_load.py` switch it off too.
 
 The bridge is the multiplayer bottleneck: one Lua mod serves every Zenith on a server (the first client plus up to 7
 more, `session.lua` `MAX_EXTRA`), each from its own UDP port with its own state and character. This tool starts a

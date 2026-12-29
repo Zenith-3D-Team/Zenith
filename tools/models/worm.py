@@ -493,7 +493,7 @@ def build_big_worm():
     # Body belly color: deep dark-umber in rib creases, warm mottled ochre-rust on crests
     body_col = (
         np.array([0.052, 0.017, 0.012])[None, :] * (1.0 - rib_v[:, None])
-        + np.array([0.205, 0.078, 0.050])[None, :] * rib_v[:, None]
+        + np.array([0.300, 0.105, 0.035])[None, :] * rib_v[:, None]
     )
     body_col *= (1.0 - 0.45 * base_dark - 0.28 * mid_v)[:, None]
     # Pale fleshy pinkish-peach head with dark collar crease and crimson-pink mouth rim
@@ -527,7 +527,7 @@ def build_big_worm():
         y_lo = 0.0 if bi == 0 else y0 - 0.055
         y_hi = y1 + (0.04 if bi == n_bands - 1 else 0.025)
         top_collar = (bi == n_bands - 1)
-        arc_deg = 128.0 if bi < n_bands - 2 else (134.0 if bi == n_bands - 2 else 140.0)
+        arc_deg = 156.0 if bi < n_bands - 2 else (158.0 if bi == n_bands - 2 else 160.0)
         v_p, f_p, is_out = armor_band_solid(
             y_lo, y_hi,
             half_arc_deg=arc_deg,
@@ -562,6 +562,11 @@ def build_big_worm():
         shade = (0.045 + 0.115 * (local_s ** 1.2) + 0.055 * ridge_hi) * (0.68 + 0.38 * h_frac) * (1.0 - 0.45 * spine_seam)
         cover = np.clip(0.32 + 0.32 * local_s + 0.12 * (1.0 - ang_back) - 0.15 * flank_wear, 0.18, 0.74)
         c_rgb[mask_on, 0] = np.sqrt(np.clip(shade[mask_on] / 4.0, 0.0, 1.0))
+        if bi % 2:
+            p_rgb = p_rgb * 0.45 + np.array([0.30, 0.105, 0.030]) * (0.45 + 0.75 * local_s)[:, None]
+            cover = cover * 0.18
+        else:
+            cover = np.clip(cover * 1.35, 0.0, 0.92)
         c_rgb[mask_on, 1] = cover[mask_on]
         c_rgb[mask_on, 2] = 0.0
         mb.add("flesh_worm", v_p, f_p, p_rgb, c_rgb)
@@ -667,6 +672,22 @@ def build_big_worm():
     lip_t = smoothstep(-0.08, 0.03, m_depth)
     m_rgb = (1.0 - lip_t[:, None]) * np.array([0.010, 0.002, 0.004]) + lip_t[:, None] * np.array([0.048, 0.012, 0.016])
     mb.add("mouth_worm", v_m, f_m, m_rgb)
+
+    # 5. The broken ground the worm stands in: a ring of clods and roots, too low to sway.
+    r_base = float(profile_radius(0.0))
+    for i in range(13):
+        a = 2.0 * math.pi * (i + 0.3 * math.sin(i * 2.7)) / 13.0
+        wob = 1.0 + 0.16 * math.sin(i * 5.3)
+        ra = r_base + 0.10
+        vc, fc = ellipsoid_solid([ra * math.sin(a), 0.10 * wob, -ra * math.cos(a)], [0.27 * wob, 0.16 * wob, 0.24], rings=3, segs=6,
+                                 label=f"clod_{i}")
+        vc[:, 1] = np.maximum(vc[:, 1], 0.0)
+        mb.add("belly_worm", vc, fc, np.array([0.085, 0.050, 0.016]) * (0.8 + 0.4 * (i % 2)))
+        if i % 2 == 0:
+            out = np.array([math.sin(a), 0.0, -math.cos(a)])
+            v_r, f_r = tube_solid([out * (ra + 0.10) + [0, 0.14, 0], out * (ra + 0.34) + [0, 0.12, 0], out * (ra + 0.52) + [0, 0.03, 0]],
+                                  [0.075, 0.048, 0.010], segs=5, start_cap_push=0.03, end_cap_push=0.01, label=f"root_{i}")
+            mb.add("belly_worm", v_r, f_r, np.array([0.22, 0.14, 0.035]))
 
     return mb.merged()
 

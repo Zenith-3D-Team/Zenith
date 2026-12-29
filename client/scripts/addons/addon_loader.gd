@@ -14,7 +14,7 @@ extends RefCounted
 ## program running with the player's rights (GDScript can't be sandboxed), so until the player sets
 ## it, one found is off: switching it on is the consent. A download's own add-ons start as it says:
 ## tools/release/package.py writes <Zenith's folder>/addons/bundled.json, {id: on?} for the add-ons
-## it bundles (owner: the Cinematic camera and shaders on, Terrain Elevation off). `--addons-default=on`
+## it bundles (its BUNDLED: every one on but Tooltips). `--addons-default=on`
 ## brings back the old rule (every add-on on until switched off). Add-ons found on the first start
 ## under this rule, in a settings file an earlier Zenith wrote, were on and stay on (_migrate_once).
 
@@ -22,6 +22,7 @@ const Paths := preload("res://scripts/menu/paths.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")  # never through a link
 const Switches := preload("res://scripts/switches.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 ## The add-on API this Zenith offers (addon_api.gd). An add-on names the one it needs in its
 ## addon.json as "api"; one that needs a newer API than this is refused with a message.
@@ -34,8 +35,8 @@ const API_VERSION := 1
 ## the game's tick for timed scenes; levels are numbers, so the one after 1.9 is 1.91, not 1.10; 1.92: api.cue_changed
 ## and a cue the game sets while running; 1.93: api.native_class; 1.94: api.world.prepare_view, release_view and mark_cut;
 ## 1.95: api.creatures.make_ragdoll_part_nodes; 1.96: api.jobs, Zenith's job threads; 1.97: api.fx, machine smoke/steam plumes and drill ground dust; 1.98: the native classes the C++-only add-ons need, on every platform:
-## WeatherNative, CinematicCameraNative and TerrainFieldNative with today's methods; and api.ui.set_hover_provider). An addon.json may ask for 1.1 to 1.98; 1 means any 1.x.
-const API_LEVEL := 1.98
+## WeatherNative, CinematicCameraNative and TerrainFieldNative with today's methods; and api.ui.set_hover_provider; 1.99: api.terrain.set_paving_borders, raised border stones along paving). An addon.json may ask for 1.1 to 1.99; 1 means any 1.x.
+const API_LEVEL := 1.99
 const MANIFEST := "addon.json"
 ## Ids are folder-like names: lower case letters, digits, - and _.
 const ID_CHARS := "abcdefghijklmnopqrstuvwxyz0123456789-_"
@@ -124,6 +125,7 @@ static func scan(where: Array = []) -> Array:
 				"given on the command line instead" if str(winner["source"]) == "command line" else "older" if compare_versions(str(loser["version"]), str(winner["version"])) < 0 else "the same version"])
 			winner["also"] = also
 	_migrate_once(out)
+	_keep_moved_out(out)
 	return out
 
 
@@ -135,15 +137,110 @@ static func scan(where: Array = []) -> Array:
 ## aren't saved: they are on only while given, and a download sharing this settings file must still
 ## start its bundled ones as its bundled.json says (a source build gives Terrain Elevation with --addons).
 static func _migrate_once(found: Array) -> void:
-	if Settings.has_value("meta", Settings.ADDONS_OFF_BY_DEFAULT):
-		return
+	if Settings.has_value("meta", Settings.ADDONS_OFF_BY_DEFAULT) or Settings.held_at_start:
+		return  # (held_at_start: what the file says of them isn't known; the next start does it)
 	for m: Dictionary in found:
 		var id := str(m["id"])
 		if id == "" or not _valid_id(id) or state_of(m) != "default":
 			continue
 		Settings.set_value("addons", id, true, false)
+		_kept[id] = false
 		print("addons: %s was on before add-ons came off by default: kept on" % id)
 	Settings.set_value("meta", Settings.ADDONS_OFF_BY_DEFAULT, true)
+
+
+## The looks the download carried, switched on, up to 0.3.3, with the version it carried. In a settings file from then,
+## one still installed that nobody ever switched stays on (it is saved so) only where its look is the one in Settings >
+## Graphics > Look, or where it is a newer version the player installed. Coming in the old download alone doesn't do it.
+## Only at the first start: one installed afterwards is off like any other.
+const MOVED_OUT := {"cozy-shaders": "0.7.0", "grim-industrial": "0.1.0", "cell-shaded-shaders": "0.1.0"}
+
+
+static func _keep_moved_out(found: Array) -> void:
+	if Settings.held_at_start or Settings.has_value("meta", Settings.LOOKS_LEFT_DOWNLOAD):
+		return
+	for m: Dictionary in found:
+		var id := str(m["id"])
+		if not MOVED_OUT.has(id) or state_of(m) != "default":
+			continue
+		var own := str(m.get("source", "")) == "user" and compare_versions(str(m["version"]), MOVED_OUT[id]) > 0
+		if own or str(Settings.get_value("graphics", "look")).get_slice("/", 0) == id:
+			Settings.set_value("addons", id, true)
+			_kept[id] = own
+			print("addons: %s came with Zenith 0.3.3 or older: kept on" % id)
+	Settings.set_value("meta", Settings.LOOKS_LEFT_DOWNLOAD, true)
+
+
+## Whether an add-on may put its look on as it starts (api.shaders.use_look): the player switched it on, here or in the
+## launcher, and it hasn't started since. Not at any later start: the look is the player's from then on.
+static func look_due(m: Dictionary) -> bool:
+	return state_of(m) == "saved" and enabled(m) and Settings.has_value("meta", Settings.LOOKS_SHOWN) \
+		and not _looks_shown().has(str(m["id"]))
+
+
+## `on`: it has started; else it was switched off, and the next switching on shows its look again.
+static func note_look(id: String, on: bool) -> void:
+	var shown := _looks_shown()
+	if shown.has(id) == on or not Settings.has_value("meta", Settings.LOOKS_SHOWN):
+		return
+	if on:
+		shown.append(id)
+	else:
+		shown.erase(id)
+	Settings.set_value("meta", Settings.LOOKS_SHOWN, shown)
+
+
+## Add-ons this start's scan saved as on though the player never switched them (_migrate_once, _keep_moved_out), until
+## all have started: id -> whether its look may show once. Only that of a newer version than Zenith's download ever
+## carried, in the user folder: the player installed that one. Even then a look the player asked for goes first
+## (addon_shaders.gd use_look).
+static var _kept := {}
+
+
+static func only_kept(id: String) -> bool:
+	return _kept.has(id)
+
+
+static func forget_kept() -> void:
+	_kept.clear()
+
+
+## Whether the player never picked a look: no pick is recorded (look_chosen, since 0.3.3) and the look is one a new
+## install starts with. (A pick of one of these two in 0.3.2 or older can't be told from that.)
+static func _look_untouched() -> bool:
+	return not bool(Settings.get_value("graphics", "look_chosen")) \
+		and str(Settings.get_value("graphics", "look")) in ["factorio", Settings.ZENITH_LOOK]
+
+
+static func _looks_shown() -> Array:
+	var v: Variant = Settings.get_value("meta", Settings.LOOKS_SHOWN)
+	return (v as Array).duplicate() if v is Array else []
+
+
+## Before the add-ons found start. In a settings file from before this rule, one the player switched on counts as just
+## switched on where they never picked a look (Cozy, installed in the launcher after an update); else the look stays.
+## The look of one switched off while Zenith was closed (the launcher) gives way to the one it replaced, or to
+## Factorio's where that one's add-on is off too.
+static func settle_looks(found: Array) -> void:
+	if Settings.held_at_start:
+		return
+	var first := not Settings.has_value("meta", Settings.LOOKS_SHOWN)
+	var untouched := _look_untouched()
+	if first:
+		Settings.set_value("meta", Settings.LOOKS_SHOWN, [])
+	var off: Array[String] = []
+	for m: Dictionary in found:
+		if state_of(m) == "command line":  # (for this start only: nothing is saved from it)
+			continue
+		var id := str(m["id"])
+		if not enabled(m):
+			note_look(id, false)
+			off.append(id)
+		elif first and state_of(m) == "saved":
+			note_look(id, not untouched or not bool(_kept.get(id, true)))
+	if Switches.value("--look") == "" and off.has(str(Settings.get_value("graphics", "look")).get_slice("/", 0)):
+		var before := str(Settings.get_value("graphics", "look_before"))
+		Settings.set_value("graphics", "look", before if before != "" and not off.has(before.get_slice("/", 0)) else "factorio")
 
 
 ## "A zip" or "a folder", for the Add-ons menu.
@@ -170,7 +267,7 @@ static func compare_versions(a: String, b: String) -> int:
 static func read_zip(zip_path: String, source := "") -> Dictionary:
 	var base := zip_path.get_file().get_basename()
 	var m := {"id": _id_from_zip_name(base), "name": base, "version": "", "api": 0, "entry": "",
-		"native_entry": "", "description": "", "author": "", "dir": cache_root.path_join(base),
+		"native_entry": "", "model_pack": "", "recommends_for": [], "description": "", "author": "", "dir": cache_root.path_join(base),
 		"zip": zip_path, "inner": "", "source": source, "ok": false, "problem": ""}
 	var zip := ZIPReader.new()
 	if zip.open(zip_path) != OK:
@@ -189,10 +286,14 @@ static func read_zip(zip_path: String, source := "") -> Dictionary:
 	m["inner"] = manifest.get_base_dir() + "/" if manifest.contains("/") else ""
 	var text := zip.read_file(manifest).get_string_from_utf8()
 	_fill(m, text)
-	if m["problem"] == "" and str(m.get("native_entry", "")) == "":
+	if m["problem"] == "" and str(m.get("native_entry", "")) == "" and not models_only(m):
 		var entry := str(m["inner"]) + str(m["entry"])
 		if not files.has(entry):
 			m["problem"] = "its entry script %s is missing from the zip" % str(m["entry"])
+	if m["problem"] == "" and str(m["model_pack"]) != "":
+		var under := str(m["inner"]) + str(m["model_pack"]) + "/"
+		if not Array(files).any(func(f: String) -> bool: return f.begins_with(under)):
+			m["problem"] = "its model pack folder %s is missing from the zip" % str(m["model_pack"])
 	m["ok"] = m["problem"] == ""
 	zip.close()
 	if m["ok"]:
@@ -240,8 +341,12 @@ static func unpack(m: Dictionary) -> String:
 		if out == null:
 			zip.close()
 			return "it can't be unpacked to %s" % ProjectSettings.globalize_path(dir)
-		out.store_buffer(zip.read_file(f))
+		var bytes := zip.read_file(f)
+		out.store_buffer(bytes)
 		out.close()
+		if not SafeFile.is_whole(target, bytes.size()):
+			zip.close()
+			return "it can't be unpacked to %s: is the disk full?" % ProjectSettings.globalize_path(dir)
 	zip.close()
 	var s := FileAccess.open(stamp_file, FileAccess.WRITE)
 	if s != null:
@@ -296,7 +401,8 @@ static func _files_under(dir: String, scripts: PackedStringArray, shaders: Packe
 ## ok (bool), problem (why it can't load, "" when it can)}.
 static func read(dir: String, source := "") -> Dictionary:
 	var m := {"id": dir.get_file(), "name": dir.get_file(), "version": "", "api": 0, "entry": "",
-		"native_entry": "", "description": "", "author": "", "dir": dir, "source": source, "ok": false, "problem": ""}
+		"native_entry": "", "model_pack": "", "recommends_for": [], "description": "", "author": "", "dir": dir, "source": source,
+		"ok": false, "problem": ""}
 	var text := FileAccess.get_file_as_string(dir.path_join(MANIFEST))
 	_fill(m, text)
 	m["ok"] = m["problem"] == ""
@@ -311,9 +417,17 @@ static func _fill(m: Dictionary, text: String) -> void:
 		m["problem"] = "its addon.json isn't valid JSON"
 		return
 	var j: Dictionary = parsed
-	for key in ["id", "name", "version", "entry", "native_entry", "description", "author"]:
+	for key in ["id", "name", "version", "entry", "native_entry", "model_pack", "description", "author"]:
 		if j.has(key) and j[key] != null:
 			m[key] = str(j[key])
+	m["model_pack"] = str(m["model_pack"]).replace("\\", "/").trim_suffix("/")
+	var wanted_mods: Array = []
+	var raw_mods: Variant = j.get("recommends_for", [])
+	if raw_mods is Array:
+		for mod in (raw_mods as Array):
+			if mod is String and str(mod).strip_edges() != "":
+				wanted_mods.append(str(mod).strip_edges())
+	m["recommends_for"] = wanted_mods
 	m["api"] = float(j.get("api", 0)) if (j.get("api") is float or j.get("api") is int) else 0.0
 	m["dependency_strings"] = j.get("dependencies", [])
 	m["dependencies"] = parse_dependencies(m["dependency_strings"])["list"]
@@ -334,10 +448,18 @@ static func problem_of(m: Dictionary) -> String:
 	var deps := dependencies_problem(m)
 	if deps != "":
 		return deps
+	var pack := str(m.get("model_pack", ""))
+	if pack != "":
+		if pack.begins_with("/") or pack.contains(":") or Array(pack.split("/")).any(func(part: String) -> bool: return part in ["", ".", ".."]):
+			return "its model pack \"%s\" must be a folder inside the add-on" % pack
+		if not m.has("zip") and not DirAccess.dir_exists_absolute(str(m["dir"]).path_join(pack)):  # a zip's is checked inside it
+			return "its model pack folder %s is missing" % pack
 	var native_entry := str(m.get("native_entry", ""))
 	if native_entry != "":
 		if not is_allowed_native_entry(native_entry):
 			return "its native entry \"%s\" is not an allowed native add-on class" % native_entry
+		return ""
+	if models_only(m):
 		return ""
 	var entry := str(m["entry"])
 	if entry == "" or not entry.ends_with(".gd"):
@@ -345,6 +467,11 @@ static func problem_of(m: Dictionary) -> String:
 	if not m.has("zip") and not FileAccess.file_exists(str(m["dir"]).path_join(entry)):  # a zip's is checked inside it
 		return "its entry script %s is missing" % entry
 	return ""
+
+
+## An add-on of models alone: a "model_pack" and no entry of either kind.
+static func models_only(m: Dictionary) -> bool:
+	return str(m.get("model_pack", "")) != "" and str(m.get("entry", "")) == "" and str(m.get("native_entry", "")) == ""
 
 
 static func _level_text(v: float) -> String:

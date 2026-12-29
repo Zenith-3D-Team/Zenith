@@ -280,6 +280,8 @@ do
   end
 end
 """)
+    # (Explored ground: what stands beyond isn't told to the client.)
+    vm.execute("for x = -20, 40 do for y = -20, 40 do F.charted[x .. ',' .. y] = true end end")
     return vm
 
 
@@ -608,11 +610,6 @@ check(res_a0["causes"].get("anc_out_retry", 0) > 0
 bs_reply_a0 = _p77_bs_cmd(vm_a0, "")
 check(any("startup setting f3d-craft-events is off" in line for line in bs_reply_a0),
       f"77 /f3d-bs warns when craft_events_034=on and f3d-craft-events startup setting is off: {bs_reply_a0}")
-
-# Switch fallback proof: anchor_retry_backoff=off increases out_retry_probes
-_, _, _, _, _, _, res_a0_nob = _p77_run_cohort_a("no_backoff", craft_ev=False, retry_backoff=False)
-check(res_a0_nob["out_retry"] > res_a0["out_retry"],
-      f"77 anchor_retry_backoff reduces out_retry probes (on={res_a0['out_retry']} vs off={res_a0_nob['out_retry']})")
 
 vm_a1, m_a1, u_a1, ob_a1, oi_a1, h_a1, res_a1 = _p77_run_cohort_a(
     "optin_ev", craft_ev=True, allowlist="iron-gear-wheel", fire_events=True, bytes_on=True
@@ -1004,10 +1001,6 @@ ldr_ins = _p77_run_loader_skip_flow(True, add_inserter=True)
 check(ldr_ins["flow_delta"] == 0 and ldr_ins["sl_p1s"][:3] == [40, 24, 8],
       f"77 loader+inserter: M.skip_flow must not suppress loader-adjacent belt sharing an inserter: {ldr_ins}")
 
-ldr_off = _p77_run_loader_skip_flow(False, add_inserter=False)
-check(ldr_off["has_opt"] and ldr_off["flow_delta"] > 0 and [40, 24, 8] != ldr_off["sl_p1s"][:3],
-      f"77 loader rollback: skip_flow_loader_guard=off reproduces suppressed 6t updates: {ldr_off}")
-
 
 def _p77_run_boundary_dt_speed(guard_on):
     vm = _p77_make_vm()
@@ -1158,6 +1151,31 @@ dc_u_mx = _p77_dict(spy_mx.get("dc_by_unit"))
 dc_int_mx = sum(int(dc_u_mx.get(str(u), 0)) for u in units_mx[2:14])
 check(dc_int_mx == 0 and spy_mx["get_detailed_contents"] == (dr1_mx - dr0_mx),
       f"77 Exp6C 5a: stationary mixed packed interior dc_int == 0 over 600t (got {dc_int_mx}, spy={spy_mx['get_detailed_contents']}, dr={dr1_mx - dr0_mx})")
+
+# 5a'. The middle item a check names (`pf` mid_pos) is the one the client compares it with, by the check's tick
+# (lines_v2_wire.cpp pf_check_matches): by the bridge's own count of updates, half the checks of a packed belt disagreed.
+mid_seen, mid_wrong = {3: 0, 4: 0, 8: 0}, []
+for mid_n in mid_seen:
+    vm_mid, hello_mid = vm_mx, hello_mx
+    if mid_n != 4:
+        vm_mid, _, _, hello_mid = _p77_make_packed_world(f"middle_{mid_n}", (["iron-plate", "copper-plate"] * 4)[:mid_n], pc_every=1, quiet_pc=False)
+    vm_mid.globals().F.take_sent()
+    for i in range(240):
+        if i % 120 == 0:
+            _p77_send(vm_mid, hello_mid)
+        vm_mid.globals().F.tick()
+        for raw in vm_mid.globals().F.take_sent().values():
+            for m in protocol.split_datagram(sent_data(raw)):
+                pcs = {(int(q[0]), int(q[1])): q for q in zip(*[iter(m.get("pc") or [])] * 5)} if m.get("t") == "bs" else {}
+                for key, pf_tick, _total, mid, _hash in zip(*[iter(m.get("pf") or [])] * 5) if pcs else ():
+                    _k, _t, n, p1, pn = (int(x) for x in pcs.get((int(key), int(pf_tick)), (0, 0, 0, 0, 0)))
+                    if n != mid_n or int(mid) < 0 or pn - p1 != 64 * (n - 1):
+                        continue
+                    mid_seen[n] += 1
+                    if int(mid) != p1 + 64 * (1 + (int(pf_tick) + int(key)) % (n - 2)):
+                        mid_wrong.append((int(key), int(pf_tick), n, p1, int(mid)))
+check(min(mid_seen.values()) > 100 and not mid_wrong,
+      f"77 Exp6C 5a': the middle item sent is the client's, by the check's tick ({len(mid_wrong)} of {mid_seen} another, e.g. {mid_wrong[:3]})")
 
 # 5b. Flowing steady mixed-kind packed belt (watched interior via skip_flow + drift_watched) -> dc_int == 0
 vm_fl, belts_fl, units_fl, hello_fl = _p77_make_packed_world(
@@ -1773,8 +1791,6 @@ def _p77_take_ef(vm, key_filter=None):
 
 def _p77_run_pulse_case(label, audit_on):
     vm, hello = _p77_make_split_evid_vm(label, detail_interval=6, split_quiet=False, pflow_mode="off")
-    if audit_on is not None:
-        _p77_bs_cmd(vm, f"split_pulse_audit {'on' if audit_on else 'off'}")
     vg = vm.globals()
     vF = vg.F
     ents = _p77_spawn_evid_splitter(vm, 120.5, 100.5)
@@ -1937,9 +1953,6 @@ audit_q_delta = int(c_q1.get("split_pulse_audits", 0)) - int(c_q0.get("split_pul
 check(audit_q_delta == 0 and dc_q_pulse == 0,
       f"77 7a3: quiet splitter past wake window incurs 0 split_pulse_audit dc calls: audits={audit_q_delta} dc_pulse={dc_q_pulse}")
 
-res_7a_off = _p77_run_pulse_case("7a-off", False)
-check(res_7a_off["sl7"] is None and res_7a_off["rec7"]["fu"] == 265 and res_7a_off["pulse_audits"] == 0,
-      f"77 7a4: split_pulse_audit off preserves legacy blind spot: sl7={res_7a_off['sl7']} rec7={res_7a_off['rec7']} audits={res_7a_off['pulse_audits']}")
 
 sl7_full = _p77_run_pulse_two_call_full_case()
 check(sl7_full is not None and [(int(it[0]), int(it[2])) for it in sl7_full[1]] == [(1618, 0), (7332, 64)],
@@ -1956,8 +1969,6 @@ def _p77_run_edge_hb_case(label, hb_on, move_ticks=32):
     _p77_bs_cmd(vm, "edge_flow on")
     _p77_bs_cmd(vm, "edge_flow_open 1")
     _p77_bs_cmd(vm, "edge_flow_flush_even on")
-    if hb_on is not None:
-        _p77_bs_cmd(vm, f"edge_heartbeat {'on' if hb_on else 'off'}")
     vg.package.loaded["scripts.belt_sim_options"].read_options()
     vg.settings["global"]["f3d-detail-interval"] = vm.table_from({"value": 6})
     vg.settings["global"]["f3d-detail-radius"] = vm.table_from({"value": 64})
@@ -2054,11 +2065,6 @@ check(len(interim_7b) >= 2 and res_7b_on["ef_hb"] >= 2
       and contig_7b and max_gap_7b <= 13,
       f"77 7b1: edge_heartbeat (default on) emits contiguous 12t ef segments during 32t unbroken flow: interim={interim_7b} closed={closed_7b} exp_d={res_7b_on['expected_dist']} max_gap={max_gap_7b} hb={res_7b_on['ef_hb']}")
 
-res_7b_off = _p77_run_edge_hb_case("7b-off", False, move_ticks=32)
-closed_7b_off = [(s, d, t) for (_tk, s, d, t) in res_7b_off["events"] if d >= 0]
-check(res_7b_off["ef_hb"] == 0 and len(closed_7b_off) == 1 and closed_7b_off[0][2] == 32
-      and closed_7b_off[0][1] == res_7b_off["expected_dist"],
-      f"77 7b2: edge_heartbeat off preserves legacy single (start, dist, 32) run: events={res_7b_off['events']} hb={res_7b_off['ef_hb']}")
 
 res_7b_60 = _p77_run_edge_hb_case("7b-60", True, move_ticks=60)
 hb_60 = [(s, d, t) for (_tk, s, d, t) in res_7b_60["events"] if d >= 0]

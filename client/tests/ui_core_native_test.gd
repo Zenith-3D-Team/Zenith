@@ -97,6 +97,20 @@ func _test_bp_string(nat: RefCounted) -> void:
 	var planner := {"upgrade_planner": {"item": "upgrade-planner", "settings": {"mappers": [{"from": {"name": "transport-belt"}, "to": {"name": "fast-transport-belt"}}]}}}
 	check(BpString.upgrade(decoded, planner) == 1 and str(BpString.body(decoded)["entities"][0]["name"]) == "fast-transport-belt",
 		"bp_upgrade maps entity names")
+	var rare := {"blueprint": {"item": "blueprint", "entities": [{"entity_number": 1, "name": "inserter"},
+		{"entity_number": 2, "name": "inserter", "quality": "rare"}]}}
+	var by_quality := {"upgrade_planner": {"settings": {"mappers": [{"from": {"name": "inserter", "quality": "uncommon", "comparator": ">"},
+		"to": {"name": "fast-inserter", "quality": "epic"}}]}}}
+	var ents: Array = BpString.body(rare)["entities"]
+	check(BpString.upgrade(rare, by_quality) == 1, "bp_upgrade takes only the quality a rule names")
+	ents = BpString.body(rare)["entities"]
+	check(str(ents[0]["name"]) == "inserter" and str(ents[1]["name"]) == "fast-inserter" and str(ents[1]["quality"]) == "epic",
+		"and gives the rule's quality: %s" % [ents])
+
+	# A soft line break pasted from Word is a vertical tab, which Godot writes as \v and nobody can read.
+	var word := {"blueprint": {"item": "blueprint", "label": "Word", "description": "one\u000btwo \\v \\\\v"}}
+	var back := BpString.decode(BpString.encode(word))
+	check(BpString.description(back) == "one\u000btwo \\v \\\\v", "a vertical tab goes through an exchange string: " + str(back))
 
 	# Invalid inputs / malformed UTF-8 / bad zlib / bad base64
 	check(nat.bp_decode("").is_empty(), "bp_decode rejects empty string")
@@ -122,6 +136,23 @@ func _test_rich_text(nat: RefCounted) -> void:
 	check(toks[7]["t"] == "gps" and toks[7]["at"] == Vector2(10, -20) and toks[7]["surface"] == "vulcanus", "rich_parse gps")
 	check(toks[8]["t"] == "train" and int(toks[8]["id"]) == 5, "rich_parse train")
 	check(str(toks[9]["s"]) == "[bogus=1]", "rich_parse leaves unknown tags literal")
+	for tag: Array in [["[shortcut=give-copper-wire]", "shortcut", "give-copper-wire"], ["[tip=z-dropping]", "tip", "z-dropping"],
+			["[space-age]", "space-age", "space-age"], ["[armor=Alice]", "armor", "Alice"], ["[special-item=0eNq/x+A==]", "special-item", "0eNq/x+A=="],
+			["[space-platform=3]", "space-platform", "3"], ["[achievement=minions]", "achievement", "minions"], ["[img=item.iron-plate]", "item", "iron-plate"]]:
+		var one: Array = RichText.parse("a" + str(tag[0]) + "b")
+		check(one.size() == 3 and one[1]["t"] == "icon" and one[1]["kind"] == tag[1] and one[1]["name"] == tag[2], "rich_parse %s: %s" % [tag[0], one])
+	var hover: Array = RichText.parse("[color=#00ff00][tooltip=Iron, hot,item-name.iron-plate][/color]")
+	check(hover.size() == 1 and hover[0]["t"] == "text" and hover[0]["s"] == "Iron, hot" and hover[0].get("tip") == "item-name.iron-plate"
+		and hover[0]["color"] == Color(0.0, 1.0, 0.0), "rich_parse tooltip: its text, split at the last comma, with the key: %s" % [hover])
+	var before := Performance.get_monitor(Performance.MEMORY_STATIC)
+	for i in 4096:
+		nat.rich_parse("[tooltip=Iron,item-name.iron-plate]")
+	var growth := Performance.get_monitor(Performance.MEMORY_STATIC) - before
+	check(growth < 65536, "rich_parse keeps nothing of a tooltip: %d bytes more" % int(growth))
+	check(RichText.has_tags("[tooltip=Iron,item-name.iron-plate]") and not RichText.parse("plain")[0].has("tip"), "a tooltip alone is a tag; plain text has no tip")
+	check(RichText.plain("[tooltip=Iron,item-name.iron-plate] [special-item=0eNq]") == "Iron [Blueprint]", "rich_plain: a tooltip's text, a blueprint by its kind")
+	for raw in ["[tooltip=Iron]", "[tooltip=,a.b]", "[shortcut]", "[tip=]"]:
+		check(RichText.parse(raw).size() == 1 and RichText.parse(raw)[0]["s"] == raw, "rich_parse leaves %s as written" % raw)
 	check(RichText.has_tags("[item=coal]") and not RichText.has_tags("plain [unknown]"), "rich_has_tags distinguishes known vs unknown")
 	check(RichText.gps_of("gps:12.5,-3.5,gleba") == [Vector2(12.5, -3.5), "gleba"], "rich_gps_of parses meta")
 	check(nat.rich_color_of("bad") == null, "rich_color_of returns null on invalid")
@@ -157,6 +188,12 @@ func _test_smooth_bar() -> void:
 	check(is_equal_approx(bar.value, 0.9), "smooth_bar snaps when gap > SNAP")
 	bar.report(0.5, 0.5, false)
 	check(is_equal_approx(bar.value, 0.5), "smooth_bar stops & sets value when not running")
+	# A finished craft with no room for its product (measured in 2.1.28: full_output at 1): it stands there.
+	bar.report(1.0, 0.5, false)
+	check(is_equal_approx(bar.advance(0.016), 1.0) and is_equal_approx(bar.advance(0.5), 1.0),
+		"smooth_bar: a craft finished and waiting stays full (%.3f)" % bar.value)
+	bar.report(1.0, 0.5, true)
+	check(float(bar.advance(0.016)) < 0.1, "smooth_bar: a running craft comes round to 0 (%.3f)" % bar.value)
 	SmoothBar.clock_ms = -1
 	SmoothBar.tick_now = -1
 

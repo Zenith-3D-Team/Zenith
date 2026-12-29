@@ -1,0 +1,9 @@
+Starter Pack for Zenith, by the Zenith contributors
+
+To the extent possible under law, the authors have waived all copyright and
+related or neighbouring rights to this pack (CC0 1.0 Universal). You may copy,
+change and publish it, also commercially, without asking and without naming us.
+
+Full text: https://creativecommons.org/publicdomain/zero/1.0/legalcode
+
+The models are made by a script and use nothing from Factorio or anyone else.

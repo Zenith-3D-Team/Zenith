@@ -4,6 +4,13 @@
 Writes active test state atomically to `<main_checkout>/art-src/check-logs/active-tests/<pid>.json`
 and appends one JSON line to `<main_checkout>/art-src/check-logs/test-history.jsonl` on completion.
 Zero external dependencies; all I/O is non-fatal so telemetry never breaks a test run.
+
+Also the owner's test lock: while their Agent Board has tests locked on this PC, refuse_if_locked() ends a runner at
+its start with exit code 75 (EXIT_LOCKED) and one line saying why.
+
+And the board's pace: pace() reads whether the owner uses this PC or a performance test measures (check.py follows it
+through check_pace.py), and perf_turn() lets a tool whose result is a speed number wait for its turn on a quiet PC.
+Without a running board both do nothing, so every tool works as on a PC without one.
 """
 
 from __future__ import annotations
@@ -11,19 +18,35 @@ from __future__ import annotations
 import atexit
 import ctypes
 from datetime import datetime, timezone
+import hashlib
+import http.client
 import json
 import math
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import threading
 import time
+import urllib.parse
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 _APPEND_LOCK = threading.Lock()
 _PRIV_PATH_RE = re.compile(r"(?:[A-Za-z]:[/\\]|/)?(?:Users|home)[/\\][^/\\,\s'\"]+", re.IGNORECASE)
 VALID_STATUSES = frozenset({"PASS", "FAIL", "INVALID", "BLOCKED"})
+EXIT_LOCKED = 75
+LOCK_FILE = "art-src/check-logs/TEST-LOCK.json"  # in the main checkout
+RUN_ENV = "AGENT_BOARD_TEST_RUN"  # the outermost runner's pid, in the environment of all it starts
+PACE_FILE = "art-src/check-logs/TEST-PACE.json"  # in the main checkout, written by the board at least every 30 s
+PACE_FRESH_S = 120.0
+PACE_ENV = "AGENT_BOARD_TEST_PACE"  # "own": this process and all under it set their own priority, the board leaves them
+TURN_ENV = "AGENT_BOARD_TURN"  # a speed tool's turn, for the tools it starts ("none": it started without one)
+GENTLE_ENV = "ZENITH_TEST_GENTLE"  # "1": check.py started this slowed
+TURN_POLL_S = 3.0
+TURN_SILENT_S = 120.0  # how long a waiting tool bears with a board that doesn't answer (it restarts now and then)
+TURN_WAIT_MIN = 240.0
+_TURN: dict | None = None  # the turn this process has asked for: {"id", "port", "by"}
 
 
 def _utc_now() -> str:
@@ -65,6 +88,246 @@ def main_checkout(repo: pathlib.Path | None = None) -> pathlib.Path:
     except Exception:
         pass
     return root
+
+
+def _main_checkout_from_files(root: pathlib.Path) -> pathlib.Path:
+    """main_checkout() without starting git (the lock is read at every runner's start): a worktree's .git is a file
+    naming its git folder, whose `commondir` leads to the main checkout's .git."""
+    try:
+        dot_git = root / ".git"
+        if dot_git.is_file():
+            git_dir = root / dot_git.read_text(encoding="utf-8").partition("gitdir:")[2].strip()
+            return (git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()).resolve().parent
+    except (OSError, ValueError):
+        pass
+    return root
+
+
+def test_lock(repo: pathlib.Path | None = None) -> dict | None:
+    """The lock the owner's Agent Board wrote for this PC, or None. A missing, broken or `on: false` file is no lock."""
+    try:
+        root = _main_checkout_from_files(pathlib.Path(repo) if repo is not None else REPO)
+        lock = json.loads((root / LOCK_FILE).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return lock if isinstance(lock, dict) and lock.get("on") is True else None
+
+
+def _local_time(iso: object) -> str:
+    """" since 10:55 pm" (with the day when it isn't today) in this PC's time, "" for a time that can't be read."""
+    try:
+        at = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        at = at.astimezone()
+        clock = f"{at.hour % 12 or 12}:{at.minute:02d} {'am' if at.hour < 12 else 'pm'}"
+        return f" since {clock}" if at.date() == datetime.now().date() else f" since {at.day} {at:%b} {clock}"
+    except (ValueError, OverflowError, OSError):
+        return ""
+
+
+def lock_message(lock: dict) -> str:
+    reason = " ".join(str(lock.get("reason") or "").split())[:120]
+    return (f"BLOCKED: tests are locked on this PC by the owner{_local_time(lock.get('since'))}"
+            + (f" ({reason})" if reason else "")
+            + f". Only the owner lifts it: Unlock on the Agent Board; if the board is gone, delete {LOCK_FILE} in the main checkout"
+            + ". Do not retry; carry on with other work and say the tests were NOT RUN.")
+
+
+def refuse_if_locked(repo: pathlib.Path | None = None) -> None:
+    """Call before a real run does anything: under a lock it prints one line and ends with EXIT_LOCKED.
+    Without one it marks the run in the environment, so the board can end a server that outlives its runner."""
+    lock = test_lock(repo)
+    if lock is None:
+        os.environ.setdefault(RUN_ENV, str(os.getpid()))
+        return
+    print(lock_message(lock).encode("ascii", "replace").decode("ascii"), flush=True)
+    sys.exit(EXIT_LOCKED)
+
+
+def pace(repo: pathlib.Path | None = None) -> dict | None:
+    """What the owner's Agent Board says about this PC now: {"gentle", "cores", "hold", "port"}, or None (no board, a
+    file it stopped writing, anything unreadable), which means: run as on any PC."""
+    try:
+        root = _main_checkout_from_files(pathlib.Path(repo) if repo is not None else REPO)
+        said = json.loads((root / PACE_FILE).read_text(encoding="utf-8-sig"))
+        at = datetime.fromisoformat(str(said["at"]).replace("Z", "+00:00"))
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        if abs((datetime.now(timezone.utc) - at).total_seconds()) > PACE_FRESH_S or not _pid_alive(int(said["pid"])):
+            return None
+        total = os.cpu_count() or 1
+        cores, hold, port = said.get("cores"), said.get("hold"), said.get("port")
+        if isinstance(hold, dict):
+            hold = {"label": " ".join(str(hold.get("label") or "a performance test").split())[:120],
+                    "pid": int(hold["pid"]) if hold.get("pid") is not None else None}
+        return {"gentle": said.get("gentle") is True, "hold": hold if isinstance(hold, dict) else None,
+                "cores": cores if type(cores) is int and 0 < cores <= total else max(1, total // 4),
+                "port": port if type(port) is int and 0 < port < 65536 else None}
+    except Exception:
+        return None
+
+
+def slowed_now() -> bool:
+    """This process runs gently: check.py started it so, or the board slowed it."""
+    if os.environ.get(PACE_ENV) == "own":
+        return False
+    if os.environ.get(GENTLE_ENV) == "1":
+        return True
+    return bool((pace() or {}).get("gentle")) and idle_priority()
+
+
+def idle_priority() -> bool:
+    """This process has Windows' idle priority class, which what it starts inherits."""
+    if os.name != "nt":
+        return False
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GetCurrentProcess.restype = ctypes.c_void_p
+    k32.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    return k32.GetPriorityClass(k32.GetCurrentProcess()) == 0x40  # IDLE_PRIORITY_CLASS
+
+
+def add_turn_arguments(parser) -> None:
+    """--now and --turn-wait, for a tool that calls perf_turn()."""
+    parser.add_argument("--now", action="store_true",
+                        help="don't wait until the owner's PC is free (only when the owner asked for it)")
+    parser.add_argument("--turn-wait", type=float, default=TURN_WAIT_MIN, metavar="MIN",
+                        help="give up (exit 75) after waiting this long for a turn on the owner's Agent Board (default %(default)g)")
+
+
+def _say(line: str) -> None:
+    print(line.encode("ascii", "replace").decode("ascii"), flush=True)
+
+
+def _requester() -> dict:
+    """Who asks, as .claude/skills/run-tests/run_tests.py says it: a short hash of the chat's id, never the id."""
+    for name, who in (("CLAUDE_CODE_SESSION_ID", "Claude"), ("CODEX_THREAD_ID", "Codex")):
+        if os.environ.get(name):
+            return {"key": hashlib.sha256(os.environ[name].encode()).hexdigest()[:12], "label": who}
+    return {"key": hashlib.sha256(b"label:A script").hexdigest()[:12], "label": "A script"}
+
+
+def _board(port: int, method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> tuple[int, dict]:
+    """(HTTP status, answer) of the board on this PC's loopback, never through a proxy."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request(method, path, None if body is None else json.dumps(body),
+                     {"X-Agent-Board": "1", "Content-Type": "application/json"})
+        answer = conn.getresponse()
+        data = json.loads(answer.read().decode("utf-8", "replace") or "{}")
+        return answer.status, data if isinstance(data, dict) else {}
+    finally:
+        conn.close()
+
+
+def _give_back(exit_code: int | None = None) -> None:
+    """Ends this process's turn, waiting or running. The board notices by itself when a program is simply gone."""
+    global _TURN
+    turn, _TURN = _TURN, None
+    if turn is None:
+        return
+    body = {"id": turn["id"], "done": True, "by": turn["by"]}
+    if exit_code is not None:
+        body["exit_code"] = exit_code
+    try:
+        _board(turn["port"], "POST", "/api/tests/turn", body, timeout=5.0)
+    except (OSError, http.client.HTTPException, ValueError):
+        pass
+
+
+def _not_run(line: str) -> None:
+    _give_back()
+    _say(line)
+    sys.exit(EXIT_LOCKED)
+
+
+def _blocked(why: str) -> str:
+    return f"BLOCKED: {why.rstrip('. ')}. Do not retry; carry on with other work and say the tests were NOT RUN."
+
+
+def _turn_step(ask: dict, port: int) -> tuple[dict, str]:
+    """Asks for the turn, or how it stands: (the job, why there is none). Raises when the board doesn't answer."""
+    global _TURN
+    if _TURN is None:
+        status, data = _board(port, "POST", "/api/tests/turn", ask)
+        if status == 423:
+            _not_run(_blocked(str(data.get("error") or "tests are locked on this PC by the owner")))
+        job = data["job"] if isinstance(data.get("job"), dict) else {}
+        if status >= 300 or not job.get("id"):
+            return {}, f"the Agent Board gave no turn ({str(data.get('error') or f'HTTP {status}')[:200]})"
+        _TURN = {"id": str(job["id"]), "port": port, "by": ask["by"]}
+        return job, ""
+    status, data = _board(port, "GET", "/api/tests/job?" + urllib.parse.urlencode({"id": _TURN["id"]}))
+    if status == 404:  # (a board that lost it in a restart: the next step asks again)
+        _TURN = None
+        return {"state": "queued"}, ""
+    if status >= 300:
+        raise OSError(f"HTTP {status}")
+    return data["job"] if isinstance(data.get("job"), dict) else data, ""
+
+
+def perf_turn(label: str, suite_key: str, now: bool = False, turn_wait: float = TURN_WAIT_MIN,
+              repo: pathlib.Path | None = None) -> None:
+    """Call right after refuse_if_locked() in a tool whose result is a speed number: returns when it may measure.
+    It asks the owner's Agent Board on this PC for a turn and waits for it; inside another runner's run, or without a
+    board that answers, it returns at once. Locked, dropped or waited too long: one line and exit code EXIT_LOCKED."""
+    global _TURN
+    me = str(os.getpid())
+    if os.environ.get(TURN_ENV) or os.environ.get(RUN_ENV, me) != me:
+        return
+    os.environ.setdefault(PACE_ENV, "own")
+    os.environ[TURN_ENV] = "none"  # (whatever this starts belongs to this run)
+    port, why, said = (pace(repo) or {}).get("port"), "", ""
+    if port is None:
+        _say("performance queue: no Agent Board runs on this PC; starting without a turn")
+        return
+    ask = {"label": label, "suite_key": suite_key, "pid": os.getpid(), "now": bool(now), "by": _requester()}
+    until, answered = time.monotonic() + turn_wait * 60, time.monotonic()
+    atexit.register(_give_back)
+    while True:
+        lock = test_lock(repo)
+        if lock is not None:
+            _not_run(lock_message(lock))
+        job: dict = {}
+        try:
+            job, why = _turn_step(ask, port)
+            answered = time.monotonic()
+        except (OSError, http.client.HTTPException, ValueError):
+            if _TURN is None or time.monotonic() - answered > TURN_SILENT_S:
+                why = "the Agent Board does not answer"
+        if why:
+            _TURN = None
+            _say(f"performance queue: {why}; starting without a turn")
+            return
+        state = job.get("state")
+        if state == "running":
+            os.environ[TURN_ENV] = _TURN["id"]
+            _say(f"performance queue: {label} measures now")
+            return
+        if state in ("passed", "failed", "stopped", "lost"):
+            _not_run(_blocked(f"this test's turn was dropped on the Agent Board ({job.get('reason') or state})"))
+        if time.monotonic() >= until:
+            _not_run(_blocked(f"no turn on the Agent Board within {turn_wait:g} minutes"))
+        waiting = job.get("waiting")
+        text = str(waiting.get("text") or "") if isinstance(waiting, dict) else ""
+        text = text or said or "waiting for its turn"
+        if text != said:
+            said = text
+            _say(f"performance queue: {text}")
+        time.sleep(TURN_POLL_S)
+
+
+def run_main(main):
+    """main()'s result, a perf_turn() taken in it given back with the exit code. For a speed tool's last lines."""
+    code = 1
+    try:
+        result = main()
+        code = int(result) if isinstance(result, int) else 0
+        return result
+    except SystemExit as e:
+        code = int(e.code) if isinstance(e.code, int) else 0 if e.code is None else 1
+        raise
+    finally:
+        _give_back(code)
 
 
 def _resolve_repo_path(repo: pathlib.Path | None = None, cwd: str | pathlib.Path | None = None) -> pathlib.Path:
@@ -230,6 +493,7 @@ def record_metrics(
             effective_valid = False
         clean_env = _sanitize_env_dict(env)
         clean_how = _sanitize_text(how, limit=200)
+        slowed = slowed_now()
         lines = []
         for name, v in (values or {}).items():
             if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
@@ -257,6 +521,8 @@ def record_metrics(
                 rec["env"] = clean_env
             if dedupe_id:
                 rec["dedupe_id"] = str(dedupe_id)[:120]
+            if slowed:
+                rec["gentle"] = True
             lines.append(json.dumps(rec, ensure_ascii=False))
         if not lines:
             return 0
@@ -325,6 +591,7 @@ class TestTelemetry:
         self._lock = threading.Lock()
         self._closed = False
         self._started = False
+        self._gentle = False
         self._base_dir = _resolve_base_dir(base_dir)
         self.pid = os.getpid() if pid is None else int(pid)
         self.suite = str(suite)
@@ -384,6 +651,9 @@ class TestTelemetry:
             snap["profile"] = self.profile
         if self.execution:
             snap["execution"] = self.execution
+        self._gentle = self._gentle or slowed_now()
+        if self._gentle:
+            snap["gentle"] = True
         return snap
 
     def _write_locked(self) -> None:
@@ -404,6 +674,13 @@ class TestTelemetry:
                 atexit.register(self._atexit_cleanup)
                 self._write_locked()
         return self
+
+    def mark_gentle(self) -> None:
+        """Part of this run is slowed: its times say nothing about the usual ones."""
+        with self._lock:
+            if not self._gentle:
+                self._gentle = True
+                self._write_locked()
 
     def set_current(self, name: str, *, remaining: list[str] | None = None) -> None:
         with self._lock:
@@ -501,6 +778,8 @@ class TestTelemetry:
                 entry["profile"] = str(prof)
             if exe:
                 entry["execution"] = str(exe)
+            if self._gentle:
+                entry["gentle"] = True
             if passed is not None:
                 entry["passed"] = int(passed)
             if failed is not None:

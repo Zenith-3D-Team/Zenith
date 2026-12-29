@@ -399,7 +399,10 @@ def main():
         data = json.load(f)
     factorio = kit.find_factorio()
     print("Factorio install:", factorio or "none (using built-in palettes)")
-    targets = sorted(k for k, v in data.items() if v.get("layer") == "object" or is_grass_decor(k, v))
+    # The names nature/wilds_*.py and build_nauvis.py made are in the pack's pack.json: left as they are.
+    with open(os.path.join(os.path.dirname(OUT_DIR), "pack.json"), encoding="utf-8") as f:
+        made = json.load(f).get("decoratives", {})
+    targets = sorted(k for k, v in data.items() if k not in made and (v.get("layer") == "object" or is_grass_decor(k, v)))
     for i, name in enumerate(targets):
         entry = data[name]
         pics = entry.get("pics", [])

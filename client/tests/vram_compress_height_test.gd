@@ -52,7 +52,8 @@ func _initialize() -> void:
 func _test_switches() -> void:
 	for sw: String in ["--compress-model-textures", "--compress-pbr-textures", "--decor-baker-pool"]:
 		check(Switches.REGISTRY.has(sw), "Switches.REGISTRY has %s" % sw)
-	check(not GroundHeight.blocks_slice, "GroundHeight preserves --gh-blocks-slice=off default")
+	check(GroundHeight.blocks_slice == Switches.on("--gh-blocks-slice", GroundHeight.native_apply),
+		"GroundHeight.blocks_slice follows --gh-native-apply default (%s, native_apply=%s)" % [GroundHeight.blocks_slice, GroundHeight.native_apply])
 	check(ModelTextures.compress_textures, "--compress-model-textures defaults to on")
 	check(TerrainTextures.compress_pbr, "--compress-pbr-textures defaults to on")
 	check(DecorSheetBaker.baker_pool, "--decor-baker-pool defaults to on")
@@ -316,6 +317,32 @@ func _test_ground_height_flat() -> void:
 		for i in w:
 			img.set_pixel(i, j, Color(float(i + j * 2), float(i) * 0.5, float(j) / float(h), 1.0))
 	img.set_meta(&"lift_range", Vector2(0.0, 25.0))
+	var img2 := Image.create(w, h, false, Image.FORMAT_RF)
+	img2.fill(Color(10.0, 0.0, 0.0, 1.0))
+	img2.set_meta(&"lift_range", Vector2(0.0, 10.0))
+	img2.set_meta(&"fade_in", 1.0)
+
+	# New default (--gh-native-apply=on): skips GDScript _floats/_prev_floats copy when GroundBlocksNative is active.
+	var was_na := GroundHeight.native_apply
+	if was_na and GroundHeight._blocks() != null:
+		GroundHeight.set_field(img, Vector2(-4.0, -4.0), 1.0)
+		GroundHeight.flush()
+		check(GroundHeight._floats.is_empty() and GroundHeight._channels == 3,
+			"GroundHeight (--gh-native-apply=on) skips _floats for RGBF (%d floats, ch=%d)" % [GroundHeight._floats.size(), GroundHeight._channels])
+		var nat_mid := GroundHeight.at(-3.0, -3.0)
+		var nat_at3 := GroundHeight.at3(-3.0, -3.0)
+		var nat_oob := GroundHeight.at3(100.0, 100.0)
+		check(is_equal_approx(nat_mid, 1.5) and is_equal_approx(nat_at3.x, 1.5) and is_equal_approx(nat_at3.y, 0.25) and is_equal_approx(nat_at3.z, 0.0625) and nat_oob == Vector3.ZERO,
+			"GroundHeight (--gh-native-apply=on) at/at3 accurate without _floats (at=%f, at3=%s)" % [nat_mid, nat_at3])
+		GroundHeight.set_field(img2, Vector2(-4.0, -4.0), 1.0)
+		GroundHeight.flush()
+		check(GroundHeight.fading() and GroundHeight._prev_floats.is_empty() and GroundHeight._prev_channels == 3 and GroundHeight._channels == 1 and GroundHeight._floats.is_empty(),
+			"GroundHeight (--gh-native-apply=on) fade tracks channels without copying _floats/_prev_floats")
+		GroundHeight._end_fade()
+		GroundHeight.clear()
+
+	# Legacy path (--gh-native-apply=off): populates GDScript _floats/_prev_floats for fallback sampling.
+	GroundHeight.native_apply = false
 	GroundHeight.set_field(img, Vector2(-4.0, -4.0), 1.0)
 	GroundHeight.flush()
 
@@ -339,10 +366,6 @@ func _test_ground_height_flat() -> void:
 		"GroundHeight.at/at3 match expected height (at=%f, at3=%s)" % [at_mid, at3_mid])
 
 	# Fade tracking (_prev_floats / _end_fade / clear)
-	var img2 := Image.create(w, h, false, Image.FORMAT_RF)
-	img2.fill(Color(10.0, 0.0, 0.0, 1.0))
-	img2.set_meta(&"lift_range", Vector2(0.0, 10.0))
-	img2.set_meta(&"fade_in", 1.0)
 	GroundHeight.set_field(img2, Vector2(-4.0, -4.0), 1.0)
 	GroundHeight.flush()
 	check(GroundHeight.fading() and not GroundHeight._prev_floats.is_empty() and GroundHeight._prev_channels == 3,
@@ -353,6 +376,7 @@ func _test_ground_height_flat() -> void:
 	check(GroundHeight._prev_floats.is_empty(), "GroundHeight._end_fade clears _prev_floats")
 	GroundHeight.clear()
 	check(GroundHeight._floats.is_empty() and not GroundHeight.is_on(), "GroundHeight.clear empties _floats")
+	GroundHeight.native_apply = was_na
 
 
 func _test_decor_baker_pool() -> void:
@@ -372,6 +396,32 @@ func _test_decor_baker_pool() -> void:
 	check(not mmi.visible and mmi.multimesh.instance_count == 0 and mmi.multimesh.mesh == null and mmi.get_parent() == root,
 		"DecorSheetBaker._clear_bake_root pools and resets MultiMeshInstance3D without freeing")
 	root.free()
+	baker.free()
+	_test_decor_bake_overlap()
+
+
+## --decor-bake-overlap: the baker takes the next chunk while a readback is out, two at most, and a later
+## result doesn't throw an earlier one away.
+func _test_decor_bake_overlap() -> void:
+	check(not DecorSheetBaker.overlap, "--decor-bake-overlap defaults to off")
+	var baker := DecorSheetBaker.new()
+	var done: Array = []
+	var on_done := func(c: Vector2i, _gen: int, _size: int, _tex: ImageTexture, _empty: bool) -> void:
+		done.append(c)
+	for i in 2:
+		baker._token += 1
+		baker._active_chunk = Vector2i(i, 0)
+		baker._state = DecorSheetBaker.STATE_WAIT_READBACK
+		baker._fly()
+		check(baker.is_idle() == (i == 0), "free after one readback asked for, full after two (%d)" % i)
+	check(baker.busy() and baker.has_pending(Vector2i(0, 0)) and baker.has_pending(Vector2i(1, 0)),
+		"readbacks on their way count as pending")
+	DecorSheetBaker._push_empty(baker._token, baker._inbox)
+	baker._poll_flying(on_done)
+	DecorSheetBaker._push_empty(baker._token - 1, baker._inbox)
+	baker._poll_flying(on_done)
+	check(done == [Vector2i(1, 0), Vector2i(0, 0)] and not baker.busy() and baker.is_idle(),
+		"both readbacks finish, the later one first: %s" % [done])
 	baker.free()
 
 

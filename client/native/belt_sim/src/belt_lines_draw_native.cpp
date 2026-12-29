@@ -88,30 +88,10 @@ BeltLinesDrawNative::BeltLinesDrawNative() {
 					gpu_shadow_on_.store(true, std::memory_order_release);
 				} else if (a == "--belt-v2-gpu-shadow=off" || a == "--belt-v2-gpu-shadow=false" || a == "--belt-v2-gpu-shadow=0") {
 					gpu_shadow_on_.store(false, std::memory_order_release);
-				} else if (a == "--belt-v2-gpu-job-cfg=on" || a == "--belt-v2-gpu-job-cfg=true" || a == "--belt-v2-gpu-job-cfg=1") {
-					gpu_job_cfg_.store(true, std::memory_order_release);
-				} else if (a == "--belt-v2-gpu-job-cfg=off" || a == "--belt-v2-gpu-job-cfg=false" || a == "--belt-v2-gpu-job-cfg=0") {
-					gpu_job_cfg_.store(false, std::memory_order_release);
-				} else if (a == "--belt-v2-presented-truth=on" || a == "--belt-v2-presented-truth=true" || a == "--belt-v2-presented-truth=1") {
-					gpu_presented_truth_.store(true, std::memory_order_release);
-				} else if (a == "--belt-v2-presented-truth=off" || a == "--belt-v2-presented-truth=false" || a == "--belt-v2-presented-truth=0") {
-					gpu_presented_truth_.store(false, std::memory_order_release);
-				} else if (a == "--belt-v2-seam-hold=on" || a == "--belt-v2-seam-hold=true" || a == "--belt-v2-seam-hold=1") {
-					seam_hold_.store(true, std::memory_order_release);
-					std::lock_guard<std::mutex> vl(view_mx_);
-					view_cfg_.seam_hold_on = true;
-				} else if (a == "--belt-v2-seam-hold=off" || a == "--belt-v2-seam-hold=false" || a == "--belt-v2-seam-hold=0") {
-					seam_hold_.store(false, std::memory_order_release);
-					std::lock_guard<std::mutex> vl(view_mx_);
-					view_cfg_.seam_hold_on = false;
 				} else if (a == "--belt-v2-mv-fast=off" || a == "--belt-v2-mv-fast=false" || a == "--belt-v2-mv-fast=0") {
 					gpu_mv_fast_.store(false, std::memory_order_release);
 				} else if (a == "--belt-v2-mv-fast=on" || a == "--belt-v2-mv-fast=true" || a == "--belt-v2-mv-fast=1") {
 					gpu_mv_fast_.store(true, std::memory_order_release);
-				} else if (a == "--belt-v2-gpu-mv-uid=off" || a == "--belt-v2-gpu-mv-uid=false" || a == "--belt-v2-gpu-mv-uid=0") {
-					gpu_mv_uid_.store(false, std::memory_order_release);
-				} else if (a == "--belt-v2-gpu-mv-uid=on" || a == "--belt-v2-gpu-mv-uid=true" || a == "--belt-v2-gpu-mv-uid=1") {
-					gpu_mv_uid_.store(true, std::memory_order_release);
 				} else if (a == "--belt-v2-snap-delta=off" || a == "--belt-v2-snap-delta=false" || a == "--belt-v2-snap-delta=0") {
 					snap_delta_on_.store(false, std::memory_order_release);
 				} else if (a == "--belt-v2-snap-delta=on" || a == "--belt-v2-snap-delta=true" || a == "--belt-v2-snap-delta=1") {
@@ -398,6 +378,7 @@ void BeltLinesDrawNative::apply_op(const Pend &op) {
 					m[k] = int32_t(op.meta[size_t(i + 1 + k)]);
 				}
 				metas_[op.meta[size_t(i)]] = m;
+				metas_gen_.fetch_add(1, std::memory_order_acq_rel);
 				if (op.type == 1 && meta_relay_) {
 					geo_keys_.push_back(op.meta[size_t(i)]);
 				}
@@ -417,6 +398,7 @@ void BeltLinesDrawNative::apply_op(const Pend &op) {
 			break;
 		case 3:
 			curve_blend_ = op.x;
+			metas_gen_.fetch_add(1, std::memory_order_acq_rel);
 			geo_dirty_.store(true, std::memory_order_release);
 			break;
 		case 4: {
@@ -629,15 +611,15 @@ void BeltLinesDrawNative::set_lod_bands(bool split, const Vector3 &anchor, doubl
 
 // One piece's geometry from its meta (belt_items.gd _arc + belt_lane_inset.gd, sampled for a curve).
 BeltLinesDrawNative::Geo BeltLinesDrawNative::geo_of(size_t i) const {
+	auto it = metas_.find(eng_->pieces[i].key);
+	return it == metas_.end() ? Geo() : geo_from_meta(it->second);
+}
+
+BeltLinesDrawNative::Geo BeltLinesDrawNative::geo_from_meta(const std::vector<int32_t> &m) const {
 	Geo g;
-	const Piece &P = eng_->pieces[i];
-	auto it = metas_.find(P.key);
-	if (it == metas_.end()) {
-		return g;
-	}
-	const std::vector<int32_t> &m = it->second;
 	g.has = true;
 	g.hidden = m[0] == K_UG_HIDDEN;
+	g.meta_len = m[1];
 	bool done = false;
 	if (m[0] == K_CURVE) {
 		// belt_items.gd _arc + belt_lane_inset.gd curve_arc / curve_xy (belt_curve_map.h), sampled.
@@ -742,10 +724,23 @@ void BeltLinesDrawNative::refresh_geo() {
 		for (int64_t k : geo_keys_) {
 			const int32_t pi = eng_->piece_index(k);
 			// (only a piece laid with no meta: one laid from an older meta keeps it until the engine lays it again, so a
-			// meta sent ahead of its patch still changes the drawing with the patch's capture, EvalSnap and GeoSnap together)
-			if (pi >= 0 && size_t(pi) < geo_.size() && !geo_[size_t(pi)].has) {
-				geo_[size_t(pi)] = geo_of(size_t(pi));
-				any = any || geo_[size_t(pi)].has;
+			// meta sent ahead of its patch still changes the drawing with the patch's capture, EvalSnap and GeoSnap together;
+			// Bug 10: if the patch already changed eng_->pieces[pi].length and this meta is the late one matching it, heal now.)
+			if (pi >= 0 && size_t(pi) < geo_.size()) {
+				const bool cur_has = geo_[size_t(pi)].has;
+				bool stale_len = false;
+				if (cur_has && geo_seq_ == eng_->piece_seq()) {
+					auto mit = metas_.find(k);
+					if (mit != metas_.end()) {
+						const int32_t meta_len = mit->second[1];
+						const int32_t eng_len = eng_->pieces[size_t(pi)].length;
+						stale_len = (geo_[size_t(pi)].meta_len != eng_len && meta_len == eng_len);
+					}
+				}
+				if (!cur_has || stale_len) {
+					geo_[size_t(pi)] = geo_of(size_t(pi));
+					any = any || geo_[size_t(pi)].has;
+				}
 			}
 		}
 		geo_keys_.clear();
@@ -3366,16 +3361,22 @@ bool BeltLinesDrawNative::eval_item(const ItemRec &r, double drawn, Vector3 &pos
 		const int32_t p1 = place_at(b1, t0 + 1) + e1->off;
 		// (the same line and at most a step or two apart: along it; a ring's front going on at its back, or another
 		// line: a straight blend in the world, one tick long)
-		if (b1.line == b0.line && std::abs(p1 - p0) <= 2 * GAP) {
+		const int32_t step = std::abs(p1 - p0);
+		// (the analytic tables' easing is a block's own motion, up to twice the line's speed: the limit isn't theirs)
+		const int32_t limit = gpu_legacy_on() ? BLEND_FAR : blend_limit_for(eng_->lines[size_t(line)].speed);
+		if (b1.line == b0.line && step_blends(p0, p1, limit)) {
 			place = double(p0) + double(p1 - p0) * f;
+			point(line, place, x, z, hidden);
+		} else if (b1.line == b0.line && step <= BLEND_FAR) {
+			place = double(p0);
 			point(line, place, x, z, hidden);
 		} else {
 			float x1, z1;
 			bool h1;
 			point(line, double(p0), x, z, hidden);
 			point(b1.line, double(p1), x1, z1, h1);
-			if (jump_far(x, z, x1, z1)) {
-				if (!draw_jump_hold_.load(std::memory_order_relaxed) && f >= 0.5) { // (v2-rebuild-frame) far apart: hold t0 when jump_hold on, else nearer tick
+			if (b1.line == b0.line ? same_line_jump_far(x, z, x1, z1, limit) : jump_far(x, z, x1, z1)) {
+				if (!draw_jump_hold_.load(std::memory_order_relaxed) && draw_jump_.load(std::memory_order_relaxed) > 0.0f && f >= 0.5) { // (v2-rebuild-frame) far apart: hold t0 when jump_hold on, else nearer tick
 					x = x1;
 					z = z1;
 					hidden = h1;
@@ -3436,7 +3437,9 @@ void BeltLinesDrawNative::hold_back(ItemRec &r, double drawn, int32_t line, doub
 					const DBlock &ob1 = blocks_[size_t(oe1->blk)];
 					if (ob1.live && ob1.line == line) {
 						const double op1 = double(place_at(ob1, t0 + 1)) + double(oe1->off);
-						op = op + (op1 - op) * frac;
+						if (!blend_limit_.load(std::memory_order_relaxed) || step_blends(op, op1, blend_limit_for(eng_->lines[size_t(line)].speed))) {
+							op = op + (op1 - op) * frac;
+						}
 					}
 				}
 			}
@@ -4066,6 +4069,7 @@ void BeltLinesDrawNative::publish_snap_locked(int64_t snap_tick) {
 			mix(L.pieces.empty() ? 0u : uint64_t(uint32_t(L.pieces.front())));
 			TopoLine &tl = tdst->lines[li];
 			tl.speed = L.speed;
+			mix(uint64_t(uint32_t(L.speed)) << 32); // (the lines table holds the speed's blend limit)
 			tl.length = L.length;
 			tl.p_off = uint32_t(tdst->pieces.size());
 			tl.p_n = uint32_t(L.pieces.size());
@@ -4087,6 +4091,7 @@ void BeltLinesDrawNative::publish_snap_locked(int64_t snap_tick) {
 			mix(uint64_t(uint32_t(gpi)));
 			TopoLine tl;
 			tl.speed = G.speed;
+			mix(uint64_t(uint32_t(G.speed)) << 32);
 			tl.length = G.length;
 			tl.p_off = uint32_t(tdst->pieces.size());
 			tl.p_n = uint32_t(G.pieces.size());
@@ -4097,6 +4102,7 @@ void BeltLinesDrawNative::publish_snap_locked(int64_t snap_tick) {
 			gpi += int32_t(G.geos.size());
 		}
 		tdst->struct_key = key;
+		tdst->net = live_ ? build_live_net_locked() : nullptr;
 		topo_cur = tdst;
 	}
 
@@ -4372,6 +4378,10 @@ void BeltLinesDrawNative::point_snap(const EvalSnap &snap, const GeoSnap *gsnap,
 	z = g.z[i] + (g.z[i + 1] - g.z[i]) * w;
 }
 
+int32_t BeltLinesDrawNative::snap_blend_limit(const EvalSnap &snap, int32_t line) {
+	return blend_limit_for(snap.topo && line >= 0 && size_t(line) < snap.topo->lines.size() ? snap.topo->lines[size_t(line)].speed : 0);
+}
+
 bool BeltLinesDrawNative::eval_item_snap(const EvalSnap &snap, const GeoSnap *gsnap, float height, const SnapItem &it, double drawn, Vector3 &pos, int32_t &line, double &place, bool &hidden) {
 	const int64_t t0 = int64_t(std::floor(drawn));
 	const double f = drawn - double(t0);
@@ -4392,8 +4402,13 @@ bool BeltLinesDrawNative::eval_item_snap(const EvalSnap &snap, const GeoSnap *gs
 			size_t(snap.blocks[size_t(e1->blk)].line) < snap.lines.size()) {
 		const SnapBlock &b1 = snap.blocks[size_t(e1->blk)];
 		const int32_t p1 = place_at_snap(snap, b1, t0 + 1) + e1->off;
-		if (b1.line == b0.line && std::abs(p1 - p0) <= 2 * GAP) {
+		const int32_t step = std::abs(p1 - p0);
+		const int32_t limit = snap_blend_limit(snap, line);
+		if (b1.line == b0.line && step_blends(p0, p1, limit)) {
 			place = double(p0) + double(p1 - p0) * f;
+			point_snap(snap, gsnap, line, place, x, z, hidden);
+		} else if (b1.line == b0.line && step <= BLEND_FAR) {
+			place = double(p0);
 			point_snap(snap, gsnap, line, place, x, z, hidden);
 		} else {
 			float x1, z1;
@@ -4402,8 +4417,8 @@ bool BeltLinesDrawNative::eval_item_snap(const EvalSnap &snap, const GeoSnap *gs
 			point_snap(snap, gsnap, b1.line, double(p1), x1, z1, h1);
 			const int32_t gb = snap.ghost_base();
 			const bool ghost_edge = (b0.line >= gb || b1.line >= gb) && b1.line != b0.line;
-			if (ghost_edge || jump_far(x, z, x1, z1)) {
-				if (!draw_jump_hold_.load(std::memory_order_relaxed) && f >= 0.5) { // (v2-rebuild-frame) far apart: hold t0 when jump_hold on, else nearer tick
+			if (ghost_edge || (b1.line == b0.line ? same_line_jump_far(x, z, x1, z1, limit) : jump_far(x, z, x1, z1))) {
+				if (!draw_jump_hold_.load(std::memory_order_relaxed) && (ghost_edge || draw_jump_.load(std::memory_order_relaxed) > 0.0f) && f >= 0.5) { // (v2-rebuild-frame) far apart: hold t0 when jump_hold on, else nearer tick
 					x = x1;
 					z = z1;
 					hidden = h1;
@@ -4448,8 +4463,11 @@ bool BeltLinesDrawNative::eval_item_place_snap(const EvalSnap &snap, const SnapI
 		const SnapBlock &b1 = snap.blocks[size_t(e1->blk)];
 		const int32_t p1 = place_at_snap(snap, b1, t0 + 1) + e1->off;
 		out_p1 = p1;
-		if (b1.line == b0.line && std::abs(p1 - p0) <= 2 * GAP) {
+		const int32_t step = std::abs(p1 - p0);
+		if (b1.line == b0.line && step_blends(p0, p1, snap_blend_limit(snap, line))) {
 			place = double(p0) + double(p1 - p0) * f;
+		} else if (b1.line == b0.line && step <= BLEND_FAR) {
+			place = double(p0);
 		} else {
 			place = -1.0;
 		}
@@ -4518,7 +4536,9 @@ bool BeltLinesDrawNative::snap_has_neighbor_conflict(const EvalSnap &snap, doubl
 					const SnapBlock &ob1 = snap.blocks[size_t(oe1->blk)];
 					if (ob1.line == line) {
 						const double op1 = double(place_at_snap(snap, ob1, t0 + 1)) + double(oe1->off);
-						op = op + (op1 - op) * frac;
+						if (!blend_limit_.load(std::memory_order_relaxed) || step_blends(op, op1, blend_limit_for(line_speed))) {
+							op = op + (op1 - op) * frac;
+						}
 					}
 				}
 			}
@@ -4751,6 +4771,10 @@ void BeltLinesDrawNative::eval_chunk_snap(int c, const EvalSnap &snap, const Geo
 				sm.gen = it.rec_gen;
 			}
 			hold_back_snap(sm, snap, gsnap, cfg, drawn, line, place, pos, hidden);
+		}
+		if (live_ && !live_take(c, snap, gsnap, cfg.height, it, e0 && e0->blk >= 0 ? e0->kind : it.kind,
+				e0 && e0->blk >= 0 ? e0->stack : it.stack, drawn, line, place, pos, hidden)) {
+			continue; // (--belt-playback=live)
 		}
 		if (hidden) {
 			continue;
@@ -5051,6 +5075,10 @@ Array BeltLinesDrawNative::frame_snap(const PackedInt64Array &lines, double draw
 		std::lock_guard<std::mutex> vl(view_mx_);
 		cfg = view_cfg_;
 	}
+	if (playback_covers(drawn)) { // (--belt-v2-playback)
+		frame_t0_.store(int64_t(std::floor(drawn)), std::memory_order_release);
+		return frame_playback(cfg, drawn);
+	}
 	const int64_t t_start = now_us();
 	if (smooth_epoch_ != snap->epoch) {
 		smooth_.clear();
@@ -5097,9 +5125,12 @@ Array BeltLinesDrawNative::frame_snap(const PackedInt64Array &lines, double draw
 		}
 	}
 	const size_t n_eval = snap_evl_.size();
-	const int n_chunks = int((n_eval + size_t(per) - 1) / size_t(per));
-	if (chunks_.size() < size_t(n_chunks)) {
-		chunks_.resize(size_t(n_chunks));
+	int n_chunks = int((n_eval + size_t(per) - 1) / size_t(per));
+	if (chunks_.size() < size_t(n_chunks) + 1) {
+		chunks_.resize(size_t(n_chunks) + 1);
+	}
+	if (live_) { // (--belt-playback=live)
+		live_begin(*snap, drawn, size_t(n_chunks), t_start);
 	}
 	WorkerThreadPool *pool = cfg.threads ? WorkerThreadPool::get_singleton() : nullptr;
 	if (pool != nullptr && n_chunks >= 2) {
@@ -5111,6 +5142,9 @@ Array BeltLinesDrawNative::frame_snap(const PackedInt64Array &lines, double draw
 		for (int c = 0; c < n_chunks; ++c) {
 			eval_chunk_snap(c, *snap, gsnap.get(), cfg, drawn, t0, per);
 		}
+	}
+	if (live_) {
+		live_end(gsnap.get(), cfg, size_t(n_chunks++)); // (playback's items: one chunk more)
 	}
 	const int64_t t_join = now_us();
 	for (auto &kv : bufs_) {
@@ -5204,6 +5238,9 @@ Array BeltLinesDrawNative::frame_snap(const PackedInt64Array &lines, double draw
 		st_frames_++;
 		st_frame_max_us_ = std::max(st_frame_max_us_, us);
 		st_frames_over1_ += us > 1000 ? 1 : 0;
+	}
+	if (live_) {
+		live_done();
 	}
 	return changed;
 }
@@ -6924,6 +6961,8 @@ void BeltLinesDrawNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_draw_jump", "tiles"), &BeltLinesDrawNative::set_draw_jump);
 	ClassDB::bind_method(D_METHOD("set_draw_jump_hold", "on"), &BeltLinesDrawNative::set_draw_jump_hold);
 	ClassDB::bind_method(D_METHOD("get_draw_jump_hold"), &BeltLinesDrawNative::get_draw_jump_hold);
+	ClassDB::bind_method(D_METHOD("set_blend_limit", "on"), &BeltLinesDrawNative::set_blend_limit);
+	ClassDB::bind_method(D_METHOD("get_blend_limit"), &BeltLinesDrawNative::get_blend_limit);
 	ClassDB::bind_method(D_METHOD("set_rehome_partial", "on"), &BeltLinesDrawNative::set_rehome_partial);
 	ClassDB::bind_method(D_METHOD("set_gone_ghost", "on"), &BeltLinesDrawNative::set_gone_ghost);
 	ClassDB::bind_method(D_METHOD("set_turn_ghost", "on"), &BeltLinesDrawNative::set_turn_ghost);
@@ -6942,4 +6981,11 @@ void BeltLinesDrawNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_seam_hold"), &BeltLinesDrawNative::get_seam_hold);
 	ClassDB::bind_method(D_METHOD("set_seam_hold_state", "outer_sq", "ready_chunks"), &BeltLinesDrawNative::set_seam_hold_state);
 	ClassDB::bind_method(D_METHOD("clear_seam_hold_state"), &BeltLinesDrawNative::clear_seam_hold_state);
+	ClassDB::bind_method(D_METHOD("set_playback_live", "source"), &BeltLinesDrawNative::set_playback_live);
+	ClassDB::bind_method(D_METHOD("set_live_trace", "on"), &BeltLinesDrawNative::set_live_trace);
+	ClassDB::bind_method(D_METHOD("live_trace", "rect"), &BeltLinesDrawNative::live_trace, DEFVAL(PackedFloat64Array()));
+	ClassDB::bind_method(D_METHOD("live_covered"), &BeltLinesDrawNative::live_covered);
+	ClassDB::bind_method(D_METHOD("load_playback", "path"), &BeltLinesDrawNative::load_playback);
+	ClassDB::bind_method(D_METHOD("set_playback_reached", "tick"), &BeltLinesDrawNative::set_playback_reached);
+	ClassDB::bind_method(D_METHOD("playback_stats"), &BeltLinesDrawNative::playback_stats);
 }

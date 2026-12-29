@@ -311,6 +311,9 @@ func _refresh() -> void:
 		return
 	var ids: Array = model.lnets.map(func(n) -> int: return int(n["id"]))
 	if (selected == 0 or (not ids.has(selected) and selected != _pending_select)) and not ids.is_empty():
+		# The one shown is gone (merged or taken down): a name being typed and the places found were its own.
+		_set_renaming(false)
+		_clear_locs()
 		selected = int(ids[0])
 		model.request_lnet(selected)
 		_look()

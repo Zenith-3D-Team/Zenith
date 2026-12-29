@@ -50,6 +50,29 @@ public:
 	Array saves_sort_entries(const Array &p_folders, const Array &p_saves) const;
 	Array saves_sort_list(const Array &p_saves) const;
 
+	// Writing over a player's save (client/scripts/menu/save_files.gd). Both return "" or what the system said.
+	// The new file takes the old one's name in one step: at any moment there is a whole file under it. (Godot's
+	// DirAccess.rename deletes the old file first.)
+	String file_replace(const String &p_from, const String &p_to) const;
+	// What was written is on the disk, not only in the system's memory.
+	String file_flush(const String &p_path) const;
+
+	// Moving a player's save (client/scripts/menu/combine_saves.gd). A rename and nothing else: "there" when the new name is taken, in
+	// the same step (looking first leaves a moment in which another program's file can get it, and would be lost), "drive" to another
+	// drive or file system. (Godot's DirAccess.rename copies there, unflushed and uncompared, and deletes the old file.) Then nothing
+	// is moved. "" once it is and the disk knows it, else what the system said.
+	String file_move(const String &p_from, const String &p_to) const;
+	// `p_to` gets the time `p_from` was last written.
+	String file_times(const String &p_from, const String &p_to) const;
+	// Which file or folder it is, whatever name or link leads there: "<drive>:<number>", "" when the system can't tell.
+	String file_id(const String &p_path) const;
+	// Whether only its name is on this disk, and its contents come from a cloud (OneDrive, iCloud) when somebody reads it.
+	bool file_in_cloud(const String &p_path) const;
+
+	// A folder `p_link` that shows `p_target`: a junction on Windows (needs no rights), a symlink elsewhere, made
+	// without another program. "" or what the system said; then nothing is there. `p_link` must not exist.
+	String link_make(const String &p_link, const String &p_target) const;
+
 	// Map-gen presets & normalization
 	Dictionary map_gen_strip_comments(const Dictionary &p_d) const;
 	Dictionary map_gen_merged(const Dictionary &p_base, const Dictionary &p_over) const;

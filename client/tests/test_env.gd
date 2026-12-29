@@ -10,6 +10,7 @@ extends RefCounted
 ## `-- --no-factorio` hides a local Factorio install so tests run the same no-install path as CI.
 
 const Paths := preload("res://scripts/menu/paths.gd")
+const SafeDelete := preload("res://scripts/safe_delete.gd")
 
 ## A run's folder older than this (seconds) is left over: runs stop themselves long before.
 const LEFT_BEHIND := 3600
@@ -60,7 +61,12 @@ static func clean() -> void:
 		_remove_tree(_root)
 
 
+## Never through a link: a world a test really started has one to this checkout's bridge mod in its mods folder, and that was
+## emptied through it once.
 static func _remove_tree(path: String) -> void:
+	if SafeDelete.is_link(path):
+		DirAccess.remove_absolute(path)
+		return
 	if not DirAccess.dir_exists_absolute(path):
 		return
 	for dir in DirAccess.get_directories_at(path):

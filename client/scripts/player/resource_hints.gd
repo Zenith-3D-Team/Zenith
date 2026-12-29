@@ -200,6 +200,8 @@ static func held_pipe_mask(world, eprops: Dictionary, tile: Vector2i, heat: bool
 	if not pipe_joins or world == null:
 		return 0
 	var mask := 0
+	if heat and "joins" in world:
+		mask = world.joins.heat_sides(tile)  # reactors and heat exchangers too
 	for i in 4:
 		var step: Vector2i = WorldMirror.PIPE_STEPS[i]
 		var next := tile + step

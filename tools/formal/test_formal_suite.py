@@ -118,6 +118,28 @@ class TestVerifiersAndRegistry(unittest.TestCase):
         self.assertNotIn("MUTATION_ESCAPED", proc.stdout)
         self.assertIn("MUTATION_CAUGHT", proc.stdout)
 
+    def test_temp_uid_cap_counts_new_items_only(self) -> None:
+        src = Path("client", "native", "belt_sim", "src")
+        wire = (_REPO_ROOT / src / "lines_v2_wire.cpp").read_text(encoding="utf-8")
+
+        def probe(extra: str) -> VerifyResult:
+            with tempfile.TemporaryDirectory() as td:
+                (Path(td) / src).mkdir(parents=True)
+                (Path(td) / src / "lines_v2_wire.cpp").write_text(wire + extra, encoding="utf-8")
+                (Path(td) / src / "lines_v2.cpp").write_bytes((_REPO_ROOT / src / "lines_v2.cpp").read_bytes())
+                old, verify_belt_v2.REPO_ROOT = verify_belt_v2.REPO_ROOT, Path(td)
+                try:
+                    return verify_belt_v2.probe_production_code()
+                finally:
+                    verify_belt_v2.REPO_ROOT = old
+
+        self.assertEqual(probe("").status, "PASS")
+        self.assertEqual(probe("\nuint64_t temp_uid();\n").status, "PASS")
+        self.assertEqual(probe("\nif (JunctionCalls::relabel(eng, f(a, b), key,\n\t\tuid, temp_uid())) {}\n").status, "PASS")
+        for grown in ("x.uid = temp_uid();", "JunctionCalls::relabel(eng, tick, key, temp_uid(), uid);",
+                      "JunctionCalls::relabel(eng, tick, key, uid, wrap(temp_uid()));"):
+            self.assertEqual(probe("\n" + grown + "\n").status, "FAIL", msg=grown)
+
     def test_json_output_contains_both_layers_and_all_mutants_caught(self) -> None:
         rc, payload = run_registry(run_all=True, mode="quick", mutate=True, check_drift=True)
         self.assertEqual(rc, 0)
@@ -172,6 +194,11 @@ class TestVerifiersAndRegistry(unittest.TestCase):
         # Cross-check the live report independently. Covered edits are valid during
         # development and must remain visible in both warning and strict modes.
         manifest = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+        known = subprocess.run(["git", "cat-file", "-e", manifest["sync_commit"] + "^{commit}"], cwd=_REPO_ROOT, capture_output=True)
+        shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=_REPO_ROOT, capture_output=True, text=True).stdout.strip() == "true"
+        if known.returncode != 0 and (shallow or not (_REPO_ROOT / "AGENTS.md").exists()):
+            print("NOT RUN: the drift since sync_commit, which isn't in this checkout's history (the public source, or a shallow one)")
+            return
         changed: set[str] = set()
         for revisions in ((manifest["sync_commit"], "HEAD"), ("HEAD",), ("--cached", "HEAD")):
             paths = subprocess.check_output(

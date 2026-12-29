@@ -9,6 +9,7 @@ extends SceneTree
 ##   godot --headless --path client -s res://tests/model_packs_test.gd
 ## Prints "MODEL PACKS FAILS: 0" when all pass; quits with 1 otherwise.
 
+const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
@@ -21,6 +22,26 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 
 var fails := 0
+
+
+## The [models] lines printed while it listens.
+class Lines extends Logger:
+	var _lock := Mutex.new()
+	var _seen := PackedStringArray()
+
+	func _log_message(message: String, _error: bool) -> void:
+		if message.begins_with("[models]"):
+			_lock.lock()
+			_seen.append(message.strip_edges())
+			_lock.unlock()
+
+	## Those with `part` since the last take().
+	func take(part: String) -> Array:
+		_lock.lock()
+		var out := _seen
+		_seen = PackedStringArray()
+		_lock.unlock()
+		return Array(out).filter(func(line: String) -> bool: return line.contains(part))
 
 
 func check(ok: bool, what: String) -> void:
@@ -39,11 +60,17 @@ func _initialize() -> void:
 	_choices()
 	_default_choices()
 	_bundled()
+	_look_pairing()
+	_look_while_checking()
+	_look_ground()
+	_look_over_addon()
+	_pack_gone()
 	_icons()
 	_sounds()
 	_tiles()
 	_decoratives()
 	_items()
+	_remnant_after_change()
 	_item_pictures()
 	_pack_shading()
 	_item_kinds_follow()
@@ -334,7 +361,7 @@ func _builtin() -> void:
 		and by_id.has(ModelPacks.FACTORIO_ID), "three built-in packs and Factorio's: %s" % [by_id.keys()])
 	var counts: Array = [int(by_id.get("builtin:wube3dp", {}).get("count", 0)), int(by_id.get("builtin:fue5", {}).get("count", 0)),
 		int(by_id.get("builtin:placeholders", {}).get("count", 0))]
-	check(counts == [94, 142, 417], "Wube3DP 94 models, FUE5 142, Placeholders 417 (653): %s" % [counts])
+	check(counts == [94, 142, 499], "Wube3DP 94 models, FUE5 142, Placeholders 499 (735): %s" % [counts])
 	check(by_id.get("builtin:wube3dp", {}).get("title") == "Wube3DP (Adapted)" and by_id.get("builtin:fue5", {}).get("title") == "FUE5 (Adapted)"
 		and by_id.get("builtin:wube3dp", {}).get("short") == "Wube3DP" and by_id.get("builtin:fue5", {}).get("short") == "FUE5"
 		and by_id.get("builtin:placeholders", {}).get("title") == "Placeholders"
@@ -390,6 +417,17 @@ func _builtin() -> void:
 	check(log_chests.all(chest_is_fue5),
 		"--logistic-chest-models=old restores FUE5 logistic chest priority")
 	ModelPacks.prefer_builtin_logistic_chests = true
+	var launch_pair := ["rocket-silo", "rocket-silo-rocket"]
+	for prefer_new in [true, false]:
+		ModelPacks.prefer_builtin_rocket = prefer_new
+		var supplier := ModelPacks.LAST_ID if prefer_new else ModelPacks.FUE5_ID
+		var listed := ModelPacks.in_use()
+		for model: String in launch_pair:
+			check(ModelPacks.find(model, true) == ModelPacks.find_in(supplier, model)
+				and listed.get(model, {}).get("id") == supplier
+				and ModelLibrary.variant_pack(model).get("id") == supplier,
+				"matched launch models in picker and world for %s from %s" % [model, supplier])
+	ModelPacks.prefer_builtin_rocket = true
 	ModelLibrary._sources.clear()
 	check(ModelLibrary._source("locomotive") == ModelLibrary.GLTF_SOURCE + ModelPacks.BUILTIN_DIR + "fue5/locomotive.glb"
 		and not ModelPacks.owns(ModelPacks.BUILTIN_DIR + "fue5/locomotive.glb"), "the model library reads the built-in packs, not as a modeller's")
@@ -400,6 +438,7 @@ func _builtin() -> void:
 		"inserter-arm-basic-upper": "inserter", "inserter-arm-bulk-hand-closed": "bulk-inserter", "inserter-arm-stack-upper": "stack-inserter",
 		"character-armor-2": "character", "character-corpse": "character", "demolisher-segment": "demolisher",
 		"rocket-silo-rocket": "rocket-silo", "big-stomper-shell": "big-stomper-pentapod", "cargo-pod-container": "cargo-pod",
+		"pump-wagon-arm-boom": "pump", "rail-ending": "straight-rail", "elevated-rail-ending": "elevated-straight-rail", "cliff-sides-thin-2": "cliff",
 		"assembling-machine-1": "assembling-machine-1", "crash-site-chest-2": "crash-site-chest-2", "cliff-fulgora-sides": "cliff-fulgora",
 		"iron-ore-rich": "iron-ore", "fast-transport-belt": "fast-transport-belt",
 		# Scattered ore's numbered rocks, whatever the number; window pipes; a drill's fluid part (model_library.gd).
@@ -420,7 +459,7 @@ func _builtin() -> void:
 	for p: Dictionary in found:
 		for fam: String in ModelPacks.families_of(p):
 			if fam.begins_with("inserter-arm") or fam.begins_with("character-") or fam.begins_with("demolisher-") \
-					or fam.ends_with("-shell") or fam == "rocket-silo-rocket" or fam == "cargo-pod-container":
+					or fam.ends_with("-shell") or fam.ends_with("rail-ending") or fam.begins_with("pump-") or fam == "rocket-silo-rocket" or fam == "cargo-pod-container":
 				parts_alone.append("%s: %s" % [p["id"], fam])
 	check(parts_alone.is_empty(), "no part listed as a family of its own: %s" % [parts_alone])
 	var wube_fams := ModelPacks.families_of(_pack(found, "builtin:wube3dp"))
@@ -488,9 +527,9 @@ func _choices() -> void:
 	ModelLibrary._parts.clear()
 
 
-## 0.3.1: a settings file without `choices` gets the owner's (Settings.DEFAULT_MODEL_CHOICES), so a new
-## player's big biter is Placeholders' (Wube3DP's by the order); `--default-model-choices=off` gives none
-## (Wube3DP's again); a saved `{}` (the window's reset) and a player's own choices stay theirs.
+## A settings file without `choices` and `order` gets the owner's (Settings.DEFAULT_MODEL_CHOICES,
+## DEFAULT_PACK_ORDER), so a new player's lab is Placeholders' (FUE5's by the order);
+## `--default-model-choices=off` gives none (FUE5's again); a saved `{}` (the window's reset) and a player's own choices stay theirs.
 func _default_choices() -> void:
 	var settings: Variant = load("res://scripts/menu/settings.gd")
 	var switches: Variant = load("res://scripts/switches.gd")
@@ -503,24 +542,47 @@ func _default_choices() -> void:
 	ModelLibrary._sources.clear()
 	ModelLibrary._cache.clear()
 	var fresh: Variant = settings.get_value("model_packs", "choices")
-	check(fresh is Dictionary and fresh == settings.DEFAULT_MODEL_CHOICES and (fresh as Dictionary).size() == 5
-		and not (fresh as Dictionary).has("tile:dirt-1"), "a fresh settings file gets the owner's five choices (%s)" % str(fresh))
+	check(fresh is Dictionary and fresh == settings.DEFAULT_MODEL_CHOICES and (fresh as Dictionary).size() == 8
+		and not (fresh as Dictionary).has("tile:dirt-1"), "a fresh settings file gets the owner's eight choices (%s)" % str(fresh))
+	check(settings.get_value("model_packs", "order") == ["zip:Zenith.zip", "builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "builtin:factorio"],
+		"and the owner's pack order")
+	var stand_in := {"kind": "zip", "title": "Zenith", "id": "zip:Zenith.zip", "replaces": true}
+	var other := stand_in.merged({"title": "Other", "id": "zip:Other.zip"}, true)
+	check(ModelPacks.ordered([stand_in, other] + ModelPacks.builtin_packs(), settings.get_value("model_packs", "order"), []).map(func(p: Dictionary) -> String: return str(p["id"]))
+		== ["zip:Other.zip", "zip:Zenith.zip", "builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "builtin:factorio"], "a pack not in it goes on top")
 	ModelPacks.set_choices(fresh)
-	ModelLibrary.choices_changed(["big-biter", "big-spitter", "biter-spawner", "lab", "pumpjack"])
-	check(ModelPacks.choice("big-biter") == "builtin:placeholders" and ModelLibrary._source("big-biter").contains("/packs/placeholders/"),
-		"fresh settings: big-biter from Placeholders (%s)" % ModelLibrary._source("big-biter"))
-	check(ModelLibrary._source("biter-spawner").contains("/packs/placeholders/") and ModelLibrary._source("big-spitter").contains("/packs/placeholders/"),
-		"fresh settings: spitter and spawner from Placeholders")
-	check(ModelLibrary._source("lab").contains("/packs/fue5/") and ModelLibrary._source("pumpjack").contains("/packs/fue5/"),
-		"fresh settings: FUE5's lab and pumpjack")
+	var names := ["beacon", "big-biter", "big-spitter", "biter-spawner", "lab", "pumpjack", "electric-furnace", "active-provider-chest", "storage-chest"]
+	ModelLibrary.choices_changed(names)
+	for name: String in ["beacon", "lab", "active-provider-chest", "storage-chest", "big-biter", "big-spitter", "biter-spawner"]:
+		check(ModelPacks.choice(name) == "builtin:placeholders" and ModelLibrary._source(name).contains("/packs/placeholders/"),
+			"fresh settings: %s from Placeholders (%s)" % [name, ModelLibrary._source(name)])
+	check(ModelLibrary._source("electric-furnace").contains("/packs/fue5/") and ModelLibrary._source("pumpjack").contains("/packs/fue5/"),
+		"fresh settings: electric furnace and pumpjack from FUE5")
+	for name: String in ["big-biter-attack", "big-biter-corpse", "big-spitter-attack", "biter-spawner-corpse"]:
+		check(ModelLibrary._source(name).contains("/packs/placeholders/"), "fresh settings: %s follows its creature (%s)" % [name, ModelLibrary._source(name)])
+	# A look's own pack with a beacon (Cozy's; FUE5 stands in for it) goes before the default pick.
+	ModelPacks.set_look_pack_ids(["builtin:fue5"] as Array[String])
+	check(ModelPacks.choice("beacon") == "", "the look's own beacon wins over the default pick")
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	check(ModelPacks.choice("beacon") == "builtin:placeholders", "and the pick is back without the look")
+	ModelPacks.set_choices({"lab": "builtin:fue5"})
+	ModelLibrary.choices_changed(["beacon"])
+	check(ModelLibrary._source("beacon").contains("/packs/fue5/"), "choices saved without a beacon: FUE5's by the order")
+	ModelPacks.set_choices({"beacon": "builtin:fue5", "lab": "builtin:placeholders"})
+	ModelLibrary.choices_changed(["beacon"])
+	check(ModelPacks.choice("beacon") == "builtin:fue5", "a player's own beacon stays theirs")
+	ModelPacks.set_choices({"lab": "builtin:fue5"})
+	ModelLibrary.choices_changed(["lab"])
+	check(ModelLibrary._source("lab").contains("/packs/fue5/"), "player can select the FUE5 lab")
 	switches.set_test_args(PackedStringArray(["--default-model-choices=off"]))
 	var off: Variant = settings.get_value("model_packs", "choices")
 	switches.reset_cache()
 	check(off is Dictionary and (off as Dictionary).is_empty(), "--default-model-choices=off: no default choices")
 	ModelPacks.set_choices(off)
-	ModelLibrary.choices_changed(["big-biter", "big-spitter", "biter-spawner", "lab", "pumpjack"])
-	check(ModelPacks.choice("big-biter") == "" and ModelLibrary._source("big-biter").contains("/packs/wube3dp/"),
-		"--default-model-choices=off: big-biter from Wube3DP by the order (%s)" % ModelLibrary._source("big-biter"))
+	ModelLibrary.choices_changed(names)
+	check(ModelLibrary._source("big-biter").contains("/packs/wube3dp/"), "--default-model-choices=off: big biter from Wube3DP by the order")
+	check(ModelPacks.choice("lab") == "" and ModelLibrary._source("lab").contains("/packs/fue5/"),
+		"--default-model-choices=off: lab from FUE5 by the order (%s)" % ModelLibrary._source("lab"))
 	# The window's reset saves {}: it is the player's from then on, read back as {} after a restart.
 	settings.set_value("model_packs", "choices", {})
 	settings._loaded = false
@@ -540,6 +602,347 @@ func _default_choices() -> void:
 	ModelLibrary._sources.clear()
 	ModelLibrary._cache.clear()
 	ModelLibrary._parts.clear()
+
+
+## Model packs follow look: a pack naming a look in its pack.json (Cozy's) or mapped to one is on, on top, with
+## that look only; a pack without either, and the built-in ones, keep their place and switch.
+func _look_pairing() -> void:
+	var settings: Variant = load("res://scripts/menu/settings.gd")
+	var saved := {}
+	for key: String in ["order", "off", "choices"]:
+		saved[key] = settings.get_value("model_packs", key)
+	var follow: Variant = settings.get_value("graphics", "look_packs")
+	settings.set_value("graphics", "look_packs", true, false)
+	var tree := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/tree-01.glb"))
+	var dir := ProjectSettings.globalize_path("user://models-looks")
+	_remove_tree(dir)
+	for pack: Array in [["Cozy", {"name": "Cozy", "look": "cozy-shaders/cozy"}], ["Rusty", {"name": "Rusty"}], ["Plain", {"name": "Plain"}]]:
+		var folder := dir.path_join(str(pack[0]))
+		DirAccess.make_dir_recursive_absolute(folder)
+		var info := FileAccess.open(folder.path_join("pack.json"), FileAccess.WRITE)
+		info.store_string(JSON.stringify(pack[1]))
+		info.close()
+		var model := FileAccess.open(folder.path_join("tree-01.glb"), FileAccess.WRITE)
+		model.store_buffer(tree)
+		model.close()
+	var order := ["builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "dir:Plain", "dir:Cozy", "dir:Rusty", "builtin:factorio"]
+	settings.set_value("model_packs", "order", order, false)
+	settings.set_value("model_packs", "off", ["dir:Cozy", "dir:Rusty"], false)
+	ModelPacks.configure(dir, order, ["dir:Cozy", "dir:Rusty"])
+	ModelPacks.wait()
+	var mapped := {"rusty-shaders/rusty": "Rusty"}
+	for step: Array in [["factorio", "", "builtin:placeholders"], ["cozy-shaders/cozy", "dir:Cozy", "dir:Cozy"],
+			["rusty-shaders/rusty", "dir:Rusty", "dir:Rusty"], ["factorio", "", "builtin:placeholders"]]:
+		ModelLibrary.sync_look_packs(str(step[0]), mapped)
+		ModelPacks.wait()
+		var on := ModelPacks.active().map(func(p: Dictionary) -> String: return str(p["id"]))
+		var paired := on.filter(func(id: String) -> bool: return id in ["dir:Cozy", "dir:Rusty"])
+		check(paired == ([] if step[1] == "" else [step[1]]), "look %s: its own pack alone is on (%s)" % [step[0], str(on)])
+		check(ModelPacks.pack_of(ModelPacks.find("tree-01", true)).get("id") == step[2], "look %s: the tree is %s's" % [step[0], step[2]])
+		check(on.has("dir:Plain") and on.has("builtin:placeholders"), "look %s: unpaired packs stay on" % step[0])
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	for key: String in saved:
+		settings.set_value("model_packs", key, saved[key], false)
+	settings.set_value("graphics", "look_packs", follow, false)
+	ModelPacks.configure("", [], [])
+	ModelLibrary.choices_changed([], "*")
+	_remove_tree(dir)
+
+
+## "Ground textures from model packs" while nobody has chosen: on with a look whose own pack, in use, has ground
+## textures, and then only that pack's; off with every other look. A choice saved in the file counts for every look, one
+## from an earlier Zenith too.
+func _look_ground() -> void:
+	var settings: Variant = load("res://scripts/menu/settings.gd")
+	const COZY := "cozy-shaders/cozy"
+	var file_was: String = settings.path
+	var root := ProjectSettings.globalize_path("user://models-look-ground")
+	var dir := root.path_join("models")
+	_remove_tree(root)
+	var png := Image.create(64, 64, false, Image.FORMAT_RGB8).save_png_to_buffer()
+	_write(dir.path_join("Cozy/pack.json"), JSON.stringify({"name": "Cozy", "look": COZY}).to_utf8_buffer())
+	_write(dir.path_join("Cozy/tiles/grass-1.png"), png)
+	_write(dir.path_join("Rusty/pack.json"), JSON.stringify({"name": "Rusty"}).to_utf8_buffer())
+	_write(dir.path_join("Rusty/tiles/sand-1.png"), png)
+	_write(dir.path_join("Bare/pack.json"), JSON.stringify({"name": "Bare", "look": "bare/bare"}).to_utf8_buffer())
+	_write(dir.path_join("Bare/tree-01.glb"), FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/tree-01.glb")))
+	var order := ["dir:Cozy", "dir:Rusty", "dir:Bare", "builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "builtin:factorio"]
+	var from := func(tile: String) -> String: return str(ModelPacks.tile_pack(tile).get("id", ""))
+	var start := func(graphics: Dictionary, off: Array) -> void:
+		ModelPacks.set_look_pack_ids([] as Array[String])
+		var cfg := ConfigFile.new()
+		cfg.set_value("model_packs", "order", order)
+		cfg.set_value("model_packs", "off", off)
+		for key: String in graphics:
+			cfg.set_value("graphics", key, graphics[key])
+		cfg.save(root.path_join("settings.cfg"))
+		settings.use_file(root.path_join("settings.cfg"))
+		settings.apply_pack_tiles()
+		ModelPacks.configure(dir, order, off)
+		ModelPacks.wait()
+	var look := func(id: String) -> void:
+		ModelLibrary.sync_look_packs(id, {"rusty/rusty": "Rusty"})
+		ModelPacks.wait()
+
+	# Never chosen, looks switched while playing. Rusty's look names its pack, Cozy's pack names its look.
+	start.call({}, ["dir:Cozy", "dir:Rusty", "dir:Bare"])
+	for step: Array in [["factorio", false, "", ""], [COZY, true, "dir:Cozy", ""], ["bare/bare", false, "", ""],
+			["rusty/rusty", true, "", "dir:Rusty"], [COZY, true, "dir:Cozy", ""], ["factorio", false, "", ""]]:
+		var before := ModelPacks.tiles_version
+		look.call(step[0])
+		check(ModelPacks.tiles_on == step[1] and settings.get_value("graphics", "pack_tiles") == step[1], "never chosen, look %s: the ground is %s" % [step[0], "the look's" if step[1] else "Factorio's"])
+		check(from.call("grass-1") == step[2] and from.call("sand-1") == step[3], "look %s: grass from '%s', sand from '%s'" % [step[0], from.call("grass-1"), from.call("sand-1")])
+		check(from.call("red-desert-1") == "" and from.call("volcanic-ash-dark") == "", "look %s: what its pack has no texture for stays Factorio's" % step[0])
+		check(step[0] == "factorio" or ModelPacks.tiles_version > before, "look %s: the ground is loaded again" % step[0])
+	check(not settings.has_value("graphics", "pack_tiles"), "following the look writes no choice")
+	look.call(COZY)
+	ModelPacks.set_choices({"tile:sand-1": "builtin:placeholders"})
+	check(from.call("sand-1") == "builtin:placeholders" and from.call("sand-2") == "", "a tile chosen from another pack is that one's")
+	ModelPacks.set_choices({})
+
+	# Switched by hand while playing, then every look has it; the setting back to its default follows again.
+	for on: bool in [false, true]:
+		settings.set_value("graphics", "pack_tiles", on)
+		settings.apply_pack_tiles()  # main.gd's listener
+		for id: String in [COZY, "factorio"]:
+			look.call(id)
+			check(ModelPacks.tiles_on == on and settings.get_value("graphics", "pack_tiles") == on, "chosen %s: so it is with look %s" % [on, id])
+			check(from.call("red-desert-1") == ("builtin:placeholders" if on else ""), "chosen %s, look %s: every pack counts" % [on, id])
+	settings.reset_value("graphics", "pack_tiles")
+	settings.apply_pack_tiles()
+	check(not ModelPacks.tiles_on, "no choice again, Factorio's look: off")
+	look.call(COZY)
+	check(ModelPacks.tiles_on and ModelPacks.tiles_by_look, "no choice again, Cozy: on")
+
+	# The pack switched off by the player, then gone.
+	ModelPacks.configure(dir, order, ["dir:Cozy"])
+	ModelPacks.wait()
+	check(not ModelPacks.tiles_on and settings.get_value("graphics", "pack_tiles") == false, "Cozy's pack switched off: Factorio's ground")
+	ModelPacks.configure(dir, order, [])
+	ModelPacks.wait()
+	check(ModelPacks.tiles_on, "and on again")
+	ModelPacks.configure(root.path_join("empty"), order, [])
+	ModelPacks.wait()
+	look.call(COZY)
+	check(not ModelPacks.tiles_on and settings.get_value("graphics", "pack_tiles") == false, "Cozy's pack is gone: Factorio's ground")
+
+	# Cozy from an add-on's own folder, with no models folder at all; the add-on removed again.
+	ModelPacks.set_addon_packs({"cozy-models": {"dir": dir.path_join("Cozy"), "title": "Cozy"}})
+	ModelPacks.configure("", order, [])
+	ModelPacks.wait()
+	look.call(COZY)
+	check(ModelPacks.tiles_on and from.call("grass-1") == "addon:cozy-models", "an add-on's Cozy pack and no models folder: its ground with its look")
+	look.call("factorio")
+	check(not ModelPacks.tiles_on, "add-on's pack, Factorio's look: off")
+	look.call(COZY)
+	ModelPacks.set_addon_packs({})
+	ModelPacks.configure("", order, [])
+	ModelPacks.wait()
+	look.call(COZY)
+	check(not ModelPacks.tiles_on and settings.get_value("graphics", "pack_tiles") == false, "the add-on removed: Factorio's ground")
+
+	# Settings files of earlier versions, and packs that don't follow the look.
+	for case: Array in [["0.3.3, never touched", {"look": COZY}, true, true], ["0.3.3, switched off", {"look": COZY, "pack_tiles": false}, false, false],
+			["0.3.3, switched off and on", {"look": COZY, "pack_tiles": true}, true, false],
+			["packs don't follow the look, Cozy's on", {"look": COZY, "look_packs": false}, true, true]]:
+		start.call(case[1], [])
+		look.call(COZY)
+		check(ModelPacks.tiles_on == case[2] and ModelPacks.tiles_by_look == case[3], "%s: with Cozy %s" % [case[0], "on" if case[2] else "off"])
+		look.call("factorio")
+		check(ModelPacks.tiles_on == (case[2] and not case[3]), "%s: with Factorio's look %s" % [case[0], "on" if ModelPacks.tiles_on else "off"])
+	start.call({"look_packs": false}, [])
+	look.call(COZY)
+	var both := ModelPacks.tiles_version
+	look.call("rusty/rusty")
+	check(ModelPacks.tiles_version > both and from.call("grass-1") == "" and from.call("sand-1") == "dir:Rusty", "both packs on, not following: the other look's ground is loaded")
+	start.call({"look_packs": false}, ["dir:Cozy"])
+	look.call(COZY)
+	check(not ModelPacks.tiles_on, "packs don't follow the look, Cozy's off: Factorio's ground")
+
+	# --pack-tiles wins for the run.
+	var switches: Variant = load("res://scripts/switches.gd")
+	for value: String in ["on", "off"]:
+		start.call({"pack_tiles": value == "off"}, [])
+		switches.set_test_args(PackedStringArray(["--pack-tiles=" + value]))
+		settings.apply_pack_tiles()
+		look.call(COZY)
+		check(ModelPacks.tiles_on == (value == "on") and not ModelPacks.tiles_by_look, "--pack-tiles=%s wins" % value)
+		switches.reset_cache()
+	settings.use_file(file_was)
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	ModelPacks.set_tiles_on(false)
+	ModelPacks.configure("", [], [])
+	ModelLibrary.choices_changed([], "*")
+	_remove_tree(root)
+
+
+## A game starting puts "factorio" on, then its own look (Looks.attach), while a pack may still be checked or unpacked
+## (new, swapped for another): the look's pack is on once that is done, not left off by the first of the two.
+func _look_while_checking() -> void:
+	const PackCheck := preload("res://scripts/world/pack_check.gd")
+	var settings: Variant = load("res://scripts/menu/settings.gd")
+	var saved := {}
+	for key: String in ["order", "off", "choices"]:
+		saved[key] = settings.get_value("model_packs", key)
+	var follow: Variant = settings.get_value("graphics", "look_packs")
+	settings.set_value("graphics", "look_packs", true, false)
+	var root := ProjectSettings.globalize_path("user://models-look-start")
+	var data := root.path_join("install/data")
+	_write(data.path_join("base/info.json"), '{"name": "base", "version": "2.1.0"}'.to_utf8_buffer())
+	var tree := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/tree-01.glb"))
+	var info := JSON.stringify({"name": "Cozy", "look": "cozy-shaders/cozy"}).to_utf8_buffer()
+	var tile := Image.create(64, 64, false, Image.FORMAT_RGB8).save_png_to_buffer()
+	ModelPacks.follow_look_tiles()
+	var was_install: Variant = PackCheck.test_install
+	PackCheck.test_install = data
+	for kind: String in ["dir", "zip"]:
+		var dir := root.path_join(kind)
+		var id := "dir:Cozy" if kind == "dir" else "zip:Cozy.zip"
+		if kind == "dir":
+			_write(dir.path_join("Cozy/pack.json"), info)
+			_write(dir.path_join("Cozy/tree-01.glb"), tree)
+			_write(dir.path_join("Cozy/tiles/grass-1.png"), tile)
+		else:
+			DirAccess.make_dir_recursive_absolute(dir)
+			_zip(dir.path_join("Cozy.zip"), {"pack.json": info, "tree-01.glb": tree, "tiles/grass-1.png": tile})
+		var order := [id, "builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "builtin:factorio"]
+		# [what, off when Zenith starts, the looks asked for while the pack is checked, on in the end]
+		for step: Array in [["straight into a game", [], ["factorio", "cozy-shaders/cozy"], true],
+				["through the menu", [id], ["cozy-shaders/cozy", "factorio", "cozy-shaders/cozy"], true],
+				["another look at last", [], ["cozy-shaders/cozy", "factorio"], false]]:
+			PackCheck.forget()
+			ModelPacks.wait()
+			_remove_tree(ProjectSettings.globalize_path("user://model-packs"))
+			ModelLibrary._pending_apply_packs = false
+			ModelPacks.set_look_pack_ids([] as Array[String])
+			settings.set_value("model_packs", "order", order, false)
+			settings.set_value("model_packs", "off", step[1], false)
+			ModelPacks.configure(dir, order, step[1])
+			for look: String in step[2]:
+				# As if the worker were still at it, however fast it is.
+				_hold_worker()
+				ModelLibrary.sync_look_packs(look, {})
+			var waited: bool = ModelPacks._busy
+			_hold_worker()
+			ModelPacks._finished = true
+			ModelLibrary.poll()
+			ModelPacks.wait()
+			var on := ModelPacks.active().any(func(p: Dictionary) -> bool: return str(p["id"]) == id)
+			check(waited and on == step[3] and ModelPacks.saved_off().has(id) != step[3] and _saved_off(settings).has(id) != step[3],
+				"%s, %s while the pack is checked: its pack is %s (busy %s, on %s, saved off %s)" % [kind, step[0], "on" if step[3] else "off", waited, on, _saved_off(settings)])
+			check(ModelPacks.tiles_on == step[3], "%s, %s: its ground is %s" % [kind, step[0], "on" if step[3] else "off"])
+	ModelPacks.set_tiles_on(false)
+	PackCheck.test_install = was_install
+	PackCheck.forget()
+	ModelLibrary._pending_apply_packs = false
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	for key: String in saved:
+		settings.set_value("model_packs", key, saved[key], false)
+	settings.set_value("graphics", "look_packs", follow, false)
+	ModelPacks.configure("", [], [])
+	ModelLibrary.choices_changed([], "*")
+	_remove_tree(root)
+
+
+var _held := -1
+
+
+## Waits for the packs' worker and has it look as if it weren't done yet.
+func _hold_worker() -> void:
+	while ModelPacks._busy and ModelPacks._task != _held and not ModelPacks._finished:
+		OS.delay_msec(1)
+	_held = ModelPacks._task
+	ModelPacks._finished = false
+
+
+func _saved_off(settings: Variant) -> Array:
+	return settings.get_value("model_packs", "off")
+
+
+## An add-on's own choice of a pack (api.creatures.set_pack_override, Immersive Enemies') gives way to a pack of the
+## look in use that has the model, and only to that one.
+func _look_over_addon() -> void:
+	var dir := ProjectSettings.globalize_path("user://models-look-addon")
+	_remove_tree(dir)
+	_write(dir.path_join("Cozy/pack.json"), JSON.stringify({"name": "Cozy", "look": "cozy-shaders/cozy"}).to_utf8_buffer())
+	var biter := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/big-biter.glb"))
+	_write(dir.path_join("Cozy/big-biter.glb"), biter)
+	_write(dir.path_join("Cozy/big-biter-corpse.glb"), biter)
+	ModelPacks.configure(dir, ["dir:Cozy", "builtin:fue5", "builtin:wube3dp", "builtin:placeholders"], [])
+	ModelPacks.wait()
+	var chosen: Dictionary = ModelPacks.choices
+	ModelPacks.set_choices({})
+	ModelLibrary.addon_pack_overrides = {"big-biter": "builtin:placeholders", "big-spitter": "builtin:placeholders"}
+	for step: Array in [[["dir:Cozy"], "dir:Cozy", "the look's pack before the add-on's"], [[], "builtin:placeholders", "no pack of the look's: the add-on's"]]:
+		var ids: Array[String] = []
+		ids.assign(step[0])
+		ModelPacks.set_look_pack_ids(ids)
+		ModelLibrary._sources.clear()
+		for name: String in ["big-biter", "small-biter", "behemoth-biter-corpse"]:
+			var from := str(ModelPacks.pack_of(ModelLibrary._source(name)).get("id", ""))
+			check(from == step[1], "%s: %s is %s's (%s)" % [step[2], name, step[1], from])
+		check(ModelPacks.pack_of(ModelLibrary._source("medium-spitter")).get("id") == "builtin:placeholders", "a creature the look's pack lacks stays the add-on's")
+	ModelLibrary.addon_pack_overrides = {}
+	ModelPacks.set_choices(chosen)
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	ModelPacks.configure("", [], [])
+	ModelLibrary.choices_changed([], "*")
+	_remove_tree(dir)
+
+
+## GrimIndustrial.zip came with 0.3.2 and 0.3.3 and no longer does. A Zenith unpacked over one of them still finds it:
+## off, as it was, with nothing saved and "Model packs follow look" off too. Where it is gone, an order, a choice, a
+## switch and an old add-on's look that name it are passed over without a word, and the next save forgets it.
+func _pack_gone() -> void:
+	var gone := "zip:GrimIndustrial.zip"
+	var settings: Variant = load("res://scripts/menu/settings.gd")
+	var saved := {}
+	for key: String in ["order", "off", "choices", "disabled"]:
+		saved[key] = settings.get_value("model_packs", key)
+	var follow: Variant = settings.get_value("graphics", "look_packs")
+	var defaults: Dictionary = settings.DEFAULTS["model_packs"]
+	var dir := ProjectSettings.globalize_path("user://models-gone")
+	_remove_tree(dir)
+	DirAccess.make_dir_recursive_absolute(dir)
+	var tree := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/tree-01.glb"))
+	_zip(dir.path_join("GrimIndustrial.zip"), {"pack.json": JSON.stringify({"name": "GrimIndustrial", "look": "grim-industrial/grim-static"}).to_utf8_buffer(), "tree-01.glb": tree})
+	settings.set_value("graphics", "look_packs", false, false)
+	ModelPacks.configure(dir, defaults["order"], defaults["off"])
+	ModelPacks.wait()
+	check(not ModelPacks.pack(gone).is_empty() or ModelPacks.packs.any(func(p: Dictionary) -> bool: return p["id"] == gone), "a leftover GrimIndustrial.zip is still listed")
+	check(ModelPacks.saved_off().has(gone) and ModelPacks.pack_of(ModelPacks.find("tree-01", true)).get("id") == "builtin:placeholders",
+		"a leftover GrimIndustrial.zip stays off with nothing saved (off: %s)" % [ModelPacks.saved_off()])
+	# Without the file: the settings of a player who had it on, on top and chosen for the trees.
+	_remove_tree(dir)
+	DirAccess.make_dir_recursive_absolute(dir)
+	var order: Array = [gone] + (defaults["order"] as Array)
+	settings.set_value("graphics", "look_packs", true, false)
+	settings.set_value("model_packs", "order", order, false)
+	settings.set_value("model_packs", "off", ["zip:Cozy.zip"], false)
+	settings.set_value("model_packs", "choices", {"tree-01": gone}, false)
+	var lines := Lines.new()
+	OS.add_logger(lines)
+	ModelPacks.set_choices({"tree-01": gone})
+	ModelPacks.set_disabled({gone: ["tree-02"]})
+	ModelPacks.configure(dir, order, ["zip:Cozy.zip"])
+	ModelPacks.wait()
+	for look: String in ["grim-industrial/grim", "factorio"]:
+		check(not ModelLibrary.sync_look_packs(look, {"grim-industrial/grim": "GrimIndustrial"}, ["grimindustrial"]), "look %s: a pack that is gone changes nothing" % look)
+	OS.remove_logger(lines)
+	check(ModelPacks.look_pack_ids.is_empty(), "no pack is taken for the look's (%s)" % [ModelPacks.look_pack_ids])
+	check(lines.take("Grim").is_empty(), "a pack that is gone isn't complained about")
+	check(not ModelPacks.saved_order().has(gone) and not ModelPacks.saved_off().has(gone), "the next save forgets it (%s)" % [ModelPacks.saved_order()])
+	check(ModelPacks.pack_of(ModelPacks.find("tree-01", true)).get("id") == "builtin:placeholders" and ModelPacks.choice("tree-01") == "",
+		"the trees it was chosen for are Placeholders' again")
+	for key: String in saved:
+		settings.set_value("model_packs", key, saved[key], false)
+	settings.set_value("graphics", "look_packs", follow, false)
+	ModelPacks.set_choices(saved["choices"] if saved["choices"] is Dictionary else {})
+	ModelPacks.set_disabled(saved["disabled"] if saved["disabled"] is Dictionary else {})
+	ModelPacks.set_look_pack_ids([] as Array[String])
+	ModelPacks.configure("", [], [])
+	ModelLibrary.choices_changed([], "*")
+	_remove_tree(dir)
 
 
 ## The downloads' bundled pack, Zenith.zip (it was Default.zip, "Default"): listed as Zenith on top;
@@ -826,8 +1229,10 @@ func _tiles() -> void:
 		"aliases": {"my-mud": "dirt-1"},
 		"tiles": {
 			"*": {"roughness": 0.9},
-			"grass-*": {"size": 2, "normal_flip_x": true, "normal_strength": 1.5, "height_strength": 0.75},
-			"concrete": {"count": 2, "roughness": 0.65, "specular": 0.25},
+			"grass-*": {"size": 2, "normal_flip_x": true, "normal_strength": 1.5, "height_strength": 0.75,
+				"prefer_pbr": true, "relief_depth": 4.0},
+			"dirt-1": {"prefer_pbr": true, "relief_depth": "bad"},
+			"concrete": {"count": 2, "roughness": 0.65, "specular": 0.25, "prefer_pbr": true},
 		},
 	}
 	_zip(dir.path_join("tile-zip.zip"), {
@@ -836,6 +1241,7 @@ func _tiles() -> void:
 		"pack/tiles/grass-1-normal.png": _png(128, 128, Color(0.25, 0.75, 1.0)),
 		"pack/tiles/grass-1-roughness.png": _png(128, 128, Color(0.35, 0.35, 0.35)),
 		"pack/tiles/my-mud.png": _png(64, 64, Color(0.5, 0.3, 0.1)),
+		"pack/tiles/my-mud-roughness.png": _png(64, 64, Color(0.65, 0.65, 0.65)),
 		"pack/tiles/concrete.png": strip.save_png_to_buffer(),
 		"pack/tiles/sand-2.png": template_img.save_png_to_buffer(),
 		"pack/tiles/sand-2-normal.png": template_nrm.save_png_to_buffer(),
@@ -869,15 +1275,18 @@ func _tiles() -> void:
 	check(ModelPacks.tile_file("dirt-1").ends_with("my-mud.png") and ModelPacks.tile_file("my-mud") == "",
 		"pack.json aliases rename tiles too: %s" % ModelPacks.tile_file("dirt-1"))
 	var spec := ModelPacks.tile_spec(z_live, "grass-1")
+	check(is_equal_approx(float(spec.get("relief_depth", 0.0)), 0.12)
+		and not ModelPacks.tile_spec(z_live, "dirt-1").has("relief_depth"),
+		"pack relief depth is bounded and ignores invalid values")
 	check(is_equal_approx(float(spec.get("roughness", 0.0)), 0.9) and spec.get("size") == [2, 2]
 		and bool(spec.get("normal_flip_x", false)) and is_equal_approx(float(spec.get("normal_strength", 0.0)), 1.5)
-		and is_equal_approx(float(spec.get("height_strength", 0.0)), 0.75),
+		and is_equal_approx(float(spec.get("height_strength", 0.0)), 0.75) and bool(spec.get("prefer_pbr", false)),
 		"tile_spec merges wildcards, size, and PBR rules: %s" % [spec])
 
 	# Load into TerrainTextures and verify packed pixels, PBR companion array, flip_x, template clamping, and live reload.
 	var was_disabled := TerrainTextures.disabled
 	TerrainTextures.disabled = false
-	var loaded_names := ["grass-1", "concrete", "sand-2"]
+	var loaded_names := ["grass-1", "concrete", "sand-2", "dirt-1"]
 	for tn in loaded_names:
 		TerrainTextures.lookup(tn)
 	var until := Time.get_ticks_msec() + 5000
@@ -889,6 +1298,10 @@ func _tiles() -> void:
 	var g_grass: TerrainTextures.TileGfx = TerrainTextures.peek("grass-1")
 	var g_con: TerrainTextures.TileGfx = TerrainTextures.peek("concrete")
 	var g_sand: TerrainTextures.TileGfx = TerrainTextures.peek("sand-2")
+	var g_dirt: TerrainTextures.TileGfx = TerrainTextures.peek("dirt-1")
+	check(g_dirt != null and g_dirt.layer >= 0 and g_dirt.prefer_pbr
+		and int(TerrainTextures._pbr_metas[g_dirt.layer].g) == 4 and TerrainTextures._depths[g_dirt.layer].x > 0.0,
+		"prefer_pbr with only roughness keeps automatic depth")
 	check(g_grass != null and g_grass.layer >= 0 and g_grass.material == Vector2i(2, 2) and g_grass.material_count == 1,
 		"grass-1 packed as 2x2 single material: %s" % [g_grass.material if g_grass != null else Vector2i.ZERO])
 	if g_grass != null and g_grass.layer >= 0:
@@ -903,6 +1316,8 @@ func _tiles() -> void:
 		check(TerrainTextures._pbr_array != null and gpbr_idx >= 0 and int(roundf(gm.g)) == 5
 			and is_equal_approx(gm.b, 1.5) and is_equal_approx(gm.a, 0.75),
 			"grass-1 companion PBR metadata uploaded with normal+roughness flags (5) and strengths: %s" % [gm])
+		check(is_zero_approx(TerrainTextures._depths[g_grass.layer].x),
+			"prefer_pbr lets grass-1 use its normal and roughness up close even without a height map")
 		if gpbr_idx >= 0:
 			var gppx := _layer_pixel(TerrainTextures._pbr_images[gpbr_idx], 10, 10)
 			check(gppx.r > 0.7 and gppx.g > 0.7 and absf(gppx.b - 0.35) < 0.03,
@@ -910,6 +1325,7 @@ func _tiles() -> void:
 	check(g_con != null and g_con.layer >= 0 and g_con.material_count == 2 and g_con.material == Vector2i(1, 1),
 		"concrete strip sliced into 2 variants: %s / %s" % [g_con.material if g_con != null else Vector2i.ZERO, g_con.material_count if g_con != null else -1])
 	if g_con != null and g_con.layer >= 0:
+		check(TerrainTextures._depths[g_con.layer].x > 0.0, "prefer_pbr without any maps keeps concrete depth")
 		var c0 := _layer_pixel(TerrainTextures._images[g_con.layer], 16, 16)
 		var c1 := _layer_pixel(TerrainTextures._images[g_con.layer], 64 + 16, 16)
 		check(c0.b > 0.6 and c0.r < 0.4 and c1.r > 0.6 and c1.b < 0.4,
@@ -919,6 +1335,7 @@ func _tiles() -> void:
 	check(g_sand != null and g_sand.layer >= 0 and g_sand.sizes.size() >= 3,
 		"sand-2 1024x576 template sheet unpacked into 4x4/2x2/1x1 variants: %s" % [g_sand.sizes if g_sand != null else []])
 	if g_sand != null and g_sand.layer >= 0:
+		check(TerrainTextures._depths[g_sand.layer].x > 0.0, "a pack normal without prefer_pbr keeps sand-2 depth")
 		var sm: Color = TerrainTextures._pbr_metas[g_sand.layer]
 		var spbr_idx := int(roundf(sm.r))
 		check(spbr_idx >= 0 and int(roundf(sm.g)) == 1, "sand-2 template normal map uploaded with flag 1: %s" % [sm])
@@ -958,7 +1375,8 @@ func _tiles() -> void:
 		"PBR-only tile pack exposes companion maps and generates a preview swatch: %s" % [dirt_src])
 	v = ModelPacks.tiles_version
 	ModelPacks.set_tile_pbr_on(false)
-	check(ModelPacks.tiles_version != v and ModelPacks.tile_source("dirt-1").is_empty(),
+	check(ModelPacks.tiles_version != v and (ModelPacks.tile_source("dirt-1").get("maps", {}) as Dictionary).is_empty()
+		and ModelPacks.tile_pack("dirt-1").get("id") == ModelPacks.LAST_ID,
 		"set_tile_pbr_on(false) leaves companion PBR maps out")
 	ModelPacks.set_tile_pbr_on(true)
 	ModelPacks.configure(dir, ["dir:Tile folder", "zip:tile-zip.zip"], [])
@@ -969,6 +1387,7 @@ func _tiles() -> void:
 	check(ModelPacks.tile_pack("grass-1").get("id") == "zip:tile-zip.zip" and ModelPacks.tile_choice("grass-1") == "zip:tile-zip.zip"
 		and ModelPacks.tiles_version != v, "a tile: choice takes the chosen pack's whatever the order")
 	check(ModelPacks.model_choice_count() == 0 and ModelPacks.choice("grass-1") == "", "a tile's choice is no model family's")
+	_check_tile_depth_fallbacks()
 	v = ModelPacks.tiles_version
 	ModelPacks.set_choices({})
 	check(ModelPacks.tile_pack("grass-1").get("id") == "dir:Tile folder" and ModelPacks.tiles_version != v, "the choice undone: the order's again")
@@ -991,10 +1410,44 @@ func _tiles() -> void:
 		check(ModelPacks.tile_file("grass-1") == "" and ModelPacks.tile_file("grass-1", true).contains("Tile folder"),
 			"packs below the Factorio pack: Factorio's own first, theirs only past it")
 	ModelPacks.configure("", [], [])
-	check(ModelPacks.tile_file("grass-1") == "" and ModelPacks.active().all(func(p: Dictionary) -> bool: return int(p["tile_count"]) == 0),
-		"the built-in packs carry no tiles")
+	check(ModelPacks.tile_pack("grass-1").get("id") == ModelPacks.LAST_ID and ModelPacks.active().all(func(p: Dictionary) -> bool:
+		return int(p["tile_count"]) == (109 if p["id"] == ModelPacks.LAST_ID else 0)), "of the built-in packs Placeholders alone has tiles, 109")
+	# A coloured concrete takes the grey floor's picture from the pack, in its own colour.
+	TerrainTextures._painted["zz-paint"] = "concrete"
+	TerrainTextures._tint_of["zz-paint"] = Color(1, 0, 0)
+	TerrainTextures.lookup("zz-paint")
+	var paint: Array = TerrainTextures._pending.get("zz-paint", [])
+	check(not ModelPacks.tile_source("concrete").is_empty() and not paint.is_empty() and paint[1].tint == Color(1, 0, 0),
+		"a painted floor is drawn from the pack's grey floor, tinted (--stutter-probe off)")
+	TerrainTextures.finish_all()
+	TerrainTextures._painted.erase("zz-paint")
+	TerrainTextures._tint_of.erase("zz-paint")
+	ModelPacks.set_tiles_on(false)
+	check(ModelPacks.tile_source("grass-1").is_empty(), "and gives none while they are off")
+	ModelPacks.set_tiles_on(true)
 	TerrainTextures.disabled = was_disabled
 	TerrainTextures.poll()
+
+
+func _check_tile_depth_fallbacks() -> void:
+	var switches := preload("res://scripts/switches.gd")
+	var kept := switches.args()
+	switches.set_test_args(PackedStringArray(["--tile-depth=grass-1:0.045,0.3,0.9"]))
+	TerrainTextures.lookup("grass-1")
+	TerrainTextures.finish_all()
+	var grass := TerrainTextures.peek("grass-1")
+	check(grass != null and grass.layer >= 0 and TerrainTextures._pbr_metas[grass.layer].r >= 0.0
+		and is_equal_approx(TerrainTextures._depths[grass.layer].x, 0.045),
+		"--tile-depth overrides prefer_pbr with the maps still loaded")
+	switches.set_test_args(kept)
+	ModelPacks.set_tile_pbr_on(false)
+	TerrainTextures.lookup("grass-1")
+	TerrainTextures.finish_all()
+	grass = TerrainTextures.peek("grass-1")
+	check(grass != null and grass.layer >= 0 and TerrainTextures._pbr_metas[grass.layer].r < 0.0
+		and is_equal_approx(TerrainTextures._depths[grass.layer].x, TerrainTextures.depth_of("grass-1").x),
+		"switching off companion maps restores grass-1's default depth")
+	ModelPacks.set_tile_pbr_on(true)
 
 
 func _decoratives() -> void:
@@ -1116,14 +1569,16 @@ func _decoratives() -> void:
 	ModelPacks.configure("", [], [])
 	var ph := _pack(ModelPacks.active(), "builtin:placeholders")
 	var ph_decor := ModelPacks.decor_names(ph)
-	# (The 48 placeholder 3D decoratives were removed by the owner, 2a52be70: a pack's own still work.)
-	check(ph_decor.is_empty() and ModelPacks.decor_models_in(ph, "green-hairy-grass").is_empty(),
-		"builtin:placeholders ships no 3D decorative models: %d" % [ph_decor.size()])
+	# Nauvis's grass (pictures), plants, rocks and stumps (nauvis_ground_test, nauvis_pack_test).
+	check(ph_decor.size() == 30 and ModelPacks.decor_models_in(ph, "green-hairy-grass").is_empty()
+		and not ModelPacks.decor_models_in(ph, "green-pita").is_empty(),
+		"builtin:placeholders ships 30 decoratives: %d" % [ph_decor.size()])
 	var all_decor_glbs_ok := true
 	for dn: String in ph_decor:
 		var mpaths := ModelPacks.decor_models_in(ph, dn)
-		all_decor_glbs_ok = all_decor_glbs_ok and not mpaths.is_empty() and FileAccess.file_exists(str(mpaths[0]))
-	check(all_decor_glbs_ok, "every built-in decorative GLB file exists on disk")
+		var files := mpaths + ModelPacks.decor_images_in(ph, dn)
+		all_decor_glbs_ok = all_decor_glbs_ok and not files.is_empty() and files.all(func(f: String) -> bool: return FileAccess.file_exists(f))
+	check(all_decor_glbs_ok, "every built-in decorative file exists on disk")
 	ModelPacks.configure(dir, ["dir:Decor folder", "builtin:placeholders", ModelPacks.FACTORIO_ID], ["zip:decor-zip.zip", "dir:HideOnly"])
 	ModelPacks.wait()
 	var custom_wins := ModelPacks.decor_source("green-hairy-grass")
@@ -1132,7 +1587,7 @@ func _decoratives() -> void:
 		"a custom pack's 2D decoratives override Placeholders' 3D models cleanly: %s" % [custom_wins])
 	ModelPacks.configure("", [], [])
 	ModelPacks.set_decor_models_on(false)
-	var ph_src_off := ModelPacks.decor_source("green-hairy-grass", true)
+	var ph_src_off := ModelPacks.decor_source("green-pita", true)
 	check(ph_src_off.is_empty(), "set_decor_models_on(false) skips .glb-only decoratives so Factorio 2D fallback applies")
 	ModelPacks.set_decor_models_on(was_dm)
 
@@ -1185,13 +1640,18 @@ func _items() -> void:
 	for f in DirAccess.get_files_at(ItemModels.DIR):
 		if f.get_extension() == "import" and not held.has(f.get_basename().get_basename()):
 			missing.append(f)
-	check(held.size() == 198 and int(placeholders["item_count"]) == 198 and missing.is_empty(),
-		"Placeholders' items/ has the 198 item models the old folder had: %d, missing %s" % [held.size(), missing])
-	check(not (placeholders["models"] as Dictionary).has("iron-plate") and int(placeholders["count"]) == 417
-		and int(placeholders.get("decor_count", 0)) == 0
+	check(held.size() == 209 and int(placeholders["item_count"]) == 209 and missing.is_empty(),
+		"Placeholders' items/ has the 198 item models the old folder had and 11 more: %d, missing %s" % [held.size(), missing])
+	check(not (placeholders["models"] as Dictionary).has("iron-plate") and int(placeholders["count"]) == 499
+		and int(placeholders.get("decor_count", 0)) == 30
 		and (placeholders["models"] as Dictionary).has("accumulator") and held.has("accumulator")
 		and str(held["accumulator"]) != str(placeholders["models"]["accumulator"]),
-		"its items aren't entity models (417 still; the accumulator entity and item each its own file)")
+		"inventory models stay separate from the 499 world models")
+	for kind: String in ["metallic", "oxide", "carbonic", "promethium"]:
+		var piece := kind + "-asteroid-chunk"
+		check(placeholders.models.has(piece) and held.has(piece) and held[piece] != placeholders.models[piece]
+			and placeholders.models[piece] != placeholders.models.get("small-" + kind + "-asteroid"),
+			piece + " has separate drift, belt and small-asteroid models")
 	check(ModelPacks.builtin_packs().all(func(p: Dictionary) -> bool: return p["id"] == "builtin:placeholders" or (p["items"] as Dictionary).is_empty()),
 		"only Placeholders has item models built in")
 
@@ -1254,6 +1714,17 @@ func _items() -> void:
 	check(ModelPacks.item_model_path("iron-plate") == ItemModels.DIR + "iron-plate.glb" and ModelPacks.items_in_use()["iron-plate"]["id"] == "builtin:placeholders",
 		"Placeholders chosen for an item over the order")
 	check(Array(ModelPacks.summary()).any(func(l: String) -> bool: return l.contains("item model(s)")) , "the log counts the item models: %s" % [ModelPacks.summary()])
+	# An item's model switched off in every pack that has it: left out, the rest still counted and logged.
+	var off_everywhere := {}
+	for p: Dictionary in ModelPacks.active():
+		off_everywhere[str(p["id"])] = ["item:coal"]
+	ModelPacks.set_disabled(off_everywhere)
+	var still_used := ModelPacks.items_in_use()
+	check(still_used.has("iron-plate") and not still_used.has("coal"),
+		"coal's model off in every pack: the other items are still in use (%d)" % still_used.size())
+	check(Array(ModelPacks.summary()).any(func(l: String) -> bool: return l.contains("item model(s)")),
+		"and the start-up log still counts them")
+	ModelPacks.set_disabled({})
 	# item_models.gd: a pack's file read as it is (a .gltf without vertex colours given its material's), and
 	# again when the packs change.
 	ItemModels._cache.clear()
@@ -1269,6 +1740,89 @@ func _items() -> void:
 	ItemModels._cache.clear()
 	ItemModels._paths.clear()
 	_remove_tree(dir)
+
+
+## As a start of its own: the kept answers are read from the disk again.
+static func _answers_from_disk() -> void:
+	const PackCheck := preload("res://scripts/world/pack_check.gd")
+	PackCheck._answers_read = false
+	PackCheck._answers = {}
+
+
+## Two versions of a pack used in turns (as two Zeniths' built-in packs are) are checked once each, a later start and an older
+## Zenith's writing in between included; a version whose files changed never gets the answer it had. Old answers go.
+func _answers_of_two(dir: String, order: Array, picture: PackedByteArray, lines: Lines) -> void:
+	const PackCheck := preload("res://scripts/world/pack_check.gd")
+	var pack := dir.path_join("Clean")
+	var aside := dir.path_join("../aside")
+	DirAccess.make_dir_recursive_absolute(aside)
+	# The second version: the first one's files and one more. A renamed folder keeps its files' times.
+	var other := aside.path_join("Clean-2")
+	_write(other.path_join("zz-clean-entity.glb"), FileAccess.get_file_as_bytes(pack.path_join("zz-clean-entity.glb")))
+	_write(other.path_join("zz-second-entity.glb"), FileAccess.get_file_as_bytes(pack.path_join("zz-clean-entity.glb")))
+	var turn := func(second: bool) -> Array:
+		var mine := other if second else aside.path_join("Clean-1")
+		var theirs := aside.path_join("Clean-1") if second else other
+		if DirAccess.dir_exists_absolute(mine):
+			DirAccess.rename_absolute(pack, theirs)
+			DirAccess.rename_absolute(mine, pack)
+		_answers_from_disk()
+		ModelPacks.configure(dir, order, [])
+		var checking := bool(_pack(ModelPacks.packs, "dir:Clean").get("checking"))
+		ModelPacks.wait()
+		lines.take(": checked")
+		return [checking, ModelPacks.refused(_pack(ModelPacks.packs, "dir:Clean")), ModelPacks.find("zz-second-entity", true) != ""]
+	check(turn.call(true) == [true, false, true], "another version of a pack is checked")
+	var hashed := PackCheck.hashed
+	var again: Array = [turn.call(false), turn.call(true), turn.call(false), turn.call(true)]
+	check(again == [[false, false, false], [false, false, true], [false, false, false], [false, false, true]] and PackCheck.hashed == hashed,
+		"two versions in turns: checked once each, then their kept answers: %s" % [again])
+	# An older Zenith keeps one answer a pack, under its bare id, and writes the file whole.
+	var file := PackCheck.CACHE_DIR.path_join(PackCheck.PACKS_FILE)
+	var kept: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(file))
+	kept["dir:Clean"] = {"stamp": "another version's", "install": "2.0", "copies": ["a.png"]}
+	_write(file, JSON.stringify(kept).to_utf8_buffer())
+	check(turn.call(false) == [false, false, false] and turn.call(true) == [false, false, true] and PackCheck.hashed == hashed,
+		"nor after an older Zenith's own answer, which isn't taken for theirs")
+	# The second version put aside, a copy put in one of its files, and back: its old answer isn't used.
+	turn.call(false)
+	OS.delay_msec(1100)  # (files' times are whole seconds)
+	_write(other.path_join("zz-second-entity.glb"), picture)
+	check(turn.call(true) == [true, true, false], "a version with a file changed is checked again, and refused for the copy")
+	check(turn.call(false) == [false, false, false], "the other one's answer stays")
+	# Two builds of one version, each with its own .pck.
+	var builds: Array = []
+	for i in 2:
+		OS.delay_msec(1100 * i)
+		_write(aside.path_join("build %d/Zenith.pck" % i), picture)
+		_write(aside.path_join("build %d/Zenith.exe" % i), picture)
+		builds.append(PackCheck.build_stamp(aside.path_join("build %d/Zenith.exe" % i)))
+	check(builds[0] != builds[1] and builds[0] == PackCheck.build_stamp(aside.path_join("build 0/Zenith.exe")), "two builds of one version have their own answers: %s" % [builds])
+	_remove_tree(aside)
+	# Old answers: each pack's last ones, and none that long out of use.
+	PackCheck.test_now = 1000 * PackCheck.DAY
+	for i in PackCheck.KEEP_ANSWERS:
+		PackCheck.test_now += 1
+		PackCheck.remember("dir:old", "stamp %d" % i, "i", [])
+	PackCheck.remember("dir:other", "s", "i", ["a.png"])
+	check(PackCheck.known("dir:old", "stamp 0", "i") == [] and PackCheck.known("dir:old", "stamp 0", "j") == null
+		and PackCheck.known("dir:old", "stamp 9", "i") == null and PackCheck.known("dir:other", "s", "i") == ["a.png"],
+		"an answer is for its own pack, stamp and install alone")
+	PackCheck.test_now += PackCheck.DAY
+	check(PackCheck.known("dir:old", "stamp 0", "i") == [], "(stamp 0 used a day later)")
+	PackCheck.remember("dir:old", "one more", "i", [])
+	check(PackCheck.known("dir:old", "stamp 0", "i") == [] and PackCheck.known("dir:old", "stamp 1", "i") == null
+		and PackCheck.known("dir:old", "stamp 2", "i") == [] and PackCheck.known("dir:old", "one more", "i") == [],
+		"one too many: the one out of use the longest goes, not the oldest check")
+	PackCheck.test_now += (PackCheck.KEEP_DAYS + 1) * PackCheck.DAY
+	PackCheck.remember("dir:third", "s", "i", [])
+	check(PackCheck.known("dir:other", "s", "i") == null and PackCheck.known("dir:third", "s", "i") == [], "not used for %d days: gone" % PackCheck.KEEP_DAYS)
+	PackCheck.test_now = -1
+	# (The answers above were kept at a time long past: the packs' own are taken from the disk again.)
+	PackCheck.forget()
+	ModelPacks.configure(dir, order, [])
+	ModelPacks.wait()
+	lines.take(": checked")
 
 
 ## Packs holding copies of the install's files are refused whole (pack_check.gd), against a stand-in
@@ -1309,20 +1863,31 @@ func _copies() -> void:
 	PackCheck.forget()
 	var hashed := PackCheck.hashed
 	var order := ["dir:Copies", "dir:Clean", "zip:copied.zip", "zip:clean.zip"]
+	var lines := Lines.new()
+	OS.add_logger(lines)
 	ModelPacks.configure(dir, order, [])
 	var waiting := ["dir:Copies", "dir:Clean", "zip:copied.zip", "zip:clean.zip"].all(func(id: String) -> bool:
 		return bool(_pack(ModelPacks.packs, id).get("checking", false)) and ModelPacks.pack(id).is_empty())
 	check(waiting and ModelPacks._busy, "new packs wait for their check, none in use yet (as a zip being unpacked: is_ready() says no till then)")
 	check(ModelPacks.find("zz-clean-entity", true) == "" and ModelPacks.summary().has(
 		"[models] Clean (Clean/): being checked for copies of Factorio's files, used once it is clean"), "nothing of a pack being checked is drawn")
+	var version := ModelPacks.version
 	ModelPacks.wait()
+	var said := lines.take(": checked")
+	var of_clean := said.filter(func(line: String) -> bool: return line.contains("(Clean/)"))
+	var in_use := RegEx.create_from_string("^\\[models\\] Clean \\(Clean/\\): checked in \\d+\\.\\d s, in use$")
+	check(of_clean.size() == 1 and in_use.search(of_clean[0]) != null, "a folder found clean: one line says so: %s" % [said])
+	check(ModelPacks.active().any(func(p: Dictionary) -> bool: return p["id"] == "dir:Clean") and ModelPacks.version > version,
+		"and it is in use, the version gone up (%d, before %d)" % [ModelPacks.version, version])
+	check(not said.any(func(line: String) -> bool: return line.contains("(Copies/)") or line.contains(".zip)")),
+		"no such line for a refused pack, or for a zip just unpacked (it has its own): %s" % [said])
 	var copies := _pack(ModelPacks.packs, "dir:Copies")
 	check(ModelPacks.refused(copies) and copies["copies"] == ["decoratives/green-hairy-grass-13.png", "icons/zz-copied-entity.png", "sounds/base/sound/walking/grass-1.ogg", "tiles/grass-1.png"]
 		and copies["problem"] == PackCheck.REFUSED,
 		"the pack with copies refused: the one at the install's path and the renamed ones, not the small one: %s" % [copies.get("copies")])
 	check(ModelPacks.pack("dir:Copies").is_empty() and ModelPacks.find("zz-copied-entity", true) == ""
 		and ModelPacks.icon_file("item", "zz-copied-entity") == "" and ModelPacks.sound_file("base/sound/walking/grass-1.ogg") == ""
-		and ModelPacks.tile_file("grass-1") == "" and ModelPacks.decor_pack("green-hairy-grass").get("id", "") != "dir:Copies",
+		and ModelPacks.tile_pack("grass-1").get("id", "") != "dir:Copies" and ModelPacks.decor_pack("green-hairy-grass").get("id", "") != "dir:Copies",
 		"nothing of a refused pack is used: no model, icon, sound, tile or decorative")
 	check(PackCheck.detail(copies["copies"]).begins_with("4 of its files are copies of files from your Factorio install, for example decoratives/green-hairy-grass-13.png. ")
 		and not PackCheck.detail(copies["copies"]).contains(root),
@@ -1361,12 +1926,14 @@ func _copies() -> void:
 	check(none_waits.call() and PackCheck.hashed == hashed and ModelPacks.refused(_pack(ModelPacks.packs, "dir:Copies"))
 		and ModelPacks.find("zz-clean-entity", true) != "", "unchanged packs: their kept answers at once, no hashing")
 	ModelPacks.wait()
+	check(lines.take(": checked").is_empty(), "nor for unchanged packs")
 	check(not DirAccess.dir_exists_absolute(str(_pack(ModelPacks.packs, "zip:copied.zip")["cache"])), "a refused zip's copy removed")
 	# The kept answers survive a restart (read from user://pack-check).
 	PackCheck._answers_read = false
 	PackCheck._answers = {}
 	ModelPacks.configure(dir, order, [])
 	check(none_waits.call() and ModelPacks.refused(_pack(ModelPacks.packs, "zip:copied.zip")), "the answers kept on disk")
+	_answers_of_two(dir, order, picture, lines)
 	# Changed: checked again (the copy taken out: now it loads).
 	DirAccess.remove_absolute(dir.path_join("Copies/decoratives/green-hairy-grass-13.png"))
 	DirAccess.remove_absolute(dir.path_join("Copies/icons/zz-copied-entity.png"))
@@ -1375,6 +1942,12 @@ func _copies() -> void:
 	ModelPacks.configure(dir, order, [])
 	check(bool(_pack(ModelPacks.packs, "dir:Copies").get("checking")) and not bool(_pack(ModelPacks.packs, "dir:Clean").get("checking")),
 		"a changed pack is checked again, an unchanged one not")
+	_pack(ModelPacks.packs, "dir:Copies")["on"] = false
+	ModelPacks.wait()
+	said = lines.take(": checked")
+	OS.remove_logger(lines)
+	check(said == ["[models] Copies (Copies/): checked, switched off"] and ModelPacks.pack("dir:Copies").is_empty(), "one switched off meanwhile: %s" % [said])
+	ModelPacks.configure(dir, order, [])
 	ModelPacks.wait()
 	check(not ModelPacks.refused(_pack(ModelPacks.packs, "dir:Copies")) and ModelPacks.find("zz-copied-entity", true) != "",
 		"the pack without its copies loads")
@@ -1483,6 +2056,38 @@ static func _noise(size: int, seed_value: int) -> PackedByteArray:
 ## A modeller's item model with a base-colour picture and no vertex colours (Vasillo's plates): read
 ## with its picture, drawn by a material of its own shared by every instance (item_cards.gd's MultiMeshes,
 ## belt_lanes.gd's far ones, the preview's); Placeholders' items unchanged; --item-pictures=off.
+## A wreck still being broken on a worker while the packs change to none with its model: the job is
+## dropped, and one left anyway is let go (it was made again every frame for ever).
+func _remnant_after_change() -> void:
+	const NAME := "assembling-machine-1"
+	var built := ModelPacks.builtin_packs()
+	var all: Array = [ModelPacks.FACTORIO_ID, "builtin:placeholders", "builtin:fue5", "builtin:wube3dp"]
+	ModelPacks.set_choices({})
+	for step in ["packs changed", "model gone"]:
+		ModelPacks.use(ModelPacks.ordered(built, [], []))
+		ModelLibrary.choices_changed([])
+		var t0 := Time.get_ticks_msec()
+		while not ModelLibrary.ready(NAME) and Time.get_ticks_msec() - t0 < 60000:
+			FrameBudget.test_next_frame()  # (no frame goes by here: the models' share of one, once spent, stays spent)
+			ModelLibrary.poll()
+			OS.delay_msec(5)
+		check(ModelLibrary.ready(NAME), "%s: the model was not made within 60 s (its job still %s)" % [step,
+			"waiting" if ModelLibrary._jobs.has(NAME) else "not started"])
+		check(not ModelLibrary.remnant_ready(NAME) and ModelLibrary._remnant_jobs.has(NAME), "%s: a remnant job is running" % step)
+		if step == "packs changed":
+			ModelPacks.use(ModelPacks.ordered(built, all, all))
+			ModelLibrary.choices_changed([])
+			check(not ModelLibrary._remnant_jobs.has(NAME), "packs changed: the old model's remnant job is dropped")
+		else:
+			ModelLibrary._cache[NAME] = null
+		OS.delay_msec(200)
+		ModelLibrary._finish_remnants()
+		var again := ModelLibrary._finish_remnants()
+		check(again == 0 and not ModelLibrary._remnant_jobs.has(NAME), "%s: no remnant made again and again (%d)" % [step, again])
+	ModelPacks.use(ModelPacks.ordered(built, [], []))
+	ModelLibrary.choices_changed([])
+
+
 func _item_pictures() -> void:
 	const ItemModels := preload("res://scripts/world/item_models.gd")
 	const ItemCards := preload("res://scripts/world/item_cards.gd")
@@ -1631,7 +2236,7 @@ func _pack_shading() -> void:
 	check(ModelPacks.pbr(PH_DIR + "assembling-machine-2.glb") == saved_ph_pbr
 		and ModelPacks.pbr(PH_DIR + "burner-mining-drill.glb") == saved_ph_pbr
 		and ModelPacks.pbr(PH_DIR + "burner-mining-drill-east.glb") == saved_ph_pbr
-		and not ModelPacks.pbr(PH_DIR + "character-mech-armor.glb")
+		and ModelPacks.pbr(PH_DIR + "character-mech-armor.glb") == saved_ph_pbr
 		and not ModelPacks.pbr(PH_DIR + "big-biter.glb")
 		and ModelPacks.pbr(PH_DIR + "items/pipe.glb") == saved_ph_pbr
 		and ModelPacks.pbr(PH_DIR + "items/iron-plate.glb") == saved_ph_pbr
@@ -1643,7 +2248,7 @@ func _pack_shading() -> void:
 	check(not ModelPacks.pbr(WUBE_DIR + "big-biter.glb")
 		and not ModelPacks.pbr(WUBE_DIR + "biter-spawner.glb")
 		and not ModelPacks.pbr(PH_DIR + "big-worm-turret.glb")
-		and not ModelPacks.pbr(PH_DIR + "character-mech-armor.glb")
+		and ModelPacks.pbr(PH_DIR + "character-mech-armor.glb") == saved_ph_pbr
 		and ModelPacks.pbr(WUBE_DIR + "wooden-chest.glb") == saved_wube_pbr
 		and ModelPacks.pbr(PH_DIR + "assembling-machine-2.glb") == saved_ph_pbr
 		and ModelPacks.pack_pbr_state(wube_pack) == ("mixed" if saved_wube_pbr else "off")

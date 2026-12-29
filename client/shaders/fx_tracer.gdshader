@@ -8,7 +8,7 @@ void fragment() {
 	float across = 1.0 - abs(UV.y * 2.0 - 1.0);
 	float core = pow(across, 6.0);
 	float glow = across * across;
-	float along = smoothstep(0.0, 1.0, UV.x) * smoothstep(1.0, 0.92, UV.x);
+	float along = smoothstep(0.0, 1.0, UV.x) * (1.0 - smoothstep(0.92, 1.0, UV.x));
 	vec3 c = mix(COLOR.rgb, vec3(1.0), core * 0.6);
 	ALBEDO = c * (glow * 1.6 + core * 1.2) * along * COLOR.a;
 }

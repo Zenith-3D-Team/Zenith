@@ -24,13 +24,22 @@ local puppet = require("scripts.puppet")
 local platforms = require("scripts.platforms")
 local modules = require("scripts.modules")
 local interrupts = require("scripts.interrupts")
+local conditions = require("scripts.surface_conditions")
+local schedule_edit = require("scripts.schedule_edit")
 
 local M = {}
 
 local CHUNK_INTERVAL = 10
 local MAX_CHUNKS = 300
 local MAX_SECTIONS = 20
+-- A section shows its first MAX_FILTERS requests, and more while all sections together show fewer than MAX_SHOWN: they
+-- go in one message, which has to fit in one datagram. A character's and a chest's have every active section's requests
+-- in it besides (logistics.lua), so with many of those fewer are shown, ROOM_FOR both ways together. What isn't shown
+-- is counted (`n`) and kept by every change.
 local MAX_FILTERS = 100
+local MAX_SHOWN = 400
+local ROOM_FOR = 1100
+local SECTION_SIZE = 1000 -- utility-constants.lua's max_logistic_filter_count
 
 local function define_index(name)
   local ok, index = pcall(function() return defines.inventory[name] end)
@@ -153,10 +162,11 @@ end
 M.normalize_comparator = normalize_comparator
 
 -- One filter: [item, quality ("" any), min, max (-1 none), import from ("" anywhere), minimum
--- delivery count (-1 the default), comparator? (only when ~= "=")].
+-- delivery count (-1 the default), comparator? (only when ~= "=")]. nil for a signal or fluid, which a section has from a
+-- group it shares with a combinator: the client would take it for an item of that name.
 local function filter_out(f)
   local v = f.value
-  if type(v) ~= "table" or not v.name then
+  if type(v) ~= "table" or not v.name or (v.type or "item") ~= "item" then
     return nil
   end
   local out = {
@@ -170,7 +180,54 @@ local function filter_out(f)
   return out
 end
 
--- [{i, g (group), on, m (multiplier), man (can be edited), f = [filter, ...]}, ...]
+-- What a section holds now, as the game gives it, without its empty slots: requests, and a shared group's signals.
+local function filters_in(sec)
+  local out = {}
+  for _, f in pairs(sec.filters or {}) do
+    if type(f.value) == "table" and f.value.name then
+      out[#out + 1] = f
+    end
+  end
+  return out
+end
+
+-- Group details { [name] = { member_count, { item1, item2, ... } } } for Factorio's logistic group
+-- picker popup (up to 50 groups, 4 preview item/signal names each). nil when the API gives none.
+function M.group_details(force, groups)
+  if not (force and type(groups) == "table") then
+    return nil
+  end
+  local out = {}
+  local limit = math.min(#groups, 50)
+  for i = 1, limit do
+    local name = groups[i]
+    if type(name) == "string" and name ~= "" then
+      local g = try(function() return force.get_logistic_group(name) end)
+      if type(g) == "table" then
+        local count = type(g.members) == "table" and #g.members or 0
+        local icons, seen = {}, {}
+        if type(g.filters) == "table" then
+          for _, f in pairs(g.filters) do
+            local v = type(f) == "table" and f.value
+            local iname = type(v) == "table" and name_of(v.name) or nil
+            if type(iname) == "string" and iname ~= "" and not seen[iname] then
+              seen[iname] = true
+              icons[#icons + 1] = iname
+              if #icons >= 4 then
+                break
+              end
+            end
+          end
+        end
+        out[name] = { count, icons }
+      end
+    end
+  end
+  return next(out) and out or nil
+end
+
+-- [{i, g (group), on, m (multiplier), man (can be edited), n (requests and signals in it), f = [filter, ...] (the shown
+-- requests)}, ...]
 function M.sections_of(e)
   local secs = try(function() return e.get_logistic_sections() end)
   if not secs then
@@ -182,23 +239,29 @@ end
 -- The same from anything with `sections` (LuaLogisticSections, or a character's requester
 -- LuaLogisticPoint).
 function M.sections_list(secs)
-  local out = {}
+  local out, active = {}, 0
   for i, sec in ipairs(try(function() return secs.sections end) or {}) do
     if #out >= MAX_SECTIONS then
       break
     end
-    local rec = { i = i, g = sec.group or "", on = bit(sec.active), m = sec.multiplier or 1, man = 1, f = {} }
+    local rec = { i = i, g = sec.group or "", on = bit(sec.active), m = sec.multiplier or 1, man = 1, n = 0, f = {} }
     local manual = try(function() return sec.is_manual end)
     if manual == false then
       rec.man = 0
     end
-    for _, f in pairs(sec.filters or {}) do
-      local entry = filter_out(f)
-      if entry and #rec.f < MAX_FILTERS then
-        rec.f[#rec.f + 1] = entry
-      end
+    for _, f in ipairs(filters_in(sec)) do
+      rec.n = rec.n + 1
+      rec.f[#rec.f + 1] = filter_out(f)
     end
+    active = active + rec.on * #rec.f
     out[#out + 1] = rec
+  end
+  local room = math.min(MAX_SHOWN, ROOM_FOR - active)
+  for _, rec in ipairs(out) do
+    for k = #rec.f, math.max(MAX_FILTERS, room) + 1, -1 do
+      rec.f[k] = nil
+    end
+    room = room - #rec.f
   end
   return out
 end
@@ -211,6 +274,9 @@ local function filter_in(entry)
   local cmp = normalize_comparator(entry[7])
   local f = { value = { type = "item", name = entry[1], quality = quality, comparator = cmp },
     min = math.max(0, math.floor(tonumber(entry[3]) or 0)) }
+  if entry[2] == "" and f.min == 0 then
+    f.value.quality, f.value.comparator = nil, nil -- any quality (LogisticFilter: only a request for none may have it)
+  end
   local max = tonumber(entry[4])
   if max and max >= 0 then
     f.max = math.max(f.min, math.floor(max))
@@ -286,7 +352,95 @@ function M.point_transfers(point)
   return del, pick
 end
 
--- {u, i (section index, 0 adds one), del? 1, f? [filters], g? group, on? 0/1, m? multiplier}
+-- What tells a request (filter_out's form) from the others of its section: the item and its quality.
+local function key_of(entry)
+  return tostring(entry[1]) .. "/" .. tostring(entry[2] or "") .. "/" .. normalize_comparator(entry[7])
+end
+
+local function position_of(list, key, but)
+  for i, f in ipairs(list) do
+    local entry = i ~= but and filter_out(f)
+    if entry and key_of(entry) == key then
+      return i
+    end
+  end
+  return nil
+end
+
+-- One request of a section: `was` becomes `now` (either may be missing: a new one, one taken away). The others stay as
+-- the section has them, whatever the client saw. Returns why it can't be done, or nil.
+local function change_request(sec, was, now)
+  local list, at = filters_in(sec), nil
+  if was then
+    at = position_of(list, key_of(was))
+    if not at then
+      return "That request isn't in the section any more"
+    end
+  end
+  if now then
+    local f = filter_in(now)
+    if not f then
+      return "That can't be requested"
+    end
+    if position_of(list, key_of(filter_out(f)), at) then
+      return "That is requested in this section already"
+    end
+    if at then
+      f.request_from = list[at].request_from -- (not in the window)
+    elseif #list >= SECTION_SIZE then
+      return "No more requests fit in that section"
+    end
+    list[at or #list + 1] = f
+  else
+    table.remove(list, at)
+  end
+  sec.filters = list
+  return nil
+end
+
+-- A client that doesn't know `was` and `now` sends all the requests it shows: those it left as they were stay exactly
+-- that, and what it wasn't sent, the requests after the first `shown` and a shared group's signals, is kept. Returns why
+-- it can't be done, or nil.
+local function change_shown(sec, entries, shown)
+  local function text(entry)
+    local parts = {}
+    for i = 1, 7 do
+      parts[i] = tostring(entry[i])
+    end
+    return table.concat(parts, "/")
+  end
+  local same, rest, out, has, count = {}, {}, {}, {}, 0
+  for _, f in ipairs(filters_in(sec)) do
+    local sent = filter_out(f)
+    count = count + (sent and 1 or 0)
+    if sent and count <= shown then
+      same[text(sent)] = f
+    else
+      rest[#rest + 1] = f
+    end
+  end
+  for _, entry in ipairs(entries) do
+    local f = type(entry) == "table" and same[text(entry)] or filter_in(entry)
+    if f then
+      out[#out + 1] = f
+      has[key_of(filter_out(f))] = true
+    end
+  end
+  for _, f in ipairs(rest) do
+    local entry = filter_out(f)
+    if not (entry and has[key_of(entry)]) then
+      out[#out + 1] = f
+    end
+  end
+  if #out > SECTION_SIZE then
+    return "No more requests fit in that section"
+  end
+  sec.filters = out
+  return nil
+end
+
+-- {u, i (section index, 0 adds one), del? 1, was? now? (one request changed), f? [filters] (an older client),
+-- g? group, on? 0/1, m? multiplier}
 function M.set_section(e, cmd)
   M.write_section(e.get_logistic_sections(), cmd)
 end
@@ -296,6 +450,20 @@ end
 function M.write_section(secs, cmd)
   local i = math.floor(tonumber(cmd.i) or 0)
   if cmd.del == 1 then
+    -- Sections go by index, which shifts when another player removes one: the client says which one it was shown
+    -- (its group, how many requests, the first of them).
+    if cmd.was_g ~= nil then
+      local sec = secs.get_section(i)
+      local list = sec and filters_in(sec)
+      local first = nil -- the first shown: a shared group's signals aren't (filter_out)
+      for _, f in ipairs(list or {}) do
+        first = first or filter_out(f)
+      end
+      if not sec or (sec.group or "") ~= cmd.was_g or (cmd.was_n ~= nil and #list ~= cmd.was_n)
+          or (type(cmd.was_1) == "table" and not (first and key_of(first) == key_of(cmd.was_1))) then
+        return puppet.refuse_any("That section has changed")
+      end
+    end
     if not secs.remove_section(i) then
       puppet.refuse_any("That section can't be removed")
     end
@@ -322,16 +490,17 @@ function M.write_section(secs, cmd)
     puppet.refuse_any("That section is read-only")
     return
   end
+  local refused = nil
   local ok_edit, edit_err = pcall(function()
-    if type(cmd.f) == "table" then
-      local list = {}
-      for _, entry in ipairs(cmd.f) do
-        local f = filter_in(entry)
-        if f and #list < MAX_FILTERS then
-          list[#list + 1] = f
-        end
+    local was, now = type(cmd.was) == "table" and cmd.was or nil, type(cmd.now) == "table" and cmd.now or nil
+    if was or now then
+      refused = change_request(sec, was, now)
+    elseif type(cmd.f) == "table" then
+      local shown = i == 0 and SECTION_SIZE or 0
+      for _, rec in ipairs(i ~= 0 and M.sections_list(secs) or {}) do
+        shown = rec.i == i and #rec.f or shown
       end
-      sec.filters = list
+      refused = change_shown(sec, cmd.f, shown)
     end
     -- A section's group: one of the force's groups or a new name ("" takes it out of its group).
     if i ~= 0 and type(cmd.g) == "string" and #cmd.g <= 200 then
@@ -345,13 +514,19 @@ function M.write_section(secs, cmd)
       sec.multiplier = m
     end
   end)
-  if not ok_edit then
-    puppet.refuse_any("Can't edit section: " .. tostring(edit_err))
+  if refused or not ok_edit then
+    puppet.refuse_any(refused or "Can't edit section: " .. tostring(edit_err))
   end
 end
 
 ---------------------------------------------------------------------------------------------
 -- The space platform hub
+
+-- A schedule's record, or an interrupt's target, as the client sees it and sends it back (record_in).
+local function record_out(rec)
+  return { station = rec.station or "", wait_conditions = rec.wait_conditions or {}, temporary = rec.temporary or nil,
+    created_by_interrupt = rec.created_by_interrupt or nil, allows_unloading = rec.allows_unloading }
+end
 
 -- Platform schedules are LuaSchedules like a train's, with space locations for stations.
 local function schedule_of(p)
@@ -361,14 +536,13 @@ local function schedule_of(p)
   end
   local records = {}
   for _, rec in pairs(try(function() return sched.get_records() end) or {}) do
-    records[#records + 1] = { station = rec.station or "", wait_conditions = rec.wait_conditions or {},
-      temporary = rec.temporary or nil, allows_unloading = rec.allows_unloading }
+    records[#records + 1] = record_out(rec)
   end
   local interrupts = {}
   for _, int in pairs(try(function() return sched.get_interrupts() end) or {}) do
     local targets = {}
     for _, rec in pairs(int.targets or {}) do
-      targets[#targets + 1] = { station = rec.station or "", wait_conditions = rec.wait_conditions or {} }
+      targets[#targets + 1] = record_out(rec)
     end
     interrupts[#interrupts + 1] = { name = int.name or "", conditions = int.conditions or {}, targets = targets,
       inside_interrupt = int.inside_interrupt and true or false }
@@ -470,6 +644,11 @@ local function record_in(force, rec)
   if rec.allows_unloading == false then
     out.allows_unloading = false
   end
+  -- An interrupt's stop goes when the platform has been there: without these it would stay in the schedule.
+  if rec.temporary == true then
+    out.temporary = true
+    out.created_by_interrupt = rec.created_by_interrupt == true or nil
+  end
   return out
 end
 
@@ -485,10 +664,17 @@ function M.set_schedule(e, cmd)
       records[#records + 1] = r
     end
   end
-  p.get_schedule().set_records(records)
+  local schedule = p.get_schedule()
+  interrupts.with_temporary(schedule.get_records() or {}, records)
+  -- (As a train's, trains.lua: it goes on to where it was going, a waiting one keeps its time, a paused one stays so.)
+  schedule_edit.apply(schedule, p, "paused", records)
 end
 
+-- {i, keep?}, as trains.go_to: with keep 1 set_schedule has seen to it.
 function M.go_to(e, cmd)
+  if cmd.keep == 1 then
+    return
+  end
   platforms.of_surface(e.surface).get_schedule().go_to_station(math.floor(tonumber(cmd.i) or 1))
 end
 
@@ -583,16 +769,30 @@ local function silo_starter_pack(e)
   return nil, nil
 end
 
+-- Whether a silo's rockets go to space platforms (Space Age's silo). Factorio launches none of them
+-- without one to go to ("Rocket cannot be launched without a destination space platform"); the base
+-- game's go up without a destination.
+local function needs_platform(e)
+  return try(function() return e.prototype.launch_to_space_platforms end) == true
+end
+
 -- Adds to gui.rk: st (rocket_silo_status), auto (sends to orbit by itself), tr (automatic
 -- requests from space platforms, use_transitional_requests), sp (1 if the rocket carries a
--- space-platform-starter-pack), to (platforms in orbit that a rocket can go to:
--- [[index, name, state], ...]).
+-- space-platform-starter-pack), pf (1 if its rockets need a platform to go to, 0 if they just
+-- launch), to (platforms in orbit that a rocket can go to: [[index, name, state], ...]),
+-- pl (whether this silo supplies space platforms: its prototype's launch_to_space_platforms),
+-- tl (1 while travelling to platforms isn't researched).
 function M.silo_info(e, rk)
   rk.st = silo_status(e)
   rk.auto = bit(try(function() return e.send_to_orbit_automatically end))
   rk.tr = bit(try(function() return e.use_transitional_requests end))
   rk.sp = silo_starter_pack(e) and 1 or 0
+  rk.pf = needs_platform(e) and 1 or 0
   rk.to = launch_targets(e)
+  rk.pl = bit(try(function() return e.prototype.launch_to_space_platforms end))
+  if try(function() return e.force.unlock_travel_to_space_platforms end) == false then
+    rk.tl = 1
+  end
   return rk
 end
 
@@ -606,9 +806,24 @@ function M.set_silo(e, cmd)
   end
 end
 
--- {u, to: platform index}: launch the rocket that stands ready to platform `to`, orbiting this
+-- {u, to?: platform index}: launch the rocket that stands ready to platform `to`, orbiting this
 -- planet: its hub when it has one, else the starter pack the platform is waiting for.
 function M.launch(e, cmd)
+  -- Without a platform (no Space Age) the rocket just launches: Factorio decides whether it may, and
+  -- says why not. Space Age's would go up with its cargo and nowhere to take it: refused.
+  if cmd.to == nil then
+    if needs_platform(e) then
+      return puppet.refuse_any("The rocket needs a space platform in orbit to go to")
+    end
+    local ok, launched = pcall(function() return e.launch_rocket() end)
+    if not ok then
+      return puppet.refuse_any("Can't launch: " .. tostring(launched))
+    end
+    if not launched then
+      puppet.refuse_any("The rocket isn't ready")
+    end
+    return
+  end
   local target
   for _, p in pairs(try(function() return e.force.platforms end) or {}) do
     if p.valid and p.index == math.floor(tonumber(cmd.to) or -1) then
@@ -617,6 +832,9 @@ function M.launch(e, cmd)
   end
   if not target then
     return puppet.refuse_any("No such platform")
+  end
+  if target.scheduled_for_deletion ~= 0 then
+    return puppet.refuse_any("That platform is being deleted")
   end
   local loc = target.space_location
   if not (loc and loc.name == platforms.planet_of(e.surface)) then
@@ -667,6 +885,9 @@ function M.ride(e, cmd)
   end
   if not target then
     return puppet.refuse_any("No such platform")
+  end
+  if target.scheduled_for_deletion ~= 0 then
+    return puppet.refuse_any("That platform is being deleted")
   end
   local loc = target.space_location
   if not (loc and loc.name == platforms.planet_of(e.surface)) then
@@ -851,7 +1072,8 @@ end
 -- a starter pack (a rocket silo then takes it up). When `u` names an open rocket silo that
 -- carries a starter pack in its rocket inventory, uses that pack (and its quality) and launches
 -- the rocket immediately if ready. Otherwise uses a pack from the character's main inventory
--- (which stays in the inventory until launched, as in the game).
+-- (which stays in the inventory until launched, as in the game). A silo with automatic requests from
+-- space platforms needs none: the platform waits for its pack and the silo asks the network for it.
 function M.new_platform(cmd)
   local c = puppet.get()
   if not c then
@@ -875,6 +1097,24 @@ function M.new_platform(cmd)
         pack = pack or name
       end
     end
+    -- (A bare name counts normal quality alone: one of a higher quality, and the platform is made for it.)
+    for _, held in ipairs(not pack and main and main.get_contents() or {}) do
+      if not pack and (prototypes.item[held.name] or {}).type == "space-platform-starter-pack" then
+        pack, pack_q = held.name, held.quality
+      end
+    end
+  end
+  local requested = false
+  if not pack and silo and try(function() return silo.use_transitional_requests end) == true then
+    local packs = {}
+    for name, item in pairs(prototypes.item) do
+      if item.type == "space-platform-starter-pack" and not try(function() return item.hidden end) then
+        packs[#packs + 1] = name
+      end
+    end
+    table.sort(packs)
+    pack = packs[1]
+    requested = pack ~= nil
   end
   if not pack then
     return puppet.refuse_any("You need a space platform starter pack")
@@ -906,6 +1146,8 @@ function M.new_platform(cmd)
   end
   if launched then
     puppet.message("New platform " .. p.name .. " over " .. planet .. ": launching starter pack")
+  elseif requested then
+    puppet.message("New platform " .. p.name .. " over " .. planet .. ": the silo requests its starter pack")
   else
     puppet.message("New platform " .. p.name .. " over " .. planet .. ": launch its starter pack from a rocket silo")
   end
@@ -951,41 +1193,10 @@ end
 ---------------------------------------------------------------------------------------------
 -- Surface conditions: what can't be built here
 
--- The first surface condition `proto` fails on `surface`, as {property, min, max, value}, or nil.
-local function failed_condition(surface, proto)
-  local conds = try(function() return proto.surface_conditions end)
-  if not conds or try(function() return surface.ignore_surface_conditions end) then
-    return nil
-  end
-  for _, cond in pairs(conds) do
-    local value = try(function() return surface.get_property(cond.property) end)
-    if value and (value < cond.min or value > cond.max) then
-      return { cond.property, cond.min, cond.max, value }
-    end
-  end
-  return nil
-end
-
-local UNITS = { pressure = " hPa", gravity = " m/s²", ["magnetic-field"] = " μT", ["solar-power"] = "%" }
-local function num(v)
-  if v >= 1e6 then
-    return "∞"
-  end
-  return tostring(math.floor(v * 10 + 0.5) / 10)
-end
-
 -- "Can't build here: ..." for an entity the surface's conditions forbid, or nil.
 function M.cant_build(surface, proto)
-  local f = failed_condition(surface, proto)
-  if not f then
-    return nil
-  end
-  local unit = UNITS[f[1]] or ""
-  local name = f[1]:gsub("-", " ")
-  if f[4] < f[2] then
-    return string.format("Can't build here: %s is %s%s, it needs at least %s%s", name, num(f[4]), unit, num(f[2]), unit)
-  end
-  return string.format("Can't build here: %s is %s%s, it needs at most %s%s", name, num(f[4]), unit, num(f[3]), unit)
+  local f = conditions.failed(surface, proto)
+  return f and conditions.why("Can't build here", f) or nil
 end
 
 -- For `planet`: [[entity proto id, property, min, max], ...] for the buildable entities this
@@ -996,9 +1207,9 @@ function M.blocked(surface)
     for name, proto in pairs(prototypes.entity) do
       local items = try(function() return proto.items_to_place_this end)
       if items and #items > 0 then
-        local f = failed_condition(surface, proto)
+        local f = conditions.failed(surface, proto)
         if f then
-          out[#out + 1] = { registry.entity_id(name), f[1], f[2], math.min(f[3], 1e9) }
+          out[#out + 1] = { registry.entity_id(name), f[1], math.max(f[2], -1e9), math.min(f[3], 1e9) }
         end
       end
     end

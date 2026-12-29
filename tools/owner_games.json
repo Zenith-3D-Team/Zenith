@@ -1,0 +1,19 @@
+{
+  "games": [],
+  "not_games": [
+    "explorer.exe",
+    "LockApp.exe",
+    "LogonUI.exe",
+    "SearchHost.exe",
+    "ShellExperienceHost.exe",
+    "ShellHost.exe",
+    "StartMenuExperienceHost.exe",
+    "TextInputHost.exe",
+    "SnippingTool.exe",
+    "ScreenClippingHost.exe",
+    "NVIDIA Overlay.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "*.scr"
+  ]
+}

@@ -30,7 +30,9 @@ extends Node
 const Anim := preload("res://scripts/world/anim.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const Switches := preload("res://scripts/switches.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const VehicleClips := preload("res://scripts/world/vehicle_clips.gd")
 
 ## `--vehicle-anim=old`: keep static linear track slide and disable chassis suspension/rumble/fan/recoil rock.
 static var enhanced := not (Switches.has("--vehicle-anim=old"))
@@ -85,6 +87,7 @@ const STEP_SPEED := 9.0
 const STEP_MIN_TIME := 0.12
 const STEP_TRIGGER := 1.0
 const STEP_TIDY := 0.25
+const FOOT_UP := 0.03  # tiles off the ground: a foot lower than this stands (its sound as it comes down)
 const STEP_LEAD := 0.35  # seconds of the body's motion a foot steps ahead
 const FEET_STALE := 0.5  # seconds without the mod's feet before the legs step by themselves
 ## The torso's bob: tiles up and down, standing and walking, and how fast standing.
@@ -174,6 +177,7 @@ class Rig:
 	var fan_angle := 0.0
 	var fan_turns := 0.0
 	var pack_parts: Array = []  # Compiled drives, unique to this rig. See AnimNative.vehicle_step_parts.
+	var clips: Array = []  # Its model's glTF clips (vehicle_clips.gd row). See AnimNative.vehicle_step_clips.
 	var left_travel := 0.0
 	var right_travel := 0.0
 	var track_l_mm: MultiMeshInstance3D
@@ -230,6 +234,11 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 	rig.last_yaw = node.rotation.y
 	rig.phase = float(posmod(unit * 7919, 1000)) / 1000.0 * TAU
 	for child in node.get_children():
+		if child.has_meta(VehicleClips.META):
+			var clip := child as MultiMeshInstance3D
+			clip.set_instance_shader_parameter("f3d_glow", 1.0)
+			rig.clips.append(VehicleClips.row(clip, clip.get_meta("part")))
+			continue
 		var mi := child as MeshInstance3D
 		if mi == null:
 			continue
@@ -258,6 +267,8 @@ func attach(unit: int, node: Node3D, proto_name: String) -> void:
 		if rig.kind == "":
 			rig.kind = "machine"
 		_nat.vehicle_step_parts(rig.pack_parts, 0.0, 0.0, Transform3D.IDENTITY)
+	if rig.kind == "" and not rig.clips.is_empty():
+		rig.kind = "machine"  # a train has no motion of its own here
 	if rig.kind == "":
 		return
 	if rig.kind == "spider":
@@ -368,7 +379,7 @@ func velocity_of(unit: int) -> Vector3:
 	return rig.velocity if rig != null else Vector3.ZERO
 
 
-## Current world transforms of all animated child parts (`MeshInstance3D` with `"part"` meta)
+## Current world transforms of all animated child parts (nodes with `"part"` meta)
 ## on `unit`, in `ModelLibrary.parts_for` order.
 func part_transforms(unit: int) -> Array:
 	var rig: Rig = _rigs.get(unit)
@@ -377,7 +388,7 @@ func part_transforms(unit: int) -> Array:
 	var in_tree := rig.node.is_inside_tree()
 	var out: Array = []
 	for child in rig.node.get_children():
-		if child is MeshInstance3D and child.has_meta("part"):
+		if child.has_meta("part") and (child is MeshInstance3D or child.has_meta(VehicleClips.META)):
 			var part: ModelLibrary.AnimPart = child.get_meta("part") as ModelLibrary.AnimPart
 			var xf: Transform3D = (child as Node3D).global_transform if in_tree else (rig.node.transform * (child as Node3D).transform)
 			out.append({"kind": part.kind if part != null else "", "xform": xf})
@@ -430,9 +441,13 @@ func _animate(delta: float) -> void:
 				_car(rig, moved, turned, delta)
 			"tracks":
 				_tracks(rig, moved, turned, delta)
+		if rig.pack_parts.is_empty() and rig.clips.is_empty():
+			continue
+		var mount := rig.body.transform if is_instance_valid(rig.body) else rig.chassis_xf
 		if not rig.pack_parts.is_empty():
-			var mount := rig.body.transform if is_instance_valid(rig.body) else rig.chassis_xf
 			_nat.vehicle_step_parts(rig.pack_parts, delta, rig.fan_turns, mount)
+		if not rig.clips.is_empty():
+			_nat.vehicle_step_clips(rig.clips, delta, moved.dot(-rig.node.transform.basis.z), mount)
 
 
 ## Current sprung hull offset transform for a rigged vehicle (`car` / `tank`), or IDENTITY.
@@ -571,6 +586,8 @@ func _spider(rig: Rig, delta: float) -> void:
 		xf, rig.velocity, delta, feet_in, fresh, bob)
 	rig.placed = true
 	for i in mini(rig.legs.size(), feet_out.size()):
+		if rig.legs[i].foot.y > FOOT_UP and feet_out[i].y <= FOOT_UP:
+			SoundNotes.mover(rig.unit, "lg", feet_out[i])
 		rig.legs[i].foot = feet_out[i]
 
 

@@ -517,7 +517,7 @@ void Engine::compute_line_backpressure(int32_t li, int64_t now) {
 					int nc = 0;
 					if (NS.filter != 0 && L.count() > 0) {
 						const int fh = NS.out_prio >= 0 ? NS.out_prio : 0;
-						cand_outs[0] = (L.items[size_t(L.head)].kind == NS.filter) ? fh : (1 - fh);
+						cand_outs[0] = filter_takes(NS.filter, L.items[size_t(L.head)].kind, L.items[size_t(L.head)].uid) ? fh : (1 - fh);
 						nc = 1;
 					} else {
 						cand_outs[0] = 0;
@@ -774,7 +774,7 @@ void Engine::classify_split_mode(SplitSide &S, int64_t now) {
 			bool can_cross_any = false;
 			if (S.filter != 0) {
 				const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-				const int target = (front.kind == S.filter) ? fh : (1 - fh);
+				const int target = filter_takes(S.filter, front.kind, front.uid) ? fh : (1 - fh);
 				can_cross_any = out_valid[target] && (!out_blocked[target] || S.pred.output_space[target] > 0);
 			} else {
 				can_cross_any = (out_valid[0] && (!out_blocked[0] || S.pred.output_space[0] > 0)) ||
@@ -853,7 +853,7 @@ void Engine::classify_split_mode(SplitSide &S, int64_t now) {
 		int64_t out_ready = INT64_MAX;
 		if (S.filter != 0) {
 			const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-			const int target = (IL.items[size_t(IL.head)].kind == S.filter) ? fh : (1 - fh);
+			const int target = filter_takes(S.filter, IL.items[size_t(IL.head)].kind, IL.items[size_t(IL.head)].uid) ? fh : (1 - fh);
 			out_ready = S.pred.output_free_tick[target];
 		} else {
 			out_ready = std::min(S.pred.output_free_tick[0], S.pred.output_free_tick[1]);
@@ -990,7 +990,7 @@ void Engine::propagate_upstream_change(int32_t changed_line, int64_t now, uint8_
 					}
 					if (S.filter != 0) {
 						const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-						const int target = (IL.items[size_t(IL.head)].kind == S.filter) ? fh : (1 - fh);
+						const int target = filter_takes(S.filter, IL.items[size_t(IL.head)].kind, IL.items[size_t(IL.head)].uid) ? fh : (1 - fh);
 						if (target != out_h) {
 							continue;
 						}

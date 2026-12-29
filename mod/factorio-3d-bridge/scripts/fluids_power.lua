@@ -1,5 +1,5 @@
 -- Fluids, heat and power near the client's camera, for drawing: what is in each pipe, tank and
--- machine fluid box (`fl`), how hot heat pipes and reactors are (`ht`), and which machines are
+-- machine fluid box (`fl`), how hot heat pipes, reactors and heat exchangers are (`ht`), and which machines are
 -- short of electricity or not connected to it (`pw`). Wires between poles ride in the entity
 -- records (world.lua). All change slowly, so once a second is enough.
 --
@@ -15,6 +15,7 @@ local budget = require("scripts.budget")
 local perf = require("scripts.perf")
 local obs_cache = require("scripts.obs_cache")
 local tracker = require("scripts.tracker")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -163,11 +164,25 @@ local function fp_cache_for(s, surface, fx, fy, dr)
   return fm
 end
 
-local function cached_area_search(meta_bucket, key, surface, box, types, skip_if_empty)
+-- `found` without the entities of these names (nil: none to leave out).
+local function without(found, names)
+  if not names then
+    return found
+  end
+  local out = {}
+  for _, e in ipairs(found) do
+    if not names[e.name] then
+      out[#out + 1] = e
+    end
+  end
+  return out
+end
+
+local function cached_area_search(meta_bucket, key, surface, box, types, skip_if_empty, leave_out)
   if not meta_bucket then
     M.counts.searches = M.counts.searches + 1
-    local found = surface.find_entities_filtered({ area = box, type = types })
-    return found, nil, #found
+    local all = surface.find_entities_filtered({ area = box, type = types })
+    return without(all, leave_out), nil, #all
   end
   local m = meta_bucket[key]
   local limit = FP_RESCAN_TICKS * rate.factor("fp")
@@ -175,10 +190,11 @@ local function cached_area_search(meta_bucket, key, surface, box, types, skip_if
     return m.list, m, m.count
   end
   M.counts.searches = M.counts.searches + 1
-  local found = surface.find_entities_filtered({ area = box, type = types })
-  m = { tick = game.tick, count = #found, dirty = false, list = found }
+  local all = surface.find_entities_filtered({ area = box, type = types })
+  local found = without(all, leave_out)
+  m = { tick = game.tick, count = #all, dirty = false, list = found }
   meta_bucket[key] = m
-  return found, m, #found
+  return found, m, #all
 end
 
 function M.reset()
@@ -202,7 +218,8 @@ local function strip_area(fx, fy, r, strip, strips)
   return { { fx - r, y0 + (strip - 1) * h }, { fx + r, strip == strips and y1 or y0 + strip * h } }
 end
 
-local function send_parts(t, flat, width)
+-- `extra`: fields of the first part besides the list.
+local function send_parts(t, flat, width, extra)
   local per = BOXES_PER_MESSAGE * width
   local parts = math.max(1, math.ceil(#flat / per))
   for part = 1, parts do
@@ -210,7 +227,13 @@ local function send_parts(t, flat, width)
     for i = (part - 1) * per + 1, math.min(part * per, #flat) do
       slice[#slice + 1] = flat[i]
     end
-    transport.send_now({ t = t, part = part, parts = parts, l = slice })
+    local msg = { t = t, part = part, parts = parts, l = slice }
+    if part == 1 and extra then
+      for k, v in pairs(extra) do
+        msg[k] = v
+      end
+    end
+    transport.send_now(msg)
   end
 end
 
@@ -232,10 +255,11 @@ local function collect_fluids_area(surface, box, flat, seen, meta_bucket, cache_
   end
   local found, entry, rn = cached_area_search(meta_bucket, cache_key, surface, box, types, true)
   local lean = perf.on("gc_lean")
+  local hidden = teams.filter() -- (map_teams.lua; the exact one: the job that keeps the list is in storage)
   for _, e in pairs(found) do
     -- (N3) Skipped only: entry.dirty comes from the tracker (storage), not from the list.
     local valid = obs_cache.valid(e)
-    local unit = valid and e.unit_number
+    local unit = valid and not (hidden and hidden(e)) and e.unit_number
     if unit and (not seen or not seen[unit]) then
       if seen then
         seen[unit] = true
@@ -270,17 +294,24 @@ local function collect_fluids_area(surface, box, flat, seen, meta_bucket, cache_
   return rn
 end
 
+-- What `ht` says beside the temperatures: hr, the glow's range of the prototypes that aren't as most (registry.lua).
+local function heat_extra()
+  local ranges = registry.heat_ranges()
+  return #ranges > 0 and { hr = ranges } or nil
+end
+
 -- [unit, temperature (whole degrees), ...] for every entity with a heat buffer.
 local function collect_heat_area(surface, box, flat, seen, meta_bucket, cache_key)
   local types = registry.heat_types()
   if #types == 0 then
     return 0
   end
-  local found, entry, rn = cached_area_search(meta_bucket, cache_key, surface, box, types, true)
+  local found, entry, rn = cached_area_search(meta_bucket, cache_key, surface, box, types, true, registry.heat_none())
+  local hidden = teams.filter()
   for _, e in pairs(found) do
     -- (N3) Skipped only: entry.dirty comes from the tracker (storage), not from the list.
     local valid = obs_cache.valid(e)
-    local unit = valid and e.unit_number
+    local unit = valid and not (hidden and hidden(e)) and e.unit_number
     if unit and (not seen or not seen[unit]) then
       if seen then
         seen[unit] = true
@@ -371,7 +402,7 @@ local function collect_power_area(surface, box, flat, unplugged, warn, seen)
     M.counts.searches = M.counts.searches + 1
     local found = surface.find_entities_filtered({ area = box, type = types })
     rn = rn + #found
-    for _, e in pairs(found) do
+    for _, e in pairs(teams.only(found)) do
       local unit = e.unit_number
       if not (unit and seen and seen[unit]) then
         if unit and seen then
@@ -398,6 +429,7 @@ local function collect_power_area(surface, box, flat, unplugged, warn, seen)
     M.counts.searches = M.counts.searches + 1
     local more = surface.find_entities_filtered({ area = box, type = extra })
     rn = rn + #more
+    more = teams.only(more)
     local ammo = defines.inventory.turret_ammo
     for _, e in pairs(more) do
       local unit = e.unit_number
@@ -445,7 +477,11 @@ local function make_job(surface, f, dr, fl_r)
     end
   end
   if dr > 0 then
-    steps[#steps + 1] = { "ht", 1, 1 }
+    -- (Four calls a heat pipe: at the default 24 tiles one piece, at 64 a plant's thousands in four.)
+    local ht_strips = dr > 48 and 4 or dr > 32 and 2 or 1
+    for k = 1, ht_strips do
+      steps[#steps + 1] = { "ht", k, ht_strips }
+    end
   end
   local pw_strips = f.r > 32 and 4 or 2
   for k = 1, pw_strips do
@@ -486,9 +522,9 @@ local function run_job_step(surface, s, job)
   elseif kind == "ht" then
     local fm = fp_cache_for(s, surface, job.fx, job.fy, job.fl_r)
     rn = collect_heat_area(surface, strip_area(job.fx, job.fy, job.dr, strip, strips), job.ht, job.seen_ht,
-      fm and fm.ht, 1)
+      fm and fm.ht, strips * 10 + strip)
     if strip == strips then
-      send_parts("ht", job.ht, 2)
+      send_parts("ht", job.ht, 2, #job.ht > 0 and heat_extra() or nil)
     end
   elseif kind == "pw" then
     rn = collect_power_area(surface, strip_area(job.fx, job.fy, job.r, strip, strips),
@@ -522,7 +558,7 @@ function M.tick()
     if r > 0 then
       local ht = {}
       read_n = read_n + collect_heat_area(surface, area(s.focus, r), ht, nil, fm and fm.ht, 0)
-      send_parts("ht", ht, 2)
+      send_parts("ht", ht, 2, #ht > 0 and heat_extra() or nil)
     end
     local flat, unplugged, warn = {}, {}, { no_fuel = {}, no_ammo = {}, depleted = {} }
     read_n = read_n + collect_power_area(surface, area(s.focus, s.focus.r), flat, unplugged, warn, nil)

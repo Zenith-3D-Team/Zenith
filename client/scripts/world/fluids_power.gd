@@ -18,16 +18,17 @@ const InterfaceState := preload("res://scripts/ui/interface_state.gd")
 const AddonUi := preload("res://scripts/addons/addon_ui.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
-const GroundHeight := preload("res://scripts/world/ground_height.gd")
 ## The red no-power alert, depth tested like alert_icons.gd's (no flicker, hidden behind buildings).
 const IconShader := preload("res://shaders/billboard_icon_cut.gdshader")
 const PipeFluidShader := preload("res://shaders/pipe_fluid.gdshader")
+const TankWindowShader := preload("res://shaders/tank_window.gdshader")
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
 static var _shared_native: Variant = null
 
-## Off unless --tank-window=on: the level window on storage tanks (the owner asked for it gone).
+## Off unless --tank-window=on: the level window on storage tanks (off until the owner has seen it).
 static var tank_windows := Switches.has("--tank-window=on")
 ## On unless --pipe-fluids=off: fluid shown inside windowed straight pipes.
 static var pipe_fluids := Switches.on("--pipe-fluids")
@@ -52,6 +53,8 @@ const FLUID_SEGMENT_TYPES := ["pipe", "pipe-to-ground", "storage-tank", "infinit
 	"fusion-reactor", "fusion-generator", "thruster", "valve"]
 const CURSOR_FONT_SIZE := 17
 const CURSOR_ICON_SIZE := 24
+## Above Hud's default layer (1, which hosts Alt-mode icons), below add-on overlays (14), windows (15) and menus (20).
+const TOOLTIP_LAYER := 5
 
 const NO_POWER := 0
 ## Low power: no icon (Factorio draws none), but the entity info's status and dimmer lamps.
@@ -62,10 +65,45 @@ const NOT_CONNECTED := 2
 const ICON_SIZE := 1.0
 ## Factorio's no-power icon blinks: seconds per blink.
 const BLINK := 1.0
-## A storage tank's window: width and height in tiles, and how far up its middle is, as a
-## share of the tank's height.
-const WINDOW_SIZE := Vector2(0.42, 1.1)
-const WINDOW_MIDDLE := 0.5
+## Storage tanks' windows (tank_window.gdshader), on the south side for both directions, as in both of Factorio's
+## pictures. [the wall's distance south of the tank's middle, its radius, the window's middle height, half its
+## glass's width and height (tiles), the frame's shade], by the pack whose model is drawn. Sizes from Factorio's
+## picture: the glass 0.56 of the wall's height, half as wide as high, its middle just over the wall's. The
+## Placeholders model has a blank window of its own there, which the frame covers.
+const TANK_SHAPES := {
+	ModelPacks.FUE5_ID: {"storage-tank": [1.247, 1.247, 0.56, 0.155, 0.31, 1.0]},
+	ModelPacks.LAST_ID: {"storage-tank": [1.39, 1.39, 0.62, 0.155, 0.31, 0.6]},
+}
+## Models not in TANK_SHAPES: the wall is measured (fp_measure_tank_wall) and the frame has this shade. Tanks
+## narrower than TANK_MIN_WIDTH (ducts and the like, which mods make of this type) get no window.
+const TANK_SHADE := 0.85
+const TANK_MIN_WIDTH := 2.5
+## The frame: its width, how far it stands out of the wall and how far it reaches into it, in tiles.
+const TANK_FRAME := Vector3(0.1, 0.045, 0.1)
+## Seconds a level takes to its next reading (`fl` comes once a second).
+const TANK_GLIDE := 1.1
+## Seconds after the last reading that moved a level until the windows are packed once more, at rest: the shader's
+## clock starts again every hour and would show the last glide again.
+const TANK_SETTLE := 2.0
+## `fl` lists only boxes with fluid, and not how far round the focus was read (_judge_empty_tanks finds which tanks it
+## says are empty). TANK_READ: a little less than Factorio's default radius (f3d-detail-radius 24 tiles; Alt-mode
+## reads further, so a tank beyond this may be missing because Alt-mode went off).
+const TANK_READ := 22.0
+## The listed boxes looked at for that, at most.
+const TANK_READ_SAMPLES := 400
+## Fluids Factorio draws as a gas in a tank's window, a cloud without a level (their gas_temperature is below their
+## default one).
+const GAS_FLUIDS := {"steam": true, "fluorine": true}
+
+
+## What the tank windows are packed from (fp_pack_tank_windows), one entry a tank.
+class TankList:
+	var units := PackedInt64Array()
+	var pos := PackedVector2Array()
+	var shapes := PackedFloat32Array()
+	var fills := PackedFloat32Array()
+	var cols := PackedColorArray()
+
 
 var world: WorldMirror
 ## The player input, for the hovered entity (`hovered`).
@@ -81,14 +119,21 @@ var heat := {}
 
 var _incoming := {"fl": {}, "pw": {}, "ht": {}}
 var _frame := {"fl": -1, "pw": -1, "ht": -1}
+var _parts := {"fl": {}, "pw": {}, "ht": {}}  # the parts of the update that came
+var _fl_parts := 0  # parts of this `fl` that came: with one lost, what it leaves out says nothing
 var _icons: MultiMeshInstance3D  # the no-power icons
 ## Where the no-power icons are drawn (tests).
 var icon_spots: Array[Transform3D] = []
 ## [Transform3D, linear Color, fill] for each drawn pipe fluid column (tests, since headless Dummy drops MultiMesh data).
 var pipe_fluid_spots: Array = []
-## [transforms, colours] of the tank windows last drawn (tests: headless Dummy drops MultiMesh data).
-var window_spots: Array = [[], []]
-var _windows: MultiMeshInstance3D
+## The tank windows last drawn, 20 floats each: transform, colour, custom data (tests: headless Dummy drops MultiMesh data).
+var tank_buffer := PackedFloat32Array()
+var _windows: MultiMeshInstance3D  # null with the tank windows off, or a native library without them
+var _tank_shapes := {}  # [Mesh, dir] -> PackedFloat32Array, empty for no window
+var _tank_at := {}  # (windows_index) storage tank's unit -> where it stands
+var _tank_empty := {}  # tanks not in `fl` though it was read there: unit -> true
+var _fl_focus := Vector2.ZERO  # the focus when the last complete `fl` came
+var _tank_settle := 0.0  # seconds until the levels are packed at rest (TANK_SETTLE), 0 for none on its way
 var _pipe_fluids: MultiMeshInstance3D
 var _pipe_cavities := {}  # [Mesh, horizontal] -> {"cy", "r", "half_len"}
 var _wired_world: WorldMirror
@@ -144,19 +189,20 @@ func _ready() -> void:
 	_icons.add_to_group(InterfaceState.GROUP)  # gone while the interface is hidden (interface_state.gd)
 	InterfaceState.follow(_icons)
 
-	var window := BoxMesh.new()
-	window.size = Vector3.ONE
-	var glass := StandardMaterial3D.new()
-	glass.vertex_color_use_as_albedo = true
-	glass.roughness = 0.25
-	glass.metallic = 0.2
-	_windows = _multimesh(window, glass, true)
+	var nat: Variant = _ensure_shared_native()
+	if tank_windows and nat != null and nat.has_method(&"fp_build_tank_window_mesh"):
+		var window := ShaderMaterial.new()
+		window.shader = TankWindowShader
+		window.set_shader_parameter("frame", TANK_FRAME.x)
+		window.set_shader_parameter("glide", TANK_GLIDE)
+		_windows = _multimesh(_tank_window_mesh(), window, true, true)
 
 	var pipe_mat := ShaderMaterial.new()
 	pipe_mat.shader = Looks.shader_for(PipeFluidShader)
 	_pipe_fluids = _multimesh(_pipe_fluid_mesh(), pipe_mat, true, true)
 
 	_tooltip_layer = CanvasLayer.new()
+	_tooltip_layer.layer = TOOLTIP_LAYER
 	add_child(_tooltip_layer)
 	_label.add_theme_color_override("font_color", Color(1.0, 0.9, 0.7))
 	_label.add_theme_color_override("font_outline_color", Color.BLACK)
@@ -191,6 +237,10 @@ func reset() -> void:
 	unpowered.clear()
 	heat.clear()
 	_pipe_cavities.clear()
+	_tank_shapes.clear()
+	_tank_settle = 0.0
+	_tank_empty.clear()
+	_native = null  # with the levels it keeps of this world's tanks
 	pipe_fluid_spots.clear()
 	_icon_chunks.clear()
 	_window_chunks.clear()
@@ -198,6 +248,7 @@ func reset() -> void:
 	window_rebuilds = 0
 	fl_skips = 0
 	_win_units.clear()
+	_tank_at.clear()
 	_kind_of.clear()
 	_pipe_xforms.clear()
 	_indexed_world = null  # read again from the world's chunks on the next frame
@@ -227,7 +278,7 @@ func _on_entities_changed(chunk: Vector2i) -> void:
 	if windows_index and _indexed_world == world:
 		_pipe_xforms.erase(chunk)
 		var units := _index_chunk(chunk)
-		if _windows_dirty or _window_chunks.has(chunk):
+		if _windows_dirty or _window_chunks.has(chunk) or (_windows != null and not units.is_empty()):  # (a new tank is empty)
 			_windows_dirty = true
 			return
 		for unit in units:
@@ -256,11 +307,15 @@ func _windowable(rec: WorldMirror.Rec) -> bool:
 ## (windows_index) A chunk's windowable units read again (one pass over its records); returns them.
 func _index_chunk(chunk: Vector2i) -> Dictionary:
 	var units := {}
+	for unit in _win_units.get(chunk, {}):
+		_tank_at.erase(unit)
 	var cv = world.chunks.get(chunk)
 	if cv != null:
 		for rec in cv.entities.values():
 			if _windowable(rec):
 				units[rec.unit] = true
+				if int(_kind_of[rec.proto_id]) == 1:
+					_tank_at[rec.unit] = rec.pos
 	if units.is_empty():
 		_win_units.erase(chunk)
 	else:
@@ -271,6 +326,7 @@ func _index_chunk(chunk: Vector2i) -> Dictionary:
 ## (windows_index) Every chunk read (a new world, or after reset()).
 func _index_all() -> void:
 	_win_units.clear()
+	_tank_at.clear()
 	_pipe_xforms.clear()
 	_indexed_world = world
 	for c in world.chunks:
@@ -288,6 +344,48 @@ func _fl_changes_windows(before: Dictionary, after: Dictionary) -> bool:
 	return bool(nat.fp_fl_windows_changed(units, before, after))
 
 
+## Which tanks a complete `fl` says are empty, into _tank_empty; whether one is newly so. `fl` leaves empty ones out
+## as it does those outside the square it read, whose size isn't told. Certain: a tank among the boxes listed (inside
+## their bounds, less what a building may stick out of the square). Or one listed the last time, near enough and no
+## further from the focus now. Any other keeps what was last read of it.
+func _judge_empty_tanks(before: Dictionary, after: Dictionary) -> bool:
+	var focus := world.focus()
+	var was_focus := _fl_focus
+	_fl_focus = focus
+	var missing: Array = []
+	for unit in _tank_at:
+		if after.has(unit):
+			_tank_empty.erase(unit)
+		elif not _tank_empty.has(unit):
+			missing.append(unit)
+	for unit in _tank_empty.keys():
+		if not _tank_at.has(unit):
+			_tank_empty.erase(unit)
+	if missing.is_empty():
+		return false
+	var low := Vector2.INF
+	var high := -Vector2.INF
+	var listed: Array = after.keys()
+	for i in range(0, listed.size(), 1 + listed.size() / TANK_READ_SAMPLES):
+		var rec: WorldMirror.Rec = world.entities.get(listed[i])
+		if rec != null:
+			low = low.min(rec.pos)
+			high = high.max(rec.pos)
+	var read := Rect2()
+	if high.x - low.x > 5.0 and high.y - low.y > 5.0:
+		read = Rect2(low, high - low).grow(-2.5)
+	var found := false
+	for unit in missing:
+		var pos: Vector2 = _tank_at[unit]
+		var off := (pos - focus).abs()
+		var was := (pos - was_focus).abs()
+		var far := maxf(off.x, off.y)
+		if read.has_point(pos) or (before.has(unit) and far <= TANK_READ and far <= maxf(was.x, was.y)):
+			_tank_empty[unit] = true
+			found = true
+	return found
+
+
 ## True when the machine has no power or isn't connected (low power counts as powered, dimly).
 func has_no_power(unit: int) -> bool:
 	var state := int(unpowered.get(unit, -1))
@@ -298,8 +396,17 @@ func power_state(unit: int) -> int:
 	return int(unpowered.get(unit, -1))
 
 
+## `ht`'s hr (in its first part): [prototype id, minimum glow, maximum temperature, ...], for anim.gd's glow by degree.
+func _heat_ranges(list: Variant) -> void:
+	if not (list is Array) or world == null or world.animator == null:
+		return
+	for i in range(0, (list as Array).size() - 2, 3):
+		world.animator.set_heat_range(int(list[i]), Vector2(float(list[i + 1]), float(list[i + 2])))
+
+
 ## One part of `fl` ([unit, box, fluid id, amount, capacity, temperature, ...]), `pw`
-## ([unit, 0|1|2, ...]) or `ht` ([unit, temperature, ...]); a complete update replaces the last.
+## ([unit, 0|1|2, ...]) or `ht` ([unit, temperature, ...]); a complete update replaces the last, one that lost a
+## part on the way only changes what came.
 func handle(msg: Dictionary) -> void:
 	var t := str(msg.get("t", ""))
 	if not _frame.has(t):
@@ -308,6 +415,12 @@ func handle(msg: Dictionary) -> void:
 	if k != int(_frame[t]):
 		_frame[t] = k
 		_incoming[t] = {}
+		_parts[t] = {}
+	(_parts[t] as Dictionary)[int(msg.get("part", 1))] = true
+	if t == "ht":
+		_heat_ranges(msg.get("hr"))
+	if t == "fl":
+		_fl_parts = (_parts[t] as Dictionary).size()
 	var into: Dictionary = _incoming[t]
 	var list = msg.get("l")
 	if list is Array:
@@ -327,20 +440,28 @@ func handle(msg: Dictionary) -> void:
 				i += 2
 	if int(msg.get("part", 1)) < int(msg.get("parts", 1)):
 		return
+	var whole: bool = (_parts[t] as Dictionary).size() >= int(msg.get("parts", 1))
+	_parts[t] = {}
 	if t == "fl":
+		if not whole:
+			into = fluids.merged(into, true)
 		var before := fluids
 		fluids = into
-		if not windows_index or world == null or _indexed_world != world or _windows_dirty \
+		var emptied := _windows != null and windows_index and world != null \
+				and _fl_parts >= int(msg.get("parts", 1)) and _judge_empty_tanks(before, into)
+		if emptied or not windows_index or world == null or _indexed_world != world or _windows_dirty \
 				or _fl_changes_windows(before, into):
 			_windows_dirty = true
 		else:
 			fl_skips += 1
 	elif t == "ht":
-		heat = into
+		heat = into if whole else heat.merged(into, true)
 		if world != null and world.animator != null:
-			world.animator.heat_changed(heat)
+			world.animator.heat_changed(into)
 	else:
-		unpowered = into
+		unpowered = into if whole else unpowered.merged(into, true)
+		if world != null and world.animator != null:
+			world.animator.power_changed(unpowered)
 		_icons_dirty = true
 	_incoming[t] = {}
 
@@ -361,6 +482,7 @@ func _process(delta: float) -> void:
 	if _model_generation != ModelLibrary.generation:
 		_model_generation = ModelLibrary.generation  # tops of models that were still being made
 		_pipe_cavities.clear()
+		_tank_shapes.clear()
 		_pipe_xforms.clear()
 		_icons_dirty = true
 		_windows_dirty = true
@@ -371,6 +493,10 @@ func _process(delta: float) -> void:
 	if _icons_dirty:
 		_icons_dirty = false
 		_update_icons()
+	if _tank_settle > 0.0:
+		_tank_settle -= delta
+		if _tank_settle <= 0.0:
+			_windows_dirty = true
 	if _windows_dirty:
 		_windows_dirty = false
 		_update_windows()
@@ -411,21 +537,12 @@ func pipe_fluid_count() -> int:
 	return _pipe_fluids.multimesh.instance_count if _pipe_fluids != null else 0
 
 
-## Storage tanks show how full they are through a window on their south face (the side the
-## camera looks at), the fluid's colour rising behind dark glass; windowed straight pipes show a
-## flowing column inside their glass window.
+## Storage tanks show how full they are through the window in their south side (with --tank-window=on), windowed
+## straight pipes a flowing column behind their glass.
 func _update_windows() -> void:
 	window_rebuilds += 1
 	_window_chunks.clear()
-	var xforms: Array[Transform3D] = []
-	var colors: Array[Color] = []
-	var tank_pos := PackedVector2Array()
-	var tank_tops := PackedFloat32Array()
-	var tank_faces := PackedFloat32Array()
-	var tank_ghs := PackedFloat32Array()
-	var tank_amounts := PackedFloat32Array()
-	var tank_caps := PackedFloat32Array()
-	var tank_cols := PackedColorArray()
+	var tanks := TankList.new()
 	var pipe_xforms: Array[Transform3D] = []
 	var pipe_colors: Array[Color] = []
 	var pipe_custom: Array[Color] = []
@@ -437,16 +554,16 @@ func _update_windows() -> void:
 				_pipe_xforms[c] = kept
 			for unit in _win_units[c]:
 				var boxes: Variant = fluids.get(unit)
-				if boxes == null:
-					continue
 				var rec: WorldMirror.Rec = world.entities.get(unit)
 				if rec == null or rec.chunk != c:
 					continue
-				var box: Dictionary = (boxes as Array)[0]
 				if int(_kind_of.get(rec.proto_id, 0)) != 2:
-					_window_of(rec, box, want_pipes, tank_pos, tank_tops, tank_faces, tank_ghs,
-						tank_amounts, tank_caps, tank_cols, pipe_xforms, pipe_colors, pipe_custom)
+					if _windows != null:
+						_tank_window(rec, boxes, tanks, kept)
 					continue
+				if boxes == null:
+					continue
+				var box: Dictionary = (boxes as Array)[0]
 				if not want_pipes:
 					continue
 				# A pipe: where its column stands is kept until its chunk changes or the models do.
@@ -463,47 +580,104 @@ func _update_windows() -> void:
 			var rec: WorldMirror.Rec = world.entities.get(unit)
 			if rec == null:
 				continue
-			_window_of(rec, (fluids[unit] as Array)[0], want_pipes, tank_pos, tank_tops, tank_faces, tank_ghs,
-				tank_amounts, tank_caps, tank_cols, pipe_xforms, pipe_colors, pipe_custom)
-	if not tank_pos.is_empty():
-		var nat: Variant = _ensure_native()
-		var packed: Array = nat.fp_pack_tank_windows(tank_pos, tank_tops, tank_faces, tank_ghs,
-			tank_amounts, tank_caps, tank_cols, WINDOW_SIZE.x, WINDOW_SIZE.y, WINDOW_MIDDLE)
-		var px: Array = packed[0] as Array
-		var pc: PackedColorArray = packed[1] as PackedColorArray
-		xforms.assign(px)
-		for i in pc.size():
-			colors.append(pc[i])
-	_draw_windows(xforms, colors, pipe_xforms, pipe_colors, pipe_custom)
+			_window_of(rec, fluids[unit], want_pipes, tanks, pipe_xforms, pipe_colors, pipe_custom)
+	if _windows != null:
+		_draw_tanks(tanks)
+	_draw_pipes(pipe_xforms, pipe_colors, pipe_custom)
 
 
-## One fluid box's window (`box` the unit's first): a tank's level, or a windowed straight pipe's column,
-## into the arrays _draw_windows draws.
-func _window_of(rec: WorldMirror.Rec, box: Dictionary, want_pipes: bool, tank_pos: PackedVector2Array,
-		tank_tops: PackedFloat32Array, tank_faces: PackedFloat32Array, tank_ghs: PackedFloat32Array,
-		tank_amounts: PackedFloat32Array, tank_caps: PackedFloat32Array, tank_cols: PackedColorArray,
+## (--fluid-windows-index=off) One unit's window (`boxes` its fluid boxes): a tank's, into `tanks`, or a windowed
+## straight pipe's column, into the arrays _draw_pipes draws.
+func _window_of(rec: WorldMirror.Rec, boxes: Array, want_pipes: bool, tanks: TankList,
 		pipe_xforms: Array[Transform3D], pipe_colors: Array[Color], pipe_custom: Array[Color]) -> void:
 	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id)
 	if proto == null:
 		return
 	if proto.type == "storage-tank":
-		if not tank_windows:
-			return
-		_window_chunks[rec.chunk] = true
-		var top := entity_top(rec)
-		var face := _south_face(rec, proto)
-		tank_pos.append(rec.pos)
-		tank_tops.append(top)
-		tank_faces.append(face)
-		tank_ghs.append(GroundHeight.at(rec.pos.x, face))
-		tank_amounts.append(float(box["amount"]))
-		tank_caps.append(float(box["capacity"]))
-		tank_cols.append(world.protos.fluid_colors.get(str(box["fluid"]), Color(0.3, 0.5, 0.8)) as Color)
+		if _windows != null:
+			_tank_window(rec, boxes, tanks, {})
 	elif want_pipes and proto.type == "pipe" and rec.extra.has("pw"):
 		_window_chunks[rec.chunk] = true
 		var at: Variant = _pipe_xform(rec, proto)
 		if at != null:
-			_pipe_column(at, box, pipe_xforms, pipe_colors, pipe_custom)
+			_pipe_column(at, boxes[0], pipe_xforms, pipe_colors, pipe_custom)
+
+
+## A tank's window into `tanks`, if its model takes one. `boxes`: its fluid boxes, null when `fl` lists none; `kept`:
+## its chunk's _pipe_xforms, where its shape stays once its model is there.
+func _tank_window(rec: WorldMirror.Rec, boxes: Variant, tanks: TankList, kept: Dictionary) -> void:
+	_window_chunks[rec.chunk] = true
+	var at: Variant = kept.get(rec.unit)
+	if at == null or (at as Array)[0] != rec or int((at as Array)[1]) != rec.dir:
+		var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id)
+		var mesh := world.ready_mesh(proto, rec, rec.dir)
+		at = [rec, rec.dir, _tank_shape(rec, proto, mesh)]
+		if mesh != null:
+			kept[rec.unit] = at
+	var shape: PackedFloat32Array = (at as Array)[2]
+	if shape.is_empty():
+		return
+	var fill := -1.0  # not known now: the level last read stays
+	var color := Color.BLACK
+	if boxes != null:
+		var box: Dictionary = (boxes as Array)[0]
+		var fluid := str(box["fluid"])
+		fill = clampf(float(box["amount"]) / maxf(float(box["capacity"]), 1.0), 0.0, 1.0)
+		var base: Color = world.protos.fluid_colors.get(fluid, Color(0.3, 0.5, 0.8))
+		color = base.srgb_to_linear()
+		color.a = 1.0 if GAS_FLUIDS.has(fluid) else 0.0
+	elif _tank_empty.has(rec.unit):
+		fill = 0.0
+	tanks.units.append(rec.unit)
+	tanks.pos.append(rec.pos)
+	tanks.shapes.append_array(shape)
+	tanks.fills.append(fill)
+	tanks.cols.append(color)
+
+
+## Where a tank's window sits on its model (TANK_SHAPES, or measured), kept per model and direction; empty: none.
+func _tank_shape(rec: WorldMirror.Rec, proto: ProtoDB.EntityProto, mesh: Mesh) -> PackedFloat32Array:
+	var key := [mesh, rec.dir]
+	if mesh != null and _tank_shapes.has(key):
+		return _tank_shapes[key]
+	var out := PackedFloat32Array()
+	var rect := WorldMirror.selection_rect(proto, rec.pos, rec.dir)
+	if minf(rect.size.x, rect.size.y) >= TANK_MIN_WIDTH:
+		var pack := str(ModelLibrary.drawing_pack(proto.name, proto.type, rec.extra, rec.dir).get("id", ""))
+		if mesh == null:
+			if pack != ModelPacks.FACTORIO_ID:  # (Factorio's own picture has its window)
+				# A plain box stands in for the model: on its flat side.
+				out = PackedFloat32Array([rect.size.y * 0.5 * Visuals.SHRINK, 50.0, 0.56, 0.155, 0.31, TANK_SHADE])
+		else:
+			var known: Array = (TANK_SHAPES.get(pack, {}) as Dictionary).get(proto.name, [])
+			if not known.is_empty():
+				out = PackedFloat32Array(known)
+			elif mesh.has_meta(ModelLods.ARRAYS_META):  # (never read back from the renderer)
+				var turn := ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3.ZERO).basis
+				var nat: Variant = _ensure_native()
+				out = nat.fp_measure_tank_wall(mesh.get_meta(ModelLods.ARRAYS_META), turn)
+				if not out.is_empty():
+					out.append(TANK_SHADE)
+	if mesh != null:
+		_tank_shapes[key] = out
+	return out
+
+
+## The tank windows packed and handed to their MultiMesh; the shader moves the levels from there (no script a frame).
+func _draw_tanks(tanks: TankList) -> void:
+	var clock := Vector2(-1.0, -1.0)
+	if world.animator != null:
+		clock = world.animator.clock()
+	var nat: Variant = _ensure_native()
+	var packed: Array = nat.fp_pack_tank_windows(tanks.units, tanks.pos, tanks.shapes, tanks.fills, tanks.cols,
+		clock, TANK_GLIDE)
+	tank_buffer = packed[0]
+	_tank_settle = TANK_SETTLE if bool(packed[1]) else 0.0
+	var mm := _windows.multimesh
+	if mm.instance_count != tanks.units.size():
+		mm.instance_count = tanks.units.size()
+	if not tanks.units.is_empty():
+		mm.buffer = tank_buffer
 
 
 ## A windowed straight pipe's fluid column where it stands (its glass's cavity), or null: not straight, its
@@ -539,15 +713,8 @@ func _pipe_column(at: Transform3D, box: Dictionary, pipe_xforms: Array[Transform
 	pipe_custom.append(Color(fill, 0.0, 0.0, 0.0))
 
 
-## The windows and pipe columns drawn (_update_windows).
-func _draw_windows(xforms: Array[Transform3D], colors: Array[Color], pipe_xforms: Array[Transform3D],
-		pipe_colors: Array[Color], pipe_custom: Array[Color]) -> void:
-	window_spots = [xforms, colors]
-	var mm := _windows.multimesh
-	mm.instance_count = xforms.size()
-	for i in xforms.size():
-		mm.set_instance_transform(i, xforms[i])
-		mm.set_instance_color(i, colors[i])
+## The pipe columns drawn (_update_windows).
+func _draw_pipes(pipe_xforms: Array[Transform3D], pipe_colors: Array[Color], pipe_custom: Array[Color]) -> void:
 	if _pipe_fluids != null:
 		pipe_fluid_spots.clear()
 		var pmm := _pipe_fluids.multimesh
@@ -571,6 +738,24 @@ static func _pipe_fluid_mesh() -> ArrayMesh:
 	arrays[Mesh.ARRAY_INDEX] = parts[2]
 	var out := ArrayMesh.new()
 	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return out
+
+
+## A tank window's frame and glass, bent round the tank by its shader. The bounds are given: the vertices are
+## shares of each window's own size.
+static func _tank_window_mesh() -> ArrayMesh:
+	var nat: Variant = _ensure_shared_native()
+	var parts: Array = nat.fp_build_tank_window_mesh(TANK_FRAME.x, TANK_FRAME.y, TANK_FRAME.z)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = parts[0]
+	arrays[Mesh.ARRAY_NORMAL] = parts[1]
+	arrays[Mesh.ARRAY_TEX_UV] = parts[2]
+	arrays[Mesh.ARRAY_TEX_UV2] = parts[3]
+	arrays[Mesh.ARRAY_INDEX] = parts[4]
+	var out := ArrayMesh.new()
+	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	out.custom_aabb = AABB(Vector3(-2.0, -2.0, 0.0), Vector3(4.0, 4.0, 1.2))
 	return out
 
 
@@ -607,19 +792,12 @@ func _pipe_cavity(mesh: Mesh, horizontal: bool) -> Dictionary:
 	return out
 
 
-func _south_face(rec: WorldMirror.Rec, proto: ProtoDB.EntityProto) -> float:
-	var mesh := world.ready_mesh(proto, rec)
-	if mesh != null:
-		return rec.pos.y + mesh.get_aabb().end.z + 0.02
-	var rect := WorldMirror.selection_rect(proto, rec.pos, rec.dir)
-	return rect.end.y - rect.size.y * (1.0 - Visuals.SHRINK) * 0.5 + 0.02
-
-
 func _ensure_tooltip_ui() -> void:
 	if _tooltip_panel != null:
 		return
 	if _tooltip_layer == null:
 		_tooltip_layer = CanvasLayer.new()
+		_tooltip_layer.layer = TOOLTIP_LAYER
 		add_child(_tooltip_layer)
 	_tooltip_panel = PanelContainer.new()
 	_tooltip_panel.name = "FluidCursorTooltip"
@@ -929,6 +1107,31 @@ static func entity_top_in(w: WorldMirror, rec: WorldMirror.Rec) -> float:
 	return top
 
 
+## Reads, crops and mipmaps a texture from Factorio's data folder on any thread (no ImageTexture created).
+static func load_core_image_uncached(full_path: String) -> Image:
+	if full_path == "" or not FileAccess.file_exists(full_path):
+		return null
+	var image := Image.load_from_file(full_path)
+	if image == null:
+		return null
+	image.convert(Image.FORMAT_RGBA8)
+	var h := image.get_height()
+	if image.get_width() > h * 3 / 2:
+		image = image.get_region(Rect2i(0, 0, h, h))
+	image.fix_alpha_edges()  # as GuiAssets: no dark rim in the smaller mipmaps
+	image.generate_mipmaps()
+	return image
+
+
+## Stores an image loaded on a worker into the shared core texture cache (main thread).
+static func store_core_texture(path: String, image: Image) -> Texture2D:
+	if _core_textures.has(path) and _core_textures[path] != null:
+		return _core_textures[path]
+	var tex: Texture2D = ImageTexture.create_from_image(image) if image != null else null
+	_core_textures[path] = tex
+	return tex
+
+
 ## A texture from Factorio's own data folder (`core/graphics/...`), read at runtime from the
 ## player's install like item icons; null without one. Icons that carry their smaller mipmaps
 ## to the right (a 120x64 image) are cut to the square on the left.
@@ -937,15 +1140,9 @@ static func core_texture(path: String) -> Texture2D:
 		return _core_textures[path]
 	var texture: Texture2D = null
 	var dir := ItemIcons.factorio_data_dir()
-	if dir != "" and FileAccess.file_exists(dir.path_join(path)):
-		var image := Image.load_from_file(dir.path_join(path))
+	if dir != "":
+		var image := load_core_image_uncached(dir.path_join(path))
 		if image != null:
-			image.convert(Image.FORMAT_RGBA8)
-			var h := image.get_height()
-			if image.get_width() > h * 3 / 2:
-				image = image.get_region(Rect2i(0, 0, h, h))
-			image.fix_alpha_edges()  # as GuiAssets: no dark rim in the smaller mipmaps
-			image.generate_mipmaps()
 			texture = ImageTexture.create_from_image(image)
 	_core_textures[path] = texture
 	return texture

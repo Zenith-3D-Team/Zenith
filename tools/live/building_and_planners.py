@@ -5,6 +5,7 @@ import base64
 import json
 import math
 import pathlib
+import random
 import shutil
 import subprocess
 import tempfile
@@ -622,6 +623,44 @@ def check_planner_modes(c, hello, x, y, fx, ghost):
     live_lib.destroy_units([chest])
 
 
+def check_big_book(c, hello):
+    """A book of about 600 KB into the inventory: 64 KB at a time as the client does (planner_model.gd), told by
+    `bp_up` what has arrived. Then all of it in one go to the same slot, which Factorio's socket (256 KB between two
+    ticks) can't hold: the missing parts, sent again, complete it."""
+    rng = random.Random(34)
+    noise = "".join(rng.choice("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(600000))
+    pages = [{"index": k, "blueprint": {"item": "blueprint", "label": f"Page {k + 1}", "description": noise[k * 400:(k + 1) * 400],
+                                        "version": (2 << 48) | (28 << 16),
+                                        "entities": [{"entity_number": 1, "name": "stone-furnace", "position": {"x": 0, "y": 0}}]}}
+             for k in range(1500)]
+    data = bp_string({"blueprint_book": {"item": "blueprint-book", "label": "Big book", "active_index": 0,
+                                         "version": (2 << 48) | (28 << 16), "blueprints": pages}})
+    cut = [data[k:k + 8000] for k in range(0, len(data), 8000)]
+    slot = 0
+    for q, ahead in ((540, 8), (541, len(cut))):
+        upload = int(time.time() * 1000) + q
+        have, sent_to, answer, again, end, first = 0, 0, None, 0, time.time() + 60, ahead
+        while not answer and time.time() < end:
+            to = min(len(cut), have + ahead)
+            if to <= sent_to:
+                sent_to, again, ahead = have, again + 1, 8
+                to = min(len(cut), have + ahead)
+            for k in range(sent_to, to):
+                c.send({"t": "bp_set", "q": q, "i": slot, "id": upload, "a": 1, "part": k + 1, "parts": len(cut), "d": cut[k]})
+            sent_to = to
+            msgs = c.pump(1.0, every=hello, until=lambda m: m.get("t") in ("bp_up", "bp_ok") and m.get("q") == q)
+            have = max([have] + [m["w"] - 1 for m in live_lib.of_type(msgs, "bp_up") if m["id"] == upload])
+            answer = next((m for m in msgs if m.get("t") in ("bp_ok", "bp") and m.get("q") == q), None)
+        slot = answer["i"] if answer else 0
+        out = live_lib.mod_lua(f"local s = storage.f3d.puppet.get_main_inventory()[{slot or 1}] rcon.print(s.valid_for_read and s.is_blueprint_book "
+                               "and (s.label .. ' ' .. #s.get_inventory(defines.inventory.item_main)) or 'none')")
+        live_lib.report(answer and answer["t"] == "bp_ok" and out.startswith("Big book") and int(out.split()[-1]) >= 1500,
+               f"bp_set in {len(cut)} parts, {first} at once: a book of {len(data) // 1000} KB arrives (import_stack)", f"{out}, sent again {again} times: {answer}")
+        if not slot:
+            return
+    live_lib.mod_lua(f"storage.f3d.puppet.get_main_inventory()[{slot}].clear()")
+
+
 def check_planners(c, hello):
     """Blueprints and planners (planners.lua, history.lua): qualities, exchange strings in and out of
     the inventory and the cursor's library stack, the game's and the player's libraries, placing a
@@ -961,7 +1000,7 @@ def check_build_tools(c, hello):
     live_lib.report(out == "true", "pipe drag: pipe-to-ground pair facing back (entrance) and forward (exit) joins the pipes either side "
            "into one fluid segment", out)
     # Poles along a line at the small pole's wire reach (7.5): 7 tiles apart, wired.
-    ly = by - 9
+    ly = by - 7  # (the outer two within 10 tiles, wherever on its own tile the character stands)
     for k in (0, 7, 14):
         c.send({"t": "build", "item": "small-electric-pole", "x": fx(bx - 7 + k + 0.5), "y": fx(ly + 0.5), "d": 0})
     c.pump(1.5, every=hello)
@@ -1136,14 +1175,19 @@ rcon.print(table.concat(o, ",") .. " joined " .. n)
     live_lib.mod_lua("storage.f3d.puppet.force.rail_planner_allow_elevated_rails = true "
             "storage.f3d.puppet.insert({ name = 'rail', count = 40 })")
     ex, ey = rx - 12, ry  # clear of the character: a ramp is 4 tiles wide and 16 long
-    live_lib.mod_lua(f"storage.f3d.puppet.teleport({{ {ex + 2.6}, {ey - 11} }})")  # all of it within reach, beside the ramp
+    beside = lambda north: live_lib.mod_lua(f"storage.f3d.puppet.teleport({{ {ex + 2.6}, {ey - north} }})")  # (beside the ramp)
     ground_rail = ["straight-rail", fx(ex), fx(ey), 0]
     ramp = ["rail-ramp", fx(ex), fx(ey - 9), 0]  # the ramp's ground end is 8 south of its centre
     elev, eend, _ = rail_path((ex, ey - 17), 0, [0, 0, 0])  # elevated straight rails north of the ramp's top
     elev = [["elevated-" + n, fx(px), fx(py), d] for n, px, py, d in elev]
     support = ["rail-support", fx(ex), fx(ey - 22), 0]
-    c.send({"t": "rails", "item": "rail", "l": [ground_rail, support, ramp] + elev})
-    msgs = c.pump(2.0, every=hello)
+    # 24 tiles in all, more than a character reaches from one place: the ground rail first, then the rest from further north.
+    beside(9)
+    c.send({"t": "rails", "item": "rail", "l": [ground_rail]})
+    msgs = c.pump(1.0, every=hello)
+    beside(13)
+    c.send({"t": "rails", "item": "rail", "l": [support, ramp] + elev})
+    msgs += c.pump(2.0, every=hello)
     out = live_lib.mod_lua(f"local s = storage.f3d.puppet.surface rcon.print(s.count_entities_filtered({{ name = {{ 'rail-ramp', "
                   f"'elevated-straight-rail', 'rail-support' }}, area = {{ {{ {ex - 3}, {ey - 30} }}, {{ {ex + 3}, {ey} }} }} }}) .. ' ' .. "
                   f"s.count_entities_filtered({{ type = 'entity-ghost', area = {{ {{ {ex - 3}, {ey - 30} }}, {{ {ex + 3}, {ey} }} }} }}))")

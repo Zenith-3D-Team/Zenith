@@ -27,7 +27,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 from item_kit import (Icon, bevel_box, box, circle, cylinder_x, cylinder_z, extrude, find_factorio,  # noqa: E402
-                      hexcol, merge, mix, prism, ring, rock, scale, shade_by_height, write_glb)
+                      hexcol, merge, mix, prism, quads, ring, rock, scale, shade_by_height, write_glb)
 
 OUT_DIR = os.path.join(REPO, "client", "assets", "models", "packs", "placeholders", "items")  # the Placeholders pack's items
 MAX_TRIS = 220
@@ -112,7 +112,7 @@ def disc(name, r=0.12, h=0.035, n=12):
     return prism(r, h, n, ic.pick(lum=(0.1, 0.7)), cap=ic.pick(lum=(0.4, 0.9)))
 
 
-def beam(name, length=0.28, w=0.13, h=0.09, channel=False):
+def beam(name, length=0.28, w=0.13, h=0.09, channel=False, middle=False):
     """Steel plate (an I-beam) and tungsten plate (a channel), lying along x."""
     ic = icon(name)
     col = ic.pick(lum=(0.3, 0.9))
@@ -123,6 +123,11 @@ def beam(name, length=0.28, w=0.13, h=0.09, channel=False):
                      box(length, h, t, col, z=-w / 2 + t / 2),
                      box(length, h, t, col, z=w / 2 - t / 2),
                      box(length * 0.98, t * 0.4, w - 2 * t, dark, y=t))
+    if middle:  # steel: an H lying on its side, bright flanges standing, the web between them
+        lit = hexcol("#b4b8b6")
+        return merge(box(length, h, t, hexcol("#848886"), top=lit, z=-w / 2 + t / 2),
+                     box(length, h, t, hexcol("#848886"), top=lit, z=w / 2 - t / 2),
+                     box(length * 0.99, t, w - 2 * t, hexcol("#606462"), y=h * 0.34))
     return merge(box(length, t, w, col), box(length, h - 2 * t, t, dark, y=t),
                  box(length, t, w, col, y=h - t))
 
@@ -388,6 +393,197 @@ def pack(name):
                  box(0.11, 0.03, 0.04, handle, x=0.06).rot_y(-35), box(0.13, 0.015, 0.015, metal, x=-0.06).rot_y(-35))
 
 
+# --- what lies on every belt ---------------------------------------------------------------------
+# Drawn by the thousand: each stays within the triangles it had. Positive rot_y turns a long
+# item to rise to the right, as most icons lie. Colours are read off the icons by hand where a
+# median pick came out darker than the icon looks.
+
+def shaded(mesh, up, left, front, right):
+    """Recolour each facet by the way it faces, as the icons light their items from the top left."""
+    out = mesh.copy()
+    for i in range(out.tris):
+        nx, ny, nz = out.nrm[i].mean(axis=0)
+        col = up if ny > 0.6 else left if nx < -0.35 else right if nx > 0.35 else front
+        out.col[i] = col
+    return out
+
+
+def slab(light, mid, dark, rim, side=0.2, h=0.032, yaw=36.0, bevel=0.012):
+    """A square plate seen on its corner, with a worn bright edge and a diagonal sheen."""
+    m = bevel_box(side, h, side, bevel, dark, top=mid)
+    for i in range(m.tris):
+        ys = m.pos[i][:, 1]
+        if ys.min() > h - 1e-4:  # the top: two corners catch the light
+            for j in range(3):
+                x, _, z = m.pos[i][j]
+                m.col[i][j] = light if x * z > 0 else dark if x > 0 else mid
+        elif ys.max() > h - 1e-4:  # the bevel
+            m.col[i] = rim
+    return m.rot_y(yaw)
+
+
+def toothed(name, r=0.13, h=0.066, teeth=8):
+    """The gear: thick, light on top and brightest round its bore, dark down the teeth."""
+    outer = []
+    for i in range(teeth * 3):
+        a = 2 * math.pi * (i - 0.5) / (teeth * 3)
+        rr = r if (i % 3) in (1, 2) else r * 0.72
+        outer.append((rr * math.cos(a), rr * math.sin(a)))
+    inner = circle(r * 0.36, teeth * 3, start=-math.pi / (teeth * 3))
+    m = ring(outer, inner, h, hexcol("#55585a"), top=hexcol("#8c9092"))
+    for i in range(m.tris):
+        if m.pos[i][:, 1].min() > h - 1e-4:
+            for j in range(3):
+                if math.hypot(m.pos[i][j][0], m.pos[i][j][2]) < r * 0.5:
+                    m.col[i][j] = hexcol("#d2d6d8")
+    return m.rot_y(10)
+
+
+def spiral(turns=3.0, segs=26, w=0.019, h=0.022):
+    """Copper cable: one wire wound flat, its loose end sticking out."""
+    top, outer, inner = hexcol("#e8986c"), hexcol("#a8583a"), hexcol("#8a452e")
+    pts = []
+    for i in range(segs + 1):
+        t = i / segs
+        a = 2 * math.pi * turns * t
+        pts.append((0.030 + 0.088 * t, a))
+    pts.append((0.140, pts[-1][1] + 0.55))  # the loose end
+    v, faces, cols = [], [], []
+    for rr, a in pts:
+        c, sn = math.cos(a), math.sin(a)
+        v += [((rr + w / 2) * c, h, (rr + w / 2) * sn), ((rr - w / 2) * c, h, (rr - w / 2) * sn),
+              ((rr + w / 2) * c, 0.0, (rr + w / 2) * sn), ((rr - w / 2) * c, 0.0, (rr - w / 2) * sn)]
+    for i in range(len(pts) - 1):
+        a, b = i * 4, i * 4 + 4
+        faces += [[a, a + 1, b + 1, b], [a + 2, a, b, b + 2], [a + 1, a + 3, b + 3, b + 1]]
+        cols += [scale(top, 1.0 if i % 3 else 1.1), outer, inner]
+    return quads(v, faces, cols)
+
+
+def flat(y, pts, col):
+    """A flat patch facing up, its outline given as (x, z)."""
+    v = [(x, y, z) for x, z in pts]
+    m = quads(v, [list(range(len(v)))], col)
+    if m.nrm[0][0][1] < 0:
+        m = quads(v[::-1], [list(range(len(v)))], col)
+    return m
+
+
+def board(base, lit, dark):
+    """A circuit: the notched board, three stepped gold traces from square pads to rings."""
+    outline = [(-0.135, -0.108), (0.135, -0.108), (0.135, 0.108), (-0.06, 0.108),
+               (-0.06, 0.08), (-0.135, 0.08)]
+    y = 0.032
+    m = extrude(outline, y, dark, top=base)
+    for i in range(m.tris):
+        if m.pos[i][:, 1].min() > y - 1e-4:
+            for j in range(3):
+                if m.pos[i][j][2] < -0.05:
+                    m.col[i][j] = lit
+    gold, pad, shadow = hexcol("#f4c04c"), hexcol("#ffe9a8"), scale(dark, 0.8)
+    t = 0.010
+    for k, (z0, x1) in enumerate(((-0.074, 0.022), (-0.028, -0.004), (0.018, -0.030))):
+        z1, x2, end = z0 + 0.040, x1 + 0.034, 0.066
+        line = [(-0.09, z0), (x1, z0), (x2, z1), (end, z1)]
+        for (ax, az), (bx, bz) in zip(line, line[1:]):
+            m = m + flat(y + 0.002, [(ax, az + 0.012), (bx, bz + 0.012), (bx, bz + t + 0.008), (ax, az + t + 0.008)], shadow)
+            m = m + flat(y + 0.004, [(ax, az - t), (bx, bz - t), (bx, bz + t), (ax, az + t)], gold)
+        m = m + flat(y + 0.006, [(-0.118, z0 - 0.017), (-0.084, z0 - 0.017), (-0.084, z0 + 0.017), (-0.118, z0 + 0.017)], pad)
+        cx = end + 0.022
+        hexa = [(cx + 0.024 * math.cos(math.pi / 3 * j), z1 + 0.022 * math.sin(math.pi / 3 * j)) for j in range(6)]
+        m = m + flat(y + 0.006, hexa, gold)
+        m = m + flat(y + 0.008, [(cx - 0.009, z1 - 0.008), (cx + 0.009, z1 - 0.008), (cx + 0.009, z1 + 0.008),
+                                 (cx - 0.009, z1 + 0.008)], scale(dark, 0.7))
+    return m
+
+
+def nuggets(up, left, front, right, seed, stretch=1.0, rough=10):
+    """Four lumps of different sizes, apart from one another, as an ore's picture has them."""
+    spots = ((-0.062, -0.052, 0.112, 20), (0.066, -0.048, 0.098, -35), (-0.048, 0.062, 0.096, 50), (0.052, 0.050, 0.130, 5))
+    parts = []
+    for i, (x, z, s, yaw) in enumerate(spots):
+        lump_ = rock(s * stretch, s * 0.66, s / stretch, up, seed * 7 + i + 1, points=rough, round_=True)
+        parts.append(shaded(lump_, up, left, front, right).rot_y(yaw if stretch == 1.0 else 30 + yaw * 0.4).move(x, 0, z))
+    return merge(*parts)
+
+
+def tones(*codes):
+    return [hexcol(c) for c in codes]
+
+
+def speckled(mesh, amount, seed):
+    """Vary each corner's shade a little: grit on stone."""
+    import random
+    rnd = random.Random(seed)
+    out = mesh.copy()
+    for i in range(out.tris):
+        for j in range(3):
+            out.col[i][j] = [min(1.0, c * (1.0 + rnd.uniform(-amount, amount))) for c in out.col[i][j]]
+    return out
+
+
+def brick_stone():
+    m = bevel_box(0.205, 0.092, 0.128, 0.014, hexcol("#6c6e6a"), top=hexcol("#aaaca6"))
+    return speckled(shaded(m, hexcol("#b0b2ac"), hexcol("#90928e"), hexcol("#70726e"), hexcol("#54564f")), 0.07, 4).rot_y(24)
+
+
+def brick_plastic():
+    m = bevel_box(0.228, 0.062, 0.115, 0.026, hexcol("#c8c8c8"), top=hexcol("#f2f2f2"))
+    return shaded(m, hexcol("#f4f4f4"), hexcol("#dcdcdc"), hexcol("#aaaaaa"), hexcol("#8c8c8c")).rot_y(-34)
+
+
+def sulfur_crystals():
+    m = crystals("sulfur")
+    return shaded(m, hexcol("#ffee3c"), hexcol("#f2d420"), hexcol("#c4a40c"), hexcol("#8c7408"))
+
+
+def engine_block():
+    """The engine: a dark block, four brass exhaust headers over it, a yellow line, the front
+    pulley and the outlet pipe."""
+    body, lit, brass, dk = tones("#4a453c", "#6c6558", "#b09c68", "#2a2824")
+    m = bevel_box(0.19, 0.092, 0.15, 0.016, body, top=lit)
+    for i in range(4):
+        x = -0.069 + 0.046 * i
+        pipe_ = box(0.028, 0.040, 0.158, scale(brass, 0.75), top=brass, x=x, y=0.105)
+        m = m + pipe_
+    yellow = hexcol("#e8b820")
+    m = m + flat(0.0935, [(-0.094, 0.060), (0.094, 0.060), (0.094, 0.074), (-0.094, 0.074)], yellow)
+    for radius, z, col in ((0.046, 0.077, hexcol("#a8a494")), (0.018, 0.079, hexcol("#3a3830"))):
+        v = [(-0.050 + radius * math.cos(math.pi / 3 * j), 0.048 + radius * math.sin(math.pi / 3 * j), z) for j in range(6)]
+        m = m + quads(v, [list(range(6))], col)
+    return (m + box(0.07, 0.04, 0.045, hexcol("#77736a"), top=hexcol("#a8a496"), x=0.115, y=0.02, z=0.035)).rot_y(36)
+
+
+def clip(stripe):
+    """A magazine: a curved black clip, ribbed on top, a coloured line along its inner edge."""
+    black, rib, front = tones("#34343a", "#62626a", "#1c1c20")
+    centre = ((-0.118, 0.092), (-0.078, 0.008), (-0.018, -0.046), (0.056, -0.078), (0.128, -0.086))
+    h, half = 0.052, 0.040
+    edges = []
+    for i, (x, z) in enumerate(centre):
+        ax, az = centre[max(i - 1, 0)]
+        bx, bz = centre[min(i + 1, len(centre) - 1)]
+        d = math.hypot(bx - ax, bz - az)
+        nx, nz = -(bz - az) / d, (bx - ax) / d  # towards the inner (front right) edge
+        edges.append([(x + nx * k, z + nz * k) for k in (-half, -0.006, 0.008, 0.020, half)])
+    v = []
+    for row in edges:
+        v += [(x, h, z) for x, z in row] + [(row[0][0], 0.0, row[0][1]), (row[-1][0], 0.0, row[-1][1])]
+    faces, cols = [], []
+    for i in range(len(edges) - 1):
+        a, b = i * 7, i * 7 + 7
+        for k, col in enumerate((black, rib, black, stripe)):
+            faces.append([a + k, a + k + 1, b + k + 1, b + k])
+            cols.append(col)
+        faces += [[a + 4, a + 6, b + 6, b + 4], [a + 5, a, b, b + 5]]
+        cols += [front, front]
+    for i, flip in ((0, False), (len(edges) - 1, True)):
+        f = [i * 7, i * 7 + 5, i * 7 + 6, i * 7 + 4]
+        faces.append(f[::-1] if flip else f)
+        cols.append(rib)
+    return quads(v, faces, cols)
+
+
 # --- buildings in miniature --------------------------------------------------------------------
 
 def belt(name, tier_hue):
@@ -573,32 +769,137 @@ def wagon(name):
     return merge(box(0.12, 0.03, 0.27, scale(body, 0.5)), bevel_box(0.14, 0.09, 0.27, 0.015, body, y=0.03))
 
 
+# --- Gleba ----------------------------------------------------------------------------------------
+
+def soil(col, crumb, sprout=None):
+    """A clod of Gleba's made soils: landfill's block, darker underneath, crumbs of what grows in it on top. `sprout`
+    (the overgrowth ones): more of them, lumpier, with shoots of that colour."""
+    earth = mix(col, (0.16, 0.13, 0.11), 0.55)
+    m = merge(rock(0.24, 0.1, 0.22, earth, 4, points=13, round_=True), rock(0.23, 0.07, 0.21, col, 9, points=12, round_=True).move(0, 0.055, 0))
+    spots = [(-0.06, -0.04), (0.05, -0.05), (0.0, 0.05), (0.075, 0.035), (-0.075, 0.045), (0.0, -0.015)][:6 if sprout else 4]
+    for i, (x, z) in enumerate(spots):
+        size = 0.07 if sprout else 0.058
+        m = m + rock(size, size * 0.7, size, crumb if i % 2 else scale(col, 1.2), 30 + i, points=7).move(x, 0.108, z)
+    if sprout:
+        for x, z, lean in ((-0.03, 0.01, 18), (0.03, -0.02, -14), (0.02, 0.05, -24)):
+            m = m + prism(0.011, 0.075, 4, sprout, r_top=0.0, smooth=False).rot_z(lean).move(x, 0.12, z)
+    return m
+
+
+def capture_rocket(name):
+    """The rocket that carries a capture robot: a lying rocket, teal, with a bone-coloured claw of three hooked bars for
+    its nose."""
+    ic = icon(name)
+    teal = mix(ic.pick(sat=(0.0, 0.35), lum=(0.25, 0.65)), hexcol("5c8280"), 0.6)
+    bone = hexcol("d6cba8")
+    m = prism(0.042, 0.15, 8, teal) + prism(0.047, 0.02, 8, scale(teal, 0.6)).move(0, 0.125, 0)
+    m = m + prism(0.03, 0.03, 6, scale(teal, 0.5)).move(0, 0.15, 0)
+    for i in range(3):  # each bar goes out from the collar, up, and hooks back in
+        arm = merge(box(0.016, 0.055, 0.014, bone).rot_z(-34).move(0.02, 0.155, 0),
+                    box(0.016, 0.05, 0.014, bone).move(0.052, 0.198, 0),
+                    box(0.014, 0.034, 0.013, scale(bone, 1.1)).rot_z(48).move(0.05, 0.243, 0))
+        m = m + arm.rot_y(120 * i + 30)
+    for i in range(3):  # fins
+        m = m + box(0.04, 0.035, 0.008, scale(teal, 0.75)).move(0.055, 0, 0).rot_y(120 * i + 90)
+    return m.move(0, -0.13, 0).rot_z(-90).move(0, 0.06, 0)
+
+
+def farm_tower(name):
+    """The agricultural tower: a green dome on its foot, the mast beside it and the crane's arm."""
+    ic = icon(name)
+    green = ic.pick(hue=GREEN, sat=(0.25, 1.0), lum=(0.3, 0.8), region=(0.0, 0.4, 0.7, 1.0))
+    mast = ic.pick(hue=(50, 110), sat=(0.3, 1.0), region=(0.4, 0.0, 1.0, 0.4))
+    hose = ic.pick(hue=(20, 55), sat=(0.4, 1.0), region=(0.6, 0.3, 1.0, 1.0))
+    m = merge(prism(0.1, 0.04, 8, scale(mast, 0.7)), prism(0.09, 0.045, 8, green, r_top=0.075).move(0, 0.04, 0),
+              prism(0.075, 0.035, 8, scale(green, 1.15), r_top=0.03).move(0, 0.085, 0)).move(-0.035, 0, 0.03)
+    m = m + prism(0.03, 0.2, 6, mast).move(0.085, 0, -0.05) + prism(0.014, 0.17, 5, hose).move(0.115, 0, -0.02)
+    return m + box(0.2, 0.028, 0.035, scale(mast, 1.15), x=0.0, y=0.2, z=-0.05) + box(0.014, 0.07, 0.014, scale(mast, 0.8), x=-0.09, y=0.13, z=-0.05)
+
+
+def tank_machine(name, tank, w=0.26, h=0.1):
+    """A machine with a round vessel standing on its west half: `tank` (hue, width, height)."""
+    hue, r, tall = tank
+    ic = icon(name)
+    glass = ic.pick(hue=hue, sat=(0.3, 1.0), lum=(0.3, 0.9))
+    m = machine(name, w, h, w)
+    m = m + prism(r, tall * 0.75, 8, glass).move(-0.055, h, 0.0)
+    return m + prism(r, tall * 0.25, 8, scale(glass, 1.2), r_top=r * 0.45).move(-0.055, h + tall * 0.75, 0.0)
+
+
+def dome_machine(name, foot, dome, spots, spikes=None):
+    """A machine under a big dome (biolab, the captured nest): colours in, `spots` lamps round it, `spikes` a claw."""
+    m = merge(prism(0.14, 0.035, 8, foot), prism(0.125, 0.07, 9, dome, r_top=0.105).move(0, 0.035, 0),
+              prism(0.105, 0.05, 9, scale(dome, 1.12), r_top=0.045).move(0, 0.105, 0))
+    for i in range(3):
+        m = m + box(0.045, 0.045, 0.03, spots).move(0, 0.02, 0.13).rot_y(40 + 120 * i)
+        if spikes:
+            m = m + prism(0.018, 0.075, 4, spikes, r_top=0.0, smooth=False).rot_z(-55).move(0.085, 0.09, 0).rot_y(120 * i)
+    return m
+
+
+def heating_tower(name):
+    """The heating tower: a tapering violet chimney with its glowing neck, a slimmer one beside it, orange pipes."""
+    ic = icon(name)
+    body = ic.pick(hue=(240, 330), lum=(0.2, 0.8))
+    glow = ic.pick(hue=(10, 45), sat=(0.7, 1.0), val=(0.8, 1.0))
+    m = machine(name, 0.25, 0.07, 0.25)
+    m = m + prism(0.085, 0.13, 8, body, r_top=0.06).move(-0.04, 0.07, 0.01) + prism(0.055, 0.035, 8, glow, cap=scale(glow, 1.1)).move(-0.04, 0.2, 0.01)
+    m = m + prism(0.045, 0.12, 6, scale(body, 0.85), r_top=0.02).move(0.075, 0.07, 0.03)
+    return m + box(0.02, 0.09, 0.02, glow, x=-0.04, y=0.05, z=0.095) + box(0.11, 0.02, 0.02, glow, x=0.01, y=0.05, z=0.105)
+
+
+def rocket_turret(name):
+    """The rocket turret: a yellow housing with its launch tubes on a ribbed foot."""
+    ic = icon(name)
+    shell = ic.pick(hue=(30, 60), sat=(0.45, 1.0), lum=(0.4, 0.95))
+    foot = ic.pick(region=(0.0, 0.6, 1.0, 1.0), lum=(0.2, 0.75))
+    lamp = ic.pick(hue=RED, sat=(0.5, 1.0), val=(0.5, 1.0))
+    m = merge(prism(0.135, 0.05, 8, foot, r_top=0.1, smooth=False), prism(0.075, 0.03, 8, scale(foot, 0.6)).move(0, 0.05, 0),
+              bevel_box(0.16, 0.085, 0.17, 0.02, shell, top=scale(shell, 1.15), y=0.08))
+    for x in (-0.045, 0.045):
+        m = m + cylinder_z(0.028, 0.06, 6, scale(foot, 1.1), cap=lamp).move(x, 0.115, -0.1)
+    return m
+
+
+def _biolab():
+    ic = icon("biolab")
+    return dome_machine("biolab", ic.pick(sat=(0.0, 0.25), lum=(0.1, 0.5)), ic.pick(hue=(300, 30), sat=(0.05, 0.6), lum=(0.4, 0.85)),
+                        ic.pick(hue=BLUE, sat=(0.5, 1.0), val=(0.4, 1.0)))
+
+
+def _captive_nest():
+    ic = icon("captive-biter-spawner")
+    flesh = ic.pick(hue=(10, 40), sat=(0.35, 1.0), lum=(0.35, 0.9))
+    return dome_machine("captive-biter-spawner", ic.pick(sat=(0.0, 0.25), lum=(0.1, 0.6)), flesh,
+                        ic.pick(hue=GREEN, sat=(0.4, 1.0), val=(0.3, 1.0)), spikes=scale(flesh, 0.8))
+
+
 # --- the catalogue ------------------------------------------------------------------------------
 
 TIERS = {"": YELLOW, "fast-": RED, "express-": BLUE, "turbo-": GREEN}
 
 RECIPES = {
     # Nauvis raw resources and intermediates
-    "iron-ore": lambda: ore("iron-ore", 1),
-    "copper-ore": lambda: ore("copper-ore", 2),
-    "coal": lambda: ore("coal", 3),
-    "stone": lambda: ore("stone", 4),
-    "uranium-ore": lambda: ore("uranium-ore", 5),
-    "iron-plate": lambda: plate("iron-plate"),
-    "copper-plate": lambda: plate("copper-plate"),
-    "steel-plate": lambda: beam("steel-plate", channel=True).rot_y(25),
-    "iron-gear-wheel": lambda: gear("iron-gear-wheel"),
+    "iron-ore": lambda: nuggets(*tones("#a8cce0", "#7ea2bc", "#557690", "#39546c"), seed=1),
+    "copper-ore": lambda: nuggets(*tones("#f4a070", "#d0704a", "#9c4a30", "#6c3020"), seed=2),
+    "coal": lambda: nuggets(*tones("#68686c", "#46464a", "#2c2c30", "#1a1a1e"), seed=3),
+    "stone": lambda: nuggets(*tones("#dcc88c", "#b49c68", "#887448", "#5e5034"), seed=4),
+    "uranium-ore": lambda: nuggets(*tones("#a8f43c", "#6cd01c", "#409c10", "#2a6c0c"), seed=5, stretch=1.25),
+    "iron-plate": lambda: slab(*tones("#c4c8c8", "#8e9292", "#606464", "#d8dcdc")),
+    "copper-plate": lambda: slab(*tones("#ffb48c", "#cc7654", "#964c34", "#ffc8a4")),
+    "steel-plate": lambda: beam("steel-plate", w=0.128, h=0.078, middle=True).rot_y(46),
+    "iron-gear-wheel": lambda: toothed("iron-gear-wheel"),
     "iron-stick": lambda: stick("iron-stick"),
-    "copper-cable": lambda: coil("copper-cable"),
-    "electronic-circuit": lambda: circuit("electronic-circuit", GREEN),
-    "advanced-circuit": lambda: circuit("advanced-circuit", RED),
-    "processing-unit": lambda: circuit("processing-unit", BLUE),
-    "stone-brick": lambda: brick("stone-brick"),
+    "copper-cable": lambda: spiral(),
+    "electronic-circuit": lambda: board(*tones("#2ea81c", "#58d034", "#175c0c")),
+    "advanced-circuit": lambda: board(*tones("#d01810", "#f4483c", "#700804")),
+    "processing-unit": lambda: board(*tones("#1244e0", "#3c78ff", "#08207c")),
+    "stone-brick": lambda: brick_stone(),
     "wood": lambda: logs("wood"),
-    "plastic-bar": lambda: brick("plastic-bar", 0.25, 0.07, 0.13, 0.025, lum=(0.3, 0.9)),
-    "sulfur": lambda: crystals("sulfur"),
+    "plastic-bar": lambda: brick_plastic(),
+    "sulfur": lambda: sulfur_crystals(),
     "battery": lambda: battery("battery"),
-    "engine-unit": lambda: engine("engine-unit"),
+    "engine-unit": lambda: engine_block(),
     "electric-engine-unit": lambda: electric_engine("electric-engine-unit"),
     "solid-fuel": lambda: cube("solid-fuel"),
     "rocket-fuel": lambda: canister("rocket-fuel", ORANGE),
@@ -618,10 +919,6 @@ RECIPES = {
     "repair-pack": lambda: pack("repair-pack"),
     "satellite": lambda: machine("satellite", 0.2, 0.14, 0.2),
     # Science packs
-    "automation-science-pack": lambda: flask("automation-science-pack"),
-    "logistic-science-pack": lambda: flask("logistic-science-pack"),
-    "military-science-pack": lambda: flask("military-science-pack"),
-    "chemical-science-pack": lambda: flask("chemical-science-pack"),
     "production-science-pack": lambda: flask("production-science-pack"),
     "utility-science-pack": lambda: flask("utility-science-pack"),
     "space-science-pack": lambda: flask("space-science-pack"),
@@ -631,9 +928,9 @@ RECIPES = {
     "cryogenic-science-pack": lambda: flask("cryogenic-science-pack", True),
     "promethium-science-pack": lambda: flask("promethium-science-pack", True),
     # Ammunition and capsules
-    "firearm-magazine": lambda: magazine("firearm-magazine", YELLOW),
-    "piercing-rounds-magazine": lambda: magazine("piercing-rounds-magazine", RED),
-    "uranium-rounds-magazine": lambda: magazine("uranium-rounds-magazine", GREEN),
+    "firearm-magazine": lambda: clip(hexcol("#f4d21c")),
+    "piercing-rounds-magazine": lambda: clip(hexcol("#f0201c")),
+    "uranium-rounds-magazine": lambda: clip(hexcol("#2cf41c")),
     "shotgun-shell": lambda: shells("shotgun-shell"),
     "piercing-shotgun-shell": lambda: shells("piercing-shotgun-shell", GREEN),
     "cannon-shell": lambda: bullet("cannon-shell"),
@@ -762,6 +1059,18 @@ RECIPES = {
     "yumako-seed": lambda: egg("yumako-seed", 0.05),
     "jellynut-seed": lambda: egg("jellynut-seed", 0.05),
     "tree-seed": lambda: egg("tree-seed", 0.05),
+    # Gleba's made soils (colours of the ground they make), and what its buildings and its capture rocket look like.
+    "artificial-yumako-soil": lambda: soil(hexcol("8a7a2a"), hexcol("5f8a30")),
+    "overgrowth-yumako-soil": lambda: soil(hexcol("c0a520"), hexcol("7f9a2c"), sprout=hexcol("a8c23a")),
+    "artificial-jellynut-soil": lambda: soil(hexcol("7a4a6e"), hexcol("9a6a94")),
+    "overgrowth-jellynut-soil": lambda: soil(hexcol("c23a9a"), hexcol("dc7abc"), sprout=hexcol("e8a0cc")),
+    "capture-robot-rocket": lambda: capture_rocket("capture-bot"),
+    "agricultural-tower": lambda: farm_tower("agricultural-tower"),
+    "biochamber": lambda: tank_machine("biochamber", ((55, 120), 0.07, 0.15)),
+    "biolab": _biolab,
+    "captive-biter-spawner": _captive_nest,
+    "heating-tower": lambda: heating_tower("heating-tower"),
+    "rocket-turret": lambda: rocket_turret("rocket-turret"),
     "bioplastic": lambda: brick("bioplastic", 0.25, 0.07, 0.13, 0.025, lum=(0.3, 0.9)),
     "space-platform-foundation": lambda: tile("space-platform-foundation"),
     "foundation": lambda: tile("foundation"),
@@ -772,6 +1081,17 @@ RECIPES = {
     "thruster-fuel": None,  # a fluid
 }
 RECIPES = {k: v for k, v in RECIPES.items() if v is not None}
+
+
+def foundry_flask(name):
+    """A pack drawn by tools/model_art/items/items_science.py, which writes its own textures."""
+    sys.path.insert(0, os.path.join(REPO, "tools", "model_art", "items"))
+    import items_science
+
+    return items_science.early_pack(name)
+
+
+FOUNDRY = ("automation-science-pack", "logistic-science-pack", "military-science-pack", "chemical-science-pack")
 
 
 def build(name):
@@ -844,14 +1164,14 @@ def main():
     ap.add_argument("--preview", help="write an icon | model sheet here instead (shows Factorio's icons: keep it out of the repo)")
     args = ap.parse_args()
     if args.list:
-        print("\n".join(sorted(RECIPES)))
+        print("\n".join(sorted([*RECIPES, *FOUNDRY])))
         return 0
     _factorio = args.factorio or find_factorio()
     if not _factorio:
         print("Factorio not found: pass --factorio DIR or set FACTORIO", file=sys.stderr)
         return 1
-    names = args.names or sorted(RECIPES)
-    unknown = [n for n in names if n not in RECIPES]
+    names = args.names or sorted([*RECIPES, *FOUNDRY])
+    unknown = [n for n in names if n not in RECIPES and n not in FOUNDRY]
     if unknown:
         print("no recipe for: %s" % ", ".join(unknown), file=sys.stderr)
         return 1
@@ -862,6 +1182,10 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     failed = 0
     for name in names:
+        if name in FOUNDRY:
+            st = foundry_flask(name).save(os.path.join(OUT_DIR, name + ".glb"), strict_size=True)
+            print("%-32s %4d tris" % (name, st["tris"]))
+            continue
         try:
             mesh = build(name)
         except FileNotFoundError as e:

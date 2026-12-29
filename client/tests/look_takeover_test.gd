@@ -9,6 +9,7 @@ const Looks := preload("res://scripts/world/looks.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const AddonShaders := preload("res://scripts/addons/addon_shaders.gd")
+const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const CIN := "cinematic-shaders/cinematic"
 const RunProfile := preload("res://scripts/debug/run_profile.gd")
 const TestEnv := preload("res://tests/test_env.gd")
@@ -46,6 +47,55 @@ func _look() -> String:
 	return str(Settings.get_value("graphics", "look"))
 
 
+## 0.3.3 carried Cell Shaded switched on; this download doesn't. With its look chosen, Zenith draws the Factorio look,
+## keeps the choice, and installing the add-on again brings the look back. A zip left from unpacking over 0.3.3 that
+## nobody ever switched is off.
+func _cell_shaded_left_download(real: AddonShaders) -> void:
+	var cell := "cell-shaded-shaders/look"
+	var found := {"id": "cell-shaded-shaders", "source": "user"}
+	var bundled_was: String = AddonLoader.bundled_file
+	AddonLoader.bundled_file = "user://cell-left-bundled.json"  # this download's: it names no Cell Shaded
+	FileAccess.open(AddonLoader.bundled_file, FileAccess.WRITE).store_string('{"cinematic-shaders": true}')
+	_fresh()
+	Settings.reset_value("meta", Settings.LOOKS_SHOWN)
+	Settings.set_value("graphics", "look", cell)
+	Settings.set_value("graphics", "look_chosen", true)
+	Settings.set_value("graphics", "look_before", CIN)
+	AddonLoader.settle_looks([{"id": "cinematic-shaders", "source": "Zenith"}])
+	check(not real.use_look(CIN) and _look() == cell, "Cell Shaded gone: its choice is kept, Cinematic doesn't take it")
+	check(RunProfile.look_to_draw(PackedStringArray(), _look()) == "factorio", "Cell Shaded gone: the Factorio look is drawn")
+	Settings.set_value("addons", "cell-shaded-shaders", true)  # installed again and switched on
+	check(AddonLoader.look_due(found), "installed again and on: its look shows")
+	Settings.reset_value("addons", "cell-shaded-shaders")
+	Settings.reset_value("meta", Settings.LOOKS_SHOWN)
+	check(AddonLoader.state_of(found) == "default" and not AddonLoader.enabled(found),
+		"a zip left over from 0.3.3 that nobody switched is off")
+	AddonLoader.settle_looks([found])
+	check(_look() == CIN, "and the look it replaced is back")
+	# Unpacked over 0.3.3, nobody ever switched: of the three looks only the one in use stays on.
+	var three := ["cozy-shaders", "grim-industrial", "cell-shaded-shaders"]
+	for chosen: String in three + [""]:
+		var was: String = CIN if chosen == "" else chosen + "/look"
+		Settings.reset_value("meta", Settings.LOOKS_LEFT_DOWNLOAD)
+		for id: String in three:
+			Settings.reset_value("addons", id)
+		Settings.set_value("graphics", "look", was)
+		AddonLoader._keep_moved_out(three.map(func(id: String) -> Dictionary: return {"id": id, "version": AddonLoader.MOVED_OUT.get(id, "0.1.0"), "source": "Zenith"}))
+		var on := three.filter(func(id: String) -> bool: return Settings.has_value("addons", id))
+		check(on == ([] if chosen == "" else [chosen]), "unpacked over 0.3.3 with the look %s: kept on %s" % [was, on])
+	AddonLoader.forget_kept()
+	# Installed by the launcher before the first start: saved as off, and the first scan leaves it so.
+	Settings.reset_value("meta", Settings.LOOKS_LEFT_DOWNLOAD)
+	Settings.set_value("addons", "cozy-shaders", false)
+	AddonLoader._keep_moved_out([{"id": "cozy-shaders", "version": "0.8.0", "source": "user"}])
+	check(Settings.get_value("addons", "cozy-shaders") == false, "one the launcher saved as off stays off at the first scan")
+	for id: String in three:
+		Settings.reset_value("addons", id)
+	AddonLoader.bundled_file = bundled_was
+	Settings.reset_value("meta", Settings.LOOKS_SHOWN)
+	_fresh()
+
+
 func _init() -> void:
 	TestEnv.isolate("look-takeover-test")
 	Switches.set_test_args(PackedStringArray())
@@ -53,7 +103,49 @@ func _init() -> void:
 	var coz := _api("coz")
 	var real := _api("cinematic-shaders")
 	real.add_look(CIN, {"name": "Cinematic"})
-	Looks.choices()
+	check(Looks.choices().slice(0, 2) == [["Zenith", CIN], ["Factorio", "factorio"]],
+		"Zenith retains its saved ID and both official looks precede earlier add-ons")
+	real.add_look(CIN, {"name": "Cinematic"})
+	check(Looks.display_name(CIN) == "Zenith" and Looks.order.count(CIN) == 1,
+		"shader refresh keeps one Zenith entry")
+	check(not Looks.choices().any(func(row: Array) -> bool: return row[1] == "classic"),
+		"the retired Classic look is not selectable")
+	var legacy := ConfigFile.new()
+	legacy.set_value("graphics", "look", "classic")
+	legacy.set_value("graphics", "look_before", "classic")
+	legacy.save("user://retired-look.cfg")
+	Settings.use_file("user://retired-look.cfg")
+	check(_look() == "factorio" and Settings.get_value("graphics", "look_before") == "factorio"
+		and not real.use_look(CIN), "old Classic selections stay on Factorio after add-ons start")
+	Settings.use_file(Settings.PATH)
+	Settings.set_value("graphics", "look", CIN, false)
+	check(Settings.get_value("graphics", "decor_models") and not Settings.has_value("graphics", "decor_models"),
+		"Zenith enables the linked decorative meshes without storing a preference")
+	Switches.set_test_args(PackedStringArray(["--look=factorio"]))
+	check(not Settings.get_value("graphics", "decor_models"), "Factorio keeps the original decoratives")
+	Switches.set_test_args(PackedStringArray(["--look-packs=off"]))
+	check(not Settings.get_value("graphics", "decor_models"), "manual packs keep the original default")
+	Switches.set_test_args(PackedStringArray())
+	Settings.set_value("graphics", "decor_models", false, false)
+	check(not Settings.get_value("graphics", "decor_models"), "Zenith honours a saved preference for sprites")
+	Settings.reset_value("graphics", "decor_models")
+	# The player's own choice, either way and with either look, is still there at the next start.
+	DirAccess.remove_absolute("user://decor-choice.cfg")
+	Settings.use_file("user://decor-choice.cfg")
+	for look: String in [CIN, "factorio"]:
+		Settings.set_value("graphics", "look", look)
+		for wanted: bool in [false, true, false]:
+			Settings.set_value("graphics", "decor_models", wanted)
+			Settings.use_file("user://decor-choice.cfg")
+			check(_look() == look and Settings.has_value("graphics", "decor_models")
+				and Settings.get_value("graphics", "decor_models") == wanted,
+				"3D decorative models stay %s after a restart with the look %s" % ["on" if wanted else "off", look])
+		Settings.reset_value("graphics", "decor_models")
+		Settings.use_file("user://decor-choice.cfg")
+		check(Settings.get_value("graphics", "decor_models") == (look == CIN),
+			"never chosen: 3D decorative models follow the look %s" % look)
+	Settings.use_file(Settings.PATH)
+	Settings.set_value("graphics", "look", CIN, false)
 
 	# A look the player picked stays.
 	_fresh()
@@ -110,6 +202,8 @@ func _init() -> void:
 	Settings.set_value("graphics", "look_before", "")
 	check(real.use_look(CIN) and _look() == CIN, "an empty look_before: factorio, then Cinematic's default")
 
+	_cell_shaded_left_download(real)
+
 	# --look-takeover=old: as before.
 	_fresh()
 	Settings.set_value("graphics", "look_chosen", true)
@@ -142,6 +236,28 @@ func _init() -> void:
 	lk2.attach(e2, s2)
 	lk2.use("cin/look", true)
 	check(e2.ssao_enabled, "old: the look's SSAO wins over --ssao=off")
+
+	# A saved look whose add-on isn't installed: Factorio's is drawn and the choice stays saved; installing the add-on
+	# and switching it on (no reload) puts it back on. (Cozy and Grim aren't in the downloads from 0.3.4.)
+	Switches.set_test_args(PackedStringArray())
+	_fresh()
+	Settings.set_value("graphics", "look", "later/look", false)
+	Settings.set_value("graphics", "look_chosen", true, false)
+	var e3 := Environment.new()
+	var s3 := DirectionalLight3D.new()
+	var lk3 := Looks.new()
+	root.add_child(s3)
+	root.add_child(lk3)
+	lk3.attach(e3, s3)
+	Looks.active = lk3  # (its _ready hasn't run: the tree isn't going yet in _init)
+	lk3.use_setting(_look())
+	check(Looks.active == lk3 and lk3.current == "factorio" and _look() == "later/look",
+		"an absent add-on's saved look: Factorio's drawn (%s), the choice kept (%s)" % [lk3.current, _look()])
+	_api("later")
+	check(lk3.current == "later/look" and _look() == "later/look", "installed and on: the saved look is back (%s)" % lk3.current)
+	Looks.active = null
+	lk3.queue_free()
+	s3.queue_free()
 
 	# The [profile] line names the look that is drawn: --look= over the saved one, shown with "(saved: ...)".
 	check(RunProfile.look_to_draw(PackedStringArray(["--look=factorio"]), CIN) == "factorio", "profile: --look= beats the saved look")

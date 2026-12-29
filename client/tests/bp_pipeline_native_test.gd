@@ -91,6 +91,10 @@ func _test_pipeline_native() -> void:
 	w._add([104, 63, t.call(9.5), t.call(1.5), 0])
 	w._add([105, 64, t.call(12.0), t.call(2.5), 4])
 	w._add([106, 61, t.call(13.5), t.call(2.5), 0])
+	# A flipped tank with a pipe at each corner of its west side: its connections are mirrored, so the southern one joins.
+	w._add([110, 63, t.call(23.5), t.call(1.5), 0, {"mi": 1}])
+	w._add([111, 61, t.call(21.5), t.call(0.5), 0])
+	w._add([112, 61, t.call(21.5), t.call(2.5), 0])
 	var f_small: RefCounted = PipelineMarks.segment_from(w, w.entities.get(100), eprops)
 	var u_small: Array = f_small.units.keys()
 	u_small.sort()
@@ -98,12 +102,33 @@ func _test_pipeline_native() -> void:
 		and f_small.joints.size() == 3 and (f_small.uv3 as PackedVector3Array).size() == 16,
 		"PipelineMarks BFS: pipe + underground pair (4 dash quads) + tank stops at pump (%s)" % [u_small])
 
+	var mirrored: Array = [110, 111, 112].map(func(unit: int) -> Array:
+		var joined: Array = PipelineMarks.segment_from(w, w.entities.get(unit), eprops).units.keys()
+		joined.sort()
+		return joined)
+	_check(mirrored == [[110, 112], [111], [110, 112]], "PipelineMarks BFS: a flipped tank joins at its mirrored connections (%s)" % [mirrored])
+	var west: Array = PipelineMarks.tank_ports(w, eprops, w.entities.get(110)).filter(func(port: Array) -> bool: return port[1].x < 22)
+	_check(west == [[Vector2i(22, 2), Vector2i(21, 2)]], "PipelineMarks.tank_ports: and says so (%s)" % [west])
+
 	var was_joints: bool = PipelineMarks.show_pipe_joints
 	PipelineMarks.show_pipe_joints = true
 	var f_j: RefCounted = PipelineMarks.segment_from(w, w.entities.get(100), eprops)
 	_check((f_j.jv as PackedVector3Array).size() == 12 and (f_j.ji as PackedInt32Array).size() == 18,
 		"PipelineMarks quads: show_pipe_joints=true emits 3 joint quads (12 verts)")
 	PipelineMarks.show_pipe_joints = was_joints
+
+	# The window's "Visualize pipeline" box: its entity's pipeline shows with nothing hovered or held.
+	var boxed: Node3D = PipelineMarks.new()
+	boxed.world = w
+	var box_asks := func() -> int: return 100
+	boxed.asked = box_asks
+	for i in 8:
+		boxed.update(null, null, false, null, eprops, {}, [])
+	_check(boxed.shown.size() == 1, "PipelineMarks: the window's box shows its pipeline (%d)" % boxed.shown.size())
+	boxed.asked = Callable()
+	boxed.update(null, null, false, null, eprops, {}, [])
+	_check(boxed.shown.is_empty(), "PipelineMarks: unticked or closed, it goes")
+	boxed.free()
 
 	# Benchmark: 4,000-node pipeline BFS + quad mesh
 	var w_big: Object = WorldMirror.new()
@@ -119,6 +144,239 @@ func _test_pipeline_native() -> void:
 	_check(f_big.nodes.size() == 4000 and f_big.capped and not f_big.chunks.is_empty(),
 		"PipelineMarks bench: 4,000-node BFS completed in %.2f ms (capped=%s)" % [us_big / 1000.0, f_big.capped])
 
+	# Strict deadline test (--highlight-spike-cap): yields immediately after rebuilding a chunk when over deadline,
+	# rather than scanning all 32 steps / multiple dense chunks without checking deadline, while preserving exact parity.
+	var w_dense: Object = WorldMirror.new()
+	w_dense.pick_build_usec = 1 << 40
+	w_dense.protos.add_entities([
+		[61, "pipe", "pipe", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[70, "transport-belt", "transport-belt", -0.5, -0.5, 0.5, 0.5, 200, 180, 0, 1, 1],
+	])
+	for cx in range(0, 6):
+		w_dense.chunks[Vector2i(cx, 0)] = ChunkView.new()
+	var uid_d := 5000
+	# 6 chunks * 32 pipes + 150 decoy belts per chunk
+	for cx in range(0, 6):
+		for b in 150:
+			uid_d += 1
+			w_dense._add([uid_d, 70, t.call(cx * 32 + (b % 32) + 0.5), t.call(2 + (b / 32) + 0.5), 0])
+	var root_uid := uid_d + 1
+	for i in 160:
+		uid_d += 1
+		w_dense._add([uid_d, 61, t.call(i + 0.5), t.call(0.5), 0])
+	var ref_dense: RefCounted = PipelineMarks.segment_from(w_dense, w_dense.entities.get(root_uid), {})
+	var hl_s: Object = ClassDB.instantiate(&"HighlightNative")
+	var jid_s := int(hl_s.call("pipeline_begin", w_dense, {}, w_dense.entities.get(root_uid), 4000, false, false))
+	var past_deadline := Time.get_ticks_usec() - 1
+	var first_step: Dictionary = hl_s.call("pipeline_step_capped", jid_s, null, null, past_deadline, 1024, true)
+	var first_nodes: Array = first_step.get("new_nodes", [])
+	_check(not bool(first_step.get("finished", true)) and first_nodes.size() <= 8,
+		"HighlightNative.pipeline_step_capped: strict deadline yields immediately after chunk scan (%d nodes)" % first_nodes.size())
+	var total_nodes := first_nodes.size()
+	var res_guard := 0
+	var done_s := bool(first_step.get("finished", false))
+	while not done_s and res_guard < 500:
+		var st_r: Dictionary = hl_s.call("pipeline_step_capped", jid_s, null, null, Time.get_ticks_usec() + 5000, 1024, true)
+		total_nodes += (st_r.get("new_nodes", []) as Array).size()
+		done_s = bool(st_r.get("finished", false))
+		res_guard += 1
+	hl_s.call("pipeline_drop", jid_s)
+	_check(done_s and total_nodes == ref_dense.nodes.size(),
+		"HighlightNative.pipeline_step_capped: resumed strict BFS matches segment_from (%d == %d)" % [total_nodes, ref_dense.nodes.size()])
+
+	# Legacy non-strict mode (strict_deadline=false): does not yield before step 32 even when deadline is in the past
+	var jid_leg := int(hl_s.call("pipeline_begin", w_dense, {}, w_dense.entities.get(root_uid), 4000, false, false))
+	var leg_step: Dictionary = hl_s.call("pipeline_step_capped", jid_leg, null, null, Time.get_ticks_usec() - 1, 1024, false)
+	var leg_nodes: Array = leg_step.get("new_nodes", [])
+	hl_s.call("pipeline_drop", jid_leg)
+	_check(not bool(leg_step.get("finished", true)) and leg_nodes.size() == 32,
+		"HighlightNative.pipeline_step_capped(strict=false): matches legacy 32-step floor (%d nodes)" % leg_nodes.size())
+
+	# Repeated past-deadline slices across complex graph (pipes + underground reach + storage-tank + T-branch + loop)
+	var w_cx: Object = WorldMirror.new()
+	w_cx.pick_build_usec = 1 << 40
+	w_cx.protos.add_entities([
+		[61, "pipe", "pipe", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[62, "pipe-to-ground", "pipe-to-ground", -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1],
+		[63, "storage-tank", "storage-tank", -1.5, -1.5, 1.5, 1.5, 120, 120, 120, 3, 3],
+	])
+	var eprops_cx := {
+		62: {"under": 6.0},
+		63: {"x": {"fj": [[1, -1, 0, "b"], [1, 1, 4, "b"], [-1, 1, 8, "b"], [-1, -1, 12, "b"]]}},
+	}
+	for cx in range(0, 3):
+		w_cx.chunks[Vector2i(cx, 0)] = ChunkView.new()
+	var u_cx := 8000
+	# Pipes across x=0..30 with a 2x2 loop at x=10..11, y=0..1 and a T-branch at x=20, y=1..4
+	var cx_root := u_cx + 1
+	for i in 31:
+		u_cx += 1
+		w_cx._add([u_cx, 61, t.call(float(i) + 0.5), t.call(0.5), 0])
+	# Loop bottom
+	for i in [10, 11]:
+		u_cx += 1
+		w_cx._add([u_cx, 61, t.call(float(i) + 0.5), t.call(1.5), 0])
+	# T-branch south
+	for iy in range(1, 5):
+		u_cx += 1
+		w_cx._add([u_cx, 61, t.call(20.5), t.call(float(iy) + 0.5), 0])
+	# Underground pair crossing chunk 0->1 border (x=31 dir=12 west-open -> east underground -> x=36 dir=4 east-open, dist=5 <= under 6)
+	u_cx += 1
+	w_cx._add([u_cx, 62, t.call(31.5), t.call(0.5), 12])
+	u_cx += 1
+	w_cx._add([u_cx, 62, t.call(36.5), t.call(0.5), 4])
+	# Pipe + storage tank in chunk 1 + continuing pipes into chunk 2
+	u_cx += 1
+	w_cx._add([u_cx, 61, t.call(37.5), t.call(0.5), 0])
+	u_cx += 1
+	w_cx._add([u_cx, 63, t.call(39.5), t.call(1.5), 0])
+	for i in range(41, 70):
+		u_cx += 1
+		w_cx._add([u_cx, 61, t.call(float(i) + 0.5), t.call(2.5), 0])
+	var ref_cx: RefCounted = PipelineMarks.segment_from(w_cx, w_cx.entities.get(cx_root), eprops_cx)
+	var ref_cx_units: Array = ref_cx.units.keys()
+	ref_cx_units.sort()
+	var hl_cx: Object = ClassDB.instantiate(&"HighlightNative")
+	var jid_cx := int(hl_cx.call("pipeline_begin", w_cx, eprops_cx, w_cx.entities.get(cx_root), 4000, true, true))
+	var got_cx_units: Array = []
+	var max_slice_n := 0
+	var slices_cx := 0
+	var done_cx := false
+	var last_cx_res := {}
+	while not done_cx and slices_cx < 400:
+		last_cx_res = hl_cx.call("pipeline_step_capped", jid_cx, null, null, Time.get_ticks_usec() - 1, 1024, true)
+		var sn: Array = last_cx_res.get("new_nodes", [])
+		max_slice_n = maxi(max_slice_n, sn.size())
+		var su: PackedInt64Array = last_cx_res.get("new_units", PackedInt64Array())
+		for uid_v: int in su:
+			got_cx_units.append(uid_v)
+		done_cx = bool(last_cx_res.get("finished", false))
+		slices_cx += 1
+	hl_cx.call("pipeline_drop", jid_cx)
+	got_cx_units.sort()
+	var cx_unders: Array = last_cx_res.get("unders", [])
+	var cx_joints: Array = last_cx_res.get("joints", [])
+	_check(done_cx and max_slice_n <= 8 and got_cx_units == ref_cx_units
+		and cx_unders.size() == ref_cx.unders.size() and cx_joints.size() == ref_cx.joints.size(),
+		"HighlightNative.pipeline_step_capped: every-slice past deadline preserves pipes/undergrounds/tanks/branches (%d==%d units, max_slice=%d, slices=%d)"
+		% [got_cx_units.size(), ref_cx_units.size(), max_slice_n, slices_cx])
+	for cv_cx in w_cx.chunks.values():
+		(cv_cx as Object).free()
+	w_cx.free()
+
+	# PipelineMarks async core texture load (_picture_immediate, _request_picture, _poll_pictures) + WeakRef pruning + rollback
+	var FluidsPowerLayer: Script = load("res://scripts/world/fluids_power.gd")
+	var GroundHeight: Script = load("res://scripts/world/ground_height.gd")
+	var CursorOverlay: Script = load("res://scripts/player/cursor_overlay.gd")
+	var test_miss_path := "__pipeline_test_missing_tex__/nope.png"
+	var test_hit_path := "__pipeline_test_cached_tex__/hit.png"
+	PipelineMarks._pictures.erase(test_miss_path)
+	PipelineMarks._pictures.erase(test_hit_path)
+	FluidsPowerLayer._core_textures.erase(test_miss_path)
+	FluidsPowerLayer._core_textures.erase(test_hit_path)
+	# 1. Pre-populated core cache hits immediately without spawning a worker job
+	var hit_img := Image.create(4, 4, false, Image.FORMAT_RGBA8)
+	hit_img.fill(Color.CYAN)
+	var hit_tex := ImageTexture.create_from_image(hit_img)
+	FluidsPowerLayer._core_textures[test_hit_path] = hit_tex
+	var imm_hit: Texture2D = PipelineMarks._picture_immediate(test_hit_path, "joint")
+	_check(imm_hit == hit_tex and PipelineMarks._pictures.get(test_hit_path) == hit_tex and not PipelineMarks._pic_jobs.has(test_hit_path),
+		"PipelineMarks._picture_immediate: core texture cache hit returns texture immediately without worker job")
+	# 2. Cache miss returns fallback immediately, requests async load, updates live material, prunes freed WeakRef safely
+	var imm_miss: Texture2D = PipelineMarks._picture_immediate(test_miss_path, "under")
+	var live_mat: ShaderMaterial = GroundHeight.overlay_material(9, imm_miss)
+	var dead_mat: ShaderMaterial = GroundHeight.overlay_material(9, imm_miss)
+	PipelineMarks._request_picture(test_miss_path, "under", dead_mat)
+	PipelineMarks._request_picture(test_miss_path, "under", live_mat)
+	dead_mat = null  # drop strong reference so WeakRef expires before _poll_pictures runs
+	var wait_p := 0
+	while PipelineMarks._pic_jobs.has(test_miss_path) and wait_p < 250:
+		OS.delay_msec(2)
+		PipelineMarks._poll_pictures()
+		wait_p += 1
+	PipelineMarks._poll_pictures()
+	var after_tex: Variant = live_mat.get_shader_parameter(&"picture")
+	var waiting_clean: bool = not PipelineMarks._pic_waiting.any(func(e: Array) -> bool: return str(e[1]) == test_miss_path)
+	_check(imm_miss != null and not PipelineMarks._pic_jobs.has(test_miss_path)
+		and PipelineMarks._pictures.has(test_miss_path) and after_tex == PipelineMarks._pictures[test_miss_path]
+		and waiting_clean,
+		"PipelineMarks async texture: miss resolves to fallback cleanly, updates live material, prunes dead WeakRef")
+	# 2b. Real core PNG async load (when Factorio data dir is available): worker loads ImageTexture and swaps it onto material
+	var ItemIcons: Script = load("res://scripts/world/item_icons.gd")
+	var fdir := str(ItemIcons.factorio_data_dir())
+	var real_rel := str(PipelineMarks.UNDER_PICTURE)
+	if fdir != "" and FileAccess.file_exists(fdir.path_join(real_rel)):
+		var had_pm_real: bool = PipelineMarks._pictures.has(real_rel)
+		var prev_pm_real: Variant = PipelineMarks._pictures.get(real_rel)
+		var had_fp_real: bool = FluidsPowerLayer._core_textures.has(real_rel)
+		var prev_fp_real: Variant = FluidsPowerLayer._core_textures.get(real_rel)
+		PipelineMarks._pictures.erase(real_rel)
+		FluidsPowerLayer._core_textures.erase(real_rel)
+		var fallback_tex: Texture2D = PipelineMarks._picture_immediate(real_rel, "under")
+		var real_mat: ShaderMaterial = GroundHeight.overlay_material(9, fallback_tex)
+		PipelineMarks._request_picture(real_rel, "under", real_mat)
+		var wait_r := 0
+		while PipelineMarks._pic_jobs.has(real_rel) and wait_r < 250:
+			OS.delay_msec(2)
+			PipelineMarks._poll_pictures()
+			wait_r += 1
+		PipelineMarks._poll_pictures()
+		var loaded_real: Variant = real_mat.get_shader_parameter(&"picture")
+		_check(loaded_real is ImageTexture and loaded_real != fallback_tex and PipelineMarks._pictures.get(real_rel) == loaded_real,
+			"PipelineMarks async texture: real core PNG loaded off-thread and swapped onto live ShaderMaterial")
+		if had_pm_real:
+			PipelineMarks._pictures[real_rel] = prev_pm_real
+		if had_fp_real:
+			FluidsPowerLayer._core_textures[real_rel] = prev_fp_real
+	# 3. Rollback (--highlight-spike-cap=off): synchronous legacy picture() + _forget() clean
+	var was_sc_p: bool = CursorOverlay.spike_cap
+	CursorOverlay.spike_cap = false
+	var leg_path := "__pipeline_test_legacy_tex__/leg.png"
+	PipelineMarks._pictures.erase(leg_path)
+	FluidsPowerLayer._core_textures.erase(leg_path)
+	var leg_tex: Texture2D = PipelineMarks.picture(leg_path, "joint")
+	_check(leg_tex != null and PipelineMarks._pictures.get(leg_path) == leg_tex and not PipelineMarks._pic_jobs.has(leg_path),
+		"PipelineMarks (--highlight-spike-cap=off): legacy synchronous picture() works without async jobs")
+	CursorOverlay.spike_cap = was_sc_p
+	PipelineMarks._pictures.erase(test_miss_path)
+	PipelineMarks._pictures.erase(test_hit_path)
+	PipelineMarks._pictures.erase(leg_path)
+	FluidsPowerLayer._core_textures.erase(test_miss_path)
+	FluidsPowerLayer._core_textures.erase(test_hit_path)
+	FluidsPowerLayer._core_textures.erase(leg_path)
+
+	# 4. Zero-budget FrameBudget exhaustion: small pipeline commits immediately and 4,000-pipe pipeline finishes within 200 calls.
+	var FrameBudget: Script = load("res://scripts/world/frame_budget.gd")
+	var was_sc_z: bool = CursorOverlay.spike_cap
+	CursorOverlay.spike_cap = true
+	FrameBudget.spent(&"messages", 50000, 0)
+	for _fg in 16:
+		if int(FrameBudget.grant(&"pipelines")) == 0:
+			break
+	var zero_grant: int = int(FrameBudget.grant(&"pipelines"))
+	var vis_z: Node = PipelineMarks.new()
+	vis_z.world = w
+	vis_z.update(w.entities.get(100), null, false, null, eprops, {}, [])
+	var small_immediate: bool = vis_z.shown.size() == 1 and vis_z._job == null
+	vis_z.free()
+	var vis_zb: Node = PipelineMarks.new()
+	vis_zb.world = w_big
+	var zb_calls := 0
+	var zb_max_us := 0
+	while vis_zb.shown.is_empty() and zb_calls < 200:
+		vis_zb.update(w_big.entities.get(1000), null, false, null, {}, {}, [])
+		zb_max_us = maxi(zb_max_us, int(vis_zb.last_usec))
+		zb_calls += 1
+	var big_finished: bool = vis_zb.shown.size() == 1 and vis_zb.shown[0].flood.units.size() == PipelineMarks.CAP
+	vis_zb.free()
+	CursorOverlay.spike_cap = was_sc_z
+	_check(zero_grant == 0 and small_immediate and big_finished and zb_calls < 200,
+		"PipelineMarks zero-budget floor: small immediate (%s) and 4,000-pipe completes in %d calls (grant=%d, max=%d us)"
+		% [small_immediate, zb_calls, zero_grant, zb_max_us])
+
+	for cv_item in w_dense.chunks.values():
+		(cv_item as Object).free()
+	w_dense.free()
 	for cv_item in w.chunks.values():
 		(cv_item as Object).free()
 	w.free()
@@ -262,6 +520,12 @@ func _test_drag_build_native() -> void:
 	var lsteps: Dictionary = nat.call("drag_line_steps", Vector2i(0, 0), Vector2i(0, -5), Vector2i(0, -1), 10)
 	_check((lsteps["steps"] as Array).size() == 5 and lsteps["cur"] == Vector2i(0, -5),
 		"DragBuild native line_steps: 5 steps along axis")
+	var far_line: Dictionary = nat.call("drag_line_steps", Vector2i(0, 0), Vector2i(100000, 0), Vector2i(1, 0), 1 << 20)
+	_check((far_line["steps"] as Array).size() == 256 and far_line["cur"] == Vector2i(256, 0) and bool(far_line["done"]),
+		"DragBuild native line_steps: 256 steps at once at most (%d)" % (far_line["steps"] as Array).size())
+	var far_poles: Array = nat.call("drag_pole_interp", Vector2i(0, 0), Vector2i(100000, 50000))
+	_check(far_poles.size() == 256 and far_poles[0].x == 1 and far_poles[255] == Vector2i(256, 128),
+		"DragBuild native pole_interp: the first 256 tiles towards a far cursor (%d)" % far_poles.size())
 
 
 func _test_rail_blocks_native() -> void:

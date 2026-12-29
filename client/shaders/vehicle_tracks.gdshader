@@ -5,6 +5,7 @@ shader_type spatial;
 render_mode cull_disabled, depth_draw_never, blend_mix;
 
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 
 global uniform vec4 f3d_weather_wet;
 
@@ -90,7 +91,7 @@ void fragment() {
 	float abs_x = abs(x);
 	float grit = _vnoise(v_world_xz * 14.0) * 2.0 - 1.0;
 	float fine = _vnoise(v_world_xz * 34.0);
-	float end_taper = smoothstep(0.0, 0.18, v_uv.y) * smoothstep(1.0, 0.82, v_uv.y);
+	float end_taper = smoothstep(0.0, 0.18, v_uv.y) * (1.0 - smoothstep(0.82, 1.0, v_uv.y));
 
 	float wet = clamp(f3d_weather_wet.x, 0.0, 1.0);
 	float mask = 0.0;
@@ -100,19 +101,19 @@ void fragment() {
 	if (v_is_tank > 0.5) {
 		// Heavy caterpillar cleat treads: 5+ transverse bars aligned to 0.14-tile pitch (3 per 0.42 stride),
 		// subtle central guide-horn groove, dark pressed rut core, and displaced outer soil berms.
-		float inside = smoothstep(0.95, 0.72, abs_x + grit * 0.045);
-		float berm = smoothstep(0.68, 0.84, abs_x) * smoothstep(1.0, 0.87, abs_x) * (0.60 + 0.40 * fine);
+		float inside = 1.0 - smoothstep(0.72, 0.95, abs_x + grit * 0.045);
+		float berm = smoothstep(0.68, 0.84, abs_x) * (1.0 - smoothstep(0.87, 1.0, abs_x)) * (0.60 + 0.40 * fine);
 		float cleat_wave = cos((v_uv.y - 0.5) * 5.142857 * 6.2831853);
 		float cleat = smoothstep(-0.18, 0.52, cleat_wave);
-		float guide = 1.0 - 0.52 * smoothstep(0.18, 0.04, abs_x);
+		float guide = 1.0 - 0.52 * (1.0 - smoothstep(0.04, 0.18, abs_x));
 		float core_press = inside * (0.44 + 0.56 * cleat * guide);
 		mask = max(core_press, berm * 0.58) * end_taper;
 		depth_shade = clamp(0.45 + 0.55 * cleat * guide, 0.0, 1.0) * inside;
 		berm_weight = berm * (1.0 - inside * 0.65);
 	} else {
 		// Car rubber tire treads: chevron ribs, twin longitudinal water grooves, soft shoulders.
-		float inside = smoothstep(0.94, 0.68, abs_x + grit * 0.04);
-		float shoulder = smoothstep(0.70, 0.86, abs_x) * smoothstep(1.0, 0.88, abs_x) * (0.55 + 0.45 * fine);
+		float inside = 1.0 - smoothstep(0.68, 0.94, abs_x + grit * 0.04);
+		float shoulder = smoothstep(0.70, 0.86, abs_x) * (1.0 - smoothstep(0.88, 1.0, abs_x)) * (0.55 + 0.45 * fine);
 		float groove = 1.0 - 0.48 * exp(-pow((abs_x - 0.30) / 0.11, 2.0));
 		float chev_wave = cos(((v_uv.y - 0.5) * 5.714286 + abs_x * 0.45) * 6.2831853);
 		float chev = smoothstep(-0.22, 0.48, chev_wave);
@@ -141,4 +142,5 @@ void fragment() {
 	ROUGHNESS = rough;
 	SPECULAR = spec;
 	METALLIC = 0.0;
+	EMISSION += LAMP_DAY_EMISSION;
 }

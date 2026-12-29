@@ -12,6 +12,7 @@ const DecorSheetBaker := preload("res://scripts/world/decor_sheet_baker.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const LodData := preload("res://scripts/world/lod_data.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const SettingsFile := preload("res://scripts/menu/settings.gd")
 const Protos := preload("res://scripts/world/protos.gd")
@@ -67,6 +68,8 @@ func check(cond: bool, what: String) -> void:
 func _ready() -> void:
 	var was_decor_models := ModelPacks.decor_models_on
 	ModelPacks.set_decor_models_on(false)
+	# Placeholders off: its own grass and plants would take the place of the pictures made here.
+	ModelPacks.configure("", [], [ModelPacks.LAST_ID])
 	# A 64x32 sheet with two 32x32 variants, in a stand-in data folder.
 	var dir := OS.get_user_data_dir().path_join("decor_test")
 	DirAccess.make_dir_recursive_absolute(dir.path_join("base/graphics/decorative"))
@@ -104,7 +107,7 @@ func _ready() -> void:
 	check(_instances(d) == 0, "the chunk isn't built on the spot (a worker thread does it)")
 	d.finish_jobs()
 	check(d.count() == 102, "the chunk's decoratives are kept: %d" % d.count())
-	check(_instances(d) == 101, "one instance per grass and rock; a decorative without pictures draws nothing: %d" % _instances(d))
+	check(_instances(d) == 102, "one instance per grass and two for a tile with two rocks; a decorative without pictures draws nothing: %d" % _instances(d))
 	check(_meshes(d) == 2, "one MultiMesh per decorative in the chunk: %d" % _meshes(d))
 	# Flat ones are blended (cut-outs crawled and sparkled as the view moved), in a fixed order by
 	# Factorio's layer so overlapping ones never swap; standing ones stay cut out.
@@ -143,7 +146,7 @@ func _ready() -> void:
 	check(_instances(d) == half, "and the same ones each time")
 	d.set_options(true, 1.0)
 	d.finish_jobs()
-	check(_instances(d) == 101, "back to all of them: %d" % _instances(d))
+	check(_instances(d) == 102, "back to all of them: %d" % _instances(d))
 
 	d.handle({"t": "dec", "cx": 0, "cy": 0, "part": 1, "parts": 1, "l": {}})
 	check(_instances(d) == 0, "an empty list (Factorio's {}) clears the chunk")
@@ -155,13 +158,13 @@ func _ready() -> void:
 	d.handle({"t": "dprotos", "l": [[], ["x"], 5, null]})
 	d.handle({"t": "dec", "cx": 1, "cy": 0, "part": 1, "parts": 1, "l": [1, 2, 3, 4]})
 	d.finish_jobs()
-	check(_instances(d) == 1, "a good list after bad ones draws: %d" % _instances(d))
+	check(_instances(d) == 4, "a good list after bad ones draws, its four pieces: %d" % _instances(d))
 
 	# Another surface of the same game: the mod sends no `dprotos` for it, so the names stay.
 	d.reset(true)
 	d.handle({"t": "dec", "cx": 1, "cy": 0, "part": 1, "parts": 1, "l": [1, 2, 3, 4]})
 	d.finish_jobs()
-	check(_instances(d) == 1, "after a surface change the decoratives' names stay: %d" % _instances(d))
+	check(_instances(d) == 4, "after a surface change the decoratives' names stay: %d" % _instances(d))
 	# A build still running when the world is dropped never shows on the new one, even over a chunk
 	# at the same place that has nothing.
 	d.handle({"t": "dec", "cx": 0, "cy": 0, "part": 1, "parts": 1, "l": [1, 3, 3, 1]})
@@ -177,7 +180,7 @@ func _ready() -> void:
 	d.handle({"t": "dprotos", "l": [[1, "green-carpet-grass"]]})
 	d.handle({"t": "dec", "cx": 1, "cy": 0, "part": 1, "parts": 1, "l": [1, 2, 3, 4]})
 	d.finish_jobs()
-	check(_instances(d) == 1, "then its own: %d" % _instances(d))
+	check(_instances(d) == 4, "then its own: %d" % _instances(d))
 
 	# A chunk the world no longer has is dropped.
 	world.chunks.erase(Vector2i(1, 0))
@@ -187,8 +190,11 @@ func _ready() -> void:
 	check(_instances(d) == 0 and d.count() == 0, "an unloaded chunk's decoratives go")
 
 	_stale_list_checks()
+	_index_checks(dir)
 	await _grass_checks(d, world, dir)
 	await _mask_checks()
+	_rail_grass_checks()
+	_border_checks()
 	_parallel_load_checks()
 	await _sheet_checks(dir)
 	ModelPacks.set_decor_models_on(was_decor_models)
@@ -211,6 +217,85 @@ func _stale_list_checks() -> void:
 	check(first != null and late == first and late.material.get_shader_parameter("atlas") is Texture2D
 		and fresh != null and fresh != first and fresh.material.get_shader_parameter("atlas") is Texture2D,
 		"a build from before a new graphics list keeps its own pictures; the new list's make their own")
+
+
+## The pictures an entry is drawn with, their tint, and the bridge's record beside the own index.
+func _index_checks(dir: String) -> void:
+	var small := []
+	for i in 20:
+		small.append(["base/graphics/decorative/test.png", i, 0, 100, 80, 0.5, 0, 0])
+	check(Decoratives.pictures_of({"pics": small.slice(0, 8), "more": small.slice(8)}).size() == 20, "every one of a small plant's twenty pictures is drawn")
+	var big := []
+	for i in 30:
+		big.append(["base/graphics/decorative/test.png", 0, 0, 975, 664, 0.5, 0, 0])
+	check(Decoratives.pictures_of({"pics": big.slice(0, 8), "more": big.slice(8)}).size() == 8, "a big decal's stay at eight: its atlas would be too wide")
+	Decoratives.plants_old = true
+	check(Decoratives.pictures_of({"pics": small.slice(0, 8), "more": small.slice(8)}).size() == 8, "--ground-plants=old: the first eight")
+	Decoratives.plants_old = false
+
+	# Each kind's pictures go to the graphics card in BC3, whole blocks to a picture, unless that is switched off.
+	var leaf := Image.create(30, 21, false, Image.FORMAT_RGBA8)
+	leaf.fill_rect(Rect2i(8, 6, 14, 9), Color(0.5, 0.6, 0.2, 1.0))
+	var was := Decoratives.atlas_compress
+	for layer: String in ["decorative", "object"]:
+		var leaves: Array[Image] = [leaf.duplicate() as Image, leaf.duplicate() as Image]
+		var records := [["", 0, 0, 30, 21, 0.5, 0, 0], ["", 0, 0, 30, 21, 0.5, 0, 0]]
+		Decoratives.atlas_compress = true
+		var small_kind := Decoratives._make_kind_data("a-leaf", {"layer": layer}, leaves, records)
+		var unpacked: Image = small_kind.packed.duplicate() as Image if small_kind.packed != null else null
+		check(small_kind.atlas.get_size() == Vector2i(64, 24) and unpacked != null and unpacked.get_format() == Image.FORMAT_DXT5 and unpacked.has_mipmaps()
+			and unpacked.get_data_size() * 3 < small_kind.atlas.get_data_size() and unpacked.decompress() == OK,
+			"a %s's pictures are compressed, a cell in whole blocks" % layer)
+		var close := unpacked != null and not unpacked.is_compressed()
+		for at: Vector2i in [Vector2i(12, 10), Vector2i(47, 14), Vector2i(8, 6), Vector2i(2, 2), Vector2i(60, 22)]:
+			var a := small_kind.atlas.get_pixelv(at)
+			var b := unpacked.get_pixelv(at) if close else Color.MAGENTA
+			close = close and absf(a.a - b.a) < 0.02 and (a.a == 0.0 or absf(a.r - b.r) + absf(a.g - b.g) + absf(a.b - b.b) < 0.05)
+		check(close, "and look the same: a %s" % layer)
+		Decoratives.atlas_compress = false
+		check(Decoratives._make_kind_data("a-leaf", {"layer": layer}, leaves, records).packed == null, "--native-bc-compress=off: a %s's stay as they are" % layer)
+	Decoratives.atlas_compress = was
+
+	var grey := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	grey.fill(Color8(100, 100, 100, 128))
+	grey.save_png(dir.path_join("base/graphics/decorative/grey.png"))
+	var pic := ["base/graphics/decorative/grey.png", 0, 0, 8, 8, 0.5, 0, 0]
+	var plain := Decoratives._region(pic, {}).get_pixel(3, 3)
+	var overlay := Decoratives._region(pic + [[0.788, 0.627, 0.167, 1, 1]], {}).get_pixel(3, 3)
+	var multiplied := Decoratives._region(pic + [[0.788, 0.627, 0.167, 1, 0]], {}).get_pixel(3, 3)
+	check(plain.r8 == 100 and overlay.r8 == 158 and overlay.g8 == 125 and overlay.b8 == 33 and overlay.a8 == 128,
+		"a tint blended as an overlay, as Factorio's sulfur stones: %s" % overlay)
+	check(multiplied.r8 == 79 and multiplied.g8 == 63 and multiplied.b8 == 17 and multiplied.a8 == 128, "a tint multiplied: %s" % multiplied)
+
+	# What lies on the ground is drawn at the same share of its picture as the ground's own tiles, from one number.
+	var said := FileAccess.get_file_as_string("res://shaders/picture_gain.gdshaderinc")
+	var one_place := said.contains("#define PICTURE_GAIN %s\n" % LodData.PICTURE_GAIN) or said.contains("#define PICTURE_GAIN %s\r" % LodData.PICTURE_GAIN)
+	for file: String in ["terrain_common.gdshaderinc", "terrain_old.gdshader", "decorative_bake.gdshader", "decorative_flat.gdshader", "decorative_grass.gdshader", "decorative_carpet.gdshader"]:
+		var text := FileAccess.get_file_as_string("res://shaders/" + file)
+		one_place = one_place and text.contains("_gain = PICTURE_GAIN;") and text.contains("picture_gain.gdshaderinc")
+	check(one_place, "the ground's pictures and those on it take their brightness from picture_gain.gdshaderinc, the far ground's is the same")
+	var material := ShaderMaterial.new()
+	material.shader = DecorSheetBaker.SHADER_BAKE
+	Decoratives._set_gain(material)
+	var now: Variant = material.get_shader_parameter(&"picture_gain")
+	Decoratives.plants_old = true
+	Decoratives._set_gain(material)
+	Decoratives.plants_old = false
+	check(now == null and material.get_shader_parameter(&"picture_gain") == 1.0, "--ground-plants=old draws them at full brightness")
+
+	var own := {"layer": "decorative", "pics": [["base/graphics/a.png", 0, 0, 8, 8, 0.5, 0, 0, [0.5, 0.5, 0.5, 1, 1]]], "more": [["base/graphics/b.png", 0, 0, 8, 8, 0.5, 0, 0]]}
+	var sent := {"layer": "decorative", "pics": [["__base__/graphics/a.png", 0, 0, 8, 8, 0.5, 0, 0]]}
+	var made: Dictionary = Decoratives._with_own(sent, own)
+	check((made["pics"][0] as Array).size() == 9 and (made["more"] as Array).size() == 1 and not sent.has("more"),
+		"an older bridge's record gets the tint and the further pictures from the own index")
+	sent["pics"] = [["__a-mod__/graphics/a.png", 0, 0, 8, 8, 0.5, 0, 0]]
+	check(not (Decoratives._with_own(sent, own) as Dictionary).has("more"), "a mod's own pictures take nothing from it")
+	sent["pics"] = [["__base__/graphics/a.png", 0, 0, 8, 8, 0.4, 0, 0]]
+	check(float(Decoratives._with_own(sent, own)["pics"][0][5]) == 0.4, "nor Factorio's at a size a mod gave them")
+	sent["pics"] = [["__base__/graphics/a.png", 0, 0, 8, 8, 0.5, 0, 0]]
+	sent["more"] = []
+	made = Decoratives._with_own(sent, own)
+	check((made["pics"][0] as Array).size() == 8 and (made["more"] as Array).is_empty(), "a newer bridge's is taken as it says")
 
 
 ## 3D grass: which decoratives rise, where a tuft's root is, the budget, the range.
@@ -272,6 +357,7 @@ func _grass_checks(d: Node3D, world: FakeWorld, dir: String) -> void:
 	check(buffer[(int(g[4]) - 1) * Decoratives.STRIDE + 15] > 0.5 and buffer[int(g[4]) * Decoratives.STRIDE + 15] == 0.0, "the flat pictures know which rise")
 
 	_real_meadow_checks(dir)
+	_long_grass_checks(d, inst)
 
 	# Out of range they go, back in range they come, one chunk a frame; off frees them.
 	focus.position = Vector3(400.0, 0.0, 16.0)
@@ -298,6 +384,66 @@ func _grass_checks(d: Node3D, world: FakeWorld, dir: String) -> void:
 	SettingsFile._grass_preset_once()
 	check(SettingsFile._cfg.get_value("graphics", "grass_3d", "") == "off", "a file on the Low preset from before stays without 3D grass")
 	SettingsFile._cfg = kept
+
+
+func _long_grass_checks(d: Node3D, inst: MultiMeshInstance3D) -> void:
+	var mm := inst.multimesh
+	var full := mm.mesh
+	var low := Decoratives._grass_mesh(1)
+	d.set_grass("horizon")
+	d._grass_follow(Vector2(156, 16))
+	check(d.grass_range == 160.0 and inst.multimesh == mm and mm.mesh == low
+		and d.grass_stats()["triangles"] == 30 * 2, "grass 124 tiles away reuses its instances on two triangles per tuft")
+	d._grass_follow(Vector2(61, 16))
+	check(mm.mesh == low, "the detail handoff holds its coarse mesh inside the hysteresis band")
+	d._grass_follow(Vector2(56, 16))
+	check(mm.mesh == full and inst.multimesh == mm, "the original grid returns before the close-up fade")
+	d._grass_follow(Vector2(61, 16))
+	check(mm.mesh == full, "short movements do not toggle the mesh back and forth")
+	d.set_grass("extended")
+	d._grass_follow(Vector2(106, 16))
+	check(d.grass_range == 96.0 and mm.mesh == low and inst.is_visible_in_tree(), "96 tiles includes grass past the old limit")
+	d.set_grass("far")
+	d._grass_follow(Vector2(102, 16))
+	check(d.grass_range == 50.0 and mm.mesh == full and not inst.is_visible_in_tree(), "Far restores the previous range and detail")
+
+	# A mixed chunk arriving far away defers nearby plants. Walk into it and back out.
+	var c := Vector2i(4, 0)
+	var g: Array = d._grass_lists[Vector2i.ZERO][0]
+	var bush := Decoratives.Kind.new()
+	bush.grass_mesh = full
+	bush.grass_material = inst.material_override
+	bush.grass_triangles = 32
+	d._grass_lists[c] = [g, [bush, g[1], g[2]]]
+	d.set_grass("horizon")
+	d._grass_follow(Vector2(16, 16))
+	check(d._grass_queue.has(c), "long grass queues the distant patch")
+	d.set_grass("normal")
+	d._grass_follow(Vector2(16, 16))
+	check(not d._grass_queue.has(c), "shortening the range cancels stale work")
+	d.set_grass("horizon")
+	d._grass_follow(Vector2(16, 16))
+	d._make_grass_some()
+	var chunk: Decoratives.GrassChunk = d._grass[c]
+	check(chunk.local_pending and chunk.get_child_count() == 1, "a distant patch builds only grass")
+	d._grass_follow(Vector2(84, 16))
+	d._make_grass_some()
+	check(not chunk.local_pending and chunk.get_child_count() == 2 and chunk.local_visible, "nearby plants fill in once, keeping the grass")
+	d._grass_follow(Vector2(16, 16))
+	check(not chunk.local_visible and not chunk.get_child(1).visible, "expensive plants stop drawing outside their own range")
+	d._free_grass(c)
+	d._grass_lists.erase(c)
+	d.set_grass("normal")
+
+	for count: int in [8, 28, 40]:
+		var near_uv: PackedVector2Array = Decoratives._carpet_mesh(count).surface_get_arrays(0)[Mesh.ARRAY_TEX_UV]
+		var far_uv: PackedVector2Array = Decoratives._carpet_mesh(count, true).surface_get_arrays(0)[Mesh.ARRAY_TEX_UV]
+		var kept := PackedVector2Array()
+		for uv in near_uv:
+			if uv.y > 0.5:
+				kept.append(uv)
+		check(kept == far_uv and kept.size() > 0 and kept.size() * 8 <= near_uv.size(),
+			"the %d-clump distant carpet keeps the same roots on at most 1/8 of the cards" % count)
 
 
 ## Nauvis's own decoratives, by their real names, layers and picture sizes (client/data/decoratives.json),
@@ -511,13 +657,22 @@ func _mask_checks() -> void:
 	job.chunk = Vector2i(0, 0)
 	job.names = {2: "test-tuft-grass"}
 	job.density = 1.0
-	job.list = [2, 11, 16, 1, 2, 5, 25, 1]
+	job.list = [2, 11, 16, 24, 2, 5, 25, 1]
 	d._mask_inputs(Vector2i(0, 0), job)
 	Decoratives._run_job(job)
 	var g: Array = job.groups[0] if not job.groups.is_empty() else [null, PackedFloat32Array(), 0, null, 0]
 	var buffer: PackedFloat32Array = g[1]
-	check(int(g[2]) == 2 and int(g[4]) == 1 and buffer.size() == 2 * Decoratives.STRIDE and floori(buffer[3]) == 5
-		and buffer[Decoratives.STRIDE + 15] == 0.0, "a tuft reaching under a building stays flat, one in the open rises: %s" % [g.slice(2)])
+	# (The picture is a tile wide: from the west half of tile 11 it ends short of the silo at 12.)
+	var reach_ok := int(g[2]) == 25 and buffer.size() == 25 * Decoratives.STRIDE
+	var flat_ones := 0
+	var open_rises := false
+	for i in (int(g[2]) if reach_ok else 0):
+		var x := buffer[i * Decoratives.STRIDE + 3]
+		var rises := buffer[i * Decoratives.STRIDE + 15] > 0.5
+		reach_ok = reach_ok and rises == (floori(x + 0.5) < 12)
+		flat_ones += 0 if rises else 1
+		open_rises = open_rises or (rises and floori(x) == 5)
+	check(reach_ok and open_rises and flat_ones > 0 and flat_ones < 24, "tufts reaching under a building stay flat, those beside it and one in the open rise: %d flat" % flat_ones)
 
 	# Mined: the silo's ground grows again. Concrete laid: it goes there.
 	a.entities.erase(1)
@@ -539,6 +694,191 @@ func _mask_checks() -> void:
 	d._process(0.0)
 	d.finish_jobs()
 	check(d._chunks[Vector2i(0, 0)] == node, "a change that leaves the mask as it was keeps the chunk's clutter")
+	d.queue_free()
+	world.queue_free()
+
+
+## A standing plant on a chunk's last column, and a floor laid right beside it in the next chunk: the plant moves off
+## the border, though nothing changed in its own chunk. And the pictures of a list before this one go once all is built.
+func _border_checks() -> void:
+	Decoratives._index["test-card"] = {"layer": "object", "box": [-0.5, -0.5, 0.5, 0.5],
+		"pics": [["base/graphics/decorative/test.png", 0, 0, 32, 32, 0.5, 0, 0]]}
+	Decoratives._kind_data.erase("test-card")
+	var world := MaskWorld.new()
+	add_child(world)
+	world.protos.add_tiles([[1, "grass-1", 60, 90, 30], [2, "concrete", 120, 120, 120]])
+	var a := FakeChunk.new()
+	var b := FakeChunk.new()
+	for cv: FakeChunk in [a, b]:
+		cv.tile_ids.resize(1024)
+		cv.tile_ids.fill(1)
+	a.tile_ids[0] = 2  # some floor of its own already: only the plant's place can tell the change
+	b.tile_ids[33] = 2
+	world.chunks = {Vector2i(0, 0): a, Vector2i(1, 0): b}
+	var d: Node3D = Decoratives.new()
+	d.world = world
+	add_child(d)
+	d.handle({"t": "dprotos", "l": [[1, "test-card"]]})
+	d.handle({"t": "dec", "cx": 0, "cy": 0, "part": 1, "parts": 1, "l": [1, 31, 16, 24]})
+	d.handle({"t": "dec", "cx": 1, "cy": 0, "part": 1, "parts": 1, "l": [1, 9, 9, 1]})
+	for step in 3:
+		d.finish_jobs()
+		d._process(0.0)
+	var before := _farthest_east(d, Vector2i(0, 0))
+	b.tile_ids[16 * 32] = 2
+	b.content_rev += 1
+	world.tiles_changed.emit(Vector2i(1, 0))
+	Decoratives._retired = [{"old": null}]
+	d._process(0.0)
+	var held := not Decoratives._retired.is_empty()
+	for step in 4:
+		d.finish_jobs()
+		d._process(0.0)
+	var after := _farthest_east(d, Vector2i(0, 0))
+	check(before > 31.75 and before < 32.0 and after <= 31.75 and after > 31.0,
+		"a standing plant moves away from what is built across the chunk's border: %.2f, then %.2f" % [before, after])
+	check(held and Decoratives._retired.is_empty(), "the pictures read before stay while chunks are built again, and go after")
+	d.queue_free()
+	world.queue_free()
+
+
+func _farthest_east(d: Node3D, c: Vector2i) -> float:
+	var east := -INF
+	var node: Node3D = d._chunks.get(c)
+	if node != null:
+		for inst in _all(node):
+			var buffer: PackedFloat32Array = inst.multimesh.buffer
+			for i in range(3, buffer.size(), Decoratives.STRIDE):
+				east = maxf(east, buffer[i])
+	return east
+
+
+## Rail selection boxes are shared by pieces with different track lengths.
+## Exercise the real worker mask, including rotations, a chunk seam and mining.
+func _rail_grass_checks() -> void:
+	var world := MaskWorld.new()
+	add_child(world)
+	var kinds := ["straight-rail", "half-diagonal-rail", "curved-rail-a", "curved-rail-b",
+		"legacy-straight-rail", "legacy-curved-rail", "rail-ramp", "elevated-straight-rail", "rail-support"]
+	for i in kinds.size():
+		world.protos.add_entities([[i + 1, "test-%d" % i, kinds[i], -1.7, -0.8, 1.7, 0.8, 110, 110, 110, 1, 1]])
+	var a := FakeChunk.new()
+	var b := FakeChunk.new()
+	world.chunks = {Vector2i.ZERO: a, Vector2i.LEFT: b}
+	var d := Decoratives.new()
+	d.world = world
+	add_child(d)
+	var rail := FakeRec.new()
+	a.entities[1] = rail
+	rail.pos = Vector2(16, 16)
+	# Sample the start and end just inside each mesh, relative to the entity.
+	var ends := [
+		[Vector2(0, 0.9), Vector2(0, -0.9)], [Vector2(0.95, 1.9), Vector2(-0.95, -1.9)],
+		[Vector2(0, 1.9), Vector2(-0.95, -2.9)], [Vector2(0.95, 1.9), Vector2(-1.9, -1.9)],
+		[Vector2(0, 0.9), Vector2(0, -0.9)], [Vector2(1, 3.9), Vector2(-1.9, -2.9)]]
+	for i in ends.size():
+		var all_dirs := true
+		for dir in range(0, 16, 2):
+			rail.proto_id = i + 1
+			rail.dir = dir
+			var job := Decoratives.BuildJob.new()
+			d._mask_inputs(Vector2i.ZERO, job)
+			Decoratives._mask_of(job)
+			d._take_mask(job)
+			# These pairs of tile centres shared a rectangle in the old mask.
+			# One is under the sleepers, the other is on the outside verge.
+			if i == 0 and dir == 2:
+				check(d.blocked_at(14, 16) and not d.blocked_at(14, 15), "diagonal tracks leave the outside verge clear")
+				# The GPU gets a continuous edge even when the whole tile is
+				# excluded for point decorations. A building still wins there.
+				var inner := d._track_image.get_pixel(14, 16).r
+				var outer := d._track_image.get_pixel(14, 15).r
+				check((job.solid[16] & (1 << 14)) == 0 and inner > 0.52 and outer < 0.52
+					and lerpf(inner, outer, 0.5) < 0.52, "the grass edge follows the gravel between tile centres")
+				var overlap := Decoratives.BuildJob.new()
+				d._mask_inputs(Vector2i.ZERO, overlap)
+				overlap.spill_in = PackedInt32Array([14, 16, 15, 17])
+				Decoratives._mask_of(overlap)
+				d._take_mask(overlap)
+				check((d._mask_bytes[16 * Decoratives.MASK_CHUNKS * 4 + 1] & 64) != 0,
+					"an overlapping solid footprint stays blocked even where track centres already excluded roots")
+			if i == 0 and dir == 6:
+				check(d.blocked_at(14, 15) and not d.blocked_at(14, 16), "rotating the diagonal swaps the protected side")
+			if i in [1, 2] and dir == 0:
+				check(d.blocked_at(15, 16) and not d.blocked_at(14, 16), "%s follows the sleepers along the verge" % kinds[i])
+			var points: Array = ends[i]
+			if dir & 2 and i == 0:
+				points = [Vector2(-0.9, 0.9), Vector2(0.9, -0.9)]
+			if dir & 2 and i == 4:
+				points = [Vector2(0.1, -0.9), Vector2(0.9, -0.1)]
+			for offset: Vector2 in points:
+				if dir & 2 and i != 0 and i != 4:
+					offset.x *= -1
+				var at := rail.pos + offset.rotated((dir >> 2) * PI * 0.5)
+				all_dirs = all_dirs and d.blocked_at(floori(at.x), floori(at.y))
+		check(all_dirs, "%s protects both ends of the track in every orientation" % kinds[i])
+	rail.dir = 0
+	for id in [7, 8, 9]:
+		rail.proto_id = id
+		var probe := Decoratives.BuildJob.new()
+		d._mask_inputs(Vector2i.ZERO, probe)
+		Decoratives._mask_of(probe)
+		d._take_mask(probe)
+		check(d.blocked_at(16, 23) == (id == 7) and d.blocked_at(16, 16) == (id == 9),
+			"%s only clears ground contact" % kinds[id - 1])
+	rail.proto_id = 1
+	rail.pos = Vector2(0, 15)
+	d.handle({"t": "dprotos", "l": [[1, "test-tuft-grass"]]})
+	for x in [-1, 0]:
+		var col := 31 if x == -1 else 0
+		d.handle({"t": "dec", "cx": x, "cy": 0, "part": 1, "parts": 1, "l": [1, col, 14, 1, 1, col, 15, 1]})
+	for step in 3:
+		d.finish_jobs()
+		d._process(0.0)
+	check(d.blocked_at(-1, 14) and d.blocked_at(0, 15) and not d.blocked_at(1, 15)
+		and _instances(d) == 0, "a straight rail clears both sides of a chunk seam and keeps the verge")
+	a.entities.clear()
+	a.content_rev += 1
+	world.entities_changed.emit(Vector2i.ZERO)
+	for step in 3:
+		d._process(0.0)
+		d.finish_jobs()
+	check(not d.blocked_at(-1, 14) and not d.blocked_at(0, 15) and _instances(d) == 4,
+		"mining the rail releases both chunks for grass")
+	# The diagonal crosses x=0 between the two samples on its centreline.
+	rail.dir = 2
+	a.entities[1] = rail
+	a.content_rev += 1
+	world.entities_changed.emit(Vector2i.ZERO)
+	for step in 3:
+		d._process(0.0)
+		d.finish_jobs()
+	var west: PackedByteArray = d._track_fields.get(Vector2i.LEFT, PackedByteArray())
+	var east: PackedByteArray = d._track_fields.get(Vector2i.ZERO, PackedByteArray())
+	check(west.size() == 1024 and east.size() == 1024 and west[15 * 32 + 31] >= 128 and east[14 * 32] >= 128
+		and d.blocked_at(-1, 15) and d.blocked_at(0, 14) and not d.blocked_at(-2, 14),
+		"diagonal clearance crosses x=0 without widening the verge")
+	a.entities.clear()
+	a.content_rev += 1
+	world.entities_changed.emit(Vector2i.ZERO)
+	for step in 3:
+		d._process(0.0)
+		d.finish_jobs()
+	check(d._track_fields.is_empty() and d._track_slots.is_empty() and d._track_image.get_pixel(1023, 15).r == 0.0
+		and not d.blocked_at(-1, 15) and not d.blocked_at(0, 14) and _instances(d) == 4,
+		"mining a diagonal clears both track fields and restores the grass")
+	rail.dir = 0
+	# The track now lies entirely in the right chunk. Clumps in the left
+	# chunk can still lean over it even though their roots stay unblocked.
+	rail.pos = Vector2(1, 15)
+	a.entities[1] = rail
+	a.content_rev += 1
+	world.entities_changed.emit(Vector2i.ZERO)
+	for step in 3:
+		d._process(0.0)
+		d.finish_jobs()
+	check(d._grass_clipped.has(Vector2i.LEFT) and not d.blocked_at(-1, 14)
+		and d.blocked_at(0, 14) and _instances(d) == 2, "grass across the seam keeps its roots and clips overhanging blades")
 	d.queue_free()
 	world.queue_free()
 
@@ -893,7 +1233,7 @@ func _sheet_checks(_dir: String) -> void:
 	blue_img.fill(Color(0.05, 0.2, 0.95, 1.0))
 	blue_img.save_png(pack_root.path_join("decoratives/green-carpet-grass.png"))
 	ModelPacks.set_decor_on(true)
-	ModelPacks.configure("", [], [])
+	ModelPacks.configure("", [], [ModelPacks.LAST_ID])
 	Decoratives._sync_packs()
 	var before_pack: Decoratives.KindData = Decoratives._kind_data_for("green-carpet-grass")
 	var before_px := before_pack.atlas.get_pixel(8, 8) if before_pack != null and before_pack.atlas != null else Color.BLACK
@@ -916,7 +1256,7 @@ func _sheet_checks(_dir: String) -> void:
 	check(fallback_kd != null and fallback_px.g > fallback_px.b,
 		"ModelPacks.set_decor_on(false) restores install decorative picture (%s)" % [fallback_px])
 	ModelPacks.set_decor_on(true)
-	ModelPacks.configure("", [], [])
+	ModelPacks.configure("", [], [ModelPacks.LAST_ID])
 	Decoratives._sync_packs()
 	DirAccess.remove_absolute(pack_root.path_join("decoratives/green-carpet-grass.png"))
 	DirAccess.remove_absolute(pack_root.path_join("decoratives"))
@@ -930,6 +1270,10 @@ func _sheet_checks(_dir: String) -> void:
 	var mdir := ProjectSettings.globalize_path("user://decor-test-3d")
 	var mpack := mdir.path_join("Decor3D/decoratives")
 	DirAccess.make_dir_recursive_absolute(mpack)
+	var manifest := mpack.get_base_dir().path_join("pack.json")
+	var decor_manifest := FileAccess.open(manifest, FileAccess.WRITE)
+	decor_manifest.store_string(JSON.stringify({"shading": "pbr"}))
+	decor_manifest.close()
 	var rock := FileAccess.get_file_as_bytes(ProjectSettings.globalize_path("res://assets/models/packs/placeholders/big-rock.glb"))
 	for dn in ["green-hairy-grass", "green-carpet-grass", "garballo"]:
 		var mf := FileAccess.open(mpack.path_join(dn + ".glb"), FileAccess.WRITE)
@@ -940,6 +1284,12 @@ func _sheet_checks(_dir: String) -> void:
 	ModelPacks.configure(mdir, ["dir:Decor3D"], [])
 	ModelPacks.wait()
 	Decoratives._sync_packs()
+	# Met on a worker first, as by a chunk's job: from the hand-over on the main thread reads no model file.
+	var kinds_met := ["green-hairy-grass", "green-carpet-grass", "garballo"]
+	Decoratives._model_mesh_cache.clear()
+	var main_reads: int = Decoratives.main_reads
+	var meeting := WorkerThreadPool.add_group_task(func(i: int) -> void: Decoratives._kind_data_for(kinds_met[i]), kinds_met.size())
+	WorkerThreadPool.wait_for_group_task_completion(meeting)
 	var kd_grass: Decoratives.KindData = Decoratives._kind_data_for("green-hairy-grass")
 	var kd_carpet: Decoratives.KindData = Decoratives._kind_data_for("green-carpet-grass")
 	var kd_garballo: Decoratives.KindData = Decoratives._kind_data_for("garballo")
@@ -948,11 +1298,19 @@ func _sheet_checks(_dir: String) -> void:
 		"a pack provides 3D .glb paths for raised grass, carpets, and upright object decoratives")
 	var k_grass: Decoratives.Kind = Decoratives._kind("green-hairy-grass", kd_grass)
 	var k_garballo: Decoratives.Kind = Decoratives._kind("garballo", kd_garballo)
+	Decoratives._kind("green-carpet-grass", kd_carpet)
+	check(Decoratives.main_reads == main_reads and Decoratives._model_mesh_cache.size() == kinds_met.size(),
+		"their model files were read by the worker, none on the main thread (%d)" % (Decoratives.main_reads - main_reads))
 	check(k_grass != null and k_grass.is_model and k_grass.model_meshes.size() == 1 and k_grass.model_meshes[0] != null
 		and k_grass.grass_material != null and k_grass.grass_material.shader == Decoratives.SHADER_MODEL
 		and k_garballo != null and k_garballo.is_model and k_garballo.model_meshes[0] != null
 		and k_garballo.model_materials[0].shader == Decoratives.SHADER_MODEL,
 		"3D decorative models build MultiMesh-ready meshes with decorative_model.gdshader")
+	for mat: ShaderMaterial in [k_grass.grass_material, k_garballo.model_materials[0]]:
+		check(mat.get_shader_parameter("pbr") == true and mat.get_shader_parameter("picture") is Texture2D
+			and mat.get_shader_parameter("use_normal") == true and mat.get_shader_parameter("normal_picture") is Texture2D
+			and mat.get_shader_parameter("use_orm") == true and mat.get_shader_parameter("orm_picture") is Texture2D,
+			"raised and upright decoratives keep the pack's albedo, normal and ORM textures")
 	var md := Decoratives.new()
 	var mworld := FakeWorld.new()
 	var mfocus := Node3D.new()
@@ -991,11 +1349,12 @@ func _sheet_checks(_dir: String) -> void:
 	mrig.queue_free()
 	mfocus.queue_free()
 	ModelPacks.set_decor_models_on(sheet_was_dm)
-	ModelPacks.configure("", [], [])
+	ModelPacks.configure("", [], [ModelPacks.LAST_ID])
 	Decoratives._sync_packs()
 	for dn in ["green-hairy-grass", "green-carpet-grass", "garballo"]:
 		DirAccess.remove_absolute(mpack.path_join(dn + ".glb"))
 	DirAccess.remove_absolute(mpack)
+	DirAccess.remove_absolute(manifest)
 	DirAccess.remove_absolute(mdir.path_join("Decor3D"))
 	DirAccess.remove_absolute(mdir)
 

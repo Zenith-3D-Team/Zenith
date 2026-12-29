@@ -44,6 +44,12 @@ public:
 			const AABB &p_whole, const PackedInt32Array &p_lod, double p_error,
 			const PackedInt32Array &p_remap = PackedInt32Array()) const;
 
+	// Thins swept tubes (a tree's trunk, branches and twigs) in welded geometry: fewer sides, rings left
+	// out, and an end thinner than `p_error` drawn to a point, with no vertex of the tube further than
+	// `p_error` tiles from what is left. No tube is dropped or shortened by more than that. Parts that are
+	// no such tube keep their triangles. Returns indices into `p_verts`.
+	PackedInt32Array simplify_tubes(const PackedVector3Array &p_verts, const PackedInt32Array &p_idx, double p_error) const;
+
 	// Coplanar overlap check across surfaces: [total_area, on_surfaces_dict, covered_tris_dict].
 	Array fights(const Array &p_surfaces, const Array &p_indices) const;
 

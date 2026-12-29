@@ -16,7 +16,7 @@ class FrameBudgetNative : public RefCounted {
 	GDCLASS(FrameBudgetNative, RefCounted)
 
 public:
-	static constexpr int N_SYS = 23;
+	static constexpr int N_SYS = 24;
 	static constexpr int64_t TARGET_USEC = 16667;
 	static constexpr int64_t RESERVE_USEC = 5000;
 	static constexpr int64_t POOL_MIN = 3000;
@@ -60,7 +60,8 @@ public:
 		SYS_FAR_INSTALL = 19,
 		SYS_LOD_INSTALL = 20,
 		SYS_ANIM_MIGRATE = 21,
-		SYS_MOVER_MIGRATE = 22
+		SYS_MOVER_MIGRATE = 22,
+		SYS_EFFECTS = 23
 	};
 
 	struct SysInfo {

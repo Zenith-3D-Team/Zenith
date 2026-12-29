@@ -27,9 +27,11 @@ const LaneModelShader := preload("res://shaders/belt_lane_model.gdshader")
 const LaneModelCutShader := preload("res://shaders/belt_lane_model_cut.gdshader")
 const LaneModelBlendShader := preload("res://shaders/belt_lane_model_blend.gdshader")
 const ItemShadowShader := preload("res://shaders/item_shadow.gdshader")
+const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const BLEND_TWINS := {ItemOwnShader: ItemOwnBlendShader, LaneModelShader: LaneModelBlendShader, LaneModelCutShader: LaneModelBlendShader}
 const CUT_TWINS := {ItemOwnShader: ItemOwnCutShader, LaneModelShader: LaneModelCutShader, LaneModelCutShader: LaneModelCutShader}
 const ModelTextures := preload("res://scripts/world/model_textures.gd")
+const ModelFile := preload("res://scripts/world/model_file.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Looks := preload("res://scripts/world/looks.gd")
@@ -65,11 +67,28 @@ const PBR_META := &"item_pbr"
 ## `--item-materials=old`: a modeller's item model drawn by its colours and one shared picture alone, as
 ## before 0.2.2 (own_look off).
 static var own_materials := not Switches.has("--item-materials=old")
-## An own-look item's see-through surfaces (a flask's glass and liquid) are alpha-hashed: dithered in the opaque
-## pass, so overlapping flasks on a belt never blend in an unstable order (Godot sorts transparent draws per
-## MultiMesh, not per instance; the temporal AA / FSR / DLSS smooth the stipple). `--item-glass=old`: blended in
-## the transparent pass, as before (dressed).
+## A flask (a smooth see-through surface whose picture has the glass and the liquid in it: _flask_parts) is drawn with
+## its file's own material, as its maker made it, in two parts: the liquid inside in the opaque pass, the glass round
+## it blended in the transparent pass. So the liquid shows through real glass without grain, and flasks that overlap
+## on a belt can't paint their liquid over the glass in front (Godot sorts transparent draws per MultiMesh, not per
+## instance). Other see-through surfaces are alpha-hashed in the opaque pass.
+## `--item-glass=old`: the whole surface blended, as before 0.3.2 (overlapping flasks flicker).
 static var glass_blend := Switches.has("--item-glass=old")
+## `--item-glass=dither`: the whole flask alpha-hashed in the opaque pass, as in 0.3.2 and 0.3.3 (grainy).
+static var glass_dither := Switches.has("--item-glass=dither")
+## `--item-glass=lit`: the flask painted as glass on its outer shell, opaque (item_pbr.gdshaderinc item_glass): the
+## liquid's colour in it as high as the liquid stands, with a light rim, and nothing seen through it.
+static var glass_painted := Switches.has("--item-glass=lit")
+## Alpha under which a pixel of a glass surface is the glass itself, over it what the glass holds, and the roughness up to which a see-through surface is glass.
+const GLASS_ALPHA := 0.9
+const GLASS_SMOOTH := 0.35
+## The glass's own colour (linear), how much of it lies over the liquid, how much of the liquid's colour shows in the
+## empty neck, and the liquid's share of light: it is lit through the glass from every side, not from the front alone.
+const GLASS_COLOR := Color(0.30, 0.32, 0.34)
+const GLASS_OVER := 0.04
+const GLASS_NECK_TINT := 0.35
+const GLASS_LIQUID_LIGHT := 2.2
+const GLASS_META := &"item_glass_info"
 ## `--item-lod=off`: keep multi-surface own-material items (transparent glass, multi-pass) at all distances
 ## instead of switching to a merged single-surface opaque mesh at mid/far range.
 static var item_lod := Switches.on("--item-lod")
@@ -100,6 +119,12 @@ const LOD2_MAT_META := &"item_lod2_mat"
 const LOD2_FLAG_META := &"item_lod2_mesh"
 const LOD_STATS_META := &"item_lod_stats"
 const SHADOW_BOX_META := &"item_shadow_box"
+const SHADOW_SILHOUETTE_META := &"item_shadow_silhouette"
+const BELT_MASKS_META := &"item_belt_masks"
+## One mask covers the item plus 0.075 tiles on each side, beyond the 0.055 contact fade.
+const BELT_MASK_SCALE := 4.0
+const BELT_MASK_MARGIN := ContactShade.MASK_MARGIN / BELT_MASK_SCALE
+const BELT_MASK_RANGE := ContactShade.MASK_RANGE / BELT_MASK_SCALE
 ## Meta on a mesh holding its surfaces' arrays on the CPU, the same name and meaning as ModelLods.ARRAYS_META
 ## (model_library.gd keeps them on buildings): Mesh.surface_get_arrays and ArrayMesh.duplicate() read a
 ## surface back from the RenderingServer, which waits for the render thread when it runs on its own (a frame or
@@ -257,6 +282,8 @@ static func mesh_for(item: String, variant := 0) -> Mesh:
 		mesh = read(path)
 		Probing.add("gi_model_load", t0)
 		Probing.count("item_models")
+		if mesh == null and _other_path(key, path):
+			return mesh_for(item, variant)
 	_cache[key] = mesh
 	_paths[key] = path
 	_pbrs[key] = ModelPacks.pbr(path) if path != "" else false
@@ -281,8 +308,7 @@ static func _follow_packs() -> void:
 	_packs_version = ModelPacks.version
 	var changed := false
 	for key: String in _cache.keys():
-		var at := key.rfind("#")
-		var path := ModelPacks.item_model_path(key, 0) if at < 0 else ModelPacks.item_model_path(key.substr(0, at), int(key.substr(at + 1)))
+		var path := _path_of(key)
 		var pbr_now := ModelPacks.pbr(path) if path != "" else false
 		if path != str(_paths.get(key, "")) or pbr_now != bool(_pbrs.get(key, false)):
 			_cache.erase(key)
@@ -322,7 +348,16 @@ static func read(path: String) -> Mesh:
 ## (_read_scene) when scenes_later. `--item-scenes-later=old`: every res:// item through its imported scene, its
 ## .glb not looked at (0.3.1's exported game, which had no item .glb files).
 static func _main_only(path: String, is_pbr: bool) -> bool:
-	return path.begins_with("res://") and not (is_pbr and not scenes_old and FileAccess.file_exists(path))
+	if not path.begins_with("res://"):
+		return false
+	if is_pbr and not scenes_old:
+		return not FileAccess.file_exists(path)
+	# An item's imported scene is always there, so it isn't looked for: ready() asks this on the main thread, and a look
+	# at the disk costs 0.03-0.4 ms an item there.
+	if not path.contains("/decoratives/"):
+		return true
+	# A built-in decorative is exported as its .glb alone (addons/zenith_export): no scene to take, PBR or not.
+	return ResourceLoader.exists(path) or not FileAccess.file_exists(path)
 
 
 ## --item-scenes-later: Zenith's own imported item scenes without PBR (res://, read through ResourceLoader) are read
@@ -365,14 +400,16 @@ static func _scene_mesh(packed: PackedScene) -> Mesh:
 static func _read_gltf(path: String, is_pbr: bool, owns: bool) -> Mesh:
 	var doc := GLTFDocument.new()
 	var state := GLTFState.new()
-	if doc.append_from_file(path, state) != OK:
-		push_warning("[models] item model %s can't be read" % path)
+	var read := ModelTextures.read_glb(path)
+	state.filename = path.get_file().get_basename()  # (the scene's name where the file gives none)
+	if ModelFile.append(doc, state, path, read) != OK:
 		return null
 	if own_materials and pictures:
-		ModelTextures.prepare(path, state, owns)
+		ModelTextures.prepare(path, state, owns, read)
 	var has_file_tan := _gltf_has_tangents(state)
 	var root := doc.generate_scene(state)
 	if root == null:
+		ModelFile.left_out(path, "Zenith can't read it")
 		return null
 	var mesh: Mesh = null
 	for node in root.find_children("*", "MeshInstance3D", true, false):
@@ -380,6 +417,8 @@ static func _read_gltf(path: String, is_pbr: bool, owns: bool) -> Mesh:
 		mesh = _finish_mesh((node as MeshInstance3D).mesh, path, is_pbr, has_file_tan)
 		break
 	root.free()
+	if mesh == null:
+		ModelFile.left_out(path, "it has no mesh in its scene")
 	return mesh
 
 
@@ -623,6 +662,126 @@ static func _mean_texture_color(tex: Texture2D) -> Color:
 	return Color(sum.r / weight, sum.g / weight, sum.b / weight, 1.0)
 
 
+## Whether glass is painted on an opaque shell (`--item-glass=lit`).
+static func glass_lit() -> bool:
+	return glass_painted and not glass_blend and not glass_dither
+
+
+## Whether a flask is drawn as its liquid, opaque, inside its blended glass (the default).
+static func glass_split() -> bool:
+	return not glass_painted and not glass_blend and not glass_dither
+
+
+## [whether file material `src` is glass, its metal factor]. Glass: a see-through surface (glTF BLEND) whose see-through
+## pixels are smooth, and that doesn't glow. It keeps the file's metal, so it looks as its maker made it. Painted as
+## glass (`--item-glass=lit`), a metal picture that marks those very pixels as metal (metal 1 all over: Vasillo's
+## flasks) is left out: the paint has its own highlights. [false, src.metallic] for any other material.
+static func glass_info(src: BaseMaterial3D) -> Array:
+	if src == null:
+		return [false, 0.0]
+	if glass_blend or glass_dither or not is_see_through(src) or src.emission_enabled:
+		return [false, src.metallic]
+	if not src.has_meta(GLASS_META):
+		src.set_meta(GLASS_META, _read_glass(src))
+	var info: Array = src.get_meta(GLASS_META)
+	return info if glass_lit() or not bool(info[0]) else [true, src.metallic]
+
+
+## glass_info's reading of the file's pictures: [glass, the metal factor when painted as glass].
+static func _read_glass(src: BaseMaterial3D) -> Array:
+	var img := _readable_image(src.albedo_texture)
+	var orm := _readable_image(src.metallic_texture if src.metallic_texture != null else src.roughness_texture)
+	var rough := 0.0
+	var metal := 0.0
+	var n := 0
+	for y in 16:
+		for x in 16:
+			var uv := Vector2(x + 0.5, y + 0.5) / 16.0
+			if src.albedo_color.a * (_sample_image(img, uv).a if img != null else 1.0) >= GLASS_ALPHA:
+				continue
+			var rm := _sample_image(orm, uv) if orm != null else Color.WHITE
+			rough += rm.g
+			metal += rm.b
+			n += 1
+	if n > 0 and src.roughness * rough / n <= GLASS_SMOOTH:
+		return [true, 0.0 if src.metallic * metal / n > 0.5 else src.metallic]
+	return [false, src.metallic]
+
+
+## A glass surface whose one picture has the glass and what it holds (a flask in one surface): {"held", "neck": linear
+## colours of the flask where the liquid stands and above it, "top": the liquid's height, "mouth": where the glass's
+## lip begins, "keep": per triangle, whether it is glass (not the liquid inside), "cols" and "tris": linear colours per
+## vertex and triangle, for the far forms (opaque, the liquid's triangles left out)}. {} for any other surface.
+static func _flask_parts(arrays: Array, src: BaseMaterial3D) -> Dictionary:
+	if src == null or src.albedo_texture == null or not bool(glass_info(src)[0]):
+		return {}
+	var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var uv_v: Variant = arrays[Mesh.ARRAY_TEX_UV]
+	var idx_v: Variant = arrays[Mesh.ARRAY_INDEX]
+	var img := _readable_image(src.albedo_texture)
+	if img == null or not (uv_v is PackedVector2Array) or (uv_v as PackedVector2Array).size() != verts.size():
+		return {}
+	var uvs := uv_v as PackedVector2Array
+	var has_idx := idx_v is PackedInt32Array and not (idx_v as PackedInt32Array).is_empty()
+	var idx := idx_v as PackedInt32Array if has_idx else PackedInt32Array(range(verts.size()))
+	var tint := src.albedo_color.srgb_to_linear()
+	var n := idx.size() / 3
+	var is_glass := PackedByteArray()
+	is_glass.resize(n)
+	var tris := PackedColorArray()
+	tris.resize(n)
+	var held := Color(0.0, 0.0, 0.0)
+	var held_area := 0.0
+	var shell := Color(0.0, 0.0, 0.0, 0.0)  # the glass's own colour and alpha, area-weighted
+	var shell_area := 0.0
+	var inner := AABB()
+	var outer := AABB()
+	for t in n:
+		var a := idx[t * 3]
+		var b := idx[t * 3 + 1]
+		var c := idx[t * 3 + 2]
+		var px := _sample_image(img, (uvs[a] + uvs[b] + uvs[c]) / 3.0)
+		var lin := px.srgb_to_linear() * tint
+		var box := AABB(verts[a], Vector3.ZERO).expand(verts[b]).expand(verts[c])
+		if px.a * src.albedo_color.a < GLASS_ALPHA:
+			is_glass[t] = 1
+			outer = box if not outer.has_surface() and outer.size == Vector3.ZERO else outer.merge(box)
+			var glass_area := (verts[b] - verts[a]).cross(verts[c] - verts[a]).length()
+			shell += Color(lin.r, lin.g, lin.b, px.a * src.albedo_color.a) * glass_area
+			shell_area += glass_area
+			continue
+		var area := (verts[b] - verts[a]).cross(verts[c] - verts[a]).length()
+		held += lin * area
+		held_area += area
+		inner = box if held_area == area else inner.merge(box)
+		tris[t] = lin
+	if held_area <= 0.0 or not outer.grow(0.002).encloses(inner):
+		return {}
+	var full: Color
+	var neck: Color
+	if glass_lit():
+		held = held * (GLASS_LIQUID_LIGHT / held_area)
+		held = Color(minf(held.r, 1.0), minf(held.g, 1.0), minf(held.b, 1.0))
+		full = held.lerp(GLASS_COLOR, GLASS_OVER)
+		neck = GLASS_COLOR.lerp(held, GLASS_NECK_TINT)
+	else:
+		# The file's own colours as they blend: the liquid behind the glass, and the glass alone above it.
+		held = held * (1.0 / held_area)
+		shell = shell * (1.0 / maxf(shell_area, 1e-9))
+		neck = Color(shell.r, shell.g, shell.b, 1.0)
+		full = Color(held.r, held.g, held.b, 1.0).lerp(neck, shell.a)
+	var top := inner.end.y + inner.size.y * 0.15
+	var cols := PackedColorArray()
+	cols.resize(verts.size())
+	for i in verts.size():
+		cols[i] = full if verts[i].y <= top else neck
+	for t in n:
+		if is_glass[t] == 1:
+			tris[t] = (cols[idx[t * 3]] + cols[idx[t * 3 + 1]] + cols[idx[t * 3 + 2]]) / 3.0
+	return {"cols": cols, "keep": is_glass, "tris": tris, "held": full, "neck": neck, "top": top,
+		"mouth": outer.end.y - outer.size.y * 0.09}
+
+
 static func _surface_enclosure(mesh: Mesh) -> Dictionary:
 	var surfaces: Array = mesh.get_meta(SURFACES_META)
 	var n := mini(mesh.get_surface_count(), surfaces.size())
@@ -795,7 +954,10 @@ static func lod_stats(mesh: Mesh) -> Dictionary:
 		var ov_col: Variant = override_albedo[i] if i < override_albedo.size() else null
 		var ov_em: Variant = override_em[i] if i < override_em.size() else null
 		var base_r := src.roughness if (use_pbr_maps and src != null) else 0.8
-		var base_m := src.metallic if (use_pbr_maps and src != null) else 0.0
+		var base_m := float(glass_info(src)[1]) if (use_pbr_maps and src != null) else 0.0
+		var flask := _flask_parts(arrays, src) if (own and pictures) else {}
+		if not flask.is_empty():
+			base_m = 0.0  # (the far forms: the blended colours in plain vertex colours, not metal)
 		var orm_tex: Texture2D = (src.metallic_texture if src.metallic_texture != null else src.roughness_texture) if (use_pbr_maps and src != null) else null
 		var orm_img := _readable_image(orm_tex) if (orm_tex != null and has_uv) else null
 		var norm_tex: Texture2D = src.normal_texture if (use_pbr_maps and src != null and src.normal_enabled and src.normal_texture != null and src.normal_texture != src.albedo_texture) else null
@@ -813,6 +975,8 @@ static func lod_stats(mesh: Mesh) -> Dictionary:
 		var surf_tex_w := 0.0
 		var step := maxi(1, tri_count / 500)
 		for t in range(0, tri_count, step):
+			if not flask.is_empty() and flask["keep"][t] == 0:
+				continue  # (the liquid inside: the glass round it has its colour)
 			var ia := idx[t * 3] if has_idx else t * 3
 			var ib := idx[t * 3 + 1] if has_idx else t * 3 + 1
 			var ic := idx[t * 3 + 2] if has_idx else t * 3 + 2
@@ -834,6 +998,8 @@ static func lod_stats(mesh: Mesh) -> Dictionary:
 				var px := _sample_image(albedo_img, uv_c)
 				if px.a > 0.05:
 					tex_c = px.srgb_to_linear()
+			if not flask.is_empty():
+				tex_c = flask["tris"][t]
 			if albedo_tex != null:
 				surf_tex_sum += Vector3(tex_c.r, tex_c.g, tex_c.b) * area
 				surf_tex_w += area
@@ -841,6 +1007,8 @@ static func lod_stats(mesh: Mesh) -> Dictionary:
 			if ov_col is Color:
 				var oc := ov_col as Color
 				tri_v = Vector3(oc.r, oc.g, oc.b)
+			elif not flask.is_empty():
+				tri_v = Vector3(tex_c.r, tex_c.g, tex_c.b)
 			else:
 				var vc := Color(
 					(vc_arr[ia].r + vc_arr[ib].r + vc_arr[ic].r) / 3.0,
@@ -934,6 +1102,7 @@ static func simple_mesh(mesh: Mesh) -> Mesh:
 	var emits: Array = enc["emits"]
 	var skip: Array = enc["skip"]
 	var override_col: Array = enc["override_col"]
+	var surfaces: Array = mesh.get_meta(SURFACES_META)
 	var out_verts := PackedVector3Array()
 	var out_norms := PackedVector3Array()
 	var out_cols := PackedColorArray()
@@ -957,7 +1126,10 @@ static func simple_mesh(mesh: Mesh) -> Mesh:
 			out_norms.append_array(up)
 		var vcols: Variant = arrays[Mesh.ARRAY_COLOR]
 		var ov: Variant = override_col[i]
-		if ov is Color:
+		var flask := _flask_parts(arrays, (surfaces[i] as Array)[0] as BaseMaterial3D) if pictures else {}
+		if not flask.is_empty():
+			out_cols.append_array(flask["cols"])
+		elif ov is Color:
 			var fill := PackedColorArray()
 			fill.resize(verts.size())
 			fill.fill(ov as Color)
@@ -974,12 +1146,17 @@ static func simple_mesh(mesh: Mesh) -> Mesh:
 				cols[k] = Color(vc.r * mult.r + em.r, vc.g * mult.g + em.g, vc.b * mult.b + em.b, 1.0)
 			out_cols.append_array(cols)
 		var idx: Variant = arrays[Mesh.ARRAY_INDEX]
+		var from := out_idx.size()
 		if idx is PackedInt32Array and not (idx as PackedInt32Array).is_empty():
 			for t in (idx as PackedInt32Array):
 				out_idx.append(base_v + t)
 		else:
 			for k in verts.size():
 				out_idx.append(base_v + k)
+		if not flask.is_empty():
+			var kept := _kept_indices(out_idx.slice(from), flask["keep"])
+			out_idx = out_idx.slice(0, from)
+			out_idx.append_array(kept)
 	if out_verts.is_empty():
 		return mesh
 	var merged := []
@@ -1801,6 +1978,7 @@ static func lod_material_for(mesh: Mesh) -> ShaderMaterial:
 	m.shader = Looks.shader_for(ItemShader)
 	if use_pic:
 		m.set_shader_parameter("picture", tex)
+		ModelTextures.set_nearest(m, "picture", tex)
 		m.set_shader_parameter("use_picture", true)
 	m.set_shader_parameter("exposure", _lod_exposure(mesh, lod))
 	if lod == mesh and has_own(mesh) and not needs_lod(mesh):
@@ -1834,6 +2012,81 @@ static func lod2_material_for(mesh: Mesh) -> ShaderMaterial:
 	_apply_lod_shading_params(m, mesh, false, true)
 	mesh.set_meta(LOD2_MAT_META, m)
 	return m
+
+
+## Project the original triangles once per variant during batch setup. Flattening onto
+## the native contact rasterizer's XZ plane gives all heights equal weight. In particular,
+## empty space between disconnected pieces of ore stays empty. No per-instance work.
+static func belt_mask(mesh: Mesh, axis := 1) -> Array:
+	var masks: Dictionary = mesh.get_meta(BELT_MASKS_META, {})
+	if masks.has(axis):
+		return masks[axis]
+	var u := Vector3.BACK if axis == 0 else Vector3.RIGHT
+	var v := Vector3.BACK if axis == 1 else Vector3.UP
+	var basis := Basis(u, Vector3.ZERO, v).transposed().scaled(Vector3.ONE * BELT_MASK_SCALE)
+	var project := Transform3D(basis, Vector3.ZERO)
+	var groups := []
+	for i in mesh.get_surface_count():
+		var a := _peek(mesh, i).duplicate(false)
+		var vertices: PackedVector3Array = a[Mesh.ARRAY_VERTEX]
+		a[Mesh.ARRAY_VERTEX] = project * vertices
+		groups.append([[], a, 0])
+	var mask := ContactShade.mask_of(groups, [], false)
+	var result := []
+	if not mask.is_empty():
+		var entry := ContactShade.commit_mask(mask)
+		if not entry.is_empty():
+			var area: Rect2 = entry[0]
+			result = [Rect2(area.position / BELT_MASK_SCALE, area.size / BELT_MASK_SCALE), int(entry[1])]
+			ContactShade.item_texture()
+	masks[axis] = result
+	mesh.set_meta(BELT_MASKS_META, masks)
+	return result
+
+
+## A horizontal silhouette and, for taller models, two vertical silhouettes. All
+## projections share one surface and one shader. UVs are atlas pixels so resizing
+## the atlas never changes a cached proxy. No extra passes for individual stones.
+static func shadow_silhouette_mesh(mesh: Mesh) -> ArrayMesh:
+	if mesh.has_meta(SHADOW_SILHOUETTE_META):
+		return mesh.get_meta(SHADOW_SILHOUETTE_META) as ArrayMesh
+	var box := mesh.get_aabb()
+	var c := box.get_center()
+	var p := PackedVector3Array()
+	var uv := PackedVector2Array()
+	var idx := PackedInt32Array()
+	for axis: int in [1, 0, 2]:
+		if axis != 1 and box.size.y < 0.35 * minf(box.size.x, box.size.z):
+			break
+		var mask := belt_mask(mesh, axis)
+		if mask.is_empty():
+			continue
+		var area: Rect2 = mask[0]
+		var slot: int = mask[1]
+		var tile := Vector2(slot % ContactShade.MASK_COLS, floori(float(slot) / ContactShade.MASK_COLS))
+		var plane := area.grow(-BELT_MASK_MARGIN)
+		var start := p.size()
+		for corner: Vector2 in [Vector2.ZERO, Vector2.RIGHT, Vector2.ONE, Vector2.DOWN]:
+			var xy := plane.position + corner * plane.size
+			if axis == 1:
+				p.append(Vector3(xy.x, c.y, xy.y))
+			elif axis == 0:
+				p.append(Vector3(c.x, xy.y, xy.x))
+			else:
+				p.append(Vector3(xy.x, xy.y, c.z))
+			uv.append((tile + (xy - area.position) / area.size) * ContactShade.MASK_SIZE)
+		idx.append_array([start, start + 1, start + 2, start, start + 2, start + 3])
+	if p.is_empty():
+		return shadow_box_mesh(mesh)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = p
+	arrays[Mesh.ARRAY_TEX_UV] = uv
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var out := ArrayMesh.new()
+	_add(out, arrays, 0)
+	mesh.set_meta(SHADOW_SILHOUETTE_META, out)
+	return out
 
 
 ## Closed 8-vertex, 12-triangle AABB shadow proxy matching `mesh.get_aabb()`, clamped to >= 0.02
@@ -1877,21 +2130,52 @@ static func dressed(mesh: Mesh, shader: Shader) -> Mesh:
 	var copies: Dictionary = mesh.get_meta(DRESSED_META, {})
 	if copies.has(shader):
 		return copies[shader]
-	var out := copy_mesh(mesh)
+	var flasks := _flasks(mesh)
+	var split := glass_split()
 	var surfaces: Array = mesh.get_meta(SURFACES_META)
-	var blend: Shader = BLEND_TWINS.get(shader) if glass_blend else null
+	var glass_parts := {}  # a split flask's glass: its surface in `out` -> the surface of `mesh` it is of
+	var out: ArrayMesh
+	if flasks.is_empty():
+		out = copy_mesh(mesh)
+	elif not split:
+		out = _flask_surfaces(mesh, flasks, true)  # (painted: the liquid the shell hides left out)
+	else:
+		# Each flask's surface keeps the liquid; its glass is a surface of its own, after the others.
+		out = _flask_surfaces(mesh, flasks, false)
+		surfaces = surfaces.duplicate()
+		for i: int in flasks:
+			_add(out, _flask_arrays(_peek(mesh, i), (flasks[i] as Dictionary)["keep"], true))
+			out.surface_set_material(out.get_surface_count() - 1, mesh.surface_get_material(i))
+			glass_parts[out.get_surface_count() - 1] = i
+			surfaces.append(surfaces[i])
+		out.set_meta(SURFACES_META, surfaces)
+	var blend: Shader = BLEND_TWINS.get(shader) if glass_blend or not glass_parts.is_empty() else null
 	var cut: Shader = CUT_TWINS.get(shader)
 	var has_tan := has_tangents(mesh)
 	var see_through: Array[int] = []
 	for i in mini(out.get_surface_count(), surfaces.size()):
 		var s: Array = surfaces[i]
 		var src := s[0] as BaseMaterial3D
-		var glass := blend != null and is_see_through(src)
-		var use_cut := not glass and cut != null and src != null and (
+		var glass := blend != null and (glass_parts.has(i) or (glass_blend and is_see_through(src)))
+		var use_cut := not glass and not flasks.has(i) and cut != null and src != null and (
 			src.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 			or (is_see_through(src) and not glass_blend))
 		var target_shader: Shader = blend if glass else (cut if use_cut else shader)
-		out.surface_set_material(i, own_material(src, bool(s[1]), Looks.shader_for(target_shader), pbr_material(mesh) != null, has_tan))
+		var m := own_material(src, bool(s[1]), Looks.shader_for(target_shader), pbr_material(mesh) != null, has_tan)
+		if flasks.has(i) or glass_parts.has(i):
+			# A flask's part has flat colours of its own: no picture fade to the whole model's mean far off.
+			m.set_shader_parameter("flask_part", true)
+		if flasks.has(i):
+			m.set_shader_parameter("alpha_mode", 0)
+		if flasks.has(i) and not split:
+			var flask: Dictionary = flasks[i]
+			var held: Color = flask["held"]
+			var neck: Color = flask["neck"]
+			m.set_shader_parameter("glass_lit", true)
+			m.set_shader_parameter("glass_held", Vector3(held.r, held.g, held.b))
+			m.set_shader_parameter("glass_neck", Vector3(neck.r, neck.g, neck.b))
+			m.set_shader_parameter("glass_y", Vector2(flask["top"], flask["mouth"]))
+		out.surface_set_material(i, m)
 		if glass:
 			see_through.append(i)
 	_order_glass(out, see_through)
@@ -1904,8 +2188,61 @@ static func dressed(mesh: Mesh, shader: Shader) -> Mesh:
 	out.remove_meta(LOD2_MAT_META)
 	out.remove_meta(LOD_STATS_META)
 	out.remove_meta(SHADOW_BOX_META)
+	out.remove_meta(SHADOW_SILHOUETTE_META)
+	out.remove_meta(BELT_MASKS_META)
 	copies[shader] = out
 	mesh.set_meta(DRESSED_META, copies)
+	return out
+
+
+## `mesh`'s surfaces that are flasks (_flask_parts), by surface.
+static func _flasks(mesh: Mesh) -> Dictionary:
+	var out := {}
+	if not (glass_lit() or glass_split()) or not pictures:
+		return out
+	var surfaces: Array = mesh.get_meta(SURFACES_META)
+	for i in mini(mesh.get_surface_count(), surfaces.size()):
+		var src := (surfaces[i] as Array)[0] as BaseMaterial3D
+		if is_see_through(src):
+			var parts := _flask_parts(_peek(mesh, i), src)
+			if not parts.is_empty():
+				out[i] = parts
+	return out
+
+
+## copy_mesh(mesh) with each of `flasks`' surfaces holding only its glass (`glass`) or only the liquid inside it.
+static func _flask_surfaces(mesh: Mesh, flasks: Dictionary, glass: bool) -> ArrayMesh:
+	var out := ArrayMesh.new()
+	out.resource_name = mesh.resource_name
+	for key: StringName in mesh.get_meta_list():
+		if key != ARRAYS_META:
+			out.set_meta(key, mesh.get_meta(key))
+	for i in mesh.get_surface_count():
+		var arrays := _peek(mesh, i)
+		if flasks.has(i):
+			arrays = _flask_arrays(arrays, (flasks[i] as Dictionary)["keep"], glass)
+		_add(out, arrays)
+		out.surface_set_material(i, mesh.surface_get_material(i))
+	return out
+
+
+## A flask surface's arrays with the glass's triangles only (`glass`) or the liquid's (`keep`: _flask_parts'). The
+## vertices are shared; only the indices are another array.
+static func _flask_arrays(arrays: Array, keep: PackedByteArray, glass: bool) -> Array:
+	var out := arrays.duplicate()  # (shallow)
+	var n := (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	var idx_v: Variant = arrays[Mesh.ARRAY_INDEX]
+	var idx := idx_v as PackedInt32Array if idx_v is PackedInt32Array and not (idx_v as PackedInt32Array).is_empty() \
+		else PackedInt32Array(range(n))
+	out[Mesh.ARRAY_INDEX] = _kept_indices(idx, keep, 1 if glass else 0)
+	return out
+
+
+static func _kept_indices(idx: PackedInt32Array, keep: PackedByteArray, which := 1) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	for t in keep.size():
+		if keep[t] == which:
+			out.append_array(idx.slice(t * 3, t * 3 + 3))
 	return out
 
 
@@ -1957,13 +2294,15 @@ static func own_material(src: BaseMaterial3D, file_colours: bool, shader: Shader
 	m.set_shader_parameter("color", src.albedo_color if file_colours else Color.WHITE)
 	if src.albedo_texture != null:
 		m.set_shader_parameter("picture", src.albedo_texture)
+		ModelTextures.set_nearest(m, "picture", src.albedo_texture)
 		m.set_shader_parameter("use_picture", true)
 	m.set_shader_parameter("pbr_roughness", src.roughness)
-	m.set_shader_parameter("pbr_metallic", src.metallic)
+	m.set_shader_parameter("pbr_metallic", float(glass_info(src)[1]))
 	# Godot's glTF reader puts the metallic-roughness picture in both slots (B metal, G roughness).
 	var orm: Texture2D = src.metallic_texture if src.metallic_texture != null else src.roughness_texture
 	if orm != null:
 		m.set_shader_parameter("orm_picture", orm)
+		ModelTextures.set_nearest(m, "orm", orm)
 		m.set_shader_parameter("use_orm", true)
 	if src.normal_enabled and src.normal_texture != null and src.normal_texture != src.albedo_texture:
 		m.set_shader_parameter("normal_picture", src.normal_texture)
@@ -2006,6 +2345,8 @@ static func preview_mesh(mesh: Mesh) -> Mesh:
 	out.remove_meta(LOD2_MAT_META)
 	out.remove_meta(LOD_STATS_META)
 	out.remove_meta(SHADOW_BOX_META)
+	out.remove_meta(SHADOW_SILHOUETTE_META)
+	out.remove_meta(BELT_MASKS_META)
 	var surfaces: Array = mesh.get_meta(SURFACES_META)
 	var share := Looks.pbr_metal_arg(Switches.args())
 	for i in mini(out.get_surface_count(), surfaces.size()):
@@ -2064,6 +2405,8 @@ static func _coloured(mesh: Mesh) -> Mesh:
 ## new item kind came into view on Zenith Test, 24-35 ms on a megabase (R&D run-spikes).
 ## `--item-models-later=off`: read here at once, as before.
 static func ready(item: String) -> bool:
+	if held_for_tests:
+		return false
 	if not later:
 		mesh_for(item)
 		return true
@@ -2094,6 +2437,8 @@ static var later := Switches.on("--item-models-later")
 static var _jobs := {}
 ## Models read on a worker so far (for tests and probes).
 static var reads_later := 0
+## (tests) ready() says no while set: reads that haven't come yet.
+static var held_for_tests := false
 ## Items whose model and variants are all in (ready()'s answer without asking the packs again); emptied with the cache.
 static var _all_ready := {}
 ## Worker reads overtaken by a read on the main thread (mesh_for), on WorkerThreadPool (--job-pool=off): [task id,
@@ -2200,6 +2545,18 @@ static func wait_all() -> void:
 	waits.clear()
 
 
+## The file the packs in use give for a key of the cache (`<item>`, `<item>#<variant>`).
+static func _path_of(key: String) -> String:
+	var at := key.rfind("#")
+	return ModelPacks.item_model_path(key, 0) if at < 0 else ModelPacks.item_model_path(key.substr(0, at), int(key.substr(at + 1)))
+
+
+## Whether `key`, whose file `path` can't be read, has another now: the next pack's, or none.
+static func _other_path(key: String, path: String) -> bool:
+	ModelPacks.leave_out(path)
+	return _path_of(key) != path
+
+
 ## A worker's read is done: its mesh cached, unless the packs gave the item another file meanwhile (read again then,
 ## when next asked for) or it was read on the main thread meanwhile.
 static func _finish_job(key: String) -> void:
@@ -2208,10 +2565,11 @@ static func _finish_job(key: String) -> void:
 	JobPool.finish(int(job[0]))
 	if _cache.has(key):
 		return
-	var at := key.rfind("#")
-	var path := ModelPacks.item_model_path(key, 0) if at < 0 else ModelPacks.item_model_path(key.substr(0, at), int(key.substr(at + 1)))
+	var path := _path_of(key)
 	if path != str(job[2]) or (ModelPacks.pbr(path) if path != "" else false) != bool(job[3]):
 		return
+	if job[1][0] == null and _other_path(key, path):
+		return  # read from there when next asked for
 	_cache[key] = job[1][0]
 	lod_ahead(job[1][0])
 	_paths[key] = path
@@ -2257,6 +2615,7 @@ static func material_for(mesh: Mesh) -> ShaderMaterial:
 	m.set_shader_parameter("exposure", 1.0)
 	m.set_shader_parameter("picture", tex)
 	m.set_shader_parameter("use_picture", true)
+	ModelTextures.set_nearest(m, "picture", tex)
 	set_pbr(m, mesh)
 	mesh.set_meta(MATERIAL_META, m)
 	return m
@@ -2280,6 +2639,7 @@ static func set_pbr(m: ShaderMaterial, mesh: Mesh) -> void:
 	var orm: Texture2D = src.metallic_texture if src.metallic_texture != null else src.roughness_texture
 	if orm != null:
 		m.set_shader_parameter("orm_picture", orm)
+		ModelTextures.set_nearest(m, "orm", orm)
 		m.set_shader_parameter("use_orm", true)
 	if src.normal_enabled and src.normal_texture != null:
 		m.set_shader_parameter("normal_picture", src.normal_texture)
@@ -2309,6 +2669,8 @@ static func plain_material(mesh: Mesh) -> StandardMaterial3D:
 	var tex := picture(mesh)
 	if tex != null:
 		m.albedo_texture = tex
+		if tex.has_meta(ModelTextures.NEAREST_META):
+			m.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST_WITH_MIPMAPS
 	else:
 		m.albedo_color = Color(EXPOSURE, EXPOSURE, EXPOSURE)
 	m.roughness = 0.8

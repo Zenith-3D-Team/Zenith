@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Procedural watertight big-spitter generator for the Placeholders pack.
 
-    python tools/models/spitter.py                   # generate all 6 big-spitter*.glb files
+    python tools/models/spitter.py                   # generate big-spitter.glb and big-spitter-attack.glb
     python tools/models/spitter.py --out DIR         # write into a custom folder
     python tools/models/spitter.py --preview DIR     # render multi-angle & tier preview PNGs
 
 Builds a 100% closed, watertight, manifold Factorio-faithful big-spitter (`0` open edges,
-outward-facing normals) and its 5 pose variants (`big-spitter-attack`, `big-spitter-corpse`,
-`big-spitter-corpse-1..3`) directly in plain Python + numpy + PIL (no Blender dependency).
+outward-facing normals) and its attack pose (`big-spitter-attack`) directly in plain Python + numpy + PIL (no Blender dependency).
 
 Matches the exact materials (`flesh_spitter`, `flesh_leg`, `chitin_spitter`), 12-limb rig
 joint/knee layout (`client/data/creature_rigs.json`), pose transforms
@@ -51,11 +50,7 @@ MATERIALS = (
 )
 
 POSE_NAMES = (
-    "big-spitter-attack",
-    "big-spitter-corpse",
-    "big-spitter-corpse-1",
-    "big-spitter-corpse-2",
-    "big-spitter-corpse-3",
+    "big-spitter-attack",  # (the corpses: creature_corpses.py)
 )
 
 
@@ -418,7 +413,12 @@ def paint_chitin_mask(verts, y_lo, y_hi, z_range=None, is_spine=False, tip_t=Non
             m1 *= (0.70 + 0.40 * z_t)
             m2 *= (0.64 + 0.52 * z_t)
             cov += 0.10 * (z_t - 0.5)
-    return np.column_stack([np.clip(m1, 0.02, 0.45), np.clip(m2, 0.015, 0.65), np.clip(cov, 0.24, 0.94)])
+    out = np.column_stack([np.clip(m1, 0.02, 0.45), np.clip(m2, 0.015, 0.65), np.clip(cov, 0.24, 0.94)])
+    if z_range is not None:
+        # Factorio's spitter is banded: each back plate is pale with a near-black rear edge.
+        dark = smoothstep(0.45, 0.68, (v[:, 2] - z_range[0]) / max(z_range[1] - z_range[0], 1e-6))[:, None]
+        out[:, :2] = out[:, :2] * 3.6 * (1.0 - dark) + 0.012 * dark
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -863,7 +863,7 @@ def build_big_spitter(rig):
         tip_dark = 1.0 - smoothstep(leg_y_lo, leg_y_lo + 0.42 * (leg_y_hi - leg_y_lo), v[:, 1])
         knee_hi = np.exp(-((v[:, 1] - knee_apex[1]) ** 2) * 18.0)
         l_col = (
-            np.tile(np.array([0.138, 0.062, 0.044]), (len(v), 1))
+            np.tile(np.array([0.430, 0.135, 0.025]), (len(v), 1))
             + knee_hi[:, None] * np.array([0.050, 0.026, 0.016])
         )
         l_col = l_col * (1.0 - tip_dark[:, None]) + np.array([0.028, 0.013, 0.011]) * tip_dark[:, None]
@@ -1257,7 +1257,7 @@ def main(argv=None):
             skins = json.load(fp)
         for tier in ("small-spitter", "medium-spitter", "big-spitter", "behemoth-spitter"):
             render_preview(base_groups, os.path.join(args.preview, f"{tier}.png"), skins, tier=tier)
-        for pname in ("big-spitter-attack", "big-spitter-corpse", "big-spitter-corpse-1"):
+        for pname in ("big-spitter-attack",):
             render_preview(posed_map[pname], os.path.join(args.preview, f"{pname}.png"), skins, tier="big-spitter")
         print(f"wrote preview PNGs to {args.preview}")
     return 0

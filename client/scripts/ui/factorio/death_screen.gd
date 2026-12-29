@@ -7,6 +7,9 @@ extends Control
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 
+## The screen came up (once a death, not with every `dead`).
+signal shown
+
 var model: UiModel
 ## Seconds until the respawn, counted down here between messages; -1 while alive.
 var left := -1.0
@@ -67,8 +70,11 @@ func _ready() -> void:
 func show_dead(ticks: int, at) -> void:
 	left = ticks / 60.0
 	died_at = at
+	var first := not visible
 	visible = true
 	_update_text()
+	if first:
+		shown.emit()
 
 
 ## The character is back (or the game ended).

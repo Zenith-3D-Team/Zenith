@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "world_bridge_hot_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -150,15 +152,43 @@ static inline int32_t posmod_i32(int32_t a, int32_t b) {
 	return r < 0 ? r + b : r;
 }
 
-static inline int64_t distance_along_i64(int32_t dx, int32_t dy, int32_t fx, int32_t fy, int32_t behind) {
-	int64_t ddx = (int64_t)dx;
-	int64_t ddy = (int64_t)dy;
+static inline int64_t distance_along_i64(int64_t ddx, int64_t ddy, int32_t fx, int32_t fy, int32_t behind) {
 	int64_t m = (ddx * ddx + ddy * ddy) * 65536LL;
 	int64_t dot = ddx * (int64_t)fx + ddy * (int64_t)fy;
 	if (dot < 0) {
 		m += (int64_t)behind * dot * dot;
 	}
 	return m >> 16;
+}
+
+static inline bool in_lead_pocket_i64(int64_t dx, int64_t dy, int32_t lx, int32_t ly) {
+	if (lx == 0 && ly == 0) {
+		return false;
+	}
+	return std::max(std::llabs(dx - (int64_t)lx), std::llabs(dy - (int64_t)ly)) <= 1;
+}
+
+static inline int64_t chunk_rank_with_lead_i64(int64_t dx, int64_t dy,
+		int32_t fx, int32_t fy, int32_t lx, int32_t ly, int32_t behind, bool walk_mode = true) {
+	if (lx == 0 && ly == 0) {
+		return distance_along_i64(dx, dy, fx, fy, behind);
+	}
+	if (!walk_mode) {
+		// Exact base (3359b6087) formula for --stream-lookahead-walk=off rollback.
+		int64_t lsq = dx * dx + dy * dy;
+		return (lsq <= 4) ? lsq : (4 + distance_along_i64(dx - (int64_t)lx, dy - (int64_t)ly, fx, fy, behind));
+	}
+	// Safety invariant: focus chunk (0,0) and the full JOIN_RINGS (= 2) collar stay strictly ahead
+	// of every outer chunk so no lead shift can ever drop or starve the near collar.
+	int64_t cheb = std::max(std::llabs(dx), std::llabs(dy));
+	if (cheb <= 2) {
+		return distance_along_i64(dx, dy, fx, fy, behind);
+	}
+	int64_t b = std::max<int32_t>(0, behind);
+	int64_t f_max = 2LL * (std::min<int64_t>(std::llabs((int64_t)fx), 100000LL) +
+			std::min<int64_t>(std::llabs((int64_t)fy), 100000LL));
+	int64_t collar_base = 9LL + ((b * f_max * f_max) >> 16);
+	return collar_base + distance_along_i64(dx - (int64_t)lx, dy - (int64_t)ly, fx, fy, behind);
 }
 
 static inline Vector2i sector_vector_i(int32_t sector, int32_t sectors) {
@@ -521,6 +551,94 @@ int64_t WorldBridgeHotNative::distance_along(const Vector2i &d, const Vector2i &
 	return distance_along_i64(d.x, d.y, f.x, f.y, behind);
 }
 
+int64_t WorldBridgeHotNative::distance_along_lead(const Vector2i &d, const Vector2i &f,
+		const Vector2i &lead, int32_t behind) const {
+	return chunk_rank_with_lead_i64(d.x, d.y, f.x, f.y, lead.x, lead.y, behind);
+}
+
+int64_t WorldBridgeHotNative::chunk_build_rank(const Vector2i &d, const Vector2i &f,
+		const Vector2i &lead, bool is_hidden, int32_t behind) const {
+	int64_t rank = chunk_rank_with_lead_i64(d.x, d.y, f.x, f.y, lead.x, lead.y, behind);
+	if (is_hidden && !in_lead_pocket_i64(d.x, d.y, lead.x, lead.y)) {
+		rank += (1LL << 30);
+	}
+	return rank;
+}
+
+Vector2i WorldBridgeHotNative::compute_lookahead_lead(const Vector2 &vel, int32_t radius,
+		bool walk_mode, bool prev_active) const {
+	if (radius < 3 || !std::isfinite((double)vel.x) || !std::isfinite((double)vel.y)) {
+		return Vector2i(0, 0);
+	}
+	double speed = std::hypot((double)vel.x, (double)vel.y);
+	if (!std::isfinite(speed) || speed <= 1e-6) {
+		return Vector2i(0, 0);
+	}
+	double inv = 1.0 / speed;
+	if (!walk_mode) {
+		// Exact legacy behavior (--stream-lookahead-walk=off): zero below 12.0 tiles/s.
+		if (speed <= 12.0) {
+			return Vector2i(0, 0);
+		}
+		int32_t steps = std::min<int32_t>(3, std::max<int32_t>(1, radius / 2));
+		return Vector2i(
+				(int32_t)std::llround(((double)vel.x * inv) * (double)steps),
+				(int32_t)std::llround(((double)vel.y * inv) * (double)steps));
+	}
+	// Walk-speed lookahead (--stream-lookahead-walk=on) with hysteresis (engage >= 5.5,
+	// disengage < 4.5 tiles/s) and smooth ramp from walking (clamped to min(2, radius/2))
+	// up to flight speeds (clamped to min(3, radius/2)).
+	static constexpr double kWalkOn = 5.5;
+	static constexpr double kWalkOff = 4.5;
+	bool active = prev_active ? (speed >= kWalkOff) : (speed >= kWalkOn);
+	if (!active) {
+		return Vector2i(0, 0);
+	}
+	int32_t max_walk = std::min<int32_t>(2, std::max<int32_t>(1, radius / 2));
+	int32_t max_fast = std::min<int32_t>(3, std::max<int32_t>(1, radius / 2));
+	double f_steps = 1.0;
+	if (speed <= 12.0) {
+		double t = std::clamp((speed - kWalkOn) / 4.0, 0.0, 1.0);
+		f_steps = 1.0 + t * (double)(max_walk - 1);
+	} else {
+		double t = std::clamp((speed - 12.0) / 8.0, 0.0, 1.0);
+		f_steps = (double)max_walk + t * (double)(max_fast - max_walk);
+	}
+	int32_t cap = (speed <= 12.0) ? max_walk : max_fast;
+	int32_t lx = std::clamp((int32_t)std::llround(((double)vel.x * inv) * f_steps), -cap, cap);
+	int32_t ly = std::clamp((int32_t)std::llround(((double)vel.y * inv) * f_steps), -cap, cap);
+	return Vector2i(lx, ly);
+}
+
+Vector2 WorldBridgeHotNative::compute_sector_bias(const Vector2 &vel, bool lookahead_on,
+		bool walk_mode, bool prev_active, double moving_speed) const {
+	if (!std::isfinite((double)vel.x) || !std::isfinite((double)vel.y) || !std::isfinite(moving_speed)) {
+		return Vector2(0.0f, 0.0f);
+	}
+	double speed = std::hypot((double)vel.x, (double)vel.y);
+	if (!std::isfinite(speed) || speed <= moving_speed || speed <= 1e-6) {
+		return Vector2(0.0f, 0.0f);
+	}
+	double weight = 1.0;
+	if (lookahead_on) {
+		if (!walk_mode) {
+			if (speed > 12.0) {
+				weight = 2.5;
+			}
+		} else {
+			static constexpr double kWalkOn = 5.5;
+			static constexpr double kWalkOff = 4.5;
+			bool active = prev_active ? (speed >= kWalkOff) : (speed >= kWalkOn);
+			if (active) {
+				double t = std::clamp((speed - kWalkOn) / 3.5, 0.0, 1.0);
+				weight = 1.8 + 0.7 * t;
+			}
+		}
+	}
+	double scale = weight / speed;
+	return Vector2((real_t)((double)vel.x * scale), (real_t)((double)vel.y * scale));
+}
+
 Array WorldBridgeHotNative::square_rows(const Vector2i &center, int32_t radius, const Array &list) const {
 	Array rows;
 	if (radius < 0 || radius > MAX_SUB_RADIUS) {
@@ -763,7 +881,7 @@ Dictionary WorldBridgeHotNative::sub_pick_from_order(const PackedInt32Array &ord
 }
 
 PackedInt32Array WorldBridgeHotNative::prio_order_packed(int32_t radius, int32_t sector, const Vector2i &lead,
-		int32_t sectors, int32_t behind) const {
+		int32_t sectors, int32_t behind, bool walk_mode) const {
 	PackedInt32Array out;
 	if (radius < 0 || radius > MAX_SUB_RADIUS) {
 		return out;
@@ -771,7 +889,6 @@ PackedInt32Array WorldBridgeHotNative::prio_order_packed(int32_t radius, int32_t
 	int32_t side = radius * 2 + 1;
 	size_t total = (size_t)side * (size_t)side;
 	Vector2i f = (sector >= 0) ? sector_vector_i(sector, sectors) : Vector2i(0, 0);
-	bool has_lead = (lead.x != 0 || lead.y != 0);
 	struct Item {
 		int64_t rank;
 		int32_t idx;
@@ -783,13 +900,7 @@ PackedInt32Array WorldBridgeHotNative::prio_order_packed(int32_t radius, int32_t
 	int32_t idx = 0;
 	for (int32_t dy = -radius; dy <= radius; dy++) {
 		for (int32_t dx = -radius; dx <= radius; dx++) {
-			int64_t r;
-			if (has_lead) {
-				int64_t lsq = (int64_t)dx * (int64_t)dx + (int64_t)dy * (int64_t)dy;
-				r = (lsq <= 4) ? lsq : (4 + distance_along_i64(dx - lead.x, dy - lead.y, f.x, f.y, behind));
-			} else {
-				r = distance_along_i64(dx, dy, f.x, f.y, behind);
-			}
+			int64_t r = chunk_rank_with_lead_i64(dx, dy, f.x, f.y, lead.x, lead.y, behind, walk_mode);
 			items.push_back({ r, idx++, dx, dy });
 		}
 	}
@@ -810,7 +921,7 @@ PackedInt32Array WorldBridgeHotNative::prio_order_packed(int32_t radius, int32_t
 
 Array WorldBridgeHotNative::rank_order_chunks(const Array &cs, const Vector2i &center, const Vector2i &wanted_f,
 		const Dictionary &live_a, const Dictionary &live_b, const Dictionary &hidden_map,
-		bool live_on, int32_t behind) const {
+		bool live_on, int32_t behind, const Vector2i &lead) const {
 	int64_t n = cs.size();
 	Array out;
 	if (n <= 0) {
@@ -831,9 +942,14 @@ Array WorldBridgeHotNative::rank_order_chunks(const Array &cs, const Vector2i &c
 			c = v;
 		}
 		bool is_live = check_live && (live_a.has(v) || live_b.has(v));
-		int64_t rank = distance_along_i64(c.x - center.x, c.y - center.y, wanted_f.x, wanted_f.y, behind);
-		if (check_hidden && hidden_map.has(v)) {
+		int64_t dx = (int64_t)c.x - (int64_t)center.x;
+		int64_t dy = (int64_t)c.y - (int64_t)center.y;
+		int64_t rank = chunk_rank_with_lead_i64(dx, dy, wanted_f.x, wanted_f.y, lead.x, lead.y, behind);
+		if (check_hidden && hidden_map.has(v) && !in_lead_pocket_i64(dx, dy, lead.x, lead.y)) {
 			rank += (1LL << 30);
+		}
+		if (rank < 0) {
+			rank = 0;
 		}
 		uint64_t packed = ((uint64_t)(is_live ? 0 : 1) << 62) | ((uint64_t)rank << 20) | (uint64_t)(i & 0xfffffLL);
 		keys.push_back({ packed, (int32_t)i });
@@ -846,6 +962,130 @@ Array WorldBridgeHotNative::rank_order_chunks(const Array &cs, const Vector2i &c
 		out[i] = cs[keys[(size_t)i].idx];
 	}
 	return out;
+}
+
+PackedInt32Array WorldBridgeHotNative::select_warm_evictions(const Dictionary &warm,
+		const Vector2i &sq_center, int32_t sq_radius, int32_t max_rings, int32_t limit,
+		const Array &hidden_maps, const Variant &chunks_map, bool shrink_low_mem) const {
+	PackedInt32Array evict_out;
+	if (warm.is_empty()) {
+		return evict_out;
+	}
+	Array keys = warm.keys();
+	Array vals = warm.values();
+	int64_t n = keys.size();
+	bool vals_aligned = (vals.size() == n);
+	bool check_chunks = (chunks_map.get_type() == Variant::DICTIONARY);
+	Dictionary cmap;
+	if (check_chunks) {
+		set_dict(cmap, chunks_map);
+	}
+
+	struct WarmCandidate {
+		int64_t leave_msec;
+		int32_t x;
+		int32_t y;
+		int32_t key_idx;
+		uint8_t hidden;
+	};
+	std::vector<WarmCandidate> survivors;
+	survivors.reserve((size_t)n);
+
+	int64_t cx0 = (int64_t)sq_center.x;
+	int64_t cy0 = (int64_t)sq_center.y;
+	int64_t rad64 = (int64_t)sq_radius;
+	int64_t max_r64 = (int64_t)max_rings;
+
+	for (int64_t i = 0; i < n; i++) {
+		Variant kv = keys[i];
+		if (kv.get_type() != Variant::VECTOR2I) {
+			continue;
+		}
+		Vector2i c = kv;
+		int64_t dx = (int64_t)c.x - cx0;
+		int64_t dy = (int64_t)c.y - cy0;
+		if (dx < 0) {
+			dx = -dx;
+		}
+		if (dy < 0) {
+			dy = -dy;
+		}
+		int64_t past = std::max(dx, dy) - rad64;
+		if ((max_rings >= 0 && past > max_r64) || (check_chunks && !cmap.has(kv))) {
+			evict_out.append(c.x);
+			evict_out.append(c.y);
+			continue;
+		}
+		Variant vv = vals_aligned ? vals[i] : warm[kv];
+		int64_t msec = variant_to_int_or(vv, 0);
+		survivors.push_back({ msec, c.x, c.y, (int32_t)i, 0 });
+	}
+
+	int64_t surv_n = (int64_t)survivors.size();
+	int64_t eff_limit = std::max<int64_t>(0, (int64_t)limit);
+	if (shrink_low_mem) {
+		int64_t low_lim = (int64_t)((double)surv_n * 0.75);
+		if (low_lim < eff_limit) {
+			eff_limit = low_lim;
+		}
+	}
+	if (surv_n <= eff_limit) {
+		return evict_out;
+	}
+
+	std::vector<Dictionary> active_hidden;
+	int64_t hmn = hidden_maps.size();
+	active_hidden.reserve((size_t)hmn);
+	for (int64_t i = 0; i < hmn; i++) {
+		Variant hv = hidden_maps[i];
+		if (hv.get_type() == Variant::DICTIONARY) {
+			Dictionary hd = hv;
+			if (!hd.is_empty()) {
+				active_hidden.push_back(hd);
+			}
+		}
+	}
+	if (!active_hidden.empty()) {
+		for (WarmCandidate &cand : survivors) {
+			Variant kv = keys[cand.key_idx];
+			for (const Dictionary &hd : active_hidden) {
+				if (hd.has(kv)) {
+					cand.hidden = 1;
+					break;
+				}
+			}
+		}
+	}
+
+	auto cmp = [](const WarmCandidate &a, const WarmCandidate &b) -> bool {
+		if (a.hidden != b.hidden) {
+			return a.hidden > b.hidden;
+		}
+		if (a.leave_msec != b.leave_msec) {
+			return a.leave_msec < b.leave_msec;
+		}
+		if (a.x != b.x) {
+			return a.x < b.x;
+		}
+		return a.y < b.y;
+	};
+
+	int64_t to_evict = surv_n - eff_limit;
+	if (to_evict < surv_n) {
+		std::nth_element(survivors.begin(), survivors.begin() + to_evict, survivors.end(), cmp);
+		std::sort(survivors.begin(), survivors.begin() + to_evict, cmp);
+	} else {
+		std::sort(survivors.begin(), survivors.end(), cmp);
+	}
+
+	int64_t base = evict_out.size();
+	evict_out.resize(base + to_evict * 2);
+	int32_t *dst = evict_out.ptrw() + base;
+	for (int64_t i = 0; i < to_evict; i++) {
+		dst[i * 2] = survivors[(size_t)i].x;
+		dst[i * 2 + 1] = survivors[(size_t)i].y;
+	}
+	return evict_out;
 }
 
 // --- world.gd: LOD band sweeps, priority scoring & hydration index math ---
@@ -1035,15 +1275,39 @@ Array WorldBridgeHotNative::prioritize_states(const Array &st_lists, int32_t st_
 	int64_t start_j = std::max<int64_t>(0, (int64_t)st_at);
 	for (int64_t j = start_j; j < ln; j++) {
 		Variant lv = st_lists[j];
-		if (lv.get_type() != Variant::ARRAY) {
+		// A list is packed as the binary `st` gives it (int32 or int64), or a plain Array from JSON.
+		Variant::Type lt = lv.get_type();
+		Array list;
+		PackedInt32Array list32;
+		PackedInt64Array list64;
+		int64_t lsz = 0;
+		if (lt == Variant::PACKED_INT32_ARRAY) {
+			list32 = lv;
+			lsz = list32.size();
+		} else if (lt == Variant::PACKED_INT64_ARRAY) {
+			list64 = lv;
+			lsz = list64.size();
+		} else if (lt == Variant::ARRAY) {
+			list = lv;
+			lsz = list.size();
+		} else {
 			continue;
 		}
-		Array list = lv;
-		int64_t lsz = list.size();
+		const int32_t *d32 = list32.ptr();
+		const int64_t *d64 = list64.ptr();
 		int64_t i = (j == (int64_t)st_at) ? std::max<int64_t>(0, (int64_t)st_i) : 0;
 		while (i + 1 < lsz) {
-			int64_t unit = variant_to_int_or(list[i], 0);
-			int64_t state = variant_to_int_or(list[i + 1], 0);
+			int64_t unit, state;
+			if (lt == Variant::PACKED_INT32_ARRAY) {
+				unit = d32[i];
+				state = d32[i + 1];
+			} else if (lt == Variant::PACKED_INT64_ARRAY) {
+				unit = d64[i];
+				state = d64[i + 1];
+			} else {
+				unit = variant_to_int_or(list[i], 0);
+				state = variant_to_int_or(list[i + 1], 0);
+			}
 			i += 2;
 			bool is_near = false;
 			if (entities.has(unit)) {
@@ -1537,7 +1801,8 @@ static int64_t classify_main_dict(const Dictionary &msg, int32_t world_surface_i
 	int64_t route = WorldBridgeHotNative::MAIN_ROUTE_OTHER;
 	int64_t flags = 0;
 
-	// Fast length-switched dispatch (covers FX_MSG_TYPES + all match branches in main.gd)
+	// Fast length-switched dispatch: MAIN_FLAG_FX for every type fx.gd handles, a route for main.gd's match branches
+	// (client/tests/message_router_test.gd sends every type through it).
 	switch (len) {
 		case 2: {
 			if (t[0] == 'm' && t[1] == 'e') {
@@ -1662,7 +1927,7 @@ static int64_t classify_main_dict(const Dictionary &msg, int32_t world_surface_i
 				if (msg.has("k")) {
 					flags |= WorldBridgeHotNative::MAIN_FLAG_HAS_K;
 				}
-			} else if (eq_lit(t, 4, "vsnd", 4)) {
+			} else if (eq_lit(t, 4, "vsnd", 4) || eq_lit(t, 4, "esnd", 4)) {
 				flags |= WorldBridgeHotNative::MAIN_FLAG_FX;
 			}
 			break;
@@ -1885,6 +2150,198 @@ Vector2 WorldBridgeHotNative::compute_ortho_view_tan(double fov_deg, const Vecto
 	return Vector2((real_t)(t * sx / std::max(sy, 1.0)), (real_t)t);
 }
 
+static inline uint64_t pack_lod_chunk_key(int32_t cx, int32_t cy) {
+	return (uint64_t(uint32_t(cx)) << 32) | uint64_t(uint32_t(cy));
+}
+
+static inline double lod_allowed_at_chunk(int32_t cx, int32_t cy, const Vector3 &cam, double per_tile,
+		double flat, int32_t chunk_size, double lod_height) {
+	if (flat >= 0.0) {
+		return flat;
+	}
+	const double sz = double(chunk_size);
+	const double x0 = double(cx) * sz;
+	const double z0 = double(cy) * sz;
+	const double dx = std::max(std::max(x0 - double(cam.x), double(cam.x) - (x0 + sz)), 0.0);
+	const double dz = std::max(std::max(z0 - double(cam.z), double(cam.z) - (z0 + sz)), 0.0);
+	const double dy = (double(cam.y) > 0.0) ? std::max(double(cam.y) - lod_height, 0.0) : -double(cam.y);
+	return std::sqrt(dx * dx + dy * dy + dz * dz) * per_tile;
+}
+
+static inline bool lod_chunk_guarded(int32_t cx, int32_t cy, const Vector2 &focus, double radius_sq, int32_t chunk_size) {
+	const double sz = double(chunk_size);
+	const double x0 = double(cx) * sz;
+	const double z0 = double(cy) * sz;
+	const double dx = std::max(std::max(x0 - double(focus.x), double(focus.x) - (x0 + sz)), 0.0);
+	const double dz = std::max(std::max(z0 - double(focus.y), double(focus.y) - (z0 + sz)), 0.0);
+	return (dx * dx + dz * dz) <= radius_sq;
+}
+
+void WorldBridgeHotNative::lod_clear_chunks() {
+	lod_chunks_.clear();
+	pending_safe_allowed_.clear();
+}
+
+void WorldBridgeHotNative::lod_commit_safe_allowed(int32_t stop_cand) {
+	for (const PendingSafeAllowed &p : pending_safe_allowed_) {
+		if (stop_cand >= 0 && p.cand_idx >= stop_cand) {
+			break;
+		}
+		auto it = lod_chunks_.find(p.key);
+		if (it != lod_chunks_.end()) {
+			it->second.lod_allowed = p.allowed;
+			it->second.allowed_diverged = true;
+		}
+	}
+	pending_safe_allowed_.clear();
+}
+
+double WorldBridgeHotNative::lod_sync_diverged_allowed(int32_t cx, int32_t cy) {
+	auto it = lod_chunks_.find(pack_lod_chunk_key(cx, cy));
+	if (it == lod_chunks_.end() || !it->second.allowed_diverged) {
+		return -1.0;
+	}
+	it->second.allowed_diverged = false;
+	return it->second.lod_allowed;
+}
+
+void WorldBridgeHotNative::lod_erase_chunk(int32_t cx, int32_t cy) {
+	lod_chunks_.erase(pack_lod_chunk_key(cx, cy));
+}
+
+void WorldBridgeHotNative::lod_set_chunk_visible(int32_t cx, int32_t cy, bool visible) {
+	auto it = lod_chunks_.find(pack_lod_chunk_key(cx, cy));
+	if (it != lod_chunks_.end()) {
+		it->second.visible = visible;
+	}
+}
+
+void WorldBridgeHotNative::lod_upsert_chunk(int32_t cx, int32_t cy, bool visible, bool has_lods, bool lod_partial,
+		bool has_fades, int32_t lod_gen, double lod_allowed, double safe_min, double safe_max,
+		const Vector4 &safe_sig) {
+	LodChunkEntry &e = lod_chunks_[pack_lod_chunk_key(cx, cy)];
+	e.visible = visible;
+	e.has_lods = has_lods;
+	e.lod_partial = lod_partial;
+	e.has_fades = has_fades;
+	e.allowed_diverged = false;
+	e.lod_gen = lod_gen;
+	e.lod_allowed = lod_allowed;
+	e.safe_min = safe_min;
+	e.safe_max = safe_max;
+	e.safe_sig = safe_sig;
+}
+
+Array WorldBridgeHotNative::select_lod_updates(const PackedInt32Array &coords, const Vector3 &at, double per_tile,
+		double flat, const PackedVector3Array &ahead_points, bool zoom_guard_on,
+		const Vector2 &guard_focus, const Vector3 &guard_at, double guard_per_tile,
+		double guard_flat, double guard_radius, int32_t level_gen, const Vector4 &lod_sig,
+		double look_again, int32_t chunk_size, double lod_height, bool cut_rest_active,
+		const Dictionary &cut_view) {
+	PackedInt32Array selected_indices;
+	PackedVector3Array selected_at;
+	PackedInt32Array selected_flags;
+	PackedInt32Array selected_looked_before;
+	PackedInt32Array ahead_coords;
+	PackedInt32Array ahead_indices;
+	int32_t looked_total = 0;
+	pending_safe_allowed_.clear();
+
+	const int64_t nc = coords.size() / 2;
+	const int32_t *cptr = coords.ptr();
+	const int64_t na = ahead_points.size();
+	const Vector3 *aptr = ahead_points.ptr();
+	const double guard_r_sq = guard_radius * guard_radius;
+	const bool check_cut_view = cut_rest_active && !cut_view.is_empty();
+
+	for (int64_t i = 0; i < nc; i++) {
+		const int32_t cx = cptr[i * 2];
+		const int32_t cy = cptr[i * 2 + 1];
+		auto it = lod_chunks_.find(pack_lod_chunk_key(cx, cy));
+		if (it == lod_chunks_.end()) {
+			continue;
+		}
+		LodChunkEntry &e = it->second;
+		Vector3 eff_at = at;
+		bool ahead = false;
+		if (na > 0) {
+			const Vector3 lo(real_t(cx * chunk_size), 0.0f, real_t(cy * chunk_size));
+			const Vector3 hi(real_t((cx + 1) * chunk_size), real_t(lod_height), real_t((cy + 1) * chunk_size));
+			real_t best_d = at.distance_squared_to(at.clamp(lo, hi));
+			for (int64_t j = 0; j < na; j++) {
+				const Vector3 &p = aptr[j];
+				const real_t d = p.distance_squared_to(p.clamp(lo, hi));
+				if (d < best_d) {
+					best_d = d;
+					eff_at = p;
+				}
+			}
+			ahead = (eff_at != at);
+		}
+		if (!e.visible && !ahead) {
+			continue;
+		}
+		if (ahead) {
+			ahead_coords.push_back(cx);
+			ahead_coords.push_back(cy);
+			ahead_indices.push_back((int32_t)i);
+		}
+		const int32_t looked_before = looked_total;
+		looked_total += 1;
+		if (!e.has_lods) {
+			continue;
+		}
+		double allowed = lod_allowed_at_chunk(cx, cy, eff_at, per_tile, flat, chunk_size, lod_height);
+		if (zoom_guard_on && lod_chunk_guarded(cx, cy, guard_focus, guard_r_sq, chunk_size)) {
+			allowed = std::min(allowed, lod_allowed_at_chunk(cx, cy, guard_at, guard_per_tile, guard_flat, chunk_size, lod_height));
+		}
+		if (!e.has_fades && !e.lod_partial && e.lod_gen == level_gen) {
+			if (e.lod_allowed > 0.0 && std::abs(allowed - e.lod_allowed) <= e.lod_allowed * look_again) {
+				continue;
+			}
+			if (e.safe_sig == lod_sig && e.safe_max > e.safe_min) {
+				const bool above_min = (e.safe_min <= 0.0) ? (allowed >= 0.0) : (allowed > e.safe_min * (1.0 + 1e-6) + 1e-9);
+				const bool below_max = (!std::isfinite(e.safe_max)) ? true : (allowed < e.safe_max * (1.0 - 1e-6) - 1e-9);
+				if (above_min && below_max) {
+					const double next_allowed = std::max(allowed, 1e-6);
+					if (selected_indices.is_empty()) {
+						e.lod_allowed = next_allowed;
+						e.allowed_diverged = true;
+					} else {
+						pending_safe_allowed_.push_back({ pack_lod_chunk_key(cx, cy), (int32_t)i, next_allowed });
+					}
+					continue;
+				}
+			}
+		}
+		int32_t flags = 0;
+		if (ahead && !e.visible) {
+			flags |= 1;
+		}
+		if (cut_rest_active && (!check_cut_view || !cut_view.has(Vector2i(cx, cy)))) {
+			flags |= 2;
+		}
+		if (e.allowed_diverged) {
+			flags |= 4;
+		}
+		selected_indices.push_back((int32_t)i);
+		selected_at.push_back(eff_at);
+		selected_flags.push_back(flags);
+		selected_looked_before.push_back(looked_before);
+	}
+
+	Array out;
+	out.resize(7);
+	out[0] = selected_indices;
+	out[1] = selected_at;
+	out[2] = selected_flags;
+	out[3] = selected_looked_before;
+	out[4] = looked_total;
+	out[5] = ahead_coords;
+	out[6] = ahead_indices;
+	return out;
+}
+
 void WorldBridgeHotNative::_bind_methods() {
 	// world.gd: Shadow hull & row-run culling
 	ClassDB::bind_method(D_METHOD("hull_row", "hull", "y0", "y1"), &WorldBridgeHotNative::hull_row);
@@ -1896,12 +2353,20 @@ void WorldBridgeHotNative::_bind_methods() {
 	// world.gd: Subscription ring diffing, row-runs & queue ranking
 	ClassDB::bind_method(D_METHOD("sector_vector", "sector", "sectors"), &WorldBridgeHotNative::sector_vector, DEFVAL(8));
 	ClassDB::bind_method(D_METHOD("distance_along", "d", "f", "behind"), &WorldBridgeHotNative::distance_along, DEFVAL(3));
+	ClassDB::bind_method(D_METHOD("distance_along_lead", "d", "f", "lead", "behind"), &WorldBridgeHotNative::distance_along_lead, DEFVAL(3));
+	ClassDB::bind_method(D_METHOD("chunk_build_rank", "d", "f", "lead", "is_hidden", "behind"), &WorldBridgeHotNative::chunk_build_rank, DEFVAL(3));
+	ClassDB::bind_method(D_METHOD("compute_lookahead_lead", "vel", "radius", "walk_mode", "prev_active"), &WorldBridgeHotNative::compute_lookahead_lead);
+	ClassDB::bind_method(D_METHOD("compute_sector_bias", "vel", "lookahead_on", "walk_mode", "prev_active", "moving_speed"),
+			&WorldBridgeHotNative::compute_sector_bias, DEFVAL(3.0));
 	ClassDB::bind_method(D_METHOD("square_rows", "center", "radius", "list"), &WorldBridgeHotNative::square_rows);
 	ClassDB::bind_method(D_METHOD("square_rows_from_rows", "center", "radius", "row_grid"), &WorldBridgeHotNative::square_rows_from_rows);
 	ClassDB::bind_method(D_METHOD("sub_ring_diff_and_shift", "old_center", "new_center", "radius", "row_grid"), &WorldBridgeHotNative::sub_ring_diff_and_shift);
 	ClassDB::bind_method(D_METHOD("sub_pick_from_order", "ord_flat", "row_grid", "center", "radius", "cursor", "lim", "max_pick"), &WorldBridgeHotNative::sub_pick_from_order);
-	ClassDB::bind_method(D_METHOD("prio_order_packed", "radius", "sector", "lead", "sectors", "behind"), &WorldBridgeHotNative::prio_order_packed, DEFVAL(8), DEFVAL(3));
-	ClassDB::bind_method(D_METHOD("rank_order_chunks", "cs", "center", "wanted_f", "live_a", "live_b", "hidden_map", "live_on", "behind"), &WorldBridgeHotNative::rank_order_chunks, DEFVAL(3));
+	ClassDB::bind_method(D_METHOD("prio_order_packed", "radius", "sector", "lead", "sectors", "behind", "walk_mode"), &WorldBridgeHotNative::prio_order_packed, DEFVAL(8), DEFVAL(3), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("rank_order_chunks", "cs", "center", "wanted_f", "live_a", "live_b", "hidden_map", "live_on", "behind", "lead"),
+			&WorldBridgeHotNative::rank_order_chunks, DEFVAL(3), DEFVAL(Vector2i(0, 0)));
+	ClassDB::bind_method(D_METHOD("select_warm_evictions", "warm", "sq_center", "sq_radius", "max_rings", "limit", "hidden_maps", "chunks_map", "shrink_low_mem"),
+			&WorldBridgeHotNative::select_warm_evictions, DEFVAL(Variant()), DEFVAL(false));
 
 	// world.gd: LOD band sweeps, priority scoring & hydration index math
 	ClassDB::bind_method(D_METHOD("lod_motion_speed", "at", "prev", "p", "prev_p", "delta", "zoom_ref"), &WorldBridgeHotNative::lod_motion_speed, DEFVAL(32.0));
@@ -1909,6 +2374,18 @@ void WorldBridgeHotNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("lod_ring_offsets", "r", "start_pos", "count"), &WorldBridgeHotNative::lod_ring_offsets);
 	ClassDB::bind_method(D_METHOD("lod_due_bands", "band_buf", "at", "p", "ortho", "gen", "now_msec", "high", "reach", "chunk_size", "gen_msec", "look_again"),
 			&WorldBridgeHotNative::lod_due_bands, DEFVAL(32), DEFVAL(250), DEFVAL(0.03));
+	ClassDB::bind_method(D_METHOD("lod_clear_chunks"), &WorldBridgeHotNative::lod_clear_chunks);
+	ClassDB::bind_method(D_METHOD("lod_erase_chunk", "cx", "cy"), &WorldBridgeHotNative::lod_erase_chunk);
+	ClassDB::bind_method(D_METHOD("lod_set_chunk_visible", "cx", "cy", "visible"), &WorldBridgeHotNative::lod_set_chunk_visible);
+	ClassDB::bind_method(D_METHOD("lod_upsert_chunk", "cx", "cy", "visible", "has_lods", "lod_partial", "has_fades",
+			"lod_gen", "lod_allowed", "safe_min", "safe_max", "safe_sig"), &WorldBridgeHotNative::lod_upsert_chunk);
+	ClassDB::bind_method(D_METHOD("lod_chunk_count"), &WorldBridgeHotNative::lod_chunk_count);
+	ClassDB::bind_method(D_METHOD("select_lod_updates", "coords", "at", "per_tile", "flat", "ahead_points",
+			"zoom_guard_on", "guard_focus", "guard_at", "guard_per_tile", "guard_flat", "guard_radius",
+			"level_gen", "lod_sig", "look_again", "chunk_size", "lod_height", "cut_rest_active", "cut_view"),
+			&WorldBridgeHotNative::select_lod_updates);
+	ClassDB::bind_method(D_METHOD("lod_commit_safe_allowed", "stop_cand"), &WorldBridgeHotNative::lod_commit_safe_allowed);
+	ClassDB::bind_method(D_METHOD("lod_sync_diverged_allowed", "cx", "cy"), &WorldBridgeHotNative::lod_sync_diverged_allowed);
 	ClassDB::bind_method(D_METHOD("compute_xi_cursors", "xi", "xe_size", "n", "slice_size"), &WorldBridgeHotNative::compute_xi_cursors);
 	ClassDB::bind_method(D_METHOD("hydrate_step_plan", "step", "num_msgs", "num_deltas", "num_decs", "ri", "ents_count", "slice_size", "is_sliced"), &WorldBridgeHotNative::hydrate_step_plan);
 	ClassDB::bind_method(D_METHOD("prioritize_states", "st_lists", "st_at", "st_i", "center", "entities", "near_rings"), &WorldBridgeHotNative::prioritize_states, DEFVAL(2));

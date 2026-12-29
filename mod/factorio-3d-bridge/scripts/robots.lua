@@ -18,6 +18,7 @@ local budget = require("scripts.budget")
 local perf = require("scripts.perf")
 local profile = require("scripts.profile")
 local puppet = require("scripts.puppet")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -60,6 +61,7 @@ local REFRESH_TICKS = 120
 local HEARTBEAT_TICKS = 20
 local REPEAT_GONE = 3
 local LIMBO_MAX_SLEEP = 23
+local NET_OWNER_TICKS = 60
 
 local ROBOT_CARGO_INV = defines.inventory and defines.inventory.robot_cargo
 local EMPTY_ORDERS = {}
@@ -83,6 +85,7 @@ local FLAG_WORKING = 128
 local FLAG_CHARGING = 256
 local FLAG_SNAP = 512
 local FLAG_RETURNING = 1024
+local FLAG_REPAIRING = 2048 -- working, and what it does is mend (its repairing_sound)
 
 local function strip_snap(f)
   return bit32.band(f, bit32.bnot(FLAG_SNAP))
@@ -268,6 +271,8 @@ local function state_of(s)
       mo_cells = {},
       personal_owners = {},
       personal_prev = {},
+      net_owners = {},    -- network id -> whose it is (resolve_personal_owner), until net_owners_till
+      net_owners_till = 0,
       ch_map = {},
       tc_map = {},
       ch_prev = {},
@@ -879,7 +884,7 @@ local function ingest_found(st, found, tick, view, opt, share)
           end
         else
           local pos = e.position
-          if not view or view(pos.x, pos.y) then
+          if (not view or view(pos.x, pos.y)) and not (st.hidden and st.hidden(e)) then
             local rec = {
               unit = unit,
               e = e,
@@ -1009,6 +1014,10 @@ local function scan_strip(surface, s, st, tick, types, view, opt, share, reused_
   return cost
 end
 
+-- Each robot's cargo inventory, kept while it is valid (one object less a robot and read). Weak: it goes with
+-- the robot's row; a robot gone leaves it invalid.
+local cargo_kept = setmetatable({}, { __mode = "k" })
+
 local function cargo_inv_of(e, r, share)
   if share and r then
     local inv = r.cargo_inv
@@ -1027,7 +1036,14 @@ local function cargo_inv_of(e, r, share)
   if r then
     r.cargo_inv = nil
   end
+  local kept = r and cargo_kept[r]
+  if kept and kept.valid then
+    return kept
+  end
   local ok, inv = pcall(get_cargo_inv, e)
+  if r then
+    cargo_kept[r] = ok and inv or nil
+  end
   return ok and inv or nil
 end
 
@@ -1115,28 +1131,48 @@ local function read_cargo_detail(e, need_q, opt, r, tick, share)
   return name, count, qn
 end
 
+-- The character or vehicle whose personal roboport a network belongs to, or false.
+local function owner_of_network(net)
+  local okc, cells = pcall(get_net_cells, net)
+  if okc and cells then
+    for _, c in pairs(cells) do
+      if c and c.valid then
+        local okm, mob = pcall(get_cell_mobile, c)
+        if okm and mob then
+          local oko, co = pcall(get_cell_owner, c)
+          if oko and co and co.valid and FOLLOW_TYPES[co.type] then
+            return co
+          end
+        end
+      end
+    end
+  end
+  return false
+end
+
+-- A network is asked once in NET_OWNER_TICKS, for all its robots: `cells` lists every roboport of a base's network, and
+-- each robot flying home without orders is checked every few ticks.
 local function resolve_personal_owner(st, r, e)
   local owner = st.personal_owners[r.unit]
   if owner and owner.valid then
     return owner
   end
   local ok, net = pcall(get_logistic_network, e)
-  if ok and net and net.valid then
-    local okc, cells = pcall(get_net_cells, net)
-    if okc and cells then
-      for _, c in pairs(cells) do
-        if c and c.valid then
-          local okm, mob = pcall(get_cell_mobile, c)
-          if okm and mob then
-            local oko, co = pcall(get_cell_owner, c)
-            if oko and co and co.valid and FOLLOW_TYPES[co.type] then
-              st.personal_owners[r.unit] = co
-              return co
-            end
-          end
-        end
-      end
-    end
+  if not (ok and net and net.valid) then
+    return nil
+  end
+  if game.tick >= st.net_owners_till then
+    st.net_owners, st.net_owners_till = {}, game.tick + NET_OWNER_TICKS
+  end
+  local id = net.network_id
+  local co = st.net_owners[id]
+  if co == nil or (co and not co.valid) then
+    co = owner_of_network(net)
+    st.net_owners[id] = co
+  end
+  if co then
+    st.personal_owners[r.unit] = co
+    return co
   end
   return nil
 end
@@ -1421,8 +1457,8 @@ local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u,
     untrack(st, r.unit, true)
     return
   end
-  if view and not view(pos.x, pos.y) then
-    untrack(st, r.unit, r.sent_state >= 0)
+  if view and not view(pos.x, pos.y) or st.hidden and st.hidden(e) then
+    untrack(st, r.unit, r.last_sent >= 0) -- (not sent_state: a speed change sets it to -1)
     return
   end
 
@@ -1501,6 +1537,7 @@ local function check_robot(st, r, tick, speed_mod, batt_mod, sm, view, s, out_u,
     + (working and FLAG_WORKING or 0)
     + (charging and FLAG_CHARGING or 0)
     + (returning and FLAG_RETURNING or 0)
+    + (working and o1 and OT.repair and o1.type == OT.repair and FLAG_REPAIRING or 0)
   -- Mid-sleep check on an unchanged leg: keep existing anchor so sleeping e.position never snaps backwards.
   local sleeping_same = (not r.is_new) and (not pos_moved) and (not ori_changed) and (not q_changed)
     and is_flying and (r.sent_state == state) and (tick - r.last_move_tick < LIMBO_MAX_SLEEP)
@@ -1800,7 +1837,6 @@ local function send_rc(st, f, want_rci, want_alt, tick, opt, bud_left, share)
   local flat = ctx.flat
   local qualities = ctx.qualities
   local any_q = ctx.any_q
-  local read = ctx.read
   local cands = ctx.cands
   st.rc_pending = false
   st.rc_seen = nil
@@ -1838,9 +1874,8 @@ local function send_rc(st, f, want_rci, want_alt, tick, opt, bud_left, share)
   st.rc_nonempty = #flat > 0
   st.rc_dirty = false
   st.last_rc_sync = tick
-  if not bud_acct then
-    rate.read("rc", read)
-  end
+  -- (No rate.read here: what this pass read depends on tables of this peer's own, and the budget is in storage.
+  -- "rc" is admitted at its fixed cost, as under budget_account.)
 end
 
 -- Live worker robots in box [x0, y0, x1, y1] of `own` force (map.robots_in when robot_sim is active).
@@ -1928,7 +1963,7 @@ function M.tick()
     st.ch_job = nil
     st.gone = {}
     st.rc_sent = false
-    st.rc_nonempty = false
+    -- (rc_nonempty stays: the client still holds the last carried-items list, so an empty one must still be sent.)
     st.rc_pending = false
     st.rc_seen = nil
     st.rc_dirty = false
@@ -1993,6 +2028,7 @@ function M.tick()
   local tp = profile.start()
   local types = worker_types()
   local view = map.view_filter()
+  st.hidden = teams.filter(true) -- (map_teams.lua: another team's robots out of sight)
   if opt then
     local rp_moved = st.last_rp_fx and math.max(math.abs(f.x - st.last_rp_fx), math.abs(f.y - st.last_rp_fy)) or 0
     local pace = perf.on("call_pace")

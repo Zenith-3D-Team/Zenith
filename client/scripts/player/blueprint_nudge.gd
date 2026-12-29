@@ -137,5 +137,5 @@ static func key(planners, action: String) -> String:
 			planners.held_record = held
 			return ""
 		said = "moved"
-	planners.model.write(int(planners.held_slot), record)
+	planners.write_held(record)
 	return said

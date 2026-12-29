@@ -3,7 +3,7 @@ extends Node3D
 ## ends near the cursor, and a click on (or near) one anchors the planner there; from then on the path of straight, half-diagonal and curved pieces
 ## from the anchor to the cursor is drawn translucent (blue past the rails you have: those become
 ## ghosts, red where something is in the way), and a click (or letting go of a drag) builds it and
-## moves the anchor to its end. Toggle rail layer (Alt+R) lifts the path onto elevated rails with a
+## moves the anchor to its end. Toggle rail layer (G) lifts the path onto elevated rails with a
 ## ramp, and elevated paths get their supports. Right click or Q drops the anchor.
 ##
 ## The geometry is Factorio's own (client/data/rail_extensions.json, read from the game's
@@ -15,6 +15,11 @@ extends Node3D
 ## water) and is all ghosts, "the same as ghost build mode, but trees, rocks, and cliffs are avoided"
 ## (core.cfg). Where no such way is found in the search's budget the plain path shows, red where
 ## blocked. --rail-avoid=off: Ctrl does nothing to the path and a Ctrl+click is the fast transfer.
+##
+## With Shift held (ghosts; Ctrl+Shift too) and the cursor on rail of the other layer, the path joins that
+## rail, with the ramp and the supports it needs (wiki, Railway: holding Shift and targeting rail on the
+## other level places the ramps and supports needed to reach it). Too near for a ramp, or not on
+## such a rail: the path as without it. --rail-shift-layers=off: Shift only makes ghosts.
 
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -33,6 +38,11 @@ const DATA_PATH := "res://data/rail_extensions.json"
 ## Rails each piece costs (items_to_place_this, checked in 2.1.23).
 const COST := {"straight-rail": 1, "half-diagonal-rail": 2, "curved-rail-a": 3, "curved-rail-b": 3}
 const MAX_EXPANSIONS := 6000
+## The search for a way onto a rail of the other layer. It must meet the rail's end exactly, so where there is no
+## way it may use all its steps, in one frame, each time the cursor comes to another such rail: no more of them than
+## the plain search has, which then follows in the same frame. (It counts in the turns and the ramp still to come, so twice as many would find hardly more.)
+const LAYER_EXPANSIONS := MAX_EXPANSIONS
+const LAYER_WEIGHT := 1.2
 ## The obstacle-avoiding search's budget and its heuristic's weight (a weighted A*: it heads for the
 ## cursor more eagerly, so a way round a few obstacles takes far fewer steps, and a search with no
 ## way round gives up sooner; each step also asks rail_obstacles.gd of every piece it tries).
@@ -41,14 +51,19 @@ const AVOID_WEIGHT := 1.5
 ## The planner plans this far from its rail end at most (the path to a cursor further off isn't drawn).
 const MAX_REACH := 120.0
 const MAX_PIECES := 120
-## The mod's slack over the character's build distance (pi.build_reach()): pieces further away
-## become ghosts.
-const REACH_SLACK := 1.5
+## Pieces further from the character than its build distance become ghosts, measured to the nearest edge of the two
+## tiles a rail lies on, as the mod measures (rail_planner.lua).
+const RAIL_TILES := Vector2i(2, 2)
 ## A free rail end this close to the cursor is snapped to when anchoring.
 const SNAP := 2.5
 ## Elevated rails need a support within its range (rail-support: 11 tiles; checked in 2.1.23):
 ## one goes at a rail end every SUPPORT_STEP tiles of track.
 const SUPPORT_STEP := 14.0
+## A support of the same track standing this close to where a joining path would put one does its work.
+const SUPPORT_NEAR := 4.0
+## The most track between two supports when something is in the way (each holds 11 tiles either side, a piece is
+## up to 5 long).
+const SUPPORT_SPAN := 17.0
 ## Factorio's rail planner arrows (utility sprites, read from the install): 82 x 44 px at scale 0.5,
 ## pointing north in the picture. Free ends within ARROW_RADIUS of the cursor get one.
 const ARROW_FILES := {"free": "rail-planner-indication-arrow.png", "anchored": "rail-planner-indication-arrow-anchored.png"}
@@ -64,6 +79,7 @@ const MODE_AVOID := 1
 
 static var _data := {}
 static var avoid_on := Switches.on("--rail-avoid")
+static var shift_layers := Switches.on("--rail-shift-layers")
 static var _native_planner: Object = null
 
 ## player_input (world, hud, avatar); untyped to keep the scripts apart.
@@ -91,6 +107,13 @@ var _last_goal := Vector2i(1 << 30, 1 << 30)
 var _last_anchor := {}
 ## The ghost mode and the rails held the path's colours were worked out for.
 var _last_paying := []
+## The last way looked for onto a rail of the other layer, and what was found: the cursor moves over many tiles
+## round one rail end.
+var _to_key := []
+var _to_pieces: Array = []
+var _to_chunks := {}
+var _to_stamp := []
+var _to_supports: Array = []
 
 
 func _ready() -> void:
@@ -249,28 +272,141 @@ static func find_path(start: Vector2i, dir: int, layer: int, goal: Vector2, avoi
 	return nat.call("find_path", start, dir, layer, goal, budget, weight, avoid, use_obstacles)
 
 
+## The rail of the other layer than the anchor's under the cursor: {"pos", "layer", "dirs": the ways a
+## path may arrive there}, or {}. `ground` is the cursor on the ground, `deck` at the height of elevated rails.
+func rail_on_other_layer(ground: Vector2, deck: Vector2) -> Dictionary:
+	var other := 1 - int(anchor["layer"])
+	var near := deck if other == 1 else ground
+	var ends := rail_ends(near, SNAP, false).filter(func(e: Array) -> bool: return int(e[2]) == other)
+	var best: Array = []
+	for e: Array in ends:
+		if best.is_empty() or Vector2(e[0]).distance_to(near) < Vector2(best[0]).distance_to(near):
+			best = e
+	if best.is_empty():
+		return {}
+	# Arriving at a rail's end is going the opposite way to the one it points out; a joint has two.
+	var dirs := PackedInt32Array()
+	for e: Array in ends:
+		if e[0] == best[0]:
+			dirs.append(posmod(int(e[1]) + 8, 16))
+	return {"pos": best[0], "layer": other, "dirs": dirs}
+
+
+## The pieces from a rail end to `to` (rail_on_other_layer) on the other layer, a ramp among them; [] when
+## there is no way or the library is older than the search.
+static func find_path_to_layer(start: Vector2i, dir: int, layer: int, to: Dictionary) -> Array:
+	var nat := _native()
+	if nat == null or not nat.has_method("find_path_to_layer"):
+		return []
+	return nat.call("find_path_to_layer", start, dir, layer, to["pos"], to["dirs"], LAYER_EXPANSIONS, LAYER_WEIGHT)
+
+
+## The supports (and their ghosts) round the last joining path: [those that carry it, standing at one of its
+## elevated pieces' ends, those of other lines]. Kept until the path or one of its chunks changes.
+func _supports_along(pieces: Array, support: String) -> Array:
+	if _to_chunks.is_empty():
+		for p: Dictionary in pieces:
+			var at := Vector2(p["pos"])
+			for off: Vector2 in [Vector2(-1, -1), Vector2(1, -1), Vector2(-1, 1), Vector2(1, 1)]:
+				_to_chunks[WorldMirror.chunk_of(at + off * (SUPPORT_NEAR + 4.0))] = true
+	var stamp: Array = [support]
+	for c: Vector2i in _to_chunks:
+		var held = pi.world.chunks.get(c)
+		stamp.append(-1 if held == null else int(held.content_rev))
+	if stamp == _to_stamp:
+		return _to_supports
+	_to_stamp = stamp
+	var ends := PackedVector2Array()
+	for p: Dictionary in pieces:
+		if str(p["name"]).begins_with("elevated-"):
+			ends.append(Vector2(p["end"][0]))
+	var own := PackedVector2Array()
+	var others := PackedVector2Array()
+	for c: Vector2i in _to_chunks:
+		var cv = pi.world.chunks.get(c)
+		if cv == null:
+			continue
+		for r in cv.entities.values():
+			var proto: ProtoDB.EntityProto = pi.world.protos.entity(int(r.extra["gh"]) if r.extra.has("gh") else r.proto_id)
+			if proto == null or proto.name != support:
+				continue
+			if _near_any(r.pos, ends, 1.5):
+				own.append(r.pos)
+			else:
+				others.append(r.pos)
+	_to_supports = [own, others]
+	return _to_supports
+
+
+static func _near_any(at: Vector2, places: PackedVector2Array, within: float) -> bool:
+	for p in places:
+		if p.distance_to(at) < within:
+			return true
+	return false
+
+
+## Whether something on the ground is where a support would go (its collision box, 1.39 each way), one of
+## `others` (another line's supports) too.
+func _support_blocked(at: Vector2, others: PackedVector2Array) -> bool:
+	for o in others:
+		if absf(o.x - at.x) < 2.78 and absf(o.y - at.y) < 2.78:
+			return true
+	for off: Vector2 in [Vector2.ZERO, Vector2(-1.3, -1.3), Vector2(1.3, -1.3), Vector2(-1.3, 1.3), Vector2(1.3, 1.3)]:
+		var r: WorldMirror.Rec = pi.world.pick(at + off)
+		if r == null:
+			continue
+		var proto: ProtoDB.EntityProto = pi.world.protos.entity(r.proto_id)
+		if proto != null and not proto.type.begins_with("elevated-") and proto.type not in ["resource", "entity-ghost", "tile-ghost"]:
+			return true
+	return false
+
+
 ## Supports for an elevated path: one at a rail end every SUPPORT_STEP tiles, the first after
-## the anchor's (a ramp's top carries its own), and one near the end.
-static func supports_for(pieces: Array, support: String, from_ramp: bool) -> Array:
+## the anchor's (a ramp's top carries its own), and one near the end. With `blocked` (a place -> whether
+## something is in the way) one that can't stand there goes to the last free end before it, else to the next
+## within SUPPORT_SPAN, else it is marked "bad".
+static func supports_for(pieces: Array, support: String, from_ramp: bool, blocked := Callable()) -> Array:
 	var out: Array = []
 	if support == "":
 		return out
 	var run := 7.0 if from_ramp else SUPPORT_STEP
+	var spare := {}
+	var spare_run := 0.0
 	for i in pieces.size():
 		var p: Dictionary = pieces[i]
 		if not str(p["name"]).begins_with("elevated-"):
 			continue
 		var step := Vector2(p["end"][0] - p["pos"]).length() * 2.0
 		run += step
-		if run >= SUPPORT_STEP or i == pieces.size() - 1 and run >= SUPPORT_STEP * 0.5:
-			out.append({"name": support, "pos": p["end"][0], "dir": posmod(int(p["end"][1]), 8), "end": p["end"]})
-			run = 0.0
+		var last := i == pieces.size() - 1
+		var due := run >= SUPPORT_STEP or last and run >= SUPPORT_STEP * 0.5
+		var free := not blocked.is_valid() or not bool(blocked.call(Vector2(p["end"][0])))
+		var spot := {"name": support, "pos": p["end"][0], "dir": posmod(int(p["end"][1]), 8), "end": p["end"]}
+		if not due:
+			if free:
+				spare = spot
+				spare_run = run
+			continue
+		if not free:
+			if not spare.is_empty():
+				out.append(spare)
+				run -= spare_run
+				spare = {}
+				continue
+			if run < SUPPORT_SPAN and not last:
+				continue
+			spot["bad"] = true
+		out.append(spot)
+		run = 0.0
+		spare = {}
 	return out
 
 
 ## Works out the path for this frame (only when the anchor, the cursor tile, Shift (or another
 ## reason for ghosts), the mode (MODE_*: Ctrl avoids obstacles) or the rails held changed).
-func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool, mode := MODE_NORMAL) -> void:
+## `shift`: Shift is held; `deck`: where the cursor is at the height of elevated rails (`ground` if not given).
+func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool, mode := MODE_NORMAL,
+		shift := false, deck := Vector2.INF) -> void:
 	if not avoid_on:
 		mode = MODE_NORMAL
 	var use := use_of(item)
@@ -290,19 +426,35 @@ func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool, m
 	_show_arrows([[anchor["pos"], anchor_dir(anchor, ground), anchor["layer"], "anchored"]])
 	var goal := Vector2i(roundi(ground.x), roundi(ground.y))
 	var have: int = pi.hud.count_of(item)
-	if goal == _last_goal and anchor == _last_anchor and _last_paying == [ghost_mode, have, mode]:
+	var layers := shift and shift_layers and int(use[1]) == 1
+	var deck_at := deck if deck != Vector2.INF else ground
+	var paying := [ghost_mode, have, mode, Vector2i(deck_at.round()) if layers else null]
+	if goal == _last_goal and anchor == _last_anchor and _last_paying == paying:
 		_show(path)
 		return
 	_last_goal = goal
 	_last_anchor = anchor.duplicate()
-	_last_paying = [ghost_mode, have, mode]
+	_last_paying = paying
 	path_mode = mode
 	var pieces: Array = []
 	var start: Vector2i = anchor["pos"]
 	var dir: int = anchor_dir(anchor, ground)
 	var layer: int = anchor["layer"]
 	var ramped := false
-	if target_layer != layer and dir % 4 == 0 and int(use[1]) == 1:
+	var to := rail_on_other_layer(ground, deck_at) if layers else {}
+	if not to.is_empty():
+		var key := [start, dir, layer, to]
+		if key != _to_key:
+			_to_key = key
+			_to_chunks = {}
+			_to_stamp = []
+			_to_pieces = find_path_to_layer(start, dir, layer, to)
+		pieces = _to_pieces.duplicate(true)
+	var joins := not pieces.is_empty()
+	if joins:
+		layer = int(to["layer"])
+		ramped = true
+	elif target_layer != layer and dir % 4 == 0 and int(use[1]) == 1:
 		# A ramp first: up from the ground, or down from elevated rails (it then faces back).
 		var ramp_dir := dir if layer == 0 else posmod(dir + 8, 16)
 		var ang := -Wire.direction_yaw(dir)
@@ -313,33 +465,39 @@ func update(item: String, has_ground: bool, ground: Vector2, ghost_mode: bool, m
 		ramped = true
 	var found: Array = []
 	var avoided := false
-	if mode == MODE_AVOID:
+	if mode == MODE_AVOID and not joins:
 		if obstacles == null:
 			obstacles = RailObstacles.new(pi.world)
 		obstacles.begin()
 		found = find_path(start, dir, layer, ground, obstacles)
 		avoided = not found.is_empty()
-	if found.is_empty():
+	if found.is_empty() and not joins:
 		found = find_path(start, dir, layer, ground)
 	pieces.append_array(found)
-	if pieces.size() == int(ramped):
+	if not joins and pieces.size() == int(ramped):
 		path = []
 		path_end = {}
 		_show([])
 		return
-	var supports := supports_for(pieces, str(use[0]), ramped and layer == 1)
-	var reach_from: Vector2 = pi.avatar.ground_position() if pi.avatar != null else ground
+	var supports: Array = []
+	if joins:
+		var standing := _supports_along(pieces, str(use[0]))
+		var in_the_way := func(at: Vector2) -> bool: return not _near_any(at, standing[0], SUPPORT_NEAR) and _support_blocked(at, standing[1])
+		supports = supports_for(pieces, str(use[0]), ramped and layer == 1, in_the_way)
+		supports = supports.filter(func(s: Dictionary) -> bool: return not _near_any(Vector2(s["pos"]), standing[0], SUPPORT_NEAR))
+	else:
+		supports = supports_for(pieces, str(use[0]), ramped and layer == 1)
 	var spent := 0
 	path = []
 	# Obstacle avoidance builds ghosts, as Shift does.
 	var ghosts := ghost_mode or mode == MODE_AVOID
 	for s in supports:
-		s["state"] = "ghost" if ghosts or pi.hud.count_of(str(s["name"])) == 0 else "ok"
+		s["state"] = "bad" if s.has("bad") else "ghost" if ghosts or pi.hud.count_of(str(s["name"])) == 0 else "ok"
 		path.append(s)
 	for p in pieces:
 		var cost := int(COST.get(base_name(str(p["name"])), 1))
 		var state := "ok"
-		if ghosts or spent + cost > have or Vector2(p["pos"]).distance_to(reach_from) > pi.build_reach() + REACH_SLACK:
+		if ghosts or spent + cost > have or not pi._in_reach(Vector2(p["pos"]), RAIL_TILES):
 			state = "ghost"
 		else:
 			spent += cost
@@ -368,6 +526,8 @@ func _avoid_blocked(p: Dictionary, layer: int) -> bool:
 
 ## Something other than rails, ore or ghosts on the piece's spot.
 func _blocked(p: Dictionary) -> bool:
+	if shift_layers and str(p["name"]).begins_with("elevated-"):
+		return false  # it passes over what is on the ground; the mod refuses the few tall buildings
 	var at := Vector2(p["pos"])
 	var r: WorldMirror.Rec = pi.world.pick(at)
 	if r == null:
@@ -416,7 +576,9 @@ func build(item: String, ghost_mode: bool) -> bool:
 	var cmd := {"t": "rails", "item": item, "l": l}
 	if ghost_mode or path_mode == MODE_AVOID:
 		cmd["ghost"] = 1
-	Bridge.send(cmd)
+	if pi.cursor_quality != "normal":
+		cmd["q"] = pi.cursor_quality  # built and paid for in the cursor's quality, as Factorio's planner
+	Bridge.send(pi.avatar.with_tick(cmd) if pi.avatar != null else cmd)
 	anchor = path_end.duplicate()
 	target_layer = int(anchor.get("layer", 0))
 	path = []
@@ -470,6 +632,15 @@ func _arrow_material(kind: String) -> Material:
 		mat.set_shader_parameter(&"tint", Color(0.2, 0.9, 0.2, 0.85) if kind == "free" else Color(0.95, 0.75, 0.2, 0.85))
 	_arrow_materials[kind] = mat
 	return mat
+
+
+## The line under the cursor while a path is planned with `item`.
+func hint(item: String) -> String:
+	var use := use_of(item)
+	return "%d rails · Click: build%s%s · Right click: let go%s" % [rails_needed(),
+		" · Ctrl+click: avoid obstacles" if avoid_on else "",
+		" · Shift: join rails on the other level" if shift_layers and not use.is_empty() and int(use[1]) == 1 else "",
+		" · elevated" if target_layer == 1 else ""]
 
 
 func toggle_layer() -> void:

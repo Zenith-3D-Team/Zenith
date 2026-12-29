@@ -23,6 +23,7 @@
 
 #include "lines_v2.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -155,6 +156,22 @@ struct WireStats {
 	int64_t shift_runs_cut = 0;
 	int64_t shift_front_kept = 0, shift_front_filled = 0;
 	int64_t row_fates = 0;
+	int64_t wall_renames = 0; // (BUS_WALL_RENAME)
+	int64_t read_slips = 0; // (BUS_READ_SLIP)
+	int64_t names_left = 0; // (BUS_NAMES_LEAVE)
+	int64_t shift_rooms = 0, shift_room_items = 0; // (BUS_SHIFT_ROOM)
+	int64_t shifts_far = 0; // (BUS_SHIFT_FAR)
+	int64_t shifts_ring_far = 0; // (BUS_RING_FAR)
+	std::unordered_map<int64_t, int64_t> read_at; // (BUS_SHIFT_FAR) lane key -> tick of its last read
+	struct StandSeen {
+		int64_t tick = -1;
+		uint64_t hash = 0;
+	};
+	std::unordered_map<int64_t, StandSeen> stand_seen; // (BUS_STAND_FILL) lane key -> its last read
+	std::unordered_set<int64_t> stand_stops; // (BUS_STAND_FILL) lanes a circuit or frost ever stopped: a gap can stand there
+	int64_t stand_fills = 0, stand_fill_items = 0; // (BUS_STAND_FILL)
+	int64_t shifts_touch = 0; // (BUS_SHIFT_TOUCH)
+	int64_t row_hint_fronts = 0, row_taught = 0; // (BUS_ROW_HINT_FRONTS, BUS_ROW_TEACH) rows changed, hints made of rows
 	// (--belt-v2-ring-shift, track round) a shift on a ring (one line, its own next): 0 tail = round 9 (the read's
 	// items and every item behind them to the line's back, the cut's: on a packed express ring a read just ahead of the
 	// cut moved the items past it, their crossings lost the seam's extra step and the run behind drifted, more reads,
@@ -214,6 +231,11 @@ struct WireStats {
 	// from the row's `since` (the old front's last seen tick) to the row's own tick, not at `since` + 1: the game's crossing is
 	// somewhere in between (the bridge samples every few ticks), the earliest guess ran the engine up to a slot's walk ahead.
 	int32_t row_mid = 0;
+	// (--belt-v2-row-since-max=<ticks>|off) an OBS_ROW's `since` counts as at most this many ticks before the row (0 = as the
+	// row says). The bridge leaves standing sides unread for a while, so a row can say the old front was last seen 30 ticks
+	// ago; let go from there, the line ran free for all of it (up to 11 items where the game let one or two through).
+	int32_t row_since_max = 0;
+	int64_t row_since_cut = 0;
 	int64_t packed_quiet_skips = 0;
 	// (--belt-v2-shift-quiet=<n>, alt/v2s-stS) a read whose items are all the engine's, all off by one small |d| <= n
 	// (1/256 tile), on any line: not a shift (a 5-unit sub-tick phase left by a splitter hand-over made 2,000 rewrites)
@@ -263,6 +285,42 @@ struct WireStats {
 	// (--belt-v2-ew-budget=on|off, Experimental, default on, grad 0.3.4) bound isolated ew (OBS_WALL) front-UID
 	// transitions on non-loader END_SINK lines to a 1-slot EV_SINK(mode=2) budget instead of unbounded mode=1.
 	bool ew_budget = true;
+	// (--belt-v2-creep-budget=on|off) a lane leading out that a read or a wall shows moving slower than half the belt's speed since the
+	// read before goes only as far as that read shows (EV_SINK mode 2) and stands till the next one. Off: another front item
+	// than last time lets the line run free, and a full line that creeps ran off at the edge of the loaded belts.
+	bool creep_budget = true;
+	int64_t creep_lets = 0, creep_stays = 0;
+	// (--belt-v2-edge-names=on|off) a read of a lane leading out whose items stand where the engine has them, of the same kinds, under
+	// other names: only the names change, as on any other line. Before, the names decided: items were taken off a full lane and the
+	// rest pushed up, a hole a read.
+	bool edge_names = true;
+	// (--belt-v2-cross-kept) an input's read that still shows an item: it had not crossed by then. drawn_tick: the picture's
+	// (told every frame, from another thread), whose crossings are not taken back.
+	struct DrawnTick {
+		std::atomic<int64_t> v{ -1 };
+		DrawnTick() = default;
+		DrawnTick(const DrawnTick &o) : v(o.v.load(std::memory_order_relaxed)) {}
+		DrawnTick &operator=(const DrawnTick &o) {
+			v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed);
+			return *this;
+		}
+	};
+	bool cross_kept = false;
+	DrawnTick drawn_tick;
+	int64_t kept_seen = 0, kept_back = 0;   // items a read showed on the input that had crossed here / taken back
+	int64_t kept_drawn = 0, kept_late = 0;  // left: already in the picture / out of the ring's reach
+	int64_t kept_waits = 0, kept_not_gone = 0, kept_far = 0;
+	std::unordered_map<int64_t, int64_t> kept_tick; // side * 2 + input -> its newest read
+	std::vector<int32_t> kept_skip; // (one update) the reads not compared
+	// (--belt-v2-cross-date) a crossing's tick from two reads of the input
+	struct DateRead {
+		int64_t tick = -1;
+		std::vector<std::pair<int64_t, uint64_t>> items; // [place, uid], front first
+	};
+	bool cross_date = false;
+	std::unordered_map<int64_t, DateRead> date_read; // side * 2 + input -> its last read
+	int64_t dated = 0;
+	int64_t creep_runs = 0; // (walls that looked like creeping but fit a lane at full speed: left to the rules before)
 	// (--belt-v2-packed-no-dup=on|off, Experimental, default on, grad 0.3.4) in try_packed(), skip slots whose
 	// shift source src = q + k is already placed by R (rset) instead of minting duplicate temp_uid()s.
 	bool packed_no_dup = true;
@@ -334,6 +392,20 @@ struct WireStats {
 		int64_t quiet_at = -1;
 	};
 	std::unordered_map<int64_t, FrontSeen> front_seen;
+	// (--belt-v2-predict-takes) A hand's pick is told to within `within` ticks (at most HAND_WITHIN_MAX): when its lane was read
+	// inside [tick - within, tick) that read had the item off already (15 of 15 such picks of track station I), and a take
+	// would take a second one, so it is left to the read. The last reads' ticks by lane, kept once a hand has picked.
+	bool hand_reads = false;
+	struct ReadTicks {
+		int64_t at[4] = { -1, -1, -1, -1 };
+		int32_t next = 0;
+	};
+	std::unordered_map<int64_t, ReadTicks> lane_reads;
+	int64_t lane_reads_swept = 0; // (the tick old lanes were last dropped: at most every 120 ticks)
+	int64_t hand_takes_read = 0; // picks left to a read of their window
+	void note_lane_read(Engine &eng, int64_t key, int64_t tick);
+	// Whether a hand's pick on `tick` off lanes `a`, `b` (-1 none) is in a read already.
+	bool hand_pick_read(int64_t a, int64_t b, int64_t tick, int64_t within);
 	// ---- M2 bus fixture round (PROGRESS.md#belt-v2-m2-bus), each bit behind its own v2 switch ----
 	// BUS_SINK_KEEP (--belt-v2-sink-keep): a sink line's hold kept across rebuild_keep (build() made every line free again,
 	// so each rebuild drained every standing lane-out an update's worth), and a line whose front is a lane leading out of
@@ -349,6 +421,10 @@ struct WireStats {
 	// (--belt-v2-sink-guess-new, default off): off holds unobserved new/boundary non-loader END_SINK lines until
 	// draining is observed; on restores legacy optimistic sink_free=true for unobserved END_SINK boundaries.
 	bool sink_guess_new = false;
+	// (--belt-v2-sink-hold-rebuild, default on = as before; only with sink_guess_new off) on: a rebuild holds every non-loader lane
+	// leading out whose draining no read had confirmed, one that was moving too. Lanes are rebuilt at every chunk edge, so a
+	// packed belt stood and piled up till the next read each time (track station A: 445 untouched rewrites, W: 18% off).
+	bool sink_hold_rebuild = true;
 	std::unordered_map<int64_t, int64_t> sink_guess;
 	std::unordered_set<int64_t> sink_confirmed_free;
 	int64_t sink_guess_frees = 0;
@@ -428,6 +504,54 @@ constexpr int32_t BUS_ROW_FLOW_STAND = 131072;
 // >= 24 ticks since last front change; when the front changed (or within < 24 ticks of a change on an alternating
 // 2-input splitter), emits finite [o.tick, o.tick] only so SplitSide::cross() flows continuously without vacuums.
 constexpr int32_t BUS_ROW_FLOW_ADAPTIVE = 262144;
+// BUS_ROW_HINT_FRONTS (--belt-v2-row-hint-fronts=on|off): the bridge ends a side's packed rows with a row of no fronts in the
+// very update in which it hints a crossing of that side (belt_sim_watch.lua sxp_leave), and begins them again an update or
+// more later. Both fronts were free in between, and a line in front of a standing splitter let one or two items over that
+// the game still held: a hole behind it. The hint names the fronts of that same tick, so such a row holds those.
+constexpr int32_t BUS_ROW_HINT_FRONTS = 524288;
+// BUS_ROW_TEACH (--belt-v2-row-teach=on|off): a packed row's fronts are evidence as a hint's are: an item the engine let
+// over although the game still has it at the input's front goes back, and those ahead of the named front cross. Before, a
+// row only held whatever stood at the engine's front, so a side once ahead of the game stayed ahead.
+constexpr int32_t BUS_ROW_TEACH = 1048576;
+// BUS_WALL_RENAME (--belt-v2-wall-rename=on|off): an `ew` naming an item the engine has WALL_RENAME_MIN or more places
+// behind the line's front, while the front item stands where the game's stands and is of the same kind and stack: only the
+// names differ, and the two swap theirs. Before, everything ahead of the named item was taken off and the line pulled
+// forward: 40-60 items gone at once from a standing line, and the hole ran up the line for up to 15 s.
+constexpr int32_t BUS_WALL_RENAME = 2097152;
+// BUS_READ_SLIP (--belt-v2-read-slip=on|off): rekind-shift and read-rekind also for a packed read caught between two steps
+// (every item off the engine's by the same less than a gap). Before, such a read went by its ids: with those k places back
+// the k items ahead were taken off and the line ran up into the room, which went on as a hole up to the splitters behind.
+constexpr int32_t BUS_READ_SLIP = 4194304;
+// BUS_NAMES_LEAVE (--belt-v2-names-leave=on|off): a packed run whose names are k places off is renamed by turning its names
+// round; the k names that fall off one end belong to belts beyond that end, so the k places at the other end get unknown
+// names. Before, they got the names that fell off: ids up to the run's length away from where the game has them, and the
+// next read naming one of those moved the whole lane by that distance.
+constexpr int32_t BUS_NAMES_LEAVE = 8388608;
+// BUS_SHIFT_FAR (--belt-v2-shift-far=on|off): on a line whose end a sink holds, a shift away from the end by more than
+// the lane can have run since its last read (one id agreeing: any read of the line; several: the older read of the belt read
+// and of the belts the ids are on) rests on wrong names: only the belt that was read is written. Before, the whole lane
+// moved, up to 15 full belts emptied at once until the next read.
+constexpr int32_t BUS_SHIFT_FAR = 16777216;
+// BUS_SHIFT_TOUCH (--belt-v2-shift-touch=on|off): a shift towards the line's end takes only the items behind that touch the
+// ones read (GAP apart): only those were held up with them. Before, everything within GAP + |shift| of the next came along,
+// on an underground (items 128 apart) the whole row, which had been right.
+constexpr int32_t BUS_SHIFT_TOUCH = 33554432;
+// BUS_SHIFT_ROOM (--belt-v2-shift-room=on|off): a read's shift backwards (d > 0) that tears two items apart which touched: the
+// room between them gets provisional items of the front one's kind, on a moving line too (BUS_SHIFT_FILL: only where the line's
+// lead stands at its end). The next read there names them or takes them off. Not on a line that ends at a sink: what the sink
+// took is no lack there (tried: y -18.25 of the standing recording 7.8 -> 295 missing item-s).
+constexpr int32_t BUS_SHIFT_ROOM = 67108864;
+// BUS_STAND_FILL (--belt-v2-stand-fill=on|off): two reads of a piece with the same ids at the same places: the lane stood, so
+// the room the engine has ahead of them up to the next item gets unknown items (stand_fill)
+constexpr int32_t BUS_STAND_FILL = 134217728;
+// BUS_RING_FAR (--belt-v2-ring-far=on|off): a line that runs into itself is not shifted by more than 2 * GAP when it is three
+// quarters full (a touching row looks the same a few places on: only the names are wrong, e.g. one that came back at a renamed
+// run's other end), nor, less full, by more than the lane can have run since its reads (BUS_SHIFT_FAR's rule, both ways round).
+// Only the belt read is written, a name read here gets an unknown one where it was. Before, the loop moved by the distance of
+// that one name, and up to 26 belts of a full lane went empty. The weakness is older than 0.3.4; how often it shows depends on
+// the stream.
+constexpr int32_t BUS_RING_FAR = 268435456;
+constexpr int32_t WALL_RENAME_MIN = 8, WALL_RENAME_NEAR = 24; // places (items); 1/256 tile
 
 class Wire {
 public:

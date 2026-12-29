@@ -39,7 +39,8 @@ public:
 	// --- MapLayers: spatial chunk-overlay indexing & hashing ---
 	void clear_overlays();
 	// Updates one chunk's chart/pollution/overlays and returns bitmask of changed layers:
-	// bit 0 = shade, bit 1 = electric, bit 2 = turret, bit 3 = logistic/construction, bit 4 = wires, bit 5 = marks.
+	// bit 0 = shade, bit 1 = electric, bit 2 = turret, bit 3 = logistic/construction, bit 4 = wires, bit 5 = marks,
+	// bit 6 = artillery ranges.
 	int set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p_pollution, const Variant &p_overlays);
 	bool has_chunk(Vector2i p_chunk) const;
 	int overlay_chunk_count() const;
@@ -49,6 +50,9 @@ public:
 	PackedFloat32Array query_electric_rects(Vector2 p_centre, Vector2 p_half_view, double p_scale_px,
 			Vector2 p_screen_size) const;
 	PackedFloat32Array query_turret_circles(Vector2 p_centre, Vector2 p_half_view, double p_scale_px,
+			Vector2 p_screen_size) const;
+	// Screen x, y, radius of every artillery turret's range ("a" rows) whose edge crosses the view.
+	PackedFloat32Array query_artillery_circles(Vector2 p_centre, Vector2 p_half_view, double p_scale_px,
 			Vector2 p_screen_size) const;
 	PackedVector2Array query_wire_lines(Vector2 p_centre, Vector2 p_half_view, double p_scale_px,
 			Vector2 p_screen_size) const;
@@ -118,10 +122,11 @@ private:
 		int64_t pollution = 0;
 		std::vector<float> e_pts;  // stride 3: x, y, r
 		std::vector<float> t_pts;  // stride 3: x, y, r
+		std::vector<float> a_pts;  // stride 3: x, y, r
 		std::vector<float> l_pts;  // stride 4: x, y, r_log, r_con
 		std::vector<float> w_segs;  // stride 4: x1, y1, x2, y2
 		std::vector<MarkEntry> marks;
-		uint64_t sigs[7] = { 0, 0, 0, 0, 0, 0, 0 };
+		uint64_t sigs[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 	};
 
 	struct CompiledRecipe {

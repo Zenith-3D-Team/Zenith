@@ -34,6 +34,8 @@ static var _tech_paths_loaded := false
 static var _others := {}  # name -> other_icon's texture or null
 static var _others_generation := -1  # ModGraphics.generation _others was filled with
 static var _others_packs_version := -1  # ModelPacks.icons_version _others was filled with
+static var _missing := {}  # "technology:<name>", "item-group:<name>" -> true: no file has that icon
+static var _missing_stamp: Array = []  # what _missing was filled with
 ## status.png's dots, left to right (utility-sprites.lua: status_working, _not_working, _yellow,
 ## _blue, _inactive).
 const STATUS_DOTS := ["green", "red", "yellow", "blue", "grey"]
@@ -115,14 +117,25 @@ static func group_icon(group: String) -> Texture2D:
 	if listed != null:
 		return listed
 	var dir := ItemIcons.find_data_dir()
-	if dir == "":
+	if dir == "" or _is_missing("item-group:" + group, dir):
 		return null
 	var file: String = GROUP_ICON_FILES.get(group, group)
 	for mod in GROUP_MODS:
 		var path := dir.path_join(mod).path_join("graphics/item-group/%s.png" % file)
 		if FileAccess.file_exists(path):
 			return _sprite(path)
+	_missing["item-group:" + group] = true
 	return null
+
+
+## Whether no file had that icon the last time it was looked for, since the mods' or model packs' files were last read.
+## (A name in the chat can be anything, and its line is drawn again and again.)
+static func _is_missing(key: String, dir: String) -> bool:
+	var stamp := [dir, ModGraphics.generation, ItemIcons.ModFiles.generation, ItemIcons.ModelPacks.icons_version]
+	if _missing_stamp != stamp:
+		_missing_stamp = stamp
+		_missing.clear()
+	return _missing.has(key)
 
 
 ## One of status.png's 32x32 dots: "green", "red", "yellow", "blue" or "grey"; null without an
@@ -188,7 +201,7 @@ static func tech_icon(tech: String) -> Texture2D:
 	if indexed != null:
 		return indexed
 	var dir := ItemIcons.find_data_dir()
-	if dir == "":
+	if dir == "" or _is_missing("technology:" + tech, dir):
 		return null
 	_load_tech_paths(dir)
 	var names := [tech]
@@ -205,6 +218,7 @@ static func tech_icon(tech: String) -> Texture2D:
 			var path := dir.path_join(mod).path_join("graphics/technology/%s.png" % n)
 			if FileAccess.file_exists(path):
 				return _sprite(path)
+	_missing["technology:" + tech] = true
 	return null
 
 

@@ -72,6 +72,7 @@ global uniform float f3d_belt_surface_time;
 #ifdef LEAF_CUT
 #include "res://shaders/pollution.gdshaderinc"
 #endif
+#include "res://shaders/tree_state.gdshaderinc"
 
 uniform vec4 albedo : source_color = vec4(1.0);
 uniform float roughness : hint_range(0.0, 1.0) = 0.6;
@@ -102,7 +103,8 @@ uniform bool emission_from_paint = false;
 // Cliffs: lifted by the low ground (ground_height.gdshaderinc), so the rock sits at the foot of
 // the terrace its cliff makes instead of riding up it.
 uniform bool ground_low = false;
-// The generated cliff wall (cliff_wall.gd): seated by ground_lift_cliff_wall (its foot over the ramp).
+// The generated cliff wall (cliff_wall.gd) and Placeholders' Nauvis cliff pieces (model_library.gd CLIFF_SCREE):
+// seated by ground_lift_cliff_wall (the scree foot over the ramp).
 uniform bool cliff_wall = false;
 // Cliffs and rocks (model_library.gd wet_rock): wet like rough stone in the rain, no puddles or drips
 // (weather_surface.gdshaderinc weather_apply_model; row flag 512 in a merged table).
@@ -217,8 +219,11 @@ instance uniform float f3d_glow = -1.0;
 // A vec3 as before Q20: the vec4 + emission-texture branch stalled world builds in a window (rel/0.3.3 bisect).
 instance uniform vec3 f3d_paint : source_color = vec3(1.0);
 // > -500: legacy multiply tint from this height up (--train-paint=old); -1500..-500: chroma-masked red recolor (Q20);
-// <= -1500: ochre/orange turret armor recolor (P8).
+// -2500..-1500: ochre/orange turret armor recolor (P8); <= -3000: a vehicle's colour, -3000 - 100 * its alpha.
 instance uniform float f3d_paint_from = -1000.0;
+// Which cells of a vehicle's 4 by 4 picture its colour shows on (bit = row * 4 + column; vehicle_paint.gd).
+uniform int vehicle_paint_cells = 0;
+uniform float vehicle_paint_gain = 1.0;
 // Shared across every turret batch. Linear RGB, like the character shader's source_color.
 global uniform vec3 f3d_turret_paint;
 uniform bool use_turret_mask = false;
@@ -237,6 +242,8 @@ instance uniform vec3 f3d_seed_at = vec3(0.0, -1.0, 0.0);
 // A vehicle's body and moving parts lifted whole (ground_rigid) by the ground under this world point
 // (.y 1, .xz the vehicle's origin; movers.gd), not each part's own origin; below 0, MODEL_MATRIX's.
 instance uniform vec3 f3d_lift_at = vec3(0.0, -1.0, 0.0);
+// 1: frozen (Aquilo, planet_looks.gd): white with frost, thick on what faces up, no glow, belts stood still.
+instance uniform float f3d_frost = 0.0;
 uniform float glow_flicker = 0.0;
 uniform float glow_pulse = 0.0;
 uniform float glow_rate = 1.0;
@@ -396,7 +403,7 @@ uniform float leaf_detail = 0.8;
 // The prototype's leaf colours over their mean: Factorio tints each tree with one of them at random.
 uniform vec3 leaf_tints[16];
 uniform int leaf_tint_count = 0;
-varying flat vec3 leaf_tint;
+varying flat vec4 leaf_tint;  // rgb, and where the game said how the tree looks 1 + how grey it is
 #endif
 float hash13(vec3 p) {
 	p = mod(p, 4096.0);
@@ -645,7 +652,9 @@ float robot_glow(vec4 c, float time) {
 //   r  when the state last changed: seconds on the clock f3d_anim_time.x or .y (flag 2)
 //   g  how far the part had got then: loops of its motion, or how far open (linear parts)
 //   b  -(1 + flags + its speed then, 0-0.999); flags: 1 moving (working; open, lit), 2 on the .y
-//      clock, 4 glowing (working)
+//      clock, 4 glowing (working), 8 a belt switched off, 16 to 4080 how fast the machine runs, in sixteenths (none:
+//      1.0x; with that its speed then is given over 16), 4096 to 28672 how many eighths of the glow (heat by degree;
+//      0 all of it)
 //   a  how much it glowed then (lit parts: how brightly)
 // The two clocks are seconds since the start of anim.gd's latest even and odd epochs, so they stay
 // small (and precise) however long the game runs: anim.gd moves every state onto the newer clock
@@ -753,8 +762,14 @@ const float ANIM_STRIKE_FADE = 2.5;
 float anim_flags(vec4 c, out float speed0) {
 	float code = -c.b - 1.0;
 	float flags = floor(code);
-	speed0 = code - flags;
+	speed0 = (code - flags) * (mod(flags, 4096.0) >= 16.0 ? 16.0 : 1.0);
 	return flags;
+}
+
+// How fast a machine's parts go while it works (`mst`; 1: as the model has them).
+float anim_factor(float flags) {
+	float sixteenths = floor(mod(flags, 4096.0) / 16.0);
+	return sixteenths > 0.5 ? sixteenths / 16.0 : 1.0;
 }
 
 bool anim_bit(float flags, float bit) {
@@ -776,6 +791,18 @@ float anim_toward(float from, float to, float step) {
 	return from + clamp(to - from, -step, step);
 }
 
+// Loops a part has gone `dt` seconds after its state changed, and its speed then: the machine's speed eases towards full
+// while it works and coasts to a stop when not; how far the part has gone is that speed's integral since the change
+// (anim_native.cpp motion_dist_at, motion_speed_at).
+float anim_loops(vec4 c, float flags, float s0, float dt, out float speed) {
+	bool on = anim_bit(flags, 1.0);
+	float goal = on ? anim_factor(flags) : 0.0;
+	float tau = on ? ANIM_SPIN_UP : ANIM_SPIN_DOWN;
+	float e = exp(-dt / tau);
+	speed = goal + (s0 - goal) * e;
+	return c.g + anim_rate * (goal * dt + (s0 - goal) * tau * (1.0 - e));
+}
+
 // How much a timed instance glows now (id: the instance's index, for the flicker).
 float anim_glow(vec4 c, float id) {
 	float s0;
@@ -793,7 +820,11 @@ float anim_glow(vec4 c, float id) {
 		return anim_toward(c.g, anim_bit(flags, 1.0) ? 1.0 : 0.0, anim_speed * dt);
 	}
 	float goal = anim_bit(flags, 4.0) ? 1.0 : 0.0;
-	return goal + (c.a - goal) * exp(-dt / (goal > 0.5 ? ANIM_GLOW_UP : ANIM_GLOW_DOWN));
+	float eighths = floor(flags / 4096.0);
+	if (eighths > 0.5) {
+		goal *= pow(eighths / 8.0, 2.2);  // anim_native.h HEAT_GAMMA
+	}
+	return goal + (c.a - goal) * exp(-dt / (goal > 0.0 ? ANIM_GLOW_UP : ANIM_GLOW_DOWN));
 }
 
 // The part turned by `angle` radians about its pivot: pivot * rotation * pivot^-1, the normal by
@@ -897,11 +928,8 @@ void anim_baked(inout vec3 v, inout vec3 n, vec4 c, vec4 skin) {
 	if (anim_mode == 9) {
 		fr = clamp(anim_toward(c.g, on ? anim_open : 0.0, anim_speed * dt), 0.0, 1.0) * float(bake_frames - 1);
 	} else {
-		float goal = on ? 1.0 : 0.0;
-		float tau = on ? ANIM_SPIN_UP : ANIM_SPIN_DOWN;
-		float e = exp(-dt / tau);
-		float loops = c.g + anim_rate * (goal * dt + (s0 - goal) * tau * (1.0 - e));
-		fr = fract(loops) * float(bake_frames - 1);
+		float speed;
+		fr = fract(anim_loops(c, flags, s0, dt, speed)) * float(bake_frames - 1);
 	}
 	int f0 = int(floor(fr));
 	int f1 = min(f0 + 1, bake_frames - 1);
@@ -946,15 +974,16 @@ void anim_vertex(inout vec3 v, inout vec3 n, vec4 c) {
 	}
 	float x = 0.0;
 	if (anim_mode == 6) {
-		x = anim_toward(c.g, on ? anim_open : 0.0, anim_speed * dt) * anim_amount;
+		float travel = anim_toward(c.g, on ? anim_open : 0.0, anim_speed * dt);
+		// Ease the heavy blast doors into their stops. Keep the pack clock linear
+		// so reversing a partially open hatch always retraces the same path.
+		if (anim_clip_center.z > 0.0 && anim_open > 0.0) {
+			travel = anim_open * smoothstep(0.0, anim_open, travel);
+		}
+		x = travel * anim_amount;
 	} else {
-		// The machine's speed eases towards full while it works and coasts to a stop when not;
-		// how far the part has gone is that speed's integral since the change.
-		float goal = on ? 1.0 : 0.0;
-		float tau = on ? ANIM_SPIN_UP : ANIM_SPIN_DOWN;
-		float e = exp(-dt / tau);
-		float speed = goal + (s0 - goal) * e;
-		float loops = c.g + anim_rate * (goal * dt + (s0 - goal) * tau * (1.0 - e));
+		float speed;
+		float loops = anim_loops(c, flags, s0, dt, speed);
 		if (anim_mode == 1) {
 			x = fract(loops) * 6.2831853;
 		} else if (anim_mode == 2) {
@@ -969,7 +998,7 @@ void anim_vertex(inout vec3 v, inout vec3 n, vec4 c) {
 		} else if (anim_mode == 3) {
 			x = anim_amount * sin(loops * 6.2831853);
 		} else {
-			x = (0.5 - 0.5 * cos(loops * 6.2831853)) * min(speed * 3.0, 1.0);
+			x = (0.5 - 0.5 * cos(loops * 6.2831853)) * min(speed * (mod(flags, 4096.0) >= 16.0 ? 12.0 : 3.0), 1.0);
 		}
 	}
 	if (any(notEqual(anim_slide, vec3(0.0)))) {
@@ -985,6 +1014,12 @@ vec3 rig_turn(vec3 p, vec3 a, float angle) {
 	float s = sin(angle);
 	return p * c + cross(a, p) * s + a * dot(a, p) * (1.0 - c);
 }
+
+#ifdef MACHINE_REACTIVE
+// machine_reactive.gdshader: how strongly FSR 2.2 takes the new frame on a working part; 0 where it stands.
+global uniform float f3d_machine_reactive;
+varying float machine_reactive;
+#endif
 
 void vertex() {
 	vec4 icustom = INSTANCE_CUSTOM;
@@ -1061,6 +1096,7 @@ void vertex() {
 	bool from_custom = animated && !timed;
 	float off_speed;
 	belt_off = (timed ? anim_bit(anim_flags(INSTANCE_CUSTOM, off_speed), 8.0) : abs(INSTANCE_CUSTOM.b - BELT_OFF) < 0.5) ? 1.0 : 0.0;
+	belt_off = max(belt_off, step(0.5, f3d_frost));
 	vec2 origin = from_custom ? INSTANCE_CUSTOM.rg : MODEL_MATRIX[3].xz;
 	if (f3d_seed_at.y > 0.5) {
 		origin = f3d_seed_at.xz;
@@ -1098,9 +1134,20 @@ void vertex() {
 	// behind its neighbours, as Factorio's trees in one chunk don't all lose their leaves at once.
 	leaf_dying = clamp(pollution_at(origin).x * 1.3 - 0.3 * inst_seed, 0.0, 1.0);
 	// One of the prototype's colours per tree, by where it stands (not tied to its pollution lag).
-	leaf_tint = vec3(1.0);
+	leaf_tint = vec4(1.0, 1.0, 1.0, 0.0);
+	int tree = tree_code(MODEL_MATRIX);
 	if (leaf_tint_count > 0) {
-		leaf_tint = leaf_tints[clamp(int(fract(inst_seed * 13.37 + 0.21) * float(leaf_tint_count)), 0, leaf_tint_count - 1)];
+		int tint_at = tree > 0 ? (tree >> 1) & 255 : int(fract(inst_seed * 13.37 + 0.21) * float(leaf_tint_count));
+		leaf_tint.rgb = leaf_tints[clamp(tint_at, 0, leaf_tint_count - 1)];
+	}
+	if (tree > 0) {
+		// The game's own colour, leaves and grey (tree_state.gdshaderinc), not the guess from the pollution.
+		leaf_dying = tree_gone(tree);
+		leaf_tint.a = 1.0 + tree_grey(tree);
+	}
+#elif !defined(MOVER) && !defined(ROBOT) && !defined(RAGDOLL_DECAY)
+	if (tree_charred(MODEL_MATRIX)) {
+		COLOR.rgb *= TREE_CHAR;  // the trunk of a tree that burnt or burns
 	}
 #endif
 	activity = glows && rig_mode != 4 ? clamp(f3d_glow >= 0.0 ? f3d_glow
@@ -1158,7 +1205,10 @@ void vertex() {
 		VERTEX = p;
 		NORMAL = n;
 	} else if (rig_mode == 3) {
-		float code = round(UV.x);
+		// The textured mech keeps UV for its atlas and moves the packed
+		// pose to UV2. Untextured characters retain their original layout.
+		vec2 joints = use_albedo_tex ? UV2 : UV;
+		float code = round(joints.x);
 		int a = int(mod(code, 16.0)) * 3;
 		int b = int(floor(code / 16.0 + 0.01)) * 3;
 		vec4 v = vec4(VERTEX, 1.0);
@@ -1167,8 +1217,14 @@ void vertex() {
 		vec4 n = vec4(NORMAL, 0.0);
 		vec3 na = vec3(dot(rig_bone[a], n), dot(rig_bone[a + 1], n), dot(rig_bone[a + 2], n));
 		vec3 nb = vec3(dot(rig_bone[b], n), dot(rig_bone[b + 1], n), dot(rig_bone[b + 2], n));
-		VERTEX = mix(pb, pa, UV.y);
-		NORMAL = normalize(mix(nb, na, UV.y));
+		VERTEX = mix(pb, pa, joints.y);
+		NORMAL = normalize(mix(nb, na, joints.y));
+		if (use_albedo_tex) {
+			UV2 = vec2(0.0, 0.5);
+			// Remote mechs share one material. Local and preview rigs use
+			// their own albedo. Both supply linear paint to the fragment.
+			COLOR.rgb = icustom.b <= -1.0 ? vec3(icustom.rg, -1.0 - icustom.b) : albedo.rgb;
+		}
 	} else if (rig_mode == 5) {
 		if (UV.x > 0.5) {
 			int i = clamp(int(UV.x + 0.5) - 1, 0, 11);
@@ -1340,6 +1396,18 @@ void vertex() {
 		}
 	}
 #endif
+#ifdef MACHINE_REACTIVE
+	float mr_speed0;
+	float mr_speed = 0.0;
+	if (timed) {
+		float mr_flags = anim_flags(INSTANCE_CUSTOM, mr_speed0);
+		anim_loops(INSTANCE_CUSTOM, mr_flags, mr_speed0, anim_since(INSTANCE_CUSTOM, mr_flags), mr_speed);
+	}
+	machine_reactive = f3d_machine_reactive * clamp(mr_speed * 4.0, 0.0, 1.0);
+	if (machine_reactive < 0.02) {
+		VERTEX = vec3(0.0);  // standing: every triangle collapsed
+	}
+#endif
 }
 
 // With MSAA a pixel only partly covered by a triangle is shaded once, at a point that can lie outside the
@@ -1373,6 +1441,12 @@ float f3d_decay_noise(vec3 x) {
 }
 #endif
 
+#ifdef MACHINE_REACTIVE
+void fragment() {
+	ALBEDO = vec3(0.0);
+	ALPHA = machine_reactive;
+}
+#else
 void fragment() {
 #ifdef LEAF_CUT
 	vec2 uv_dx = dFdx(UV);
@@ -1640,7 +1714,9 @@ void fragment() {
 				}
 			}
 		}
-		part_rgb = tex.rgb * albedo.rgb;
+		// The mech is opaque. Its base alpha masks enamel, including worn
+		// edges where the neutral metal underneath shows through.
+		part_rgb = tex.rgb * (rig_mode == 3 ? mix(vec3(1.0), COLOR.rgb, tex.a) : albedo.rgb);
 		tex_a = tex.a;
 	} else if (mp) {
 		pc = 1.0;
@@ -1970,8 +2046,19 @@ void fragment() {
 	// reads about as Factorio's sprites shade theirs.
 	float shade = m_ao > 1.0 ? pow(ao, m_ao) : mix(1.0, ao, m_ao);
 	ALBEDO = col * mix(1.0, shade, 0.65);
-	bool turret_paint = f3d_paint_from <= -1500.0;
-	if (turret_paint || dot(f3d_paint, vec3(1.0)) < 2.99) {
+	bool turret_paint = f3d_paint_from <= -1500.0 && f3d_paint_from > -2500.0;
+	if (f3d_paint_from <= -2500.0) {
+		// As Factorio lays a tinted mask over the picture: grey times the colour, and what the alpha leaves of the bare
+		// picture under it, worked out on the pictures' own (sRGB) values.
+		ivec2 paint_cell = ivec2(fract(UV) * 4.0);
+		if (((vehicle_paint_cells >> (paint_cell.y * 4 + paint_cell.x)) & 1) == 1) {
+			vec3 bare = pow(max(ALBEDO, vec3(0.0)), vec3(1.0 / 2.2));
+			float grey = pow(max(dot(ALBEDO, vec3(0.2126, 0.7152, 0.0722)), 0.0), 1.0 / 2.2);
+			float laid = clamp((-3000.0 - f3d_paint_from) / 100.0, 0.0, 1.0);
+			vec3 tinted = grey * pow(f3d_paint, vec3(1.0 / 2.2)) + bare * (1.0 - laid);
+			ALBEDO = pow(clamp(tinted * vehicle_paint_gain, vec3(0.0), vec3(1.0)), vec3(2.2));
+		}
+	} else if (turret_paint || dot(f3d_paint, vec3(1.0)) < 2.99) {
 		if (f3d_paint_from > -500.0) {
 			ALBEDO *= mix(vec3(1.0), f3d_paint * 1.4, 0.6 * step(f3d_paint_from, obj_pos.y));
 		} else {
@@ -2007,9 +2094,12 @@ void fragment() {
 		}
 	}
 #ifdef LEAF_CUT
-	ALBEDO *= leaf_shade * leaf_rgb * leaf_tint;
+	ALBEDO *= leaf_shade * leaf_rgb * leaf_tint.rgb;
 	// Polluted trees as Factorio draws them: first greyed, then the grey-brown of dead leaves.
-	if (leaf_dying > 0.0) {
+	if (leaf_tint.a >= 1.0) {
+		// (The whole colour: the tint is only what sets a tree apart from its kind's mean, which the model has.)
+		ALBEDO = mix(ALBEDO, vec3(dot(ALBEDO, vec3(0.3, 0.59, 0.11))), leaf_tint.a - 1.0);
+	} else if (leaf_dying > 0.0) {
 		float lum = dot(ALBEDO, vec3(0.3, 0.59, 0.11));
 		vec3 grey = mix(ALBEDO, vec3(lum), smoothstep(0.0, 0.45, leaf_dying));
 		ALBEDO = mix(grey, lum * vec3(1.2, 0.98, 0.66), smoothstep(0.3, 0.8, leaf_dying));
@@ -2027,6 +2117,12 @@ void fragment() {
 		ALBEDO *= mix(1.0, 0.6, covered);
 		shade = mix(shade, min(shade, 0.3), covered);
 	}
+	float frost = 0.0;
+	if (f3d_frost > 0.0) {
+		float frost_edge = vnoise3(vec3(world_xz.x, world_y, world_xz.y) * 3.5);
+		frost = f3d_frost * mix(0.18, 0.8, smoothstep(0.1, 0.8, up + (frost_edge - 0.5) * 0.6));
+		ALBEDO = mix(ALBEDO, vec3(0.74, 0.80, 0.88), frost);
+	}
 	AO = shade * pic_ao;
 	// A "pbr" pack: its picture's occlusion only on ambient light, the baked vertex occlusion (shade) still
 	// darkening direct light by its 0.3 share (Godot: direct * mix(1, AO, affect) = 1 - 0.3 * (1 - shade)).
@@ -2041,7 +2137,7 @@ void fragment() {
 #else
 	float tree_matte = (m_nature > 0.5) ? f3d_tree_matte : 0.0;
 #endif
-	METALLIC = metal;
+	METALLIC = metal * (1.0 - frost);
 	SPECULAR = mix(mix(0.5, 0.2, paint), 0.05, tree_matte);
 #ifndef LEAF_CUT
 	if (org_detail) {
@@ -2237,10 +2333,9 @@ void fragment() {
 	if (m_paint_glow) {
 		m_emission *= ALBEDO;
 	}
-	EMISSION = m_emission * act * act * wave;
+	EMISSION = m_emission * act * act * wave * (1.0 - f3d_frost);
 	// A "pbr" pack: its pbr_fill share of it (pbr_env.gdshaderinc), so the sun decides its lit and shaded sides.
 	EMISSION += ALBEDO * f3d_look_model_fill * (mp ? pbr_fill_share() : 1.0) * (0.35 + 0.65 * max(dot(NORMAL, VIEW), 0.0)) * mix(1.0, 0.25, covered);
-	EMISSION += lamp_light_emission(ALBEDO, world_xz, world_y, up) * mix(1.0, 0.35, covered);
 	if (m_glow && !(use_emission_tex && !merged) && !m_keep_albedo) {
 		// Idle fire boxes and lamps go dark, as Factorio's do. A material with its own emission
 		// texture is the model's whole surface (a modeller's): only its painted glow fades, or the
@@ -2282,6 +2377,8 @@ void fragment() {
 		EMISSION += mix(vec3(1.8, 0.22, 0.02), vec3(3.2, 0.85, 0.08), n2) * ember_mask;
 	}
 #endif
+	// (Here, where the colour is final.)
+	EMISSION += (f3d_lamp_tint.w > 0.5 ? LAMP_DAY_EMISSION : lamp_light_emission(ALBEDO, world_xz, world_y, up)) * mix(1.0, 0.35, covered);
 	ALBEDO = max(f3d_finite(ALBEDO, m_albedo.rgb), vec3(0.0));
 	EMISSION = max(f3d_finite(EMISSION, vec3(0.0)), vec3(0.0));
 	ROUGHNESS = clamp(f3d_finite1(ROUGHNESS, 0.8), 0.0, 1.0);
@@ -2303,3 +2400,4 @@ void fragment() {
 	ALPHA = m_albedo.a * tex_a * (m_fades ? act : 1.0);
 #endif
 }
+#endif

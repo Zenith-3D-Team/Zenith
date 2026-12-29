@@ -16,6 +16,7 @@ extends RefCounted
 ## tile's UVs. Without an install, or for a tile whose graphics can't be read, layer() is -1 and
 ## the shaders keep the map colour with procedural detail.
 
+const Workers := preload("res://scripts/world/workers.gd")
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
@@ -42,6 +43,28 @@ const TRIM_LAYERS := 40
 const MAP_TO_GROUND := 1.2
 ## Sky reflected by Factorio's "wetland-water" shaders' tiles, against water's 1.
 const MURKY_REFLECT := 0.25
+## How Factorio's water shader colours a tile, measured in its own pictures by day (water, deep water, green, shallow and
+## muddy water, the ammoniacal ocean, all within 1 of 255): the tile's picture x (1 - a) + effect_color x this, with
+## effect_color as the shader takes it (already multiplied by its alpha). Opaque water never shows its picture.
+const WATER_SHADE := 0.777
+## The same for the "wetland-water" effects, which show a picture through the water: the swamp's average colour over
+## the tile's effect_color, by effect. Measured at noon, with Gleba's colour lookup (look_luts.gd draws it too) taken off.
+const SWAMP_SHADE := {
+	"wetland-green": Vector3(0.852, 0.958, 0.686), "wetland-purple": Vector3(0.940, 0.877, 0.786),
+	"wetland-pink": Vector3(0.935, 0.890, 0.729), "wetland-grey": Vector3(0.955, 0.985, 0.823),
+	"wetland-blue-slime": Vector3(0.690, 0.830, 0.782), "brash-ice-2": Vector3(1.46, 1.23, 1.11),
+}
+const SWAMP_SHADE_OTHER := Vector3(0.87, 0.91, 0.78)  # a mod's: Gleba's average
+## Brightness of a water picture on screen: the colours above are what Factorio shows, so as the ground's
+## (terrain_common.gdshaderinc texture_gain); before, a guess that looked right with the sky mixed in.
+const WATER_GAIN := 0.8
+## The sparks of deep water are about half as bright as shallow water's (measured, 2.1 against 3.4 times its colour).
+const SPARK_DIM := {"deepwater": 0.5, "deepwater-green": 0.5}
+## How far a bank's earth reaches into the land, tiles, seen from the south (terrain_shore.gdshader): a steep bank's, and a
+## beach's (sand), measured at Factorio's shores: 0.3 and 0.17 with the wet rim, 0.14 of each.
+const BANK_DEEP := 0.14
+const BANK_BEACH := 0.04
+const WATER_GAIN_OLD := 0.95
 ## Rows of the slot layout, by variant size.
 const ROW_4 := 0
 const ROW_2 := 8
@@ -95,10 +118,11 @@ const DEPTH := [
 	["frozen-concrete", 0.036, 0.55, 0.88],
 	["frozen-stone-path", 0.042, 0.54, 0.90],
 	["frozen-foundation", 0.034, 0.36, 0.72],
-	["refined-hazard-concrete", 0.032, 0.55, 0.88],
-	["hazard-concrete", 0.038, 0.42, 0.72],
-	["refined-concrete", 0.032, 0.55, 0.88],
-	["concrete", 0.038, 0.42, 0.72],
+	# Full slab range and fallback luminance thresholds for nonstandard sheets.
+	["refined-hazard-concrete", 0.027, 0.46, 0.84],
+	["hazard-concrete", 0.0315, 0.29, 0.76],
+	["refined-concrete", 0.027, 0.46, 0.84],
+	["concrete", 0.0315, 0.29, 0.76],
 	["stone-path", 0.045, 0.72, 1.02],
 	["space-platform-foundation", 0.038, 0.24, 0.74],
 	["foundation", 0.036, 0.36, 0.72],
@@ -224,18 +248,18 @@ static func height_source_of(tile_name: String) -> String:
 		return prefix + "refined-concrete"
 	if tile_name.contains("hazard-concrete"):
 		return prefix + "concrete"
-	return ""
+	return str(_painted.get(tile_name, ""))  # coloured refined concrete: the same slabs, painted
 
 
 ## --tile-depth=<name>:<depth>,<lo>,<hi>;... overrides DEPTH for those exact tile names (for tuning).
-static func depth_of(tile_name: String) -> Vector3:
+static func depth_of(tile_name: String, prefer_pbr := false, relief_depth := 0.0) -> Vector3:
 	for arg: String in Switches.args():
 		if arg.begins_with("--tile-depth="):
 			for part in arg.get_slice("=", 1).split(";", false):
 				if part.get_slice(":", 0) == tile_name:
 					var v := part.get_slice(":", 1).split(",")
 					if v.size() == 3:
-						return Vector3(float(v[0]), float(v[1]), float(v[2]))
+						return Vector3(maxf(0.0, float(v[0])), float(v[1]), float(v[2]))
 	if concrete_pom_old():
 		for row in DEPTH_OLD:
 			if tile_name.contains(row[0]):
@@ -245,6 +269,11 @@ static func depth_of(tile_name: String) -> Vector3:
 			if tile_name.contains(row[0]):
 				return Vector3(row[1], row[2], row[3])
 		return Vector3.ZERO
+	# The shader's brightness-based POM replaces the authored parallax UV and skips
+	# the packed normal and roughness. Leave that path to explicit overrides above.
+	if prefer_pbr:
+		# Negative depths select the packed height field. Zero keeps single-sample parallax.
+		return Vector3(-relief_depth, 0.0, 0.0)
 	for row in DEPTH:
 		if tile_name.contains(row[0]):
 			return Vector3(row[1], row[2], row[3])
@@ -253,6 +282,13 @@ static func depth_of(tile_name: String) -> Vector3:
 
 const NATURAL_SURFACE := Vector2(0.95, 0.05)  # grass, dirt, sand, desert, volcanic rock...
 const NATURAL_CODE := 95.05  # surface_code(NATURAL_SURFACE)
+## Apparent thickness at an exposed edge, in tiles. Paint stays flush with its backing slab.
+## Only natural neighbours opting in via their pack can expose one of these edges.
+const PAVING_RISE := {
+	"stone-path": 0.042,
+	"concrete": 0.032, "hazard-concrete-left": 0.032, "hazard-concrete-right": 0.032,
+	"refined-concrete": 0.028, "refined-hazard-concrete-left": 0.028, "refined-hazard-concrete-right": 0.028,
+}
 
 
 ## A tile's [roughness, specular] (SURFACES).
@@ -278,6 +314,15 @@ class TileGfx:
 	## Natural ground spreads soft edges over lower neighbours; artificial floors stay crisp.
 	var spills := false
 	var water := false
+	var prefer_pbr := false
+	var relief_depth := 0.0
+	var relief_anchor := 0.5
+	var share_slab := false
+	var fitted_slab := false
+	var paving_edge := false
+	var paving_rise := 0.0
+	var paving_rank := 0
+	var orbital_deck := false
 	## Variant sizes, largest first: [size, probability, weights (cumulative), count].
 	var sizes: Array = []
 	## material_background tiles (concrete): variant size in tiles and how many there are.
@@ -287,6 +332,17 @@ class TileGfx:
 	var tint := Color.WHITE
 	## How much sky the water shader shows in it (1: water; murky swamps less).
 	var reflect := 1.0
+	## The picture of this ground's bank down to water (its transition to the water tiles), "" for none, and the
+	## colour of the bank facing south in it (alpha 0: not read).
+	var bank_sheet := ""
+	var bank := Color(0, 0, 0, 0)
+	var beach := false  # that picture's layout is a "short" one: it slopes into the water (sand)
+	## Water: the prototype's effect_color, how much of a swamp's picture its effect hides, and its sparks (0 none, 1 all).
+	var liquid := Color(0, 0, 0, 0)
+	var dark := 0.0
+	var spark := 0.0
+	## Factorio's tint of a coloured floor, which its border has too.
+	var edge_tint := Color.WHITE
 	## [roughness, specular] (SURFACES), as surface_code for the mesh.
 	var surface: float = NATURAL_CODE
 
@@ -349,16 +405,24 @@ static var _defs := {}  # tile name -> Lua block of its prototype, read once
 static var _defs_read := false
 static var _water := {}  # tile name -> true: its collision mask is water's (WATER_MASKS)
 static var _layer_of := {}  # tile name -> its `layer`, worked out with the file's constants
-static var _tint_of := {}  # tile name -> Color, for copies of a water tile with another map colour
+static var _tint_of := {}  # tile name -> Color: copies of a water tile with another map colour, coloured refined concrete
+static var _painted := {}  # tile name -> the grey floor it is a tinted copy of (the coloured refined concretes)
+static var _liquid_of := {}  # tile name -> Color: effect_color of a copy of a water tile that has its own
+static var _bank_sheet_of := {}  # name of a transition table in the Lua files -> [its picture at the water, a beach's]
+static var _bank_colours := {}  # picture -> Color, read once (_bank_mutex)
+static var _bank_mutex := Mutex.new()
 static var _effects := {}  # tile-effect name -> its Lua block, for water shaders with a picture
 static var _gfx := {}  # tile name -> TileGfx
 static var _images: Array[Image] = []
 static var _array: Texture2DArray
 static var _infos := PackedColorArray()
 static var _reflects := PackedFloat32Array()
+static var _banks := PackedVector4Array()  # parallel to _images: the bank's colour, linear; w its depth, negative a beach's, 0 none
+static var _sparks := PackedFloat32Array()  # parallel to _images: TileGfx.spark
+static var _edge_tints := PackedVector4Array()  # parallel to _images: TileGfx.edge_tint, linear, w 1
 static var _depths := PackedVector4Array()
 static var _height_sources := PackedStringArray()
-static var _crisp_depth := PackedByteArray()
+static var _depth_params := PackedVector4Array()  # height source resolved on commit, crisp, rise, exposed soil
 static var _published_layers := {}  # tile name -> layer index assigned in _publish()
 static var _pbr_images: Array[Image] = []
 static var _pbr_metas := PackedColorArray()  # parallel to _images: (pbr_layer or -1, flags, normal_strength, height_strength)
@@ -522,9 +586,12 @@ static func _reload_all() -> void:
 	_images.clear()
 	_infos = PackedColorArray()
 	_reflects = PackedFloat32Array()
+	_banks = PackedVector4Array()
+	_sparks = PackedFloat32Array()
+	_edge_tints = PackedVector4Array()
 	_depths = PackedVector4Array()
 	_height_sources = PackedStringArray()
-	_crisp_depth = PackedByteArray()
+	_depth_params = PackedVector4Array()
 	_published_layers.clear()
 	_pbr_images.clear()
 	_pbr_metas = PackedColorArray()
@@ -588,6 +655,14 @@ static func lookup(tile_name: String) -> TileGfx:
 	if Probing.on:
 		Probing.add("tl_pack", tl)
 		Probing.count("tl_lookups")
+	if not disabled and pack_src.is_empty() and _painted.has(tile_name) and not ModelPacks.choices.has(ModelPacks.TILE_PREFIX + tile_name):
+		# The pack that draws the grey floor draws the coloured ones too, in their tint.
+		var slab := ModelPacks.tile_source(str(_painted[tile_name]), false)
+		if not (slab.get("files", []) as Array).is_empty():
+			pack_src = slab.duplicate()
+			g.tint = _tint_of.get(tile_name, Color.WHITE)
+			if ModelPacks.tile_pbr_on and float((slab["spec"] as Dictionary).get("relief_depth", 0.0)) > 0.0 and _can_share_slab(tile_name, slab):
+				pack_src["maps"] = {}  # (its relief is the grey floor's layer)
 	var pack_files: Array = pack_src.get("files", [])
 	var pack_maps: Dictionary = pack_src.get("maps", {})
 	var spec: Dictionary = pack_src.get("spec", {})
@@ -610,6 +685,48 @@ static func lookup(tile_name: String) -> TileGfx:
 		else:
 			g.priority = int(GROUP_RANK["ground-natural"]) * 1000
 			g.spills = true
+	if _painted.has(tile_name):
+		g.edge_tint = _tint_of.get(tile_name, Color.WHITE)
+	elif not rec.is_empty():
+		var edge_tint := _rec_colour(rec.get("tint"))
+		if edge_tint.a > 0.0:
+			g.edge_tint = Color(edge_tint, 1.0)
+	if not water_look_old():
+		if g.water:
+			g.liquid = _liquid(tile_name, block) if rec.is_empty() else _rec_colour(rec.get("liq"))
+			if rec.is_empty():
+				var effect_block := str(_effects.get(_str(block, "effect", ""), ""))
+				g.dark = _first(_str_table(effect_block, "dark_threshold"), 0.0)
+				# (An effect whose highlight has no threshold, the brash ice's, shows no sparks.)
+				g.spark = 0.0 if _first(_str_table(effect_block, "specular_threshold"), 1.0) <= 0.0 else float(SPARK_DIM.get(tile_name, 1.0))
+			elif rec.get("liq") is Array and (rec["liq"] as Array).size() > 4:
+				g.dark = float(rec["liq"][4])
+				g.spark = 1.0
+			if g.liquid.a < 0.999:
+				g.spark = 0.0  # Factorio's shallow and muddy water, an eighth as strong, have none to be seen
+		else:
+			var bank: Array = _bank_sheet(block)
+			if not rec.is_empty() and rec.get("bank") is Array and (rec["bank"] as Array).size() > 1:
+				bank = [str(rec["bank"][0]), int(rec["bank"][1]) == 1]
+			g.bank_sheet = bank[0]
+			g.beach = bank[1]
+	g.prefer_pbr = not g.water and bool(spec.get("prefer_pbr", false))
+	if not g.water and not Visuals.terrain_opt_old:
+		g.orbital_deck = tile_name == "space-platform-foundation" and not ground_depth_old()
+		# Transition priority and relief are independent. Foundations and cultivated
+		# soils can opt into a continuous height field without spilling onto neighbours.
+		if g.prefer_pbr and not pack_files.is_empty():
+			g.relief_depth = float(spec.get("relief_depth", 0.0))
+			g.relief_anchor = float(spec.get("relief_anchor", 0.5))
+			if g.relief_depth > 0.0 and pack_maps.is_empty() and ModelPacks.tile_pbr_on:
+				g.share_slab = _can_share_slab(tile_name, pack_src)
+		g.paving_edge = g.spills and bool(spec.get("paving_edge", false))
+		if not g.spills:
+			var paving_name := _paving_base(tile_name, g.prefer_pbr)
+			g.paving_rise = float(PAVING_RISE.get(paving_name, 0.0))
+			if g.paving_rise > 0.0 and not concrete_pom_old() and not ground_depth_old():
+				# Side thickness is independent of construction order. Paint stays at the base tier.
+				g.paving_rank = 2 if paving_name == "stone-path" else (4 if paving_name.begins_with("refined-") else 3)
 	if not pack_src.is_empty() and (spec.has("roughness") or spec.has("specular")):
 		var base_surf := surface_of(tile_name)
 		var r := float(spec.get("roughness", base_surf.x))
@@ -636,8 +753,7 @@ static func lookup(tile_name: String) -> TileGfx:
 		_pending[tile_name] = [JobPool.task(_load_record.bind(g, rec, fp, comp_req, holder, pack_maps, spec), JobPool.FAR, "", null, "tex"), g, holder]
 		_ensure_height_source(tile_name)
 		return null
-	if block != "":
-		g.tint = _tint_of.get(tile_name, Color.WHITE)
+	g.tint = _tint_of.get(tile_name, Color.WHITE) if block != "" else Color.WHITE
 	if block == "" or _images.size() + _pending.size() >= MAX_LAYERS:
 		if block != "":
 			push_warning("Terrain textures: no room for %s (%d kinds of ground in use)" % [tile_name, MAX_LAYERS])
@@ -650,10 +766,47 @@ static func lookup(tile_name: String) -> TileGfx:
 	return null
 
 
+static func _paving_base(tile_name: String, prefer_pbr: bool) -> String:
+	# The frost coating keeps the pack's floor profile. Installed sheets have
+	# separate brightness thresholds and retain their own tracing settings.
+	if _painted.has(tile_name):
+		return str(_painted[tile_name])
+	return tile_name.trim_prefix("frozen-") if prefer_pbr else tile_name
+
+
+## Paint-only variants can share a slab from their own pack. Never borrow
+## geometry across a per-tile override or replace a variant's authored maps.
+static func _can_share_slab(tile_name: String, paint: Dictionary) -> bool:
+	var source := height_source_of(tile_name)
+	if source.is_empty():
+		return false
+	var slab := ModelPacks.tile_source(source)
+	var maps: Dictionary = slab.get("maps", {})
+	return not slab.is_empty() and paint["pack"]["id"] == slab["pack"]["id"] \
+		and maps.has("normal") and maps.has("height") and slab["spec"].get("prefer_pbr", false)
+
+
 static func _ensure_height_source(tile_name: String) -> void:
 	var src := height_source_of(tile_name)
 	if src != "" and src != tile_name and not _gfx.has(src) and not _pending.has(src) and not _staged.has(src):
 		lookup(src)
+
+
+## --water-look=old: water as before the Nauvis review (its picture under white crest lines, the sky and the sun's
+## glint from above, swamps lightened to their map colour, no earth on the banks).
+static func water_look_old() -> bool:
+	return Switches.value("--water-look") == "old"
+
+
+## Brightness of the water's pictures, for the water's shader and the far water's colours.
+static func water_gain() -> float:
+	return WATER_GAIN_OLD if water_look_old() else WATER_GAIN
+
+
+## How much sky a water tile shows (TileGfx.reflect), for the far water; 1 while its picture isn't known.
+static func sky_shown(tile_name: String) -> float:
+	var g := peek(tile_name)
+	return g.reflect if g != null else 1.0
 
 
 ## Whether a tile is drawn as water: by its collision mask in Factorio's definitions, else by name.
@@ -694,9 +847,12 @@ static func trim(next_surface := -1) -> bool:
 	_images.clear()
 	_infos = PackedColorArray()
 	_reflects = PackedFloat32Array()
+	_banks = PackedVector4Array()
+	_sparks = PackedFloat32Array()
+	_edge_tints = PackedVector4Array()
 	_depths = PackedVector4Array()
 	_height_sources = PackedStringArray()
-	_crisp_depth = PackedByteArray()
+	_depth_params = PackedVector4Array()
 	_published_layers.clear()
 	_pbr_images.clear()
 	_pbr_metas = PackedColorArray()
@@ -768,19 +924,36 @@ static func _mod_tile_record(tile_name: String) -> Dictionary:
 
 
 static func _def_cache_key(g: TileGfx, block: String, comp_req: int) -> String:
+	# Old Fulgoran layers packed multi-row sheets as one long strip.
+	if "material_background" in block and "line_length" in block:
+		block += "|material-grid"
+	if g.water and not water_look_old():
+		block += _liquid_key() + str(g.liquid)
+	block += _bank_key(g)
 	return "%d|def|%s|%d|%s|%s|%s" % [CACHE_VERSION, g.name, comp_req, str(g.tint), _data_stamp, block]
 
 
 static func _rec_cache_key(g: TileGfx, rec: Dictionary, fp: String, comp_req: int) -> String:
-	return "%d|rec|%s|%d|%s|%s" % [CACHE_VERSION, g.name, comp_req, fp, JSON.stringify(rec)]
+	var look := "" if water_look_old() or not rec.has("liq") else _liquid_key()
+	return "%d|rec|%s|%d|%s|%s" % [CACHE_VERSION, g.name, comp_req, fp, JSON.stringify(rec)] + look + _bank_key(g)
 
 
 static func _pack_cache_key(g: TileGfx, files: Array, spec: Dictionary, comp_req: int) -> String:
 	var fparts := PackedStringArray()
 	for f: Variant in files:
 		var p := str(f)
-		fparts.append("%s:%d:%d" % [p, FileAccess.get_size(p), FileAccess.get_modified_time(p)])
-	return "%d|pack|%s|%d|%s|%s" % [CACHE_VERSION, g.name, comp_req, JSON.stringify(spec), "|".join(fparts)]
+		fparts.append("%s:%s" % [p, ModelPacks.file_stamp(p)])
+	return "%d|pack|%s|%d|%s|%s" % [CACHE_VERSION, g.name, comp_req, JSON.stringify(spec), "|".join(fparts)] + _bank_key(g) \
+		+ ("" if g.tint == Color.WHITE else "|tint|" + str(g.tint))
+
+
+## (A native library from before swamp_layer draws swamps as they were: not under the same key.)
+static func _liquid_key() -> String:
+	return "|liquid1|" if _tex_gen() != null and _tex_gen().has_method(&"swamp_layer") else "|liquid0|"
+
+
+static func _bank_key(g: TileGfx) -> String:
+	return "" if g.bank_sheet == "" else "|bank1|" + g.bank_sheet
 
 
 static func _cache_path(tile_name: String, key_hash: String) -> String:
@@ -826,6 +999,9 @@ static func _read_tile_cache(g: TileGfx, key: String, comp_req: int) -> Image:
 	g.material = raw_mat if raw_mat is Vector2i else Vector2i.ZERO
 	g.material_count = int(d.get("mat_n", 0))
 	g.reflect = float(d.get("ref", 1.0))
+	var raw_bank: Variant = d.get("bank")
+	if raw_bank is Color:
+		g.bank = raw_bank
 	_loaded_mutex.lock()
 	cache_hits += 1
 	_loaded_mutex.unlock()
@@ -858,7 +1034,7 @@ static func _write_tile_cache(g: TileGfx, key: String, img: Image) -> void:
 		"v": CACHE_VERSION, "k": key_hash,
 		"w": img.get_width(), "h": img.get_height(), "fmt": int(img.get_format()), "mip": img.has_mipmaps(),
 		"comp": comp, "raw_len": raw.size(), "data": payload,
-		"sizes": g.sizes, "mat": g.material, "mat_n": g.material_count, "ref": g.reflect,
+		"sizes": g.sizes, "mat": g.material, "mat_n": g.material_count, "ref": g.reflect, "bank": g.bank,
 	}
 	f.store_var(entry, false)
 	var ok := f.get_error() == OK
@@ -905,6 +1081,8 @@ static func _prune_tile_cache() -> void:
 static func _prune_now() -> void:
 	var files: Array = []
 	for fname in DirAccess.get_files_at(CACHE_DIR):
+		if Workers.quitting:
+			return
 		if fname.begins_with("terrain-") and fname.ends_with(".bin"):
 			files.append([FileAccess.get_modified_time(CACHE_DIR.path_join(fname)), fname])
 	if files.size() <= CACHE_KEEP:
@@ -924,6 +1102,7 @@ static func _load_record(g: TileGfx, rec: Dictionary, fp := "", comp_req := _com
 		image = _build_layer_from_record(g, rec)
 		if image != null:
 			var actual_comp := 0 if image.get_format() == Image.FORMAT_RGBA8 else 1
+			g.bank = _bank_colour(g.bank_sheet)
 			_write_tile_cache(g, _rec_cache_key(g, rec, fp, actual_comp), image)
 	if image != null and not maps.is_empty():
 		_build_pbr_layer(g, maps, spec, holder)
@@ -942,6 +1121,7 @@ static func _load_pack(g: TileGfx, files: Array, block: String, spec: Dictionary
 		image = _build_layer_from_pack(g, files, block, spec)
 		if image != null:
 			var actual_comp := 0 if image.get_format() == Image.FORMAT_RGBA8 else 1
+			g.bank = _bank_colour(g.bank_sheet)
 			_write_tile_cache(g, _pack_cache_key(g, files, spec, actual_comp), image)
 	if image != null and not maps.is_empty():
 		_build_pbr_layer(g, maps, spec, holder)
@@ -952,16 +1132,7 @@ static func _load_pack(g: TileGfx, files: Array, block: String, spec: Dictionary
 
 
 static func _load_pack_image(path: String) -> Image:
-	var img: Image = null
-	if path.begins_with("res://") and not FileAccess.file_exists(path):
-		var tex := load(path) as Texture2D
-		if tex != null:
-			# A renderer read (waits for the render thread when it runs on its own), but only while a pack's
-			# pictures load or its swatch is drawn in the packs list, once per picture (an imported res:// picture
-			# keeps no CPU copy): left as it is.
-			img = tex.get_image()
-	else:
-		img = Image.load_from_file(path)
+	var img := ModelPacks.load_image(path)
 	if img == null or img.is_empty():
 		return null
 	if img.is_compressed():
@@ -1000,7 +1171,7 @@ static func _pbr_cache_key(g: TileGfx, maps: Dictionary, spec: Dictionary, comp_
 		if files is Array:
 			for f: Variant in files:
 				var p := str(f)
-				parts.append("%s:%s:%d:%d" % [kind, p, FileAccess.get_size(p), FileAccess.get_modified_time(p)])
+				parts.append("%s:%s:%s" % [kind, p, ModelPacks.file_stamp(p)])
 	var sp := {
 		"flip_x": bool(spec.get("normal_flip_x", false)),
 		"flip_y": bool(spec.get("normal_flip_y", false)),
@@ -1279,6 +1450,8 @@ static func _build_layer_from_pack(g: TileGfx, files: Array, block: String, spec
 		if not any:
 			return null
 		_fill_empty_slots(layer)
+		if g.tint != Color.WHITE:
+			_tex_gen().call(&"tint_image_rgb", layer, g.tint)
 		return _finish_layer(layer)
 	# Mode B: Horizontal strip of `count` variants in one image.
 	if images.size() == 1 and int(spec.get("count", 1)) > 1:
@@ -1337,6 +1510,8 @@ static func _build_layer_from_pack(g: TileGfx, files: Array, block: String, spec
 		_tile_fill_layer(layer, target_w, target_h)
 	else:
 		_fill_empty_slots(layer)
+	if g.tint != Color.WHITE:
+		_tex_gen().call(&"tint_image_rgb", layer, g.tint)
 	return _finish_layer(layer)
 
 
@@ -1416,8 +1591,22 @@ static func _build_layer_from_record(g: TileGfx, rec: Dictionary) -> Image:
 				any = true
 	if not any:
 		return null
+	var tint := _rec_colour(rec.get("tint"))
+	if tint.a > 0.0:
+		tint.a = 1.0
+		_tex_gen().call(&"tint_image_rgb", layer, tint)
 	_fill_empty_slots(layer)
+	if g.water:
+		_water_over(layer, g.liquid)
 	return _finish_layer(layer)
+
+
+## A colour in the bridge's list ([r, g, b] or [r, g, b, a], 0-1), fully clear when there is none.
+static func _rec_colour(v: Variant) -> Color:
+	if not (v is Array) or (v as Array).size() < 3:
+		return Color(0, 0, 0, 0)
+	var a: Array = v
+	return Color(float(a[0]), float(a[1]), float(a[2]), float(a[3]) if a.size() > 3 else 1.0)
 
 
 ## A sheet drawn at `scale` brought to Factorio's usual 0.5 (64 px a tile).
@@ -1429,6 +1618,43 @@ static func _scaled(sheet: Image, scale: float) -> Image:
 	return sheet
 
 
+## Fit once on the texture worker. Only the two unpainted, eight-variant
+## installation sheets need maps. Keep authored and modded materials independent.
+static func _fit_installed_slab(g: TileGfx, image: Image, source: String, holder: Array) -> void:
+	if g.paving_rank < 3 or g.material != Vector2i(8, 8) or g.material_count != 8 or holder.size() < 5:
+		return
+	if not height_source_of(g.name).is_empty():
+		g.fitted_slab = true  # resolve the actual backing layer in the upload snapshot
+		return
+	var span := depth_of(g.name).x
+	if span <= 0.0:
+		return
+	var compress := 1 if _use_pbr_compress() else 0
+	var key := "slabs2|%s|%s|%d" % [source, span, compress]
+	var cached := _read_pbr_cache(g.name, key, compress)
+	if cached.size() == 2:
+		holder[1] = cached[0]
+	else:
+		var generator := _tex_gen()
+		if generator == null or not generator.has_method(&"concrete_relief"):
+			return  # Older native builds can still use the original brightness sampler.
+		var raw := image.duplicate() as Image
+		if raw.is_compressed() and raw.decompress() != OK:
+			return
+		raw.convert(Image.FORMAT_RGBA8)
+		var fitted: Image = generator.call(&"concrete_relief", raw, g.paving_rank == 4, span)
+		if fitted == null:
+			return
+		var packed: Image = _compress_pbr_image(fitted) if compress else null
+		if packed == null:
+			fitted.generate_mipmaps()
+			packed = fitted
+		holder[1] = packed
+		_write_pbr_cache(g.name, key, packed, 3)
+	holder[2] = 3
+	g.fitted_slab = true
+
+
 static func _load(g: TileGfx, block: String, comp_req := _compress, holder := [], maps := {}, spec := {}) -> void:
 	var t0 := Time.get_ticks_msec()
 	var from_cache := true
@@ -1438,9 +1664,12 @@ static func _load(g: TileGfx, block: String, comp_req := _compress, holder := []
 		image = _build_layer(g, block)
 		if image != null:
 			var actual_comp := 0 if image.get_format() == Image.FORMAT_RGBA8 else 1
+			g.bank = _bank_colour(g.bank_sheet)
 			_write_tile_cache(g, _def_cache_key(g, block, actual_comp), image)
 	if image != null and not maps.is_empty():
 		_build_pbr_layer(g, maps, spec, holder)
+	elif image != null and g.paving_rank >= 3:
+		_fit_installed_slab(g, image, _def_cache_key(g, block, comp_req), holder)
 	if not holder.is_empty():
 		holder[0] = image
 	if image != null:
@@ -1459,6 +1688,16 @@ static func poll() -> bool:
 	if Probing.on:
 		Probing.add("tt_sync", tp)
 		tp = Time.get_ticks_usec()
+	if _list_generation != ModGraphics.generation and not water_look_old():
+		# Water a mod has given another colour than the game's files say, known only now: read again.
+		for tile_name in _gfx.keys():
+			var g: TileGfx = _gfx[tile_name]
+			if g.layer >= 0 and g.water and _defs.has(tile_name) and _record(tile_name).is_empty() \
+					and not g.liquid.is_equal_approx(_liquid(tile_name, str(_defs[tile_name]))):
+				_gfx.erase(tile_name)
+				_changed = true
+				relook = true
+				layout += 1
 	if _list_generation != ModGraphics.generation:
 		# A graphics list arrived: tiles drawn in their map colour so far may have pictures now.
 		_list_generation = ModGraphics.generation
@@ -1495,11 +1734,16 @@ static func poll() -> bool:
 ## Waits for the pictures still being read (before quitting).
 static func finish_all() -> void:
 	for task in _abandoned_tasks:
-		JobPool.task_finish(task, "tex")
+		JobPool.let_go(task)
 	_abandoned_tasks.clear()
 	if _prune_task >= 0:
-		JobPool.task_finish(_prune_task, "tex")
+		JobPool.let_go(_prune_task)
 		_prune_task = -1
+	if Workers.quitting:  # nobody sees the ground again: its pictures aren't put together
+		for entry: Array in _pending.values():
+			JobPool.let_go(int(entry[0]))
+		_pending.clear()
+		return
 	for tile_name in _pending.keys():
 		var entry: Array = _pending[tile_name]
 		_publish(tile_name, int(entry[0]), entry[2] as Array)
@@ -1519,16 +1763,39 @@ static func _publish(tile_name: String, task: int, holder: Array) -> void:
 		_images.append(image)
 		_infos.append(g.shader_info())
 		_reflects.append(g.reflect)
-		var d := Vector3.ZERO if (g.water and not ground_depth_old()) else depth_of(tile_name)
+		var bank := g.bank.srgb_to_linear()
+		_banks.append(Vector4(bank.r, bank.g, bank.b, 0.0 if g.bank.a == 0.0 else (-BANK_BEACH if g.beach else BANK_DEEP)))
+		_sparks.append(g.spark)
+		var edge_tint := g.edge_tint.srgb_to_linear()
+		_edge_tints.append(Vector4(edge_tint.r, edge_tint.g, edge_tint.b, 1.0))
+		var pbr_img: Image = holder[1] if holder.size() >= 2 else null
+		var pflags := int(holder[2]) if holder.size() >= 3 else 0
+		# Roughness alone cannot supply relief. Require either normal or height.
+		var use_pbr := g.prefer_pbr and (g.share_slab or (pbr_img != null and (pflags & 3) != 0))
+		# Only these layouts have an identical copy around the entire sampling region.
+		# Variant sheets and missing companions retain their old atlas boundaries.
+		var continuous := use_pbr and (g.share_slab or (pflags & 3) == 3) and g.material_count == 1 \
+			and g.material.x * 2 <= COLS and g.material.y * 2 <= ROWS
+		var d := Vector3.ZERO if (g.water and not ground_depth_old()) else depth_of(
+			tile_name, use_pbr, g.relief_depth if continuous else 0.0)
+		g.relief_depth = maxf(0.0, -d.x)
+		if d.x < 0.0:
+			d.y = g.relief_anchor
 		_depths.append(Vector4(d.x, d.y, d.z, float(g.material.x) if g.material_count > 0 else 0.0))
 		_height_sources.append(height_source_of(tile_name))
-		_crisp_depth.append(1 if is_crisp_depth_tile(tile_name) else 0)
+		var paving_name := _paving_base(tile_name, g.prefer_pbr)
+		var edge := -1.0 if paving_name == "stone-path" else (1.0 if g.paving_edge else 0.0)
+		# The steel rim is independent of who supplies the top plates.
+		if g.orbital_deck:
+			edge = -2.0
+		var profile := 1.0 if is_crisp_depth_tile(tile_name) else 0.0
+		if profile > 0.0 and PAVING_RISE.has(paving_name) and not ground_depth_old():
+			profile = 3.0 if g.fitted_slab else 2.0
+		_depth_params.append(Vector4(0.0, profile, g.paving_rise, edge))
 		_published_layers[tile_name] = g.layer
-		var pbr_img: Image = holder[1] if holder.size() >= 2 else null
 		if pbr_img != null:
 			var pbr_idx := _pbr_images.size()
 			_pbr_images.append(pbr_img)
-			var pflags := int(holder[2]) if holder.size() >= 3 else 0
 			var ns := float(holder[3]) if holder.size() >= 4 else 1.0
 			var hs := float(holder[4]) if holder.size() >= 5 else 1.0
 			_pbr_metas.append(Color(float(pbr_idx), float(pflags), ns, hs))
@@ -1625,7 +1892,7 @@ static func commit(wait := false) -> void:
 				# --terrain-layer-cap: the rest next frame, from whatever the pictures are then
 				_dirty = true
 				return
-			_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
+			_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _depth_params)
 			if Probing.on:
 				Probing.add("tt_c_apply", tu)
 			_release(_uploaded)
@@ -1645,14 +1912,14 @@ static func commit(wait := false) -> void:
 				var parr := Texture2DArray.new()
 				if _make_array(parr, pbr_layers):
 					_take_pbr_array(parr, pbr_layers.size(), _pbr_images.size())
-					_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
+					_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _depth_params)
 				_release(_uploaded)
 				return
 			var holder: Array = [_array, Texture2DArray.new()]
 			_upload = [JobPool.task(_upload_task.bind(holder, [], pbr_layers), JobPool.FAR, "terrain pbr layers", null, "tex"),
 				holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), _room,
 				_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size(),
-				_depths.duplicate(), _height_sources.duplicate(), _crisp_depth.duplicate()]
+				_depths.duplicate(), _height_sources.duplicate(), _depth_params.duplicate()]
 			if not wait:
 				return
 			continue
@@ -1678,7 +1945,7 @@ static func commit(wait := false) -> void:
 					for i in range(_pbr_uploaded, _pbr_images.size()):
 						_pbr_array.update_layer(_pbr_images[i], i)
 					_pbr_uploaded = _pbr_images.size()
-				_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _crisp_depth)
+				_apply(_infos, _reflects, _pbr_metas, _depths, _height_sources, _depth_params)
 				_release(_uploaded)
 			return
 		var holder: Array = [Texture2DArray.new(), Texture2DArray.new() if need_pbr else null]
@@ -1692,7 +1959,7 @@ static func commit(wait := false) -> void:
 		_upload = [JobPool.task(_upload_task.bind(holder, layers, pbr_layers), JobPool.FAR, "terrain layers", null, "tex"),
 			holder, _infos.duplicate(), _reflects.duplicate(), _images.size(), layers.size(),
 			_pbr_metas.duplicate(), _pbr_images.size(), pbr_layers.size() if need_pbr else _pbr_room,
-			_depths.duplicate(), _height_sources.duplicate(), _crisp_depth.duplicate()]
+			_depths.duplicate(), _height_sources.duplicate(), _depth_params.duplicate()]
 		if Probing.on:
 			Probing.add("tt_c_add_task", tl)
 		if not wait:
@@ -1729,7 +1996,7 @@ static func _make_array(arr: Texture2DArray, images: Array) -> bool:
 ## The array in use and the layers' table go to the ground's materials.
 static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32Array, pbr_metas := PackedColorArray(),
 		layer_depths := PackedVector4Array(), layer_height_sources := PackedStringArray(),
-		layer_crisp := PackedByteArray()) -> void:
+		layer_params := PackedVector4Array()) -> void:
 	# Vectors, not Colors: a Color array would be converted from sRGB on the way in.
 	var infos := PackedVector4Array()
 	infos.resize(MAX_LAYERS)
@@ -1746,7 +2013,6 @@ static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32A
 	Visuals.set_terrain_param(&"tiles", _array)
 	Visuals.set_terrain_param(&"tile_info", infos)
 	Visuals.set_terrain_param(&"textured", true)
-	Visuals.set_terrain_param(&"tile_pbr", pbrs)
 	var depths := PackedVector4Array()
 	depths.resize(MAX_LAYERS)
 	var depth_srcs := PackedVector4Array()
@@ -1754,26 +2020,54 @@ static func _apply(layer_infos: PackedColorArray, layer_reflects: PackedFloat32A
 	for i in mini(layer_depths.size(), MAX_LAYERS):
 		depths[i] = layer_depths[i]
 		var src_name := layer_height_sources[i] if i < layer_height_sources.size() else ""
-		var crisp := 1.0 if (i < layer_crisp.size() and layer_crisp[i] != 0) else 0.0
+		var params := layer_params[i] if i < layer_params.size() else Vector4.ZERO
 		if src_name != "":
 			var src_layer := int(_published_layers.get(src_name, -1))
 			var pbr_has_h := i < pbr_metas.size() and pbr_metas[i].r >= 0.0 and (int(pbr_metas[i].g) & 2) != 0
 			if pbr_has_h:
-				depth_srcs[i] = Vector4(float(i + 1), crisp, 0.0, 0.0)
+				params.x = float(i + 1)
 			elif src_layer >= 0 and src_layer < layer_infos.size() and i < layer_infos.size() and layer_infos[i] == layer_infos[src_layer]:
-				depth_srcs[i] = Vector4(float(src_layer + 1), crisp, 0.0, 0.0)
+				params.x = float(src_layer + 1)
+				# The base can be published after the paint. Resolve against this
+				# upload snapshot each time, never against a future texture array.
+				if params.y == 3.0 and src_layer < layer_params.size() and layer_params[src_layer].y == 3.0 \
+						and src_layer < layer_depths.size():
+					pbrs[i] = pbrs[src_layer]
+					depths[i] = layer_depths[src_layer]
+				elif depths[i].x < 0.0 and src_layer < layer_depths.size() and layer_depths[src_layer].x < 0.0 \
+						and pbrs[src_layer].x >= 0.0 and (int(pbrs[src_layer].y) & 3) == 3:
+					pbrs[i] = pbrs[src_layer]
+					# The base may come later in this very upload. Read its input,
+					# so paint cannot drift away from the slab's zero plane.
+					depths[i] = layer_depths[src_layer]
 			else:
-				depth_srcs[i] = Vector4(-1.0, 0.0, 0.0, 0.0)
-		elif crisp > 0.5:
-			depth_srcs[i] = Vector4(float(i + 1), crisp, 0.0, 0.0)
+				params.x = -1.0
+				params.y = 0.0
+		elif params.y > 0.5:
+			params.x = float(i + 1)
+		if depths[i].x < 0.0 and pbrs[i].x < 0.0:
+			depths[i].x = 0.0
+		depth_srcs[i] = params
+	Visuals.set_terrain_param(&"tile_pbr", pbrs)
 	Visuals.set_terrain_param(&"tile_depth", depths)
 	Visuals.set_terrain_param(&"tile_depth_src", depth_srcs)
 	var has_pbr := _pbr_array != null and not _pbr_images.is_empty()
 	Visuals.set_terrain_param(&"has_tile_pbr", has_pbr)
 	if has_pbr:
 		Visuals.set_terrain_param(&"tiles_pbr", _pbr_array)
+	# (Those of layers not in the array yet do no harm: nothing is drawn with them.)
+	var banks := _banks.duplicate()
+	banks.resize(MAX_LAYERS)
+	Visuals.set_terrain_param(&"tile_bank", banks)
+	var edge_tints := _edge_tints.duplicate()
+	edge_tints.resize(MAX_LAYERS)
+	Visuals.set_terrain_param(&"tile_edge_tint", edge_tints)
+	var sparks := _sparks.duplicate()
+	sparks.resize(MAX_LAYERS)
 	var water := Visuals.water_material()
 	water.set_shader_parameter("tiles", _array)
+	water.set_shader_parameter("tile_bank", banks)
+	water.set_shader_parameter("tile_spark", sparks)
 	water.set_shader_parameter("tile_info", infos)
 	water.set_shader_parameter("textured", true)
 	var reflects := layer_reflects.duplicate()
@@ -1970,19 +2264,25 @@ static func _read_defs() -> void:
 			var nm := RegEx.create_from_string("\\b%s\\.name\\s*=\\s*\"([^\"]+)\"" % v).search(text)
 			if nm != null:
 				var ec := RegEx.create_from_string("\\b%s\\.map_color\\s*=\\s*\\{([^}]*)\\}" % v).search(text)
+				var liquid := RegEx.create_from_string("\\b%s\\.effect_color\\s*=\\s*\\{([^}]*)\\}" % v).search(text)
+				if liquid != null:
+					_liquid_of[nm.get_string(1)] = _rgba(liquid.get_string(1))
 				copies.append([nm.get_string(1), m.get_string(2), ec.get_string(1) if ec != null else ""])
 		# Aquilo's floors are made by `frozen_concrete("concrete", ...)`: the floor one layer up,
 		# with its frozen picture (8 material variants).
 		for m in RegEx.create_from_string("(?m)^frozen_concrete\\(\\s*\"([^\"]+)\"").search_all(text):
 			var floor_name := m.get_string(1)
 			frozen.append(floor_name)
+		_read_painted(text)
+		for m in _bank_re().search_all(text):
+			_bank_sheet_of[m.get_string(1)] = [m.get_string(2), m.get_string(3).ends_with("_short")]
 	for floor_name: String in frozen:
 		var base: String = _defs.get(floor_name, "")
 		var frozen_name := "frozen-" + floor_name
 		if base == "" or _defs.has(frozen_name):
 			continue
-		_defs[frozen_name] = 'name = "%s", layer_group = "%s", variants = material_background("__space-age__/graphics/terrain/aquilo/%s.png", 8)' % [
-			frozen_name, _str(base, "layer_group", "ground-artificial"), frozen_name]
+		_defs[frozen_name] = 'name = "%s", layer_group = "%s", variants = material_background("__space-age__/graphics/terrain/aquilo/%s.png", 8), transition_merges_with_tile = "%s"' % [
+			frozen_name, _str(base, "layer_group", "ground-artificial"), frozen_name, floor_name]
 		_layer_of[frozen_name] = int(_layer_of.get(floor_name, 0)) + 1
 	# A copy draws with its original's pictures. Factorio's water shader colours it by its own
 	# effect colour; the map colour says how that looks, so the picture is shifted by the ratio of
@@ -2000,6 +2300,32 @@ static func _read_defs() -> void:
 		var base := _rgb(theirs.get_string(1)) if theirs != null else Color.BLACK
 		if own != Color.BLACK and base.r > 0.0 and base.g > 0.0 and base.b > 0.0:
 			_tint_of[c[0]] = Color(minf(own.r / base.r, 4.0), minf(own.g / base.g, 4.0), minf(own.b / base.b, 4.0))
+
+
+## Coloured refined concrete: tiles.lua makes one tile per entry of its `colors` table in a loop, a copy of
+## refined-concrete with `tint = color.chat_color` and its layer + 10 + the entry's place (no `name = "..."` of
+## their own, so the search above misses them).
+static func _read_painted(text: String) -> void:
+	var from := RegEx.create_from_string("local\\s+(\\w+)\\s*=\\s*data\\.raw\\.tile\\[\"([^\"]+)\"\\]").search(text)
+	var tint := RegEx.create_from_string("(?m)^\\s*new\\.tint\\s*=\\s*color\\.(\\w+)").search(text)
+	if from == null or tint == null or not _defs.has(from.get_string(2)):
+		return
+	var source := from.get_string(2)
+	var more := RegEx.create_from_string("new\\.layer\\s*=\\s*\\w+\\.layer\\s*\\+\\s*(\\d+)\\s*\\+\\s*k").search(text)
+	var above := int(more.get_string(1)) if more != null else 10
+	var k := 0
+	for m in RegEx.create_from_string("(?m)^\\s*\\{\\s*name\\s*=\\s*\"([^\"]+)\"\\s*,(.*)$").search_all(text.substr(0, tint.get_start())):
+		var colour := _rgb(_str_table(m.get_string(2), tint.get_string(1)))
+		if colour == Color.BLACK:
+			continue
+		k += 1
+		var name := m.get_string(1) + "-" + source
+		if _defs.has(name):
+			continue
+		_defs[name] = _defs[source]
+		_layer_of[name] = int(_layer_of.get(source, 0)) + above + k
+		_tint_of[name] = colour
+		_painted[name] = source
 
 
 ## `32 + 8`, `gleba_tile_offset+8`: names from the file's constants.
@@ -2037,6 +2363,110 @@ static func _rgb(body: String) -> Color:
 	return Color(n[0] / k, n[1] / k, n[2] / k)
 
 
+## An effect_color as Factorio's water shader takes it: _rgb with its alpha, and with the sums tiles.lua writes
+## (`{ 31 * 0.25, 114 * 0.25, 133 * 0.25, 255 * 0.125 }`). Fully clear if it isn't a colour.
+static func _rgba(body: String) -> Color:
+	var n: Array[float] = []
+	for part in body.split(",", false):
+		var product := 1.0
+		var said := false
+		for factor in part.get_slice("=", part.get_slice_count("=") - 1).split("*", false):
+			if factor.strip_edges().is_valid_float():
+				product *= float(factor.strip_edges())
+				said = true
+			elif factor.strip_edges() != "":
+				return Color(0, 0, 0, 0)
+		if said:
+			n.append(product)
+	if n.size() < 3:
+		return Color(0, 0, 0, 0)
+	var whole := n[0] > 1.0 or n[1] > 1.0 or n[2] > 1.0 or (n.size() > 3 and n[3] > 1.0)
+	var k := 255.0 if whole else 1.0
+	return Color(n[0] / k, n[1] / k, n[2] / k, n[3] / k if n.size() > 3 else 1.0)
+
+
+## The effect_color of a tile the game's own files define, clear for none: the bridge's list knows it as the mods left it.
+static func _liquid(tile_name: String, block: String) -> Color:
+	var out: Color = _liquid_of.get(tile_name, _rgba(_str_table(block, "effect_color")))
+	var listed: Variant = ModGraphics.tiles.get(tile_name)
+	if listed is Dictionary:
+		var now := _rec_colour((listed as Dictionary).get("liq"))
+		# (Not for a rounding: the pictures' cache goes by the colour.)
+		if now.a > 0.0 and absf(now.r - out.r) + absf(now.g - out.g) + absf(now.b - out.b) + absf(now.a - out.a) > 0.004:
+			return now
+	return out
+
+
+## The first number in "0.3, 0.3".
+static func _first(body: String, default: float) -> float:
+	var v := body.get_slice(",", 0).strip_edges()
+	return float(v) if v.is_valid_float() else default
+
+
+## [picture, whether it is a beach's] of a ground's edge at water, by the transitions its block names or those of the tile
+## whose edges it shares (hazard concrete's: concrete); ["", false] for none.
+static func _bank_sheet(block: String) -> Array:
+	for i in 2:
+		var named := RegEx.create_from_string("\\btransitions\\s*=\\s*(\\w+)").search(block)
+		if named != null and _bank_sheet_of.has(named.get_string(1)):
+			return _bank_sheet_of[named.get_string(1)]
+		block = str(_defs.get(_str(block, "transition_merges_with_tile", ""), ""))
+	return ["", false]
+
+
+## Plain water over a finished layer, as Factorio's shader does it (WATER_SHADE).
+static func _water_over(layer: Image, liquid: Color) -> void:
+	if liquid.a <= 0.001:
+		return
+	var all := Rect2i(Vector2i.ZERO, layer.get_size())
+	# Straight colour: effect_color has its alpha multiplied in.
+	var k := WATER_SHADE / liquid.a
+	var over := Color(minf(liquid.r * k, 1.0), minf(liquid.g * k, 1.0), minf(liquid.b * k, 1.0), minf(liquid.a, 1.0))
+	if over.a >= 0.999:
+		layer.fill(over)
+		return
+	var film := Image.create_empty(layer.get_width(), layer.get_height(), false, layer.get_format())
+	film.fill(over)
+	layer.blend_rect(film, all, Vector2i.ZERO)
+
+
+## `local grass_transitions = { { to_tiles = water_tile_type_names, ... spritesheet = "..."`: a ground's edge at water.
+static func _bank_re() -> RegEx:
+	return RegEx.create_from_string("(?s)local\\s+(\\w+)\\s*=\\s*\\{\\s*\\{\\s*to_tiles\\s*=\\s*water_tile_type_names\\b.*?spritesheet\\s*=\\s*\"([^\"]+)\"(?:\\s*,\\s*layout\\s*=\\s*([\\w.]+))?")
+
+
+## The colour of a bank facing south, from its transition's picture: the average of what is solid in the first row of
+## sides (tile-graphics.lua: side_y 1152, two tiles of 64 px high, the land above). Clear when it can't be read. On a worker.
+static func _bank_colour(sheet_path: String) -> Color:
+	if sheet_path == "":
+		return Color(0, 0, 0, 0)
+	_bank_mutex.lock()
+	var known: Variant = _bank_colours.get(sheet_path)
+	_bank_mutex.unlock()
+	if known is Color:
+		return known
+	var out := Color(0, 0, 0, 0)
+	var sheet := ModFiles.load_image(sheet_path)
+	if sheet != null and sheet.get_width() >= 1024 and sheet.get_height() >= 1280:
+		var row := sheet.get_region(Rect2i(0, 1152, 1024, 128))
+		row.convert(Image.FORMAT_RGBA8)
+		row.premultiply_alpha()
+		row.convert(Image.FORMAT_RGBAF)
+		# Seven halvings: 1024 x 128 to 8 x 1. (Never "until 1 x 1": without mipmaps Image.shrink_x2 refuses to go on
+		# once a side is 1, as half of that is 0.)
+		for i in 7:
+			row.shrink_x2()
+		var sum := Color(0, 0, 0, 0)
+		for x in row.get_width():
+			sum += row.get_pixel(x, 0) / float(row.get_width())
+		if sum.a > 0.01:
+			out = Color(sum.r / sum.a, sum.g / sum.a, sum.b / sum.a, 1.0)
+	_bank_mutex.lock()
+	_bank_colours[sheet_path] = out
+	_bank_mutex.unlock()
+	return out
+
+
 static func _num(block: String, key: String, default: float) -> float:
 	var m := RegEx.create_from_string("\\b%s\\s*=\\s*(-?[\\d.]+)" % key).search(block)
 	return float(m.get_string(1)) if m != null else default
@@ -2053,7 +2483,7 @@ static func _sheet(lua_path: String, tint := Color.WHITE) -> Image:
 		return null
 	image.convert(Image.FORMAT_RGBA8)
 	if tint != Color.WHITE:
-		# Only copies of water have a tint, and water's sheets are small (512 x 64 to 512 x 256).
+		# Copies of water (small sheets) and coloured refined concrete (on a worker either way).
 		_tex_gen().call(&"tint_image_rgb", image, tint)
 	return image
 
@@ -2061,6 +2491,14 @@ static func _sheet(lua_path: String, tint := Color.WHITE) -> Image:
 ## Whether a sheet is laid out as a tile_variations_template (1x1, 2x2 and 4x4 rows).
 static func _is_template_sheet(sheet: Image) -> bool:
 	return sheet.get_height() == TEMPLATE_Y[4] + 4 * PX and sheet.get_width() >= 16 * PX
+
+
+## The source grid is independent of how many variations fit in a terrain layer.
+## Fulgora arranges its 16 variants in four or eight columns. Helper calls use a single row.
+static func _material_grid(block: String, count: int) -> Vector2i:
+	var props := _str_table(block, "material_background")
+	var columns := clampi(int(_num(props, "line_length", count)), 1, count)
+	return Vector2i(columns, (count + columns - 1) / columns)
 
 
 ## One layer in the slot layout from the tile's definition, or null if it can't be read.
@@ -2071,21 +2509,25 @@ static func _build_layer(g: TileGfx, block: String) -> Image:
 	var template := RegEx.create_from_string("\\w*template\\w*\\(\\s*\"([^\"]+)\"").search(block)
 	var main := RegEx.create_from_string("main\\s*=\\s*\\{").search(block)
 	var effect := _effect_picture(block)
-	if effect != null and _effect_into(g, layer, effect, _rgb(_str_table(block, "map_color"))):
+	var effect_name := _str(block, "effect", "")
+	if effect != null and _effect_into(g, layer, effect, _rgb(_str_table(block, "map_color")), effect_name):
 		return _finish_layer(layer)
 	if mat != null:
-		var sheet := _sheet(mat.get_string(1) if mat.get_string(1) != "" else mat.get_string(3))
+		var sheet := _sheet(mat.get_string(1) if mat.get_string(1) != "" else mat.get_string(3), g.tint)
 		var count := int(mat.get_string(2) if mat.get_string(2) != "" else mat.get_string(4))
 		if sheet == null or count <= 0:
 			return null
-		var w := sheet.get_width() / count / PX
-		var h := sheet.get_height() / PX
+		var grid := _material_grid(block, count)
+		var w := sheet.get_width() / grid.x / PX
+		var h := sheet.get_height() / grid.y / PX
 		if w <= 0 or h <= 0 or w > COLS or h > ROWS:
 			return null
 		var per_row := COLS / w
 		count = mini(count, per_row * (ROWS / h))
+		var size := Vector2i(w, h) * PX
 		for v in count:
-			layer.blit_rect(sheet, Rect2i(v * w * PX, 0, w * PX, h * PX), Vector2i((v % per_row) * w, (v / per_row) * h) * PX)
+			var src := Vector2i(v % grid.x, v / grid.x) * size
+			layer.blit_rect(sheet, Rect2i(src, size), Vector2i(v % per_row, v / per_row) * size)
 		g.material = Vector2i(w, h)
 		g.material_count = count
 		any = true
@@ -2134,13 +2576,15 @@ static func _build_layer(g: TileGfx, block: String) -> Image:
 			if not by_size.has(s):
 				continue
 			var e: RegExMatch = by_size[s]
-			var sheet := _sheet(e.get_string(1), g.tint)
+			# The lab tiles use Factorio's default 32 px per tile (scale 1).
+			var props := e.get_string(2)
+			var scale := _num(props, "scale", 1.0)
+			var sheet := _scaled(_sheet(e.get_string(1), g.tint), scale)
 			if sheet == null:
 				continue
-			var props := e.get_string(2)
 			var count := mini(16, int(_num(props, "count", 1)))
-			var x0 := int(_num(props, "x", 0))
-			var y0 := int(_num(props, "y", 0))
+			var x0 := roundi(_num(props, "x", 0) * 2.0 * scale)
+			var y0 := roundi(_num(props, "y", 0) * 2.0 * scale)
 			var line := int(_num(props, "line_length", count))
 			var placed := 0
 			for v in count:
@@ -2155,12 +2599,16 @@ static func _build_layer(g: TileGfx, block: String) -> Image:
 	if not any:
 		return null
 	_fill_empty_slots(layer)
+	if g.water and effect_name != "" and not _effects.has(effect_name):
+		_water_over(layer, g.liquid)
 	return _finish_layer(layer)
 
 
 ## Gleba's wetlands and Aquilo's brash ice: Factorio draws them with its water shader from one
 ## seamless picture (2048 x 1024: 32 x 16 tiles, the whole layer). False if it doesn't fit.
-static func _effect_into(g: TileGfx, layer: Image, effect: Image, map_color: Color) -> bool:
+## In the colour of g.liquid, less of the picture showing through the higher g.dark is; `effect_name` picks the measured
+## shade. A clear g.liquid: as before, by the map colour.
+static func _effect_into(g: TileGfx, layer: Image, effect: Image, map_color: Color, effect_name := "") -> bool:
 	var w := mini(effect.get_width() / PX, COLS)
 	var h := mini(effect.get_height() / PX, ROWS)
 	if w <= 0 or h <= 0:
@@ -2170,7 +2618,11 @@ static func _effect_into(g: TileGfx, layer: Image, effect: Image, map_color: Col
 	# (Factorio's ground draws about MAP_TO_GROUND times its map colour).
 	var target := _luma(map_color) * MAP_TO_GROUND
 	var own := _mean_luma(effect)
-	if target > 0.0 and own > 0.0:
+	if g.liquid.a > 0.0 and _tex_gen().has_method(&"swamp_layer"):
+		var shade: Vector3 = SWAMP_SHADE.get(effect_name, SWAMP_SHADE_OTHER)
+		var lo := 0.4 + 0.4 * clampf(g.dark, 0.0, 1.0)
+		_tex_gen().call(&"swamp_layer", effect, Color(g.liquid.r * shade.x, g.liquid.g * shade.y, g.liquid.b * shade.z), lo, lo + 0.45)
+	elif target > 0.0 and own > 0.0:
 		effect.adjust_bcs(clampf(target / own, 0.3, 1.5), 1.0, 1.0)
 	layer.blit_rect(effect, Rect2i(0, 0, w * PX, h * PX), Vector2i.ZERO)
 	g.material = Vector2i(w, h)
@@ -2384,11 +2836,11 @@ static func _preview_from_block(block: String, tint: Color) -> Image:
 		return _fit_preview_swatch(effect.get_region(Rect2i(0, 0, mini(128, effect.get_width()), mini(128, effect.get_height()))))
 	var mat := RegEx.create_from_string("material_background\\s*(?:\\(\\s*\"([^\"]+)\"\\s*,\\s*(\\d+)|=\\s*\\{[^}]*?picture\\s*=\\s*\"([^\"]+)\"[^}]*?count\\s*=\\s*(\\d+))").search(block)
 	if mat != null:
-		var sheet := _sheet(mat.get_string(1) if mat.get_string(1) != "" else mat.get_string(3))
+		var sheet := _sheet(mat.get_string(1) if mat.get_string(1) != "" else mat.get_string(3), tint)
 		var count := maxi(1, int(mat.get_string(2) if mat.get_string(2) != "" else mat.get_string(4)))
 		if sheet != null:
-			var w := maxi(1, sheet.get_width() / count)
-			return _fit_preview_swatch(sheet.get_region(Rect2i(0, 0, mini(w, sheet.get_width()), sheet.get_height())))
+			var size := sheet.get_size() / _material_grid(block, count)
+			return _fit_preview_swatch(sheet.get_region(Rect2i(Vector2i.ZERO, size.maxi(1))))
 	var template := RegEx.create_from_string("\\w*template\\w*\\(\\s*\"([^\"]+)\"").search(block)
 	var main := RegEx.create_from_string("main\\s*=\\s*\\{").search(block)
 	var template_sheet: Image = null

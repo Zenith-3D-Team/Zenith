@@ -57,7 +57,11 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "belt-sched-live"))
     ap.add_argument("--order", default="off,on", help="the phases in order (off, on, send, mach, machsend, noread, machnoread, loader, loadersend, loadernoread)")
     ap.add_argument("--ports", default="%d,%d,%d" % PORTS, help="UDP, game and RCON ports")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Belt schedule against polling", "belt_sched_live", now=a.now, turn_wait=a.turn_wait)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     stations = [v for v in (a.stations or a.station).split(",") if v]
@@ -197,4 +201,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

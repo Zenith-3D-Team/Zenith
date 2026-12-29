@@ -6,6 +6,7 @@ extends Node3D
 ## in deep night, with zero sun strength, or on a space platform.
 
 const Settings := preload("res://scripts/menu/settings.gd")
+const OwnWorld := preload("res://scripts/world/own_world.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
 const SHADER := preload("res://shaders/god_rays.gdshader")
 const Switches := preload("res://scripts/switches.gd")
@@ -345,8 +346,8 @@ func _ready() -> void:
 			_comp_shader.code = _COMP_SHADER_CODE
 		_vp = SubViewport.new()
 		_vp.name = "GodRaysHalfRes"
-		_vp.own_world_3d = true
-		_vp.world_3d = World3D.new()
+		OwnWorld.give(_vp)
+		_vp.world_3d = OwnWorld.make()
 		_vp.transparent_bg = true
 		_vp.use_hdr_2d = true
 		_vp.msaa_3d = Viewport.MSAA_DISABLED

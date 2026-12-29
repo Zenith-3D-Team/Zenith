@@ -74,6 +74,7 @@ func _initialize() -> void:
 	_count_fallback_budget()
 	_flags_and_parts()
 	_predict_takes()
+	_predict_takes_within()
 	_m5_spaceage_adapter()
 	_sink_keep_defaults()
 	_row_flow_adaptive()
@@ -296,7 +297,7 @@ static func engine_read(ad: RefCounted, key: int, tick: int) -> Array:
 
 
 func _compare() -> void:
-	for cpa_on: bool in [false, true]:
+	for cpa_on: bool in [true]:
 		var cpa_flag := "--belt-v2-cross-piece-ask=%s" % ("on" if cpa_on else "off")
 		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off", cpa_flag]))
 		var ad: RefCounted = BeltV2.new()
@@ -1141,6 +1142,19 @@ func _track_round_flags() -> void:
 	_check(BeltV2.row_holds and (BeltV2.bus_fix_mask() & 4096) != 0, "round 22 default: row_holds front (bit 4096)")
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-row-holds=off"]))
 	_check(not BeltV2.row_holds and (BeltV2.bus_fix_mask() & 4096) == 0, "--belt-v2-row-holds=off clears bit 4096")
+	for f in ["row-hint-fronts", "row-teach", "wall-rename", "read-slip", "shift-far", "shift-touch"]:
+		var bit := int(BeltV2.BUS_FIX_NAMES[f])
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2"]))
+		_check((BeltV2.bus_fix_mask() & bit) != 0, "%s is on by default" % f)
+	_check((BeltV2.bus_fix_mask() & int(BeltV2.BUS_FIX_NAMES["ring-far"])) != 0, "ring-far is on by default")
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ring-far=off"]))
+	_check((BeltV2.bus_fix_mask() & int(BeltV2.BUS_FIX_NAMES["ring-far"])) == 0, "--belt-v2-ring-far=off takes its bit away")
+	for f in ["names-leave", "shift-room", "stand-fill"]:
+		var bit := int(BeltV2.BUS_FIX_NAMES[f])
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-%s=on" % f]))
+		_check((BeltV2.bus_fix_mask() & bit) != 0, "--belt-v2-%s=on sets its bit" % f)
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2"]))
+		_check((BeltV2.bus_fix_mask() & bit) == 0, "%s is off by default" % f)
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-lines-cache=off"]))
 	_check(not BeltV2.lines_cache, "--belt-v2-lines-cache=off")
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
@@ -1243,7 +1257,7 @@ func _count_native_parity() -> void:
 	var front := int(run[3][0])
 	var keys_to_cmp := ["compared", "same", "port", "shift", "whole", "stale", "fate", "hold", "relabel", "back",
 		"unknown", "checks", "checks_differ", "asked", "events", "ledger_breaks"]
-	for cpa_on: bool in [false, true]:
+	for cpa_on: bool in [true]:
 		var cpa_flag := "--belt-v2-cross-piece-ask=%s" % ("on" if cpa_on else "off")
 		var results := []
 		var all_asks := []
@@ -1514,6 +1528,49 @@ func _predict_takes() -> void:
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
 
 
+## A pick told to within 2 ticks is taken (a hand that waited over 2 s is looked at every 3), one known less closely is left to
+## the lane's next read.
+func _predict_takes_within() -> void:
+	for c in [0, 1, 2, 3, 15]:
+		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off", "--belt-v2-predict-takes=on"]))
+		var ad: RefCounted = BeltV2.new()
+		var yy := Y + 24576
+		var one := lane(440, 1, 0, yy)
+		ad.route([{"t": "bs", "k": 100, "lm": flat([one]), "sl": flat([sl(int(one[0]), 100, [[7101, 7, 0, 1], [7102, 7, 64, 1]])])}])
+		ad.route([{"t": "bs", "k": 102}])
+		ad.route_ie({"t": "ie", "l": [4, 9101, 101, 0, 0, 0, 128, yy - 200, 0, 1, 9101, 105, 1, 7, c, 128, yy, 440]})
+		ad.route([{"t": "bs", "k": 110}])
+		var left := int((ad.eng.call("piece_items", int(one[0])) as PackedInt64Array).size() / 4)
+		if c <= 2:
+			_check(int(ad.counters["ie_takes"]) == 1 and left == 1, "pick within %d ticks: taken (%d left)" % [c, left])
+		else:
+			_check(int(ad.counters["ie_takes"]) == 0 and int(ad.counters.get("ie_takes_late", 0)) == 1 and left == 2,
+				"pick within %d ticks: left to the next read (%d left)" % [c, left])
+	# (the belt read a tick before the pick's record says, the item off it already: the record takes no second one)
+	for asy in ["off", "on"]:
+		for c in [1, 0]:
+			BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=" + asy, "--belt-v2-predict-takes=on"]))
+			var ad: RefCounted = BeltV2.new()
+			var yy := Y + 24576
+			var one := lane(440, 1, 0, yy)
+			ad.route([{"t": "bs", "k": 100, "lm": flat([one]), "sl": flat([sl(int(one[0]), 100, [[7101, 7, 0, 1], [7102, 7, 64, 1], [7103, 7, 128, 1]])])}])
+			# (reads are kept once a hand has picked at a tick not known exactly: another hand, an item this belt has none of)
+			ad.route_ie({"t": "ie", "l": [4, 9101, 101, 0, 0, 0, 128, yy - 200, 0, 1, 9102, 101, 1, 8, 1, 128, yy, 440]})
+			ad.route([{"t": "bs", "k": 104, "sl": flat([sl(int(one[0]), 104, [[7101, 7, 0, 1], [7102, 7, 64, 1]])])}])
+			ad.route_ie({"t": "ie", "l": [1, 9101, 105, 1, 7, c, 128, yy, 440]})
+			ad.route([{"t": "bs", "k": 110}])
+			if asy == "on":
+				ad.kick()
+				ad.process(0)
+				ad.eng.call("wait")
+				ad.process(0)
+			var left := int((ad.eng.call("piece_items", int(one[0])) as PackedInt64Array).size() / 4)
+			var stats: Dictionary = ad.eng.call("stats")
+			_check(left == (2 if c == 1 else 1) and int(stats.get("hand_takes_read", -1)) == c,
+				"pick within %d, belt read the tick before, async=%s: %s (%d left, %s)" % [c, asy, "left to that read" if c == 1 else "taken, told as certain", left, stats.get("hand_takes_read")])
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+
+
 func _m5_spaceage_adapter() -> void:
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
 	var ad: RefCounted = BeltV2.new()
@@ -1545,6 +1602,8 @@ func _sink_keep_defaults() -> void:
 	_check(BeltV2.sink_keep == true, "sink defaults: sink_keep defaults to true")
 	_check(BeltV2.sink_guess_backdate == true, "sink defaults: sink_guess_backdate defaults to true")
 	_check(BeltV2.sink_start_free == false, "sink defaults: sink_start_free defaults to false")
+	_check(BeltV2.take_order_game == false, "sink defaults: take_order defaults to old")
+	_check(BeltV2.sink_hold_rebuild == true, "sink defaults: sink_hold_rebuild defaults to true")
 	var sink_bit := int(BeltV2.BUS_FIX_NAMES["sink-keep"])
 	_check((BeltV2.bus_fix_mask() & sink_bit) != 0, "sink defaults: bus_fix_mask sets BUS_SINK_KEEP by default")
 
@@ -1558,8 +1617,9 @@ func _sink_keep_defaults() -> void:
 	_check((BeltV2.bus_fix_mask() & sink_bit) == 0, "sink defaults: bus_fix_mask clears BUS_SINK_KEEP with =off")
 
 	# Stale sink_guess older than held() (32 ticks) expires on free without incrementing sink_guess_frees,
-	# whereas a fresh guess freed within <= 32 ticks increments sink_guess_frees.
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+	# whereas a fresh guess freed within <= 32 ticks increments sink_guess_frees. (A lane is only held as a guess with
+	# --belt-v2-sink-hold-rebuild=on, the default, or --belt-v2-sink-guess-new=on.)
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off", "--belt-v2-sink-hold-rebuild=on"]))
 	var ad: RefCounted = BeltV2.new()
 	var k_fresh := 9101 * 8 + 1
 	var k_stale := 9102 * 8 + 1
@@ -1595,7 +1655,7 @@ func _sink_keep_defaults() -> void:
 		"sink_guess_backdate: stale guess (dt=45 > %d) expires without incrementing sink_guess_frees (got %d)" % [held_lim, int(ws2.get("sink_guess_frees", 0)) - int(ws1.get("sink_guess_frees", 0))])
 
 	# Unfreeze guessed END_SINK on rebuild/patch when a newly streamed downstream piece carries a crossed UID.
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off", "--belt-v2-sink-hold-rebuild=on"]))
 	var ad_u: RefCounted = BeltV2.new()
 	var yy_u := Y + 36864
 	ad_u.route([{"t": "bs", "k": 98, "lm": flat([lane(9200, 1, 0, yy_u - 512)])}])

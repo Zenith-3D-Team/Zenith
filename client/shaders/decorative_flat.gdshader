@@ -12,9 +12,12 @@ render_mode blend_mix, depth_draw_never, cull_back, specular_disabled;
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/decorative_grass.gdshaderinc"
 #include "res://shaders/decor_mask.gdshaderinc"
+#define LAMP_ON_GROUND
 #include "res://shaders/lamp_light.gdshaderinc"
+#include "res://shaders/picture_gain.gdshaderinc"
 
 uniform sampler2D atlas : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
+uniform float picture_gain = PICTURE_GAIN;  // as the ground's pictures; 1 with --ground-plants=old (decoratives.gd)
 // How much darker a plant with a raised copy gets near the character: less for carpets, whose clumps
 // thin out further from it (decorative_carpet.gdshader) and leave the picture showing between them.
 uniform float raised_shade = 0.55;
@@ -49,7 +52,7 @@ void fragment() {
 		discard;
 	}
 	float w_decor = foliage_wilt_at(ground_at);
-	ALBEDO = wilt_plant_albedo(c.rgb * (1.0 - raised_shade * grown), w_decor, ground_at);
+	ALBEDO = wilt_plant_albedo(c.rgb * picture_gain * (1.0 - raised_shade * grown), w_decor, ground_at);
 	EMISSION = lamp_light_emission(ALBEDO, ground_at, 0.0, 1.0);
 	ALPHA = c.a * smoothstep(0.75, 0.9, level) * mix(1.0, 0.76, clamp(w_decor, 0.0, 1.0));
 }

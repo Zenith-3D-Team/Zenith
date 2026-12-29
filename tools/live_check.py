@@ -18,6 +18,8 @@ the mod's own state (`/c __factorio-3d-bridge__ ...`), which disables achievemen
 A second server instance on other ports (run-server.ps1 -UdpPort/-RconPort):
     python3 tools/live_check.py --factorio-port 34210 --client-port 34211 --rcon-port 34298
 `--binary`: every hello asks for binary frames (`bin`), read as the client reads them (docs/PROTOCOL.md);
+The checks teleport the character, destroy and build: they run only with `--scratch-world`, which says
+the server's world may be torn up (autosaves keep the damage). Without it nothing is sent to any server.
 `--only platforms` runs just the handshake and the space platform checks (needs Space Age);
 `--only pickup` F taking items off belts and the ground (`pku`), after an INFO line on Factorio's own picking_state;
 `--only ride` riding a rocket up to a platform's hub and a cargo pod down (`ride`, `land`);
@@ -64,6 +66,8 @@ heat pipes only their `del` (the client joins them).
 `--only steps` the character's steps from the prototypes (`steps`:
 every part, every tile, silent only where the player can't walk, the files in the install, again on a resync and a
 reconnect).
+`--only eventsounds` sounds of what only the game sees (`esnd`, `ui_sfx`, a robot mending), each made to happen: a tower,
+a demolisher, a space platform, a damaged wall (Space Age; wrecks the ground round the character).
 `--only enemysight` a diagnostic, not in the full run: do idle biters notice the bridge's player-less character walking up
 (three small biters left idle 60 tiles off, approached to 20 and 8 tiles), one shot at one of them, a small worm approached
 inside its range, and the two candidate fixes tried by hand (a wander command with distraction by_enemy; a distraction
@@ -73,6 +77,12 @@ it stands and dropping off gradually, and chasing it 150 tiles away (a real play
 numbers (commands, distances, ticks, damage) per step. Steps 2-5 run with the fix off.
 `--only enemysightfix` steps 1 and 6 alone. Run them on a fresh map: they destroy the enemies within 200 tiles of the spot,
 and step 6 runs the game fast (speed 10) for up to 5 minutes until the nest owns 8 idle biters.
+`--only perms` Factorio's permission groups refusing a client's commands (permissions.lua);
+`--only teamsight` what a client is told of other teams (map_teams.lua): a hostile base and a friend's out of the force's
+sight, with a radar beside it, dark again, and the switch off; makes two forces and two bases (use a scratch map);
+`--only explored` ground is sent, and generated, once the force has explored it or sees it (`/f3d-perf chart_gate`),
+`--only nests` real biters settling out of the force's sight (nests.lua): nothing of the base until a radar sweeps it,
+and a second one walked up to (use a scratch map);
 `--only link` the add-on link (`ext`, link.lua) with the fixture mod tools/mod_tests/fixtures/zenith-link-test in the
 server's mods: an echo there and back, `who` naming this client's character, the caps on a flood both ways and on a
 message over 4 KB, a bad channel dropped, a second client answered alone and its coming and going raised. Run it
@@ -117,6 +127,7 @@ from live.building_and_planners import (  # noqa: E402
     check_alt_machines,
     check_alt_stock,
     check_belt_switch,
+    check_big_book,
     check_build_tools,
     check_build_rules,
     check_flips,
@@ -199,6 +210,10 @@ from live.player_and_ui import (  # noqa: E402
     check_walk,
     eq_of,
 )
+from live.ground_explored import check_ground_explored  # noqa: E402
+from live.nests_seen import check_nests_seen  # noqa: E402
+from live.permission_groups import check_permissions  # noqa: E402
+from live.team_sight import check_team_sight  # noqa: E402
 from live.space_and_planets import (  # noqa: E402
     check_collectors,
     check_planets,
@@ -214,12 +229,16 @@ from live.world_and_multi import (  # noqa: E402
     check_cliffs,
     check_console,
     check_decoratives,
+    check_event_sounds,
     check_join,
     check_link,
     check_mod_graphics,
     check_multi,
     check_remnants,
+    check_rev_silent,
     check_save,
+    check_shared_revs,
+    check_saved_place,
     check_link_extra,
     check_steps,
     handshake_msgs,
@@ -242,10 +261,12 @@ def parse_args():
     parser.add_argument("--second-client-port", type=int, default=0, help="the two-client check's second client (default: the client port + 1)")
     parser.add_argument("--server-log", help="the server's factorio-current.log, for the barrier check (default: server/data's, "
                                              "when it is this server's)")
-    parser.add_argument("--only", choices=["platforms", "planets", "space", "ride", "collectors", "ui", "input", "cliffs", "save", "gear", "planners", "circuits", "build", "buildrules", "info",
-                                           "alerts", "multi", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "altnow", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "linkextra", "steps", "enemysight", "enemysightfix", "invdiff", "infodiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff", "eprops"], help="run just these checks after the handshake")
+    parser.add_argument("--only", choices=["platforms", "planets", "space", "ride", "collectors", "ui", "input", "cliffs", "save", "savedplace", "gear", "planners", "bigbook", "circuits", "build", "buildrules", "info",
+                                           "explored", "alerts", "multi", "sharedrevs", "revsilent", "remnants", "machines", "logic", "vehicles", "hud", "turrets", "weapons", "enemies", "console", "remote", "teamsight", "nests", "perms", "walk", "pickup", "states", "repair", "mapinfo", "triggers", "minevehicles", "alt", "altnow", "asplayer", "modgfx", "beltswitch", "barrier", "research", "join", "underclear", "vehitems", "pipeend", "pipevis", "link", "linkextra", "steps", "eventsounds", "enemysight", "enemysightfix", "invdiff", "infodiff", "craftdiff", "plannerdiff", "logidiff", "traindiff", "trainui", "combdiff", "circdiff", "resdiff", "eprops"], help="run just these checks after the handshake")
     parser.add_argument("--binary", action="store_true", help="every hello asks for binary frames (bin): the checks read "
                         "them as the client does (protocol.py), and the end says how many datagrams came binary")
+    parser.add_argument("--scratch-world", action="store_true", help="the server's world is a test world that may be torn "
+                        "up (the checks teleport, destroy and build); without it nothing runs")
     args = parser.parse_args()
     BINARY = live_lib.BINARY = args.binary
     FACTORIO_PORT = live_lib.FACTORIO_PORT = args.factorio_port
@@ -279,8 +300,13 @@ def _finish(c=None):
 
 def main():
     args = parse_args()
+    import test_telemetry
+    test_telemetry.refuse_if_locked()
+    if not args.scratch_world:
+        print("NOT RUN: live_check teleports, destroys and builds in the server's world. Start a server on a scratch map "
+              "(never your own world) and pass --scratch-world.", flush=True)
+        sys.exit(2)
     try:
-        import test_telemetry  # noqa: E402
         sec = args.only or "all"
         bin_tag = ":binary" if args.binary else ""
         suite = f"live_check.py --only {args.only}" if args.only else "live_check.py"
@@ -291,12 +317,18 @@ def main():
     except Exception:
         _TELEMETRY[0] = None
     print("RCON:", rcon.run("/f3d-status").replace("\n", " | "))
+    # Most sections build on ground nobody has explored, which is sent only without this switch; `explored` turns it on.
+    # (For this session: a Zenith that joins puts it back.)
+    rcon.run("/f3d-perf launch chart_gate off")
     # The first /c in a save only warns that it disables achievements; get that out of the way.
     rcon.run("/c rcon.print('ok')")
     c = Client(live_lib.FACTORIO_PORT, live_lib.CLIENT_PORT)
 
     if args.only == "steps":
         check_steps(c, None)
+        _finish(c)
+    if args.only == "eventsounds":
+        check_event_sounds(c)
         _finish(c)
 
     if args.only in ("modgfx", "link"):
@@ -321,17 +353,24 @@ def main():
         "console": lambda cl, h: check_console(cl, h, cheat=True),
         "cliffs": check_cliffs,
         "save": check_save,
+        "savedplace": check_saved_place,
         "gear": check_gear,
         "build": check_build_tools,
         "buildrules": check_build_rules,
         "plannerdiff": check_plannerdiff,
         "alerts": check_alerts,
         "multi": check_multi,
+        "sharedrevs": check_shared_revs,
+        "revsilent": check_rev_silent,
         "remnants": check_remnants,
         "turrets": check_turrets,
         "weapons": check_weapons,
         "enemies": check_enemies,
         "remote": check_remote_view,
+        "teamsight": check_team_sight,
+        "perms": check_permissions,
+        "nests": check_nests_seen,
+        "explored": check_ground_explored,
         "walk": check_walk,
         "pickup": check_pickup,
         "states": check_states,
@@ -356,6 +395,7 @@ def main():
         "eprops": check_eprops,
         "input": check_input,
         "planners": check_planners,
+        "bigbook": check_big_book,
         "circuits": check_circuits,
         "info": check_info,
         "machines": check_machines,

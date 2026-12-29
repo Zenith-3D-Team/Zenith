@@ -15,6 +15,9 @@ the profile's roam_tiles (how far a player strays from its start). --hello-extra
 hello. --step-begin CMD / --step-end CMD (repeatable): RCON commands sent as a step's measured time starts and ends;
 the replies are kept in the step (summary.json `rcon_begin`, `rcon_end`), for counters the tool does not know.
 
+--chart-gate off|on (own server; off): whether ground nobody explored is sent and generated as well (/f3d-perf chart_gate; players have it
+on). The output, summary.json and summary.md say how it stood; a running server is left as it is.
+
 --relay: the tool starts server/relay.py on a free TCP port in front of the server's bridge port (its log is
 <out>/relay.out) and each player connects to it over TCP as Zenith does (frames, docs/PROTOCOL.md "Over the
 network"), not from a UDP socket of its own; the relay's own UDP port per player is what the bridge sees. It is stopped at
@@ -63,6 +66,7 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import protocol  # noqa: E402
 import rcon  # noqa: E402
+import own_server  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "server"))
 import relay as relay_mod  # noqa: E402  (its framing and the greeting bytes)
@@ -421,12 +425,14 @@ class Stats:
         self.ticks = []  # (wall, newest k) about every 0.5 s
         self.longest_quiet = 0.0
         self.last_packet = now
+        self.chunks_full = 0
+        self.chunks_same = 0
         self.problems = []
 
 
 class Player:
     def __init__(self, index, server_addr, profile, seed, binary=False, check=False, sid_prefix="load",
-                 report_ups=False, report_hold=1, relay=False):
+                 report_ups=False, report_hold=1, relay=False, send_have=False, chunk_cache=None):
         self.i = index
         self.profile = profile
         self.rng = player_rng(seed, index)
@@ -434,6 +440,9 @@ class Player:
         self.check = check
         self.report_ups = report_ups
         self.report_hold = 1 if report_hold else 0
+        self.send_have = bool(send_have)
+        self.surface_index = 1
+        self.chunk_cache = dict(chunk_cache) if chunk_cache else {}
         self.ups_samples = []
         self.next_ups = 0.0
         self.gv_last = None
@@ -660,6 +669,8 @@ class Player:
             self.stats.lat["join"].append((now - self.started) * 1000)
         if isinstance(msg.get("x"), (int, float)):
             self.pos = (msg["x"] / 256, msg["y"] / 256)
+        if isinstance(msg.get("si"), int):
+            self.surface_index = msg["si"]
         self.unit = msg.get("u")
         self.subs, self.sub_wait, self.sub_center = set(), {}, None
 
@@ -689,6 +700,8 @@ class Player:
                    "h": self.report_hold}, now)
 
     def on_surface(self, msg, now):
+        if isinstance(msg.get("si"), int):
+            self.surface_index = msg["si"]
         self.subs, self.sub_wait, self.sub_center = set(), {}, None
         self.units, self.chunk_units = {}, {}
 
@@ -721,7 +734,26 @@ class Player:
         return c
 
     def on_chunk(self, msg, now):
-        self._chunk_arrived(msg, now)
+        c = self._chunk_arrived(msg, now)
+        if "same" in msg:
+            self.stats.chunks_same += 1
+            si = msg.get("rs", self.surface_index)
+            prev = self.chunk_cache.get((si, c[0], c[1]))
+            if prev is not None and isinstance(msg.get("same"), int):
+                self.chunk_cache[(si, c[0], c[1])] = (msg["same"], prev[1])
+        elif msg.get("none") is not True:
+            self.stats.chunks_full += 1
+            if all(isinstance(msg.get(k), int) for k in ("rs", "cx", "cy", "rv", "n")):
+                self.chunk_cache[(msg["rs"], msg["cx"], msg["cy"])] = (msg["rv"], msg["n"])
+
+    def on_kept(self, msg, now):
+        rs = msg.get("rs")
+        items = msg.get("l") or []
+        if isinstance(rs, int) and isinstance(items, list):
+            for i in range(0, len(items) - 3, 4):
+                cx, cy, rv, n = items[i], items[i + 1], items[i + 2], items[i + 3]
+                if all(isinstance(v, int) for v in (cx, cy, rv, n)):
+                    self.chunk_cache[(rs, cx, cy)] = (rv, n)
 
     def on_ents(self, msg, now):
         c = self._chunk_arrived(msg, now)
@@ -978,14 +1010,27 @@ class Player:
             return
         self.sub_center, self.last_sub = c, now
         want = {(c[0] + dx, c[1] + dy) for dx in range(-r, r + 1) for dy in range(-r, r + 1)}
-        for chunk in want - self.subs:
+        new_chunks = want - self.subs
+        for chunk in new_chunks:
             self.sub_wait[chunk] = now
         for chunk in self.subs - want:
             self.sub_wait.pop(chunk, None)
             for u in self.chunk_units.pop(chunk, ()):
                 self.units.pop(u, None)
         self.subs = want
-        self.send({"t": "sub", "o": [c[0], c[1]], "r": r, "w": [[c[1] + dy, c[0] - r, 2 * r + 1] for dy in range(-r, r + 1)]}, now)
+        msg = {"t": "sub", "o": [c[0], c[1]], "r": r, "w": [[c[1] + dy, c[0] - r, 2 * r + 1] for dy in range(-r, r + 1)]}
+        if self.send_have and new_chunks:
+            si = self.surface_index
+            h = []
+            for cx, cy in sorted(new_chunks):
+                entry = self.chunk_cache.get((si, cx, cy))
+                if entry is not None:
+                    h.append([si, cx, cy, entry[0], entry[1]])
+                    if len(h) >= 512:
+                        break
+            if h:
+                msg["h"] = h
+        self.send(msg, now)
 
     def _focus(self, now):
         if now < self.next_focus:
@@ -1134,7 +1179,8 @@ class Player:
             "nacks": st.nacks, "recovered": st.recovered, "lost_reliable": st.lost_reliable,
             "refusals": st.refusals, "errors": st.errors, "timeouts": dict(st.timeouts),
             "longest_quiet_s": round(quiet, 2), "me_age_s": round(now - self.last_me, 2) if self.last_me else None,
-            "chunks_waiting": len(self.sub_wait), "ups_from_k": ups, "problems": st.problems[:5],
+            "chunks_waiting": len(self.sub_wait), "chunks_full": st.chunks_full, "chunks_same": st.chunks_same,
+            "ups_from_k": ups, "problems": st.problems[:5],
             **({"gv_last": self.gv_last} if self.gv_last is not None else {}),
         }
 
@@ -1180,6 +1226,7 @@ def step_summary(players_wanted, reports, latencies, dg_numbers, server, seconds
         "traffic": {"total": sums, "per_player": {k: round(v / n, 2) for k, v in sums.items()},
                     "types_in_s": {t: round(c / max(seconds, 1e-6), 1) for t, c in sorted(types.items(), key=lambda kv: -kv[1])[:12]}},
         "reliable": {k: sum(r[k] for r in joined) for k in ("nacks", "recovered", "lost_reliable")},
+        "chunks": {"full": sum(r.get("chunks_full", 0) for r in joined), "same": sum(r.get("chunks_same", 0) for r in joined)},
         "datagrams": {"received": received, "lost": missing},
         "refusals": sum(r["refusals"] for r in joined), "errors": sum(r["errors"] for r in joined),
         "problems": [p for r in reports for p in r["problems"]][:10],
@@ -1202,6 +1249,7 @@ def markdown(summary):
              + (" through the relay" + (f" ({' '.join(s['relay_args'])})" if s.get("relay_args") else "") if s.get("relay") else ""), "",
              f"Seed {s['seed']}, {s['step_seconds']:g} s a step after {s['warmup']:g} s warm-up; knee: "
              + (f"**{s['knee']['players']} players** ({s['knee']['why']})" if s.get("knee") else "none (every step held)"), "",
+             f"Ground: chart_gate {s.get('chart_gate', 'not noted')} (on: only explored ground is sent and generated).", "",
              *([f"RCON before the players: {'; '.join(c for c, _ in s['rcon'])}", ""] if s.get("rcon") else []),
              "| players | joined | UPS med / min | bridge ms/tick | hinfo p50/p99 | open p50/p99 | sub p50/p99 | map p50/p99 "
              "| build p50/p99 | KB/s in a player | pkts/s in | B/s out | waiting max | rate max | dg lost | NACKs | refused | starved |"
@@ -1252,10 +1300,23 @@ def markdown(summary):
         if st["problems"]:
             lines.append("- problems: " + "; ".join(st["problems"][:3]))
         lines.append("")
+    if s.get("rejoin"):
+        rj = s["rejoin"]
+        lines.append(f"## Rejoin (player {rj['player']})")
+        lines.append(f"- welcomed: {rj['welcomed']}; cached {rj['cached_chunks']} chunks; "
+                     f"{rj['chunks_same']} same, {rj['chunks_full']} full ({rj['full_pct']}% full reads)"
+                     + (f"; sub p99 {rj['sub_p99_ms']} ms" if rj.get("sub_p99_ms") is not None else ""))
+        lines.append("")
     return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- servers
+
+def chart_gate_of(perf_list):
+    """on: only explored ground is sent and generated; off: the view distance alone decides. From `/f3d-perf`'s list."""
+    found = re.search(r"\bchart_gate (on|off)\b", perf_list)
+    return found.group(1) if found else "not known to this bridge"
+
 
 class MockServer:
     """tools/mock_server.py in a process of its own on a free port."""
@@ -1405,6 +1466,7 @@ class FactorioServer:
                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         deadline = time.time() + (300 if self.own else 15)
         while True:
+            self.note_server()
             try:
                 if self.rc("/sc rcon.print(game.tick)", 5).strip():
                     break
@@ -1421,14 +1483,28 @@ class FactorioServer:
             if "profiling off" in reply:
                 reply = self.rc("/f3d-profile")
             self.profiled = "profiling on" in reply
+        if self.own:
+            # A copy of the save, so it may be set for good (the `launch` form is put back when a Zenith joins).
+            self.rc("/f3d-perf chart_gate " + self.args.chart_gate)
+        self.chart_gate = chart_gate_of(self.rc("/f3d-perf"))
+        print(f"chart_gate {self.chart_gate}" + ("" if self.own else " (as the running server has it)"), flush=True)
         for cmd in self.args.rcon:
             # (--rcon: the switches for an A/B inside one build, e.g. "/f3d-perf ins_per_client off".)
             reply = self.rc(cmd)
             self.rcon_said.append([cmd, reply.strip()[:400]])
             print(f"rcon {cmd}: {reply.strip()[:200]}", flush=True)
+        self.chart_gate = chart_gate_of(self.rc("/f3d-perf")) if self.args.rcon else self.chart_gate  # (one of them may set it)
         self._thread = threading.Thread(target=self._poll, daemon=True)
         self._thread.start()
         return ("127.0.0.1", self.udp)
+
+    def server_note(self):
+        return own_server.note_path(ROOT / "server" / "data")
+
+    def note_server(self):
+        """Windows: notes the factorio.exe that the launch script this tool started has started."""
+        if self.own and self.proc is not None and os.name == "nt":
+            own_server.record_children(self.server_note(), self.proc.pid)
 
     def _poll(self):
         n = 0
@@ -1468,20 +1544,21 @@ class FactorioServer:
             except (OSError, ValueError):
                 pass
         if self.own:
-            try:
-                self.rc("/quit", 5)
-            except (OSError, ValueError):
-                pass
-            deadline = time.time() + 60
-            import belt_view_check
-            while time.time() < deadline and (belt_view_check.server_pids(self.save_copy) if os.name == "nt"
-                                              else self.proc.poll() is None):
-                time.sleep(1)
+            # Only a server this tool started (tools/own_server.py on Windows): nothing is sent to any other.
+            if os.name != "nt" or own_server.pids(self.server_note()):
+                try:
+                    self.rc("/quit", 5)
+                except (OSError, ValueError):
+                    pass
             if os.name == "nt":
-                for pid in belt_view_check.server_pids(self.save_copy):  # (only the one started on this run's save)
-                    belt_view_check.kill_tree(pid)
-            elif self.proc.poll() is None:
-                self.proc.kill()
+                own_server.wait_gone(self.server_note(), 60)
+                own_server.stop(self.server_note())
+            else:
+                deadline = time.time() + 60
+                while time.time() < deadline and self.proc.poll() is None:
+                    time.sleep(1)
+                if self.proc.poll() is None:
+                    self.proc.kill()
             if self.lock:
                 self.lock.release()
 
@@ -1525,6 +1602,8 @@ def parse_args(argv=None):
     ap.add_argument("--rcon-password", help="with --port: its RCON password (default server/data/rcon-password.txt)")
     ap.add_argument("--ports", type=lambda s: tuple(int(v) for v in s.split(",")), default=DEFAULT_PORTS,
                     help="own server's UDP,game,RCON ports (default 36500,36501,36502)")
+    ap.add_argument("--chart-gate", choices=("off", "on"), default="off", help="own server: off (default) sends all ground in view, explored or "
+                    "not, so that every run has the same work; on: as players have it. The result says which")
     ap.add_argument("--save", help="own server's save (copied into the run folder; default server/saves/Zenith Test.zip)")
     ap.add_argument("--factorio", help="the Factorio binary (default: run-server.ps1's search, or FACTORIO / "
                     "server/factorio on Linux)")
@@ -1557,7 +1636,12 @@ def parse_args(argv=None):
                     "have every player connect to it over TCP, as a Zenith on another PC does (<out>/relay.out is its log)")
     ap.add_argument("--relay-arg", action="append", default=[], metavar="ARG",
                     help="an argument for the relay (repeatable; write it with an equals sign, --relay-arg=--no-mux)")
+    ap.add_argument("--rejoin", action="store_true",
+                    help="remember chunk revisions (rs, rv, n), send sub.h for cached chunks, and run a final rejoin "
+                         "check where the newest player disconnects and reconnects with its remembered chunks")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and commands, run nothing")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args(argv)
     if a.port is not None and a.mock:
         ap.error("--port and --mock are two different servers: pick one")
@@ -1603,6 +1687,8 @@ def plan_text(a, server):
     if a.relay:
         lines.append("  relay:  server/relay.py on a free TCP port, every player over TCP" + (
             " (" + " ".join(a.relay_arg) + ")" if a.relay_arg else ""))
+    if a.rejoin:
+        lines.append("  rejoin: send sub.h from remembered chunk revisions and rejoin the newest player after the last step")
     lines.append(f"  out:    {a.out}")
     t = 0.0
     prev = 0
@@ -1631,6 +1717,7 @@ def run(a):
     players = []
     steps = []
     spots = None
+    rejoin_report = None
     try:
         if a.relay:
             relay = RelayProc(addr[1], out, a.relay_arg)
@@ -1650,7 +1737,7 @@ def run(a):
         for n in a.players:
             while len(players) < n:
                 p = Player(len(players), addr, a.profile_data, a.seed, binary=a.binary, check=a.check,
-                           report_ups=a.report_ups, report_hold=a.report_hold, relay=a.relay)
+                           report_ups=a.report_ups, report_hold=a.report_hold, relay=a.relay, send_have=a.rejoin)
                 players.append(p)
                 pump(0.05)
                 pump(a.join_timeout, until=lambda: p.welcomed is not None)
@@ -1702,6 +1789,37 @@ def run(a):
             print(f"  step {n}: {st['joined']} joined, UPS {ups}, hinfo p99 {st['latency'].get('hinfo', {}).get('p99')}, "
                   f"sub p99 {st['latency'].get('sub', {}).get('p99')} ms, {st['traffic']['per_player']['kb_in_s']} KB/s a player",
                   flush=True)
+        if a.rejoin and players:
+            old = players.pop()
+            saved_cache = dict(old.chunk_cache)
+            old.bye(time.perf_counter())
+            pump(0.5)
+            old.close()
+            rp = Player(old.i, addr, a.profile_data, a.seed, binary=a.binary, check=a.check,
+                        report_ups=a.report_ups, report_hold=a.report_hold, relay=a.relay,
+                        send_have=True, chunk_cache=saved_cache)
+            rp.home = old.home
+            players.append(rp)
+            pump(0.05)
+            pump(a.join_timeout, until=lambda: rp.welcomed is not None)
+            if relay is not None and rp.welcomed is not None:
+                rp.port = relay.link_port(rp.sid) or rp.port
+            if rp.welcomed is not None:
+                pump(max(a.warmup, 5.0), until=lambda: rp.ready is not None and bool(rp.subs) and not rp.sub_wait)
+            total_chunks = rp.stats.chunks_full + rp.stats.chunks_same
+            full_pct = round(100.0 * rp.stats.chunks_full / max(1, total_chunks), 1)
+            rejoin_report = {
+                "player": rp.i,
+                "welcomed": rp.welcomed is not None,
+                "cached_chunks": len(saved_cache),
+                "chunks_full": rp.stats.chunks_full,
+                "chunks_same": rp.stats.chunks_same,
+                "full_pct": full_pct,
+                "sub_p99_ms": (lat_stats(rp.stats.lat["sub"]) or {}).get("p99"),
+                "problems": rp.stats.problems[:5],
+            }
+            print(f"  rejoin player {rp.i}: {rp.stats.chunks_same} same, {rp.stats.chunks_full} full "
+                  f"({full_pct}% full reads; {len(saved_cache)} cached)", flush=True)
     finally:
         now = time.perf_counter()
         for p in players:
@@ -1715,19 +1833,25 @@ def run(a):
     summary = {"profile": a.profile_data["name"], "wire": "binary" if a.binary else "JSON", "seed": a.seed,
                "target": "mock" if a.mock else ("attached" if a.port else "own server"),
                "step_seconds": a.step_seconds, "warmup": a.warmup, "ups_floor": a.ups_floor, "p99_ms": a.p99_ms,
-               "relay": a.relay, "relay_args": a.relay_arg,
-               "bridge_limit": BRIDGE_LIMIT, "bfar": a.bfar, "report_ups": a.report_ups, "rcon": getattr(server, "rcon_said", []), "steps": steps,
+               "relay": a.relay, "relay_args": a.relay_arg, "rejoin": rejoin_report,
+               "bridge_limit": BRIDGE_LIMIT, "bfar": a.bfar, "report_ups": a.report_ups, "chart_gate": getattr(server, "chart_gate", "no bridge"), "rcon": getattr(server, "rcon_said", []), "steps": steps,
                "knee": find_knee(steps, a.ups_floor, a.p99_ms)}
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     (out / "summary.md").write_text(markdown(summary), encoding="utf-8")
-    print(f"knee: {summary['knee'] or 'none'}; results in {out}", flush=True)
+    print(f"knee: {summary['knee'] or 'none'}; chart_gate {summary['chart_gate']}; results in {out}", flush=True)
     return summary
 
 
 def main(argv=None):
-    run(parse_args(argv))
+    import test_telemetry
+    a = parse_args(argv)
+    if not a.dry_run:
+        test_telemetry.refuse_if_locked()
+        test_telemetry.perf_turn("Multiplayer bridge load", "bridge_load", now=a.now, turn_wait=a.turn_wait)
+    run(a)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import test_telemetry
+    raise SystemExit(test_telemetry.run_main(main))

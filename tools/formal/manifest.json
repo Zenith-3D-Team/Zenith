@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "sync_commit": "3d4fa93157e799141f4b48f2e01e556cc5957416",
+  "sync_commit": "9effcb225f59def9c5c2dd7d9b7781912fcc89b8",
   "verifiers": {
     "belt_v2": {
       "priority": 1,

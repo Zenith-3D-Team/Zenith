@@ -143,6 +143,7 @@ func _scan_once(p: MachinePlumes, w: MockWorld, scan_new: bool) -> float:
 
 
 func _initialize() -> void:
+	MachinePlumes.SmokeStore.enabled = false  # (the client's own table: --smoke-data=old; the prototypes' smoke is smoke_source_test.gd's)
 	MachinePlumes.enabled = true
 	var w := _world()
 	print("scene: %d entities" % w.entities.size())

@@ -20,7 +20,7 @@
 -- (as belt_sim.lua's line_cache and every module's counts). After a load (or on a peer that joins)
 -- the tables are empty: the square is searched again on the next tick and every hand is sent a
 -- position (sync), from which the client goes on. The debug trace (/f3d-ih trace) is the one thing
--- in storage (storage.f3d.ih_trace: an admin's command, so the same on every peer).
+-- kept here, not in storage: a peer that joined since has none, and what it fills with is this peer's own.
 
 local registry = require("scripts.registry")
 local spoilage = require("scripts.spoilage")
@@ -34,6 +34,7 @@ local tracker = require("scripts.tracker")
 local belt_sim = require("scripts.belt_sim")
 local bs_options = require("scripts.belt_sim_options")
 local budget = require("scripts.budget")
+local teams = require("scripts.map_teams")
 local ok_cd, cd_mod = pcall(require, "scripts.change_detect")
 local change_detect = ok_cd and type(cd_mod) == "table" and cd_mod or nil
 
@@ -64,6 +65,7 @@ local EVENT_WIDTH = 9
 -- event), as belt_sim.lua's chunks; the square itself is looked over every SQUARE_TICKS.
 local CHUNK_REFRESH = 600
 local SQUARE_TICKS = 30
+local TEAM_TICKS = 120 -- with another team about, also this often for a focus that stands still: what is in sight changes
 -- Checks of a hand without power, out of fuel, frozen or disabled (each sends its position).
 local SLOW_TICKS = 6
 -- Checks of a full hand held at the pickup (its destination full), until it leaves.
@@ -105,19 +107,29 @@ local STATUS_CODES = {
 -- A hand that doesn't move as its speeds say: drawn from its positions.
 local SLOW = { [CODE_LOW] = true, [CODE_NO_POWER] = true, [CODE_FROZEN] = true, [CODE_DISABLED] = true }
 
--- Run-time switches (/f3d-ih <name> <value>): module-local (they only change what is sent).
+-- Run-time switches (/f3d-ih <name> <value>). What was set is kept in storage.f3d_ih and read again on load: `every`,
+-- `events` and `samples` decide which jobs are due (rate.due writes storage), so a peer that joins needs them.
 -- events: on | off | auto (auto: for a client whose hello says `ie`); samples: on | off | auto
 -- (auto: unless events are sent); chase: ticks between checks of a hand at a belt; idle: the most
 -- ticks between checks of a hand waiting at a chest or machine; budget: checks a tick at most;
 -- resync: ticks between a hand's positions; every: ticks between `ie` messages; repeat: how many
 -- messages each event goes in (lost datagrams).
 local O = { events = "auto", samples = "auto", chase = 2, idle = 30, budget = 48, resync = 300, every = 2, ["repeat"] = 3,
-  place_new = "on", sleep_space = "on" }
+  place_new = "on", sleep_space = "on", early_pick = "off" }
 local DEFAULTS = {}
 for k, v in pairs(O) do
   DEFAULTS[k] = v
 end
 M.options = O
+
+-- (on_load: only reads storage.)
+function M.on_load()
+  for k, v in pairs(storage.f3d_ih or {}) do
+    if DEFAULTS[k] ~= nil then
+      O[k] = v
+    end
+  end
+end
 
 -- What has been read and sent since loading: /f3d-ih says, and tests read them.
 M.counts = { checks = 0, ticks = 0, events = 0, sends = 0, bytes = 0, searches = 0, syncs = 0, probes = 0, carried = 0,
@@ -175,6 +187,9 @@ end
 -- and the belt line handles (`belt_lines`) stay shared: they are per surface and chunk or per belt.
 -- Module-local only (nothing here decides anything in storage), so a peer without it is no different.
 local per_client = setmetatable({}, { __mode = "k" })
+-- (/f3d-ih trace) Each client's running trace, by its state table. Never in storage: what fills it (this peer's hands
+-- and events, the ticks since the command) isn't the same on a peer that joined since.
+local traces = setmetatable({}, { __mode = "k" })
 local loaded_for        -- the state table whose hands are in the locals now
 
 local function save_state()
@@ -625,6 +640,13 @@ local function finish_look(now_inside, new_order, visited, now)
   inside, order = now_inside, new_order
 end
 
+-- (New ground: its inserters are looked for at once, also with the camera still.)
+world.sight_listeners[#world.sight_listeners + 1] = function(_, explored)
+  if explored then
+    square = nil
+  end
+end
+
 local function look_due(surface, fx, fy, r, now)
   if not square or square.si ~= surface.index or square.r ~= r or next(dirty) then
     return true
@@ -632,7 +654,7 @@ local function look_due(surface, fx, fy, r, now)
   local dx, dy = math.abs(square.fx - fx), math.abs(square.fy - fy)
   if perf.on("gc_lean") then
     if dx < 0.5 and dy < 0.5 then
-      if now - square.tick < CHUNK_REFRESH then
+      if now - square.tick < (teams.on() and TEAM_TICKS or CHUNK_REFRESH) then
         M.counts.look_skips = M.counts.look_skips + 1
         return false
       end
@@ -659,7 +681,7 @@ local function look_over(surface, f, r, now)
       return
     end
     square = { fx = fx, fy = fy, r = r, si = surface.index, tick = now }
-    local seen = map.view_filter()
+    local seen, hidden = map.view_filter(), teams.filter(true)
     local now_inside, new_order = {}, {}
     local s0 = M.counts.searches
     local entries = 0
@@ -668,7 +690,8 @@ local function look_over(surface, f, r, now)
         for _, entry in ipairs(chunk_list(surface, cx, cy, now)) do
           entries = entries + 1
           local x, y = entry[3], entry[4]
-          if math.abs(x - fx) <= r and math.abs(y - fy) <= r and (not seen or seen(x, y)) and obs_cache.valid(entry[1]) then
+          if math.abs(x - fx) <= r and math.abs(y - fy) <= r and (not seen or seen(x, y)) and obs_cache.valid(entry[1])
+              and not (hidden and hidden(entry[1])) then
             local u = entry[2]
             now_inside[u] = true
             new_order[#new_order + 1] = u
@@ -709,7 +732,7 @@ local function look_over(surface, f, r, now)
   end
 
   local job = look_job
-  local seen = map.view_filter()
+  local seen, hidden = map.view_filter(), teams.filter(true)
   local left = budget.left()
   local pace = perf.on("call_pace")
   local rl = rate.level()
@@ -747,7 +770,8 @@ local function look_over(surface, f, r, now)
       end
       job.ei = job.ei + 1
       local x, y = entry[3], entry[4]
-      if math.abs(x - job.fx) <= job.r and math.abs(y - job.fy) <= job.r and (not seen or seen(x, y)) and obs_cache.valid(entry[1]) then
+      if math.abs(x - job.fx) <= job.r and math.abs(y - job.fy) <= job.r and (not seen or seen(x, y)) and obs_cache.valid(entry[1])
+          and not (hidden and hidden(entry[1])) then
         if not job.seen_u[u] then
           job.seen_u[u] = true
           job.now_inside[u] = true
@@ -793,7 +817,7 @@ end
 local function emit(st, kind, now, a, b, c, hx, hy, belt, spoil_tick)
   events[#events + 1] = { now, { kind, st.u, now, a, b, c, hx or 0, hy or 0, belt or 0 }, spoil_tick }
   M.counts.events = M.counts.events + 1
-  local tr = storage.f3d.ih_trace
+  local tr = traces[storage.f3d]
   if tr then
     tr.ev = tr.ev or {}
     tr.ev[#tr.ev + 1] = { kind, st.u, now, a, b, c, hx or 0, hy or 0, belt or 0 }
@@ -1078,7 +1102,10 @@ local function set_off(st, now, hx, hy)
     ticks = to_drop and st.t_pd or st.t_dp
   end
   st.mode = to_drop and "to_drop" or "to_pick"
-  st.pred = now + ticks
+  -- (early_pick) A hand going to a belt with items on it takes one the tick before its speeds say it has arrived: looked
+  -- at then, so the pick is told on its own tick; with nothing taken yet, looked at again the tick after (check_idle_leg).
+  st.early = O.early_pick == "on" and not to_drop and st.pu ~= 0 and ticks >= 2 or nil
+  st.pred = now + (st.early and ticks - 1 or ticks)
   st.legs = st.legs + 1
   st.probe = nil
   st.fx, st.fy, st.held = hx, hy, nil
@@ -1165,6 +1192,12 @@ local function check_idle_leg(st, now, e, cnt, item, code, was_code, hx, hy, px,
       schedule(st, st.pred)
       return
     end
+    if st.early then
+      st.early = nil
+      st.pred = now + 1
+      schedule(st, st.pred)
+      return
+    end
     -- Nothing happened by the tick it should have arrived. Where is it? At the end it is bound for:
     -- it waits there (a belt: items or room come any tick; a chest or machine: less and less
     -- often). Still at the end it set off from (a full hand held at the pickup, its destination
@@ -1216,6 +1249,18 @@ local function check_idle_leg(st, now, e, cnt, item, code, was_code, hx, hy, px,
   set_off(st, now, px, py)
 end
 
+-- Each hand's LuaItemStack, kept while it is valid (it reads the hand's slot as it is now): asked for anew it
+-- is one more object for the collector, per hand and tick. Weak: it goes with the hand's row.
+local hand_stacks = setmetatable({}, { __mode = "k" })
+local function held_of(st, e)
+  local stack = hand_stacks[st]
+  if not (stack and stack.valid) then
+    stack = e.held_stack
+    hand_stacks[st] = stack
+  end
+  return stack
+end
+
 local function check(st, now)
   local e = st.e
   if not obs_cache.valid(e) then
@@ -1225,7 +1270,7 @@ local function check(st, now)
     return
   end
   M.counts.checks = M.counts.checks + 1
-  local stack = e.held_stack
+  local stack = held_of(st, e)
   local cnt = stack.valid_for_read and stack.count or 0
   local item = st.item
   if cnt > 0 and (st.cnt <= 0 or cnt ~= st.cnt) then
@@ -1305,6 +1350,7 @@ local function check(st, now)
     set_off(st, now, px, py)
     if cnt > 0 and st.cap > 1 then
       st.mode = "collect"
+      st.early = nil
       st.pred = nil
       st.collect_from = now
       st.hx, st.hy = px, py
@@ -1317,6 +1363,7 @@ local function check(st, now)
       -- A hand that takes several (bulk, stack): more may come before it leaves, so it is checked
       -- every O.chase ticks until half a leg has passed with no more, then as one set off.
       st.mode = "collect"
+      st.early = nil
       st.pred = nil
       st.collect_from = now
       st.hx, st.hy = px, py
@@ -1351,7 +1398,7 @@ local function collect()
     local st = S[u]
     if st and obs_cache.valid(st.e) then
       local p = st.e.held_stack_position
-      local stack = st.e.held_stack
+      local stack = held_of(st, st.e)
       flat[n + 1] = u
       flat[n + 2] = world.fixed(p.x)
       flat[n + 3] = world.fixed(p.y)
@@ -1464,7 +1511,7 @@ function M.put_by_hand(belt, x, y)
   local window = O.every * O["repeat"]
   local n = #events
   local ok_send, bytes = pcall(send_events, now, window)
-  local tr = s and s.ih_trace
+  local tr = s and traces[s]
   if tr and ok_send and bytes and bytes > 0 then
     tr.ie_sends = (tr.ie_sends or 0) + 1
     tr.ie_events = (tr.ie_events or 0) + n
@@ -1541,7 +1588,7 @@ local function trace_tick(tr)
     found_list = map.view_only(world.surface().find_entities_filtered({
       area = { { f.x - r, f.y - r }, { f.x + r, f.y + r } },
       type = "inserter",
-    }))
+    }), true)
     tr.found, tr.found_tick = found_list, game.tick
   end
   local lines = tr.buf or {}
@@ -1582,7 +1629,7 @@ local function trace_tick(tr)
     lines[#lines + 1] = helpers.table_to_json({ ["end"] = game.tick, ticks = tr.ticks, ih_sends = tr.sends,
       ih_hands = tr.hands, ih_bytes = tr.bytes, ie_sends = tr.ie_sends, ie_events = tr.ie_events, ie_bytes = tr.ie_bytes,
       checks = tr.checks })
-    storage.f3d.ih_trace = nil
+    traces[storage.f3d] = nil
   end
   if ending or tr.ticks % TRACE_FLUSH == 0 then
     helpers.write_file(M.TRACE_FILE, table.concat(lines, "\n") .. "\n", true)
@@ -1606,7 +1653,8 @@ local function status_text()
   table.sort(parts)
   local c = M.counts
   local opts = {}
-  for _, k in ipairs({ "events", "samples", "chase", "idle", "budget", "resync", "every", "repeat", "place_new" }) do
+  for _, k in ipairs({ "events", "samples", "chase", "idle", "budget", "resync", "every", "repeat", "place_new",
+      "sleep_space", "early_pick" }) do
     opts[#opts + 1] = k .. " " .. tostring(O[k]) .. (O[k] == DEFAULTS[k] and "" or " (set)")
   end
   return string.format("[Zenith] inserters: %d in the square (%s); sending %s%s; %.2f checks a tick, %d events, %d syncs, %d probes, %d searches; %s",
@@ -1626,7 +1674,7 @@ function M.command(param)
     local ticks = math.max(1, math.min(TRACE_MAX, math.floor(tonumber(words[2]) or 1200)))
     local r = math.max(1, math.min(64, tonumber(words[3]) or TRACE_RADIUS))
     -- (The command's own tick has had its step: the trace covers the next `ticks`.)
-    s.ih_trace = { until_tick = game.tick + ticks, r = r, seen = {}, ticks = 0, sends = 0, hands = 0, bytes = 0,
+    traces[s] = { until_tick = game.tick + ticks, r = r, seen = {}, ticks = 0, sends = 0, hands = 0, bytes = 0,
       ie_sends = 0, ie_events = 0, ie_bytes = 0, checks = 0 }
     if helpers.write_file then
       helpers.write_file(M.TRACE_FILE, "", false)  -- a fresh file
@@ -1634,10 +1682,10 @@ function M.command(param)
     return { string.format("[Zenith] tracing inserter hands within %d tiles of the focus for %d ticks from %d into script-output/%s",
       r, ticks, game.tick, M.TRACE_FILE) }
   elseif words[1] == "off" then
-    if s.ih_trace and s.ih_trace.buf and helpers.write_file then
-      helpers.write_file(M.TRACE_FILE, table.concat(s.ih_trace.buf, "\n") .. "\n", true)
+    if traces[s] and traces[s].buf and helpers.write_file then
+      helpers.write_file(M.TRACE_FILE, table.concat(traces[s].buf, "\n") .. "\n", true)
     end
-    s.ih_trace = nil
+    traces[s] = nil
     return { "[Zenith] inserter hand trace off" }
   elseif words[1] == "reset" then
     reset_all()
@@ -1659,10 +1707,16 @@ function M.command(param)
     else
       return { "[Zenith] /f3d-ih " .. k .. " takes on, off, auto or default" }
     end
+    storage.f3d_ih = storage.f3d_ih or {}
+    if O[k] == DEFAULTS[k] then
+      storage.f3d_ih[k] = nil
+    else
+      storage.f3d_ih[k] = O[k]
+    end
     reset_all()
     return { "[Zenith] /f3d-ih " .. k .. " " .. tostring(O[k]) }
   end
-  local tr = s.ih_trace
+  local tr = traces[s]
   return { tr and string.format("[Zenith] inserter hand trace running until tick %d (radius %d)", tr.until_tick, tr.r)
     or "[Zenith] inserter hand trace off: /f3d-ih trace [ticks] [radius] starts one", status_text() }
 end
@@ -1686,7 +1740,8 @@ end
 function M.tick()
   use_client()
   local s = storage.f3d
-  local tr = s.ih_trace
+  s.ih_trace = nil  -- (a save from before it was kept here)
+  local tr = traces[s]
   if tr then
     trace_tick(tr)
   end
@@ -1772,7 +1827,7 @@ function M.tick()
       end
     end
   end
-  if tr and s.ih_trace then
+  if tr and traces[s] then
     tr.checks = (tr.checks or 0) + checks
   end
   local interval = settings.global["f3d-detail-interval"].value
@@ -1788,7 +1843,7 @@ function M.tick()
     local window = O.every * O["repeat"]
     local n = #events
     local bytes = send_events(now, window)
-    if tr and s.ih_trace and bytes > 0 then
+    if tr and traces[s] and bytes > 0 then
       tr.ie_sends = (tr.ie_sends or 0) + 1
       tr.ie_events = (tr.ie_events or 0) + n
       tr.ie_bytes = (tr.ie_bytes or 0) + bytes
@@ -1803,7 +1858,7 @@ function M.tick()
     local period = rate.period("ih", interval)
     local bytes = transport.binary(3) and send_hands_bin(flat, period)
       or transport.send_groups("ih", flat, 4, HANDS_PER_MESSAGE, ',"p":' .. period)
-    if tr and s.ih_trace then
+    if tr and traces[s] then
       tr.sends = tr.sends + 1
       tr.hands = tr.hands + #flat / 4
       tr.bytes = tr.bytes + (bytes or 0)

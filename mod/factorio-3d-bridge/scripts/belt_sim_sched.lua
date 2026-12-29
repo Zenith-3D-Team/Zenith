@@ -31,6 +31,8 @@ local registry = require("scripts.registry")
 local transport = require("scripts.transport")
 local options = require("scripts.belt_sim_options")
 local profile = require("scripts.profile")
+local world = require("scripts.world")
+local requeue = require("scripts.belt_sim_requeue")
 
 local function register_option(name, default)
   if options.OPTIONS[name] == nil then
@@ -1100,7 +1102,9 @@ local function line_front_raw(line, f)
 end
 
 local DRILL_FULL_STACK_PROTO = {}
+-- (Read once a tick, as belt_sim_hand.lua's.)
 local FORCE_DRILL_STACK_BONUS = {}
+local force_bonus_t = -1
 
 function W.drill_non_stacking(ent, e)
   if (e and e.st or 1) > 1 then
@@ -1121,6 +1125,12 @@ function W.drill_non_stacking(ent, e)
   end
   if has_df and not df then
     return true
+  end
+  if force_bonus_t ~= game.tick then
+    force_bonus_t = game.tick
+    for k in pairs(FORCE_DRILL_STACK_BONUS) do
+      FORCE_DRILL_STACK_BONUS[k] = nil
+    end
   end
   local f = ent and ent.force
   local fidx = f and f.index or nil
@@ -4402,7 +4412,6 @@ local function check_ldr(b, e, p, now, period)
   -- Handed back to the watch: armed again (from the record: a flip, a new neighbour).
   if e.pol then
     W.untrack_blocked(b, e)
-    e.pol = nil
     if b.world then
       local pick
       for _, ck in ipairs(W.sorted_keys(e.clients)) do
@@ -4425,6 +4434,7 @@ local function check_ldr(b, e, p, now, period)
     else
       M.arm_loader(b, e.u, rec)
     end
+    e.pol = nil  -- (after: arm_loader arms one that is there already only when it was handed back)
     return 1
   end
   if e.k == M.KIND_FILL then
@@ -4643,6 +4653,16 @@ local function shed_resume(b, now)
   return units
 end
 
+-- (requeue.look) A source past due though not carried over to the next tick is in no queue: checked next tick.
+local function look_lost(ctx, sid, now)
+  local e = ctx.src[sid]
+  if e and not e.pk and e.due and e.due <= now and e.car ~= now then
+    due_at(ctx, e, now + 1)
+    return true
+  end
+  return false
+end
+
 local function run_due_queue(ctx, p, now, period)
   local cap = options.sched_cap(O.sched_cap)
   local carry = ctx.srqc
@@ -4661,10 +4681,17 @@ local function run_due_queue(ctx, p, now, period)
     if done >= cap then
       new_carry[#new_carry + 1] = sid
       new_carry[#new_carry + 1] = t
+      e.car = now
       return
     end
     done = done + 1
-    units = units + (is_mach(e) and check_mach or is_ldr(e) and check_ldr or check)(ctx, e, p, now, period)
+    local ok, r = requeue.run(ctx, "source", sid, is_mach(e) and check_mach or is_ldr(e) and check_ldr or check, ctx, e, p, now, period)
+    if ok then
+      units = units + r
+    else
+      due_at(ctx, e, now + r)
+      requeue.say()
+    end
   end
   for x = 1, #carry, 2 do
     run(carry[x], carry[x + 1])
@@ -4680,6 +4707,7 @@ local function run_due_queue(ctx, p, now, period)
   end
   ctx.srq_t = now + 1
   ctx.srqc = new_carry
+  requeue.look(ctx, "src_li", ctx.srcl, look_lost, now)
   local c = BS.counts
   if max_age >= 0 then
     note_sched_max("age_sched_max", max_age)
@@ -5193,14 +5221,14 @@ function M.tick_world(surface, period)
     W.wake_all_blocked(w, now)
   end
   units = units + run_due_queue(w, nil, now, period)
-  -- Compact w.srcl when sparse.
+  -- Compact w.srcl when sparse (not while shed_resume's cursor stands in it: sources would be passed over).
   local live = 0
   for _, sid in ipairs(w.srcl) do
     if w.src[sid] then
       live = live + 1
     end
   end
-  if #w.srcl > 2 * live + 64 then
+  if not w.shed_r and #w.srcl > 2 * live + 64 then
     local fresh = {}
     for _, sid in ipairs(w.srcl) do
       if w.src[sid] then
@@ -5231,22 +5259,13 @@ function M.collect(b, p, period)
     local list = w.srcl
     local again = snd and not b.src_snd
     b.src_snd = snd or nil
-    local with_lm = {}
-    if send and p.lm then
-      local lm = p.lm
-      for x = 1, #lm, 12 do
-        local key = tonumber(lm[x])
-        local u = key and floor((key - 1) / LANE_KEYS)
-        if u and w.srcb[u] then
-          with_lm[u] = true
-        end
-      end
-    end
+    -- (The belts whose meta goes, as the round keeps them in storage: the payload is empty on a peer that joined since.)
+    local with_lm = send and b.round and b.round.lm or nil
     for _, sid in ipairs(list) do
       local e = w.src[sid]
       local sub = e and e.clients and e.clients[ck]
       if sub then
-        if again or sub.ss_due or (e.drop and with_lm[e.drop]) then
+        if again or sub.ss_due or (with_lm and e.drop and with_lm[e.drop] and w.srcb[e.drop]) then
           sub.ss_due = nil
           if send then
             send_ss(b, e, p)
@@ -5310,21 +5329,11 @@ function M.collect(b, p, period)
     b.srcbt = 1
   end
   -- Lanes whose meta goes: their belts' sources' ss.
-  local with_lm = {}
-  if send and p.lm then
-    local lm = p.lm
-    for x = 1, #lm, 12 do
-      local key = tonumber(lm[x])
-      local u = key and floor((key - 1) / LANE_KEYS)
-      if u and b.srcb[u] then
-        with_lm[u] = true
-      end
-    end
-  end
+  local with_lm = send and b.round and b.round.lm or nil
   for _, sid in ipairs(list) do
     local e = b.src[sid]
     if e then
-      if again or e.ss_due or (e.drop and with_lm[e.drop]) then
+      if again or e.ss_due or (with_lm and e.drop and with_lm[e.drop] and b.srcb[e.drop]) then
         e.ss_due = nil
         send_ss(b, e, send and p or nil)
       end

@@ -7,11 +7,13 @@
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/color.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/plane.hpp>
@@ -44,6 +46,10 @@ class LightCullNative : public RefCounted {
 	PackedColorArray light_col_;
 	PackedFloat32Array light_energy_;
 	PackedFloat32Array light_range_;
+
+	// Machines' lamps waiting for cull_and_pack_signals, and their places in its palette
+	std::vector<Vector3> machine_pos_;
+	std::vector<int32_t> machine_color_;
 
 	// Lamp lightmap splat outputs
 	PackedVector2Array lamp_splat_pos_;
@@ -82,6 +88,11 @@ public:
 			const Vector2 &p_origin, double p_step, int p_map_size, double p_lightmap_gain);
 
 	// SignalLights
+	// Machines' status lamps for the next cull_and_pack_signals, which takes them with its own lights and forgets
+	// them; how many there are so far. A machine's state (unit -> `mst` value) picks its colour, a place in the
+	// palette or -1 for none, out of the `p_codes` its row starts in p_table. A machine not in p_states has no lamp.
+	int add_machine_lamps(const PackedInt64Array &p_units, const PackedVector3Array &p_spots, const PackedInt32Array &p_rows,
+			const PackedInt32Array &p_table, int p_codes, const Dictionary &p_states);
 	int cull_and_pack_signals(const PackedVector3Array &p_pos, const PackedInt32Array &p_state,
 			const PackedColorArray &p_state_colors_lin, const PackedColorArray &p_state_colors_srgb,
 			const PackedFloat64Array &p_params, const PackedFloat32Array &p_frustum);
@@ -97,6 +108,17 @@ public:
 			const PackedInt32Array &p_sheet_frames, const PackedFloat32Array &p_sheet_fps,
 			const PackedInt32Array &p_sheet_mm_caps, const PackedFloat64Array &p_params,
 			const PackedFloat32Array &p_frustum);
+
+	// LookLuts: Factorio's colour tables (light_look_lut.cpp)
+	Vector3 look_lut_ratio(const PackedByteArray &p_day, const PackedByteArray &p_table, const PackedFloat64Array &p_film) const;
+	PackedByteArray look_lut_build(const PackedByteArray &p_day, const PackedByteArray &p_a, const PackedByteArray &p_b,
+			double p_t, const Vector3 &p_gain, double p_saturation, double p_contrast, int p_size, const PackedFloat64Array &p_film) const;
+	Vector3 look_lut_gain(const Vector3 &p_ratio) const;
+	PackedFloat32Array pack_lamp_ground(const PackedVector2Array &p_pos, const PackedColorArray &p_colors,
+			const PackedByteArray &p_flags, double p_intensity, double p_dim_intensity, double p_radius,
+			const PackedVector2Array &p_extra_pos, const PackedColorArray &p_extra_col, const PackedFloat32Array &p_extra_energy,
+			const PackedFloat32Array &p_extra_rng, const Vector3 &p_left, double p_noon, const Vector2 &p_origin, double p_step,
+			int p_map_size) const;
 
 	// SunShadows math
 	Vector2 shadow_ground_depths(const PackedVector3Array &p_origins, const PackedVector3Array &p_rays,

@@ -13,9 +13,11 @@ const LodData := preload("res://scripts/world/lod_data.gd")
 const LodCache := preload("res://scripts/world/lod_cache.gd")
 const LodMesher := preload("res://scripts/world/lod_mesher.gd")
 const TerrainTextures := preload("res://scripts/world/terrain_textures.gd")
+const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
+const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 
@@ -32,8 +34,24 @@ static var _dh_nat: Object = null
 static func _nat() -> Object:
 	NativeLibrary.ensure()
 	if _dh_nat == null and ClassDB.class_exists(&"DistantHorizonNative"):
-		_dh_nat = ClassDB.instantiate(&"DistantHorizonNative")
+		_use_native(ClassDB.instantiate(&"DistantHorizonNative"))
 	return _dh_nat
+
+
+## The library's object, asked once whether its coarser rings know of the chunks round a section (far_shore.h).
+static func _use_native(nat: Object) -> void:
+	_dh_nat = nat
+	_old_library = NativeLibrary.is_old(nat, &"gather_section_src", "far land and water are drawn as with --shore-line=old", 6)
+
+
+static var _old_library := false
+
+
+## Whether the coarser rings keep narrow land and rivers.
+static func _keeps_shores() -> bool:
+	if _dh_nat == null:
+		_nat()
+	return TerrainMesher.shore_fill and not _old_library
 
 const CHUNK := 32
 const MASK_SIZE := 128
@@ -74,24 +92,39 @@ const MASK_UPDATE_INTERVAL := 0.08
 const MASK_FADE_SECONDS := 0.30
 static var seam_fade := Switches.on("--dh-seam-fade")
 static var handoff_guard := Switches.on("--dh-handoff")
+static var settle := Switches.on("--dh-settle")
 ## --dh-cache-slice=off: old single-frame flush_dirty_async and lodr invalidation.
 static var cache_slice := Switches.on("--dh-cache-slice")
+## --dh-spike-slice=off: legacy DH palette prints, mesh.get_aabb fallback, unsliced sync/map-runs/installs.
+var spike_slice := Switches.on("--dh-spike-slice")
+## --dh-buildings=off: the nearest ring's buildings merged into slabs a field wide and lines of belts,
+## pipes, rails and walls a whole cell wide, as before (lod_mesher.gd apart).
+var buildings_apart := Switches.on("--dh-buildings")
+const SYNC_SLICE_USEC := 1200
+const MAP_FLAG_SLICE_USEC := 800
 const MASK_GRACE_FRAMES := 2
 const HANDOFF_URGENT_TTL_MSEC := 5000
 const TAKEOVER_READY_KEEP_FRAMES := 120
 const PALETTE_POLL_INTERVAL := 3.0
+const FIRST_CHART_RETRY_MSEC := 2500
 const MAP_REFRESH_INTERVAL := 15.0
 const MAP_IDLE_REFRESH_INTERVAL := 60.0
 const MAP_IDLE_REFRESH_NARROW_INTERVAL := 180.0
 const REVS_REFRESH_INTERVAL := 20.0
+const REVS_ASK_MAX := 512  # regions named in one question
+const OFF_CHART_ASK_MAX := 256  # chunks asked for by name from one question to the next (_off_chart), the rest later
 const IN_FLIGHT_RX_MSEC := 2000
 const IN_FLIGHT_RX_NARROW_MSEC := 5000
+## While chunks that have a picture are being made finer, whether others have none yet is looked at this often (msec).
+const MISSING_FIRST_MSEC := 500
 const SCHEDULE_BUDGET_USEC := 1500
 ## The palette refresh (not --dh-palette=old): main-thread time a frame for checking sections against
 ## the colours that changed, and how long the sorted list of sections to build is reused before the
 ## next scan and sort (sooner when it runs out or chunks wait to be handed over).
 const PALETTE_RECHECK_USEC := 1000
 const SCHED_RESORT_MSEC := 250
+## How long a section with a picture waits for the rest of the finer chunks asked for with the first that came (--dh-settle).
+const SETTLE_MSEC := 400
 const SUB_SCAN_BUDGET_USEC := 4000
 ## (--dh-sub-scan) The want scan's budget, checked every block row (the old one between sections only).
 const SUB_SCAN_ROW_BUDGET_USEC := 1500
@@ -140,6 +173,8 @@ var _sched_urgent_n := 0
 var _mem_chunks := {}  # Vector2i -> LodChunk (or duck-typed chunk)
 var _populated_sections := {}  # Vector3i(level, sx, sy) -> true
 var _baked_sig := {}  # Vector2i -> Vector3i(rev, ent_count, tile_hash)
+var _baked_shores := {}  # Vector2i -> its own tiles' hash, for those with a shore baked with all their neighbours there
+var bakes_asked := 0  # bakes whose tiles, neighbours or entities were new (for tests and probes)
 
 var _sections := {}  # Vector3i -> SectionState
 var _retiring := []  # Array of {node: MeshInstance3D, rect: Rect2i, level, chunk_mask, key: Vector3i, blk?: Vector3i}
@@ -156,12 +191,20 @@ var _layout_quality := ""
 var _layout_dropoff := ""
 var _layout_detail_lod := true
 var _next_serial := 1
+var _sync_pending_upd: Array = []
+var _sync_pending_add: Array = []
+var _sync_pending_rem: Array = []
+var _sync_upd_at := 0
+var _sync_add_at := 0
+var _sync_rem_at := 0
+var _map_flag_queue: Array = []
+var _map_flag_at := 0
 
 var _mesh_jobs := []  # Array of [task_id, LodMesher]
 var _ready_meshes := []  # Array of LodMesher deferred by FrameBudget
 var _bake_jobs := []  # Array of [task_id, BakeJob]
 var _bake_queue: Array[Vector2i] = []
-var _bake_queued := {}  # Vector2i -> Array [cx, cy, rev, tile_ids, ent_values, protos, gen]
+var _bake_queued := {}  # Vector2i -> Array [cx, cy, rev, tile_ids, ent_values, protos, gen, around, kept_tiles]
 var _bake_frame := -1
 var _bake_frame_usec := 0
 var _surface_gen := 0
@@ -225,11 +268,16 @@ var _last_want_msec := 0
 var _last_lod_rx_msec := 0
 var _map_q := -1
 var _map_parts_seen := 0
+var _map_parts_received := {}
+var _last_map_activity := -FIRST_CHART_RETRY_MSEC
 var _map_parts_total := 0
 var _map_pending := {}  # Vector2i -> true
 var _charted := {}  # Vector2i -> true
 var _charted_sections := {}  # Vector3i(level, sx, sy) -> true
 var _charted_known := false
+## The exploration mask also needs the chart with distant terrain drawing switched off.
+var exploration_map := false
+var _map_only_wait := 0.0
 ## Not --dh-map=old: the charted map kept as its rows' runs (`lodm`'s own shape), not one entry a
 ## chunk: cy -> PackedInt32Array [x0, x1, ...] half-open, sorted; chunks charted by `lod` since the
 ## last map one by one; whether each section holds a charted chunk, worked out when first asked.
@@ -247,11 +295,29 @@ var _charted_extra := {}
 var _charted_sec_cache := {}
 var _cached_region_revs := {}  # Vector2i -> int
 var _known_region_revs := {}  # Vector2i -> int
+## Held chunks of a region that changed which our copy of the chart lacks (charted since it came, 180 s ago at most):
+## the scan asks only for what is on it, so these are asked for by name (_ask_off_chart). Vector2i -> true.
+var _off_chart := {}
+var _off_chart_left := OFF_CHART_ASK_MAX
+## Regions of chunks baked from the near view that no count came for yet (first walked into since the last chart):
+## the next question names them too, and their first count is a change like any other. Vector2i -> true.
+var _uncounted_regions := {}
+## Regions of chunks from the server that have no count: nothing it counts changed there yet. The questions name them
+## with 0; once named (true), a first count is a change too. Vector2i -> bool.
+var _countless_regions := {}
+var _countless_cursor := 0
+## Regions a first count came for, read again a row of chunks at a time, nearest first, within the chunks a round that
+## _off_chart has (_take_first_counts): many may get one at once, on a save explored without the mod. Vector2i -> the
+## next row.
+var _first_counts := {}
 var _missing_chunks := {}  # Vector2i -> true
 var _stale_chunks := {}  # Vector2i -> true
 var _in_flight := {}  # Vector2i -> int msec
 var _requested_chunks := {}  # Vector2i -> int msec
 var _prefer_far_batch := false
+## What is asked for has a picture already: chunks without one may go first (_ask_missing_first).
+var _refining := false
+var _missing_looked_msec := 0
 
 
 class SectionState:
@@ -269,8 +335,11 @@ class SectionState:
 	var needs_missing_scan := true
 	var built_empty := false
 	var building := false
+	var building_serial: int = -1
+	var built_serial: int = -1  # the newest job built into it (a mesh, or nothing to draw): an older one is never drawn after it
 	var serial := 0
 	var next_sub_msec := 0
+	var settle_until := 0  # msec: until then it waits for finer chunks that are on their way (0: built at once)
 	var node: MeshInstance3D = null
 	var tri_count := 0
 	var built_chunk_mask := 0
@@ -326,6 +395,10 @@ class BakeJob:
 	var ent_dirs := PackedInt32Array()
 	var protos: Object = null
 	var target_res := 4
+	## The 3 x 3 chunks' tiles (the chunk at 4), so that narrow strips and rivers stay (far_shore.h); empty: as before.
+	var around: Array = []
+	## Instead: the cells as they were made with all neighbours there, for a chunk whose own tiles are the same.
+	var kept_tiles := PackedInt32Array()
 	var result: Object = null
 
 	func run() -> void:
@@ -333,6 +406,10 @@ class BakeJob:
 			result = LodData.LodChunk.bake_from_world_chunk_packed(cx, cy, rev, tile_ids, ent_pids, ent_pos, ent_dirs, protos, target_res)
 		else:
 			result = LodData.LodChunk.bake_from_world_chunk(cx, cy, rev, tile_ids, entities, protos, target_res)
+		if result != null and not kept_tiles.is_empty() and kept_tiles.size() == (result as LodData.LodChunk).tiles.size():
+			(result as LodData.LodChunk).tiles = kept_tiles
+		elif result != null and around.size() == 9:
+			(result as LodData.LodChunk).keep_shores(around, protos)
 
 
 func _init() -> void:
@@ -346,7 +423,7 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	finish_all()
 	_flush_cache()
-	_clear_sections()
+	_clear_sections(true)
 
 
 ## Parses `--distant-horizon=off|<chunks>`, `--lod-night-glow=off`, `--distant-horizon-quality=...`,
@@ -389,6 +466,8 @@ static func cli_override(args: PackedStringArray = Switches.args()) -> Dictionar
 			out["map_old"] = true
 		elif arg == "--dh-narrow-inval" or arg.begins_with("--dh-narrow-inval="):
 			out["narrow_inval"] = Switches.on_in(args, "--dh-narrow-inval", true)
+		elif arg == "--dh-spike-slice" or arg.begins_with("--dh-spike-slice="):
+			out["spike_slice"] = Switches.on_in(args, "--dh-spike-slice", true)
 	return out
 
 
@@ -414,6 +493,8 @@ func apply_cli_overrides(args: PackedStringArray = Switches.args()) -> void:
 		map_old = bool(ov["map_old"])
 	if ov.has("narrow_inval"):
 		narrow_inval = bool(ov["narrow_inval"])
+	if ov.has("spike_slice"):
+		spike_slice = bool(ov["spike_slice"])
 
 
 ## Returns non-overlapping, gap-free LOD 0..4 sections partitioning [-radius_chunks .. +radius_chunks]
@@ -439,13 +520,14 @@ func configure(save_id: String, surface_index: int, protos: Object = null, model
 
 func reset_surface(surface_index: int, protos: Object = null, model_bakes := {}) -> void:
 	finish_all()
-	_flush_cache()
+	_flush_cache_async()
 	_surface_gen += 1
 	_surface_index = surface_index
 	_clear_sections()
 	_mem_chunks.clear()
 	_populated_sections.clear()
 	_baked_sig.clear()
+	_baked_shores.clear()
 	_loaded_chunks.clear()
 	_pending_mask.clear()
 	_mask_levels.clear()
@@ -467,16 +549,24 @@ func reset_surface(surface_index: int, protos: Object = null, model_bakes := {})
 	_charted_sec_cache.clear()
 	_map_pending.clear()
 	_charted_known = false
+	_map_only_wait = 0.0
 	_map_q = -1
+	_map_parts_received.clear()
+	_last_map_activity = -FIRST_CHART_RETRY_MSEC
 	_map_parts_seen = 0
 	_map_parts_total = 0
 	_known_region_revs.clear()
+	_off_chart.clear()
+	_uncounted_regions.clear()
+	_countless_regions.clear()
+	_first_counts.clear()
 	_cached_region_revs.clear()
 	_pending_invalidations.clear()
 	_flush_more = false
 	_handshake_sent = false
 	_was_streaming = false
 	_prefer_far_batch = false
+	_refining = false
 	_map_timer = 0.0
 	_revs_timer = 0.0
 	_revs_cursor = 0
@@ -521,6 +611,16 @@ func ensure_palette_and_cache(protos: Object, model_bakes := {}) -> void:
 			_bump_serial(st)
 
 
+## Asks for the tree models the palette had no leaf colour from (ModelLibrary loads them in the
+## background); true once one is made.
+func _trees_arrived() -> bool:
+	var arrived := false
+	for model: String in (_palette as LodData.LodPalette).trees_waiting:
+		if ModelLibrary.ready(model) and ModelLibrary._cache.get(model) is Mesh:
+			arrived = true
+	return arrived
+
+
 func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: float) -> void:
 	if not enabled or radius_chunks <= 0 or protos == null:
 		return
@@ -536,7 +636,8 @@ func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: floa
 	if _pal_timer < PALETTE_POLL_INTERVAL:
 		return
 	_pal_timer = 0.0
-	if TerrainTextures.generation == _pal_tex_gen and model_bakes.size() < _pal_bakes_n + 8:
+	var trees_in := _trees_arrived()
+	if TerrainTextures.generation == _pal_tex_gen and model_bakes.size() < _pal_bakes_n + 8 and not trees_in:
 		return
 	_protos_db = protos
 	var t0 := Time.get_ticks_usec()
@@ -548,17 +649,17 @@ func refresh_palette_if_needed(protos: Object, model_bakes: Dictionary, dt: floa
 		palette_stats[1] += n
 		Probing.count("dh_palette")
 		Probing.add("dh_palette", t0)
-		if Probing.on:
+		if Probing.on and not Switches.pipe_warm_complete() and not spike_slice:
 			print("DH palette rebuilt on the main thread %.1f ms, %d sections dirty (%s)" % [(Time.get_ticks_usec() - t0) / 1000.0, n, why])
 		return
 	_pal_job = PaletteJob.new()
-	_pal_job.snap = LodData.LodPalette.snapshot(protos, model_bakes, true)
+	_pal_job.snap = LodData.LodPalette.snapshot(protos, model_bakes, true, spike_slice)
 	_pal_job.old = _palette
 	_pal_tex_gen = TerrainTextures.generation
 	_pal_bakes_n = model_bakes.size()
 	_pal_task = JobPool.task(Callable(_pal_job, "run"), JobPool.FAR, "DH palette", _pal_job, "world")
 	Probing.add("dh_palette", t0)
-	if Probing.on:
+	if Probing.on and not Switches.pipe_warm_complete() and not spike_slice:
 		print("DH palette snapshot %.1f ms, building on a worker (%s)" % [(Time.get_ticks_usec() - t0) / 1000.0, why])
 
 
@@ -594,14 +695,14 @@ func _apply_palette_job() -> void:
 	if bool(changes[2]):
 		var n := _dirty_all_sections()
 		palette_stats[1] += n
-		if Probing.on:
+		if Probing.on and not Switches.pipe_warm_complete() and not spike_slice:
 			print("DH palette from a worker: prototypes changed, %d sections dirty" % n)
 		return
 	var ct: PackedInt32Array = changes[0]
 	var ce: PackedInt32Array = changes[1]
 	if ct.is_empty() and ce.is_empty():
 		palette_stats[2] += _sections.size()
-		if Probing.on:
+		if Probing.on and not Switches.pipe_warm_complete() and not spike_slice:
 			print("DH palette from a worker: no colour changed, no section dirty")
 		return
 	# Changes on top of a check still going: the merged ids, every section looked at again.
@@ -613,7 +714,7 @@ func _apply_palette_job() -> void:
 			_pal_changed_ents.append(id)
 	_pal_recheck = _sections.keys()
 	Probing.add("dh_palette", t0)
-	if Probing.on:
+	if Probing.on and not Switches.pipe_warm_complete() and not spike_slice:
 		print("DH palette from a worker: %d tile and %d entity ids changed, %d sections to check" % [ct.size(), ce.size(), _pal_recheck.size()])
 
 
@@ -665,6 +766,7 @@ func set_chunk(chunk: Object, region_rev := -1) -> void:
 	var cx: int = int(chunk.cx)
 	var cy: int = int(chunk.cy)
 	var c := Vector2i(cx, cy)
+	var before: Variant = _mem_chunks.get(c)
 	_mem_chunks[c] = chunk
 	_in_flight.erase(c)
 	_missing_chunks.erase(c)
@@ -678,7 +780,9 @@ func set_chunk(chunk: Object, region_rev := -1) -> void:
 			if int(_cached_region_revs.get(r, -1)) < region_rev:
 				_cached_region_revs[r] = region_rev
 	_has_dirty_sections = true
-	_mark_chunk_dirty(cx, cy)
+	_mark_chunk_dirty(cx, cy, settle and before != null and not _handoff_urgent.has(c))
+	if before == null or before.tiles != chunk.tiles:  # (a building put there changes no shore)
+		_mark_shore_neighbours(cx, cy)
 
 
 func set_chunk_loaded(c: Vector2i, loaded: bool, instant := false, defer_frames := 0) -> void:
@@ -760,14 +864,14 @@ func _tick_pending_masks() -> void:
 
 
 func prepare_unload_takeover(c: Vector2i, rev: int = 0, tile_ids: PackedInt32Array = PackedInt32Array(),
-		entities: Dictionary = {}, protos: Object = null) -> void:
+		entities: Dictionary = {}, protos: Object = null, around: Array = []) -> void:
 	set_chunk_loaded(c, false)
 	if not handoff_guard or not enabled or radius_chunks <= 0:
 		return
 	_handoff_urgent[c] = Time.get_ticks_msec()
 	if _get_chunk(c.x, c.y) == null and not _pending_bakes.has(c) and tile_ids.size() == CHUNK * CHUNK and protos != null:
 		_baked_sig.erase(c)
-		bake_world_chunk(c.x, c.y, rev, tile_ids, entities, protos)
+		bake_world_chunk(c.x, c.y, rev, tile_ids, entities, protos, around)
 
 
 func has_mesh_for_chunk(c: Vector2i) -> bool:
@@ -930,31 +1034,76 @@ func mask_has_chunk(c: Vector2i) -> bool:
 	return _mask_image.get_pixelv(local).r > 0.01
 
 
+## `around`: the 3 x 3 chunks' tiles (WorldMirror.far_around), or empty.
 func bake_world_chunk(cx: int, cy: int, rev: int, tile_ids: PackedInt32Array,
-		entities: Dictionary, protos: Object) -> void:
+		entities: Dictionary, protos: Object, around: Array = []) -> void:
 	if not enabled or radius_chunks <= 0 or protos == null:
 		return
 	if tile_ids.size() != CHUNK * CHUNK:
 		return
 	var c := Vector2i(cx, cy)
 	var sig := Vector3i(rev, entities.size(), int(hash(tile_ids)))
+	var kept_tiles := PackedInt32Array()
+	if around.is_empty():
+		_baked_shores.erase(c)
+	else:
+		# A shore: once with the neighbours there are (what is water can come to be known late, with a mod's), once more
+		# when all of them are there, and not worse again when they go.
+		var kinds: Variant = protos.get("tile_is_water")
+		var own := int(hash([tile_ids, kinds]))
+		var whole := not around.has(PackedInt32Array())
+		sig.z = int(hash([around, kinds])) if whole else own
+		if whole:
+			_baked_shores[c] = own
+		elif int(_baked_shores.get(c, 0)) == own and not _pending_bakes.has(c):
+			var before: Vector3i = _baked_sig.get(c, Vector3i(-1, -1, -1))
+			if before.x == sig.x and before.y == sig.y:
+				return
+			var known: Variant = _get_chunk(cx, cy)
+			if known is LodData.LodChunk and (known as LodData.LodChunk).res == _base_res_for_quality():
+				kept_tiles = (known as LodData.LodChunk).tiles
+			else:
+				_baked_shores.erase(c)
+		else:
+			_baked_shores.erase(c)
 	if _baked_sig.has(c) and _baked_sig[c] == sig:
 		return
 	_baked_sig[c] = sig
+	bakes_asked += 1
 
 	var frame := Engine.get_process_frames()
 	if frame != _bake_frame:
 		_bake_frame = frame
 		_bake_frame_usec = 0
 	var tiles_copy := tile_ids.duplicate()
+	var around_copy: Array = []
+	for ids: PackedInt32Array in around:
+		around_copy.append(ids.duplicate())
+	if spike_slice:
+		var t_pack := Time.get_ticks_usec()
+		var packed: Array = _nat().call("pack_bake_entities_dict", entities)
+		if _bake_jobs.size() < MAX_BAKE_JOBS and _bake_queue.is_empty() and _bake_frame_usec < BAKE_QUEUE_BUDGET_USEC:
+			_dispatch_bake_job_packed(cx, cy, rev, tiles_copy, packed, protos, _surface_gen, around_copy, kept_tiles)
+			_bake_frame_usec += Time.get_ticks_usec() - t_pack
+			return
+		_bake_frame_usec += Time.get_ticks_usec() - t_pack
+		var had_p := _bake_queued.has(c)
+		_bake_queued[c] = [cx, cy, rev, tiles_copy, packed, protos, _surface_gen, around_copy, kept_tiles, true]
+		if not had_p:
+			if _handoff_urgent.has(c):
+				_bake_queue.push_front(c)
+			else:
+				_bake_queue.append(c)
+		_pending_bakes[c] = true
+		return
 	var ent_values: Array = entities.values()
 	if _bake_jobs.size() < MAX_BAKE_JOBS and _bake_queue.is_empty() and _bake_frame_usec < BAKE_QUEUE_BUDGET_USEC:
 		var t0 := Time.get_ticks_usec()
-		_dispatch_bake_job(cx, cy, rev, tiles_copy, ent_values, protos, _surface_gen)
+		_dispatch_bake_job(cx, cy, rev, tiles_copy, ent_values, protos, _surface_gen, around_copy, kept_tiles)
 		_bake_frame_usec += Time.get_ticks_usec() - t0
 		return
 	var had := _bake_queued.has(c)
-	_bake_queued[c] = [cx, cy, rev, tiles_copy, ent_values, protos, _surface_gen]
+	_bake_queued[c] = [cx, cy, rev, tiles_copy, ent_values, protos, _surface_gen, around_copy, kept_tiles]
 	if not had:
 		if _handoff_urgent.has(c):
 			_bake_queue.push_front(c)
@@ -963,11 +1112,10 @@ func bake_world_chunk(cx: int, cy: int, rev: int, tile_ids: PackedInt32Array,
 	_pending_bakes[c] = true
 
 
-func _dispatch_bake_job(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array,
-		ent_values: Array, protos: Object, gen: int) -> void:
+func _dispatch_bake_job_packed(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array,
+		packed: Array, protos: Object, gen: int, around: Array = [], kept_tiles := PackedInt32Array()) -> void:
 	var c := Vector2i(cx, cy)
 	LodData.LodChunk._bake_proto_tables_for(protos, null)
-	var packed: Array = _nat().call("pack_bake_entities", ent_values)
 	var job := BakeJob.new()
 	job.cx = cx
 	job.cy = cy
@@ -979,10 +1127,18 @@ func _dispatch_bake_job(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array
 	job.ent_dirs = packed[2]
 	job.protos = protos
 	job.target_res = _base_res_for_quality()
+	job.around = around
+	job.kept_tiles = kept_tiles
 	_pending_bakes[c] = true
 	var cb := Callable(job, "run")
 	var tid := JobPool.task(cb, JobPool.FAR, "DH chunk bake", job, "dh")
 	_bake_jobs.append([tid, job])
+
+
+func _dispatch_bake_job(cx: int, cy: int, rev: int, tiles_copy: PackedInt32Array,
+		ent_values: Array, protos: Object, gen: int, around: Array = [], kept_tiles := PackedInt32Array()) -> void:
+	var packed: Array = _nat().call("pack_bake_entities", ent_values)
+	_dispatch_bake_job_packed(cx, cy, rev, tiles_copy, packed, protos, gen, around, kept_tiles)
 
 
 func _drain_bake_queue() -> void:
@@ -1003,7 +1159,10 @@ func _drain_bake_queue() -> void:
 		if int(arr[6]) != _surface_gen:
 			_pending_bakes.erase(c)
 			continue
-		_dispatch_bake_job(int(arr[0]), int(arr[1]), int(arr[2]), arr[3] as PackedInt32Array, arr[4] as Array, arr[5] as Object, int(arr[6]))
+		if arr.size() > 9 and bool(arr[9]):
+			_dispatch_bake_job_packed(int(arr[0]), int(arr[1]), int(arr[2]), arr[3] as PackedInt32Array, arr[4] as Array, arr[5] as Object, int(arr[6]), arr[7] as Array, arr[8] as PackedInt32Array)
+		else:
+			_dispatch_bake_job(int(arr[0]), int(arr[1]), int(arr[2]), arr[3] as PackedInt32Array, arr[4] as Array, arr[5] as Object, int(arr[6]), arr[7] as Array, arr[8] as PackedInt32Array)
 		dispatched += 1
 
 
@@ -1017,7 +1176,10 @@ func handle(msg: Dictionary) -> void:
 		var q := int(msg.get("q", 0))
 		var part := maxi(1, int(msg.get("part", 1)))
 		var parts := maxi(1, int(msg.get("parts", 1)))
+		if part > parts or q < _map_q or (q == _map_q and _map_parts_received.has(part)):
+			return
 		if q != _map_q:
+			_map_parts_received.clear()
 			_map_q = q
 			_map_parts_seen = 0
 			_map_parts_total = parts
@@ -1043,9 +1205,13 @@ func handle(msg: Dictionary) -> void:
 					for dx in cnt:
 						_map_pending[Vector2i(x0 + dx, cy)] = true
 					ri += 2
+		_map_parts_received[part] = true
+		_last_map_activity = Time.get_ticks_msec()
 		_map_parts_seen += 1
+		if _map_parts_seen == _map_parts_total:
+			_map_only_wait = MAP_IDLE_REFRESH_INTERVAL
 		if _map_parts_seen >= _map_parts_total and not map_old:
-			_finish_map_runs()
+			_finish_map_runs(spike_slice and is_inside_tree())
 		elif _map_parts_seen >= _map_parts_total:
 			var was_known := _charted_known
 			var newly_charted: Array[Vector2i] = []
@@ -1084,10 +1250,19 @@ func handle(msg: Dictionary) -> void:
 			var ry := int(list[i + 1])
 			var rev := int(list[i + 2])
 			var r := Vector2i(rx, ry)
-			var prev := int(_known_region_revs.get(r, _cached_region_revs.get(r, -1)))
+			var uncounted := _uncounted_regions.erase(r)
+			var named: bool = _countless_regions.get(r, false)
+			_countless_regions.erase(r)
+			var prev := int(_known_region_revs.get(r, _cached_region_revs.get(r, 0 if uncounted else -1)))
 			_known_region_revs[r] = rev
 			var changed := (prev >= 0 and rev != prev) or (_cached_region_revs.has(r) and int(_cached_region_revs[r]) != rev)
-			if changed:
+			if named and prev < 0:
+				_first_counts[r] = 0
+				_cached_region_revs[r] = rev
+				if _cache != null and _cache.has_method("invalidate_region"):  # (the disk's copy is as old)
+					_cache.invalidate_region(rx, ry, rev)
+			elif changed:
+				_first_counts.erase(r)
 				if cache_slice:
 					_queue_invalidation(rx, ry, rev)
 				else:
@@ -1106,6 +1281,8 @@ func handle(msg: Dictionary) -> void:
 			var r := LodCache.region_of(ch.cx, ch.cy)
 			var known_rev := int(_known_region_revs.get(r, -1))
 			set_chunk(ch, known_rev)
+			if known_rev < 0 and int(_cached_region_revs.get(r, -1)) < 0 and not _countless_regions.has(r):
+				_countless_regions[r] = false
 			if _charted_known:
 				var cc := Vector2i(ch.cx, ch.cy)
 				if map_old:
@@ -1181,6 +1358,9 @@ func update(cam: Camera3D, p_horizon_color: Color, p_night_level: float, p_is_sp
 		_budget_waiting(&"lod_install", 0)
 		if _was_streaming:
 			_send_stop()
+			_map_only_wait = 0.0
+		if exploration_map and not p_is_space:
+			_tick_map_only()
 		if _cache != null:
 			if _cache.has_method("poll_write"):
 				_cache.poll_write()
@@ -1231,7 +1411,11 @@ func update(cam: Camera3D, p_horizon_color: Color, p_night_level: float, p_is_sp
 	_poll_bake_jobs()
 	_drain_bake_queue()
 	tp = _dh_prof("dh_bake", tp)
-	_sync_sections(cam_chunk)
+	_sync_sections(cam_chunk, spike_slice)
+	if sync_pending():
+		_drain_pending_sync(SYNC_SLICE_USEC)
+	if map_flag_pending():
+		_drain_map_flag_queue(MAP_FLAG_SLICE_USEC)
 	tp = _dh_prof("dh_sync", tp)
 	# (dh_vis + dh_inst + dh_gc: what was one dh_install part.)
 	_update_lod0_visibility()
@@ -1260,6 +1444,8 @@ func update(cam: Camera3D, p_horizon_color: Color, p_night_level: float, p_is_sp
 	if _flush_timer >= flush_due:
 		_flush_timer = 0.0
 		_flush_cache_async()
+		_trim_memory(cam_chunk)
+		tp = _dh_prof("dh_flush", tp)
 
 
 
@@ -1299,19 +1485,19 @@ func stats() -> Dictionary:
 
 func finish_all() -> void:
 	if _pal_task >= 0:
-		JobPool.task_finish(_pal_task, "world")
+		JobPool.let_go(_pal_task)
 		_pal_task = -1
 		_pal_job = null
 	_pal_recheck.clear()
 	_sched_list.clear()
 	for entry in _mesh_jobs:
 		var tid: int = int(entry[0])
-		JobPool.task_finish(tid, "dh")
+		JobPool.let_go(tid)
 	_mesh_jobs.clear()
 	_ready_meshes.clear()
 	for entry in _bake_jobs:
 		var tid: int = int(entry[0])
-		JobPool.task_finish(tid, "dh")
+		JobPool.let_go(tid)
 	_bake_jobs.clear()
 	_bake_queue.clear()
 	_bake_queued.clear()
@@ -1319,6 +1505,7 @@ func finish_all() -> void:
 	for k in _sections:
 		var st: SectionState = _sections[k]
 		st.building = false
+		st.building_serial = -1
 	_gc_pending = true  # sections no longer building may free retiring nodes
 	if _cache != null:
 		if _cache.has_method("wait_reads"):
@@ -1351,6 +1538,9 @@ func _configure_cache_from_palette() -> void:
 			tc = _dh_prof("dh_cc_revs", tc)
 			if revs_v is Dictionary:
 				_cached_region_revs = (revs_v as Dictionary).duplicate()
+				for r: Vector2i in _cached_region_revs:
+					if int(_cached_region_revs[r]) < 0:
+						_countless_regions[r] = false
 				_mark_cached_regions_populated()
 				tc = _dh_prof("dh_cc_mark", tc)
 
@@ -1425,10 +1615,12 @@ func _section_has_pending_cache_reads(st: SectionState) -> bool:
 		return false
 	if not _cache.has_method("is_region_loaded") or not _cache.has_method("request_region"):
 		return false
-	var cx0 := st.sx * st.sec_chunks
-	var cy0 := st.sy * st.sec_chunks
-	var cx1 := cx0 + st.sec_chunks - 1
-	var cy1 := cy0 + st.sec_chunks - 1
+	# (The chunks beside it that its shores depend on too: without them a strip on its edge would be lost for good.)
+	var margin := _shore_margin(st.cell_tiles)
+	var cx0 := st.sx * st.sec_chunks - margin
+	var cy0 := st.sy * st.sec_chunks - margin
+	var cx1 := cx0 + st.sec_chunks - 1 + margin * 2
+	var cy1 := cy0 + st.sec_chunks - 1 + margin * 2
 	var r0 := LodCache.region_of(cx0, cy0)
 	var r1 := LodCache.region_of(cx1, cy1)
 	var pending := false
@@ -1459,6 +1651,21 @@ func _flush_cache_async() -> void:
 	elif _cache.has_method("flush_dirty"):
 		_cache.flush_dirty()
 		_flush_more = false
+
+
+## The cache's limit (lod_cache.gd trim): the chunks of the regions it lets go leave here too. Their regions count
+## as cached from now on, so they are read from disk again before anything is asked of the game.
+func _trim_memory(center: Vector2i) -> void:
+	if _cache == null or not _cache_configured or not _cache.has_method("trim"):
+		return
+	for r: Vector2i in _cache.trim(center, radius_chunks + LodCache.REGION):
+		_cached_region_revs[r] = maxi(0, int(_known_region_revs.get(r, _cached_region_revs.get(r, 0))))
+		for cy in range(r.y * LodCache.REGION, (r.y + 1) * LodCache.REGION):
+			for cx in range(r.x * LodCache.REGION, (r.x + 1) * LodCache.REGION):
+				var c := Vector2i(cx, cy)
+				_mem_chunks.erase(c)
+				_baked_sig.erase(c)
+				_baked_shores.erase(c)
 
 
 func _queue_invalidation(rx: int, ry: int, new_rev: int) -> void:
@@ -1499,6 +1706,8 @@ func _invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 				_missing_chunks.erase(c)
 				_in_flight.erase(c)
 				_baked_sig.erase(c)
+		if _charted_known:
+			_note_off_chart(cy, x0, x1)
 	if _cache != null and _cache.has_method("invalidate_region"):
 		_cache.invalidate_region(rx, ry, new_rev)
 	if not cache_slice:
@@ -1508,6 +1717,11 @@ func _invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 					var c := c_v as Vector2i
 					if c.x >= x0 and c.x < x1 and c.y >= y0 and c.y < y1:
 						d.erase(c)
+	_rescan_sections(x0, y0, x1, y1)
+
+
+## The sections over chunks x0..x1-1, y0..y1-1 look again for what to ask for.
+func _rescan_sections(x0: int, y0: int, x1: int, y1: int) -> void:
 	for l in 5:
 		var sec := int(SECTION_CHUNKS[l])
 		var sx0 := floori(float(x0) / float(sec))
@@ -1522,6 +1736,52 @@ func _invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 					st.complete = false
 					st.scan_row = 0
 					st.next_sub_msec = 0
+
+
+## The nearest region of _first_counts: its held chunks are out of date, as many rows as this round has chunks left for.
+func _take_first_counts(cam_pos: Vector3) -> void:
+	var reg := LodCache.REGION
+	var cam_reg := Vector2(cam_pos.x, cam_pos.z) / float(CHUNK * reg) - Vector2(0.5, 0.5)
+	var r := Vector2i.ZERO
+	var best := INF
+	for q: Vector2i in _first_counts:
+		var d := cam_reg.distance_squared_to(Vector2(q))
+		if d < best:
+			best = d
+			r = q
+	var x0 := r.x * reg
+	for row in range(int(_first_counts[r]), reg):
+		var cy := r.y * reg + row
+		var held: Array[Vector2i] = []
+		for cx in range(x0, x0 + reg):
+			var c := Vector2i(cx, cy)
+			if _mem_chunks.has(c):
+				held.append(c)
+		if held.size() > _off_chart_left:
+			_first_counts[r] = row
+			return
+		for c in held:
+			_stale_chunks[c] = true
+			_requested_chunks.erase(c)
+			_baked_sig.erase(c)
+			# (Loaded ones are not asked for now, those off the chart are counted when _ask_off_chart asks.)
+			_off_chart_left -= int(not _loaded_chunks.has(c) and is_charted(c))
+		_note_off_chart(cy, x0, x0 + reg)
+		_rescan_sections(x0, cy, x0 + reg, cy + 1)
+	_first_counts.erase(r)
+
+
+## Row `cy`'s stale chunks x0..x1-1 that our copy of the chart lacks go to _off_chart.
+func _note_off_chart(cy: int, x0: int, x1: int) -> void:
+	var gaps := PackedInt32Array([x0, x1])
+	var row: Variant = _charted_rows.get(cy)
+	if row != null:
+		gaps = runs_subtract(x0, x1, row as PackedInt32Array)
+	for i in range(0, gaps.size(), 2):
+		for cx in range(gaps[i], gaps[i + 1]):
+			var c := Vector2i(cx, cy)
+			if _stale_chunks.has(c) and not is_charted(c):
+				_off_chart[c] = true
 
 
 func _build_palette(protos: Object, model_bakes: Dictionary) -> void:
@@ -1581,10 +1841,12 @@ func _ensure_materials() -> void:
 	if _water_mat == null:
 		_water_mat = ShaderMaterial.new()
 		_water_mat.shader = WaterShader
+		_water_mat.set_shader_parameter(&"water_old", TerrainTextures.water_look_old())
 		_mat_params_dirty = true
 	if _water_masked_mat == null:
 		_water_masked_mat = ShaderMaterial.new()
 		_water_masked_mat.shader = WaterMaskedShader
+		_water_masked_mat.set_shader_parameter(&"water_old", TerrainTextures.water_look_old())
 		_water_masked_mat.set_shader_parameter(&"loaded_mask", _mask_texture)
 		_water_masked_mat.set_shader_parameter(&"mask_size", float(MASK_SIZE))
 		_water_masked_mat.set_shader_parameter(&"mask_origin_chunk", Vector2(_mask_origin))
@@ -1688,8 +1950,21 @@ func _poll_bake_jobs() -> void:
 		var job: BakeJob = entry[1]
 		if job.gen == _surface_gen:
 			_pending_bakes.erase(Vector2i(job.cx, job.cy))
-			if job.result != null:
+			if job.result != null and not _is_known(job.result as LodData.LodChunk):
 				set_chunk(job.result)
+				var r := LodCache.region_of(job.cx, job.cy)
+				if not _known_region_revs.has(r) and not _cached_region_revs.has(r):
+					_uncounted_regions[r] = true
+
+
+## Whether a baked chunk says just what the one in hand does: then nothing is written and no section made again.
+func _is_known(ch: LodData.LodChunk) -> bool:
+	var c := Vector2i(ch.cx, ch.cy)
+	var known: Variant = _mem_chunks.get(c)
+	if not known is LodData.LodChunk or _stale_chunks.has(c):
+		return false
+	var k: LodData.LodChunk = known
+	return k.rev == ch.rev and k.res == ch.res and k.tiles == ch.tiles and k.protos == ch.protos and k.flags == ch.flags
 
 
 func _bump_serial(st: SectionState) -> void:
@@ -1697,13 +1972,114 @@ func _bump_serial(st: SectionState) -> void:
 	_next_serial += 1
 
 
-func _sync_sections(cam_chunk: Vector2i) -> void:
+func sync_pending() -> bool:
+	return _sync_upd_at < _sync_pending_upd.size() or _sync_add_at < _sync_pending_add.size() or _sync_rem_at < _sync_pending_rem.size()
+
+
+func _clear_pending_sync() -> void:
+	_sync_pending_upd.clear()
+	_sync_pending_add.clear()
+	_sync_pending_rem.clear()
+	_sync_upd_at = 0
+	_sync_add_at = 0
+	_sync_rem_at = 0
+
+
+func _apply_sync_upd(u: Array) -> void:
+	var st: SectionState = u[0]
+	st.cell_tiles = float(u[1])
+	st.grid_n = int(u[2])
+	st.detail_tier = int(u[3])
+	st.dirty = true
+	_has_dirty_sections = true
+	st.complete = false
+	st.scan_row = 0
+	st.needs_missing_scan = true
+	st.next_sub_msec = 0
+	_bump_serial(st)
+
+
+func _apply_sync_add(a: Array) -> void:
+	var st := SectionState.new()
+	var k: Vector3i = a[0]
+	st.key = k
+	st.level = int(a[1])
+	st.sx = int(a[2])
+	st.sy = int(a[3])
+	st.sec_chunks = int(a[4])
+	st.cell_tiles = float(a[5])
+	st.grid_n = int(a[6])
+	st.detail_tier = int(a[7])
+	st.dirty = true
+	_has_dirty_sections = true
+	st.has_data = bool(a[8]) or _populated_sections.has(k)
+	_bump_serial(st)
+	_sections[k] = st
+
+
+func _apply_sync_rem(r: Array) -> void:
+	var k: Vector3i = r[0]
+	var st: SectionState = r[1]
+	_bump_serial(st)
+	if st.node != null and is_instance_valid(st.node):
+		st.node.position.y = -0.02
+		st.node.visible = true
+		_retire_add({
+			"node": st.node,
+			"rect": Rect2i(st.sx * st.sec_chunks, st.sy * st.sec_chunks, st.sec_chunks, st.sec_chunks),
+			"level": st.level,
+			"chunk_mask": st.built_chunk_mask,
+			"key": st.key,
+		})
+		st.node = null
+	_sections.erase(k)
+
+
+func _drain_pending_sync(budget_usec: int) -> void:
+	if not sync_pending():
+		return
+	var t0 := Time.get_ticks_usec()
+	var done := 0
+	while _sync_upd_at < _sync_pending_upd.size():
+		_apply_sync_upd(_sync_pending_upd[_sync_upd_at] as Array)
+		_sync_upd_at += 1
+		done += 1
+		if budget_usec >= 0 and (done & 15) == 0 and Time.get_ticks_usec() - t0 >= budget_usec:
+			break
+	if _sync_upd_at >= _sync_pending_upd.size():
+		while _sync_add_at < _sync_pending_add.size():
+			_apply_sync_add(_sync_pending_add[_sync_add_at] as Array)
+			_sync_add_at += 1
+			done += 1
+			if budget_usec >= 0 and (done & 15) == 0 and Time.get_ticks_usec() - t0 >= budget_usec:
+				break
+	if _sync_upd_at >= _sync_pending_upd.size() and _sync_add_at >= _sync_pending_add.size():
+		while _sync_rem_at < _sync_pending_rem.size():
+			_apply_sync_rem(_sync_pending_rem[_sync_rem_at] as Array)
+			_sync_rem_at += 1
+			done += 1
+			if budget_usec >= 0 and (done & 15) == 0 and Time.get_ticks_usec() - t0 >= budget_usec:
+				break
+	if not sync_pending():
+		_clear_pending_sync()
+	if done > 0:
+		_lod0_vis_dirty = true
+		_vis_full = true
+		_has_dirty_sections = true
+		_gc_pending = true
+		if not sync_pending():
+			_gc_retiring()
+
+
+func _sync_sections(cam_chunk: Vector2i, sliced := false) -> void:
 	var eff_inner := clampi(inner_chunks, 0, MASK_SIZE / 2 - 4)
 	if (_layout_radius == radius_chunks and _layout_inner == eff_inner
 			and _layout_quality == quality and _layout_dropoff == dropoff
 			and _layout_detail_lod == detail_lod_enabled and _layout_center.x != 0x7fffffff):
 		if maxi(absi(cam_chunk.x - _layout_center.x), absi(cam_chunk.y - _layout_center.y)) < LAYOUT_HYSTERESIS:
 			return
+	if sync_pending():
+		_drain_pending_sync(-1)
 	_layout_center = cam_chunk
 	_layout_radius = radius_chunks
 	_layout_inner = eff_inner
@@ -1711,60 +2087,36 @@ func _sync_sections(cam_chunk: Vector2i) -> void:
 	_layout_dropoff = dropoff
 	_layout_detail_lod = detail_lod_enabled
 
+	var t_sw := Time.get_ticks_usec() if Probing.on and Probing.stamps_on else 0
 	var diff: Array = _nat().call("sync_sections_diff", cam_chunk, radius_chunks, eff_inner, quality, dropoff,
 		detail_lod_enabled, _sections, _populated_sections)
 	var to_add: Array = diff[0]
 	var to_upd: Array = diff[1]
 	var to_rem: Array = diff[2]
+	if sliced:
+		_sync_pending_upd = to_upd
+		_sync_pending_add = to_add
+		_sync_pending_rem = to_rem
+		_sync_upd_at = 0
+		_sync_add_at = 0
+		_sync_rem_at = 0
+		return
 	for u: Array in to_upd:
-		var st: SectionState = u[0]
-		st.cell_tiles = float(u[1])
-		st.grid_n = int(u[2])
-		st.detail_tier = int(u[3])
-		st.dirty = true
-		_has_dirty_sections = true
-		st.complete = false
-		st.scan_row = 0
-		st.needs_missing_scan = true
-		st.next_sub_msec = 0
-		_bump_serial(st)
+		_apply_sync_upd(u)
 	for a: Array in to_add:
-		var st := SectionState.new()
-		var k: Vector3i = a[0]
-		st.key = k
-		st.level = int(a[1])
-		st.sx = int(a[2])
-		st.sy = int(a[3])
-		st.sec_chunks = int(a[4])
-		st.cell_tiles = float(a[5])
-		st.grid_n = int(a[6])
-		st.detail_tier = int(a[7])
-		st.dirty = true
-		_has_dirty_sections = true
-		st.has_data = bool(a[8])
-		_bump_serial(st)
-		_sections[k] = st
+		_apply_sync_add(a)
 	for r: Array in to_rem:
-		var k: Vector3i = r[0]
-		var st: SectionState = r[1]
-		_bump_serial(st)
-		if st.node != null and is_instance_valid(st.node):
-			st.node.position.y = -0.02
-			st.node.visible = true
-			_retire_add({
-				"node": st.node,
-				"rect": Rect2i(st.sx * st.sec_chunks, st.sy * st.sec_chunks, st.sec_chunks, st.sec_chunks),
-				"level": st.level,
-				"chunk_mask": st.built_chunk_mask,
-				"key": st.key,
-			})
-			st.node = null
-		_sections.erase(k)
+		_apply_sync_rem(r)
 	_lod0_vis_dirty = true
 	_vis_full = true
 	_has_dirty_sections = true
 	_gc_pending = true
 	_gc_retiring()
+	if t_sw > 0:
+		var sw_count := to_upd.size() + to_add.size() + to_rem.size()
+		if sw_count > 0:
+			Probing.stamp_count("dh_level_sw", sw_count)
+			Probing.stamp_add("dh_level_sw", t_sw)
 
 
 func _retire_add(entry: Dictionary) -> void:
@@ -1860,6 +2212,75 @@ func _set_lod0_visible(st: SectionState) -> void:
 	st.node.visible = not all_loaded
 
 
+func _find_urgent_ready_mesh_idx() -> int:
+	if _handoff_urgent.is_empty():
+		return -1
+	for idx in _ready_meshes.size():
+		var job: LodMesher = _ready_meshes[idx]
+		var st: SectionState = _sections.get(job.key)
+		if st != null and st.level == 0 and job.serial == st.serial:
+			var cx0 := st.sx * st.sec_chunks
+			var cy0 := st.sy * st.sec_chunks
+			for uc: Vector2i in _handoff_urgent:
+				if uc.x >= cx0 and uc.x < cx0 + st.sec_chunks and uc.y >= cy0 and uc.y < cy0 + st.sec_chunks:
+					return idx
+	return -1
+
+
+func _section_has_active_worker(key: Vector3i, owner_serial: int = -1) -> bool:
+	for entry: Array in _mesh_jobs:
+		var j: LodMesher = entry[1]
+		if j == null or j.key != key:
+			continue
+		if owner_serial < 0 or j.serial == owner_serial:
+			return true
+	return false
+
+
+func _release_building_if_owner(st: SectionState, job_serial: int) -> bool:
+	if not st.building:
+		return false
+	if st.building_serial >= 0 and st.building_serial != job_serial:
+		return false
+	if _section_has_active_worker(st.key, st.building_serial):
+		return false
+	st.building = false
+	st.building_serial = -1
+	return true
+
+
+## An obsolete job's mesh still worth drawing until its replacement: the section shows none, and nothing newer was built.
+func _is_first_mesh(st: SectionState, job: LodMesher) -> bool:
+	return (st.node == null or not is_instance_valid(st.node)) and job.tri_count > 0 and job.serial > st.built_serial
+
+
+## A finished job replaces the older ones of its section still waiting for budget.
+func _drop_superseded_ready(job: LodMesher) -> void:
+	for i in range(_ready_meshes.size() - 1, -1, -1):
+		var old: LodMesher = _ready_meshes[i]
+		if old.key == job.key and old.serial < job.serial:
+			_ready_meshes.remove_at(i)
+
+
+func _retire_blocked_obsolete_ready_meshes() -> void:
+	for i in range(_ready_meshes.size() - 1, -1, -1):
+		var job: LodMesher = _ready_meshes[i]
+		if not _sections.has(job.key):
+			_ready_meshes.remove_at(i)
+			continue
+		var st: SectionState = _sections[job.key]
+		if job.serial == st.serial:
+			continue
+		# Only retire obsolete jobs that are blocking a dirty rebuild; leave non-building stale jobs intact
+		# for ordinary budget handling and never clear a newer owner's building flag.
+		if st.dirty and st.building and (st.building_serial < 0 or st.building_serial == job.serial) and not _section_has_active_worker(st.key, st.building_serial):
+			if not _is_first_mesh(st, job):  # (else kept: drawn at the next budget, unless the rebuild is done first)
+				_ready_meshes.remove_at(i)
+			_release_building_if_owner(st, job.serial)
+			_has_dirty_sections = true
+			_gc_pending = true
+
+
 ## `run_gc` false: the caller frees retired nodes itself (update(), timed apart as dh_gc).
 func _poll_and_install_meshes(run_gc := true) -> void:
 	for i in range(_mesh_jobs.size() - 1, -1, -1):
@@ -1868,6 +2289,7 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 		if JobPool.task_done(tid, "dh"):
 			JobPool.task_finish(tid, "dh")
 			_mesh_jobs.remove_at(i)
+			_drop_superseded_ready(entry[1])
 			_ready_meshes.append(entry[1])
 			_note_sampled_grid(entry[1])
 
@@ -1879,6 +2301,24 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 
 	var budget_usec := _budget_grant(&"lod_install")
 	var t0 := Time.get_ticks_usec()
+	if spike_slice and is_inside_tree() and budget_usec <= 0:
+		_retire_blocked_obsolete_ready_meshes()
+		var urgent_idx := _find_urgent_ready_mesh_idx()
+		if urgent_idx >= 0:
+			var ujob: LodMesher = _ready_meshes[urgent_idx]
+			_ready_meshes.remove_at(urgent_idx)
+			var ust: SectionState = _sections[ujob.key]
+			_release_building_if_owner(ust, ujob.serial)
+			if ust.dirty:
+				_has_dirty_sections = true
+			var uti := Time.get_ticks_usec()
+			_install_section_mesh(ust, ujob)
+			FrameBudget.note_item(&"lod_install", Time.get_ticks_usec() - uti)
+			_gc_pending = true
+		if run_gc:
+			_gc_retiring()
+		_budget_spent(&"lod_install", Time.get_ticks_usec() - t0, _ready_meshes.size())
+		return
 	var installed := 0
 	for idx in _ready_meshes.size():
 		if idx > 0 and Time.get_ticks_usec() - t0 >= budget_usec:
@@ -1891,12 +2331,12 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 		if not _sections.has(job.key):
 			continue
 		var st: SectionState = _sections[job.key]
-		st.building = false
+		_release_building_if_owner(st, job.serial)
 		if st.dirty:
 			_has_dirty_sections = true
 		var ti := Time.get_ticks_usec()
 		if job.serial != st.serial:
-			if (st.node == null or not is_instance_valid(st.node)) and job.tri_count > 0:
+			if _is_first_mesh(st, job):
 				_install_section_mesh(st, job)
 				FrameBudget.note_item(&"lod_install", Time.get_ticks_usec() - ti)
 			continue
@@ -1914,6 +2354,7 @@ func _poll_and_install_meshes(run_gc := true) -> void:
 
 
 func _install_section_mesh(st: SectionState, job: LodMesher) -> void:
+	st.built_serial = job.serial
 	if job.tri_count > 0:
 		job.finish_mesh()
 	if job.mesh == null or job.tri_count <= 0:
@@ -1945,7 +2386,10 @@ func _install_section_mesh(st: SectionState, job: LodMesher) -> void:
 
 	st.node.mesh = job.mesh
 	st.tri_count = job.tri_count
-	GroundHeight.hold_mesh(st.node)
+	if spike_slice:
+		GroundHeight.hold_mesh(st.node, job.aabb, 0)
+	else:
+		GroundHeight.hold_mesh(st.node)
 	_lod0_vis_dirty = true
 	if st.level == 0:
 		_vis_keys[st.key] = true  # (a new node of a higher level is visible, as the full pass leaves it)
@@ -1993,6 +2437,8 @@ func _dispatch_sections(candidates: Array) -> void:
 			break
 		if not st.dirty or not st.has_data or st.building or _sections.get(st.key) != st:
 			continue  # built meanwhile, or replaced since the list was sorted
+		if st.settle_until > 0 and _settles(st):
+			continue
 		if _section_has_pending_cache_reads(st):
 			continue
 		var job := LodMesher.new()
@@ -2013,9 +2459,11 @@ func _dispatch_sections(candidates: Array) -> void:
 		job.palette = _palette
 		job.detail_tier = st.detail_tier if detail_lod_enabled else LodMesher.DETAIL_FULL
 		job.max_quad_tiles = maxf(GroundHeight.tile_step() * 4.0, 4.0) if GroundHeight.is_on() else INF
+		job.apart = buildings_apart and st.level == 0
 
 		st.dirty = false
 		st.building = true
+		st.building_serial = job.serial
 		st.grid_tiles = job.tiles
 		st.grid_protos = job.protos
 		st.grid_pending = sample_worker
@@ -2026,11 +2474,38 @@ func _dispatch_sections(candidates: Array) -> void:
 		dispatched += 1
 
 
+## Whether a section with a picture still waits for finer chunks that are asked for and not there yet: for its own at
+## level 0 (sixteen), at the coarser levels while any is on its way (theirs are hundreds: not looked through each frame).
+func _settles(st: SectionState) -> bool:
+	if st.node == null or _in_flight.is_empty() or Time.get_ticks_msec() >= st.settle_until:
+		return false
+	if st.level > 0:
+		return true
+	for y in st.sec_chunks:
+		for x in st.sec_chunks:
+			if _in_flight.has(Vector2i(st.sx * st.sec_chunks + x, st.sy * st.sec_chunks + y)):
+				return true
+	return false
+
+
 func _gather_src(st: SectionState) -> Array:
 	var side := st.sec_chunks
 	if st.cell_tiles > float(CHUNK):
 		side = maxi(side, st.grid_n * maxi(1, roundi(st.cell_tiles / float(CHUNK))))
-	return _nat().call("gather_section_src", _mem_chunks, _cache, st.sx * st.sec_chunks, st.sy * st.sec_chunks, side)
+	var nat := _nat()
+	if _old_library:
+		return nat.call("gather_section_src", _mem_chunks, _cache, st.sx * st.sec_chunks, st.sy * st.sec_chunks, side)
+	return nat.call("gather_section_src", _mem_chunks, _cache, st.sx * st.sec_chunks, st.sy * st.sec_chunks, side, _shore_margin(st.cell_tiles))
+
+
+## How many chunks round a section its cells' shores depend on: none where the cells are the chunks' own (their shores
+## are kept already), else the cell beside its edge. That is enough though a strip may be three finer cells wider than a
+## cell: one as wide as that fills more than half of some cell and needs no help, and of a narrower one that does, what
+## lies past the edge ends within that cell (worked out for 32 and 64 tiles, where the margin is just one cell).
+func _shore_margin(cell_tiles: float) -> int:
+	if not _keeps_shores() or cell_tiles <= float(_base_res_for_quality()):
+		return 0
+	return maxi(1, roundi(cell_tiles / float(CHUNK)))
 
 
 ## (--dh-sample-worker) The section's chunk rows for its job to sample on the worker (LodMesher.sample_grid):
@@ -2045,6 +2520,8 @@ func _gather_section_rows(st: SectionState, job: LodMesher) -> void:
 	job.sample_side = side
 	job.sample_sec_chunks = st.sec_chunks
 	job.sample_level = st.level
+	job.sample_margin = _shore_margin(st.cell_tiles)
+	job.sample_shores = _keeps_shores()
 	if any:
 		LodMesher._native()
 		job.sample_src = src
@@ -2072,7 +2549,8 @@ func _sample_section_grid(st: SectionState) -> Array:
 	if not bool(g[2]):
 		return LodMesher.sample_grid(st.grid_n, st.sec_chunks, st.cell_tiles, st.level, PackedByteArray(), [], 0)
 	var ent_cat: PackedByteArray = _palette.ent_cat if _palette != null else PackedByteArray()
-	return LodMesher.sample_grid(st.grid_n, st.sec_chunks, st.cell_tiles, st.level, ent_cat, g[0], int(g[1]))
+	var kinds: PackedByteArray = _palette.tile_kind if _keeps_shores() and _palette != null else PackedByteArray()
+	return LodMesher.sample_grid(st.grid_n, st.sec_chunks, st.cell_tiles, st.level, ent_cat, g[0], int(g[1]), kinds, _shore_margin(st.cell_tiles))
 
 
 func _get_chunk(cx: int, cy: int) -> Variant:
@@ -2087,18 +2565,71 @@ func _get_chunk(cx: int, cy: int) -> Variant:
 	return null
 
 
-func _mark_chunk_dirty(cx: int, cy: int) -> void:
+## `finer`: the chunk had a picture before, so its sections may wait for the others asked for with it. The bridge reads a
+## coast's chunks a few lines a tick, and every one that came had its whole section made again (sixteen chunks), most of
+## them for nothing: the next chunk was there before the mesh was.
+func _mark_chunk_dirty(cx: int, cy: int, finer := false) -> void:
 	_mark_populated(cx, cy)
+	var until := Time.get_ticks_msec() + SETTLE_MSEC if finer else 0
 	for l in 5:
 		var sec := int(SECTION_CHUNKS[l])
 		var key := Vector3i(l, floori(float(cx) / float(sec)), floori(float(cy) / float(sec)))
 		if _sections.has(key):
 			var st: SectionState = _sections[key]
+			if not st.dirty or not finer:
+				st.settle_until = until
 			st.dirty = true
 			st.has_data = true
 			st.next_sub_msec = 0
 			_has_dirty_sections = true
 			_bump_serial(st)
+
+
+## The coarser sections beside a chunk with water on their edge are drawn again too: which cell shows a strip on the line
+## between two sections depends on both (far_shore.h).
+func _mark_shore_neighbours(cx: int, cy: int) -> void:
+	if not _keeps_shores() or not (_palette is LodData.LodPalette):
+		return
+	var inner := Vector2i(posmod(cx, 8), posmod(cy, 8))
+	if inner.x > 1 and inner.x < 6 and inner.y > 1 and inner.y < 6:
+		return  # (inside every section: their sides are multiples of 8 chunks)
+	var beside := {}
+	for l in range(1, 5):
+		var sec := int(SECTION_CHUNKS[l])
+		var own := Vector3i(l, floori(float(cx) / float(sec)), floori(float(cy) / float(sec)))
+		for d: Vector2i in TerrainMesher.NEIGHBOURS:
+			# (a cell is two chunks at the most, so its neighbour begins at most two chunks away)
+			var key := Vector3i(l, floori(float(cx + d.x * 2) / float(sec)), floori(float(cy + d.y * 2) / float(sec)))
+			if key == own or beside.has(key) or not _sections.has(key):
+				continue
+			var st: SectionState = _sections[key]
+			var m := _shore_margin(st.cell_tiles)
+			if m > 0 and st.has_data and Rect2i(key.y * sec, key.z * sec, sec, sec).grow(m).has_point(Vector2i(cx, cy)):
+				beside[key] = st
+	if beside.is_empty():
+		return
+	var ch: Variant = _mem_chunks.get(Vector2i(cx, cy))
+	if ch == null or not section_uses(ch.tiles, PackedInt32Array(), _palette_water(), PackedInt32Array()):
+		return
+	for st: SectionState in beside.values():
+		st.dirty = true
+		_has_dirty_sections = true
+		_bump_serial(st)
+
+
+var _water_ids := PackedInt32Array()
+var _water_pal: Object = null
+
+
+func _palette_water() -> PackedInt32Array:
+	if _water_pal != _palette:
+		_water_pal = _palette
+		_water_ids = PackedInt32Array()
+		var kinds: PackedByteArray = _palette.tile_kind
+		for id in kinds.size():
+			if kinds[id] == 1:
+				_water_ids.append(id)
+	return _water_ids
 
 
 func _mark_populated(cx: int, cy: int) -> void:
@@ -2176,14 +2707,34 @@ func _build_revs_batch(rev_source: Dictionary, limit: int = 512) -> Array:
 	return rg
 
 
-func _send_map_handshake(bridge: Node) -> void:
+## Reuse the bridge's compact chart runs. No depth requests, revision queries or mesh jobs.
+func _tick_map_only() -> void:
+	if not _charted_known and Time.get_ticks_msec() - _last_map_activity < FIRST_CHART_RETRY_MSEC:
+		return
+	_map_only_wait -= get_process_delta_time()
+	if _map_only_wait > 0.0:
+		return
+	_map_only_wait = 1.0
+	var bridge := _bridge_node()
+	if bridge == null or not bridge.get("connected") or not bridge.get("world_ready") or not bridge.get("lod_supported"):
+		return
+	_request_chart(bridge)
+	_map_only_wait = MAP_IDLE_REFRESH_INTERVAL if _charted_known else 0.0
+
+
+func _request_chart(bridge: Node) -> void:
+	_last_map_activity = Time.get_ticks_msec()
 	_sub_q += 1
 	var cmd := {"t": "lod_sub", "q": _sub_q, "act": "map"}
 	if _surface_index >= 1:
 		cmd["si"] = _surface_index
 	bridge.send(cmd)
+
+
+func _send_map_handshake(bridge: Node) -> void:
+	_request_chart(bridge)
 	if not _cached_region_revs.is_empty():
-		var rg: Array = _build_revs_batch(_cached_region_revs, 512)
+		var rg: Array = _build_revs_batch(_cached_region_revs, REVS_ASK_MAX)
 		if not rg.is_empty():
 			var r_cmd := {"t": "lod_sub", "q": _sub_q, "act": "revs", "rg": rg}
 			if _surface_index >= 1:
@@ -2272,10 +2823,48 @@ func _add_map_rows(rows: Array) -> void:
 		_map_pending_rows[cy] = runs
 
 
+func map_flag_pending() -> bool:
+	return _map_flag_at < _map_flag_queue.size()
+
+
+func _drain_map_flag_queue(budget_usec: int) -> void:
+	if not map_flag_pending():
+		return
+	var t0 := Time.get_ticks_usec()
+	var done := 0
+	var n := _map_flag_queue.size()
+	while _map_flag_at < n:
+		var k: Vector3i = _map_flag_queue[_map_flag_at]
+		_map_flag_at += 1
+		var st: SectionState = _sections.get(k)
+		if st != null:
+			st.complete = false
+			st.scan_row = 0
+			st.needs_missing_scan = true
+		done += 1
+		if budget_usec >= 0 and (done & 15) == 0 and Time.get_ticks_usec() - t0 >= budget_usec:
+			return
+	_map_flag_queue.clear()
+	_map_flag_at = 0
+
+
 ## The map's last part came: its runs become the charted map; sections holding chunks charted since
 ## the last one are looked at again (all of them the first time), as the old per-chunk path did.
-func _finish_map_runs() -> void:
+func _finish_map_runs(sliced := false) -> void:
 	var was_known := _charted_known
+	if spike_slice:
+		var diff: Array = _nat().call("diff_map_runs", _map_pending_rows, _charted_rows, was_known, _sections)
+		_charted_rows = diff[0]
+		_map_pending_rows = {}
+		_charted_extra.clear()
+		_charted_sec_cache.clear()
+		_charted_known = true
+		var affected: Array = diff[1]
+		if not affected.is_empty():
+			_map_flag_queue.append_array(affected)
+			if not sliced:
+				_drain_map_flag_queue(-1)
+		return
 	for cy_v: Variant in _map_pending_rows:
 		_map_pending_rows[cy_v] = _normalized_runs(_map_pending_rows[cy_v])
 	if was_known:
@@ -2364,31 +2953,40 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 
 	var now := Time.get_ticks_msec()
 	var map_in_flight := _map_parts_total > 0 and _map_parts_seen < _map_parts_total
-	if not _charted_known and map_in_flight:
-		return
-	if not map_in_flight:
+	# A busy startup can lose the entire UDP reply, even a one-page chart. Measure
+	# silence in real time and let the first exploration map precede bulk terrain.
+	if not _charted_known:
+		if now - _last_map_activity >= FIRST_CHART_RETRY_MSEC:
+			_request_chart(bridge)
+		if exploration_map or map_in_flight:
+			return
+	elif map_in_flight:
+		if now - _last_map_activity >= int(MAP_REFRESH_INTERVAL * 1000.0):
+			_request_chart(bridge)
+	else:
 		_map_timer += LOD_SUB_INTERVAL
-		var idle_wait: float = MAP_IDLE_REFRESH_NARROW_INTERVAL if narrow_inval else MAP_IDLE_REFRESH_INTERVAL
-		var map_wait := idle_wait if _charted_known else MAP_REFRESH_INTERVAL
+		var map_wait := MAP_IDLE_REFRESH_NARROW_INTERVAL if narrow_inval else MAP_IDLE_REFRESH_INTERVAL
 		if _map_timer >= map_wait:
 			_map_timer = 0.0
-			_sub_q += 1
-			var refresh_cmd := {"t": "lod_sub", "q": _sub_q, "act": "map"}
-			if _surface_index >= 1:
-				refresh_cmd["si"] = _surface_index
-			bridge.send(refresh_cmd)
+			_request_chart(bridge)
 
 	_revs_timer += LOD_SUB_INTERVAL
 	if _revs_timer >= REVS_REFRESH_INTERVAL:
 		_revs_timer = 0.0
+		_off_chart_left = OFF_CHART_ASK_MAX
 		var rev_source := _known_region_revs if not _known_region_revs.is_empty() else _cached_region_revs
-		if not rev_source.is_empty():
-			var rg: Array = _build_revs_batch(rev_source, 512)
-			if not rg.is_empty():
-				var revs_cmd := {"t": "lod_sub", "q": _sub_q, "act": "revs", "rg": rg}
-				if _surface_index >= 1:
-					revs_cmd["si"] = _surface_index
-				bridge.send(revs_cmd)
+		@warning_ignore("integer_division")
+		var room := mini(_uncounted_regions.size(), 64) + mini(_countless_regions.size(), REVS_ASK_MAX / 4)
+		var rg: Array = _build_revs_batch(rev_source, REVS_ASK_MAX - room)
+		for r: Vector2i in _uncounted_regions:
+			if rg.size() < REVS_ASK_MAX and not rev_source.has(r):
+				rg.append([r.x, r.y, 0])
+		_name_countless(rg)
+		if not rg.is_empty():
+			var revs_cmd := {"t": "lod_sub", "q": _sub_q, "act": "revs", "rg": rg}
+			if _surface_index >= 1:
+				revs_cmd["si"] = _surface_index
+			bridge.send(revs_cmd)
 
 	for fc_v: Variant in _in_flight.keys():
 		if now - int(_in_flight[fc_v]) >= 10000:
@@ -2396,8 +2994,15 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 	var rx_timeout_msec: int = IN_FLIGHT_RX_NARROW_MSEC if narrow_inval else IN_FLIGHT_RX_MSEC
 	if not _in_flight.is_empty():
 		if now - _last_lod_rx_msec < rx_timeout_msec and now - _last_want_msec < 45000:
+			if narrow_inval and _refining and now - maxi(_last_want_msec, _missing_looked_msec) >= MISSING_FIRST_MSEC:
+				_missing_looked_msec = now
+				_ask_missing_first(bridge, cam_pos, frustum, now)
 			return
 		_in_flight.clear()
+	if not _off_chart.is_empty() and _ask_off_chart(bridge, now):
+		return
+	if not _first_counts.is_empty():
+		_take_first_counts(cam_pos)
 
 	var sub_prep: Array = _nat().call("drive_lod_sub_prepare", _sections, cam_pos, frustum, now,
 		_charted_known, map_old, _charted_sections, _charted_rows, _charted_sec_cache)
@@ -2408,26 +3013,10 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 	if all_entries.is_empty():
 		return
 
-	var chosen_res := -1
-	var batch: Array = []
-	var first_bucket := outer_missing if _prefer_far_batch else near_missing
-	var second_bucket := near_missing if _prefer_far_batch else outer_missing
-	var first_res := 32 if _prefer_far_batch else 16
-	var second_res := 16 if _prefer_far_batch else 32
-
-	if not first_bucket.is_empty():
-		var res1 := _collect_want_batch(first_bucket, true, first_res, now)
-		if not (res1[1] as Array).is_empty():
-			chosen_res = int(res1[0])
-			batch = res1[1]
-			_prefer_far_batch = not _prefer_far_batch
-
-	if batch.is_empty() and not second_bucket.is_empty():
-		var res2 := _collect_want_batch(second_bucket, true, second_res, now)
-		if not (res2[1] as Array).is_empty():
-			chosen_res = int(res2[0])
-			batch = res2[1]
-			_prefer_far_batch = not _prefer_far_batch
+	var missing := _missing_batch(outer_missing, near_missing, now)
+	var chosen_res := int(missing[0])
+	var batch: Array = missing[1]
+	_refining = batch.is_empty()
 
 	if batch.is_empty():
 		var res_ref := _collect_want_batch(all_entries, false, -1, now)
@@ -2441,6 +3030,72 @@ func _drive_lod_sub(cam_pos: Vector3, frustum: Array[Plane]) -> void:
 		_was_streaming = true
 
 
+## The next batch of chunks that have no picture at all, [cells, chunks]: coarse ones, near and far in turn.
+func _missing_batch(outer_missing: Array, near_missing: Array, now: int) -> Array:
+	for i in 2:
+		var far := _prefer_far_batch == (i == 0)
+		var bucket := outer_missing if far else near_missing
+		if bucket.is_empty():
+			continue
+		var got := _collect_want_batch(bucket, true, 32 if far else 16, now)
+		if not (got[1] as Array).is_empty():
+			_prefer_far_batch = not _prefer_far_batch
+			return got
+	return [-1, []]
+
+
+## New ground came into reach while chunks with a picture are being made finer: it is asked for now, or it would stay
+## bare until the last of those is there (seconds, with many players or a busy server). The bridge drops what it had
+## still to send of them, so they are asked for again afterwards.
+func _ask_missing_first(bridge: Node, cam_pos: Vector3, frustum: Array[Plane], now: int) -> void:
+	var held: Array = _in_flight.keys()
+	var prep: Array = _nat().call("drive_lod_sub_prepare", _sections, cam_pos, frustum, now,
+		_charted_known, map_old, _charted_sections, _charted_rows, _charted_sec_cache)
+	var missing := _missing_batch(prep[0], prep[1], now)
+	if (missing[1] as Array).is_empty():
+		return
+	for c: Vector2i in held:
+		_in_flight.erase(c)
+		_requested_chunks.erase(c)
+	_send_lod_want(bridge, int(missing[0]), missing[1])
+	_refining = false
+	_last_want_msec = now
+	_last_lod_rx_msec = now
+
+
+## Regions without a count, named with 0 in what is left of the question; a round further on when there are more.
+func _name_countless(rg: Array) -> void:
+	var all: Array = _countless_regions.keys()
+	var n := mini(all.size(), REVS_ASK_MAX - rg.size())
+	for i in n:
+		var r: Vector2i = all[(_countless_cursor + i) % all.size()]
+		if not _uncounted_regions.has(r):
+			rg.append([r.x, r.y, 0])
+		_countless_regions[r] = true
+	_countless_cursor = (_countless_cursor + n) % all.size() if n < all.size() else 0
+
+
+## Asks for a batch of _off_chart's chunks; whether it did. The server's answer puts them on the chart, or says `none`.
+func _ask_off_chart(bridge: Node, now: int) -> bool:
+	var batch: Array = []
+	for c: Vector2i in _off_chart.keys():
+		if not _stale_chunks.has(c) or _loaded_chunks.has(c) or _missing_chunks.has(c):
+			_off_chart.erase(c)
+		elif batch.size() < mini(LOD_SUB_BATCH, _off_chart_left) and now - int(_requested_chunks.get(c, -100000)) >= 10000:
+			_requested_chunks[c] = now
+			_in_flight[c] = now
+			batch.append([c.x, c.y])
+	if batch.is_empty():
+		return false
+	_off_chart_left -= batch.size()
+	_refining = true
+	_send_lod_want(bridge, _base_res_for_quality(), batch)
+	_last_want_msec = now
+	_last_lod_rx_msec = now
+	_was_streaming = true
+	return true
+
+
 func _send_lod_want(bridge: Node, target_res: int, batch: Array) -> void:
 	if bridge == null or not bridge.has_method("send") or batch.is_empty():
 		return
@@ -2450,11 +3105,19 @@ func _send_lod_want(bridge: Node, target_res: int, batch: Array) -> void:
 	bridge.send(cmd)
 
 
-func _clear_sections() -> void:
+func _clear_sections(exiting := false) -> void:
+	_clear_pending_sync()
+	_map_flag_queue.clear()
+	_map_flag_at = 0
+	var use_fl := not exiting and not is_queued_for_deletion() and Switches.pipe_warm_complete() and spike_slice
 	for entry: Dictionary in _retiring:
 		var node: Variant = entry.get("node")
 		if node != null and is_instance_valid(node):
-			(node as MeshInstance3D).queue_free()
+			var mi := node as MeshInstance3D
+			if use_fl and mi.is_inside_tree():
+				FreeLater.node(mi)
+			else:
+				mi.queue_free()
 	_retiring.clear()
 	_retire_by_key.clear()
 	_gc_pending = true
@@ -2462,7 +3125,10 @@ func _clear_sections() -> void:
 		var st: SectionState = _sections[k]
 		_bump_serial(st)
 		if st.node != null and is_instance_valid(st.node):
-			st.node.queue_free()
+			if use_fl and st.node.is_inside_tree():
+				FreeLater.node(st.node)
+			else:
+				st.node.queue_free()
 	_sections.clear()
 	_pending_invalidations.clear()
 	_flush_more = false

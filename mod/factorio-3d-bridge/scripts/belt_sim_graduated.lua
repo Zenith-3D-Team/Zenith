@@ -52,9 +52,12 @@ local function get_stack_quality(st)
 end
 
 -- Reads only `.valid_for_read`, `.name`, `.count` (safe under `fake_factorio.lua` strict LuaItemStack).
-local function read_end_stack(line, k)
+local function read_end_stack(line, k, plain)
   local st = line[k]
   if st and st.valid_for_read then
+    if plain then
+      return st.name, st.count
+    end
     local okq, qn = pcall(get_stack_quality, st)
     if okq and qn ~= nil and qn ~= "normal" then
       return nil, 0
@@ -117,7 +120,10 @@ function M.probe_l2(line, f)
 end
 
 -- Level 3: end stack names and counts via `pcall` on `line[1]` and (when `n > 1`) `line[n]`.
-function M.probe_l3_ends(line, n, skip_len)
+-- With the line's functions `f` and its item count `total` (kind_lean) the names come from one call that makes no game
+-- objects, and the ends' own stacks are asked only where that leaves something open (stacks, several kinds). Sixth value:
+-- the one kind all of the line's items are, when that call told it.
+function M.probe_l3_ends(line, n, skip_len, f, total)
   if not n or n <= 0 then
     return true, nil, 0, nil, 0
   end
@@ -127,18 +133,26 @@ function M.probe_l3_ends(line, n, skip_len)
   if not skip_len and #line < n then
     return false, nil, 0, nil, 0
   end
-  local ok1, f_name, f_cnt = pcall(read_end_stack, line, 1)
+  local uni, plain
+  if f and H and H.line_kinds then
+    uni, plain = H.line_kinds(line, f)
+    if uni and total == n then
+      local name = H.item_name(uni)
+      return true, name, 1, name, 1, uni
+    end
+  end
+  local ok1, f_name, f_cnt = pcall(read_end_stack, line, 1, plain)
   if not ok1 or f_name == nil then
     return false, nil, 0, nil, 0
   end
   if n == 1 then
-    return true, f_name, f_cnt or 0, f_name, f_cnt or 0
+    return true, f_name, f_cnt or 0, f_name, f_cnt or 0, uni
   end
-  local okn, b_name, b_cnt = pcall(read_end_stack, line, n)
+  local okn, b_name, b_cnt = pcall(read_end_stack, line, n, plain)
   if not okn or b_name == nil then
     return false, f_name, f_cnt or 0, nil, 0
   end
-  return true, f_name, f_cnt or 0, b_name, b_cnt or 0
+  return true, f_name, f_cnt or 0, b_name, b_cnt or 0, uni
 end
 
 -- Level 4: deterministic interior spot-check at `mid = 2 + ((game.tick + key) % (n - 2))`.

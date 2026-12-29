@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "author": "Zenith contributors",
   "licence": "GPL-3.0",
+  "homepage": "https://github.com/Zenith-3D-Team/Zenith",
   "description": "Industrial machines with constrained transmissions, full pipe ports, packed PBR finishes and pack animation profiles.",
   "icon": "pumpjack",
   "shading": "pbr",
@@ -312,6 +313,30 @@
         }
       }
     },
+    "thruster": {
+      "parts": {
+        "spin_fan": {
+          "mode": "spin",
+          "axis": [
+            0,
+            1,
+            0
+          ],
+          "period": 0.53,
+          "speed": 1.0
+        },
+        "spin_rotor": {
+          "mode": "spin",
+          "axis": [
+            0,
+            1,
+            0
+          ],
+          "period": 0.53,
+          "speed": -1.0
+        }
+      }
+    },
     "space-platform-hub": {
       "nodes": {
         "HubUpperLid": "lid_hub_upper",
@@ -340,7 +365,7 @@
             0.0,
             0.707107
           ],
-          "angle": 1.2,
+          "angle": -1.2,
           "types": [
             "cargo-pod"
           ],
@@ -354,7 +379,7 @@
             0.0,
             -0.707107
           ],
-          "angle": 1.2,
+          "angle": -1.2,
           "types": [
             "cargo-pod"
           ],

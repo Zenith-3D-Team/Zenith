@@ -25,6 +25,8 @@ static var forced_off := Settings.arg_value("--night-vision-fx=") == "off"
 ## 0..1: how far night vision is on (what main.gd feeds).
 var level := 0.0:
 	set(v):
+		if v == level:
+			return  # (told every frame: each number set sends the material again)
 		level = v
 		_update()
 

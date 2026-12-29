@@ -2,6 +2,7 @@
 
 #include "lines_v2_wire.h"
 #include "lines_v2_wire_calls.h"
+#include "wire_count.h"
 
 #include <algorithm>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,6 +20,7 @@ namespace lines_v2 {
 
 namespace {
 
+uint64_t temp_uid(); // (defined below)
 static bool wall_quiet_at_stop(const Line &L, int32_t li, int32_t wall_quiet, int32_t d,
 		const std::vector<char> &shift_blocks) {
 	if (wall_quiet <= 0 || d <= 0 || d > wall_quiet || L.next_line == li || L.blocks.empty() ||
@@ -252,6 +255,91 @@ int compose(Engine &eng, int32_t li, const std::vector<char> &shift_blocks, int3
 	return 1;
 }
 
+// Unknown items GAP apart from behind place `from` up to `to` into `added`, none on a piece `skip` names. How many.
+template <class Skip>
+int fill_unknown(const Engine &eng, const Line &L, int32_t from, int32_t to, int32_t kind, int32_t stack,
+		std::vector<SnapItem> &added, Skip skip) {
+	int n = 0;
+	for (int32_t at = from + GAP; at + GAP <= to && at < L.length; at += GAP) {
+		const int32_t P = eng.piece_at(L, at);
+		if (P < 0) {
+			break;
+		}
+		const int64_t pk = eng.pieces[size_t(P)].key;
+		if (skip(pk)) {
+			continue;
+		}
+		SnapItem s;
+		s.piece = pk;
+		s.pos = at - eng.pieces[size_t(P)].off;
+		s.uid = temp_uid();
+		s.kind = kind;
+		s.stack = stack;
+		added.push_back(s);
+		n++;
+	}
+	return n;
+}
+
+// (BUS_STAND_FILL) A read with the ids and places of the one before of its piece: items only go forward, so the lane stood
+// in between, and what stands without a gap touches something ahead. Where the engine has room ahead of the read's front up
+// to the next item, that room is full in the game. Not when a piece on the way was read since the first of the two: that
+// read says itself what is there. Nor when a circuit or frost ever stopped one of them: what stands there can touch nothing
+// (ever: a stop is told at its update's tick, after the read's, and the row still stands when it ends). `it`: the read's items as they came (uid, kind, place, stack), front first.
+bool stand_fill(Engine &eng, WireStats &st, int64_t key, int32_t pi, int64_t tick, const int64_t *it, int64_t n) {
+	uint64_t h = 1469598103934665603ull;
+	bool packed = n >= 2;
+	for (int64_t q = 0; q < n; ++q) {
+		h = (h ^ uint64_t(it[q * 4])) * 1099511628211ull;
+		h = (h ^ uint64_t(it[q * 4 + 2])) * 1099511628211ull;
+		packed = packed && (q == 0 || it[q * 4 + 2] - it[(q - 1) * 4 + 2] == GAP);
+	}
+	WireStats::StandSeen &seen = st.stand_seen[key];
+	const WireStats::StandSeen was = seen;
+	if (tick < was.tick) {
+		return false;
+	}
+	seen = { tick, h };
+	if (!packed || was.tick < 0 || was.tick >= tick || was.hash != h) {
+		return false;
+	}
+	const Piece &P = eng.pieces[size_t(pi)];
+	const Line &L = eng.lines[size_t(P.line)];
+	const int32_t front = P.off + int32_t(it[2]);
+	if (L.next_line == L.id) {
+		return false;
+	}
+	std::vector<PItem> all;
+	line_all(eng, L, all);
+	int32_t ahead = INT32_MIN;
+	bool there = false;
+	for (const PItem &p : all) {
+		if (p.place < front) {
+			ahead = std::max(ahead, p.place);
+		}
+		there = there || (p.place == front && p.uid == uint64_t(it[0]));
+	}
+	if (!there || ahead == INT32_MIN || front - ahead < 2 * GAP) {
+		return false;
+	}
+	std::vector<SnapItem> added;
+	bool not_known = P.stopped || st.stand_stops.count(key) > 0;
+	const int k = fill_unknown(eng, L, front - GAP * ((front - ahead) / GAP), front, int32_t(it[1]), int32_t(it[3]), added, [&](int64_t pk) {
+		auto r = st.stand_seen.find(pk);
+		const int32_t q = eng.piece_index(pk);
+		not_known = not_known || (pk != key && r != st.stand_seen.end() && r->second.tick > was.tick) ||
+				st.stand_stops.count(pk) > 0 || (q >= 0 && eng.pieces[size_t(q)].stopped);
+		return false;
+	});
+	if (k == 0 || not_known) {
+		return false;
+	}
+	compose(eng, P.line, {}, 0, {}, added);
+	st.stand_fills++;
+	st.stand_fill_items += k;
+	return true;
+}
+
 // Whether line `li` is a splitter input (END_SPLIT) or feeds one through END_NEXT hops (joined bus chains only;
 // excludes rings, END_DEAD, END_SINK, and END_SIDE side-loads).
 bool is_splitter_chain(const Engine &eng, int32_t li) {
@@ -375,6 +463,8 @@ void shift_run(Engine &eng, const Line &L, int32_t d, int32_t lo, int32_t hi, st
 	std::vector<PItem> all;
 	line_all(eng, L, all);
 	const int32_t reach = GAP + (d < 0 ? -d : d);
+	// (BUS_SHIFT_TOUCH) behind a shift towards the end: only what stood against the items read
+	const int32_t reach_back = d < 0 && (st.bus_fix & BUS_SHIFT_TOUCH) ? GAP + 2 : reach;
 	int32_t a = -1, b = -1;
 	for (size_t q = 0; q < all.size(); ++q) {
 		if (all[q].place >= lo && all[q].place <= hi && moved.count(all[q].uid)) {
@@ -445,8 +535,12 @@ void shift_run(Engine &eng, const Line &L, int32_t d, int32_t lo, int32_t hi, st
 		a--;
 	}
 	while (b + 1 < int32_t(all.size()) && moved.count(all[size_t(b) + 1].uid) &&
-			all[size_t(b) + 1].place - all[size_t(b)].place <= reach) {
+			all[size_t(b) + 1].place - all[size_t(b)].place <= reach_back) {
 		b++;
+	}
+	if (reach_back != reach && b + 1 < int32_t(all.size()) && moved.count(all[size_t(b) + 1].uid) &&
+			all[size_t(b) + 1].place - all[size_t(b)].place <= reach) {
+		st.shifts_touch++;
 	}
 	size_t before = moved.size();
 	std::unordered_map<uint64_t, int32_t> keep;
@@ -696,10 +790,18 @@ int8_t paired_output(const Engine &eng, const SideLines &sl, const int64_t *flat
 // the side li is an input or an output of).
 int32_t find_near_j(const Engine &eng, const WireStats &st, int32_t li, uint64_t uid) {
 	const int32_t at = find_near(eng, li, uid);
+	const Line &L = eng.lines[size_t(li)];
+	if (at < 0 && L.end == END_SIDE && L.jn >= 0 && size_t(L.jn) < eng.joins.size()) {
+		// (--belt-v2-ug-join, --belt-v2-side-back) let onto the main lane by the rule, but the game's read has it on the side lane still: it
+		// comes from there, else the put is refused and the main lane's own read then takes the only one
+		const SideJoin &J = eng.joins[size_t(L.jn)];
+		if ((Engine::side_back || J.mode == MODE_UG_IN || J.mode == MODE_UG_OUT) && J.main_line >= 0 && line_has(eng, J.main_line, uid)) {
+			return J.main_line;
+		}
+	}
 	if (at >= 0 || st.junc.empty()) {
 		return at;
 	}
-	const Line &L = eng.lines[size_t(li)];
 	const int32_t ends[2] = { L.pieces.front(), L.pieces.back() };
 	for (int32_t pi : ends) {
 		auto it = st.jrole.find(eng.pieces[size_t(pi)].key);
@@ -857,7 +959,7 @@ static bool side_output_backed(const Engine &eng, const SplitSide &S, int half, 
 		const Line &IL = eng.lines[size_t(S.in_line[half])];
 		if (IL.count() > 0) {
 			const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-			const int target = IL.items[size_t(IL.head)].kind == S.filter ? fh : 1 - fh;
+			const int target = eng.filter_takes(S.filter, IL.items[size_t(IL.head)].kind, IL.items[size_t(IL.head)].uid) ? fh : 1 - fh;
 			return S.out_line[target] >= 0 && out_line_backed(eng, S.out_line[target], now);
 		}
 	}
@@ -931,7 +1033,7 @@ static bool side_target_free_flowing(const Engine &eng, const SplitSide &S, int 
 			return false;
 		}
 		const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-		const int target = (kind == S.filter) ? fh : (1 - fh);
+		const int target = eng.filter_takes(S.filter, kind, front_uid) ? fh : (1 - fh);
 		return out_line_free_flowing(eng, S.out_line[target], now);
 	}
 	if (S.out_prio >= 0) {
@@ -1282,15 +1384,17 @@ static bool try_same_line_packed_case_a(Engine &eng, WireStats &st, int32_t li, 
 	if (best_k == 0 || (R.size() >= 2 && best_v < 2)) {
 		return false;
 	}
+	// (BUS_NAMES_LEAVE: the whole run; a run cut at 64 pushed out names that belong right beside it, on the same lane)
+	const int32_t run_max = (st.bus_fix & BUS_NAMES_LEAVE) ? INT32_MAX : 64;
 	int32_t run_lo = min_idx, run_hi = max_idx;
 	while (run_lo > 0 && all[size_t(run_lo)].place - all[size_t(run_lo - 1)].place <= GAP + 2 &&
 			all[size_t(run_lo - 1)].uid != 0 && all[size_t(run_lo - 1)].kind == rk &&
-			all[size_t(run_lo - 1)].stack == rs && (run_hi - run_lo + 1) < 64) {
+			all[size_t(run_lo - 1)].stack == rs && (run_hi - run_lo + 1) < run_max) {
 		run_lo--;
 	}
 	while (run_hi + 1 < int32_t(all.size()) && all[size_t(run_hi + 1)].place - all[size_t(run_hi)].place <= GAP + 2 &&
 			all[size_t(run_hi + 1)].uid != 0 && all[size_t(run_hi + 1)].kind == rk &&
-			all[size_t(run_hi + 1)].stack == rs && (run_hi - run_lo + 1) < 64) {
+			all[size_t(run_hi + 1)].stack == rs && (run_hi - run_lo + 1) < run_max) {
 		run_hi++;
 	}
 	for (int32_t i = min_idx; i <= max_idx; ++i) {
@@ -1324,38 +1428,54 @@ static bool try_same_line_packed_case_a(Engine &eng, WireStats &st, int32_t li, 
 	if (int32_t(all.size()) <= max_idx) {
 		return false;
 	}
-	Event reb;
-	reb.tick = tick;
-	reb.kind = EV_REBUILD;
-	reb.flags = EVF_WIRE;
-	reb.piece = eng.pieces[size_t(eng.lines[size_t(li)].pieces.front())].key;
-	reb.packed_permutation = true;
-	reb.snap.reserve(all.size());
-	for (int32_t i = 0; i < int32_t(all.size()); ++i) {
-		const PItem &dst = all[size_t(i)];
-		const int32_t dpi = eng.piece_at(eng.lines[size_t(li)], dst.place);
-		if (dpi < 0) {
-			return false;
+	// (a run longer than 64 isn't turned, turned whole the bus lost more: the names that left it go, the belt read is put right)
+	const bool turn = !(st.bus_fix & BUS_NAMES_LEAVE) || perm_len <= 64;
+	if (st.bus_fix & BUS_NAMES_LEAVE) {
+		// the names that leave at one end get unknown ones where they stand; the turn then brings those to the other end
+		const int32_t n_leave = std::min(std::abs(best_k), perm_len);
+		for (int32_t q = 0; q < n_leave; ++q) {
+			const uint64_t uid = all[size_t(best_k > 0 ? min_idx + q : max_idx - q)].uid;
+			if (!provisional(uid) && !rset.count(uid) && JunctionCalls::relabel(eng, tick, piece_key, uid, temp_uid())) {
+				events++;
+			}
 		}
-		const PItem &src = (i >= min_idx && i <= max_idx)
-				? all[size_t(min_idx + (((i - min_idx + best_k) % perm_len + perm_len) % perm_len))]
-				: dst;
-		SnapItem sn;
-		sn.piece = eng.pieces[size_t(dpi)].key;
-		sn.pos = dst.place - eng.pieces[size_t(dpi)].off;
-		sn.uid = src.uid;
-		sn.kind = src.kind;
-		sn.stack = src.stack;
-		sn.spoil_tick = src.spoil_tick;
-		sn.observed_gap = dst.observed_gap;
-		if (!provisional(src.uid)) {
-			sn.put_tick = src.put_tick;
-			sn.from_line = src.from_line;
-		}
-		reb.snap.push_back(sn);
+		st.names_left++;
+		line_all(eng, eng.lines[size_t(li)], all);
 	}
-	eng.apply_now(reb);
-	events++;
+	if (turn) {
+		Event reb;
+		reb.tick = tick;
+		reb.kind = EV_REBUILD;
+		reb.flags = EVF_WIRE;
+		reb.piece = eng.pieces[size_t(eng.lines[size_t(li)].pieces.front())].key;
+		reb.packed_permutation = true;
+		reb.snap.reserve(all.size());
+		for (int32_t i = 0; i < int32_t(all.size()); ++i) {
+			const PItem &dst = all[size_t(i)];
+			const int32_t dpi = eng.piece_at(eng.lines[size_t(li)], dst.place);
+			if (dpi < 0) {
+				return false;
+			}
+			const PItem &src = (i >= min_idx && i <= max_idx)
+					? all[size_t(min_idx + (((i - min_idx + best_k) % perm_len + perm_len) % perm_len))]
+					: dst;
+			SnapItem sn;
+			sn.piece = eng.pieces[size_t(dpi)].key;
+			sn.pos = dst.place - eng.pieces[size_t(dpi)].off;
+			sn.uid = src.uid;
+			sn.kind = src.kind;
+			sn.stack = src.stack;
+			sn.spoil_tick = src.spoil_tick;
+			sn.observed_gap = dst.observed_gap;
+			if (!provisional(src.uid)) {
+				sn.put_tick = src.put_tick;
+				sn.from_line = src.from_line;
+			}
+			reb.snap.push_back(sn);
+		}
+		eng.apply_now(reb);
+		events++;
+	}
 	line_all(eng, eng.lines[size_t(li)], all);
 	lmap.clear();
 	for (size_t i = 0; i < all.size(); ++i) {
@@ -1399,10 +1519,312 @@ struct Dec {
 
 constexpr int64_t HOLD_OPEN = INT64_MAX;
 
+// (--belt-v2-cross-kept) What a read of a splitter's input still shows on the input had not crossed by the read's tick; at
+// place p it can't cross before p / speed more ticks. An item the engine has behind the splitter already gets a fate that
+// says so: the replay goes back to its crossing, so the row behind it and the side's turn go back too. One that has left
+// the output's line as well (another speed or another splitter right behind it) is held from its crossing instead: a fate
+// doesn't look further than that line. A crossing that can't be taken back (its picture is out, the ring is too short, a
+// piece was set since) stays; the input then waits until the item after it is due, and the read is not compared (the
+// places differ by what is over, and the names of drawn items would be swapped).
+struct KeptWord {
+	int64_t tick = 0; // the read's
+	int64_t not_before = 0;
+};
+
+void kept_on_input(Engine &eng, WireStats &st, const Ob &o, int32_t oi, const int64_t *flat, int32_t si, int32_t role,
+		const WireJunction &J, std::vector<Dec> &decs, std::unordered_map<uint64_t, KeptWord> &kept) {
+	const SideLines sl = side_lines(eng, J);
+	const int32_t li = sl.in[role];
+	if (li < 0 || o.n <= 0 || eng.lines[size_t(li)].end != END_SPLIT || size_t(si) >= eng.sides.size()) {
+		return;
+	}
+	int64_t &newest = st.kept_tick[int64_t(si) * 2 + role];
+	const bool older = o.tick < newest; // (than the last: its places are over, what it shows on the input still counts)
+	newest = std::max(newest, o.tick);
+	const int64_t speed = std::max<int64_t>(1, eng.lines[size_t(li)].speed);
+	static thread_local std::vector<std::pair<int64_t, uint64_t>> rd; // [place, uid], front first
+	rd.clear();
+	for (int64_t q = 0; q < o.n; ++q) {
+		rd.push_back({ flat[o.at + q * 4 + 2], uint64_t(flat[o.at + q * 4]) });
+	}
+	std::sort(rd.begin(), rd.end());
+	const int64_t drawn = st.drawn_tick.v.load(std::memory_order_relaxed);
+	int64_t set = -1;
+	for (int32_t x : { sl.in[0], sl.in[1], sl.out[0], sl.out[1] }) {
+		if (x >= 0) {
+			set = std::max(set, eng.lines[size_t(x)].set_tick);
+		}
+	}
+	struct Over {
+		int64_t tick; // it crossed here
+		uint64_t uid;
+		int64_t bound; // the first tick it may cross is the one after
+		bool far; // no longer on the output's line
+	};
+	static thread_local std::vector<Over> back;
+	back.clear();
+	const SplitPredState &P = eng.sides[size_t(si)].pred;
+	size_t stays = 0;
+	for (const auto &r : rd) {
+		Loc w;
+		if (r.second == 0 || provisional(r.second) || find_in_line(eng, li, r.second, w)) {
+			continue;
+		}
+		Over v = { -1, r.second, o.tick + std::max<int64_t>(0, r.first) / speed, false };
+		for (int c = 0; c < 2 && v.tick < 0; ++c) {
+			if (sl.out[c] >= 0 && find_in_line(eng, sl.out[c], r.second, w) && w.from_line == li) {
+				v.tick = w.put_tick;
+			}
+		}
+		for (uint8_t i = 0; i < P.cross_hist_n && v.tick < 0; ++i) {
+			const SplitCrossRec &c = P.cross_hist[(P.cross_hist_head + SplitPredState::CROSS_HIST_CAP - 1 - i) %
+					SplitPredState::CROSS_HIST_CAP];
+			if (c.uid == r.second && c.src_half == role && c.tick <= o.tick) {
+				v.tick = c.tick;
+				v.far = true;
+			}
+		}
+		if (v.tick < 0 || v.tick > o.tick) {
+			continue;
+		}
+		st.kept_seen++;
+		if (v.tick <= drawn) {
+			st.kept_drawn++;
+			stays++;
+		} else if (v.tick <= set || o.tick - v.tick >= int64_t(eng.held())) {
+			st.kept_late++;
+			stays++;
+		} else {
+			back.push_back(v);
+		}
+	}
+	if (!back.empty() && stays == 0 && rd[0].second != back[0].uid && !provisional(rd[0].second)) {
+		// (names swapped: the compare gives the first one back the name of the read's front, whose word this is)
+		back.push_back({ o.tick, rd[0].second, o.tick + std::max<int64_t>(0, rd[0].first) / speed, false });
+		st.kept_back--;
+	}
+	for (size_t i = 0; i < back.size(); ++i) {
+		const int64_t bound = back[i].bound;
+		Dec d;
+		d.side = si;
+		d.half = role;
+		d.tick = o.tick;
+		d.key = o.piece;
+		d.ob = oi;
+		d.outcome = OUT_BACK;
+		d.uid = back[i].uid;
+		if (back[i].far) {
+			d.kind = 1;
+			d.from = back[i].tick;
+			d.until = std::max(bound, o.tick);
+			st.kept_far++;
+		} else {
+			d.kind = 0;
+			d.fate.uid = back[i].uid;
+			d.fate.not_before = bound;
+			d.fate.expire = bound + 2 * int64_t(eng.window());
+			kept[back[i].uid] = { o.tick, bound };
+		}
+		decs.push_back(d);
+		st.kept_back++;
+	}
+	if (stays > 0 || older) {
+		st.kept_skip.push_back(oi);
+	}
+	if (stays > 0 && !older) {
+		const int64_t slot = (GAP + speed - 1) / speed;
+		const size_t i = std::min(stays, rd.size() - 1);
+		const int64_t until = o.tick + std::max<int64_t>(0, rd[i].first) / speed + int64_t(stays - i) * slot;
+		if (until > o.tick) {
+			Dec d;
+			d.kind = 1;
+			d.side = si;
+			d.half = role;
+			d.from = o.tick + 1;
+			d.until = until;
+			d.tick = o.tick;
+			d.key = o.piece;
+			d.ob = oi;
+			d.outcome = OUT_HOLD;
+			decs.push_back(d);
+			st.kept_waits++;
+		}
+	}
+}
+
+// (--belt-v2-cross-date) The items gone from a splitter's input between two reads, each with the latest tick both reads
+// allow. The read's front stood a slot (64) behind the last one gone and has walked since that crossed, its first step on
+// the crossing's own tick; the ones ahead of that crossed a slot's walk earlier each; none before it can have walked to
+// the end from where the read before had it. Where the read's front was packed behind it and is still walking the tick is
+// exact, else the crossing may have been earlier (the engine's own then stands). Not before the picture that is out, and
+// an item a hint named keeps the hint's word. True: the read's crossings are all told.
+bool date_gone(Engine &eng, WireStats &st, const Ob &o, int32_t oi, const int64_t *flat, int32_t si, int32_t role,
+		const WireJunction &J, const std::unordered_set<uint64_t> &hinted, std::vector<Dec> &decs) {
+	const SideLines sl = side_lines(eng, J);
+	const int32_t li = sl.in[role];
+	if (li < 0 || eng.lines[size_t(li)].end != END_SPLIT || size_t(si) >= eng.sides.size()) {
+		return false;
+	}
+	std::vector<std::pair<int64_t, uint64_t>> rd; // [place, uid], front first
+	for (int64_t q = 0; q < o.n; ++q) {
+		rd.push_back({ flat[o.at + q * 4 + 2], uint64_t(flat[o.at + q * 4]) });
+	}
+	std::sort(rd.begin(), rd.end());
+	WireStats::DateRead &pr = st.date_read[int64_t(si) * 2 + role];
+	if (o.tick <= pr.tick) {
+		return false;
+	}
+	WireStats::DateRead was;
+	std::swap(was, pr);
+	pr.tick = o.tick;
+	pr.items = rd;
+	const bool skipped = std::find(st.kept_skip.begin(), st.kept_skip.end(), oi) != st.kept_skip.end();
+	if (skipped || was.tick < 0 || o.tick - was.tick >= int64_t(eng.held())) {
+		return false;
+	}
+	const Line &L = eng.lines[size_t(li)];
+	const int64_t speed = std::max<int64_t>(1, L.speed), slot = (GAP + speed - 1) / speed;
+	auto in_read = [&](uint64_t u) {
+		for (const auto &r : rd) {
+			if (r.second == u) {
+				return true;
+			}
+		}
+		return false;
+	};
+	std::vector<std::pair<int64_t, uint64_t>> gone; // [place in the read before, -1 not in it; uid], in order
+	for (const auto &p : was.items) {
+		if (!in_read(p.second)) {
+			gone.push_back(p);
+		}
+	}
+	// what came and went between the two reads: ahead of the read's front on the engine's line
+	Loc f;
+	if (!rd.empty() && find_in_line(eng, li, rd[0].second, f)) {
+		for (size_t i = size_t(L.head); i < size_t(L.head) + size_t(f.index) && i < L.items.size(); ++i) {
+			const uint64_t u = L.items[i].uid;
+			bool known = provisional(u) || in_read(u);
+			for (const auto &g : gone) {
+				known = known || g.second == u;
+			}
+			if (!known) {
+				gone.push_back({ -1, u });
+			}
+		}
+	}
+	if (gone.empty()) {
+		return false;
+	}
+	const int64_t drawn = std::min(st.drawn_tick.v.load(std::memory_order_relaxed), o.tick - 1);
+	int64_t hi = o.tick;
+	bool exact = false;
+	if (!rd.empty()) {
+		const int64_t walked = GAP - std::min<int64_t>(GAP, std::max<int64_t>(0, rd[0].first));
+		hi = o.tick + 1 - (walked + speed - 1) / speed;
+		for (const auto &p : was.items) {
+			exact = exact || (p.second == rd[0].second && gone.back().first >= 0 && p.first - gone.back().first == GAP &&
+					rd[0].first > 0);
+		}
+	}
+	for (size_t i = gone.size(); i-- > 0;) {
+		const uint64_t u = gone[i].second;
+		const int64_t lo = std::min(o.tick, was.tick + (gone[i].first >= 0 ? gone[i].first / speed : 0) + 1);
+		const int64_t at = std::min(o.tick, std::max({ hi, lo, drawn + 1 }));
+		const bool sure = (exact && i + 1 == gone.size() && at == hi) || at == lo;
+		hi = at - slot;
+		bool told = provisional(u) || hinted.count(u) > 0;
+		for (const Fate &x : eng.sides[size_t(si)].fates) {
+			told = told || (x.uid == u && x.out >= 0);
+		}
+		Loc w;
+		int64_t crossed = -1; // here
+		bool out = false;
+		for (int c = 0; c < 2 && !out; ++c) {
+			if (sl.out[c] >= 0 && find_in_line(eng, sl.out[c], u, w) && w.from_line == li) {
+				crossed = w.put_tick;
+				out = true;
+			}
+		}
+		if (told || (!out && !find_in_line(eng, li, u, w)) || (out && (crossed <= drawn || crossed == at)) ||
+				(out && crossed < at && !sure && crossed >= lo)) {
+			continue;
+		}
+		Dec d;
+		d.kind = 0;
+		d.side = si;
+		d.half = role;
+		d.fate.uid = u;
+		d.fate.at = at;
+		d.fate.not_before = std::max<int64_t>(0, (sure ? at : lo) - 1);
+		d.fate.expire = o.tick + 2 * int64_t(eng.window());
+		d.tick = o.tick;
+		d.key = o.piece;
+		d.ob = oi;
+		d.outcome = OUT_FATE;
+		d.uid = u;
+		decs.push_back(d);
+		st.dated++;
+	}
+	return true;
+}
+
+// (--belt-v2-cross-kept) One item's words put together: a fate replaces an earlier one of the same item, and neither word
+// may be lost by that. A word of the read's tick or older that names the crossing itself (a hint) wins.
+void merge_kept(Engine &eng, std::vector<Dec> &decs, const std::unordered_map<uint64_t, KeptWord> &kept, int64_t window) {
+	static thread_local std::unordered_set<uint64_t> told;
+	told.clear();
+	for (const Dec &d : decs) {
+		if (d.kind == 0 && d.fate.at >= 0) {
+			told.insert(d.fate.uid);
+		}
+	}
+	size_t n = 0;
+	for (size_t i = 0; i < decs.size(); ++i) {
+		Dec d = decs[i];
+		if (d.kind == 0 && d.side >= 0 && size_t(d.side) < eng.sides.size()) {
+			if (d.fate.at < 0 && d.fate.not_before > 0) {
+				if (told.count(d.fate.uid)) {
+					continue; // (the word with a date carries the bound, below)
+				}
+				const auto k = kept.find(d.fate.uid);
+				if (k != kept.end()) {
+					d.fate.not_before = std::max(d.fate.not_before, k->second.not_before);
+				}
+				for (const Fate &f : eng.sides[size_t(d.side)].fates) {
+					if (f.uid == d.fate.uid && f.at > d.fate.not_before) {
+						d.fate.at = f.at;
+						d.fate.out = f.out;
+						d.fate.expire = std::max(d.fate.expire, f.expire);
+					}
+				}
+			} else if (d.fate.at >= 0 && d.fate.not_before == 0) {
+				int64_t nb = 0;
+				const auto k = kept.find(d.fate.uid);
+				if (k != kept.end() && d.tick > k->second.tick) {
+					nb = k->second.not_before;
+				} else if (k == kept.end()) {
+					for (const Fate &f : eng.sides[size_t(d.side)].fates) {
+						if (f.uid == d.fate.uid) {
+							nb = f.not_before;
+						}
+					}
+				}
+				if (nb > 0 && nb < d.tick) {
+					d.fate.not_before = nb;
+					d.fate.at = std::max(d.fate.at, nb + 1);
+					d.fate.expire = std::max(d.fate.expire, d.fate.at + 2 * window);
+				}
+			}
+		}
+		decs[n++] = d;
+	}
+	decs.resize(n);
+}
+
 // The evidence of one update (obs sorted by tick, the engine at the oldest one; it ends further on and is taken back by
 // the caller). Hints, rows, sh and the reads of junction pieces become fates and holds: nothing is written here.
 void evidence(Engine &eng, WireStats &st, const std::vector<Ob> &obs, const int64_t *flat, std::vector<Dec> &decs,
-		std::vector<uint8_t> &ob_out) {
+		std::vector<uint8_t> &ob_out, std::unordered_map<uint64_t, KeptWord> &kept) {
 	const int64_t window = int64_t(eng.window());
 	// ids a hint of this update has on an output: an absent-output item of the same id is the fate's business
 	static thread_local std::unordered_set<uint64_t> hinted;
@@ -1589,7 +2011,11 @@ void evidence(Engine &eng, WireStats &st, const std::vector<Ob> &obs, const int6
 			} else {
 				// STANDS: a row [since, f0, f1]
 				st.ev_row++;
-				const int64_t since = flat[o.at];
+				int64_t since = flat[o.at];
+				if (st.row_since_max > 0 && since < o.tick - st.row_since_max) {
+					since = o.tick - st.row_since_max;
+					st.row_since_cut++;
+				}
 				const bool row_holds = (st.bus_fix & BUS_ROW_HOLDS) != 0;
 				const bool row_flow_free = row_holds && ((st.bus_fix & BUS_ROW_FLOW_FREE) != 0);
 				const bool row_flow_stand = row_holds && !row_flow_free && ((st.bus_fix & BUS_ROW_FLOW_STAND) != 0);
@@ -1990,6 +2416,9 @@ void evidence(Engine &eng, WireStats &st, const std::vector<Ob> &obs, const int6
 			const int64_t hk = int64_t(si) * 2 + role;
 			bool gone = false;
 			const Line &L = eng.lines[size_t(eng.pieces[size_t(pi)].line)];
+			if (st.cross_kept) {
+				kept_on_input(eng, st, o, int32_t(oi), flat, si, role, J, decs, kept);
+			}
 			if (!L.blocks.empty() && L.pieces.front() == pi && L.count() > 0) {
 				const Item &fr = L.items[size_t(L.head)];
 				const int32_t fplace = L.blocks[0].place;
@@ -2004,7 +2433,20 @@ void evidence(Engine &eng, WireStats &st, const std::vector<Ob> &obs, const int6
 					if (gone && o.n > 0 && provisional(fr.uid)) {
 						gone = false; // (ours for the loader fill's put: the read names the game's)
 					}
-					if (gone) {
+					if (gone && o.n > 0 && st.cross_kept) {
+						// not in the read because the engine is ahead (the read's items crossed here already), not because
+						// it crossed in the game: that shows only with an item of the read behind it
+						bool behind = false;
+						for (int64_t q = 0; q < o.n && !behind; ++q) {
+							Loc w;
+							behind = find_in_line(eng, eng.pieces[size_t(pi)].line, uint64_t(flat[o.at + q * 4]), w);
+						}
+						if (!behind) {
+							gone = false;
+							st.kept_not_gone++;
+						}
+					}
+					if (gone && !(st.cross_date && date_gone(eng, st, o, int32_t(oi), flat, si, role, J, hinted, decs))) {
 						Dec d;
 						d.kind = 0;
 						d.side = si;
@@ -2070,6 +2512,9 @@ void evidence(Engine &eng, WireStats &st, const std::vector<Ob> &obs, const int6
 						}
 					}
 				}
+			}
+			if (st.cross_date && !gone) {
+				date_gone(eng, st, o, int32_t(oi), flat, si, role, J, hinted, decs); // (over here already, on another tick)
 			}
 			auto oh = st.open_holds.find(hk);
 			const bool row_flow_on = ((st.bus_fix & BUS_ROW_HOLDS) != 0) &&
@@ -3116,6 +3561,7 @@ int sink_seen(Engine &eng, int32_t pi, const Ob &o, const int64_t *flat, WireSta
 	int64_t at = o.tick;
 	bool found_lag = false;
 	bool use_ew_budget = false;
+	bool creeping = false;
 	int32_t ew_amount = 0;
 	if (wall_update && same_state) {
 		at = o.tick;
@@ -3140,7 +3586,31 @@ int sink_seen(Engine &eng, int32_t pi, const Ob &o, const int64_t *flat, WireSta
 				break;
 			}
 		}
-		if (st.ew_budget && o.type == OBS_WALL && P.shape != SHAPE_LOADER && fs.tick >= 0 && fs.uid != 0 && fs.uid != uid) {
+		// (creep_budget) A read or a wall that shows the lane slower than half the belt's speed since the one before: it goes as
+		// far as that shows and stands. A wall with the same front item a little further on had no limit at all.
+		if (st.creep_budget && P.shape != SHAPE_LOADER && uid_idx >= 0 && fs.uid != 0 && fs.tick >= 0 && o.tick > fs.tick) {
+			const int32_t d = std::max<int32_t>(0, all[size_t(uid_idx)].place - (P.off + pos));
+			// (a lane that runs shows its front place at every wall, the item named only when it is read: a full one that went two
+			// items and 16 on names the same item 16 further on. Such a way, at full speed but for whole items, is no creeping)
+			const int64_t full = int64_t(L.speed) * (o.tick - fs.tick);
+			const bool runs = o.type == OBS_WALL && uid == fs.uid && full >= GAP && (full - (fs.pos - pos)) % GAP == 0;
+			st.creep_runs += runs && 2 * int64_t(d) < full;
+			if (!runs && 2 * int64_t(d) < full) {
+				if (d == 0) {
+					st.creep_stays++; // (the engine has that item there already, or past it: the line stays held)
+					return 0;
+				}
+				creeping = true;
+				use_ew_budget = true;
+				st.creep_lets++;
+				// (each item that leaves on the way costs its place on the tick it leaves, plus 1: the budget's measure)
+				ew_amount = d;
+				for (int32_t q = 0; q < uid_idx; ++q) {
+					ew_amount += all[size_t(q)].place % L.speed + 1;
+				}
+			}
+		}
+		if (!creeping && st.ew_budget && o.type == OBS_WALL && P.shape != SHAPE_LOADER && fs.tick >= 0 && fs.uid != 0 && fs.uid != uid) {
 			use_ew_budget = true;
 			const int32_t target = P.off + pos;
 			if (uid_idx == 0) {
@@ -3192,7 +3662,9 @@ int sink_seen(Engine &eng, int32_t pi, const Ob &o, const int64_t *flat, WireSta
 	} else {
 		st.sink_frees++;
 		st.sink_guess.erase(P.key);
-		st.sink_confirmed_free.insert(P.key);
+		if (!creeping) {
+			st.sink_confirmed_free.insert(P.key);
+		}
 	}
 	sink_trace_line(st, "seen", eng.tick(), P.key, "uid,pos,fs_tick,fs_uid,fs_pos,want", int64_t(uid), pos, fs.tick, int64_t(fs.uid),
 			fs.pos, want);
@@ -3240,6 +3712,8 @@ void Wire::set_junctions(WireStats &st, const int64_t *flat, int64_t size) {
 	st.jside.clear();
 	st.jrole.clear();
 	st.open_holds.clear();
+	st.kept_tick.clear();
+	st.date_read.clear();
 	st.row_flow.clear();
 	st.sendback_n.clear();
 	for (int64_t i = 0; i + 6 <= size; i += 6) {
@@ -3400,7 +3874,7 @@ static void sink_state_after(Engine &eng, const std::unordered_map<int64_t, Sink
 				st.sink_kept++;
 				sink_trace_line(st, "kept", eng.tick(), F.key, "state,born,guess,-,-,-", it->second.state, L.born,
 						st.sink_guess.count(F.key) ? st.sink_guess[F.key] : -1, 0, 0, 0);
-			} else if (!st.sink_guess_new && guess_new && F.shape != SHAPE_LOADER && it->second.state == 1 && !it->second.confirmed_free &&
+			} else if (st.sink_hold_rebuild && !st.sink_guess_new && guess_new && F.shape != SHAPE_LOADER && it->second.state == 1 && !it->second.confirmed_free &&
 					L.sink_free && !st.edge_owns(F.key, eng.tick())) {
 				L.sink_free = false;
 				L.stand_still = !L.blocks.empty() && L.blocks.front().place < F.length;
@@ -3444,7 +3918,7 @@ static void sink_state_after(Engine &eng, const std::unordered_map<int64_t, Sink
 					}
 				}
 			}
-			if (!inherited && !st.sink_guess_new && F.shape != SHAPE_LOADER && !st.edge_owns(F.key, eng.tick())) {
+			if (!inherited && st.sink_hold_rebuild && !st.sink_guess_new && F.shape != SHAPE_LOADER && !st.edge_owns(F.key, eng.tick())) {
 				st.front_seen.erase(F.key);
 				st.sink_confirmed_free.erase(F.key);
 				if (guess_new && L.sink_free) {
@@ -3720,6 +4194,7 @@ void Wire::rebuild_keep(Engine &eng, const std::vector<Piece> &pieces, const std
 			}
 		};
 		prune_dead(st->front_seen);
+		st->stand_seen.clear(); // (every line made again: two reads after it tell of a standing lane)
 		prune_dead(st->sink_guess);
 		prune_dead(st->edge_owned);
 		prune_dead(st->last_in_read);
@@ -3780,6 +4255,20 @@ int Wire::patch_keep(Engine &eng, const std::vector<Piece> &chg, const std::vect
 		sink_ext_after(eng, was_free, was_unread, new_unread, fp, deferred_unread, st != nullptr && !st->sink_guess_new);
 	}
 	budgets_after(eng, budgets);
+	if (st != nullptr && !st->stand_seen.empty()) {
+		// (BUS_STAND_FILL) a belt built, turned or mined on a line: a read from before says nothing of the room there is now
+		for (const Piece &c : chg) {
+			const int32_t pi = eng.piece_index(c.key);
+			if (pi >= 0 && eng.pieces[size_t(pi)].line >= 0) {
+				for (int32_t q : eng.lines[size_t(eng.pieces[size_t(pi)].line)].pieces) {
+					st->stand_seen.erase(eng.pieces[size_t(q)].key);
+				}
+			}
+		}
+		for (int64_t rk : rem) {
+			st->stand_seen.erase(rk);
+		}
+	}
 	if (st != nullptr) {
 		if (r == 1) {
 			auto prune_dead = [&](auto &m) {
@@ -3856,10 +4345,131 @@ static void note_input_fronts(WireStats &st, const int64_t *record) {
 	}
 }
 
+// (BUS_ROW_HINT_FRONTS, BUS_ROW_TEACH) The packed rows at the offsets `rows` of `flat`, with the hints at `hints`: `buf` gets
+// a copy with the rows changed and the hints made of them at its end. False when nothing changes (buf untouched).
+static bool rows_with_hints(const WireStats &st, const int64_t *flat, int64_t size, const std::vector<int64_t> &rows,
+		const std::vector<int64_t> &hints, std::vector<int64_t> &buf, WireStats &counts) {
+	const bool fronts = (st.bus_fix & BUS_ROW_HINT_FRONTS) != 0, teach = (st.bus_fix & BUS_ROW_TEACH) != 0;
+	if (rows.empty() || !(fronts || teach)) {
+		return false;
+	}
+	std::unordered_map<int64_t, int64_t> by_side; // unit * 2 + side -> its newest hint's offset
+	for (int64_t at : hints) {
+		by_side[flat[at + 1]] = at;
+	}
+	std::vector<int64_t> made;
+	bool changed = false;
+	for (int64_t at : rows) {
+		const auto hint = by_side.find(flat[at + 1]);
+		const bool hinted = hint != by_side.end() && flat[hint->second + 2] == flat[at + 2];
+		if (hinted) {
+			if (fronts && (flat[at + 4] == 0 || flat[at + 5] == 0)) {
+				if (!changed) {
+					buf.assign(flat, flat + size);
+					changed = true;
+				}
+				buf[size_t(at + 4)] = flat[hint->second + 5];
+				buf[size_t(at + 5)] = flat[hint->second + 6];
+				counts.row_hint_fronts++;
+			}
+		} else if (teach && (flat[at + 4] != 0 || flat[at + 5] != 0)) {
+			made.insert(made.end(), { OBS_HINT, flat[at + 1], flat[at + 2], 0, 0, flat[at + 4], flat[at + 5] });
+			counts.row_taught++;
+		}
+	}
+	if (made.empty()) {
+		return changed;
+	}
+	if (!changed) {
+		buf.assign(flat, flat + size);
+	}
+	buf.insert(buf.end(), made.begin(), made.end());
+	return true;
+}
+
+void WireStats::note_lane_read(Engine &eng, int64_t key, int64_t tick) {
+	ReadTicks &r = lane_reads[key];
+	r.at[r.next] = tick;
+	r.next = (r.next + 1) & 3;
+	std::vector<Event> gone;
+	eng.takes_read(key, tick, gone);
+	for (const Event &e : gone) {
+		if (eng.remove_event(e)) {
+			hand_takes_read++;
+		}
+	}
+	if (lane_reads.size() > 8192 && std::abs(tick - lane_reads_swept) > 120) {
+		lane_reads_swept = tick;
+		for (auto it = lane_reads.begin(); it != lane_reads.end();) {
+			int64_t newest = -1;
+			for (int64_t t : it->second.at) {
+				newest = std::max(newest, t);
+			}
+			it = newest < tick - 120 ? lane_reads.erase(it) : std::next(it);
+		}
+	}
+}
+
+bool WireStats::hand_pick_read(int64_t a, int64_t b, int64_t tick, int64_t within) {
+	hand_reads = true;
+	for (int64_t key : { a, b }) {
+		auto it = key > 0 ? lane_reads.find(key) : lane_reads.end();
+		if (it == lane_reads.end()) {
+			continue;
+		}
+		for (int64_t t : it->second.at) {
+			if (t >= 0 && t >= tick - within && t < tick) {
+				hand_takes_read++;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// (hand_reads) The packet's own reads, before any is applied (a read `sh` replays is an old one: not noted).
+static void note_reads(Engine &eng, const int64_t *flat, int64_t size, WireStats &st) {
+	int64_t i = 0;
+	while (i + 3 <= size) {
+		switch (flat[i]) {
+			case OBS_READ: {
+				if (i + 4 > size || flat[i + 3] < 0 || flat[i + 3] > (size - i - 4) / 4) {
+					return;
+				}
+				st.note_lane_read(eng, flat[i + 1], flat[i + 2]);
+				i += 4 + flat[i + 3] * 4;
+				break;
+			}
+			case OBS_WALL: i += 5; break;
+			case OBS_CHECK: i += 8; break;
+			case OBS_CHECK_EX: i += 11; break;
+			case OBS_HINT: i += 7; break;
+			case OBS_ROW: i += 6; break;
+			case OBS_HELD: i += 3; break;
+			case OBS_HRUN:
+				if (i + 10 > size || flat[i + 9] < 1 || flat[i + 9] > size - i - 10) {
+					return;
+				}
+				i += 10 + flat[i + 9];
+				break;
+			case OBS_SPOIL:
+				if (flat[i + 1] < 0 || flat[i + 1] > (size - i - 3) / 2) {
+					return;
+				}
+				i += 3 + flat[i + 1] * 2;
+				break;
+			default: return;
+		}
+	}
+}
+
 // (M2) `sh` says an input was found as its last `sl` left it: that last read is replayed as a read at the `sh`'s tick (the
 // comparison then treats it as any other), and every read of a splitter input is kept for the next one.
 void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until, std::vector<int64_t> &out,
 		WireStats &st) {
+	if (st.hand_reads && !st.compare_only) {
+		note_reads(eng, flat, size, st);
+	}
 	if (st.junc.empty() || !st.hints) {
 		observe_impl(eng, flat, size, until, out, st);
 		return;
@@ -3867,6 +4477,7 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 	std::vector<int64_t> extra;
 	std::vector<int64_t> held; // [piece, tick] of every sh
 	std::vector<int64_t> fronts; // offsets evaluated after retaining packet's own full reads
+	std::vector<int64_t> rows, hints; // offsets of the packed rows and of the hints
 	int64_t i = 0;
 	while (i + 3 <= size) {
 		const int64_t type = flat[i];
@@ -3875,7 +4486,7 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 				break;
 			}
 			const int64_t n = flat[i + 3];
-			if (n < 0 || i + 4 + n * 4 > size) {
+			if (!wirecount::fits(n, i + 4, size, 4)) {
 				break;
 			}
 			auto jr = st.jrole.find(flat[i + 1]);
@@ -3905,6 +4516,7 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 			if (Engine::strict_owner) {
 				fronts.push_back(i);
 			}
+			(type == OBS_HINT ? hints : rows).push_back(i);
 			i += width;
 		} else if (type == OBS_HELD) {
 			if (i + 3 > size) {
@@ -3918,7 +4530,7 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 				break;
 			}
 			const int64_t n = flat[i + 9];
-			if (n < 1 || i + 10 + n > size) {
+			if (n < 1 || !wirecount::fits(n, i + 10, size, 1)) {
 				break;
 			}
 			i += 10 + n;
@@ -3927,7 +4539,7 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 				break;
 			}
 			const int64_t n = flat[i + 1];
-			if (n < 0 || i + 3 + n * 2 > size) {
+			if (!wirecount::fits(n, i + 3, size, 2)) {
 				break;
 			}
 			i += 3 + n * 2;
@@ -3937,6 +4549,11 @@ void Wire::observe(Engine &eng, const int64_t *flat, int64_t size, int64_t until
 	}
 	for (int64_t at : fronts) {
 		note_input_fronts(st, flat + at);
+	}
+	std::vector<int64_t> with_hints;
+	if (rows_with_hints(st, flat, size, rows, hints, with_hints, st)) {
+		flat = with_hints.data();
+		size = int64_t(with_hints.size());
 	}
 	if (held.empty()) {
 		observe_impl(eng, flat, size, until, out, st);
@@ -3997,7 +4614,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 			}
 			o.n = flat[i + 3];
 			o.at = i + 4;
-			if (o.n < 0 || o.at + o.n * 4 > size) {
+			if (!wirecount::fits(o.n, o.at, size, 4)) {
 				break;
 			}
 			i = o.at + o.n * 4;
@@ -4033,13 +4650,13 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 				break;
 			}
 			o.n = flat[i + 9];
-			if (o.n < 1 || i + 10 + o.n > size) {
+			if (o.n < 1 || !wirecount::fits(o.n, i + 10, size, 1)) {
 				break;
 			}
 			i += 10 + o.n;
 		} else if (o.type == OBS_SPOIL) {
 			const int64_t n = o.piece;
-			if (n < 0 || i + 3 + n * 2 > size) {
+			if (!wirecount::fits(n, i + 3, size, 2)) {
 				break;
 			}
 			if (st.sp_map.size() > 16384) {
@@ -4164,7 +4781,13 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 		const clk::time_point te = clk::now();
 		const int64_t t_ev = eng.tick();
 		decs.clear();
-		evidence(eng, st, obs, flat, decs, ob_out);
+		static thread_local std::unordered_map<uint64_t, KeptWord> kept;
+		kept.clear();
+		st.kept_skip.clear();
+		evidence(eng, st, obs, flat, decs, ob_out, kept);
+		if (st.cross_kept) {
+			merge_kept(eng, decs, kept, int64_t(eng.window()));
+		}
 		if (!decs.empty()) {
 			if (eng.tick() > t_ev && eng.held() >= int32_t(eng.tick() - t_ev)) {
 				eng.rw_cause = Engine::RW_EVIDENCE;
@@ -4414,7 +5037,8 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 		const int32_t pi = eng.piece_index(o.piece);
 		if (o.tick < eng.tick()) {
 			outcome = OUT_STALE;
-		} else if (is_junction_obs(o.type)) {
+		} else if (is_junction_obs(o.type) || (has_ev_obs && !st.kept_skip.empty() &&
+				std::find(st.kept_skip.begin(), st.kept_skip.end(), int32_t(oi)) != st.kept_skip.end())) {
 			// (M2) a hint, row or `sh`: what the evidence pass made of it
 			{
 				const clk::time_point ts = clk::now();
@@ -4616,6 +5240,13 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 					outcome = OUT_UNKNOWN;
 				} else if (j == 0 && all[0].place == target_place) {
 					outcome = OUT_SAME;
+				} else if ((st.bus_fix & BUS_WALL_RENAME) && j >= WALL_RENAME_MIN && L.next_line != li &&
+						std::abs(all[0].place - target_place) <= WALL_RENAME_NEAR && all[0].kind == all[size_t(j)].kind &&
+						all[0].stack == all[size_t(j)].stack &&
+						JunctionCalls::relabel(eng, o.tick, o.piece, all[0].uid, uid)) {
+					st.wall_renames++;
+					events++;
+					outcome = OUT_RELABEL;
 				} else {
 					const int64_t raw_d = int64_t(target_place) - int64_t(all[size_t(j)].place);
 					const int32_t d = (st.ring_wrap && L.next_line == li && L.length > 0)
@@ -4792,9 +5423,13 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 				// one amount at most, other ids are only names: the engine's items take the read's ids and nothing moves (a
 				// different amount of places is then a shift found by id, as before)
 				bool relabeled = false;
-				// (not on a sink line: what it took leaves ids shifting down its queue, and the take is the event)
-				if (!same && !st.compare_only && st.relabel && L.end != END_SINK && !E.empty() && E.size() == R.size()) {
-					bool alike = true, uniform = true;
+				// (not on a line a loader drains: what it took leaves ids shifting down its queue, and the take is the event.
+				// edge_names: a lane that only leads out of the sent square is a belt like any other, where every place is the read's;
+				// but let run free, names further back say that the game's stands: that is told by the shift below)
+				const bool edge_lane = st.edge_names && L.end == END_SINK && !L.pieces.empty() && !(L.sink_free && L.sink_budget < 0) &&
+						eng.pieces[size_t(L.pieces.front())].shape != SHAPE_LOADER;
+				if (!same && !st.compare_only && st.relabel && (L.end != END_SINK || edge_lane) && !E.empty() && E.size() == R.size()) {
+					bool alike = true, uniform = !edge_lane || R[0].pos == E[0].pos;
 					for (size_t q = 0; q < E.size() && alike; ++q) {
 						alike = E[q].kind == R[q].kind && E[q].stack == R[q].stack;
 						uniform = uniform && R[q].pos - E[q].pos == R[0].pos - E[0].pos;
@@ -4813,7 +5448,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 						}
 					}
 					if (alike && uniform) {
-						bool batch_swap_ok = (st.bus_fix & BUS_LINE_RELABEL) != 0 && R[0].pos == E[0].pos;
+						bool batch_swap_ok = edge_lane || ((st.bus_fix & BUS_LINE_RELABEL) != 0 && R[0].pos == E[0].pos);
 						if (!batch_swap_ok && R[0].pos == E[0].pos) {
 							ensure_batch_r_uids();
 							auto bit = batch_r_uids_by_tick.find(o.tick);
@@ -4854,6 +5489,52 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 				// places right). Every item takes the id, kind and stack of the item k behind it (one rebuild, nothing moves):
 				// the front k ids have gone on past the line's end, the back k items take provisional ids a read names later.
 				bool behind = false;
+				// (BUS_READ_SLIP) both the game's belt and the engine's packed, every item the same less than a gap apart: the
+				// picture is right, so where names are a place or more off only the names change; going by them would move items
+				// and open a hole. slip: how far apart (0: not such a read). slip_line: the names may be late on the whole line;
+				// 0 when a read of the same tick further ahead has its names right (items were really taken in between, or came).
+				int32_t slip = 0, slip_line = 0;
+				if (!same && (st.bus_fix & BUS_READ_SLIP) && E.size() == R.size() && R.size() >= 2 && L.end != END_SINK) {
+					const int32_t d = R[0].pos - E[0].pos;
+					bool packed = d != 0 && std::abs(d) < GAP;
+					for (size_t q = 0; packed && q < E.size(); ++q) {
+						packed = R[q].pos == E[q].pos + d && (q == 0 || E[q].pos == E[q - 1].pos + GAP);
+					}
+					if (packed) {
+						std::vector<PItem> la;
+						line_all(eng, L, la);
+						const int32_t off = eng.pieces[size_t(pi)].off;
+						for (const PItem &p : la) {
+							for (const RItem &r : R) {
+								if (p.uid == r.uid && std::abs(p.place - off - r.pos) >= GAP) {
+									slip = d;
+								}
+							}
+						}
+						slip_line = slip;
+						for (size_t oj = 0; slip_line != 0 && oj < obs.size(); ++oj) {
+							const Ob &o2 = obs[oj];
+							if (o2.type != OBS_READ || o2.tick != o.tick || o2.piece == o.piece || o2.n < 1) {
+								continue;
+							}
+							for (int32_t pj : L.pieces) {
+								if (pj == pi) {
+									break;
+								}
+								if (eng.pieces[size_t(pj)].key != o2.piece) {
+									continue;
+								}
+								const int32_t place = eng.pieces[size_t(pj)].off + int32_t(flat[o2.at + 2]);
+								for (const PItem &p : la) {
+									if (p.uid == uint64_t(flat[o2.at]) && std::abs(p.place - place) < GAP) {
+										slip_line = 0;
+									}
+								}
+							}
+						}
+						st.read_slips += slip != 0;
+					}
+				}
 				const bool best = (st.bus_fix & BUS_REKIND_BEST) != 0;
 				if (!same && !st.compare_only && (st.bus_fix & BUS_REKIND_SHIFT) && !R.empty() && (best || E.size() == R.size()) &&
 						L.end != END_SINK) {
@@ -4871,7 +5552,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 						ok = e0 != idx.end();
 						size_t found = 0;
 						for (size_t q = 0; ok && q < R.size(); ++q) {
-							ok = E[q].pos == R[q].pos && !provisional(R[q].uid);
+							ok = E[q].pos + slip_line == R[q].pos && !provisional(R[q].uid);
 							auto f = idx.find(R[q].uid);
 							if (!ok || f == idx.end()) {
 								continue;
@@ -4984,7 +5665,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 					std::unordered_set<uint64_t> seen_r;
 					seen_r.reserve(R.size());
 					for (size_t q = 0; q < E.size() && places; ++q) {
-						places = E[q].pos == R[q].pos && !provisional(R[q].uid) && R[q].uid != 0 &&
+						places = E[q].pos + slip == R[q].pos && !provisional(R[q].uid) && R[q].uid != 0 &&
 								seen_r.insert(R[q].uid).second;
 					}
 					if (places) {
@@ -4999,7 +5680,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 								e.uids.push_back(E[q].uid);
 								SnapItem s;
 								s.piece = o.piece;
-								s.pos = R[q].pos;
+								s.pos = R[q].pos - slip;
 								s.uid = R[q].uid;
 								s.kind = R[q].kind;
 								s.stack = R[q].stack;
@@ -5403,6 +6084,66 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 						// phase residual r (|r| <= GAP/2), avoiding carving holes or exploding provisionals; cap physical
 						// shifts on packed runs to <= 2*GAP.
 						bool packed_handled = false;
+						// (BUS_SHIFT_FAR, BUS_RING_FAR) the shift is further than the lane can have run since its reads
+						const auto shift_too_far = [&]() -> bool {
+							const auto read_tick = [&](int32_t qpi) -> int64_t {
+								const auto it = st.read_at.find(eng.pieces[size_t(qpi)].key);
+								return it == st.read_at.end() || it->second > o.tick ? -1 : it->second;
+							};
+							int64_t newest = -1;
+							for (int32_t qpi : L.pieces) {
+								newest = std::max(newest, read_tick(qpi));
+							}
+							int64_t oldest = read_tick(pi);
+							for (const RItem &r : R) {
+								const auto it = lmap.find(r.uid);
+								const int32_t qpi = it != lmap.end() ? eng.piece_at(L, all[size_t(it->second)].place) : -1;
+								if (qpi >= 0) {
+									oldest = std::min(oldest, read_tick(qpi));
+								}
+							}
+							const int64_t since = dds.size() == 1 ? newest : oldest;
+							return since >= 0 && int64_t(std::abs(d)) > 2 * GAP + (o.tick - since) * int64_t(L.speed);
+						};
+						// the names read are wrong where the engine has them: unknown names there, only this belt written
+						const auto write_read_belt_only = [&]() {
+							for (const RItem &r : R) {
+								const auto it = lmap.find(r.uid);
+								if (it != lmap.end()) {
+									const int32_t place = all[size_t(it->second)].place;
+									if ((place < lo || place >= hi) && JunctionCalls::relabel(eng, o.tick, o.piece, r.uid, temp_uid())) {
+										events++;
+									}
+									continue;
+								}
+								int32_t at = find_near_j(eng, st, li, r.uid);
+								at = at >= 0 ? at : eng.find_uid(r.uid);
+								if (at >= 0 && at != li) {
+									eng.apply_now(ev_take(o.tick, r.uid, eng.pieces[eng.lines[size_t(at)].pieces.front()].key));
+									events++;
+								}
+							}
+							line_all(eng, eng.lines[size_t(li)], all);
+							lmap.clear();
+							for (size_t q = 0; q < all.size(); ++q) {
+								lmap[all[q].uid] = int32_t(q);
+							}
+							Event ps;
+							ps.tick = o.tick;
+							ps.kind = EV_PIECE_SET;
+							ps.flags = EVF_WIRE;
+							ps.piece = o.piece;
+							fill_read_snaps(eng, pi, o.piece, R, E, all, lmap, lo, hi, ps.snap, st.hidden_gap);
+							eng.apply_now(ps);
+							events++;
+							outcome = OUT_WHOLE;
+						};
+						if ((st.bus_fix & BUS_RING_FAR) && L.next_line == li && std::abs(d) > 2 * GAP &&
+								(int64_t(all.size()) * GAP * 4 >= int64_t(L.length) * 3 || shift_too_far())) {
+							write_read_belt_only();
+							st.shifts_ring_far++;
+							packed_handled = true;
+						}
 						if ((st.bus_fix & BUS_SHIFT_PACKED) && have_d && std::abs(d) >= GAP && L.next_line != li && !all.empty()) {
 							const int32_t k = int32_t(std::llround(double(-d) / double(GAP)));
 							const int32_t r_raw = d + k * GAP;
@@ -5735,8 +6476,16 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 							const bool sink_interior_overflow = (sink_blocks_front && !L.sink_loader && pi != L.pieces.front() &&
 									d < -std::max<int32_t>(4 * GAP, 12 * L.speed));
 							const bool is_non_sink = (L.end != END_SINK);
+							bool far_back = false; // (BUS_SHIFT_FAR)
+							if ((st.bus_fix & BUS_SHIFT_FAR) && !is_non_sink && d > 2 * GAP) {
+								far_back = shift_too_far();
+								st.shifts_far += far_back ? 1 : 0;
+							}
 							const bool allow_sink_cap = is_non_sink || (st.sink_shift_cap && sink_interior_overflow);
-							packed_handled = is_non_sink && (try_packed(GAP) || try_packed(GAP + 16));
+							if (far_back) {
+								write_read_belt_only();
+							}
+							packed_handled = far_back || (is_non_sink && (try_packed(GAP) || try_packed(GAP + 16)));
 							if (!packed_handled && allow_sink_cap && std::abs(d) > 2 * GAP) {
 								int32_t packed_pairs = 0;
 								for (size_t i = 0; i + 1 < all.size(); ++i) {
@@ -5862,7 +6611,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 									packed_handled = true;
 								}
 							}
-							if (packed_handled && L.end == END_SINK && !L.sink_loader && eng.lines[size_t(li)].sink_free && d >= GAP) {
+							if (packed_handled && !far_back && L.end == END_SINK && !L.sink_loader && eng.lines[size_t(li)].sink_free && d >= GAP) {
 								const Line &L2 = eng.lines[size_t(li)];
 								if (!L2.pieces.empty() && !L2.blocks.empty() &&
 										L2.blocks.front().place >= 0 && L2.blocks.front().place < GAP) {
@@ -5983,6 +6732,11 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 							}
 							shift_run(eng, L, d, c_lo, c_hi_e, moved, st);
 						}
+						auto fill_room = [&](int32_t from, int32_t to, int32_t kind, int32_t stack, bool unread) -> int {
+							return fill_unknown(eng, L, from, to, kind, stack, added, [&](int64_t pk) {
+								return unread && (pk == o.piece || batch_read_keys.count(pk) > 0); // (such a belt shows itself what is on it)
+							});
+						};
 						const bool skip_sink_free_front = st.sink_shift_cap && L.end == END_SINK && L.sink_free &&
 								!L.sink_loader && !L.pieces.empty() &&
 								st.front_seen.count(eng.pieces[L.pieces.front()].key) == 0;
@@ -6024,21 +6778,37 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 								}
 								st.shift_front_kept++;
 								if (allow_shift_fill && kh && first_moved != INT32_MAX) {
-									for (int32_t at = kept_hind + GAP; at + GAP <= first_moved && at < L.length; at += GAP) {
-										const int32_t P = eng.piece_at(L, at);
-										if (P < 0) {
-											break;
-										}
-										SnapItem s;
-										s.piece = eng.pieces[size_t(P)].key;
-										s.pos = at - eng.pieces[size_t(P)].off;
-										s.uid = temp_uid();
-										s.kind = kh->kind;
-										s.stack = kh->stack;
-										added.push_back(s);
-										st.shift_front_filled++;
+									st.shift_front_filled += fill_room(kept_hind, first_moved, kh->kind, kh->stack, false);
+								}
+							}
+						}
+						if ((st.bus_fix & BUS_SHIFT_ROOM) && d > 0 && c_lo <= c_hi_e && L.next_line != li && L.end != END_SINK) {
+							line_all(eng, L, all);
+							auto to = [&](const PItem &p) {
+								if (use_moved) {
+									auto mv = moved.find(p.uid);
+									return mv != moved.end() ? mv->second : p.place;
+								}
+								return p.block >= 0 && size_t(p.block) < shift_blocks.size() && shift_blocks[size_t(p.block)] ? p.place + d : p.place;
+							};
+							for (size_t q = 1; q < all.size(); ++q) {
+								const PItem &f = all[q - 1], &b = all[q];
+								if (removed.count(f.uid) || removed.count(b.uid) || b.place - f.place > GAP + GAP / 8 || to(f) != f.place ||
+										to(b) - f.place < 2 * GAP) {
+									continue;
+								}
+								int32_t until = to(b);
+								for (const SnapItem &a : added) {
+									const int32_t api = eng.piece_index(a.piece);
+									const int32_t ap = api >= 0 ? eng.pieces[size_t(api)].off + a.pos : -1;
+									if (ap > f.place) {
+										until = std::min(until, ap);
 									}
 								}
+								const int n = fill_room(f.place, until, f.kind, f.stack, true);
+								st.shift_rooms += n > 0;
+								st.shift_room_items += n;
+								break;
 							}
 						}
 						if (st.shift_no_overlap) {
@@ -6407,6 +7177,13 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 			cp_line = -1;
 			continue;
 		}
+		if (o.type == OBS_READ && !st.compare_only && (st.bus_fix & (BUS_SHIFT_FAR | BUS_RING_FAR))) {
+			st.read_at[o.piece] = o.tick;
+		}
+		if (o.type == OBS_READ && !st.compare_only && (st.bus_fix & BUS_STAND_FILL) && pi >= 0 &&
+				stand_fill(eng, st, o.piece, pi, o.tick, flat + o.at, o.n)) {
+			events++;
+		}
 		if (cp_line >= 0 && (outcome == OUT_SHIFT || outcome == OUT_WHOLE)) {
 			const Line &CL = eng.lines[size_t(cp_line)];
 			line_all(eng, CL, all);
@@ -6514,7 +7291,7 @@ static void observe_impl(Engine &eng, const int64_t *flat, int64_t size, int64_t
 		const bool loader_front = eng.pieces[size_t(L.pieces.front())].shape == SHAPE_LOADER;
 		auto fit = st.front_seen.find(key);
 		if (fit == st.front_seen.end()) {
-			if (!st.sink_guess_new && !loader_front && st.sink_confirmed_free.count(key) == 0) {
+			if (st.sink_hold_rebuild && !st.sink_guess_new && !loader_front && st.sink_confirmed_free.count(key) == 0) {
 				Event e;
 				e.tick = eng.tick();
 				e.kind = EV_SINK;

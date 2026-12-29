@@ -21,6 +21,7 @@ extends PanelContainer
 ## data from the mod (`gui.slots`) the slots are the item totals and a click takes them
 ## (take/put). The mod closes the screen when the machine is gone or out of reach.
 
+const ListJoin := preload("res://scripts/ui/factorio/list_join.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
@@ -33,9 +34,12 @@ const LogicWindows := preload("res://scripts/ui/factorio/logic_windows.gd")
 const CircuitWindow := preload("res://scripts/ui/factorio/circuit_window.gd")
 const SmoothBar := preload("res://scripts/ui/factorio/smooth_bar.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
+const EditorWindows := preload("res://scripts/ui/factorio/editor_windows.gd")
+const ScheduleEditor := preload("res://scripts/ui/factorio/schedule_editor.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
 const Switches := preload("res://scripts/switches.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
 ## Shown or hidden (the window lays itself out around it).
 signal opened_changed(open: bool)
@@ -44,6 +48,8 @@ signal opened_changed(open: bool)
 signal slot_clicked(role: String, index: int, item: String, count: int, button_index: int, shift: bool, ctrl: bool)
 signal slots_updated
 signal open_network_requested(id: int)
+signal items_panel_toggled(pressed: bool)
+signal search_changed(query: String)
 
 const ROLE_TITLES := {
 	"chest": "Contents", "input": "Ingredients", "output": "Products", "fuel": "Fuel",
@@ -60,18 +66,27 @@ const SCROLLED_KINDS := ["hub", "pad"]
 ## No message for this long means the mod refused to open it (it says why) or the link is gone.
 const STALE_MSEC := 3000
 ## Entity status (defines.entity_status names) -> the dot Factorio shows. Anything else is yellow.
-const GREEN_STATUS := ["working", "normal", "charging", "discharging", "fully_charged", "networks_connected"]
+## (waiting_to_launch_rocket green and out_of_logistic_network red: measured in 2.1's windows, Nauvis review.)
+const GREEN_STATUS := ["working", "normal", "charging", "discharging", "fully_charged", "networks_connected",
+	"waiting_to_launch_rocket"]
 const RED_STATUS := ["item_ingredient_shortage", "fluid_ingredient_shortage", "full_output", "waiting_for_space_in_destination",
 	"no_modules_to_transmit", "no_food", "full_burnt_result_output", "no_power", "no_fuel", "no_recipe", "no_ingredients", "no_input_fluid", "no_minable_resources",
 	"no_research_in_progress", "missing_required_fluid", "missing_science_packs", "disabled", "disabled_by_script",
 	"disabled_by_control_behavior", "marked_for_deconstruction", "not_plugged_in_electric_network", "no_ammo", "broken",
-	"networks_disconnected", "frozen", "not_connected_to_rail"]
+	"networks_disconnected", "frozen", "not_connected_to_rail", "out_of_logistic_network"]
 ## Status names whose English text isn't the name with spaces (core.cfg's [entity-status]).
 const STATUS_TEXT := {
 	"full_output": "Output full", "waiting_for_space_in_destination": "Target full",
 	"cant_divide_segments": "Cannot divide segments", "not_enough_space_in_output": "Not enough space in the output",
 	"full_burnt_result_output": "Burnt result output full",
+	"waiting_for_rockets_to_arrive": "Waiting for rocket to arrive",
+	"not_connected_to_hub_or_pad": "Not connected to hub or landing pad",
+	"too_far_from_pad_to_unload": "Too far from landing pad to unload",
+	"computing_navigation": "Computing Navigation",
 }
+## A cargo bay opens the landing pad or hub it is joined to: the bridge answers with that one's unit, and the
+## window goes over to it (_joined). A message of the window open before may still be on its way for this long.
+const BAY_OLD_MSEC := 250
 
 var protos: ProtoDB
 ## The open window's entity prototype and whether it's a ghost, for its close sound.
@@ -82,6 +97,7 @@ var _sound_ghost := false
 var model = null
 var picker = null
 var held_item := Callable()
+var held_quality := Callable()
 var stop_names := Callable()
 var open_stats := Callable()
 ## (unit, map position): remote view following a mover (a train window's camera click).
@@ -92,19 +108,30 @@ var stop_remote_drive := Callable()
 ## Train stop card click: opens that train's locomotive schedule on the remote view map (factorio_ui.gd).
 var train_card_picked := Callable()
 var remote_drive_unit := 0
+## platform_windows.gd: the question before a hub's platform is deleted.
+var platform_windows: Control = null
 ## (unit, prototype name, type): the model chooser for the open building (M8, model_chooser.gd),
 ## from the title bar's Model button.
 var open_model := Callable()
 var model_button: Button
+## (prototype name): opens Factoriopedia on the open entity's page (title bar Factoriopedia button).
+var open_pedia := Callable()
+var pedia_button: Button
+var search_button: Button
+var search_field: LineEdit
 ## Unit number of the entity being shown or asked for; 0 when closed.
 var unit := 0
 ## The open entity's identity as `open` named it ({u, p, x, y}) and its prototype name.
 var target := {}
+var _unit_before := 0
+var _asked_msec := 0
 var proto_name := ""
 ## Where the stack in the cursor came from: [role, index], or [] (factorio_ui.gd sets it).
 var hand_slot: Array = []
 
 var _title: Label
+var items_button: Button
+var _hub_tab := "Logistics"
 var _body := VBoxContainer.new()
 var _columns := HBoxContainer.new()
 var _fit := ScrollContainer.new()  # round _columns: the screen's height bounded by Zenith's window
@@ -113,6 +140,8 @@ const WINDOW_ROOM := 220
 var _progress: ProgressBar = null
 var _recipes: Array = []  # what the assembler can make (`rl`), kept between messages
 var _recipe_groups: Array = []  # their item groups (`rg`), for the chooser's tabs
+var _recipes_uncraftable := {}  # recipes in `rl` the machine can't make (`ru`: surface / limits)
+var _recipes_no_quality := {}  # recipes in `rl` that don't accept non-normal quality (`rnq`)
 var _picking := false  # the recipe chooser is showing (the gear button)
 var _pick_quality := "normal"  # the quality the recipe chooser sets (Space Age)
 var _pick_group := ""  # the chooser's group tab
@@ -120,6 +149,7 @@ var _was_alone := false
 ## The entity preview, kept while the same prototype's screen is rebuilt.
 var _preview: Control = null
 var _preview_proto := ""
+var _preview_rocket := false
 ## What the progress bar shows: "pr" (crafting) or "mp" (mining).
 var _progress_key := "pr"
 ## The progress and fuel bars drawn on between the twice-a-second states (I26).
@@ -145,6 +175,8 @@ var _bar_hover := 0
 var _bar_slots: Array[Slot] = []
 ## The circuit and logistic connection windows docked on the right (circuit_window.gd).
 var circuit_dock = CircuitWindow.new()
+var _clicked_beside: LineEdit = null  # the number box the mouse button went down beside
+var _pressed_in := false  # the left button last went down over this window or the circuit window
 
 
 func _ready() -> void:
@@ -160,6 +192,17 @@ func _ready() -> void:
 	var bar := Kit.title_bar("", true)
 	_title = bar.get_child(0)
 	_title.visible = false
+	items_button = LogicKit.frame_button("icons/mip/select-icon.png", "Items (ghost cursor for remote logistics & modules)", true)
+	items_button.name = "ItemsButton"
+	items_button.toggle_mode = true
+	items_button.visible = false
+	if items_button.icon == null:
+		items_button.text = "Items"
+	items_button.toggled.connect(func(on: bool) -> void:
+		items_panel_toggled.emit(on)
+		_watch_items_panel())
+	bar.add_child(items_button)
+	bar.move_child(items_button, 0)
 	(bar.get_child(bar.get_child_count() - 1) as Button).pressed.connect(close)
 	circuit_dock.screen = self
 	circuit_dock.add_buttons(bar)
@@ -169,12 +212,65 @@ func _ready() -> void:
 	model_button.toggle_mode = false
 	if model_button.icon == null:
 		model_button.text = "3D"
-	model_button.pressed.connect(func() -> void:
+	var on_model := func() -> void:
 		var proto: ProtoDB.EntityProto = protos.entities_by_name.get(proto_name) if protos != null else null
 		if open_model.is_valid() and unit > 0 and proto != null:
-			open_model.call(unit, proto_name, proto.type))
+			open_model.call(unit, proto_name, proto.type)
+	model_button.pressed.connect(on_model)
 	bar.add_child(model_button)
 	bar.move_child(model_button, bar.get_child_count() - 2)
+	# Factorio 2.1 title bar buttons: search (with inline field to its left) and Factoriopedia.
+	search_field = MenuKit.textbox("", "Search")
+	search_field.name = "EntitySearch"
+	search_field.focus_mode = Control.FOCUS_CLICK
+	search_field.custom_minimum_size.x = Kit.px(110)
+	search_field.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	search_field.visible = false
+	var on_search_text := func(_t: String) -> void:
+		_apply_entity_search()
+	search_field.text_changed.connect(on_search_text)
+	var on_search_key := func(ev: InputEvent) -> void:
+		if ProductionPanels.CraftingPanel.search_enter(search_field, ev):
+			return
+		var k := ev as InputEventKey
+		if k != null and k.pressed and k.physical_keycode == KEY_ESCAPE:
+			if search_field.text != "":
+				search_field.text = ""
+				_apply_entity_search()
+			else:
+				search_field.visible = false
+				search_field.release_focus()
+				_apply_entity_search()
+			search_field.accept_event()
+	search_field.gui_input.connect(on_search_key)
+	bar.add_child(search_field)
+	bar.move_child(search_field, bar.get_child_count() - 2)
+	search_button = LogicKit.frame_button("icons/search.png", "Search (Ctrl+F)", false)
+	search_button.name = "SearchButton"
+	search_button.toggle_mode = false
+	if search_button.icon == null:
+		search_button.icon = GuiAssets.core_sprite("icons/mip/search.png")
+	if search_button.icon == null:
+		search_button.text = "S"
+	var on_search_btn := func() -> void:
+		_toggle_search()
+	search_button.pressed.connect(on_search_btn)
+	bar.add_child(search_button)
+	bar.move_child(search_button, bar.get_child_count() - 2)
+	var pedia_tip := LocaleNames.words("gui.open-in-factoriopedia", "Open in Factoriopedia")
+	pedia_button = LogicKit.frame_button("icons/mip/factoriopedia.png", pedia_tip, false)
+	pedia_button.name = "PediaButton"
+	pedia_button.toggle_mode = false
+	if pedia_button.icon == null:
+		pedia_button.icon = GuiAssets.side_menu_icon(10)
+	if pedia_button.icon == null:
+		pedia_button.text = "?"
+	var on_pedia := func() -> void:
+		if open_pedia.is_valid() and proto_name != "":
+			open_pedia.call(proto_name)
+	pedia_button.pressed.connect(on_pedia)
+	bar.add_child(pedia_button)
+	bar.move_child(pedia_button, bar.get_child_count() - 2)
 	_dock.call_deferred()
 	box.add_child(bar)
 	# Factorio's bigger windows (silo, landing pad, hub) add columns of their own beside the first.
@@ -203,22 +299,43 @@ func _ready() -> void:
 	pad.add_child(_body)
 
 
+## The panel the Items button opens (beside this screen in the character window) also closes by itself (its X, Esc):
+## the button lets go then, or the next click would only unpress it.
+func _watch_items_panel() -> void:
+	var panel := get_parent().get_node_or_null("RemoteItemsPanel") as Control if get_parent() != null else null
+	if panel == null or panel.has_meta("items_button_watched"):
+		return
+	panel.set_meta("items_button_watched", true)
+	panel.visibility_changed.connect(func() -> void:
+		if not panel.visible:
+			items_button.set_pressed_no_signal(false))
+
+
 ## The screen as tall as its contents, up to what Zenith's window has room for; beyond, it scrolls.
 func _fit_to_window() -> void:
 	if not is_inside_tree():
 		return
 	var want := _columns.get_combined_minimum_size()
-	var cap := maxf(Kit.px(200), get_viewport_rect().size.y - Kit.px(WINDOW_ROOM))
-	var scrolls := want.y > cap
-	var fitted := Vector2(want.x + (Kit.px(12) if scrolls else 0.0), minf(want.y, cap))
+	var vp := get_viewport_rect().size
+	var cap_y := maxf(Kit.px(200), vp.y - Kit.px(WINDOW_ROOM))
+	var cap_x := maxf(Kit.px(320), vp.x - Kit.px(48))
+	var scrolls_y := want.y > cap_y
+	var scrolls_x := want.x > cap_x
+	_fit.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_AUTO if scrolls_x else ScrollContainer.SCROLL_MODE_DISABLED
+	var fitted := Vector2(minf(want.x + (Kit.px(12) if scrolls_y else 0.0), cap_x), minf(want.y, cap_y))
 	if not _fit.custom_minimum_size.is_equal_approx(fitted):
 		_fit.custom_minimum_size = fitted
 
 
 ## Asks the mod to open an entity. The panel shows once its first state arrives.
 func request(target_unit: int, cmd: Dictionary) -> void:
+	_leave_number_box()
+	if target_unit != unit:
+		_drop_chooser()
 	# Opening another entity from an open window: only the new one's open sound plays.
 	var switching := visible
+	_unit_before = unit
+	_asked_msec = Time.get_ticks_msec()
 	unit = target_unit
 	target = cmd.duplicate()
 	_progress_smooth = SmoothBar.new(true, 1000)
@@ -232,13 +349,18 @@ func request(target_unit: int, cmd: Dictionary) -> void:
 	_sig = ""
 	_recipes = []
 	_recipe_groups = []
+	_recipes_uncraftable = {}
+	_recipes_no_quality = {}
 	_pick_group = ""
 	_picking = false
+	_hub_tab = "Logistics"
 	_setting_bar = false
 	_bar_hover = 0
 	_bar_slots.clear()
 	set_meta("chooser_search", "")
+	set_meta("silo_pick", null)
 	set_meta("storage_filter_q", "normal")
+	_clear_entity_search()
 	_last = {}
 	_set_open(false, switching)
 	Bridge.send(cmd)
@@ -266,12 +388,21 @@ func _dock() -> void:
 const ALONE_TYPES := ["lamp", "programmable-speaker", "power-switch", "display-panel", "pump", "storage-tank",
 	"splitter", "lane-splitter", "transport-belt", "arithmetic-combinator", "decider-combinator", "constant-combinator",
 	"selector-combinator", "offshore-pump", "accumulator", "radar", "heat-interface", "rail-signal", "rail-chain-signal",
-	"locomotive", "train-stop", "pipe", "pipe-to-ground", "heat-pipe", "land-mine"]
+	"locomotive", "train-stop", "pipe", "pipe-to-ground", "heat-pipe", "land-mine",
+	"loader", "loader-1x1", "infinity-pipe", "electric-energy-interface"]
+
+
+## Whether the open entity was opened from map or 3D remote view (or is out of reach). The hub the
+## character sits in isn't: the view round it is a remote one (`rv`), the hub itself is in reach.
+func is_remote_view() -> bool:
+	if model != null and unit != 0 and unit == int(model.own_hub):
+		return far()
+	return int(target.get("rv", 0)) == 1 or far()
 
 
 ## Whether the open entity's window has the character's inventory beside it.
 func shows_inventory() -> bool:
-	if choosing_recipe():
+	if choosing_recipe() or is_remote_view():
 		return false
 	var proto: ProtoDB.EntityProto = protos.entities_by_name.get(proto_name) if protos != null else null
 	if proto != null and proto.type == "boiler" and not knows_slots("fuel") and not (_last.get("inv", {}) as Dictionary).has("fuel"):
@@ -287,18 +418,81 @@ func choosing_recipe() -> bool:
 	return _picking or str(_last.get("recipe", "")) == ""
 
 
-## Ctrl+F while the recipe chooser is open: its search box. False when there is none. `typed`
-## (I4, a letter typed over the chooser): the search starts with it in place of what it held.
+## Ctrl+F while an entity window (or its recipe chooser) is open: focuses its search box. `typed`
+## (I4, a letter typed over the chooser): only the recipe chooser starts searching on bare typing.
 func focus_search(typed := "") -> bool:
-	if not (is_open() and choosing_recipe()):
+	if not is_open():
 		return false
-	var box: LineEdit = find_child("ChooserSearch", true, false)
-	if box == null:
+	if choosing_recipe():
+		var box: LineEdit = find_child("ChooserSearch", true, false)
+		if box == null:
+			return false
+		box.visible = true
+		box.grab_focus()
+		ProductionPanels.CraftingPanel.start_search(box, typed)
+		return true
+	if typed != "" or search_field == null:
 		return false
-	box.visible = true
-	box.grab_focus()
-	ProductionPanels.CraftingPanel.start_search(box, typed)
+	search_field.visible = true
+	search_field.grab_focus()
+	search_field.select_all()
 	return true
+
+
+func _toggle_search() -> void:
+	if not is_open():
+		return
+	if choosing_recipe():
+		var box: LineEdit = find_child("ChooserSearch", true, false)
+		if box == null:
+			return
+		if box.visible and box.text == "":
+			box.visible = false
+			box.release_focus()
+		else:
+			box.visible = true
+			box.grab_focus()
+			box.select_all()
+		return
+	if search_field == null:
+		return
+	if search_field.visible and search_field.text == "":
+		search_field.visible = false
+		search_field.release_focus()
+		_apply_entity_search()
+	else:
+		search_field.visible = true
+		search_field.grab_focus()
+		search_field.select_all()
+
+
+func _clear_entity_search() -> void:
+	if search_field != null:
+		search_field.text = ""
+		search_field.visible = false
+		if search_field.has_focus():
+			search_field.release_focus()
+	_apply_entity_search()
+
+
+static func slot_matches_query(s: Slot, q: String) -> bool:
+	for candidate in [s.item, s.filter_item, s.ghost_req_item]:
+		var name := str(candidate)
+		if name != "" and (name.to_lower().contains(q) or Kit.pretty(name).to_lower().contains(q)):
+			return true
+	return false
+
+
+func _apply_entity_search() -> void:
+	var q := search_field.text.strip_edges().to_lower() if search_field != null and search_field.visible else ""
+	for c in _columns.find_children("*", "Button", true, false):
+		if c is Slot:
+			var s := c as Slot
+			if q == "":
+				s.set_search_state(0)
+			else:
+				s.set_search_state(1 if slot_matches_query(s, q) else -1)
+	search_changed.emit(q)
 
 
 ## The open entity's prototype type ("" unknown).
@@ -316,14 +510,29 @@ func set_alone(alone: bool) -> void:
 ## Closes the screen and tells the mod.
 func close() -> void:
 	if unit != 0:
+		EditorWindows.commit_field(self)
+		_leave_number_box()
 		Bridge.send({"t": "close"})
 	close_local()
 
 
 ## Hides the screen without a message (the mod closed it, or the session restarted).
 func close_local() -> void:
+	drop_number()
+	_drop_chooser()
 	unit = 0
 	_set_open(false)
+
+
+## A chooser opened from this entity's window closes with it: its answer goes to whatever the screen shows then, so
+## it would set the next entity's. One writing into another window's text field (the chat's) stays.
+func _drop_chooser() -> void:
+	if unit == 0 or picker == null or not picker.is_open():
+		return
+	if picker.writing() and not (is_ancestor_of(picker.typing_in) or circuit_dock.is_ancestor_of(picker.typing_in)):
+		return
+	picker.typing_in = null
+	picker.close()
 
 
 ## Takes up to n of an item out of the machine (inventory `role`, or anywhere if "").
@@ -343,6 +552,40 @@ func put(item: String, n: int) -> void:
 ## Opened from the remote view out of reach (`gui.far`): items can't move, modules are asked for.
 func far() -> bool:
 	return int(_last.get("far", 0)) == 1
+
+
+## Pending insert_plan ghost request on (role, 1-based slot index), or {}.
+func slot_insert_request(role: String, idx: int) -> Dictionary:
+	var irq = _last.get("irq")
+	if irq is Dictionary and (irq as Dictionary).get(role) is Array:
+		for entry in irq[role]:
+			if entry is Array and entry.size() >= 3 and int(entry[0]) == idx:
+				return {"item": str(entry[1]), "count": int(entry[2]), "quality": str(entry[3]) if entry.size() >= 4 else "normal"}
+	if role == "modules":
+		var mrq := module_requests()
+		if idx >= 1 and idx <= mrq.size() and mrq[idx - 1] != "":
+			return {"item": str(mrq[idx - 1]), "count": 1, "quality": "normal"}
+	return {}
+
+
+## Whether (role, 1-based slot index) is scheduled for bot removal via removal_plan.
+func slot_removal_request(role: String, idx: int) -> bool:
+	var rrq = _last.get("rrq")
+	if rrq is Dictionary and (rrq as Dictionary).get(role) is Array:
+		for entry in rrq[role]:
+			if entry is Array and entry.size() >= 1 and int(entry[0]) == idx:
+				return true
+	return false
+
+
+func _has_any_requestable_slots() -> bool:
+	var slots = _last.get("slots")
+	if slots is Dictionary and not (slots as Dictionary).is_empty():
+		return true
+	var inv = _last.get("inv")
+	if inv is Dictionary and not (inv as Dictionary).is_empty():
+		return true
+	return module_requests().size() > 0 or str(_last.get("kind", "")) in ["hub", "pad", "silo", "container", "crafter", "furnace", "lab", "turret", "vehicle", "roboport"]
 
 
 ## Each module slot's requested module ("" for none; `gui.mrq`), for the faint icons Factorio draws.
@@ -374,9 +617,9 @@ func stack_at(role: String, index: int) -> Dictionary:
 static func status_text(status: String) -> String:
 	if status == "":
 		return ""
-	if STATUS_TEXT.has(status):
-		return STATUS_TEXT[status]
-	return status.substr(0, 1).to_upper() + status.substr(1).replace("_", " ")
+	# In the player's language from Factorio's locale; its keys are the names with dashes, but for one.
+	var key := "waiting-for-rocket-to-arrive" if status == "waiting_for_rockets_to_arrive" else status.replace("_", "-")
+	return LocaleNames.words("entity-status." + key, STATUS_TEXT.get(status, status.substr(0, 1).to_upper() + status.substr(1).replace("_", " ")))
 
 
 static func status_color(status: String) -> String:
@@ -393,12 +636,49 @@ func set_hand_slot(slot: Array) -> void:
 		_rebuild_now()
 
 
+## The window asked for is a cargo bay's and `msg` that of the landing pad or hub it belongs to.
+func _joined(msg: Dictionary) -> bool:
+	if unit == 0 or not _last.is_empty() or protos == null or not (str(msg.get("kind", "")) in ["pad", "hub"]):
+		return false
+	var proto: ProtoDB.EntityProto = protos.entity(int(target.get("p", 0)))
+	if proto == null or proto.type != "cargo-bay":
+		return false
+	return int(msg.get("u", 0)) != _unit_before or Time.get_ticks_msec() - _asked_msec > BAY_OLD_MSEC
+
+
+var _lists_in := {}  # the `gl` lists under way
+var _long_lists := {}  # k -> [unit, list]: for that unit's next state
+
+
+## `gl`: a list of the window's next state that was too long to go inside it.
+func handle_list(msg: Dictionary) -> void:
+	var k := str(msg.get("lk", ""))
+	var list: Variant = ListJoin.take(_lists_in, k, msg)
+	if list != null:
+		_long_lists[k] = [int(msg.get("u", 0)), list]
+
+
+func _take_lists(msg: Dictionary) -> void:
+	for k in _long_lists.keys():
+		if int(_long_lists[k][0]) != unit:
+			continue
+		if k != "stops":
+			msg[k] = _long_lists[k][1]
+			_long_lists.erase(k)
+		elif msg.get("tr") is Dictionary and not msg["tr"].has("stops"):
+			# (Kept: should a part of the next state's be lost, the last whole list stands.)
+			msg["tr"]["stops"] = _long_lists[k][1]
+
+
 func handle(msg: Dictionary) -> void:
+	if _joined(msg):
+		unit = int(msg.get("u", 0))
 	if unit == 0 or int(msg.get("u", 0)) != unit:
 		return  # a late message for a screen that has been closed or replaced
 	if msg.get("closed", false):
 		close_local()
 		return
+	_take_lists(msg)
 	_last_msec = Time.get_ticks_msec()
 	_last = msg
 	var kind := str(msg.get("kind", "other"))
@@ -414,6 +694,12 @@ func handle(msg: Dictionary) -> void:
 	if rl is Array:
 		_recipes = rl.duplicate()
 		_recipe_groups = (msg.get("rg") as Array).duplicate() if msg.get("rg") is Array else []
+		_recipes_uncraftable = {}
+		for rname in Wire.array(msg.get("ru")):
+			_recipes_uncraftable[str(rname)] = true
+		_recipes_no_quality = {}
+		for rname in Wire.array(msg.get("rnq")):
+			_recipes_no_quality[str(rname)] = true
 	var inv = msg.get("inv")
 	if not (inv is Dictionary):
 		inv = {}
@@ -427,6 +713,8 @@ func handle(msg: Dictionary) -> void:
 		_sig = sig
 		_build(kind, str(msg.get("recipe", "")), inv)
 	_report_bars(msg)
+	if _preview != null:
+		ProductionPanels.set_preview_health(_preview, msg.get("hp"))
 	SpacePanels.refresh(self, msg)
 	LogicWindows.refresh(self, msg)
 	_follow_train(msg)
@@ -592,10 +880,11 @@ func _panel_sig(msg: Dictionary) -> String:
 		ins = ins.duplicate()
 		ins.erase("h")  # the hand: logic_windows.gd's refresh() shows it without a rebuild
 	var hub = msg.get("hub")
-	var hub_part = [hub.get("n"), hub.get("pa"), hub.get("prov"), hub.get("sched"), hub.get("sec"), hub.get("dest"), hub.get("ints")] if hub is Dictionary else null
+	var hub_part = [hub.get("n"), hub.get("pa"), hub.get("prov"), hub.get("sched"), hub.get("sec"), hub.get("dest"), hub.get("ints"), hub.get("reqc")] if hub is Dictionary else null
 	return JSON.stringify([ins, msg.get("ao"), msg.get("desc"), msg.get("guns"), msg.get("spl"), msg.get("sw"), msg.get("rk"), msg.get("dp"), msg.get("bar"),
-		msg.get("cb"), msg.get("stop"), msg.get("lg"), msg.get("sig"), train_part, msg.get("cc"), msg.get("col"), msg.get("spk"),
-		msg.get("pf"), msg.get("tgt"), hub_part, msg.get("pad"), msg.get("eff"), msg.get("rq"), msg.get("ql")])
+		msg.get("wfl"), msg.get("cb"), msg.get("stop"), msg.get("lg"), msg.get("sig"), train_part, msg.get("cc"), msg.get("col"), msg.get("spk"),
+		msg.get("pf"), msg.get("tgt"), hub_part, msg.get("pad"), msg.get("eff"), msg.get("rq"), msg.get("ql"),
+		msg.get("irq"), msg.get("rrq"), msg.get("mrq")])  # (what robots are to bring or take shows as soon as it is asked)
 
 
 ## machine_info.lua's fields that change the layout (the progress bar updates in place).
@@ -613,18 +902,85 @@ func _production_sig(msg: Dictionary) -> String:
 	var ld = msg.get("ld") if not smooth_more else null
 	var bp := -1 if smooth_more else roundi(int(msg.get("bp", 0)) / 50.0)
 	return JSON.stringify([msg.get("rd"), msg.get("rp"), msg.get("fixed"), msg.get("mt"), msg.get("lc"), msg.get("li"), ld,
-		int(msg.get("pb", 0)) > 0, msg.has("bn"), bp,
+		int(msg.get("pb", 0)) > 0, msg.has("pb"), msg.has("bn"), bp, _recipes_uncraftable.size(), _recipes_no_quality.size(),
 		roundi(int(msg.get("tc", 0)) / 100.0), _pick_group, _pick_quality, _recipe_groups.size(), research])
 
 
+## The number box being typed in, in this window or the circuit window beside it: one that sends its number when left.
+func _number_box() -> LineEdit:
+	var focus := (get_viewport().gui_get_focus_owner() if is_inside_tree() else null) as LineEdit
+	if focus == null or not focus.has_meta("sends_when_left"):
+		return null
+	return focus if is_ancestor_of(focus) or circuit_dock.is_ancestor_of(focus) else null
+
+
+## Before the window closes or shows another entity: the bridge takes a number only for the entity it has open, so one
+## typed without Enter goes out first.
+func _leave_number_box() -> void:
+	var box := _number_box()
+	if box != null:
+		box.release_focus()
+
+
+## Escape, or an entity that is gone: a number typed without Enter isn't sent, to nobody.
+func drop_number() -> void:
+	var box := _number_box()
+	if box != null:
+		box.set_block_signals(true)
+		box.release_focus()
+		box.set_block_signals(false)
+
+
+## A click beside a number box leaves it, as in Factorio (Godot keeps the focus: nothing else here takes it). At the
+## button's release, before what was clicked hears of it: the game's answer never rebuilds the window in mid-click.
+func _input(event: InputEvent) -> void:
+	var mb := event as InputEventMouseButton
+	if mb == null or mb.button_index != MOUSE_BUTTON_LEFT or not visible:
+		return
+	if mb.pressed:
+		_pressed_in = _under(self, mb.position) or (circuit_dock.is_visible_in_tree() and _under(circuit_dock, mb.position))
+		_clicked_beside = _number_box()
+		if _clicked_beside != null:
+			if _under(_clicked_beside, mb.position):
+				_clicked_beside = null
+	else:
+		if is_instance_valid(_clicked_beside) and _clicked_beside.has_focus():
+			_clicked_beside.release_focus()
+		_clicked_beside = null
+
+
+func _under(c: Control, at: Vector2) -> bool:
+	return Rect2(Vector2.ZERO, c.size).has_point(c.get_global_transform_with_canvas().affine_inverse() * at)
+
+
+## Whether a press on this window or the circuit window is still down: a state rebuilding one then would free the
+## button or slider before the release, and the click would be lost. The next state draws it.
+func clicking() -> bool:
+	return _pressed_in and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT)
+
+
 func _editing() -> bool:
-	var focus: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() else null
-	if focus is LineEdit and is_ancestor_of(focus):
+	# (Not this window's own rebuilds, `_rebuild_now`: they answer the press.)
+	if _sig != "" and clicking():
 		return true
+	var focus: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() else null
+	if (focus is LineEdit or focus is TextEdit) and is_ancestor_of(focus):
+		return true
+	if EntityPanels.choosing(self) or (picker != null and picker.writes_into(self)):
+		return true
+	# An open request editor too: a delivery would rebuild it away, with what was set in it. The window catches up
+	# with the first state after it closes (as the character's Logistics tab does).
+	for re in find_children("RequestEditor", "Control", true, false):
+		if (re as Control).is_visible_in_tree():
+			return true
 	for c in find_children("*", "ColorPickerButton", true, false):
 		var pop: PopupPanel = (c as ColorPickerButton).get_popup()
 		if pop != null and pop.visible:
 			return true
+	for pop_name in ["RequestEditor", "GroupEditor"]:
+		for p in find_children(pop_name + "*", "Control", true, false):
+			if (p as Control).visible:
+				return true
 	return false
 
 
@@ -638,12 +994,23 @@ func _set_open(open: bool, quiet := false) -> void:
 			OpenSounds.play(_sound_proto, _sound_ghost, not open)
 		opened_changed.emit(open)
 	if not open:
+		if items_button != null:
+			items_button.set_pressed_no_signal(false)
+			items_button.visible = false
+		items_panel_toggled.emit(false)
+		_clear_entity_search()
+		# A popup left visible would count as being edited and keep the next window from being built.
+		for pop_name in ["RequestEditor", "GroupEditor"]:
+			for p in find_children(pop_name + "*", "Control", true, false):
+				(p as Control).visible = false
 		_setting_bar = false
 		_bar_hover = 0
 		_bar_slots.clear()
 		circuit_dock.refresh({}, "")
 		# The train window's "Change train group" and "Add interrupt" popups hang off the screen
 		# itself, not its body: left behind, one showed over the next screen and moved that one's train.
+		ScheduleEditor.drop_edit_window(self)
+		remove_meta("interrupt_edit")
 		for popup_name in ["TrainGroupDialog", "InterruptDialog"]:
 			var popup := get_node_or_null(popup_name)
 			if popup != null:
@@ -655,20 +1022,39 @@ func _set_open(open: bool, quiet := false) -> void:
 ## platform), and its scroll boxes came back at the top: the hub's schedule jumped up while being
 ## scrolled (owner's G6). Their places are kept across rebuilds of the same entity's screen.
 func _build(kind: String, recipe: String, inv: Dictionary) -> void:
+	ScheduleEditor.drop_edit_window(self)  # schedule_editor.gd's interrupts() puts it back
 	var kept: Array = []
 	var same := _scroll_key == "%d|%s" % [unit, kind]
 	var outer := _fit.scroll_vertical if same else 0
+	var typed := _unsent_texts() if same and visible else {}
 	if same:
 		for sc in _columns.find_children("*", "ScrollContainer", true, false):
 			kept.append((sc as ScrollContainer).scroll_vertical)
 	_scroll_key = "%d|%s" % [unit, kind]
 	_build_screen(kind, recipe, inv)
+	for box in _columns.find_children("*", "TextEdit", true, false):
+		if typed.has(str(box.name)):
+			(box as TextEdit).text = typed[str(box.name)][0]
+			(box.get_parent() as Control).visible = typed[str(box.name)][1]
 	if kept.any(func(v: int) -> bool: return v > 0):
 		_keep_scrolls(_columns.find_children("*", "ScrollContainer", true, false), kept)
 	if outer > 0:
 		_keep_scrolls([_fit], [outer])
 	elif not same:
 		_fit.scroll_vertical = 0
+
+
+## What is typed in the large text boxes and not confirmed yet: {box's name: [text, whether
+## it is open (a description's opens and closes with its button)]}. They are sent by their
+## tick alone, so a rebuild (an icon picked meanwhile) puts it back. The boxes keep the text they were built
+## with, or that was sent, as their meta `given`.
+func _unsent_texts() -> Dictionary:
+	var out := {}
+	for box in _columns.find_children("*", "TextEdit", true, false):
+		var text: String = (box as TextEdit).text
+		if box.has_meta("given") and text != str(box.get_meta("given")):
+			out[str(box.name)] = [text, (box.get_parent() as Control).visible]
+	return out
 
 
 ## Puts the new scroll boxes back where the old ones were, once their contents are laid out (the
@@ -691,6 +1077,8 @@ func _keep_scrolls(scrolls: Array, kept: Array) -> void:
 		applied.append([bar, put])
 	# Only while the rebuild settles: afterwards the player's own scrolling stays.
 	for i in 2:
+		if not is_inside_tree():
+			break  # the game was left meanwhile
 		await get_tree().process_frame
 	for a in applied:
 		var bar: ScrollBar = a[0]
@@ -711,20 +1099,33 @@ func _build_screen(kind: String, recipe: String, inv: Dictionary) -> void:
 			_columns.remove_child(c)
 			c.queue_free()
 	if choosing_recipe():  # the chooser has no status line
+		if search_field != null:
+			search_field.visible = false
+			search_field.text = ""
+			search_changed.emit("")
+		if pedia_button != null:
+			pedia_button.visible = proto_name != ""
 		_body.add_child(_recipe_picker(recipe))
 		return
 	_body.add_child(_status_row(kind, recipe))
 	var ptype := proto_type()
 	# Factorio's entity preview under the status (a train's window has its camera instead).
 	if kind != "train" and proto_name != "":
-		if _preview == null or _preview_proto != proto_name:
+		var rocket := kind == "silo" and ProductionPanels.rocket_stands(_last)
+		if _preview == null or _preview_proto != proto_name or _preview_rocket != rocket:
 			if _preview != null:
 				_preview.queue_free()
 			var proto: ProtoDB.EntityProto = protos.entities_by_name.get(proto_name)
-			_preview = ProductionPanels.preview(proto_name, ptype, proto.size() if proto != null else Vector2.ONE)
+			_preview = ProductionPanels.preview(proto_name, ptype, proto.size() if proto != null else Vector2.ONE, rocket)
 			_preview_proto = proto_name
+			_preview_rocket = rocket
 		if _preview.get_parent() != null:  # a window that wrapped it last time (the train stop's)
 			_preview.get_parent().remove_child(_preview)
+		var eprops = model.get("eprops") if model != null else null
+		var pid := int(_last.get("p", 0))
+		var ex: Dictionary = (eprops.get(pid, {}) as Dictionary).get("x", {}) if eprops is Dictionary and eprops.get(pid) is Dictionary else {}
+		ProductionPanels.set_preview_arrows(_preview, ProductionPanels.preview_pipe_arrows(ptype, ex, ProductionPanels.recipe_details(self, recipe)))
+		ProductionPanels.set_preview_health(_preview, _last.get("hp"))
 		_body.add_child(_preview)
 	var own := LogicWindows.build(self, kind, inv, _body)
 	match "" if own else kind:
@@ -747,38 +1148,76 @@ func _build_screen(kind: String, recipe: String, inv: Dictionary) -> void:
 				_body.add_child(ProductionPanels.rocket_progress(_last["rk"]))
 			var col := _column()
 			if inv.has("rocket") or knows_slots("rocket"):
-				col.add_child(Kit.label(ROLE_TITLES["rocket"], "FHeading"))
+				col.add_child(Kit.label(LocaleNames.words("gui-rocket-silo.rocket-inventory-label", ROLE_TITLES["rocket"]), "FHeading"))
 				col.add_child(ProductionPanels.bare_row(self, "rocket"))
 			if _last.get("rw") is Array:
 				col.add_child(ProductionPanels.rocket_capacity(_last["rw"]))
-			if _last.get("rk") is Dictionary:
-				col.add_child(SpacePanels.silo(self, _last["rk"]))
-			_requests_column(col, "Logistic requests")
+			if _last.get("rk") is Dictionary and ProductionPanels.silo_as_factorio:
+				SpacePanels.silo_column(self, _last["rk"], col)
+			else:
+				if _last.get("rk") is Dictionary:
+					col.add_child(SpacePanels.silo(self, _last["rk"]))
+				_requests_column(col, "")
 		"pad":  # the inventory with its X; then the requests and trash slots beside it
-			_body.add_child(ProductionPanels.chest_grid(self, "chest", _bar_button() if _last.has("bar") else null, SCROLL_ROWS))
+			_body.add_child(ProductionPanels.chest_grid(self, "chest", _bar_button() if _last.has("bar") else null, 0))
 			var col := _column()
 			_requests_column(col, "")
-			if _last.get("pad") is Dictionary:
+			if _last.get("pad") is Dictionary and not SpacePanels.pad_circuit_docked(_last):
 				col.add_child(SpacePanels.pad_circuit(self, _last["pad"]))
-		"hub":  # Factorio's three columns: inventory; requests; the platform and its schedule
+		"hub":  # Bug 4 & 6: full-height inventory left; Logistics / Schedule tabbed right column
 			if _last.get("hub") is Dictionary:
 				_body.add_child(SpacePanels.provide_box(self, _last["hub"]))
-			_body.add_child(ProductionPanels.chest_grid(self, "chest", _bar_button() if _last.has("bar") else null, SCROLL_ROWS))
+			_body.add_child(ProductionPanels.chest_grid(self, "chest", _bar_button() if _last.has("bar") else null, 0))
 			var col := _column()
+			var tab_row := HBoxContainer.new()
+			tab_row.add_theme_constant_override("separation", 0)
+			col.add_child(tab_row)
+			var log_pane := VBoxContainer.new()
+			log_pane.add_theme_constant_override("separation", Kit.px(8))
+			log_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
 			var hub_sec: Array = (_last["hub"].get("sec") as Array).duplicate(true) if _last.get("hub") is Dictionary and _last["hub"].get("sec") is Array else []
 			var hub_lc: Dictionary = _last.get("lc") if _last.get("lc") is Dictionary else {}
 			var hub_ctx := SpacePanels.build_status_context(_slot_list("chest"), Wire.array(hub_lc.get("del")), Wire.array(hub_lc.get("pick")))
 			if _last.get("hub") is Dictionary:
-				col.add_child(SpacePanels.hub_request_box(self, _last["hub"]))
-			col.add_child(SpacePanels.sections(self, hub_sec, (_last["hub"].get("dest", []) as Array) if _last.get("hub") is Dictionary else [], true, hub_ctx))
+				log_pane.add_child(SpacePanels.hub_request_box(self, _last["hub"]))
+			log_pane.add_child(SpacePanels.sections(self, hub_sec, Wire.array(_last["hub"].get("dest")) if _last.get("hub") is Dictionary else [], true, hub_ctx))
 			if knows_slots("trash"):
-				col.add_child(ProductionPanels.trash_slots(self))
+				log_pane.add_child(ProductionPanels.trash_slots(self, LocaleNames.words("gui-logistic.space-trash-slots", "Orbital drop slots")))
+			col.add_child(log_pane)
+			var sched_pane := VBoxContainer.new()
+			sched_pane.add_theme_constant_override("separation", Kit.px(8))
+			sched_pane.size_flags_vertical = Control.SIZE_EXPAND_FILL
 			if _last.get("hub") is Dictionary:
-				_column().add_child(SpacePanels.hub_platform(self, _last["hub"]))
+				sched_pane.add_child(SpacePanels.hub_platform(self, _last["hub"]))
+			col.add_child(sched_pane)
+			var hub_btns := {}
+			var set_hub_tab := func(tname: String) -> void:
+				_hub_tab = tname
+				log_pane.visible = tname == "Logistics"
+				sched_pane.visible = tname == "Schedule"
+				for k in hub_btns:
+					(hub_btns[k] as Button).set_pressed_no_signal(k == tname)
+				_fit_to_window()
+			for tname in ["Logistics", "Schedule"]:
+				var tb := Button.new()
+				tb.text = tname
+				tb.name = "Hub" + tname + "Tab"
+				tb.theme_type_variation = "FTab"
+				tb.toggle_mode = true
+				tb.button_pressed = _hub_tab == tname
+				tb.focus_mode = Control.FOCUS_NONE
+				tb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+				tb.custom_minimum_size = Kit.pxv(110, 28)
+				tb.add_theme_font_override("font", Kit.font("bold"))
+				var tn: String = tname
+				tb.pressed.connect(func() -> void: set_hub_tab.call(tn))
+				tab_row.add_child(tb)
+				hub_btns[tname] = tb
+			set_hub_tab.call(_hub_tab)
 		"collector":
 			if _last.get("col") is Dictionary:
 				_body.add_child(SpacePanels.collector(self, _last["col"]))
-			_body.add_child(ProductionPanels.chest_grid(self, "output", null))
+			_body.add_child(ProductionPanels.chest_grid(self, "output", _bar_button() if _last.has("bar") else null))
 		_:
 			if ptype in ProductionPanels.DRILL_TYPES:
 				_progress_key = "mp"
@@ -797,15 +1236,27 @@ func _build_screen(kind: String, recipe: String, inv: Dictionary) -> void:
 							grid = _scrolled(grid)
 						_body.add_child(grid)
 	_add_panels(kind)
+	if items_button != null:
+		items_button.visible = is_remote_view() and _has_any_requestable_slots()
+	if pedia_button != null:
+		pedia_button.visible = proto_name != ""
 	if not (ptype in ProductionPanels.NO_FLUID_TYPES or kind in ["crafter", "furnace", "lab", "silo"] or LogicWindows.hides_fluids(self)):
 		var fluids := _fluid_boxes()
 		if fluids != null:
 			_body.add_child(fluids)
+	if search_field != null and search_field.visible and search_field.text != "":
+		_apply_entity_search()
 
 
 ## A chest: its grid with the X, then a logistic chest's filters, or its requests and trash slots.
 func _build_chest(_inv: Dictionary) -> void:
 	_body.add_child(ProductionPanels.chest_grid(self, "chest", _bar_button() if _last.has("bar") else null))
+	if _last.get("inf") is Dictionary:
+		_body.add_child(ProductionPanels.line())
+		_body.add_child(EditorWindows.infinity_chest(self, _last["inf"]))
+	if _last.has("link"):
+		_body.add_child(ProductionPanels.line())
+		_body.add_child(EditorWindows.linked_chest(self, float(_last["link"])))
 	var lg = _last.get("lg")
 	if not (lg is Dictionary):
 		return
@@ -912,10 +1363,10 @@ func _requests_column(col: VBoxContainer, heading: String) -> void:
 	elif _last.get("pad") is Dictionary and _last["pad"].get("sec") is Array:
 		secs = (_last["pad"]["sec"] as Array).duplicate(true)
 	var in_net := int(lc.get("in_net", 0)) == 1 or (_last.get("lg") is Dictionary and (_last["lg"] as Dictionary).get("net") is Dictionary)
-	col.add_child(ProductionPanels.network_heading(heading if heading != "" else "Logistic requests", in_net))
+	col.add_child(ProductionPanels.network_heading(heading if heading != "" else LocaleNames.words("gui-logistic.title-requests", "Logistic requests"), in_net))
 	var tu := func(on: bool) -> void: Bridge.send({"t": "set_chest_logistics", "u": unit, "tu": 1 if on else 0})
 	var head := HBoxContainer.new()
-	var box := MenuKit.checkbox("Trash unrequested", int(lc.get("tu", 0)) == 1)
+	var box := MenuKit.checkbox(LocaleNames.words("trash-not-requested-items", "Trash unrequested"), int(lc.get("tu", 0)) == 1)
 	box.toggled.connect(tu)
 	box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(box)
@@ -1024,8 +1475,10 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		get_viewport().set_input_as_handled()
 
 
-## The inventory with the limit bar: a chest's, or a cargo wagon's.
+## The inventory with the limit bar: a chest's, a cargo wagon's, or an asteroid collector's output.
 func _bar_role() -> String:
+	if str(_last.get("kind", "")) == "collector":
+		return "output"
 	return "cargo" if knows_slots("cargo") or (_last.get("inv") is Dictionary and _last["inv"].has("cargo")) else "chest"
 
 
@@ -1034,7 +1487,7 @@ func _status_row(kind: String, recipe: String) -> Control:
 	var status := str(_last.get("status", ""))
 	if status == "" and kind == "crafter":
 		status = "working" if recipe != "" else "no_recipe"
-	if status == "" and kind == "container":
+	if status == "" and kind == "container" and proto_type() != "character-corpse":
 		status = "normal"  # a chest has no status; Factorio says "Normal"
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", Kit.px(4))
@@ -1113,6 +1566,20 @@ static func _amount_text(v: float) -> String:
 	if v >= 1000.0:
 		return ("%.1fk" % (v / 1000.0)).replace(".0k", "k")
 	return str(roundi(v))
+
+
+## A click in the chooser leaves its search box: with that focused, the screen isn't rebuilt (_editing), and the
+## chooser stayed up after a recipe was picked.
+func _leave_search() -> void:
+	var box := find_child("ChooserSearch", true, false) as LineEdit
+	if box != null:
+		box.release_focus()
+
+
+## The surface's properties changed: which recipes an open chooser fades.
+func refresh_chooser() -> void:
+	if visible and choosing_recipe():
+		_rebuild_now()
 
 
 func _rebuild_now() -> void:
@@ -1196,11 +1663,19 @@ func _grid_frame(role: String, _inv: Dictionary, columns: int) -> Control:
 	while cells < target:
 		grid.add_child(_stack_slot(role, 0, {}))
 		cells += 1
+	if exact and role == "trunk":
+		while cells == 0 or cells % cols != 0:
+			grid.add_child(ProductionPanels.faint_cell())
+			cells += 1
 	return frame
 
 
-## The open cargo wagon's filter on slot `index` ("" none): `wfl` is [[slot, item], ...].
-func wagon_filter(index: int) -> String:
+## The inventories whose slots Factorio filters: a cargo wagon's cargo, a car's, tank's or spidertron's trunk.
+const FILTERED_ROLES := {"cargo": true, "trunk": true}
+
+
+## The open wagon's or trunk's filter on slot `index` ("" none): `wfl` is [[slot, item], ...].
+func slot_filter(index: int) -> String:
 	var list = _last.get("wfl")
 	if list is Array:
 		for f in list:
@@ -1229,10 +1704,16 @@ func _stack_slot(role: String, index: int, stack: Dictionary) -> Slot:
 				set_bar_hover(0)
 		s.mouse_entered.connect(on_enter)
 		s.mouse_exited.connect(on_exit)
-	if role == "cargo" and index > 0:
-		s.filter_item = wagon_filter(index)
+	if FILTERED_ROLES.has(role) and index > 0:
+		s.filter_item = slot_filter(index)
+		s.set_filtered(s.filter_item != "")
 	if stack.is_empty():
-		if role == "fuel":
+		var req := slot_insert_request(role, index) if index > 0 else {}
+		if not req.is_empty():
+			s.set_ghost_request(str(req["item"]), int(req["count"]), str(req.get("quality", "normal")))
+			s.set_tip(Kit.pretty(str(req["item"])), [["Requested: %d (robots bring it)" % int(req["count"])],
+				["Right click: cancel the request", "", Kit.DISABLED_TEXT]])
+		elif role == "fuel":
 			s.empty_icon = GuiAssets.core_sprite("icons/mip/empty-fuel-slot.png")
 		elif role == "modules":
 			s.empty_icon = GuiAssets.core_sprite("icons/mip/empty-module-slot.png")
@@ -1240,6 +1721,7 @@ func _stack_slot(role: String, index: int, stack: Dictionary) -> Slot:
 		var item: String = stack["item"]
 		var count: int = stack["count"]
 		s.set_stack(item, count)
+		s.set_removing(index > 0 and slot_removal_request(role, index))
 		s.set_hand(hand_slot.size() >= 2 and hand_slot[0] == role and int(hand_slot[1]) == index and index > 0, Slot.hand_left_of(hand_slot, stack))
 		s.set_tip(Kit.pretty(item), Slot.extra_lines(stack) + [["%d in the %s" % [count, str(ROLE_TITLES.get(role, role)).to_lower()]],
 			["Click: pick up · Right click: half", "", Kit.DISABLED_TEXT],
@@ -1264,6 +1746,7 @@ func _stack_slot(role: String, index: int, stack: Dictionary) -> Slot:
 func _recipe_picker(current: String) -> Control:
 	var on_group := func(g: String) -> void:
 		_pick_group = g
+		_leave_search()
 		_rebuild_now()
 	var pick := func(name: String) -> void:
 		_picking = false
@@ -1273,12 +1756,15 @@ func _recipe_picker(current: String) -> Control:
 		if model != null and model.has_method("invalidate_hover_info"):
 			model.invalidate_hover_info(unit)
 		Bridge.send(cmd)
+		_leave_search()
 		_rebuild_now()
 	var on_quality := func(q: String) -> void:
 		_pick_quality = q
+		_leave_search()
 		_rebuild_now()
 	var done := func() -> void:
 		_picking = false
+		_leave_search()
 		_rebuild_now()
 	return ProductionPanels.recipe_chooser(self, _recipes, _recipe_groups, current, _pick_group, on_group, pick,
 		_pick_quality, on_quality, done)

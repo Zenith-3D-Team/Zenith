@@ -16,8 +16,9 @@ const VIEWS := [["list", "list-view.png", "List view"], ["grid", "grid-view.png"
 
 ## The subheader_frame heading a planner's half of the window: its name in bold, the pencil that
 ## turns it into a text box (Enter or leaving it renames: on_rename(text)), and the tool buttons
-## added to "tools" on the right. Returns {"panel", "caption", "edit", "pencil", "tools"}.
-static func subheader(title: String, on_rename: Callable) -> Dictionary:
+## added to "tools" on the right. `still_writing()`: the text box lost the keyboard but isn't done (the chooser of its
+## icon button). Returns {"panel", "caption", "edit", "pencil", "tools"}.
+static func subheader(title: String, on_rename: Callable, still_writing := Callable()) -> Dictionary:
 	var panel := Kit.panel("FSubheader")
 	var pad := MarginContainer.new()
 	pad.add_theme_constant_override("margin_left", Kit.px(12))
@@ -66,7 +67,14 @@ static func subheader(title: String, on_rename: Callable) -> Dictionary:
 		edit.grab_focus()
 		edit.select_all())
 	edit.text_submitted.connect(func(_t: String) -> void: done.call())
-	edit.focus_exited.connect(done)
+	edit.focus_exited.connect(func() -> void:
+		if not still_writing.is_valid() or not still_writing.call():
+			done.call())
+	if still_writing.is_valid():
+		# The window closed under the open chooser.
+		edit.visibility_changed.connect(func() -> void:
+			if edit.is_inside_tree() and not edit.is_visible_in_tree():
+				done.call())
 	var space := Control.new()
 	space.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	space.mouse_filter = Control.MOUSE_FILTER_IGNORE

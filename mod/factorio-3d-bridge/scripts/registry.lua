@@ -22,6 +22,13 @@ local CREATURE_TYPES = {
   ["tree"] = true, ["plant"] = true, ["fish"] = true, ["asteroid"] = true, ["unit-spawner"] = true,
 }
 
+-- Those whose corpses are told of by the chunk, in a message of their own (remains.lua): stumps and dead enemies.
+-- (`turret` is the worms' type; a turret a mod builds leaves remnants.)
+local REMAINS_TYPES = {
+  ["tree"] = "tree", ["plant"] = "tree", ["unit"] = "enemy", ["spider-unit"] = "enemy", ["unit-spawner"] = "enemy",
+  ["turret"] = "enemy",
+}
+
 -- Things that move. Streamed every few ticks near the focus instead of in chunk snapshots.
 local MOVER_TYPES = {
   "unit", "character", "car", "spider-vehicle", "locomotive", "cargo-wagon", "fluid-wagon",
@@ -42,7 +49,12 @@ local ANIMATED_TYPES = {
   "radar", "rocket-silo", "pump", "offshore-pump", "beacon", "burner-generator",
   "fusion-reactor", "fusion-generator", "agricultural-tower", "asteroid-collector", "lamp",
   "thruster", "rail-signal", "rail-chain-signal", "accumulator", "power-switch", "splitter", "lane-splitter",
+  "train-stop",
 }
+
+-- Types whose status goes in `mst` only (machine_state.lua): they have no state in `st`.
+local STATUS_ONLY_TYPES = { "roboport", "fluid-turret" }
+M.STATUS_ONLY = { ["roboport"] = true, ["fluid-turret"] = true }
 
 -- What a character can get into.
 local VEHICLE_TYPES = {
@@ -53,7 +65,7 @@ local VEHICLE_TYPES = {
 local FLUID_TYPES = {
   "pipe", "pipe-to-ground", "storage-tank", "pump", "offshore-pump", "boiler", "generator",
   "assembling-machine", "furnace", "mining-drill", "fluid-turret", "reactor", "heat-exchanger",
-  "fusion-reactor", "fusion-generator", "infinity-pipe", "valve",
+  "fusion-reactor", "fusion-generator", "infinity-pipe", "valve", "thruster",
 }
 
 -- Machines that can run short of electricity, to report low or no power for.
@@ -68,6 +80,11 @@ local PIPE_TYPES = { "pipe", "infinity-pipe", "pipe-to-ground" }
 
 -- Entities with a heat buffer (2.x: heat pipes, reactors, heat interfaces).
 local HEAT_TYPES = { "heat-pipe", "reactor", "heat-interface" }
+-- Boilers run on heat (the heat exchanger) have a temperature too; the type is looked for only when one exists, and
+-- the others (heat_none, by name) are left out of what is found.
+local HEAT_BOILER = "boiler"
+-- What most of them have (Factorio 2.1.24): minimum_glow_temperature and max_temperature. `ht` names the others'.
+local GLOW_MIN, GLOW_MAX = 350, 1000
 
 -- Entities whose wires are watched near the focus: 2.x raises no event when a wire is added
 -- between two existing entities.
@@ -160,11 +177,43 @@ local function build()
   end
   c.other_mover_types = other_movers
   c.animated_types = existing(ANIMATED_TYPES, c.present)
+  c.machine_types = existing(ANIMATED_TYPES, c.present)
+  for _, t in ipairs(existing(STATUS_ONLY_TYPES, c.present)) do
+    c.machine_types[#c.machine_types + 1] = t
+  end
   c.belt_types = existing(BELT_TYPES, c.present)
   c.rail_types = existing(RAIL_TYPES, c.present)
   c.rolling_stock_types = existing(ROLLING_STOCK_TYPES, c.present)
   c.pipe_types = existing(PIPE_TYPES, c.present)
   c.heat_types = existing(HEAT_TYPES, c.present)
+  local heat_boilers, heat_none = false, {}
+  c.heat_ranges = {}
+  for id, proto in ipairs(c.entities) do
+    local boiler = proto.type == HEAT_BOILER
+    if boiler or proto.type == "heat-pipe" or proto.type == "reactor" then
+      local ok, heat = pcall(function()
+        return boiler and proto.heat_energy_source_prototype or not boiler and proto.heat_buffer_prototype or nil
+      end)
+      heat = ok and heat or nil
+      if boiler and heat then
+        heat_boilers = true
+      elseif boiler then
+        heat_none[proto.name] = true
+      end
+      local ok_range, low, high
+      if heat then
+        ok_range, low, high = pcall(function() return heat.minimum_glow_temperature, heat.max_temperature end)
+      end
+      if ok_range and low and high and (low ~= GLOW_MIN or high ~= GLOW_MAX) then
+        local n = #c.heat_ranges
+        c.heat_ranges[n + 1], c.heat_ranges[n + 2], c.heat_ranges[n + 3] = id, math.floor(low + 0.5), math.floor(high + 0.5)
+      end
+    end
+  end
+  if heat_boilers then
+    c.heat_types[#c.heat_types + 1] = HEAT_BOILER
+    c.heat_none = next(heat_none) and heat_none or nil
+  end
   c.wired_types = existing(WIRED_TYPES, c.present)
   c.fluid_set = {}
   for _, t in pairs(c.fluid_types) do
@@ -213,6 +262,27 @@ local function build()
     end
   end
   table.sort(c.remnant_names)
+  -- Stumps' and enemies' corpses: corpse_of the prototype id of what leaves one (the first by name where several do).
+  -- A worm killed while it is down in its hole leaves another one (small-worm-corpse-burrowed), listed apart.
+  c.corpse_of, c.corpse_names, c.leaves_corpse = {}, {}, {}
+  for id, proto in ipairs(c.entities) do
+    local kind = REMAINS_TYPES[proto.type]
+    if kind then
+      for _, key in ipairs(proto.type == "turret" and { "corpses", "folded_turret_corpses" } or { "corpses" }) do
+        local ok, corpses = pcall(function() return proto[key] end)
+        for _, cname in ipairs(sorted_names(ok and corpses or {})) do
+          if corpses[cname].type == "corpse" and c.remnant_of[cname] == nil then
+            c.leaves_corpse[proto.name] = kind
+            if not c.corpse_of[cname] then
+              c.corpse_of[cname] = id
+              c.corpse_names[#c.corpse_names + 1] = cname
+            end
+          end
+        end
+      end
+    end
+  end
+  table.sort(c.corpse_names)
   c.excluded = {}
   for _, t in pairs(excluded) do
     c.excluded[t] = true
@@ -244,6 +314,26 @@ function M.item_id(name)
   return get().item_ids[name] or 0
 end
 
+-- The qualities by level (the welcome's `sfq`; hidden ones left out), for splitter filters with a quality rule.
+local quality_list
+function M.qualities()
+  if not quality_list then
+    local list, level = {}, {}
+    for name, q in pairs(prototypes.quality) do
+      if not q.hidden then
+        list[#list + 1] = name
+        level[name] = q.level
+      end
+    end
+    table.sort(list, function(a, b)
+      if level[a] ~= level[b] then return level[a] < level[b] end
+      return a < b
+    end)
+    quality_list = { names = list, level = level }
+  end
+  return quality_list.names, quality_list.level
+end
+
 function M.item_name(id)
   return get().items[id]
 end
@@ -268,6 +358,11 @@ function M.animated_types()
   return get().animated_types
 end
 
+-- The same and STATUS_ONLY_TYPES: what the state pass looks at for a client with `mst`.
+function M.machine_types()
+  return get().machine_types
+end
+
 -- The prototype id of what a remnants corpse is left by (0: shared by several), or nil if it is
 -- no remnant.
 function M.remnant_of(name)
@@ -277,6 +372,21 @@ end
 -- Names of the corpse prototypes that are remnants, for find_entities_filtered.
 function M.remnant_names()
   return get().remnant_names
+end
+
+-- Names of the corpse prototypes trees and enemies leave (remains.lua), for find_entities_filtered.
+function M.corpse_names()
+  return get().corpse_names
+end
+
+-- The prototype id of what leaves such a corpse (0: none).
+function M.corpse_of(name)
+  return get().corpse_of[name] or 0
+end
+
+-- "tree" or "enemy" for a prototype that leaves such a corpse, else nil.
+function M.leaves_corpse(name)
+  return get().leaves_corpse[name]
 end
 
 function M.excluded_types()
@@ -313,6 +423,69 @@ end
 
 local function box_size(box)
   return box.right_bottom.x - box.left_top.x, box.right_bottom.y - box.left_top.y
+end
+
+-- What things are called when it isn't the locale's text for their inner name: tree-02-red is a "Red tree", the
+-- recipe water-barrel "Fill Water barrel", a mod's things whatever their author wrote. `names` rows [[kind, name,
+-- localised_name], ...] for the client to put into its language; the texts it finds by the inner name are left out.
+-- Prototypes only, made once per load (control.lua's warm-up).
+local NAMED = { "item", "entity", "fluid", "recipe", "tile" }
+-- The locale sections the client looks a kind's inner name up in by itself (client/scripts/world/locale_names.gd).
+local SECTIONS = {
+  item = { ["item-name."] = true, ["entity-name."] = true, ["equipment-name."] = true, ["fluid-name."] = true },
+  entity = { ["entity-name."] = true, ["item-name."] = true },
+  recipe = { ["recipe-name."] = true, ["item-name."] = true, ["fluid-name."] = true, ["entity-name."] = true, ["equipment-name."] = true },
+  tile = { ["tile-name."] = true, ["item-name."] = true },
+}
+SECTIONS.fluid = SECTIONS.item
+local names_cache
+-- Bytes of rows in one `names` message (the reliable stream's other lists keep theirs small too, mod_owners.lua): a mod
+-- writes its names as long as it likes. A single text longer than NAME_MAX is left out.
+local NAMES_BYTES, NAME_MAX = 6000, 4000
+
+-- About the length of a LocalisedString as JSON.
+local function text_bytes(v)
+  if type(v) ~= "table" then
+    return #tostring(v) + 3
+  end
+  local n = 2
+  for _, x in ipairs(v) do
+    n = n + text_bytes(x)
+  end
+  return n
+end
+
+-- The rows in parts, at least one (empty: nothing has a name of its own).
+function M.name_parts()
+  if names_cache then
+    return names_cache
+  end
+  local unnamed = {}  -- effects and helpers: nothing shows a name for one
+  for _, t in ipairs(EFFECT_TYPES) do
+    unnamed[t] = true
+  end
+  local parts, size = { {} }, 0
+  for _, kind in ipairs(NAMED) do
+    for _, name in ipairs(sorted_names(prototypes[kind])) do
+      local proto = prototypes[kind][name]
+      local ok, text = pcall(function() return proto.localised_name end)
+      local usual = type(text) == "table" and #text == 1 and type(text[1]) == "string"
+        and text[1]:sub(-#name) == name and SECTIONS[kind][text[1]:sub(1, -#name - 1)]
+      if ok and text ~= nil and not usual and not (kind == "entity" and unnamed[proto.type]) then
+        local bytes = text_bytes(text) + 2 * #name + #kind + 10  -- (a name may hold characters JSON escapes)
+        if bytes <= NAME_MAX then
+          if size > 0 and size + bytes > NAMES_BYTES then
+            parts[#parts + 1], size = {}, 0
+          end
+          local part = parts[#parts]
+          part[#part + 1] = { kind, name, text }
+          size = size + bytes
+        end
+      end
+    end
+  end
+  names_cache = parts
+  return parts
 end
 
 -- [id, name, type, x1, y1, x2, y2, r, g, b, tile_width, tile_height]
@@ -431,6 +604,16 @@ end
 
 function M.heat_types()
   return get().heat_types
+end
+
+-- Names of those types without a heat buffer (burner boilers), nil when there are none.
+function M.heat_none()
+  return get().heat_none
+end
+
+-- [entity id, minimum glow, maximum temperature, ...] of the prototypes whose glow isn't from 350 to 1000 degrees.
+function M.heat_ranges()
+  return get().heat_ranges
 end
 
 function M.wired_types()

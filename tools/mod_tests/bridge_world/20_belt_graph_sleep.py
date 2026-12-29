@@ -125,6 +125,9 @@ def test_belt_graph_sleep():
 
     # 2) Splitter Distance Tiering (splitter_tier) + per-step get_detailed_contents() cache (dc_cache_hits).
     bgs_bs.option_command("splitter_near 16")
+    # (Off: id_handles asks the front item itself, dc_lean answers from the tick's cache: neither comes to the step's own.)
+    bgs_bs.option_command("id_handles off")
+    bgs_bs.option_command("dc_lean off")
     sp_near = spawn("splitter", bx0 + 2, by0, force="player", direction=4, lines=8)
     sp_far = spawn("splitter", bx0 + 24, by0, force="player", direction=4, lines=8)
     ents.extend([sp_near, sp_far])
@@ -180,6 +183,8 @@ def test_belt_graph_sleep():
           f"splitter_tier ON (near): checks every round and emits sh={near_sh_on}, sx={near_sx_on}")
     check(dc1 > dc0,
           f"dc_cache_hits increments when near splitter triggers front_moved and emit_hints on same tick ({dc0}->{dc1})")
+    bgs_bs.option_command("id_handles default")
+    bgs_bs.option_command("dc_lean default")
 
     # step_dc off: no cached reads, the near splitter still sends its holds and hints.
     bgs_bs.option_command("step_dc off")

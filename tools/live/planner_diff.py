@@ -213,8 +213,8 @@ def check_planner_data(c, hello):
 
 def check_plannerdiff(c, hello):
     import os
-    from .planner_more import check_marks, check_modes, check_signals, check_snap
+    from .planner_more import check_big_copy, check_marks, check_modes, check_signals, check_snap
     every = {"marks": check_marks, "modes": check_modes, "signals": check_signals, "snap": check_snap, "data": check_planner_data,
-             "poles": check_poles, "flip": check_flip_many}
+             "poles": check_poles, "flip": check_flip_many, "bigcopy": check_big_copy}
     for name in (os.environ.get("PD") or ",".join(every)).split(","):
         every[name](c, hello)

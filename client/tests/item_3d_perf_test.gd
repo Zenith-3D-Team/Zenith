@@ -3,7 +3,7 @@ extends Node
 ## - Step 1: BeltLanes far 3D cutoff, single-variant default, Early-Z opaque/cut shaders, light far PBR.
 ## - Step 2: 3x lattice variant gating, BELT_IGNORE_VARIANTS, contact box only on variant 0.
 ## - Step 3: Auto geometric LOD1 on real Placeholders GLBs, lod_material_for, ItemCards.set_lod_tier, tile_pixels.
-## - Step 4: 12-tri AABB shadow proxy twins (v=0 on lattice, all variants on sim belts), item_shadow.gdshader.
+## - Step 4: model silhouettes and legacy box proxies (v=0 on lattice, all variants on sim belts), item_shadow.gdshader.
 ## - Step 5: Precomputed MikkTSpace tangents on normal-mapped items and --item-tangents=off.
 ## - BeltItems integration and shader compilation/uniform checks.
 ##   godot --headless --audio-driver Dummy --path client res://tests/item_3d_perf_test.tscn
@@ -843,7 +843,49 @@ func _test_step3_geom_lod() -> void:
 	await get_tree().process_frame
 
 
+func _test_silhouette_shadow_proxy() -> void:
+	const ContactShade := preload("res://scripts/world/contact_shade.gd")
+	# Two separate pieces on different surfaces, deliberately offset from the model origin.
+	var model := ArrayMesh.new()
+	var stone := BoxMesh.new()
+	stone.size = Vector3(0.08, 0.12, 0.09)
+	var center := Vector2(0.02, 0.03)
+	for dx: float in [-0.11, 0.11]:
+		var surface := stone.get_mesh_arrays()
+		var verts: PackedVector3Array = surface[Mesh.ARRAY_VERTEX]
+		var offset := Vector3(center.x + dx, stone.size.y * 0.5, center.y)
+		surface[Mesh.ARRAY_VERTEX] = Transform3D(Basis.IDENTITY, offset) * verts
+		model.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface)
+	var box := ItemModels.shadow_box_mesh(model)
+	var proxy := ItemModels.shadow_silhouette_mesh(model)
+	check(proxy != null and proxy.get_surface_count() == 1, "Step 4: one caster surface for both stones")
+	if proxy == null or proxy.get_surface_count() != 1:
+		return
+	check(proxy != box and ItemModels.shadow_silhouette_mesh(model) == proxy and ItemModels.shadow_box_mesh(model) == box,
+		"Step 4: silhouette and legacy box cache independently on the same model")
+	var arrays := proxy.surface_get_arrays(0)
+	var count: int = arrays[Mesh.ARRAY_VERTEX].size()
+	var drawn := count if arrays[Mesh.ARRAY_INDEX] == null else int(arrays[Mesh.ARRAY_INDEX].size())
+	check(drawn in [6, 12, 18], "Step 4: one to three silhouette quads per item")
+	check(arrays[Mesh.ARRAY_TEX_UV] != null and arrays[Mesh.ARRAY_TEX_UV].size() == count,
+		"Step 4: every caster vertex addresses a mask")
+	var mask := ItemModels.belt_mask(model)
+	check(mask.size() >= 2 and ContactShade._atlas != null, "Step 4: projected contact mask in atlas")
+	if mask.size() < 2 or ContactShade._atlas == null:
+		return
+	var region: Rect2 = mask[0]
+	var slot := int(mask[1])
+	var origin := Vector2i(slot % ContactShade.MASK_COLS, slot / ContactShade.MASK_COLS) * ContactShade.MASK_SIZE
+	for dx: float in [-0.11, 0.0, 0.11]:
+		var uv := (center + Vector2(dx, 0.0) - region.position) / region.size
+		var pixel := origin + Vector2i(uv * ContactShade.MASK_SIZE)
+		var distance := ContactShade._atlas.get_pixelv(pixel).r
+		check(distance > 0.55 if dx == 0.0 else distance < 0.05,
+			"Step 4: both stones receive contact and their gap stays clear (offset %.2f, distance %.2f)" % [dx, distance])
+
+
 func _test_step4_shadow_proxy(var_dir: String) -> void:
+	_test_silhouette_shadow_proxy()
 	# 1. shadow_box_mesh geometry, outward clockwise winding, and >= 0.02 min thickness clamp.
 	var cable := ItemModels.read(ItemModels.DIR + "copper-cable.glb")
 	var sbox := ItemModels.shadow_box_mesh(cable)
@@ -1378,6 +1420,8 @@ func _test_step7_lod_split_and_caps(var_dir: String) -> void:
 
 	check(bi._cards.split_bands and bi._lat_cards.split_bands,
 		"Step 7: BeltItems._ready enables split_bands on _cards and _lat_cards")
+	check(bi._cards.belt_footprints and bi._lat_cards.belt_footprints and not bi._drop_cards.belt_footprints,
+		"Step 7: traveling belt items receive footprints and flying drops do not")
 
 	# 1. Distance-band bucketing: feed packed lanes in near (x=3), mid (x=42), and far (x=76) bands.
 	var lm_bands: Array = []
@@ -1409,6 +1453,16 @@ func _test_step7_lod_split_and_caps(var_dir: String) -> void:
 	var b2_cnt := mmi_b2.multimesh.visible_instance_count if mmi_b2 != null else -1
 	check(b0_cnt == 8 and b1_cnt == 8 and b2_cnt == 8,
 		"Step 7: split distance bands separate near/mid/far into distinct MultiMeshes (%d, %d, %d; far NOT in LOD0)" % [b0_cnt, b1_cnt, b2_cnt])
+	if bi._lat_cards._contact_active():
+		for batch: MultiMeshInstance3D in [mmi_b0, mmi_b1, mmi_b2]:
+			if batch == null:
+				continue
+			var count := 0
+			var mesh := batch.multimesh.mesh
+			for surface in mesh.get_surface_count():
+				if mesh.surface_get_material(surface) == bi._lat_cards._contact_material:
+					count += 1
+			check(count == (1 if batch == mmi_b0 else 0), "Step 7: only the near batch has a contact surface")
 	check(mmi_b1 != null and mmi_b2 != null and bi._lat_cards._split_lods.has(1 + ItemCards.BAND_STEP)
 		and bi._lat_cards._split_lods.has(1 + 2 * ItemCards.BAND_STEP)
 		and mmi_b2.multimesh.mesh.get_surface_count() == 1

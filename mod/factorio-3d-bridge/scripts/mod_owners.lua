@@ -19,7 +19,7 @@ M.PART_BYTES = 3000
 local KINDS = { "item", "entity", "fluid", "recipe", "technology", "tile" }
 local subtyped = { item = true, entity = true }
 
-local function history_fn()
+function M.history_fn()
   local ok, fn = pcall(function() return prototypes.get_history end)
   if ok and type(fn) == "function" then
     return fn
@@ -33,7 +33,7 @@ end
 
 -- [[created, [changed, ...], kind, [names...]], ...] split into parts; false without the API.
 local function build()
-  local get = history_fn()
+  local get = M.history_fn()
   if not get then
     return false
   end
@@ -52,7 +52,9 @@ local function build()
       if okh and type(h) == "table" and type(h.created) == "string" then
         local changed = {}
         for _, m in ipairs(h.changed or {}) do
-          changed[#changed + 1] = m
+          if m ~= script.mod_name then -- (our own marks, blasts.lua, are no change a player would look for)
+            changed[#changed + 1] = m
+          end
         end
         if not (h.created == "base" and #changed == 0) then
           local key = kind .. "|" .. h.created .. ">" .. table.concat(changed, ">")

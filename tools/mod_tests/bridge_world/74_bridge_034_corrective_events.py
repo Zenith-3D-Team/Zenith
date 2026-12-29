@@ -344,11 +344,12 @@ def test_case_a_map_and_map_inval_split():
     miss0 = int(mods["map"].counts["rp_cells_misses"])
     hits0 = int(mods["map"].counts["rp_cells_hits"])
     send({"t": "mrp", "q": 17})
+    # (140 cells are two slices, a tick each: the list is read once a tick, and kept for the rest of the tick.)
     mrp_msgs = of_type(_step(8, 16.0, 16.0).get(CLIENT_PORT, []), "mrp")
     check(bool(mrp_msgs) and mrp_msgs[-1].get("last") == 1
-          and int(mods["map"].counts["rp_cells_misses"]) == miss0 + 1
+          and int(mods["map"].counts["rp_cells_misses"]) == miss0 + 2
           and int(mods["map"].counts["rp_cells_hits"]) >= hits0 + 1,
-          "Agent A: map.roboports reuses cached net.cells across slices via map_inval.get_net_cells")
+          "Agent A: map.roboports reads net.cells once a tick and reuses it within the tick (map_inval.get_net_cells)")
 
 
 # =============================================================================================

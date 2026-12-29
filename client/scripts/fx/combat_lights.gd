@@ -16,9 +16,18 @@ static var old := Switches.has("--combat-lights=old")
 ## `--combat-shadows=off`: disable budgeted shadows on combat & turret lights (restores unshadowed lights).
 static var shadows_enabled := Switches.on("--combat-shadows")
 static var strength := 1.0
+## Whether the picture shown wants these shadows at all: the menu's backdrop doesn't (menu_background.gd). Each such light
+## draws what stands round it twice more, and a platform under fire has MAX_SHADOW_LIGHTS of them all the time.
+static var wanted := true
 
 ## Shared per-frame shadow budget across weapon_fx.gd and turrets.gd.
 const MAX_SHADOW_LIGHTS := 6
+## How many of them cast at a time, by Settings > Graphics > Shadows: each draws all that stands round it twice more, and
+## up to 0.3.4 six did whatever the setting (`--combat-shadow-lights=6`; or any other number up to it).
+const BY_QUALITY := {"low": 1, "medium": 1, "high": 2, "ultra": 3}
+static var lights_arg := Settings.arg_value("--combat-shadow-lights=")
+## One that casts keeps its place until another scores this much better, so shadows don't hop between equal lights.
+const KEEPS := 0.7
 ## Tuned for dual-paraboloid omni shadows at ~8-14 tile range: avoids shadow acne and wall leaks.
 const SHADOW_BIAS := 0.1
 const SHADOW_NORMAL_BIAS := 0.6
@@ -47,7 +56,14 @@ static func global_shadows_enabled() -> bool:
 
 ## Whether combat light shadows should cast this frame.
 static func shadows_active() -> bool:
-	return not old and shadows_enabled and strength > 0.0 and global_shadows_enabled()
+	return wanted and not old and shadows_enabled and strength > 0.0 and global_shadows_enabled()
+
+
+## How many lights may cast shadows now.
+static func shadow_lights() -> int:
+	if lights_arg.is_valid_int():
+		return clampi(int(lights_arg), 0, MAX_SHADOW_LIGHTS)
+	return int(BY_QUALITY.get(str(Settings.get_value("graphics", "shadows")), 2))
 
 
 ## Applies dual-paraboloid mode, tuned biases, and caster mask to a combat/turret OmniLight3D.
@@ -63,7 +79,7 @@ static func light_score(pos: Vector3, eye: Vector3, energy: float, reach: float)
 	return pos.distance_to(eye) / (maxf(reach, 0.1) * sqrt(maxf(energy, 0.01)))
 
 
-## Submits one system's active lights (`[[OmniLight3D, score], ...]`) and enforces MAX_SHADOW_LIGHTS across all sources.
+## Submits one system's active lights (`[[OmniLight3D, score], ...]`) and enforces shadow_lights() across all sources.
 static func submit_shadow_candidates(source_id: int, candidates: Array) -> void:
 	if candidates.is_empty():
 		_shadow_sources.erase(source_id)
@@ -123,14 +139,19 @@ static func _assign_shadows() -> void:
 			_shadow_sources.erase(src_id)
 		elif alive.size() != list.size():
 			_shadow_sources[src_id] = alive
-	if all_candidates.size() > MAX_SHADOW_LIGHTS:
+	var limit := shadow_lights()
+	if all_candidates.size() > limit:
+		if lights_arg == "":
+			for i in all_candidates.size():
+				if _shadow_active.has(all_candidates[i][0]):
+					all_candidates[i] = [all_candidates[i][0], float(all_candidates[i][1]) * KEEPS]
 		all_candidates.sort_custom(_by_shadow_score)
 	var chosen := {}
 	var next_active: Array[OmniLight3D] = []
 	for entry: Array in all_candidates:
 		var light: OmniLight3D = entry[0]
 		var id := light.get_instance_id()
-		if next_active.size() >= MAX_SHADOW_LIGHTS:
+		if next_active.size() >= limit:
 			if not chosen.has(id) and light.shadow_enabled:
 				light.shadow_enabled = false
 			continue

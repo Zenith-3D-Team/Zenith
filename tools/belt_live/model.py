@@ -27,6 +27,7 @@ class Seg:
         self.main = None        # side: the segment joined, N, limit
         self.N = 0
         self.limit = 0
+        self.clear = -1         # side: main items in front of this are no obstacle (join_pos)
         self.split = None       # split: (Splitter, half, side)
         self.sources = []       # the updatables that put items onto this segment
         self.tail_tick = -1     # the tick of the last step, and how far its hindmost item moved in it
@@ -36,18 +37,24 @@ class Seg:
         return "S%d" % self.id
 
 
-def join_pos(main_items, N, limit, front, step):
-    """Where a side line's front item (at `front`, moving `step`) lands on the main segment, or None: a step
-    on from the point N level with its lane, 64 behind every main item ahead of N or in its way (an item
-    behind where it lands is no obstacle, however close), and no further back than N + limit (else it
-    waits). main_items: front first, after the main line's own move this tick."""
-    p = N - (step - front)
+def join_pos(main_items, N, limit, left, clear=-1):
+    """Where a side line's front item lands on the main segment, or None: `left` (what is left of its step past its own
+    line's end, at the main lane's speed) on from the point N level with its lane, 64 behind every main item at or ahead
+    of N or in its way (an item behind where it lands is no obstacle, however close), and no further back than N + limit
+    (else it waits). main_items: front first, after the main line's own move this tick. An item in front of `clear`
+    has gone from an underground entrance's visible half under the ground: it counts for whether there is room, but the
+    side item lands where its step takes it, not 64 behind it (closer for that one tick: the gap opens in the next)."""
+    p = N - left
+    under = False
     for it in main_items:
         q = it[0]
-        if q < N or q <= p:
+        if q <= N or q <= p:
             if q > p - GAP:
                 p = q + GAP
-    return p if p <= N + limit else None
+                under = q < clear
+    if p > N + limit:
+        return None
+    return N - left if under else p
 
 
 SPLIT_IN = 51  # a splitter's input line ends this far into its outputs
@@ -181,9 +188,9 @@ class Model:
         self.side_double = False   # a side item put onto a main line not stepped yet this tick moves again with it
 
     # ------------------------------------------------------------ wiring
-    def side(self, side_id, main_id, N, limit):
+    def side(self, side_id, main_id, N, limit, clear=-1):
         s = self.segs[side_id]
-        s.end, s.main, s.N, s.limit = "side", self.segs[main_id], N, limit
+        s.end, s.main, s.N, s.limit, s.clear = "side", self.segs[main_id], N, limit, clear
         self.segs[main_id].sources.append(s)
 
     def sink(self, seg_id):
@@ -244,7 +251,8 @@ class Model:
                 elif s.end == "side":
                     if new < 0:
                         M = s.main
-                        p = join_pos(M.items, s.N, s.limit, old, speed)
+                        # (what is left of the step goes on at the main lane's speed, rounded down; to nothing: a whole step)
+                        p = join_pos(M.items, s.N, s.limit, (speed - old) * M.speed // speed or M.speed, s.clear)
                         if p is not None:
                             M.items.append([p, it[1], now, "side"])
                             M.items.sort()

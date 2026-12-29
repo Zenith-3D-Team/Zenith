@@ -28,10 +28,11 @@ ORES = {
     "coal": ("#35342f", 0.3, 0.0, ((1.0, 1.0, 1.0), (0.85, 0.84, 0.82), (0.72, 0.7, 0.68)), "#3a2a18"),
     "stone": ("#d6b97c", 0.8, 0.0, ((1.0, 1.0, 1.0), (0.9, 0.88, 0.8), (0.8, 0.76, 0.68)), "#5a5034"),
     # Uranium: glossy bright green lumps on a reddish-brown dust (uranium-ore.png; its glow layer is
-    # left out). Space Age: tungsten's blue-violet slate shards, calcite's pale cream lumps.
+    # left out). Space Age: tungsten's violet-blue slabs (`slabs`), calcite's white splinters (`splinters`);
+    # their tints may be over 1.
     "uranium-ore": ("#5fd23a", 0.3, 0.0, ((1.0, 1.0, 1.0), (0.85, 0.95, 0.8), (0.7, 0.8, 0.62)), "#6a3c26"),
-    "tungsten-ore": ("#6c6680", 0.4, 0.35, ((1.0, 1.0, 1.0), (0.85, 0.84, 0.92), (0.7, 0.7, 0.78)), "#3c3440"),
-    "calcite": ("#e6dcc6", 0.6, 0.0, ((1.0, 1.0, 1.0), (0.92, 0.9, 0.84), (0.82, 0.8, 0.74)), "#7a6e5c"),
+    "tungsten-ore": ("#6e5f9e", 0.5, 0.0, ((1.35, 1.35, 1.35), (1.0, 1.0, 1.0), (0.6, 0.6, 0.6)), "#332a4a"),
+    "calcite": ("#f1ece6", 0.62, 0.0, ((1.0, 1.0, 1.0), (0.95, 0.95, 0.95), (0.9, 0.9, 0.9)), "#aaa4b0"),
 }
 
 
@@ -308,7 +309,7 @@ def big_sand_rock(m):
 # and a half across, the poorest four or five scattered crumbs, over a sprinkle of reddish dust.
 # Three of those stages are modelled (STAGES; the client picks one by the tile's amount,
 # model_library.gd ORE_STAGES): "-rich", the plain name (middle) and "-sparse". Nuggets are kept
-# small and low-poly: an ore field draws one per tile. The Space Age ores keep their first look.
+# small and low-poly: an ore field draws one per tile. Vulcanus's two have shapes of their own (SHAPED).
 PATCH = {"iron-ore", "copper-ore", "coal", "stone", "uranium-ore"}
 # suffix: (nuggets, radius range, reach, dust flecks)
 STAGES = {"-rich": (17, (0.085, 0.15), 0.7, 70), "": (11, (0.08, 0.14), 0.66, 55), "-sparse": (5, (0.065, 0.11), 0.6, 35)}
@@ -383,8 +384,140 @@ def ore(name, stage=""):
     return build
 
 
+# Vulcanus's ores. Factorio strews a calcite tile with flat white splinters at all angles, grey-lilac where they turn
+# away from the light, in white grit; a tungsten tile with oblong violet slabs that lie in clusters, their edges pale.
+# Their amounts pick no other model (the client's ORE_STAGES are Nauvis's), it raises and sizes this one. Zenith's
+# .glb files of them are made by tools/model_art/vulcanus_rocks.py, which lays its fine grain over these colours.
+SQUARE = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+
+
+def _heap(rng, count, clusters, reach, spread):
+    """Places in clusters over a round tile: (x, y)."""
+    middles = []
+    while len(middles) < clusters:
+        d, a = reach * math.sqrt(rng.random()), rng.uniform(0.0, math.tau)
+        p = (math.cos(a) * d, math.sin(a) * d)
+        if all(math.hypot(p[0] - q[0], p[1] - q[1]) > reach * 0.45 for q in middles) or rng.random() < 0.02:
+            middles.append(p)
+    return [(middles[i % clusters][0] + rng.gauss(0.0, spread), middles[i % clusters][1] + rng.gauss(0.0, spread))
+            for i in range(count)]
+
+
+def _laid(points, at, yaw, tilt, roll):
+    """Points along x turned about themselves (roll), raised at their far end (tilt) and turned round (yaw)."""
+    out = []
+    for x, y, z in points:
+        y, z = y * math.cos(roll) - z * math.sin(roll), y * math.sin(roll) + z * math.cos(roll)
+        x, z = x * math.cos(tilt) - z * math.sin(tilt), x * math.sin(tilt) + z * math.cos(tilt)
+        out.append(Vector((at[0] + x * math.cos(yaw) - y * math.sin(yaw), at[1] + x * math.sin(yaw) + y * math.cos(yaw), at[2] + z)))
+    return out
+
+
+def _skin(m, rings, mat, tint):
+    """A closed body over rings of as many points each; the last ring may be one point, a tip. The faces of each
+    storey, lowest first."""
+    rows = [[m.bm.verts.new(p) for p in r] for r in rings]
+    n = len(rows[0])
+    storeys = []
+    for a, b in zip(rows, rows[1:]):
+        storeys.append([m.bm.faces.new((a[k], a[(k + 1) % n], b[0]) if len(b) == 1 else (a[k], a[(k + 1) % n], b[(k + 1) % n], b[k]))
+                        for k in range(n)])
+    m.bm.faces.new(rows[0][::-1])
+    if len(rows[-1]) > 1:
+        m.bm.faces.new(rows[-1])
+    m._tag([v for r in rows for v in r], mat, False, tint, 0.0)
+    return storeys
+
+
+def _ore_materials(name):
+    chunk_hex, chunk_rough, metal, tints, dust_hex = ORES[name]
+    return material(name + "-chunk", chunk_hex, chunk_rough, metal), material(name + "-dust", dust_hex, 1.0), tints
+
+
+def splinters(name, count=24, grit=18):
+    chunk, dust, tints = _ore_materials(name)
+
+    def build(m):
+        rng = m.rng
+
+        def splinter(at, length, tilt):
+            # Broad and flat, thickest near its root, broken to a slanting edge there and to a point at the far end.
+            w, t = length * 0.25 * rng.uniform(0.8, 1.25), length * 0.12 * rng.uniform(0.8, 1.3)
+            skew = rng.uniform(-0.08, 0.08) * length
+            broken = rng.uniform(-0.05, 0.12) * length
+            rings = [[(-0.5 * length + broken * (1 + sy), sy * w * 0.36, sz * t * 0.4) for sy, sz in SQUARE],
+                     [(-0.18 * length, sy * w * 0.5, sz * t * 0.5) for sy, sz in SQUARE],
+                     [(0.16 * length + sy * skew, sy * w * 0.4, sz * t * 0.42) for sy, sz in SQUARE],
+                     [(0.5 * length, skew, 0.0)]]
+            yaw, roll = rng.uniform(0.0, math.tau), rng.uniform(-0.7, 0.7)
+            _skin(m, [_laid(r, at, yaw, tilt, roll) for r in rings], chunk, rng.choice(tints))
+
+        for x, y in _heap(rng, count, 9, 0.60, 0.10):
+            length = rng.uniform(0.16, 0.34)
+            tilt = math.radians(rng.uniform(10.0, 50.0))
+            splinter((x, y, length * 0.5 * math.sin(tilt) * rng.uniform(0.55, 0.9)), length, tilt)
+        for x, y in _heap(rng, grit, 10, 0.68, 0.10):
+            length = rng.uniform(0.05, 0.10)
+            splinter((x, y, length * 0.15), length, math.radians(rng.uniform(0.0, 25.0)))
+        for x, y in _heap(rng, 20, 9, 0.62, 0.11):
+            m.disc((x, y, 0.006), rng.uniform(0.03, 0.075), dust, sides=4, jitter=0.35, tint=(rng.uniform(0.85, 1.1),) * 3)
+
+        def fn(f, p, n):
+            if f.material_index == m.materials.index(dust):
+                return 1.0
+            up = max(0.0, min(1.0, (n.z + 0.15) / 0.5))  # grey-lilac on the sides
+            return tuple(a + (1.0 - a) * up for a in (0.78, 0.75, 0.82))
+        m.shade(fn)
+
+    return build
+
+
+def slabs(name, count=16):
+    chunk, dust, tints = _ore_materials(name)
+
+    def build(m):
+        rng = m.rng
+        rims = {}  # the faces of the pale upper edges, and how bright their slab is
+        for i, (x, y) in enumerate(_heap(rng, count, 5, 0.54, 0.12)):
+            length = rng.uniform(0.19, 0.35)
+            wide, thick = length * rng.uniform(0.42, 0.66), length * rng.uniform(0.26, 0.42)
+            a0 = rng.uniform(0.0, math.tau)
+            plan = []
+            for k in range(5):
+                a, r = a0 + k * math.tau / 5 + rng.uniform(-0.25, 0.25), rng.uniform(0.82, 1.08)
+                plan.append((math.cos(a) * r * length / 2, math.sin(a) * r * wide / 2))
+            slope = rng.uniform(-0.6, 0.6)
+            yaw, tilt, roll = rng.uniform(0.0, math.tau), rng.uniform(-0.15, 0.55), rng.uniform(-0.5, 0.5)
+            # The last few lie on others.
+            at = (x, y, thick * 0.3 + length * 0.22 * abs(math.sin(tilt)) + (0.05 if i >= count - 4 else 0.0))
+            rings = [[(px * k, py * k, (z + slope * px) * thick) for px, py in plan] for k, z in ((0.9, -0.5), (1.0, 0.2), (0.84, 0.5))]
+            tint = rng.choice(tints)
+            storeys = _skin(m, [_laid(r, at, yaw, tilt, roll) for r in rings], chunk, tint)
+            rims.update((f, tint[0]) for f in storeys[1])
+        for x, y in _heap(rng, 18, 7, 0.60, 0.11):  # crumbs
+            r = rng.uniform(0.018, 0.04)
+            m.blob((x, y, r * 0.5), r, chunk, scale=(1.3, 0.9, 0.8), jitter=0.3, subdiv=1, flat_bottom=-0.03,
+                   tint=rng.choice(tints), vary=0.2)
+        for x, y in _heap(rng, 26, 7, 0.60, 0.11):
+            m.disc((x, y, 0.006), rng.uniform(0.03, 0.08), dust, sides=4, jitter=0.35, tint=(rng.uniform(0.8, 1.15),) * 3)
+
+        def fn(f, p, n):
+            if f.material_index == m.materials.index(dust):
+                return 1.0
+            if f in rims:
+                k = rims[f] ** -0.6  # (165, 155, 200) on the chunk's colour, a little of the slab's own brightness left
+                return (1.5 * k, 1.63 * k, 1.27 * k)
+            up = max(0.0, min(1.0, (n.z + 0.2) / 0.9))
+            return tuple(a + (1.0 - a) * up for a in (0.42, 0.40, 0.46))
+        m.shade(fn)
+
+    return build
+
+
+SHAPED = {"calcite": splinters("calcite"), "tungsten-ore": slabs("tungsten-ore")}
+
 MODELS = {
     "big-rock": big_rock, "huge-rock": huge_rock, "big-sand-rock": big_sand_rock,
-    **{name: ore(name) for name in ORES},
+    **{name: SHAPED.get(name) or ore(name) for name in ORES},
     **{name + stage: ore(name, stage) for name in sorted(PATCH) for stage in STAGES if stage},
 }

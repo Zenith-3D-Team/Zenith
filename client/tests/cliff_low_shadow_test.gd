@@ -9,6 +9,7 @@ extends SceneTree
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
+const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
 
 var fails := 0
@@ -96,6 +97,12 @@ func _init() -> void:
 	check(inc.contains("vec3 ground_lift_cliff(vec3 v, mat4 model)") and inc.contains("cliff_seat(w.y, g.x, g.y, cliff_terrace_near(w.xz))")
 		and inc.contains("return max(low + y * f, high - 0.1);") and inc.contains("float f = max(1.0, terrace * 0.5);"),
 		"ground_height.gdshaderinc: ground_lift_cliff seats by cliff_seat (max(low + y f, high - 0.1), f = max(1, D / 2))")
+	for number in [["FROM", GroundHeight.CLIFF_SHELF_FROM], ["TOP", GroundHeight.CLIFF_SHELF_TOP], ["LIP", GroundHeight.CLIFF_SHELF_LIP]]:
+		check(inc.contains("const float CLIFF_SHELF_%s = %.1f;" % number), "the thin cliffs' shelf: CLIFF_SHELF_%s is GroundHeight's (%.1f)" % number)
+	check(inc.count("if (y < CLIFF_SHELF_FROM) {\n\t\treturn cliff_shelf(y, high, low, terrace);") == 2
+		and inc.contains("mix(high - 0.1 - 0.06 * terrace, max(high - 0.1, low + terrace - 0.03), share)")
+		and inc.contains("return mix(low + y, top, smoothstep(0.1, 0.3, terrace));"),
+		"model, stand-in and far merge lift that shelf by one function (cliff_shelf)")
 	check(inc.contains("return low ? ground_lift_cliff(v, model) : ground_lift_of(v, model, false);"), "ground_lift_low: a cliff by ground_lift_cliff")
 	check(inc.contains("if (f3d_cliff_fit < 0.5) {\n\t\treturn ground_lift_of(v, model, true);"),"--cliff-fit=off: on the low ground, as before")
 	var mat := FileAccess.get_file_as_string("res://shaders/factorio_material.gdshaderinc").replace("\r", "")

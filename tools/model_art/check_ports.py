@@ -30,7 +30,8 @@ SHAPES = ("", "ending-up", "ending-right", "corner-up-right",
           "ending-left", "corner-up-left", "straight-horizontal", "t-up",
           "corner-down-left", "t-left", "t-down", "cross")
 # Centre height, outer edge radius, inner edge radius in tiles.
-GAUGES = {"zenith": (.500, .450, .360), "fue5": (.378, .369075, .30555),
+GAUGES = {"zenith": (.500, .450, .360), "builtin": (.500, .450, .360),
+          "fue5": (.378, .369075, .30555),
           "cozy": (.380, .270, .210), "placeholders": (.420, .400, .300)}
 EPS = .00035
 
@@ -168,6 +169,21 @@ def machines(pack, selected=None):
             ("se", 2, (1.0, 2.5)),
         ):
             yield f"big-mining-drill-{label}", d, at, verts
+    if "foundry" in want:
+        # The foundry keeps its facing when recipes rotate. Check both axes.
+        verts = pack.vertices("foundry")
+        for turn, side in enumerate("nesw"):
+            for x in (-1, 1):
+                yield f"foundry-{side}{x:+d}", turn, _rot_xz(x, -2.5, turn), verts
+    if "electromagnetic-plant" in want:
+        verts = pack.vertices("electromagnetic-plant")
+        for label, d, at in (
+            ("n", 0, (-0.5, -2.0)),
+            ("e", 1, (2.0, -0.5)),
+            ("s", 2, (0.5, 2.0)),
+            ("w", 3, (-2.0, 0.5)),
+        ):
+            yield f"electromagnetic-plant-{label}", d, at, verts
     if "cryogenic-plant" in want:
         verts = pack.vertices("cryogenic-plant")
         for label, d, at in (
@@ -315,7 +331,7 @@ def check_one(vertices, at, direction, pipes, profile):
     if max(d for d, _, _ in edge) > EPS:
         raise ValueError("machine extends past the adjoining tile edge")
     machine = [ring(edge,height,r) for r in (outer,bore)]
-    if profile == "zenith":
+    if profile in ("zenith", "builtin"):
         check_fasteners(edge)
     back = (direction + 2) % 4
     paired = []
@@ -341,7 +357,10 @@ def check_one(vertices, at, direction, pipes, profile):
                     raise ValueError("barrel facets do not match the gasket")
                 paired.append((*delta, None))
                 continue
-            ends = [ring(pts,height,r) for r in (outer,bore)]
+            # Current built-in pipes have a capped face. The machine still needs
+            # its open bore and bolt circle, but only the outer rings meet.
+            radii = (outer,) if profile == "builtin" else (outer,bore)
+            ends = [ring(pts,height,r) for r in radii]
             # Facing planes are opposite, so one local lateral axis flips sign.
             errors = [(math.dist(a.centre,(-b.centre[0],b.centre[1])), abs(a.radius-b.radius),
                        abs(a.offset+b.offset), contour_error(a.contour,[(-x,y) for x,y in b.contour]))
@@ -366,7 +385,8 @@ def main():
     p.add_argument("--report",type=Path,help="Optional JSON output in the private review folder")
     p.add_argument("--models",help="Comma-separated machine names (default: pumpjack,steam-engine)")
     args = p.parse_args()
-    source = {"zenith":"models/Zenith.zip", "cozy":"models/Cozy"}.get(
+    source = {"zenith":"models/Zenith.zip", "cozy":"models/Cozy",
+              "builtin":"client/assets/models/packs/placeholders"}.get(
         args.profile,"client/assets/models/packs/" + args.profile)
     pipes = Pack(args.local / source)
     result = {"profile":args.profile, "tolerance_tiles":EPS, "ports":{}}
@@ -374,6 +394,9 @@ def main():
         result["mode"] = ("Legacy overlapping sleeves. Compare flange radii and axial offsets. "
                           "The south-facing underground has a cut-back 0.26 barrel measured "
                           "against the gasket inside the 0.30 socket bore. Other joins overlap.")
+    elif args.profile == "builtin":
+        result["mode"] = "Capped built-in pipes. Check coincident outer rims, machine bore and fasteners."
+        result["machine_bolts_per_face"] = 12
     else:
         result["mode"] = "Coincident edge rings. Both outer rim and bore measured."
         if args.profile == "zenith":

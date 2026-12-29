@@ -38,7 +38,12 @@ const FULL_LIGHTS := 448
 const FULL_BULBS := 65536
 const SPLAT_SHADER := preload("res://shaders/lamp_lightmap_splat.gdshader")
 const Switches := preload("res://scripts/switches.gd")
+const GROUND_SPLAT_SHADER := preload("res://shaders/lamp_ground_splat.gdshader")
+const Visuals := preload("res://scripts/world/visuals.gd")
+const LampColor := preload("res://scripts/world/lamp_color.gd")
 const GLOBAL_TEX := &"f3d_lamp_light"
+const GLOBAL_GROUND := &"f3d_lamp_ground"
+const GLOBAL_TINT := &"f3d_lamp_tint"
 const GLOBAL_RECT := &"f3d_lamp_light_rect"
 const LIGHTMAP_SIZE := 512
 const LIGHTMAP_RECENTRE := 64.0
@@ -53,9 +58,30 @@ const LOD_TIERS := {"low": [0.65, 64], "medium": [1.0, 128], "high": [1.35, 224]
 const DETAIL_DIST_MIN := 32.0
 const DETAIL_DIST_MAX := 280.0
 const FADE_FRAC := 0.25
+## The ground under lamps as Factorio lights it (row lamp-light; `--lamp-circle=old`: each lamp's real light on the ground,
+## brightest at its foot and fading from there). Factorio lays one round picture for every lamp (core/graphics/
+## light-medium.png, even in its middle and soft at its edge) into a map of light, adds them up, and stops at full day; the
+## ground takes that much of its day back. So the ground gets a map of its own here, in shares of the day
+## (lamp_ground_splat.gdshader, lamp_light.gdshaderinc), and the lamps' real lights leave it out (Visuals.GROUND_LAYER).
+## What stands on it reads the same map and shows its day as the ground does, sides and tops as by day; the real lights,
+## which gave it light before, stay at REAL_SHARE of their strength, for a highlight towards the lamp and for the odd
+## thing drawn with a plain material. A quarter: beside a lamp that adds a tenth to a belt's top (it was a third of a day).
+## Only in a look that asks for it ("lamp_circle", the Factorio look): the others keep their lamps as they are.
+## GROUND_INTENSITY and GROUND_SIZE: the small lamp's `light` {intensity 0.9, size 40}. GROUND_REACH: tiles of radius for
+## one of `size`, measured in Factorio at midnight (tools/look pictures `lamps-night` against `lamps-noon`, sixteen
+## lamps: the sum of these circles stands within 3 hundredths of the picture everywhere, with 16 to 17 tiles for 40; the
+## docs call it "the radius" and say it looks smaller). A coloured lamp shines as far as a white one, in its colour.
+const GROUND_INTENSITY := 0.9
+const GROUND_SIZE := 40.0
+const GROUND_REACH := 0.42
+const REAL_SHARE := 0.25
+static var old_circle := Switches.value("--lamp-circle") == "old"
 ## `--far-lights=old`: keep the fixed 48 real lights around focus with no LOD scaling or far lightmap.
 static var legacy_lights := Switches.has("--far-lights=old")
 static var _black_tex: ImageTexture
+## The layer whose map the ground's shader reads: the last one that set it. The menu's backdrop has one too, and goes
+## only after the joined game's is there (and the other way round).
+static var map_owner := 0
 ## The lamp's glass (its models' heads reach 0.6 tiles), where the glow is centred, and the light
 ## just over the head: the head's top and the ground round the lamp face it.
 const GLASS_HEIGHT := 0.45
@@ -77,8 +103,12 @@ const DIM_GLOW := Color(0.45, 0.45, 0.45)
 const DAY_GLOW := 0.3
 const DAY_LIGHT := 0.15
 const REFRESH := 0.5
-## A white lamp's light, warm as Factorio's lit lamps look at night.
+## A white lamp's light with `--lamp-light=warm`, as before.
 const LIGHT_COLOR := Color(1.0, 0.86, 0.6)
+## The usual one: Factorio's own, plain white (the lamp prototypes' light colour, 1, 1, 1; measured beside a lamp
+## at midnight the ground is its noon picture to the digit). As strong as the warm one's red, which already lit the
+## ground as bright as by day; the glow as bright as the warm one.
+const WHITE_GLOW := Color(0.98, 0.98, 0.98)
 ## N6 (owner: "a larger radius of light, maybe double"): range 18 with a gentler fall-off
 ## (attenuation 0.42) lights the ground wider around every lamp, and the 2D lightmap extends the
 ## outer ground pool out to 22 tiles like Factorio's 40-tile lamp pool. `--lamp-radius=old`: 7 and 1.0.
@@ -102,6 +132,8 @@ var focus := Vector2.ZERO
 var power: Node
 ## The remote view's fog (remote_fog.gd): lamps no radar sees stay dark under it (G18).
 var fog: Node
+## Who says how much of the day is left (looks.gd lamp_day_put); without it the fires' share is reckoned in full dark.
+var day_source: Node
 ## LOD detail distance source (world.far_chunks), WorkingGlow layer, and SignalLights layer.
 var far_chunks: Node
 var working_glow: Node
@@ -111,6 +143,9 @@ var far_lights_enabled := not legacy_lights
 var _lights: Array[OmniLight3D] = []
 ## The lights' reach (N6, or the old one with `--lamp-radius=old`).
 var light_range := LIGHT_RANGE
+## A white lamp's light and glow: set white in _ready, but with `--lamp-light=warm`.
+var light_color := LIGHT_COLOR
+var glow_color := GLOW_COLOR
 var colored_range := COLORED_RANGE
 var attenuation := LIGHT_ATTENUATION
 ## Lamps given real lights, and glows ("bulbs") drawn (full_detail.gd raises both, then puts them back).
@@ -148,6 +183,10 @@ var _map_step := 2.0
 var _map_active := false
 var _map_splat_count := 0
 var _map_tex_bound := false
+var _ground_vp: SubViewport
+var _ground_splats: MultiMeshInstance2D
+var _ground_count := 0
+var _even := false  # even_ground() as the lights and the shaders were last told
 var _native: Variant = null
 
 
@@ -168,6 +207,9 @@ func _ready() -> void:
 		light_range = OLD_LIGHT_RANGE
 		colored_range = OLD_COLORED_RANGE
 		attenuation = OLD_ATTENUATION
+	if white_light():
+		light_color = Color.WHITE
+		glow_color = WHITE_GLOW
 	var quad := QuadMesh.new()
 	quad.size = GLOW_SIZE
 	quad.center_offset = Vector3(0.0, GLOW_RAISE, 0.0)
@@ -181,7 +223,7 @@ func _ready() -> void:
 	# The quad's normal faces the camera once it is a billboard: growing along it brings it forward.
 	m.grow = true
 	m.grow_amount = GLOW_FORWARD
-	m.albedo_color = GLOW_COLOR
+	m.albedo_color = glow_color
 	m.albedo_texture = glow_texture()
 	m.vertex_color_use_as_albedo = true  # each lamp's instance colour: dimmer at low power
 	var mm := MultiMesh.new()
@@ -199,34 +241,55 @@ func _ready() -> void:
 	_add_lights(MAX_LIGHTS)
 	if world != null and world.has_signal("entities_changed"):
 		world.entities_changed.connect(_on_entities_changed)
+	if world != null and world.has_signal("world_reset"):
+		world.connect("world_reset", _on_world_reset)
+
+
+## The world was forgotten: its lamps with it (prototype ids too may be another game's), looked at again in
+## the next frame.
+func _on_world_reset() -> void:
+	_lamps.clear()
+	_is_lamp.clear()
+	_hint_always.clear()
+	_chunk_always.clear()
+	_timer = REFRESH
 
 
 func _exit_tree() -> void:
 	_height_cache.clear()
-	_clear_lightmap_global()
-	if _map_tex_bound:
+	if map_owner == get_instance_id():
+		_clear_lightmap_global()
 		RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _ensure_black_tex())
-		_map_tex_bound = false
+		RenderingServer.global_shader_parameter_set(GLOBAL_GROUND, _ensure_black_tex())
+		RenderingServer.global_shader_parameter_set(GLOBAL_TINT, Vector4(1.0, 1.0, 1.0, 0.0))
+		map_owner = 0
+	_map_tex_bound = false
 
 
 static func _ensure_black_tex() -> ImageTexture:
 	if _black_tex == null:
 		var img := Image.create(1, 1, false, Image.FORMAT_RGBA8)
-		img.fill(Color(0.0, 0.0, 0.0, 1.0))
+		img.fill(Color(0.0, 0.0, 0.0, 0.0))  # (alpha is white lamps' light in the circles' map)
 		_black_tex = ImageTexture.create_from_image(img)
 	return _black_tex
 
 
+## A picture of light over the ground round the camera, drawn when a refresh asks for it.
+func _new_map(title: String) -> SubViewport:
+	var vp := SubViewport.new()
+	vp.name = title
+	vp.disable_3d = true
+	vp.transparent_bg = true
+	vp.use_hdr_2d = true
+	vp.size = Vector2i(LIGHTMAP_SIZE, LIGHTMAP_SIZE)
+	vp.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
+	vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
+	add_child(vp)
+	return vp
+
+
 func _setup_lightmap() -> void:
-	_map_vp = SubViewport.new()
-	_map_vp.name = "FarLightmap"
-	_map_vp.disable_3d = true
-	_map_vp.transparent_bg = true
-	_map_vp.use_hdr_2d = true
-	_map_vp.size = Vector2i(LIGHTMAP_SIZE, LIGHTMAP_SIZE)
-	_map_vp.render_target_clear_mode = SubViewport.CLEAR_MODE_ALWAYS
-	_map_vp.render_target_update_mode = SubViewport.UPDATE_DISABLED
-	add_child(_map_vp)
+	_map_vp = _new_map("FarLightmap")
 	var quad := QuadMesh.new()
 	quad.size = Vector2(2.0, 2.0)
 	var mat := ShaderMaterial.new()
@@ -242,9 +305,78 @@ func _setup_lightmap() -> void:
 	_map_splats.multimesh = mm
 	_map_splats.material = mat
 	_map_vp.add_child(_map_splats)
-	RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _map_vp.get_texture())
-	_map_tex_bound = true
+	_setup_ground_map()
+	_bind_map()
 	_clear_lightmap_global()
+
+
+## The map of the ground's light: as the far lamps' map in size, place and pace (they share the rect).
+func _setup_ground_map() -> void:
+	var nat: Variant = _ensure_native()
+	if old_circle or legacy_lights or nat == null or not nat.has_method("pack_lamp_ground"):
+		return
+	_ground_vp = _new_map("GroundLightmap")
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.0, 2.0)
+	var mat := ShaderMaterial.new()
+	mat.shader = GROUND_SPLAT_SHADER
+	mat.set_shader_parameter("light_picture", light_picture())
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_2D
+	mm.use_custom_data = true
+	mm.mesh = quad
+	_ground_splats = MultiMeshInstance2D.new()
+	_ground_splats.name = "GroundSplats"
+	_ground_splats.multimesh = mm
+	_ground_splats.material = mat
+	_ground_vp.add_child(_ground_splats)
+
+
+## Factorio's round light, its strength in alpha; without an install the same shape by formula (within two hundredths of it).
+static func light_picture() -> Texture2D:
+	var dir := ItemIcons.factorio_data_dir()
+	var path := dir.path_join("core/graphics/light-medium.png")
+	var image: Image = null
+	if dir != "" and FileAccess.file_exists(path):
+		image = Image.load_from_file(path)
+	if image == null or image.is_empty():
+		image = Image.create(150, 150, false, Image.FORMAT_RGBA8)
+		for y in 150:
+			for x in 150:
+				var d := Vector2(x + 0.5 - 75.0, y + 0.5 - 75.0).length() / 75.0
+				image.set_pixel(x, y, Color(1.0, 1.0, 1.0, exp(-4.83 * pow(d, 3.24)) if d < 1.0 else 0.0))
+	image.convert(Image.FORMAT_RGBA8)
+	return ImageTexture.create_from_image(image)
+
+
+## Whether lamps light by Factorio's circles now: the map is there and the look in use asks for them.
+func even_ground() -> bool:
+	return _ground_vp != null and far_lights_enabled and not legacy_lights and is_instance_valid(day_source) \
+		and day_source.has_method("lamp_circle") and bool(day_source.call("lamp_circle"))
+
+
+## Tells the lights and the shaders when that has changed (another look, the far lights' setting).
+func _follow_look() -> void:
+	if even_ground() == _even:
+		return
+	_even = not _even
+	for light in _lights:
+		light.light_cull_mask = _light_mask()
+	if map_owner == get_instance_id():
+		_put_tint()
+
+
+## The lamps' real lights leave the ground to the map, when it is there.
+func _light_mask() -> int:
+	return 0xFFFFFFFF & ~Visuals.GROUND_LAYER if even_ground() else 0xFFFFFFFF
+
+
+func _bind_map() -> void:
+	RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _map_vp.get_texture())
+	if _ground_vp != null:
+		RenderingServer.global_shader_parameter_set(GLOBAL_GROUND, _ground_vp.get_texture())
+	_map_tex_bound = true
+	map_owner = get_instance_id()
 
 
 func _clear_lightmap_global() -> void:
@@ -252,7 +384,20 @@ func _clear_lightmap_global() -> void:
 	_map_splat_count = 0
 	if _map_splats != null and _map_splats.multimesh != null:
 		_map_splats.multimesh.visible_instance_count = 0
+	_ground_count = 0
+	if _ground_splats != null:
+		_ground_splats.multimesh.visible_instance_count = 0
+	# (w stays while the lamps' lights leave the ground out: it has no lamp on it then, not the other map's light.)
+	_put_tint()
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(_map_origin.x, _map_origin.y, _map_step, 0.0))
+
+
+func _put_tint() -> void:
+	var c := light_color.srgb_to_linear()
+	if is_instance_valid(day_source) and day_source.get("lamp_noon_put") is Vector3:
+		var noon: Vector3 = day_source.get("lamp_noon_put")
+		c = Color(c.r * noon.x, c.g * noon.y, c.b * noon.z)
+	RenderingServer.global_shader_parameter_set(GLOBAL_TINT, Vector4(c.r, c.g, c.b, 1.0 if even_ground() else 0.0))
 
 
 ## `--lamp-radius=old`: the lights' reach before N6.
@@ -261,6 +406,11 @@ static func old_radius() -> bool:
 		if arg == "--lamp-radius=old":
 			return true
 	return false
+
+
+## `--lamp-light=white` or `=warm` (lamp_color.gd has the default).
+static func white_light() -> bool:
+	return LampColor.white()
 
 
 ## Factorio's lit lamp's picture (its light in alpha), or without an install a soft round glow of
@@ -299,10 +449,11 @@ static func glow_tint(c: Color) -> Color:
 func _add_lights(n: int) -> void:
 	while _lights.size() < n:
 		var light := OmniLight3D.new()
-		light.light_color = LIGHT_COLOR
+		light.light_color = light_color
 		light.light_energy = LIGHT_ENERGY
 		light.omni_range = light_range
 		light.omni_attenuation = attenuation
+		light.light_cull_mask = _light_mask()
 		light.visible = false
 		add_child(light)
 		_lights.append(light)
@@ -355,6 +506,7 @@ func apply_lod_quality(quality: String, custom_distance := 0.0) -> void:
 
 func set_far_lights_enabled(on: bool) -> void:
 	far_lights_enabled = on and not legacy_lights
+	_follow_look()
 	if not far_lights_enabled:
 		_clear_lightmap_global()
 	_timer = REFRESH
@@ -466,6 +618,7 @@ func _process(delta: float) -> void:
 	if _timer < REFRESH:
 		return
 	_timer = 0.0
+	_follow_look()
 	var cand_pos := PackedVector2Array()
 	var cand_col := PackedColorArray()
 	var cand_flags := PackedByteArray()
@@ -566,8 +719,8 @@ func _process(delta: float) -> void:
 	var params := PackedFloat64Array([
 		glow_share, light_share, _detail_distance, GLASS_HEIGHT, LIGHT_HEIGHT,
 		light_range, colored_range, far_white_rng, far_col_rng,
-		GLOW_COLOR.r, GLOW_COLOR.g, GLOW_COLOR.b, DIM_GLOW.r,
-		LIGHT_COLOR.r, LIGHT_COLOR.g, LIGHT_COLOR.b, LIGHT_ENERGY, DIM_LIGHT_ENERGY,
+		glow_color.r, glow_color.g, glow_color.b, DIM_GLOW.r,
+		light_color.r, light_color.g, light_color.b, LIGHT_ENERGY, DIM_LIGHT_ENERGY,
 		FADE_FRAC, NEAR_GROUND_GAIN, LIGHTMAP_GAIN,
 		float(max_lights), float(mm.instance_count),
 		1.0 if _full_detail else 0.0,
@@ -601,18 +754,18 @@ func _process(delta: float) -> void:
 			continue
 		light.visible = true
 		light.position = lp_arr[i]
-		light.light_energy = le_arr[i]
+		light.light_energy = le_arr[i] * (REAL_SHARE if _even else 1.0)
 		light.light_color = lc_arr[i]
 		light.omni_range = lr_arr[i]
 	for i in range(slot_n, _lights.size()):
 		_lights[i].visible = false
 	if want_far_map:
-		_update_lightmap(nat)
+		_update_lightmap(nat, cand_pos, cand_col, cand_flags)
 	elif _map_active or _map_splat_count != 0:
 		_clear_lightmap_global()
 
 
-func _update_lightmap(nat: Variant) -> void:
+func _update_lightmap(nat: Variant, cand_pos: PackedVector2Array, cand_col: PackedColorArray, cand_flags: PackedByteArray) -> void:
 	if _map_vp == null or _map_splats == null or not far_lights_enabled or legacy_lights or darkness <= 0.01:
 		if _map_active or _map_splat_count != 0:
 			_clear_lightmap_global()
@@ -648,12 +801,14 @@ func _update_lightmap(nat: Variant) -> void:
 			floorf((focus.y - half) / 32.0) * 32.0)
 	var count: int = int(nat.pack_lightmap_splats(extra_pos, extra_col, extra_energy, extra_rng,
 		_map_origin, _map_step, LIGHTMAP_SIZE, LIGHTMAP_GAIN))
-	if count == 0:
+	_update_ground(nat, cand_pos, cand_col, cand_flags, extra_pos, extra_col, extra_energy, extra_rng)
+	if count == 0 and _ground_count == 0:
 		_clear_lightmap_global()
 		return
 	var sm := _map_splats.multimesh
 	if sm.instance_count < count:
 		sm.instance_count = maxi(count, sm.instance_count * 2)
+	_put_tint()
 	sm.visible_instance_count = count
 	var kept_cpx: PackedVector2Array = nat.get_kept_cpx()
 	var kept_rpx: PackedFloat32Array = nat.get_kept_rpx()
@@ -668,8 +823,31 @@ func _update_lightmap(nat: Variant) -> void:
 		mat.set_shader_parameter("atten_power", attenuation)
 	_map_vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 	if not _map_tex_bound:
-		RenderingServer.global_shader_parameter_set(GLOBAL_TEX, _map_vp.get_texture())
-		_map_tex_bound = true
+		_bind_map()
 	RenderingServer.global_shader_parameter_set(GLOBAL_RECT, Vector4(_map_origin.x, _map_origin.y, _map_step, 1.0))
 	_map_active = true
 	_map_splat_count = count
+
+## Every lit lamp's circle, and the fires' and glows' (`extra_*`, as the far map takes them), into the circles' map.
+func _update_ground(nat: Variant, cand_pos: PackedVector2Array, cand_col: PackedColorArray, cand_flags: PackedByteArray,
+		extra_pos: PackedVector2Array, extra_col: PackedColorArray, extra_energy: PackedFloat32Array, extra_rng: PackedFloat32Array) -> void:
+	_ground_count = 0
+	if not even_ground():
+		return
+	var left := Vector3.ZERO
+	var noon := 1.0
+	if is_instance_valid(day_source) and day_source.get("lamp_day_put") is Vector4:
+		var day: Vector4 = day_source.get("lamp_day_put")
+		left = Vector3(day.x, day.y, day.z)
+		noon = day.w
+	var buffer: PackedFloat32Array = nat.pack_lamp_ground(cand_pos, cand_col, cand_flags, GROUND_INTENSITY,
+		GROUND_INTENSITY * DIM_LIGHT_ENERGY / LIGHT_ENERGY, GROUND_SIZE * GROUND_REACH, extra_pos, extra_col, extra_energy, extra_rng,
+		left, noon, _map_origin, _map_step, LIGHTMAP_SIZE)
+	_ground_count = buffer.size() / 12
+	var mm := _ground_splats.multimesh
+	if _ground_count > 0:
+		if mm.instance_count != _ground_count:
+			mm.instance_count = _ground_count
+		mm.buffer = buffer
+	mm.visible_instance_count = _ground_count
+	_ground_vp.render_target_update_mode = SubViewport.UPDATE_ONCE

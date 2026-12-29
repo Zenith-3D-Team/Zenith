@@ -238,7 +238,8 @@ func place_slot(slot: int) -> Vector4:
 	var line0 := int(bp0.x + 0.5)
 	if line0 < 0 or line0 >= n_lines:
 		return none
-	if _texel(lines, line0).w < 0.5:
+	var limit := _texel(lines, line0).w  # (--belt-blend-limit) 0 = not drawn, else the longest step blended along the line
+	if limit < 0.5:
 		return none
 	var p0 := bp0.y + e0.y
 	var w: Vector4
@@ -248,13 +249,20 @@ func place_slot(slot: int) -> Vector4:
 		var line1 := int(bp1.x + 0.5)
 		if line1 >= 0 and line1 < n_lines:
 			var p1 := bp1.y + e1.y
-			if line1 == line0 and absf(p1 - p0) <= 128.0:
+			if limit < 2.0:
+				limit = 128.0
+			var reach := minf(limit, 40.0) if p1 > p0 and limit < 128.0 else limit
+			if line1 == line0 and absf(p1 - p0) <= reach:
 				w = _line_point(line0, p0 + (p1 - p0) * frac)
+			elif line1 == line0 and absf(p1 - p0) <= 128.0:
+				w = _line_point(line0, p0)
 			else:
 				var wa := _line_point(line0, p0)
 				var wb := _line_point(line1, p1)
 				var dj := Vector2(wb.x - wa.x, wb.z - wa.z)
 				var jump_lim := absf(jump)
+				if line1 == line0 and limit < 128.0:
+					jump_lim = minf(jump_lim, limit / 256.0) if jump_lim > 0.0 else limit / 256.0
 				if jump_lim > 0.0 and dj.length_squared() > jump_lim * jump_lim:
 					w = wb if (jump > 0.0 and frac >= 0.5) else wa
 				else:

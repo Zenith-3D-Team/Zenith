@@ -111,21 +111,6 @@ FLUID_COLORS = {
     "fluid-unknown": ((158, 166, 178), (206, 214, 224)),
 }
 
-SCIENCE_COLORS = {
-    "automation-science-pack": ((226, 86, 82), (248, 154, 148)),
-    "logistic-science-pack": ((104, 204, 116), (168, 238, 174)),
-    "military-science-pack": ((118, 134, 156), (182, 198, 218)),
-    "chemical-science-pack": ((88, 184, 240), (164, 224, 255)),
-    "production-science-pack": ((178, 108, 222), (222, 172, 248)),
-    "utility-science-pack": ((242, 204, 72), (254, 236, 146)),
-    "space-science-pack": ((232, 238, 246), (255, 255, 255)),
-    "metallurgic-science-pack": ((238, 134, 68), (254, 192, 126)),
-    "electromagnetic-science-pack": ((230, 94, 182), (250, 162, 220)),
-    "agricultural-science-pack": ((176, 214, 76), (220, 242, 138)),
-    "cryogenic-science-pack": ((104, 226, 240), (184, 248, 255)),
-    "promethium-science-pack": ((106, 98, 156), (184, 164, 234)),
-    "science": ((116, 194, 236), (188, 232, 252)),
-}
 
 MODULE_COLORS = {
     "speed": ((92, 178, 236), (168, 222, 255)),
@@ -494,18 +479,6 @@ def _poly_plate(d, pts, fill, hi, shade):
     d.line([pts[2], pts[3], pts[0]], fill=_rgba(shade), width=4)
 
 
-def _draw_plate(d, base, hi, dark, stripe=False):
-    pts = [(22, 46), (76, 22), (108, 42), (108, 76), (54, 102), (22, 82)]
-    d.polygon(pts, fill=_rgba(dark))
-    top = [(22, 46), (76, 22), (108, 42), (54, 66)]
-    d.polygon(top, fill=_rgba(base))
-    right = [(54, 66), (108, 42), (108, 76), (54, 102)]
-    d.polygon(right, fill=_rgba(dark))
-    d.line([(22, 46), (76, 22), (108, 42)], fill=_rgba(hi), width=4)
-    if stripe:
-        d.line([(40, 38), (92, 58)], fill=_rgba(hi), width=5)
-
-
 def _draw_gear(d, fill, hi, dark, teeth=8, r_out=42, r_in=30, hole=12):
     pts = []
     for i in range(teeth * 2):
@@ -517,24 +490,6 @@ def _draw_gear(d, fill, hi, dark, teeth=8, r_out=42, r_in=30, hole=12):
     d.ellipse((64 - r_in + 3, 64 - r_in + 3, 64 + r_in - 3, 64 + r_in - 3), fill=_rgba(hi))
     d.ellipse((64 - r_in + 8, 64 - r_in + 8, 64 + r_in - 8, 64 + r_in - 8), fill=_rgba(fill))
     d.ellipse((64 - hole, 64 - hole, 64 + hole, 64 + hole), fill=(0, 0, 0, 0))
-
-
-def _draw_flask(d, col_main, col_hi, square=False):
-    # Flask shadow/glass bulb + bright bubbling liquid + cork/brass neck
-    if square:
-        d.rounded_rectangle((30, 44, 98, 104), radius=14, fill=_rgba(PAL["glass"]))
-        d.rounded_rectangle((35, 62, 93, 99), radius=10, fill=_rgba(col_main))
-        d.rounded_rectangle((40, 62, 88, 74), radius=6, fill=_rgba(col_hi))
-    else:
-        d.polygon([(46, 36), (82, 36), (102, 88), (88, 106), (40, 106), (26, 88)], fill=_rgba(PAL["glass"]))
-        d.polygon([(38, 62), (90, 62), (98, 88), (86, 102), (42, 102), (30, 88)], fill=_rgba(col_main))
-        d.ellipse((38, 56, 90, 68), fill=_rgba(col_hi))
-    # Neck + brass lip
-    d.rounded_rectangle((48, 22, 80, 42), radius=5, fill=_rgba(PAL["glass"]))
-    d.rounded_rectangle((44, 18, 84, 28), radius=4, fill=_rgba(PAL["brass"]))
-    # Bubbles & highlight
-    d.ellipse((46, 74, 58, 86), fill=_rgba(col_hi))
-    d.ellipse((66, 82, 74, 90), fill=_rgba(PAL["white"]))
 
 
 def _draw_module(d, col_main, col_hi, tier=1):
@@ -729,13 +684,7 @@ def draw_vector_item_icon(name):
     im = _new_canvas()
     d = ImageDraw.Draw(im)
 
-    # 1. Science packs
-    if name in SCIENCE_COLORS:
-        c_m, c_h = SCIENCE_COLORS[name]
-        _draw_flask(d, c_m, c_h, square=("agricultural" in name or "cryogenic" in name or "promethium" in name or "metallurgic" in name or "electromagnetic" in name))
-        return _finalize_icon(im)
-
-    # 2. Modules
+    # 1. Modules
     if name == "empty-module-slot":
         _draw_module(d, PAL["slate_dark"], PAL["steel"], tier=0)
         return _finalize_icon(im)
@@ -745,11 +694,11 @@ def draw_vector_item_icon(name):
             _draw_module(d, cm, ch, tier=tier)
             return _finalize_icon(im)
 
-    # 3. Equipment items
+    # 2. Equipment items
     if name.endswith("-equipment"):
         return _draw_equipment(d, name)
 
-    # 4. Barrels
+    # 3. Barrels
     if name == "barrel":
         _draw_barrel(d)
         return _finalize_icon(im)
@@ -759,7 +708,7 @@ def draw_vector_item_icon(name):
         _draw_barrel(d, cm, ch)
         return _finalize_icon(im)
 
-    # 5. Armors
+    # 4. Armors
     armor_specs = {
         "light-armor": (PAL["wood"], PAL["steel_dark"], None, False),
         "heavy-armor": (PAL["steel"], PAL["brass"], None, False),
@@ -772,7 +721,7 @@ def draw_vector_item_icon(name):
         _draw_armor(d, *armor_specs[name])
         return _finalize_icon(im)
 
-    # 6. Planners, blueprints, remotes, wires
+    # 5. Planners, blueprints, remotes, wires
     planner_specs = {
         "blueprint": (PAL["blueprint"], PAL["blueprint_light"], "bp"),
         "blueprint-book": (PAL["blueprint"], PAL["cream"], "book"),
@@ -798,7 +747,7 @@ def draw_vector_item_icon(name):
         _draw_wire(d, wc, wh)
         return _finalize_icon(im)
 
-    # 7. Weapons
+    # 6. Weapons
     gun_cols = {
         "pistol": (PAL["steel"], PAL["slate_dark"], False),
         "submachine-gun": (PAL["slate"], PAL["steel"], False),
@@ -824,77 +773,9 @@ def draw_vector_item_icon(name):
             d.ellipse((cx - 5, cy - 5, cx + 5, cy + 5), fill=_rgba(PAL["gold"]))
         return _finalize_icon(im)
 
-    # 8. Core Nauvis plates, gears, circuits, tiles, ores, nuclear & fuel
-    if name == "iron-plate":
-        _draw_plate(d, PAL["iron"], PAL["iron_hi"], PAL["iron_dark"])
-        return _finalize_icon(im)
-    if name == "copper-plate":
-        _draw_plate(d, PAL["copper"], PAL["copper_hi"], PAL["copper_dark"])
-        return _finalize_icon(im)
-    if name == "steel-plate":
-        _draw_plate(d, PAL["steel"], PAL["steel_hi"], PAL["steel_dark"], stripe=True)
-        return _finalize_icon(im)
-    if name == "iron-gear-wheel":
-        _draw_gear(d, PAL["iron"], PAL["iron_hi"], PAL["iron_dark"])
-        return _finalize_icon(im)
-    if name == "iron-stick":
-        d.line([(26, 98), (102, 26)], fill=_rgba(PAL["iron_dark"]), width=16)
-        d.line([(26, 98), (102, 26)], fill=_rgba(PAL["iron_hi"]), width=10)
-        return _finalize_icon(im)
-    if name == "copper-cable":
-        _draw_wire(d, PAL["copper"], PAL["copper_hi"])
-        return _finalize_icon(im)
-    if name == "electronic-circuit":
-        _draw_circuit(d, PAL["green"], PAL["brass_hi"], PAL["copper"])
-        return _finalize_icon(im)
-    if name == "advanced-circuit":
-        _draw_circuit(d, PAL["red"], PAL["brass_hi"], PAL["cyan"])
-        return _finalize_icon(im)
-    if name == "processing-unit":
-        _draw_circuit(d, PAL["blue"], PAL["brass_hi"], PAL["gold"])
-        return _finalize_icon(im)
-    if name == "plastic-bar":
-        _draw_plate(d, PAL["white"], (255, 255, 255), PAL["cream_dark"])
-        return _finalize_icon(im)
-    if name == "stone-brick":
-        _draw_plate(d, PAL["stone"], PAL["cream"], PAL["stone_dark"])
-        return _finalize_icon(im)
-    if name in ("concrete", "refined-concrete", "hazard-concrete", "refined-hazard-concrete", "landfill",
-                "artificial-jellynut-soil", "artificial-yumako-soil", "overgrowth-jellynut-soil", "overgrowth-yumako-soil"):
-        c_top = PAL["steel"] if "refined" in name else (PAL["stone"] if "concrete" in name else PAL["wood"])
-        if "jellynut" in name:
-            c_top = PAL["pink"]
-        elif "yumako" in name:
-            c_top = PAL["green"]
-        d.rounded_rectangle((22, 28, 106, 100), radius=10, fill=_rgba(c_top))
-        if "hazard" in name:
-            for ox in (-36, 0, 36):
-                d.polygon([(40 + ox, 98), (58 + ox, 98), (82 + ox, 30), (64 + ox, 30)], fill=_rgba(PAL["gold"]))
-        elif "refined" in name:
-            d.rounded_rectangle((30, 36, 98, 92), radius=6, outline=_rgba(PAL["steel_hi"]), width=4)
-        return _finalize_icon(im)
-    if name in ("coal", "stone", "iron-ore", "copper-ore", "uranium-ore", "sulfur"):
-        pal_map = {
-            "coal": (PAL["coal"], PAL["coal_hi"]),
-            "stone": (PAL["stone_dark"], PAL["stone"]),
-            "iron-ore": (PAL["iron_dark"], PAL["iron_hi"]),
-            "copper-ore": (PAL["copper"], PAL["copper_hi"]),
-            "uranium-ore": (PAL["uranium_dark"], PAL["uranium_hi"]),
-            "sulfur": (PAL["gold_dark"], PAL["yellow"]),
-        }
-        cm, ch = pal_map[name]
-        for cx, cy, rx, ry, c in ((50, 74, 24, 20, cm), (78, 70, 22, 18, cm), (62, 52, 22, 20, ch)):
-            d.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=_rgba(c))
-        return _finalize_icon(im)
-    if name in ("uranium-235", "uranium-238", "nuclear-fuel"):
-        glow = PAL["uranium_hi"] if "235" in name or "fuel" in name else (112, 168, 96)
-        d.rounded_rectangle((36, 22, 92, 106), radius=14, fill=_rgba(PAL["slate"]))
-        d.rounded_rectangle((46, 32, 82, 96), radius=8, fill=_rgba(glow))
-        return _finalize_icon(im)
-    if name in ("solid-fuel", "rocket-fuel"):
-        c_f = PAL["orange"] if "rocket" in name else PAL["coal_hi"]
-        d.rounded_rectangle((34, 28, 94, 100), radius=10, fill=_rgba(c_f))
-        d.ellipse((48, 46, 80, 82), fill=_rgba(PAL["gold"]))
+    # 7. What has neither an item nor a building of its own
+    if name in ("artificial-jellynut-soil", "artificial-yumako-soil", "overgrowth-jellynut-soil", "overgrowth-yumako-soil"):
+        d.rounded_rectangle((22, 28, 106, 100), radius=10, fill=_rgba(PAL["pink"] if "jellynut" in name else PAL["green"]))
         return _finalize_icon(im)
     if name == "raw-fish":
         d.ellipse((28, 44, 92, 86), fill=_rgba(PAL["orange"]))
@@ -1165,6 +1046,11 @@ def _render_job(job):
     return dst_png
 
 
+STANDS_IN = {"science": "chemical-science-pack"}  # an icon for an item no model is named after
+# Items whose entity of the same name is a patch of ore on the ground: the item is one piece of it.
+LYING_LOOSE = {"coal", "copper-ore", "iron-ore", "stone", "uranium-ore", "tungsten-ore", "calcite", "scrap"}
+
+
 def build_all_cozy_icons(workers=None):
     with open(ICONS_JSON, encoding="utf-8") as f:
         ij = json.load(f)
@@ -1179,26 +1065,22 @@ def build_all_cozy_icons(workers=None):
     render_jobs = []
     item_count = 0
 
-    # 1. All 342 items: crisp vector Cozy graphic first, else Cozy 3D GLB miniature
+    # 1. All 342 items: its building or its own model in miniature, or a drawing where the pack has neither
     for name in items:
         dst = os.path.join(ICONS_DIR, "item", f"{name}.png")
+        ent_glb = os.path.join(COZY_DIR, f"{name}.glb")
+        itm_glb = os.path.join(COZY_ITEMS_DIR, f"{STANDS_IN.get(name, name)}.glb")
         vec = draw_vector_item_icon(name)
         if vec is not None:
             _save_icon(vec, dst)
-            item_count += 1
+        elif os.path.isfile(ent_glb) and name not in LYING_LOOSE:
+            render_jobs.append((ent_glb, dst, 34.0))
+        elif os.path.isfile(itm_glb):
+            render_jobs.append((itm_glb, dst, 46.0))
         else:
-            ent_glb = os.path.join(COZY_DIR, f"{name}.glb")
-            itm_glb = os.path.join(COZY_ITEMS_DIR, f"{name}.glb")
-            if os.path.isfile(ent_glb):
-                render_jobs.append((ent_glb, dst, 34.0))
-                item_count += 1
-            elif os.path.isfile(itm_glb):
-                render_jobs.append((itm_glb, dst, 46.0))
-                item_count += 1
-            else:
-                # Fallback cozy emblem so zero items are missing
-                _save_icon(_draw_signal_icon("signal-" + name[:1].upper()), dst)
-                item_count += 1
+            # Fallback cozy emblem so zero items are missing
+            _save_icon(_draw_signal_icon("signal-" + name[:1].upper()), dst)
+        item_count += 1
 
     # 2. All entities in icons.json that have a Cozy GLB (for hover tooltips & Factoriopedia)
     ent_count = 0

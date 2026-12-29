@@ -71,7 +71,10 @@ def main(argv):
     if out:
         os.makedirs(out, exist_ok=True)
     over = []
-    for name in names or list(registry):
+    asked, names = bool(names), names or list(registry)
+    if not out:
+        names = packs.not_wilds(names, asked)  # never over build_nauvis.py's models
+    for name in names:
         t0 = time.time()
         m, tris = build(name, registry)
         m.export(os.path.join(out, name + ".glb") if out else packs.out_path(name))

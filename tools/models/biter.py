@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Procedural watertight big-biter generator for the Placeholders pack.
 
-    python tools/models/biter.py                   # generate all 6 big-biter*.glb files
+    python tools/models/biter.py                   # generate big-biter.glb and big-biter-attack.glb
     python tools/models/biter.py --out DIR         # write into a custom folder
     python tools/models/biter.py --preview DIR     # render multi-angle & tier preview PNGs
 
 Builds a 100% closed, watertight, manifold Factorio-faithful big-biter (`0` open edges,
-outward-facing normals) and its 5 pose variants (`big-biter-attack`, `big-biter-corpse`,
-`big-biter-corpse-1..3`) directly in plain Python + numpy + PIL (no Blender dependency).
+outward-facing normals) and its attack pose (`big-biter-attack`) directly in plain Python + numpy + PIL (no Blender dependency).
 
 Matches the exact materials (`flesh_biter`, `flesh_leg`, `chitin_big`), rig joint/knee layout
 (`client/data/creature_rigs.json`), pose transforms (`client/data/creature_poses.json`), and
@@ -51,11 +50,7 @@ MATERIALS = (
 )
 
 POSE_NAMES = (
-    "big-biter-attack",
-    "big-biter-corpse",
-    "big-biter-corpse-1",
-    "big-biter-corpse-2",
-    "big-biter-corpse-3",
+    "big-biter-attack",  # (the corpses: creature_corpses.py)
 )
 
 
@@ -493,7 +488,7 @@ def build_big_biter(rig):
         y = yc + sa * ry * np.where(sa < 0, 0.85, 1.04)
         head_rings.append(np.column_stack([x, y, np.full(segs_h, z)]))
     v, f = loft_solid(head_rings, start_center=[0.0, 0.92, -1.35], end_center=[0.0, 1.15, -0.60], label="cranium")
-    col_head = paint_flesh(v, y_belly=0.90, base=(0.135, 0.044, 0.029), belly=(0.175, 0.064, 0.042))
+    col_head = paint_flesh(v, y_belly=0.90, base=(0.500, 0.300, 0.165), belly=(0.560, 0.360, 0.210))
     snout_t = smoothstep(-1.15, -1.34, v[:, 2]) * (1.0 - smoothstep(0.94, 1.12, v[:, 1]))
     col_head = col_head * (1.0 - 0.55 * snout_t[:, None]) + np.array([0.040, 0.011, 0.014]) * (0.55 * snout_t[:, None])
     mb.add("flesh_biter", v, f, body_uv, col_head)
@@ -524,7 +519,7 @@ def build_big_biter(rig):
         mb.add("chitin_big", v, f, body_uv, paint_chitin_mask(v, 1.24, 1.48, is_spine=True, tip_t=tip_t))
 
         # Primary outer eye node + secondary inner ocellus (dark glossy insectoid eyes)
-        v, f = ellipsoid_solid([side * 0.32, 1.18, -1.09], [0.064, 0.056, 0.072], rings=4, segs=8, label=f"eye_main_{side}")
+        v, f = ellipsoid_solid([side * 0.32, 1.18, -1.09], [0.108, 0.098, 0.118], rings=4, segs=8, label=f"eye_main_{side}")
         mb.add("flesh_biter", v, f, body_uv, np.array([0.012, 0.008, 0.020]))
 
         v, f = ellipsoid_solid([side * 0.19, 1.21, -1.21], [0.040, 0.038, 0.046], rings=3, segs=6, label=f"eye_sub_{side}")
@@ -795,8 +790,8 @@ def build_big_biter(rig):
         claw_dark = 1.0 - smoothstep(0.02, 0.36, v[:, 1])
         knee_hi = np.exp(-((v[:, 1] - 1.48) ** 2) * 3.5)
         l_col = (
-            np.tile(np.array([0.135, 0.048, 0.030]), (len(v), 1))
-            + knee_hi[:, None] * np.array([0.048, 0.022, 0.012])
+            np.tile(np.array([0.420, 0.125, 0.022]), (len(v), 1))
+            + knee_hi[:, None] * np.array([0.150, 0.075, 0.015])
         )
         l_col = l_col * (1.0 - claw_dark[:, None]) + np.array([0.028, 0.012, 0.010]) * claw_dark[:, None]
         mb.add("flesh_leg", v, f, np.array([limb_id, 1.0]), l_col)
@@ -1192,7 +1187,7 @@ def main(argv=None):
             skins = json.load(fp)
         for tier in ("small-biter", "medium-biter", "big-biter", "behemoth-biter"):
             render_preview(base_groups, os.path.join(args.preview, f"{tier}.png"), skins, tier=tier)
-        for pname in ("big-biter-attack", "big-biter-corpse", "big-biter-corpse-1"):
+        for pname in ("big-biter-attack",):
             render_preview(posed_map[pname], os.path.join(args.preview, f"{pname}.png"), skins, tier="big-biter")
         print(f"wrote preview PNGs to {args.preview}")
     return 0

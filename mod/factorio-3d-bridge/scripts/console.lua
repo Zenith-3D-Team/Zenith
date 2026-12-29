@@ -7,9 +7,13 @@
 
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local save_back = require("scripts.save_back")
 local platforms = require("scripts.platforms")
 local link = require("scripts.link")
+local perf = require("scripts.perf")
 local mod_gui = require("scripts.mod_gui")
+local permissions = require("scripts.permissions")
+local chat_lines = require("scripts.chat_lines")
 
 local M = {}
 
@@ -174,6 +178,11 @@ end
 -- send this: one a minute at most.
 local SAVE_EVERY = 3600
 
+-- Zenith's Mod settings page without RCON: it only reads (save_back.lua).
+commands["f3d-setting"] = function(_, text)
+  return { save_back.read_settings(text) or "Settings are only read here" }
+end
+
 commands["server-save"] = function()
   if not game.is_multiplayer() then
     return { "Only a multiplayer game saves on the server" }
@@ -299,22 +308,49 @@ function commands.whisper(words, raw_args)
   if not target_name or msg == "" then
     return { "/whisper <player> <message>: to one player" }
   end
-  local ok_get, target = pcall(game.get_player, target_name)
-  if not ok_get or not target or not target.valid then
-    return { 'Player "' .. tostring(target_name) .. '" was not found.' }
-  end
-  local sender_p = M.player()
-  local sender = (sender_p and sender_p.valid and sender_p.name) or "Server"
-  local ok_send, err = pcall(function()
-    target.print(string.format("%s (whisper): %s", sender, msg))
-  end)
-  if not ok_send then
-    return { "Could not whisper: " .. tostring(err) }
-  end
-  return { string.format("Whispered to %s: %s", target.name, msg) }
+  local why = chat_lines.whisper(target_name, msg)
+  return { why or string.format("Whispered to %s: %s", target_name, msg) }
 end
 
 commands.w = commands.whisper
+
+-- Players sent away, silenced or made admins: only for an admin whose packets come in on their own machine. What comes
+-- in on the server itself (0), or through server/relay.py, may be anybody: the relay has one password for all. It needs RCON.
+local ADMIN = {
+  kick = { "Kicking %s", function(p, _, reason)
+    if reason then game.kick_player(p, reason) else game.kick_player(p) end
+  end },
+  ban = { "Banning %s", function(p, name, reason)
+    if reason then game.ban_player(p or name, reason) else game.ban_player(p or name) end
+  end, unknown = true },
+  unban = { "Unbanning %s", function(p, name) game.unban_player(p or name) end, unknown = true },
+  mute = { "Muting %s", function(p) game.mute_player(p) end },
+  unmute = { "Unmuting %s", function(p) game.unmute_player(p) end },
+  promote = { "Making %s an admin", function(p) p.admin = true end },
+  demote = { "%s is no longer an admin", function(p) p.admin = false end },
+}
+for name, c in pairs(ADMIN) do
+  commands[name] = function(words, raw_args)
+    if not game.is_multiplayer() then
+      return { "/" .. name .. " is for multiplayer games" }
+    end
+    local by = M.from_player > 0 and game.get_player(M.from_player) or nil
+    if not (by and by.admin) or chat_lines.over_relay() then
+      return { "/" .. name .. " needs RCON, or Factorio's own console: nobody has shown here to be an admin" }
+    end
+    local who = words[1]
+    if not who or #who > 100 then
+      return { "/" .. name .. " <player>" .. ((name == "kick" or name == "ban") and " <reason>" or "") }
+    end
+    local p = game.get_player(who)
+    if not p and not c.unknown then
+      return { 'Player "' .. who .. '" was not found.' }
+    end
+    local reason = chat_lines.one_line(raw_args:match("^%S+%s+(.+)$"), 200)
+    chat_lines.admin(by.name, function() c[2](p, who, reason ~= "" and reason or nil) end)
+    return { string.format(c[1], p and p.name or who) }
+  end
+end
 
 ---------------------------------------------------------------------------------------------
 -- /f3d-debug: the client's debug menu (debug_menu.gd): the time of day, the day/night cycle, the
@@ -338,7 +374,7 @@ end
 local HOLD_SPEED = 0.01
 local HOLD_TICKS = 30
 
-local function release_hold()
+function M.release_hold()
   local h = storage.f3d_hold
   storage.f3d_hold = nil
   if h and game.speed == HOLD_SPEED then
@@ -350,7 +386,7 @@ end
 function M.hold_tick()
   local h = storage.f3d_hold
   if h and (game.tick >= h.ends or game.speed ~= HOLD_SPEED) then
-    release_hold()
+    M.release_hold()
   end
 end
 
@@ -398,14 +434,18 @@ commands["f3d-debug"] = function(words)
     if on == nil then
       on = not surface.freeze_daytime
     end
+    local was = surface.freeze_daytime
     surface.freeze_daytime = on
+    save_back.note_freeze(surface, was)
     return { (on and "The day/night cycle on %s is frozen" or "The day/night cycle on %s runs"):format(surface.name) }
   elseif what == "speed" then
     local v = words[2] == "1/60" and SPEED_MIN or tonumber(words[2])
     if not v or v ~= v then
       return { string.format("/f3d-debug speed <%g-%g>: 1 is normal", SPEED_MIN, SPEED_MAX) }
     end
+    local was = game.speed
     game.speed = math.max(SPEED_MIN, math.min(SPEED_MAX, v))
+    save_back.note_speed(was)
     return { string.format("Game speed %gx", game.speed) }
   elseif what == "pause" then
     local on = on_off(words[2])
@@ -416,7 +456,7 @@ commands["f3d-debug"] = function(words)
     return { on and "The game is paused" or "The game runs" }
   elseif what == "hold" then
     if on_off(words[2]) == false then
-      release_hold()
+      M.release_hold()
       return { "The game runs" }
     elseif game.tick_paused then
       return { "The game is paused already" }
@@ -460,6 +500,11 @@ function M.run(cmd)
   local fn = commands[name]
   if not M.allowed(M.from_player) then
     reply.l = { "Console commands are for admins in a multiplayer game" }
+    reply.na = 1
+  elseif game.is_multiplayer() and chat_lines.over_relay() and not perf.on("relay_commands")
+      and not permissions.changes_nothing(name, words[1]) then
+    -- (A list of what may, so that a new command is shut until somebody opens it.)
+    reply.l = { "Over the network this needs RCON, or Factorio's own console: nobody has shown here to be an admin" }
     reply.na = 1
   elseif fn then
     local ok, lines = pcall(fn, words, raw_args)
@@ -530,6 +575,11 @@ function M.register_remote()
     send = link.send,
     -- {{client, player_index}, ...}, the first client first.
     clients = link.clients,
+    -- allows(client, action, machine?): whether the permission group of that client's player allows a defines.input_action
+    -- (its name, "build"), as the bridge asks for its own commands; `machine` as on_message gives it. False: no such client.
+    allows = function(client, action, machine)
+      return link.with_client(client, function() return permissions.allows(action, machine) end) or false
+    end,
     -- set_cue(tick): a filmed scene's cue at that game tick (nil or -1 clears it); the clients'
     -- add-ons read it as api.world.cue_tick(). Returns the cue now set, -1 when none.
     set_cue = link.set_cue,

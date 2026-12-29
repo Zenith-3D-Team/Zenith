@@ -38,26 +38,43 @@ static func _native() -> RefCounted:
 const FsrHost := preload("res://scripts/menu/fsr_host.gd")
 const Switches := preload("res://scripts/switches.gd")
 const GameCursor := preload("res://scripts/ui/factorio/game_cursor.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
+const SettingTypes := preload("res://scripts/menu/setting_types.gd")
 
 const PATH := "user://settings.cfg"
+const ZENITH_LOOK := "cinematic-shaders/cinematic"
 ## [meta]: set once add-ons found under an earlier Zenith were kept on (addon_loader.gd _migrate_once).
 const ADDONS_OFF_BY_DEFAULT := "addons_off_by_default"
-## [model_packs] `choices` for a settings file that has none: the owner's own picks (0.3.1), so a new
-## player sees what the owner sees: Placeholders' rigged biters, spitters and spawners over Wube3DP's,
-## FUE5's lab and pumpjack whatever pack comes above. `--default-model-choices=off`: none, as before.
+## [meta]: set in a new settings file, which never had Cozy and Grim from a download, and in an older one after its
+## first scan (addon_loader.gd _keep_moved_out).
+const LOOKS_LEFT_DOWNLOAD := "looks_left_download"
+## The add-ons whose switching on has shown their look already (addon_loader.gd look_due)
+const LOOKS_SHOWN := "looks_shown"
+## The owner's picks over the pack order, for a new settings file: the rebuilt chests and glazed lab from
+## Placeholders, FUE5's electric furnace, Zenith's own rigged big biter, big spitter and biter spawner, and the beacon
+## whose modules and electricity Zenith draws (FUE5's stays choosable; Cozy's look keeps its own).
+## Saved choices take precedence. `--default-model-choices=off` uses pack order alone.
 const DEFAULT_MODEL_CHOICES := {
+	"active-provider-chest": "builtin:placeholders",
+	"beacon": "builtin:placeholders",
 	"big-biter": "builtin:placeholders",
 	"big-spitter": "builtin:placeholders",
 	"biter-spawner": "builtin:placeholders",
-	"lab": "builtin:fue5",
-	"pumpjack": "builtin:fue5",
+	"electric-furnace": "builtin:fue5",
+	"lab": "builtin:placeholders",
+	"storage-chest": "builtin:placeholders",
 }
+## The owner's pack order, top first, for a new settings file. A pack not listed goes on top (model_packs.gd
+## ordered()); one listed but not installed is skipped.
+const DEFAULT_PACK_ORDER := ["zip:Zenith.zip", "builtin:fue5", "builtin:wube3dp", "builtin:placeholders", "builtin:factorio"]
 
 ## The Model packs window's per-pack disabled entries for a new settings file: none, so the Zenith pack's
 ## engineer (`character`) is on (owner: on by default in 0.3.2; it was {"zip:Zenith.zip": ["character"]}).
 const DEFAULT_DISABLED := {}
 ## Packs off in a new settings file: the look add-ons' packs the download carries (package.py --extra-pack),
 ## turned on by their look ("Model packs follow look", model_library.gd sync_look_packs) or the Model packs window.
+## GrimIndustrial.zip came with 0.3.2 and 0.3.3 only. A Zenith unpacked over one of them still has it in models/, and
+## a pack nobody has placed yet goes on top, on (model_packs.gd ordered()): it stays off as it was.
 const DEFAULT_OFF_PACKS := ["zip:Cozy.zip", "zip:GrimIndustrial.zip"]
 
 const DEFAULTS := {
@@ -87,7 +104,7 @@ const DEFAULTS := {
 		# (MSAA_UNDER_LOOK). Under TAA it is left out (screen_space_aa_for).
 		"antialiasing": "smaa",
 		# How the world is lit and graded (looks.gd): "factorio" (matched to Factorio's pictures),
-		# "classic" (Zenith's look before 0.1.4), or an add-on's look
+		# or an add-on's look.
 		"look": "factorio",
 		"look_before": "factorio",  # what an add-on's look replaced, back when the add-on goes
 		# True once the player picked a look in Settings, or the 0.3.2 takeover was put back once
@@ -97,9 +114,9 @@ const DEFAULTS := {
 		# says: a "pbr" pack's textured models drawn as their files say) or "factorio" (Factorio's everywhere, as
 		# before 0.2.2; --pack-shading=factorio)
 		"pack_shading": "pack",
-		"pack_tiles": true,  # ground textures from model packs (model_packs.gd tiles_on; --pack-tiles=off)
+		"pack_tiles": false,  # ground textures from model packs, Placeholders' for every planet too (model_packs.gd tiles_on; --pack-tiles=on|off); not in the file: by the look (pack_tiles_chosen)
 		"pack_decoratives": true,  # decoratives and 3D grass from model packs (model_packs.gd decor_on; --pack-decoratives=off)
-		"decor_models": false,  # off: the placeholder 3D decoratives were removed (owner); a pack's own 3D .glb/.gltf decorative models vs 2D sprites (model_packs.gd decor_models_on; --decor-models=off)
+		"decor_models": false,  # The Zenith look opts into 3D decoratives until the player sets a preference.
 		"look_packs": true,  # model packs paired with a look (an add-on look's model_pack, a pack.json "look") on only with that look (--look-packs=off)
 		"shadows": "high",  # off, low, medium, high, ultra (sun_shadows.gd)
 		"shadow_distance": 0,  # tiles the shadows may reach from the camera; 0: the quality's (sun_shadows.gd)
@@ -111,11 +128,13 @@ const DEFAULTS := {
 		"lod_distance": 0,
 		# Far chunks' buildings drawn as one simplified mesh each (far_chunks.gd): far fewer draws
 		"merge_far": true,
-		# Nauvis's cliffs as one generated wall a chunk instead of the pack's pieces (cliff_wall.gd; --cliff-wall=off: the pieces)
-		"cliff_wall": true,
+		# Nauvis's cliffs as one generated wall a chunk instead of Placeholders' cliff models (cliff_wall.gd; --cliff-wall=on|off)
+		"cliff_wall": false,
 		# Bullet tracers: a short streak from the muzzle to the hit per shot, the ammo's colour (weapon_fx.gd;
 		# a look of ours, Factorio draws none; --bullet-tracers=off)
 		"bullet_tracers": true,
+		# Factorio's "Show fullscreen flash": nuclear blasts, lightning (screen_flash.gd), the player hurt (damage_overlay.gd)
+		"fullscreen_flash": true,
 		# How strongly fights light their surroundings at night: muzzle flashes, explosions, flamethrowers and
 		# their fires (combat_lights.gd), 0 none to 2; --combat-lights=old the older lights
 		"combat_light_strength": 1.0,
@@ -143,6 +162,8 @@ const DEFAULTS := {
 		# The dark rim on the ground round each building's foot that Factorio's sprites have
 		# (contact_shade.gd): one MultiMesh per chunk, on in every preset.
 		"contact_shading": true,
+		# Asteroids drawn past a travelling space platform (passing_asteroids.gd): pictures only.
+		"passing_asteroids": true,
 		# Geometry detail (geometry_detail()): "full" as before, "balanced" or "light" for laptops and older
 		# GPUs (lighter far inserter arms, contact rims and belt items; each piece has its own switch).
 		"geometry_detail": "full",
@@ -160,6 +181,7 @@ const DEFAULTS := {
 		"renderer": "d3d12",
 		"view_radius": 4,  # chunks around the camera (inner full radius in dual-slider default; or total seamless Render distance in unified mode)
 		"distant_horizon": 96,  # extreme LOD horizon radius in chunks (0 off, up to 512; distant_horizon.gd)
+		"reveal_radius": 2,  # chunks explored around the character as it goes, 2 (as Factorio) to 5; one team only
 		"distant_horizon_manual": true,  # on (default): separate View distance (full) & Distant horizon sliders; off: unified Render distance slider + Level of detail
 		"distant_horizon_quality": "medium",  # minimal, low, medium, high, ultra cell size & progressive detail per LOD ring
 		"distant_horizon_dropoff": "balanced",  # near, balanced, far ring transition distances
@@ -192,12 +214,13 @@ const DEFAULTS := {
 		"smoke_rise_speed": 1.0,  # with smoke_plumes: climb speed multiplier, 0.3 to 2
 		"smoke_distance": 180,  # with smoke_plumes: draw distance in tiles, 60 to 320
 		"vehicle_exhaust": true,  # with smoke_plumes: exhaust from cars, tanks and locomotives (off: none)
+		"step_marks": true,  # the character's footprints and what its steps throw up (step_marks.gd; off: a puff a step, as before; --step-marks=factorio: only where Factorio has them)
 		"smog_particles": true,  # with smoke_plumes and Smog: subtle floating smog motes in polluted chunks
 		"belt_step": true,  # the character drawn on top of belts it walks over (avatar.gd; drawn only, owner)
 		"clouds": true,  # clouds in the sky and their shadows on the ground, planets' haze (scripts/world/sky.gd)
 		"decoratives": true,  # grass, flowers and small rocks from Factorio (scripts/world/decoratives.gd)
 		"decorative_density": 1.0,  # the share of them drawn, 0.1 to 1
-		"grass_3d": "normal",  # grass and low plants near the character in 3D: off, short, normal, far (decoratives.gd)
+		"grass_3d": "normal",  # off, short, normal, far, extended, horizon (Decoratives.GRASS_MODES)
 		"smog": 0.0,  # smog off by default; how thick the volumetric smog over polluted ground and sky is, 0 (none) to 1 (pollution.gd, shaders/smog.gdshader)
 		"god_rays": 0.5,  # volumetric sunbeams through clouds, silhouettes, and smog, 0 (off) to 1 (god_rays.gd, shaders/god_rays.gdshader)
 		"brightness": 1.0,  # 0.5 to 1.5, as Factorio's sliders
@@ -221,13 +244,18 @@ const DEFAULTS := {
 		"ui_skin": "factorio",  # factorio (default classic UI), auto (follows Look), cozy, cell-shaded, midnight, or add-on skin id (--ui-skin)
 		"pack_icons": true,  # UI item/fluid/recipe/tab icons from active model packs, as before 0.3.2's switch (--pack-icons=on|off)
 		"ui_scale": "auto",  # auto, 0.75 ... 2.0
+		"addon_recommend": true,  # a small window offers installed add-ons made for the world's mods (--addon-recommend=on|off)
+		"addon_recommend_done": [],  # add-on ids answered ("Enable" or "don't ask again"): not offered again
 		"mod_windows": false,  # mods' windows drawn in Zenith (off: not usable yet, owner; use Factorio with Ctrl+F9)
+		"mod_drawings": false,  # mods' text, lines, circles and rectangles in the world (--mod-drawings=on|off)
 		"mod_clicks": true,  # a mod's button pressed in Zenith clicks it in Factorio's own window (hybrid, Windows)
 		"mod_click_mode": "focus",  # focus: Factorio comes forward for the click; post: window messages only
 		"show_help": false,  # Factorio's "Show mouse and keyboard control hints"; Factorio shows no help panel
 		"debug_overlay": false,
 		"tooltip_delay": 0.5,  # seconds before a tooltip shows
 		"message_delay": 4.0,  # seconds a message stays (Factorio's "Chat message delay")
+		# Refused actions written at the pointer, as Factorio's flying text (hud.gd show_refusal); off: at the top
+		"refusal_at_pointer": true,
 		"alt_mode": false,  # Alt-mode, remembered between games like Factorio's
 		# "A new version is available" (update_check.gd; --update-check=off): "Auto check on open" (off: nothing is
 		# requested until the main menu's "Check for updates" is clicked), when it last asked (unix seconds), the
@@ -242,6 +270,7 @@ const DEFAULTS := {
 		"alt_inserter_arrows": false,
 		"alt_pump_arrows": true,
 		"alt_machine_arrows": true,
+		"alt_combinators": false,  # "Show combinator settings": Factorio's changelog has it as an option to turn on
 		"entity_info": true,  # the entity info panel on the right
 		"shortcut_bar": true,  # the shortcut bar right of the quickbar
 		"research_progress": true,  # the research in progress, top right
@@ -254,12 +283,22 @@ const DEFAULTS := {
 		# Factorio's "Lock belt building to straight line": on, belts drag along the held belt's line as
 		# Factorio 2.x always does (it dropped the setting); off, Zenith's own drag round corners
 		"lock_belt_straight": true,
+		# Ctrl+V held down and dragged pastes again, a selection's size at a time, as a held blueprint does. Off:
+		# not yet seen in Factorio itself (docs/FACTORIO-CHECKS.md A6 check 1)
+		"paste_drag": false,
+		# As in Factorio, the blueprint made with Alt+B stays in the hand; off: it only goes into the inventory
+		"new_blueprint_in_hand": true,
+		# E presses the confirm button of the open window that has one, as in Factorio; off: it closes such a window
+		# and its changes are lost, but a map tag's stays open and E opens the inventory
+		"e_confirms": true,
 		# off: Factorio's driving, the opposite key brakes and then reverses; on: it brakes to a stop and holds
 		# there until let go (settings.gd vehicle_brake_hold, sent by player_input.gd; --vehicle-brake-hold=on|off)
 		"vehicle_brake_hold": false,
 		# Factorio's Controls > "Vehicle driving mode" (R5): "steering" (W/S accelerate/reverse, A/D steer) or
 		# "heading" (WASD / stick turns and drives toward that side of the screen). --vehicle-driving-mode=steering|heading
 		"vehicle_driving_mode": "steering",
+		# The key held for the wheel to change the held item's quality: "alt" (Factorio's) or "ctrl" (Zenith's before)
+		"quality_wheel": "alt",
 		# Auto-sort character main inventory and other inventories (trash, open chests, cargo, trunks)
 		"auto_sort_inventory": true,
 		"auto_sort_containers": true,
@@ -269,10 +308,17 @@ const DEFAULTS := {
 		# Factorio 2.0's Interface > "Show undo/redo confirmation dialogs" (on by default): undoing or redoing
 		# an action more than a minute old asks first (undo_confirm.gd, player_input.gd _ask_first)
 		"undo_confirm": true,
+		# As Factorio: a game played alone stands still while the Esc menu is open (menu_pause.gd; --pause-in-menu=on|off)
+		"pause_in_menu": true,
+		# The paused game's picture stands still too: water, belts, smoke, grass (menu_pause.gd; --pause-still=on|off)
+		"pause_still": true,
 		# Factorio's Interface > "Pick ghost item if no items are available" (on by default, as Zenith always did): the
 		# pipette (Q, a window's slot, quick pipette) or a quickbar key on a buildable item with none in the
 		# inventory gives a ghost cursor; off, the cursor stays empty (player_input.gd, factorio_ui.gd)
 		"pick_ghost_cursor": true,
+		# The pipette (Q, quick pipette) also picks a laid tile's item, the offshore pump over water, the fastest
+		# drill over ore and an item on the ground, as Factorio's; off, entities and vehicles only (player_input.gd)
+		"pipette_terrain": true,
 		# Factorio 2.1's fluid pipeline visualization (N9, pipeline_marks.gd): with a fluid entity held, in
 		# Alt-mode, every pipeline in view; and the hovered entity's pipelines
 		"fluid_vis": true,
@@ -300,10 +346,17 @@ const DEFAULTS := {
 		# Factorio's "Show missing logistic network icon" (on in a fresh 2.1.24 config.ini): its icon over
 		# logistic chests out of every logistic network (alert_icons.gd's `no_network`)
 		"missing_network_icon": true,
-		# The main menu's backdrop (menu_background.gd): "default", Zenith's built-in factory, or the id of a
+		# The main menu's backdrop (menu_background.gd): "default", Zenith's built-in platform, "default-aquilo", the one
+		# built in before 0.3.4, or the id of a
 		# view recorded in a game (backdrop_recorder.gd, the Esc menu; listed in user://backdrops/,
 		# backdrop_list.gd; "snapshot": the one file before 0.2.2); --menu-backdrop=default overrules it
 		"backdrop": "default",
+		# Its camera goes slowly round the view (menu_background.gd TURN_SPEED); off: it sways a little
+		"backdrop_turn": true,
+		# What it shows is heard too (backdrop_sound.gd); off: the menu is silent but for its clicks
+		"backdrop_sounds": true,
+		# The Load game window's tab (front_end.gd WORLDS_TABS): "all", "zenith" or "factorio", as last chosen
+		"load_tab": "all",
 	},
 	"camera": {
 		"default_view": "angled",  # angled, factorio, first_person
@@ -312,9 +365,9 @@ const DEFAULTS := {
 		"follow_hills": false,
 		"look_sensitivity": 1.0,
 		"invert_y": false,
-		"orthographic": false,  # the angled view's projection; Factorio's view (F6) is always orthographic
-		"map_orthographic": true,  # the remote view's, from the map (F7 switches the view in use)
-		"first_person_orthographic": false,  # first person's (owner's I19: each view keeps its own; F7 switches)
+		"orthographic": false,  # the angled view's projection; F6 turns all three on or off
+		"map_orthographic": true,  # the remote view's, from the map
+		"first_person_orthographic": false,  # first person's
 		"max_zoom": 140,  # how far the wheel zooms out, in tiles from the focus
 		"map_auto_swap": false,  # wheel zoom swaps between the 2D map and 3D remote view
 		"map_zoom_out": 240,  # the map's remote view: how far out before the map comes back (tiles)
@@ -325,6 +378,15 @@ const DEFAULTS := {
 		"executable": "",  # factorio.exe or the install folder; "" finds it
 		"server_data": "",  # "": Paths.default_server_data_dir() (server/data, or the user folder in a download)
 		"saves": "",  # "": Paths.default_saves_dir()
+		# worlds, Factorio's too: played in place ("in_place": saving goes back into the same save, asked first,
+		# save_files.gd) or as before ("copy": Factorio's saves are copied to Zenith's); --save-mode= for one run
+		"save_mode": "in_place",
+		# Zenith's worlds moved into a folder among Factorio's saves (combine_window.gd): "" not answered yet (asked on the main menu),
+		# "combined", or "myself" (the player does it). Settings > Factorio has the button all the same.
+		"saves_combined": "",
+		"backup_when": "first",
+		# what Zenith writes down about each world it plays, for the launcher (world_facts.gd); --world-facts= for one run
+		"world_facts": true,
 		"port_base": 34500,  # launched servers take free ports from here up
 		"autosave_interval": 10,  # minutes, 0: never (server-settings.json)
 		"autosave_slots": 5,
@@ -357,15 +419,15 @@ const DEFAULTS := {
 	# ("builtin:<folder>", "loose", "dir:<folder>", "zip:<file>"), top first, and those turned off.
 	# A pack of the models folder not listed goes on top, a built-in one in its place under them.
 	# `choices`: a model family -> the pack it is taken from whatever the order. A file without
-	# `choices` gets DEFAULT_MODEL_CHOICES (the owner's picks, 0.3.1; `--default-model-choices=off`:
-	# none, as before); a saved one, `{}` too (the window's reset), stays the player's.
+	# `choices` gets DEFAULT_MODEL_CHOICES (the owner's picks; `--default-model-choices=off`:
+	# none); a saved one, `{}` too (the window's reset), stays the player's.
 	# `pbr_packs`: canonical pack id -> bool overriding the pack's PBR shading.
 	# `pbr_models`: "<pack id>|<family or item:<name>>" -> bool overriding one model/item's PBR shading.
 	# `disabled`: canonical pack id -> Array of choice keys disabled in that pack. By default the Zenith
 	# pack's `character` (Vasillo's engineer, drawn by character_gltf.gd) is on; the Model packs window's
 	# Disable (or --character-rig=old) gives Wube's engineer back (DEFAULT_DISABLED).
 	"model_packs": {
-		"order": [],
+		"order": DEFAULT_PACK_ORDER,
 		"off": DEFAULT_OFF_PACKS,
 		"choices": DEFAULT_MODEL_CHOICES,
 		"pbr_packs": {},
@@ -404,7 +466,9 @@ static func sync_engine_overrides() -> void:
 		print("[depth-prepass] --ssao=%s is for this run only: the next start follows the saved setting%s" % [once,
 			" (SSAO draws nothing this run: the pre-pass is off)" if once == "on" and not bool(ProjectSettings.get_setting(DEPTH_PREPASS, true)) else ""])
 	var want := THREAD_SEPARATE if bool(get_value("graphics", "render_thread")) else THREAD_SAFE
-	var has_threads_arg := arg_value("--worker-threads=") != ""
+	# --warm-threads-restore: this run was started without the cap for its warm-up (shader_refresh.gd), which
+	# has put the line back already; rewriting the file here would drop what a player added to it.
+	var has_threads_arg := arg_value("--worker-threads=") != "" or arg_value("--warm-threads-restore=") != ""
 	var want_threads := worker_threads_cap()
 	if int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", THREAD_SAFE)) != want \
 			or str(ProjectSettings.get_setting("rendering/rendering_device/driver.windows", "")) != renderer() \
@@ -538,9 +602,16 @@ static func note_prepass_effect() -> bool:
 	return true
 
 
-## Writes ENGINE_OVERRIDES from the settings; Godot reads it at the next start.
+## Writes ENGINE_OVERRIDES from the settings; Godot reads it at the next start. From the file's, which another Zenith
+## may have changed (_for_file): the next start has those.
 static func write_engine_overrides() -> void:
-	engine_overrides(shader_variants_stock()).save(ENGINE_OVERRIDES)
+	load_settings()
+	var mine := _cfg
+	var file := _for_file()
+	_cfg = file if file != null else mine
+	var overrides := engine_overrides(shader_variants_stock())
+	_cfg = mine
+	SafeFile.write_cfg(ENGINE_OVERRIDES, overrides, "the graphics settings for the next start")
 
 
 ## ENGINE_OVERRIDES' contents from the settings; `stock_variants` adds Godot's stock shader-version settings
@@ -588,7 +659,7 @@ static func apply_preset(preset: String) -> void:
 
 
 ## The preset to recommend for this PC (Settings > Graphics > Recommended). From the hardware: an
-## integrated GPU gets Low or Medium, a discrete one High, a recent big one with 16 threads or more
+## integrated GPU gets Low or Medium (the Steam Deck's Low), a discrete one High, a recent big one with 16 threads or more
 ## Ultra. Then, from what was measured in a game (`fps`: the slowest tenth of frames as a rate,
 ## `ups`: the game's ticks a second; 0 when not measured), one preset lower for every way it falls
 ## short of a steady 60: the aim is 60 UPS and 60 FPS, not the most detail.
@@ -600,8 +671,12 @@ static func recommended_preset(cores: int, adapter: String, fps := 0.0, ups := 0
 	var name := adapter.to_lower()
 	var integrated := name.contains("intel") or name.contains("uhd") or name.contains("iris") 		or (name.contains("radeon") and not name.contains("rx")) or name.contains("vega") or name.contains("llvmpipe")
 	var big := name.contains("rtx 40") or name.contains("rtx 50") or name.contains("rx 7") or name.contains("rx 9")
+	# The Steam Deck's built-in GPU as Linux names it (the C++ twin has the same).
+	var deck := name.contains("vangogh") or name.contains("sephiroth")
 	var pick := 2
-	if integrated:
+	if deck:
+		pick = 0
+	elif integrated:
 		pick = 1 if cores >= 8 else 0
 	elif cores < 8:
 		pick = 1
@@ -642,7 +717,16 @@ static func recommended_merged_materials(adapter: String, frame_ms := 0.0, gpu_m
 	return frame_ms <= 0.0 or gpu_ms < frame_ms * 0.7
 
 
-## The preset the graphics settings match now, or "custom". A file from before Geometry detail (no
+## The settings that are a distance in the world and show nothing past the chunks drawn: at most View distance in tiles, between these
+## two. (Not the others: docs/RUNNING.md, "What follows the View distance". The launcher has the same rule.)
+const FOLLOWS_VIEW := {"entity_radius": [32.0, INF], "belt_distance": [32.0, INF], "decorative_distance": [64.0, 320.0], "smoke_distance": [60.0, 320.0]}
+
+
+static func distance_cap(key: String, view_chunks: float) -> float:
+	return clampf(roundf(view_chunks) * 32.0, FOLLOWS_VIEW[key][0], FOLLOWS_VIEW[key][1])
+
+
+## The preset the graphics settings match now, or "custom". Distances count as far as each one's View distance lets them reach. A file from before Geometry detail (no
 ## geometry_detail in it) keeps its preset: the key counts only once the file has it.
 static func preset_now() -> String:
 	load_settings()
@@ -654,6 +738,9 @@ static func preset_now() -> String:
 			if key == "geometry_detail" and not has_detail:
 				continue
 			var now: Variant = get_value("graphics", key)
+			if FOLLOWS_VIEW.has(key):
+				same = same and minf(float(now), distance_cap(key, float(get_value("graphics", "view_radius")))) == minf(float(values[key]), distance_cap(key, float(values["view_radius"])))
+				continue
 			same = same and (is_equal_approx(float(now), float(values[key])) if values[key] is float else now == values[key])
 		if same:
 			return preset
@@ -728,6 +815,13 @@ static var legacy := {
 
 static var _cfg := ConfigFile.new()
 static var _loaded := false
+## These settings as they were last read or saved here (SafeFile.cfg_text): what differs from it was changed in this Zenith.
+static var _saved_text := ""
+## section -> {key: true}: set or put back to its default here since then, also to the value it had: the player's choice
+## counts over the file's, whatever another Zenith wrote there meanwhile.
+static var _touched := {}
+## Tests: the file is there and can't be read, as while another program has it open.
+static var unreadable_for_test := false
 ## Bumped whenever a value may have changed (a change told to the listeners, or the file read): what
 ## add-ons' cached setting values (addon_settings.gd, --addon-settings-cache) are checked against.
 static var revision := 0
@@ -801,15 +895,25 @@ static func load_settings() -> void:
 		path = arg_value("--settings-file=")
 		if path == "":
 			path = PATH
+	var from := path
 	if path == PATH:
-		copy_old_user_folder()
-	_cfg = ConfigFile.new()
+		var not_copied := copy_old_user_folder()
+		from = not_copied if not_copied != "" else path
 	# A file there that can't be read (cut short, damaged) still came from an earlier Zenith: only a
 	# missing one is fresh, so its add-ons go through the migration instead of all turning off.
-	var fresh := not FileAccess.file_exists(path)
-	var existed := _cfg.load(path) == OK
-	if not existed:
-		_cfg = ConfigFile.new()
+	# (An empty file is one too: a full disk left it, and Godot reads it without a word.)
+	SafeFile.mend(SafeFile.real_path(from))
+	var fresh := not FileAccess.file_exists(from)
+	_cfg = SafeFile.read_cfg(from, "your settings")
+	_mend_types()
+	_saved_text = SafeFile.cfg_text(_cfg)
+	_touched.clear()
+	held_at_start = SafeFile.held(from)
+	if held_at_start:
+		# Another program has the file open. What is in it isn't known, so none of the one-time changes below is made, nor marked
+		# as made: their results would be saved over the player's choices. The next start that can read it makes them.
+		return
+	var existed := not _cfg.get_sections().is_empty()
 	var renamed := _rename_values()
 	var reset := _ssao_off_once()
 	var belt_auto := _belt_auto_once()
@@ -820,16 +924,70 @@ static func load_settings() -> void:
 	var dual := _dual_distance_once()
 	var wind := _wind_volume_once()
 	var srv := _server_first_off_once()
+	var cliffs := _cliff_wall_off_once()
 	if fresh:
 		# Add-ons are off until switched on; a new file has none to keep on (addon_loader.gd _migrate_once).
 		_cfg.set_value("meta", ADDONS_OFF_BY_DEFAULT, true)
-	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or real_res or grass or dual or wind or srv or not existed:
-		_cfg.save(path)
+		_cfg.set_value("meta", LOOKS_LEFT_DOWNLOAD, true)
+		_cfg.set_value("meta", LOOKS_SHOWN, [])
+	if _migrate() or renamed or reset or belt_auto or still_cards or full_res or real_res or grass or dual or wind or srv or cliffs or not existed:
+		_write()
+
+
+## Marks in [meta] of what was done once: all true or not there.
+const META_FLAGS := ["migrated", "ssao_off", "belt_auto", "mod_anim_off", "full_screen_resolution", "resolution_real", "grass_preset",
+	"dual_distance_migrated", "wind_volume", "server_first_off", "cliff_wall_off", ADDONS_OFF_BY_DEFAULT, LOOKS_LEFT_DOWNLOAD]
+
+
+## A value the type of which tells what a setting without a line in DEFAULTS holds; null where nothing is known.
+static func _kind_of(section: String, key: String) -> Variant:
+	var standard: Dictionary = DEFAULTS.get(section, {})
+	if standard.has(key):
+		return standard[key]
+	if section == "addons" or (section == "sound" and key.ends_with("_on")) or (section == "meta" and META_FLAGS.has(key)):
+		return false
+	if section == "graphics" and key == "belt_far_distance":  # (becomes belt_distance: _rename_values)
+		return 0
+	return null
+
+
+## What the file holds as another type than its own is read as what it says (a quoted "false"), else as not set, so its default
+## counts (setting_types.gd). Only here: the file keeps it until that setting is changed (_for_file).
+static func _mend_types() -> void:
+	for section in _cfg.get_sections():
+		for key in _cfg.get_section_keys(section):
+			var kind: Variant = _kind_of(section, key)
+			if kind == null:
+				continue
+			var was: Variant = _cfg.get_value(section, key)
+			var now: Variant = SettingTypes.as_like(was, kind)
+			if typeof(now) == typeof(was):
+				continue
+			print("settings: [%s] %s is %s: %s" % [section, key, "no value it can have" if now == null else "of another type", "its default counts" if now == null else "read as " + str(now)])
+			if now == null:
+				_cfg.erase_section_key(section, key)
+			else:
+				_cfg.set_value(section, key, now)
+
+
+## The player goes from one look to another by hand: an add-on's look remembers the one it replaces, which comes back
+## when the add-on is switched off (addon_shaders.gd _go_back).
+static func remember_look(from: String, to: String) -> void:
+	if to.contains("/") and to.get_slice("/", 0) != from.get_slice("/", 0):
+		set_value("graphics", "look_before", from)
 
 
 ## Values that were renamed: an older name of the angled view's setting is read as it. True when one changed.
 static func _rename_values() -> bool:
 	var changed := false
+	# Retire the old menu choice without handing the player's look to an add-on.
+	if _cfg.get_value("graphics", "look", "") == "classic":
+		_cfg.set_value("graphics", "look", "factorio")
+		_cfg.set_value("graphics", "look_chosen", true)
+		changed = true
+	if _cfg.get_value("graphics", "look_before", "") == "classic":
+		_cfg.set_value("graphics", "look_before", "factorio")
+		changed = true
 	if str(_cfg.get_value("camera", "default_view", "")) == "zomboid":
 		_cfg.set_value("camera", "default_view", "angled")
 		changed = true
@@ -969,6 +1127,18 @@ static func _server_first_off_once() -> bool:
 	return true
 
 
+## "Cliffs as one wall" was on by default while Placeholders had its older cliffs; its cliff models are drawn by
+## default since. Once, in files saved before: a saved value (only the old default's meaning) goes, so the new
+## default holds; turned on again it stays on. True when the file needs saving.
+static func _cliff_wall_off_once() -> bool:
+	if bool(_cfg.get_value("meta", "cliff_wall_off", false)):
+		return false
+	_cfg.set_value("meta", "cliff_wall_off", true)
+	if _cfg.has_section_key("graphics", "cliff_wall"):
+		_cfg.erase_section_key("graphics", "cliff_wall")
+	return true
+
+
 ## Unified Render distance mode used a single `view_radius` (up to 512) with `distant_horizon_manual = false`.
 ## Once, when migrating back to separate View distance (full) and Distant horizon sliders:
 ## switch `distant_horizon_manual` to true, and if `view_radius` exceeds VIEW_RADIUS_MAX, preserve the outer
@@ -1015,23 +1185,35 @@ static func _stored_preset(preset: String, skip: String) -> bool:
 
 ## The project was renamed from "Factorio 3D" to "Zenith", which moved Godot's user folder
 ## (app_userdata/<project name>). Once, while the new folder has no settings yet, the player's
-## files from the old one are copied over: settings, quickbar, blueprint library, sound.
-static func copy_old_user_folder() -> void:
+## files from the old one are copied over: settings, quickbar, blueprint library, sound. Only those that aren't here yet: the
+## settings alone may have been deleted since, and today's blueprints stay.
+## The settings go last; when they can't be copied, the old file's path comes back: they are read from there.
+static func copy_old_user_folder() -> String:
 	var here := OS.get_user_data_dir()
 	var old := here.get_base_dir().path_join("Factorio 3D")
 	if FileAccess.file_exists(here.path_join("settings.cfg")) or not DirAccess.dir_exists_absolute(old):
-		return
+		return ""
 	var dir := DirAccess.open(old)
 	if dir == null:
-		return
+		return ""
 	DirAccess.make_dir_recursive_absolute(here)
 	for f in dir.get_files():
-		if (f.ends_with(".cfg") or f.ends_with(".json")) and not f.contains("test") and not f.begins_with("probe-"):
-			DirAccess.copy_absolute(old.path_join(f), here.path_join(f))
+		if (f.ends_with(".cfg") or f.ends_with(".json")) and not f.contains("test") and not f.begins_with("probe-") and f != "settings.cfg" and not FileAccess.file_exists(here.path_join(f)):
+			SafeFile.copy(old.path_join(f), here.path_join(f), false, f + " from the older Zenith")
+	var settings := old.path_join("settings.cfg")
+	if FileAccess.file_exists(settings) and SafeFile.copy(settings, here.path_join("settings.cfg"), false, "your settings from the older Zenith") != "":
+		return settings
+	return ""
+
+
+## The settings file was there at the start and couldn't be opened: this session has the defaults (or the last start's spare copy),
+## and nothing that is done once for a file may be done now.
+static var held_at_start := false
 
 
 ## Uses another file from now on (tests), forgetting what was loaded.
 static func use_file(file: String) -> void:
+	flush_save()
 	path = file
 	_loaded = false
 	load_settings()
@@ -1056,7 +1238,7 @@ static func _migrate() -> bool:
 					_cfg.set_value(target, key, old.get_value(section, key))
 		# audio.cfg's [effects] enabled is the graphics tab's smoke and particles.
 		if old.has_section_key("effects", "enabled") and not _cfg.has_section_key("graphics", "effects"):
-			_cfg.set_value("graphics", "effects", bool(old.get_value("effects", "enabled")))
+			_cfg.set_value("graphics", "effects", SettingTypes.as_like(old.get_value("effects", "enabled"), true) != false)
 	_cfg.set_value("meta", "migrated", true)
 	return true
 
@@ -1066,9 +1248,33 @@ static func get_value(section: String, key: String) -> Variant:
 	if not _held.is_empty() and _held.has(section) and (_held[section] as Dictionary).has(key):
 		return _held[section][key]
 	var fallback = factorio_values.get(section, {}).get(key, DEFAULTS.get(section, {}).get(key))
+	if section == "graphics" and key == "decor_models" and not _cfg.has_section_key(section, key):
+		# Follow the look without persisting a choice across switches or cancelled swaps.
+		if requested_look() == ZENITH_LOOK and Switches.on("--look-packs") and bool(get_value("graphics", "look_packs")):
+			var looks_script = load("res://scripts/world/looks.gd")
+			fallback = looks_script.looks.has(ZENITH_LOOK)
+			# Not with the Low and Medium presets' 3D grass (--decor-models-near=off: with those too).
+			if fallback and Switches.on("--decor-models-near") and str(get_value("graphics", "grass_3d")) in ["off", "short"]:
+				fallback = false
+	if section == "graphics" and key == "pack_tiles" and not _cfg.has_section_key(section, key):
+		fallback = ModelLibrary.ModelPacks.look_has_tiles()
 	if section == "model_packs" and key == "choices" and not Switches.on("--default-model-choices"):
 		fallback = {}  # no default choices: the pack order alone, as before 0.3.1
 	return _cfg.get_value(section, key, fallback)
+
+
+## Whether the player set "Ground textures from model packs" themselves. Only the tick box writes it to the file (0.3.0
+## to 0.3.3 too, whose default was on), so a file that has it holds a choice, never a saved default.
+static func pack_tiles_chosen() -> bool:
+	return held("graphics", "pack_tiles") or has_value("graphics", "pack_tiles")
+
+
+## Packs' ground textures as --pack-tiles says, else as the player chose, else by the look.
+static func apply_pack_tiles() -> void:
+	if Switches.has("--pack-tiles") or Switches.value("--pack-tiles") != "" or pack_tiles_chosen():
+		ModelLibrary.ModelPacks.set_tiles_on(Switches.on("--pack-tiles", bool(get_value("graphics", "pack_tiles"))))
+	else:
+		ModelLibrary.ModelPacks.follow_look_tiles()
 
 
 ## What a setting is when Zenith's file doesn't have it: Factorio's (factorio_values), else null.
@@ -1093,8 +1299,12 @@ static func reload_factorio_settings() -> void:
 					_notify(section, key)
 
 
-## Hot interface toggles whose disk writes are debounced when `--alt-toggle-fast` is on.
+## Settings that change many times in a row, written once, SAVE_DEBOUNCE_SEC after the last change (request_save), when
+## `--alt-toggle-fast` is on: hot interface toggles, the minimap's wheel, the port's arrows, and all of an add-on's (its own
+## slider may set one a frame). A slider in Zenith's windows needs none of it: it writes when it is let go.
 const DEBOUNCED_SAVE_KEYS := {
+	"map": {"minimap_zoom": true},
+	"factorio": {"port_base": true},
 	"interface": {
 		"alt_mode": true,
 		"show_help": true,
@@ -1110,6 +1320,7 @@ const DEBOUNCED_SAVE_KEYS := {
 		"auto_sort_inventory": true,
 		"auto_sort_containers": true,
 		"hidden_shortcuts": true,
+		"shortcut_order": true,
 	},
 }
 const SAVE_DEBOUNCE_SEC := 1.0
@@ -1125,12 +1336,103 @@ static func alt_toggle_fast() -> bool:
 	return not Switches.has("--alt-toggle-fast=off")
 
 
+static func _gathered(section: String, key: String) -> bool:
+	return alt_toggle_fast() and (section.begins_with("addon_") or (DEBOUNCED_SAVE_KEYS.get(section, {}) as Dictionary).has(key))
+
+
 static func _save_now() -> void:
 	_save_pending = false
 	_save_seq += 1
 	if _cfg != null and path != "":
-		_cfg.save(path)
+		_write()
 		disk_saves += 1
+
+
+## The settings into their file, or the file as it was: the player is told, and the next change or the end of the program
+## (flush_save) tries again.
+static func _write() -> void:
+	var mine := SafeFile.cfg_text(_cfg)
+	var out := _for_file()
+	if out == null:
+		SafeFile._done(SafeFile.real_path(path), "another program has the file open", "your settings")  # told as a failed write is
+	if out == null or SafeFile.write_cfg(path, out, "your settings") != "":
+		_save_pending = true
+	else:
+		_saved_text = mine
+		_touched.clear()
+
+
+## The file's text: "" without a file, null for one that is there and can't be read.
+static func _file_text(tries := 5) -> Variant:
+	var file := SafeFile.real_path(path)
+	for i in tries:
+		if i > 0:
+			OS.delay_msec(20)  # (a virus scanner or a backup has it open)
+		if not FileAccess.file_exists(file):
+			return ""
+		var text := FileAccess.get_file_as_string(file)
+		if FileAccess.get_open_error() == OK and not unreadable_for_test:
+			return text
+	return null
+
+
+## What the file should hold now. Another Zenith on this PC, or the launcher, may have written it since this one read
+## it: then it is the file as it stands, with only what was changed (or put back to its default) here since the last save.
+## This Zenith goes on with its own values until its next start. A file that is gone or damaged gets all of them; for one
+## that can't be read null comes back: what the other wrote isn't known, so nothing may be written over it.
+static func _for_file() -> ConfigFile:
+	var there: Variant = _file_text()
+	if there == null:
+		return null
+	var text := str(there)
+	if text == _saved_text or not SafeFile.good_cfg(text):
+		return _cfg
+	var out := ConfigFile.new()
+	var was := ConfigFile.new()
+	var now := ConfigFile.new()  # (through its text, as `was`: the two are compared)
+	out.parse(text)
+	was.parse(_saved_text)
+	now.parse(SafeFile.cfg_text(_cfg))
+	for section in now.get_sections():
+		for key in now.get_section_keys(section):
+			var value: Variant = now.get_value(section, key)
+			if not was.has_section_key(section, key) or var_to_str(was.get_value(section, key)) != var_to_str(value):
+				out.set_value(section, key, value)
+	for section in was.get_sections():
+		for key in was.get_section_keys(section):
+			if not now.has_section_key(section, key) and out.has_section_key(section, key):
+				out.erase_section_key(section, key)
+	for section: String in _touched:
+		for key: String in _touched[section]:
+			if now.has_section_key(section, key):
+				out.set_value(section, key, now.get_value(section, key))
+			elif out.has_section_key(section, key):
+				out.erase_section_key(section, key)
+	return out
+
+
+static func _touch(section: String, key: String) -> void:
+	if not _touched.has(section):
+		_touched[section] = {}
+	_touched[section][key] = true
+
+
+## Takes a key out, so its default counts again: true when that is to be saved. The file can have one this Zenith doesn't
+## know (another wrote it since); while it can't be read, the next save takes the key out.
+static func _erase(section: String, key: String) -> bool:
+	if _cfg.has_section_key(section, key):
+		_cfg.erase_section_key(section, key)
+	else:
+		var text: Variant = _file_text(1)
+		if text == null:
+			_touch(section, key)
+			_save_pending = true
+			return false
+		var file := ConfigFile.new()
+		if not str(text).contains(key) or file.parse(str(text)) != OK or not file.has_section_key(section, key):
+			return false
+	_touch(section, key)
+	return true
 
 
 ## Schedules a debounced disk write for hot toggles (flushed on quit or flush_save()).
@@ -1161,11 +1463,33 @@ static func flush_save() -> void:
 static func set_value(section: String, key: String, value: Variant, persist := true) -> void:
 	load_settings()
 	_cfg.set_value(section, key, value)
+	_touch(section, key)
 	if persist:
-		if alt_toggle_fast() and (DEBOUNCED_SAVE_KEYS.get(section, {}) as Dictionary).has(key):
+		if _gathered(section, key):
 			request_save()
 		else:
 			_save_now()
+	_apply_change(section, key, persist)
+	_notify(section, key)
+
+
+## Puts several settings ([section, key] each) back to their defaults, saved once, with what a change
+## of each does at once (a settings page's "Reset to defaults").
+static func reset_values(pairs: Array) -> void:
+	load_settings()
+	var erased := false
+	for pair: Array in pairs:
+		if _erase(str(pair[0]), str(pair[1])):
+			erased = true
+	if erased:
+		_save_now()
+	for pair: Array in pairs:
+		_apply_change(str(pair[0]), str(pair[1]), true)
+		_notify(str(pair[0]), str(pair[1]))
+
+
+## What a changed setting does besides telling the listeners.
+static func _apply_change(section: String, key: String, persist: bool) -> void:
 	if section == "interface" and key == "tooltip_delay":
 		apply_interface()
 	if section == "graphics" and key == "item_models_max":
@@ -1182,7 +1506,6 @@ static func set_value(section: String, key: String, value: Variant, persist := t
 		var tree := Engine.get_main_loop() as SceneTree
 		if tree != null:
 			apply_ui_scale(tree.root)
-	_notify(section, key)
 
 
 ## Holds these values of a section over the player's own (`{key: value}`), not saved; the listeners
@@ -1228,8 +1551,7 @@ static func has_value(section: String, key: String) -> bool:
 ## Puts a setting back to its default.
 static func reset_value(section: String, key: String) -> void:
 	load_settings()
-	if _cfg.has_section_key(section, key):
-		_cfg.erase_section_key(section, key)
+	if _erase(section, key):
 		_save_now()
 	_notify(section, key)
 
@@ -1423,12 +1745,18 @@ const MSAA_UNDER_LOOK := "smaa"
 const BUILT_IN_LOOKS := ["factorio", "classic"]
 
 
+## Honour a launch override before the world exists, even while add-ons are registering.
+static func requested_look() -> String:
+	var forced := Switches.value("--look")
+	return forced if forced != "" else str(get_value("graphics", "look"))
+
+
 ## Whether the look in use now draws passes of its own (or an add-on's pass is over every look).
 static func look_draws_passes() -> bool:
 	var looks_script = load("res://scripts/world/looks.gd")
 	if not (looks_script.extras as Dictionary).is_empty():
 		return true
-	var id := str(get_value("graphics", "look"))
+	var id := requested_look()
 	if looks_script.active != null:
 		id = str(looks_script.active.current)
 	var spec: Dictionary = (looks_script.looks as Dictionary).get(id, {})
@@ -1456,7 +1784,7 @@ static func antialiasing_in_effect() -> String:
 ## its own Clouds slider). "" when the setting applies.
 static func look_overrides(what: String) -> String:
 	var looks_script = load("res://scripts/world/looks.gd")
-	var id := str(get_value("graphics", "look"))
+	var id := requested_look()
 	if looks_script.active != null:
 		id = str(looks_script.active.current)
 	var spec: Dictionary = (looks_script.looks as Dictionary).get(id, {})
@@ -1766,6 +2094,30 @@ static func belt_reactive_mask_active(vp: Viewport = null) -> bool:
 	return belt_reactive_mask_enabled() and (belt_reactive_override == 1 or _read_reactive_arg() == 1 or fsr2_active(vp))
 
 
+## `--machine-reactive-mask=on|off|<strength 0-1>`: working machines' turning parts in FSR 2.2's reactive mask
+## (machine_reactive.gd). A strength, not the mask's value: the engine's blend_add multiplies an alpha by itself, so 0.75
+## lands in the mask as about 0.56 (belt_reactive.gdshader's too). `machine_reactive_override`: tests and probes, a strength (below 0: the switch's).
+const MACHINE_REACTIVE := 0.75
+static var machine_reactive_override := -1.0
+
+
+static func machine_reactive_strength() -> float:
+	if machine_reactive_override >= 0.0:
+		return machine_reactive_override
+	if not fsr2_fixes_enabled() or not Switches.on("--machine-reactive-mask", true):
+		return 0.0
+	var said := Switches.value("--machine-reactive-mask")
+	return clampf(said.to_float(), 0.0, 1.0) if said.is_valid_float() else MACHINE_REACTIVE
+
+
+## Only while FSR 2.2 itself draws: DLSS reads no reactive mask, and FSR 3.1/4.1 weigh it differently.
+static func machine_reactive_mask_active(vp: Viewport = null) -> bool:
+	if vp == null:
+		vp = _main_viewport()
+	return vp != null and vp.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2 and not vendor_upscaler_running \
+		and machine_reactive_strength() > 0.0
+
+
 static func _main_viewport() -> Viewport:
 	var tree := Engine.get_main_loop() as SceneTree
 	return tree.root if tree != null else null
@@ -1778,9 +2130,11 @@ static func sync_temporal_uniforms(vp: Viewport = null) -> void:
 	var ml = load("res://scripts/world/model_library.gd")
 	if ml != null and ml.has_method("sync_belt_reactive"):
 		ml.sync_belt_reactive(reactive)
+	RenderingServer.global_shader_parameter_set(&"f3d_machine_reactive", machine_reactive_strength())
+	load("res://scripts/world/machine_reactive.gd").active = machine_reactive_mask_active(vp)
 
 
-## Set while the in-game camera is in an orthographic projection (Factorio view F6, F7, or Remote map),
+## Set while the in-game camera is in an orthographic projection (F6, or the remote map),
 ## so FSR 2.2 falls back cleanly until perspective resumes.
 static var camera_orthographic := false
 
@@ -1831,7 +2185,7 @@ static func scaling_mode_for(scale_3d: float, upscaler := "") -> Viewport.Scalin
 
 ## Whether the settings (Upscaling, Game render scaling, Resolution) ask for a temporal upscaler (FSR 2.2, AMD
 ## FSR Upscaling or DLSS) right now, which apply_window_scales then sets: Settings > Graphics greys out the
-## anti-aliasing choice for it regardless of temporary orthographic views (F6/F7/Map).
+## anti-aliasing choice for it regardless of temporary orthographic views (F6/map).
 static func temporal_upscaler_wanted() -> bool:
 	var scale_3d := render_scale_for(float(get_value("graphics", "render_scale")), full_screen_ratio())
 	return Upscalers.TEMPORAL.has(upscaler_in_effect()) and scale_3d <= 1.001
@@ -1880,6 +2234,11 @@ static func full_screen_ratio() -> float:
 	return resolution_ratio(res, DisplayServer.screen_get_size(DisplayServer.window_get_current_screen()))
 
 
+## The 3D picture's share of the size the settings ask for: below 1 only while the menu's backdrop is too much for the card
+## (backdrop_pace.gd).
+static var picture_share := 1.0
+
+
 ## The 3D scale and the interface's for the window as it is now. In full screen the world is drawn at
 ## the Resolution and scaled up through scaling_3d_scale, while the interface is drawn on the
 ## monitor's own pixels: only the 3D buffer changes size, so screen coordinates, mouse picking and
@@ -1887,7 +2246,7 @@ static func full_screen_ratio() -> float:
 static func apply_window_scales(root: Window) -> void:
 	if root == null or DisplayServer.get_name() == "headless":
 		return
-	var scale_3d := render_scale_for(float(get_value("graphics", "render_scale")), full_screen_ratio())
+	var scale_3d := render_scale_for(float(get_value("graphics", "render_scale")), full_screen_ratio()) * picture_share
 	var mode := scaling_mode_for(scale_3d)
 	var was_fsr2 := root.scaling_3d_mode == Viewport.SCALING_3D_MODE_FSR2
 	var was_vendor := vendor_upscaler_running
@@ -2280,6 +2639,8 @@ static func _factorio_keys_script() -> GDScript:
 ## Zenith's Settings still win. {} goes back to Zenith's own defaults.
 static func apply_factorio_keys(keys: Dictionary) -> void:
 	factorio_keys = keys
+	load_settings()
+	_find_taken()
 	for action in _own_keys:
 		var merged: Array = (_own_keys[action] as Array).duplicate()
 		var theirs: Array = keys.get(action, [])
@@ -2397,11 +2758,15 @@ static func copy_factorio_keys() -> Dictionary:
 	for control in fk.ACTIONS:
 		theirs[fk.ACTIONS[control]] = true
 	for action in _default_keys.keys():
+		if theirs.has(action):
+			_touch("controls", action)  # (also one another Zenith set meanwhile)
 		if theirs.has(action) and _cfg.has_section_key("controls", action):
 			_cfg.erase_section_key("controls", action)
 			reset.append(action)
+	_find_taken()
+	for action in _default_keys.keys():
 		_set_keys(action, keys_for(action))
-	_cfg.save(path)
+	_write()
 	_notify("controls", "")
 	out["reset"] = reset
 	var clashes: Array = []
@@ -2442,7 +2807,7 @@ static func keys_for(action: String) -> Array:
 	load_settings()
 	var saved := str(_cfg.get_value("controls", action, "\u0001"))
 	if saved == "\u0001":
-		return default_keys(action)
+		return unsaved_keys(action)
 	var names := saved.split(",")
 	var keys: Array = []
 	var defaults := default_keys(action)
@@ -2465,6 +2830,35 @@ static func default_keys(action: String) -> Array:
 	return (_default_keys.get(action, [0, 0]) as Array).duplicate()
 
 
+## Key code -> the actions with a saved binding on it, as they were when the keys were last read: not after each
+## binding made in Settings, which shows a clash in red instead.
+static var _taken := {}
+
+
+static func _find_taken() -> void:
+	_taken = {}
+	if not _cfg.has_section("controls"):
+		return
+	for action in _cfg.get_section_keys("controls"):
+		for part in str(_cfg.get_value("controls", action)).split(","):
+			var code := int(OS.find_keycode_from_string(part.strip_edges())) if part.strip_edges() != DEFAULT_SLOT else 0
+			if code != 0:
+				_taken.get_or_add(code, []).append(action)
+
+
+## The keys of an action without a saved binding: its defaults, less those of Controls.YIELDS that the
+## player has on another control.
+static func unsaved_keys(action: String) -> Array:
+	var keys := default_keys(action)
+	if Controls.YIELDS.has(action):
+		for slot in keys.size():
+			for other: String in _taken.get(int(keys[slot]), []):
+				if other != action and _default_keys.has(other) and _meet(action, other):
+					keys[slot] = 0
+					break
+	return keys
+
+
 ## Binds one slot (0 primary, 1 alternative) of an action to a key code with modifiers; 0
 ## unbinds it.
 static func bind_slot(action: String, slot: int, code: int) -> void:
@@ -2480,10 +2874,11 @@ static func bind(action: String, keys: Array) -> void:
 	var codes: Array = [0, 0]
 	for i in mini(2, keys.size()):
 		codes[i] = int(keys[i])
-	if keys.is_empty() or codes == default_keys(action):
-		if _cfg.has_section_key("controls", action):
-			_cfg.erase_section_key("controls", action)
-			_cfg.save(path)
+	if keys.is_empty():
+		codes = default_keys(action)
+	if codes == unsaved_keys(action):
+		if _erase("controls", action):
+			_write()
 		_notify("controls", action)
 	else:
 		var names: Array = []
@@ -2496,6 +2891,11 @@ static func bind(action: String, keys: Array) -> void:
 				names.append(OS.get_keycode_string(code) if code != 0 else "")
 		set_value("controls", action, ",".join(names))
 	_set_keys(action, keys_for(action))
+	if keys.is_empty():  # a key let go goes back to the default that gave way to it
+		_find_taken()
+		for other in Controls.YIELDS:
+			if _default_keys.has(other):
+				_set_keys(other, keys_for(other))
 
 
 ## The key bound to a slot, as Factorio writes it ("Shift + R"), or "" when unbound.
@@ -2505,7 +2905,7 @@ static func key_name(action: String, slot: int) -> String:
 
 
 static func key_text(code: int) -> String:
-	return OS.get_keycode_string(code).replace("+", " + ") if code != 0 else ""
+	return OS.get_keycode_string(Controls.on_keyboard(code)).replace("+", " + ") if code != 0 else ""
 
 
 ## Both bindings, "W / Up", for help texts.
@@ -2555,7 +2955,7 @@ static func add_action(action: String, keys: Array, context := "global") -> void
 		codes[i] = int(keys[i])
 	_default_keys[action] = codes
 	_set_keys(action, keys_for(action))
-	_notify("controls", action)  # the help (F1) lists it
+	_notify("controls", action)  # the help lists it
 
 
 ## Takes an add-on's action away again (the add-on was switched off); its saved binding stays.
@@ -2595,6 +2995,11 @@ static func vehicle_brake_hold() -> bool:
 		if arg == "--vehicle-brake-hold=off":
 			return false
 	return bool(get_value("interface", "vehicle_brake_hold"))
+
+
+## The key held for the wheel to change the held item's quality: "alt" (Factorio's) or "ctrl".
+static func quality_wheel() -> String:
+	return "ctrl" if str(get_value("interface", "quality_wheel")) == "ctrl" else "alt"
 
 
 ## CLI override for Vehicle driving mode ("steering" / "heading"), or "" if none.

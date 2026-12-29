@@ -37,7 +37,7 @@ constexpr int GPU_BLOCKS_START = 4;
 constexpr int COMPACT_COOLDOWN = 120;
 constexpr size_t BAND_SWEEP_NORMAL = 256;
 constexpr size_t BAND_SWEEP_FAST = 4096;
-constexpr double EASE_JUMP_CAP = 2.0 * double(GAP); // 128.0: matches CPU eval_item() / v2_place_slot() single-tick blend cap
+constexpr double EASE_JUMP_CAP = 2.0 * double(GAP); // 128.0 (BLEND_FAR), the analytic path's single-tick blend cap
 
 inline Ref<Image> make_table_image(const std::vector<float> &buf, int rows) {
 	if (rows <= 0) {
@@ -111,6 +111,7 @@ inline void v2_block_place_f32(const float *bp, float t, float &out_line, float 
 	out_place = t <= kt ? kp : kp + kv * (t - kt);
 }
 
+// (The analytic tables only, --belt-v2-gpu-smooth=analytic: their lines table holds BLEND_FAR for every line.)
 // Matches v2_place_slot's integer-tick blend: evaluates v2_block_place_f32 at floor(clk) and floor(clk)+1.
 inline void v2_block_drawn_place_f32(const float *bp, float clk, float &out_line, float &out_place) {
 	const float t0_f = std::floor(clk);
@@ -2680,7 +2681,7 @@ void BeltLinesDrawNative::gpu_rebuild_geo_and_lines(bool need_geo, bool need_lin
 			lo[0] = float(prow);
 			lo[1] = float(L.pieces.size());
 			lo[2] = float(L.length);
-			lo[3] = dr ? 1.0f : 0.0f;
+			lo[3] = dr ? float(BLEND_FAR) : 0.0f; // (easing here is a block's own motion, up to twice the line's speed)
 			if (dr) {
 				bool any_geo = false;
 				LineBounds &lb = gpu_line_bounds_[li];
@@ -2885,16 +2886,26 @@ BeltLinesDrawNative::GpuEvalOut gpu_eval_slot_common(
 				const int line1 = int(line1_f + 0.5f);
 				if (line1 >= 0 && line1 < lines_count) {
 					const float p1 = bp1 + e1_off;
-					if (line1 == line0 && std::fabs(p1 - p0) <= 128.0f) {
+					// (--belt-blend-limit) the line's own limit; a longer step on it stands at the first tick's place
+					const float limit = L0[3] < 2.0f ? 128.0f : L0[3]; // (0: a line out of view, evaluated without the mask)
+					const float reach = p1 > p0 && limit < 128.0f ? std::min(limit, 40.0f) : limit; // (backward no belt moves: corrections only)
+					const float step = std::fabs(p1 - p0);
+					if (line1 == line0 && step <= reach) {
 						place = p0 + (p1 - p0) * frac;
 						line_pt(line0, place, wx, wy, wz, ww);
+					} else if (line1 == line0 && step <= 128.0f) {
+						line_pt(line0, p0, wx, wy, wz, ww);
 					} else {
 						float ax, ay, az, aw, bx, by, bz, bw;
 						line_pt(line0, p0, ax, ay, az, aw);
 						line_pt(line1, p1, bx, by, bz, bw);
 						const float dx = bx - ax, dz = bz - az;
-						if (jump_lim > 0.0f && dx * dx + dz * dz > jump_lim * jump_lim) {
-							const bool second = !jump_hold && (frac >= 0.5f);
+						float jlim = jump_lim;
+						if (line1 == line0 && limit < 128.0f) {
+							jlim = jlim > 0.0f ? std::min(jlim, limit / 256.0f) : limit / 256.0f;
+						}
+						if (jlim > 0.0f && dx * dx + dz * dz > jlim * jlim) {
+							const bool second = jump_lim > 0.0f && !jump_hold && (frac >= 0.5f);
 							wx = second ? bx : ax;
 							wy = second ? by : ay;
 							wz = second ? bz : az;
@@ -6513,10 +6524,7 @@ void BeltLinesDrawNative::gpu_snap_rebuild_geo_and_lines(const EvalSnap &snap, c
 		if (can_delta_lines) {
 			for (size_t li = 0; li < NL; ++li) {
 				const bool dr = li < snap_drawn_.size() && snap_drawn_[li] != 0;
-				const uint8_t dr_u8 = dr ? 1 : 0;
-				if (gpu_lines_drawn_[li] != dr_u8) {
-					gpu_lines_buf_[li * 4 + 3] = dr ? 1.0f : 0.0f;
-				}
+				gpu_lines_buf_[li * 4 + 3] = dr ? float(blend_limit_for(topo->lines[li].speed)) : 0.0f;
 				if (dr) {
 					if (!gpu_line_bounds_[li].has) {
 						compute_line_bounds(li, topo->lines[li]);
@@ -6538,7 +6546,7 @@ void BeltLinesDrawNative::gpu_snap_rebuild_geo_and_lines(const EvalSnap &snap, c
 				lo[0] = float(prow);
 				lo[1] = float(sl.p_n);
 				lo[2] = float(sl.length);
-				lo[3] = dr ? 1.0f : 0.0f;
+				lo[3] = dr ? float(blend_limit_for(sl.speed)) : 0.0f;
 				if (dr) {
 					compute_line_bounds(li, sl);
 					const LineBounds &lb = gpu_line_bounds_[li];
@@ -6556,6 +6564,7 @@ void BeltLinesDrawNative::gpu_snap_rebuild_geo_and_lines(const EvalSnap &snap, c
 		}
 		out_lines = make_table_image(gpu_lines_buf_, line_rows);
 		gpu_lines_drawn_ = snap_drawn_;
+		gpu_lines_limit_sent_ = blend_limit_for(0);
 		if (has_b) {
 			const AABB tight(Vector3(bx0, cfg.height - 1.0f, bz0), Vector3(std::max(bx1 - bx0, 0.1f), 4.0f, std::max(bz1 - bz0, 0.1f)));
 			const float vol_old = aabb_volume(gpu_bounds_);
@@ -7286,8 +7295,9 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 			const SnapBlock &sb = snap->blocks[size_t(bi)];
 			const int32_t bp0 = place_at_snap(*snap, sb, t0);
 			const int32_t bp1 = frac > 0.0 ? place_at_snap(*snap, sb, t0 + 1) : bp0;
-			if (std::abs(bp1 - bp0) <= 2 * GAP) {
-				double bplace = double(bp0) + double(bp1 - bp0) * frac;
+			if (std::abs(bp1 - bp0) <= BLEND_FAR) {
+				const bool blends = step_blends(bp0, bp1, snap_blend_limit(*snap, sb.line));
+				double bplace = blends ? double(bp0) + double(bp1 - bp0) * frac : double(bp0);
 				const bool moved = (cfg.back_hold || cfg.ease_on)
 						? hold_back_step(bst.sm, *snap, cfg, drawn, sb.line, bplace, true)
 						: false;
@@ -7383,7 +7393,7 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 				if (e1 && e1->blk >= 0 && size_t(e1->blk) < snap->blocks.size()) {
 					const int32_t l1 = snap->blocks[size_t(e1->blk)].line;
 					if (l1 >= 0 && size_t(l1) < snap->lines.size()) {
-						same_line_blend = same_line_blend && (l1 == cur_line && std::abs(p1 - p0) <= 2 * GAP);
+						same_line_blend = same_line_blend && (l1 == cur_line && step_blends(p0, p1, snap_blend_limit(*snap, cur_line)));
 					}
 				}
 				if (e1_t1s && e1_t1s->blk >= 0 && (e1_t1s->kind != e0->kind || e1_t1s->stack != e0->stack) &&
@@ -7391,7 +7401,7 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 					const SnapBlock &b1m = snap->blocks[size_t(e1_t1s->blk)];
 					if (b1m.line == cur_line && size_t(cur_line) < snap->lines.size()) {
 						const int32_t p1m = place_at_snap(*snap, b1m, t0 + 1) + e1_t1s->off;
-						if (std::abs(p1m - p0) <= 2 * GAP) {
+						if (step_blends(p0, p1m, snap_blend_limit(*snap, cur_line))) {
 							mat_blend = true;
 							same_line_blend = true;
 							p1 = p1m;
@@ -7827,7 +7837,7 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 			if (e1 && e1->blk >= 0 && size_t(e1->blk) < snap->blocks.size()) {
 				const int32_t l1 = snap->blocks[size_t(e1->blk)].line;
 				if (l1 >= 0 && size_t(l1) < snap->lines.size()) {
-					same_line_blend = same_line_blend && (l1 == cur_line && std::abs(p1 - p0) <= 2 * GAP);
+					same_line_blend = same_line_blend && (l1 == cur_line && step_blends(p0, p1, snap_blend_limit(*snap, cur_line)));
 				}
 			}
 			if (e1_t1s && e1_t1s->blk >= 0 && (e1_t1s->kind != e0->kind || e1_t1s->stack != e0->stack) &&
@@ -7835,7 +7845,7 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 				const SnapBlock &b1m = snap->blocks[size_t(e1_t1s->blk)];
 				if (b1m.line == cur_line && size_t(cur_line) < snap->lines.size()) {
 					const int32_t p1m = place_at_snap(*snap, b1m, t0 + 1) + e1_t1s->off;
-					if (std::abs(p1m - p0) <= 2 * GAP) {
+					if (step_blends(p0, p1m, snap_blend_limit(*snap, cur_line))) {
 						mat_blend = true;
 						same_line_blend = true;
 						p1 = p1m;
@@ -7977,7 +7987,7 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 
 	// Step 5: Rebuild lines & geo textures only when changed (purely from EvalSnap + GeoSnap)
 	const bool need_geo = (gpu_geo_gen_sent_ != ggen) || (gpu_struct_key_sent_ != snap->struct_key()) || gpu_geo_buf_.empty();
-	const bool need_lines = need_geo || (gpu_lines_drawn_ != snap_drawn_) || gpu_lines_buf_.empty();
+	const bool need_lines = need_geo || (gpu_lines_drawn_ != snap_drawn_) || gpu_lines_buf_.empty() || gpu_lines_limit_sent_ != blend_limit_for(0);
 	Ref<Image> geo_img, lines_img;
 	bool bounds_changed = false;
 	if (need_geo || need_lines) {
@@ -8044,8 +8054,9 @@ bool BeltLinesDrawNative::gpu_frame_snap_core(const PackedInt64Array &lines, dou
 	gpu_prev_fastpath_ = fastpath;
 	const float raw_jump = draw_jump_.load(std::memory_order_relaxed);
 	const float cur_jump = draw_jump_hold_.load(std::memory_order_relaxed) ? -raw_jump : raw_jump;
-	if (cur_jump != gpu_mv_prev_draw_jump_ || cfg.height != gpu_mv_prev_height_) {
+	if (cur_jump != gpu_mv_prev_draw_jump_ || cfg.height != gpu_mv_prev_height_ || gpu_mv_prev_limit_ != blend_limit_for(0)) {
 		gpu_mv_prev_draw_jump_ = cur_jump;
+		gpu_mv_prev_limit_ = blend_limit_for(0);
 		gpu_mv_prev_height_ = cfg.height;
 		if (fastpath) {
 			gpu_mv_invalidate_all(!use_mv_uid);

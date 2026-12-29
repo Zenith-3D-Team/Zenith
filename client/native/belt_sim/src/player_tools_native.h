@@ -132,6 +132,14 @@ public:
 			const PackedInt32Array &p_dirs, const PackedByteArray &p_flows, bool p_use_fc,
 			bool p_has_fo, bool p_crafter, int p_fa, bool p_outputs_only, const Vector2i &p_tile);
 
+	// --- FluidMix (fluid_mix.gd): the different fluids a held pipe, pipe to ground or storage tank would join ---
+	static PackedStringArray fluid_mix(Object *p_world, const Dictionary &p_fluids, const Dictionary &p_eprops,
+			const String &p_type, int p_proto_id, const Vector2 &p_pos, int p_dir, bool p_mirrored, Object *p_partner);
+
+	// --- StockCouple (stock_couple.gd): [joint of the held stock, joint of the train's, ...] where they would couple ---
+	static PackedVector2Array stock_couplings(const Vector2 &p_pos, int p_dir, const PackedVector2Array &p_centres,
+			const PackedFloat32Array &p_yaws, double p_joints, double p_pitch, double p_nearer, double p_further);
+
 	// --- SpiderRemote (spider_remote.gd) ---
 	static PackedInt32Array spiders_in_rect(const PackedVector2Array &p_positions,
 			const PackedVector2Array &p_half_sizes, const PackedInt32Array &p_units, const Rect2 &p_rect);

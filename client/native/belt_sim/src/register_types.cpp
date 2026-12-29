@@ -1,3 +1,4 @@
+#include "building_joins_native.h"
 #include "acid_goo_native.h"
 #include "alt_icons_native.h"
 #include "anim_native.h"
@@ -5,6 +6,7 @@
 #include "belt_items_native.h"
 #include "belt_lines_native.h"
 #include "belt_lines_draw_native.h"
+#include "belt_playback_live_native.h"
 #include "belt_lattice_native.h"
 #include "belt_mv_native.h"
 #include "belt_sim_native.h"
@@ -15,6 +17,7 @@
 #include "bridge_queue_native.h"
 #include "mod_files_native.h"
 #include "movers_native.h"
+#include "overboard_native.h"
 #include "decor_native.h"
 #include "distant_horizon_native.h"
 #include "disk_cache_native.h"
@@ -24,6 +27,7 @@
 #include "plume_sort_native.h"
 #include "pollution_native.h"
 #include "robot_sweep_native.h"
+#include "script_draw_native.h"
 #include "sfx_native.h"
 #include "far_gather_native.h"
 #include "frame_budget_native.h"
@@ -42,6 +46,8 @@
 #include "map_layers_native.h"
 #include "rail_planner_native.h"
 #include "sprite_fx_native.h"
+#include "tree_smoke_native.h"
+#include "standing_fx_native.h"
 #include "model_assets_native.h"
 #include "terrain_field_native.h"
 #include "terrain_mesher_native.h"
@@ -54,8 +60,10 @@
 #include "wire_decode_native.h"
 #include "world_bridge_hot_native.h"
 #include "world_store_native.h"
+#include "belt_asks_native.h"
 #include "belt_lane_router_native.h"
 #include "cliff_wall_native.h"
+#include "collector_arms_native.h"
 #include "contact_shade_native.h"
 #include "creature_mesh_slice_native.h"
 #include "model_lod_native.h"
@@ -67,6 +75,7 @@
 #include "menu_core_native.h"
 #include "world_assets_native.h"
 #include "cinematic_camera_native.h"
+#include "programs_native.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/class_db.hpp>
@@ -75,19 +84,28 @@
 
 using namespace godot;
 
+extern "C" const char zenith_source_mark[]; // source_mark.gen.cpp, written by SConstruct
+
 static void initialize_belt_sim(ModuleInitializationLevel p_level) {
+	// (Pointed at so that no linker drops it: tools/release/native_check.py reads it in the built file.)
+	const char *volatile kept = zenith_source_mark;
+	(void)kept;
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
 	GDREGISTER_CLASS(AcidGooNative);
 	GDREGISTER_CLASS(AltIconsNative);
 	GDREGISTER_CLASS(AnimNative);
+	GDREGISTER_CLASS(CollectorPartsNative);
+	GDREGISTER_CLASS(CollectorArmsNative);
 	GDREGISTER_CLASS(BeltSimNative);
 	GDREGISTER_CLASS(BlueprintPreviewNative);
 	GDREGISTER_CLASS(BeltDrawNative);
 	GDREGISTER_CLASS(BeltItemsNative);
 	GDREGISTER_CLASS(BeltLinesNative);
 	GDREGISTER_CLASS(BeltLaneRouterNative);
+	GDREGISTER_CLASS(BeltAsksNative);
+	GDREGISTER_CLASS(BeltPlaybackLive);
 	GDREGISTER_CLASS(BeltLinesDrawNative);
 	GDREGISTER_CLASS(BeltLatticeNative);
 	GDREGISTER_CLASS(BeltMvNative);
@@ -96,6 +114,7 @@ static void initialize_belt_sim(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(BiterRagdollNative);
 	GDREGISTER_CLASS(ModFilesNative);
 	GDREGISTER_CLASS(MoversNative);
+	GDREGISTER_CLASS(OverboardNative);
 	GDREGISTER_CLASS(UdpSocketNative);
 	GDREGISTER_CLASS(DecorNative);
 	GDREGISTER_CLASS(DistantHorizonNative);
@@ -104,6 +123,8 @@ static void initialize_belt_sim(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(EnvironmentNative);
 	GDREGISTER_CLASS(LightCullNative);
 	GDREGISTER_CLASS(PlumeSortNative);
+	GDREGISTER_CLASS(ScriptDrawNative);
+	GDREGISTER_CLASS(BuildingJoinsNative);
 	GDREGISTER_CLASS(PollutionNative);
 	GDREGISTER_CLASS(RobotSweepNative);
 	GDREGISTER_CLASS(SfxNative);
@@ -129,6 +150,8 @@ static void initialize_belt_sim(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(MapLayersNative);
 	GDREGISTER_CLASS(RailPlannerNative);
 	GDREGISTER_CLASS(SpriteFxNative);
+	GDREGISTER_CLASS(TreeSmokeNative);
+	GDREGISTER_CLASS(StandingFxNative);
 	GDREGISTER_CLASS(ModelAssetsNative);
 	GDREGISTER_CLASS(TerrainFieldNative);
 	GDREGISTER_CLASS(TerrainMesherNative);
@@ -147,6 +170,9 @@ static void initialize_belt_sim(ModuleInitializationLevel p_level) {
 	GDREGISTER_CLASS(FactorioUiNative);
 	GDREGISTER_CLASS(DebugProbesNative);
 	GDREGISTER_CLASS(MenuCoreNative);
+#ifdef _WIN32
+	GDREGISTER_CLASS(ProgramsNative);
+#endif
 	GDREGISTER_CLASS(WorldAssetsNative);
 	GDREGISTER_CLASS(CinematicCameraNative);
 }

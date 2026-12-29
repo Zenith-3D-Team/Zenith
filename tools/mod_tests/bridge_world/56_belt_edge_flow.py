@@ -14,7 +14,7 @@
 EF_X, EF_Y = 5200.5, 5200.5
 EF_STEP = 8 / 256
 EF_HELLO = {"t": "hello", "v": 1, "sid": "edge", "w": 1, "z": 0, "bl": 1, "bs": 1}
-EF_COUNTS = ("ef_samples", "ef_runs", "ef_open", "ef_flows", "ef_handbacks", "ef_shed", "ef_bytes", "ef_lanes", "ef_capped")
+EF_COUNTS = ("ef_samples", "ef_runs", "ef_open", "ef_flows", "ef_handbacks", "ef_shed", "ef_bytes", "ef_lanes", "ef_capped", "ef_all", "ef_emptied", "idh_kept", "idh_wrong", "identity")
 
 
 def ef_opt(param):
@@ -104,6 +104,22 @@ class EdgeBelt:
                 self.cur = None
 
 
+class EdgeDrain(EdgeBelt):
+    """At each (tick, _) of `go` one item is put at the back if the lane is empty; all run on at the belt's speed and off the end."""
+
+    def step(self, now):
+        t = ef_lane_lua(self.a, 1)
+        items = sorted((float(t[i][2]), int(t[i][1])) for i in range(1, len(t) + 1))
+        if any(t0 == now for t0, _ in self.go) and not items:
+            self.put(self.REFILL)
+        elif now >= self.go[0][0]:
+            for p, u in items:
+                if p - EF_STEP < 0:
+                    F.take_from_belt(self.a, 1, u)
+                else:
+                    F.move_on_belt(self.a, 1, u, p - EF_STEP)
+
+
 class EdgeLoader(EdgeBelt):
     """(edge_flow_dead) The same bursts at a belt's end that is a loader with no belt after it (a loader into a chest):
     its lane items leave into nothing the bridge loads, as a sink loader's do (belt truth station E's fast row). The
@@ -121,7 +137,7 @@ class EdgeLoader(EdgeBelt):
         self.cur = None
 
 
-def ef_scene(on, extra=None, n=700, pin=None, cap=None, go=None, two=False, opn=1, loader=False, dead=None, lean=False, flush_even=None, hb=False):
+def ef_scene(on, extra=None, n=700, pin=None, cap=None, go=None, two=False, opn=1, loader=False, dead=None, lean=False, flush_even=None, hb=False, level=None, keep=None, vr=None, apart=4, elist=True, idh="on", ids=True, empty=True, cls=None):
     """Fresh world, edge_flow on or off, a client with hello EF_HELLO + extra. Returns sl reads, ew walls, ef records
     [(sent tick, [4 numbers])], counts (deltas), the belts."""
     global ef_lane_lua
@@ -135,21 +151,30 @@ def ef_scene(on, extra=None, n=700, pin=None, cap=None, go=None, two=False, opn=
     ef_opt("edge_flow_lean " + ("on" if lean else "off"))
     ef_opt("edge_watch_lean " + ("on" if lean else "off"))
     ef_opt("edge_heartbeat " + ("on" if hb else "off"))
+    ef_opt("id_handles " + ("off" if idh == "off" else "on"))
+    ef_opt("id_handles_check " + ("on" if idh == "check" else "off"))
+    ef_opt("edge_flow_list " + ("on" if elist else "off"))
+    ef_opt("edge_keep_ids " + ("on" if ids else "off"))
+    ef_opt("edge_empty_free " + ("on" if empty else "off"))
     if dead is not None:
         ef_opt("edge_flow_dead " + ("on" if dead else "off"))
     if flush_even is not None:
         ef_opt("edge_flow_flush_even " + ("on" if flush_even else "off"))
     EdgeBelt.uid = 56000
-    belts = [(EdgeLoader if loader else EdgeBelt)(EF_X, EF_Y, 300)]
+    belts = [(cls or (EdgeLoader if loader else EdgeBelt))(EF_X, EF_Y, 300)]
     if two:
-        belts.append(EdgeBelt(EF_X, EF_Y + 4, 300))
+        belts.append(EdgeBelt(EF_X, EF_Y + apart, 300))
     belts[0].go = list(go if go is not None else EF_GO)
     if two:
         belts[1].go = [(t + 1, k) for t, k in belts[0].go]
     h = {**EF_HELLO, **(extra or {})}
     send({**h, "w": 0})
-    send({"t": "focus", "x": fixed(EF_X), "y": fixed(EF_Y), "r": 48})
+    send({"t": "focus", "x": fixed(EF_X), "y": fixed(EF_Y), "r": 48, **({"vr": vr} if vr else {})})
     send({"t": "bfar", "r": 0, "n": 48, "m": 0})
+    if level is not None:
+        send({"t": "rate", "l": level})
+    if keep is not None:
+        ef_opt("edge_keep %d" % keep)
     mp_was = F.multiplayer
     if pin is not None:
         F.multiplayer = True
@@ -159,6 +184,7 @@ def ef_scene(on, extra=None, n=700, pin=None, cap=None, go=None, two=False, opn=
     bsm = g.package.loaded["scripts.belt_sim"]
     c0 = {k: int(bsm.counts[k] or 0) for k in EF_COUNTS}
     t_start = int(g.game.tick)
+    lists0 = int(F.detailed_reads or 0)
     reads, walls, recs = [], [], []
     for step in range(n):
         now = int(g.game.tick) + 1
@@ -201,7 +227,8 @@ def ef_scene(on, extra=None, n=700, pin=None, cap=None, go=None, two=False, opn=
         F.multiplayer = mp_was
     # (ticks of the scene are relative to t_start: the records' ticks made relative too)
     recs = [(t - t_start, [r[0], r[1] - t_start if r[1] > 0 else r[1], r[2], r[3]]) for t, r in recs]
-    return {"reads": reads, "walls": walls, "recs": recs, "counts": counts, "belts": belts, "t_start": t_start}
+    return {"reads": reads, "walls": walls, "recs": recs, "counts": counts, "belts": belts, "t_start": t_start,
+            "lists": int(F.detailed_reads or 0) - lists0}
 
 
 # Bursts (scene tick, ticks): 2-4 ticks inside one 6-tick update, at every phase of it; a 10-tick one; a 90-tick flow.
@@ -257,13 +284,66 @@ closed1 = [(r[1], r[2], r[3]) for _, r in mine1 if r[2] >= 0]
 check(closed1 == want, f"edge flow, open 1: the same closed runs ({closed1})")
 check(ef_now["reads"] == ef_off["reads"] and ef_now["walls"] == ef_off["walls"], "edge flow, open 1: reads and walls unchanged")
 
-# 3. The pressure at 6: no runs sent, handed back once.
-ef_hot = ef_scene(True, {"ef": 1}, pin=6)
+# 3. The pressure at 6, edge_keep 0 (as before it): no runs sent, handed back once.
+ef_hot = ef_scene(True, {"ef": 1}, pin=6, keep=0)
 runs_hot = [r for _, r in ef_hot["recs"] if r[2] >= 0 or r[2] == -1]
 check(runs_hot == [] and ef_hot["counts"]["ef_samples"] == 0,
       f"edge flow: governor pressure 6: no lane sampled, no run sent ({runs_hot[:3]}, {ef_hot['counts']})")
 ef_warm = ef_scene(True, {"ef": 1}, pin=5)
 check(len([r for _, r in ef_warm["recs"] if r[2] >= 0]) == len(want), "edge flow: pressure 5: every run sent")
+
+# 3b. (edge_keep) Rate levels 2 and 3 (call_pace) stopped the runs too. The client then went by its reads, took a full line
+# that creeps for one that runs, and a hole opened in the middle of the view. With edge_keep (on: 128 lanes) every run is
+# sent at every level and at that pressure; 0 = as before.
+for lv in (2, 3):
+    ef_cut = ef_scene(True, {"ef": 1}, level=lv, keep=0)
+    check(ef_cut["recs"] == [] and ef_cut["counts"]["ef_samples"] == 0, f"edge flow, edge_keep 0: rate level {lv}: no run sent ({ef_cut['counts']})")
+check(int(ef_opts.OPTIONS["edge_keep"]) == 128, "edge_keep: 128 lanes by default")
+for what, kept in (("rate level 2", ef_scene(True, {"ef": 1}, level=2)), ("rate level 3", ef_scene(True, {"ef": 1}, level=3)),
+                   ("governor pressure 6", ef_scene(True, {"ef": 1}, pin=6))):
+    kept_closed = [(r[1], r[2], r[3]) for _, r in kept["recs"] if r[0] == kept["belts"][0].key() and r[2] >= 0]
+    check(kept_closed == want, f"edge_keep: {what}: the same closed runs as at level 0 ({kept_closed})")
+# (edge_keep_ids) The runs go by the front's place: a hand's take or a side-load at the end counts as the belt moving. So a kept
+# lane's end items are still checked at levels 2 and 3 and its wall names the front item; off, and at level 0, neither is done
+# while the lane's runs are sent.
+def ef_ids(level, ids):
+    r = ef_scene(True, {"ef": 1}, level=level, ids=ids, lean=True)
+    return [w[1] for w in r["walls"] if w[1][0] == r["belts"][0].key()], [(x[1], x[2], x[3]) for _, x in r["recs"] if x[2] >= 0]
+for lv in (2, 3):
+    ids_on, ids_off = ef_ids(lv, True), ef_ids(lv, False)
+    check(len(ids_on[0]) > len(ids_off[0]) and all(w[2] > 0 for w in ids_on[0]),
+          f"edge_keep_ids: rate level {lv}: the kept lane's wall names its front item ({len(ids_on[0])} walls, off {len(ids_off[0])})")
+    check(ids_on[1] == ids_off[1] and len(ids_on[1]) > 3, f"edge_keep_ids: rate level {lv}: the same runs as without it")
+check(ef_ids(0, True) == ef_ids(0, False), "edge_keep_ids: nothing changes at level 0")
+# (edge_empty_free) A lane that runs empty hasn't stopped: its run is handed back as free. As a closed run (before; and still at a
+# loader, which takes in bursts) it had the client hold the lane, and the next items belts away with it.
+class EdgeDrainLoader(EdgeDrain, EdgeLoader):
+    __init__ = EdgeLoader.__init__
+for what, cls, empty, freed in (("a belt", EdgeDrain, True, True), ("a belt, off", EdgeDrain, False, False), ("a loader", EdgeDrainLoader, True, False)):
+    r = ef_scene(True, {"ef": 1}, level=3, lean=True, n=400, go=[(101, 1), (200, 1), (260, 1)], cls=cls, empty=empty, dead=True)
+    last = {}
+    for _, x in r["recs"]:
+        if x[2] != -1:
+            last[x[1]] = x[2]
+    ends = [last[k] for k in sorted(last)]
+    check(len(ends) >= 3 and all((d == -2) == freed for d in ends) and (r["counts"]["ef_emptied"] > 0) == freed,
+          f"edge_empty_free: {what} that runs empty is {'handed back free' if freed else 'a closed run, as before'} ({ends}, {r['counts']['ef_emptied']})")
+ef_one = ef_scene(True, {"ef": 1}, level=3, two=True, keep=1)
+check(len({r[0] for _, r in ef_one["recs"] if r[2] >= 0}) == 1, "edge_keep 1: rate level 3: runs of one lane only")
+# (Which one: the lane along the view's own rows, though the other, 14 tiles south of the character and past a view of 12, moved last.)
+ef_show = ef_scene(True, {"ef": 1}, level=3, two=True, keep=1, vr=12, apart=14)
+check({r[0] for _, r in ef_show["recs"] if r[2] >= 0} == {ef_show["belts"][0].key()},
+      f"edge_keep 1: the lane that shows is the one reported ({ {r[0] for _, r in ef_show['recs'] if r[2] >= 0} }, {ef_show['belts'][0].key()})")
+# (A lane the watch reaches seldom, as those off screen are from level 1 on, is kept while it leads out.)
+ef_seld = g.storage.f3d.bs
+ef_seld_key = ef_one["belts"][0].key()
+send({"t": "rate", "l": 1})
+for keep, there in (("default", True), ("0", False)):
+    ef_opt("edge_keep " + keep)
+    ef_seld.ef.lanes[ef_seld_key][3] = int(g.game.tick) - 61
+    g.package.loaded["scripts.belt_sim_edge"].tick(ef_seld)
+    check((ef_seld.ef.lanes[ef_seld_key] is not None) == there, f"edge_keep {keep}: a lane not checked for 61 ticks is {'kept' if there else 'forgotten, as before'}")
+ef_opt("edge_keep default")
 
 # 4. edge_flow_cap 1 with two lanes leading out: one sampled.
 ef_capped = ef_scene(True, {"ef": 1}, cap=1, two=True)
@@ -272,6 +352,30 @@ check(len(keys) == 1, f"edge flow: edge_flow_cap 1: runs of one lane only ({keys
 ef_both = ef_scene(True, {"ef": 1}, two=True)
 keys2 = {r[0] for _, r in ef_both["recs"] if r[2] >= 0}
 check(len(keys2) == 2, f"edge flow: no cap: both lanes' runs ({keys2})")
+
+# 4b. edge_flow_list: only the lanes with something to sample gone over between the whole passes. The same records at
+# the same ticks, with and without the cap and the lean rules, in far fewer whole passes.
+for ls_name, ls_kw in (("plain", {}), ("two lanes", {"two": True}), ("cap 1", {"two": True, "cap": 1}), ("lean", {"two": True, "lean": True})):
+    ls_off = ef_scene(True, {"ef": 1}, elist=False, **ls_kw)
+    ls_on = ef_scene(True, {"ef": 1}, **ls_kw)
+    check(len(ls_off["recs"]) > 10 and ls_on["recs"] == ls_off["recs"] and ls_on["reads"] == ls_off["reads"]
+          and ls_on["walls"] == ls_off["walls"],
+          f"edge_flow_list, {ls_name}: the same records, reads and walls ({len(ls_on['recs'])} vs {len(ls_off['recs'])} records)")
+    check(ls_on["counts"]["ef_samples"] == ls_off["counts"]["ef_samples"], f"edge_flow_list, {ls_name}: the same lanes sampled")
+    check(ls_off["counts"]["ef_all"] > 600 and ls_on["counts"]["ef_all"] < ls_off["counts"]["ef_all"] / 2,
+          f"edge_flow_list, {ls_name}: whole passes {ls_off['counts']['ef_all']} -> {ls_on['counts']['ef_all']}")
+
+# 4c. id_handles: a packed lane's ends asked of their own stacks: the bursts move it on a whole gap between two checks (the
+# same count and places, other items), so a missed one would leave out a wall. The same reads and walls, a fraction of the lists.
+ih = {v: ef_scene(True, {"ef": 1}, two=True, lean=True, idh=v) for v in ("off", "on", "check")}
+for v in ("on", "check"):
+    check(len(ih["off"]["walls"]) + len(ih["off"]["reads"]) > 10 and all(ih[v][k] == ih["off"][k] for k in ("reads", "walls", "recs")),
+          f"id_handles {v}: the same reads, walls and records ({len(ih[v]['walls'])} vs {len(ih['off']['walls'])} walls)")
+    check(ih[v]["counts"]["identity"] == ih["off"]["counts"]["identity"], f"id_handles {v}: as many checks by ids")
+check(ih["off"]["counts"]["idh_kept"] == 0 and ih["check"]["counts"]["idh_kept"] > 50 and ih["check"]["counts"]["idh_wrong"] == 0,
+      f"id_handles: no answer other than the list's ({ih['check']['counts']})")
+# (The scene reads lists too, to move its items: only the difference is the bridge's.)
+check(ih["off"]["lists"] - ih["on"]["lists"] >= ih["on"]["counts"]["idh_kept"] * 0.9 > 45, f"id_handles: lists read {ih['off']['lists']} -> {ih['on']['lists']}")
 
 # 5. A `z` client: the records delta-coded, the same runs.
 ef_z = ef_scene(True, {"ef": 1, "z": 1})
@@ -344,9 +448,11 @@ for step in range(760):
         ef_what = "running"
     elif step == 300:
         ef_what = "the pressure high (handed back)"
+        ef_all(lambda: ef_opt("edge_keep 0"))
         ef_pin = 7
     elif step == 380:
         ef_what = "the pressure low again"
+        ef_all(lambda: ef_opt("edge_keep default"))
         ef_pin = 1
     elif step == 600:
         ef_what = "edge_flow off"
@@ -468,6 +574,7 @@ check(bool(ef_edge_mod.owns(g.storage.f3d.bs, ob1.key())) is True,
       "edge.owns: re-armed on new burst after idle")
 ob_mp_was = F.multiplayer
 F.multiplayer = True
+ef_opt("edge_keep 0")
 send({**EF_HELLO, "sid": "edge-shed", "w": 0}, port=CLIENT_PORT + 46)
 send({"t": "focus", "x": fixed(EF_X), "y": fixed(EF_Y + 20), "r": 48}, port=CLIENT_PORT + 46)
 send({"t": "bfar", "r": 0, "n": 48, "m": 0}, port=CLIENT_PORT + 46)
@@ -476,6 +583,7 @@ tick(1)
 F.take_sent()
 check(bool(ef_edge_mod.owns(g.storage.f3d.bs, ob1.key())) is False,
       "edge.owns: shed lane returns false")
+ef_opt("edge_keep default")
 send({"t": "bye"}, port=CLIENT_PORT + 46)
 tick(1)
 F.take_sent()

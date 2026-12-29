@@ -29,20 +29,20 @@ Versions use `state.release.hotfix` (`0` while pre-1.0, second digit for feature
 
 ### 2. Performance
 
-- Reducing forest leaf & long-distance GPU cost (`E15`) and eliminating main-thread/camera-pan spikes while running (`E14`).
+- Reducing forest leaf & long-distance GPU cost and eliminating main-thread/camera-pan spikes while running.
 - Cheaper far tree/chunk stand-ins while keeping Distant Horizon transitions seamless.
 - Sustaining 60 UPS on very big bases with minimal visual holdbacks.
 
 ### 3. Interface
 
-- Closing remaining UI parity gaps ([UI-DIFFERENCES.md](UI-DIFFERENCES.md)) and the QOL behaviours still missing ([QOL-GAPS.md](QOL-GAPS.md)), train/platform schedules, and chest hover contents.
+- Closing the last differences from Factorio's interface and the QOL behaviours still missing ([QOL-GAPS.md](QOL-GAPS.md)), train/platform schedules, and chest hover contents.
 - Tips & tricks imagery/workarounds and finishing camera polish across angled, F6, first-person, and map remote views.
 
 ### 4. Models and animation
 
 - Refining models that still trail their sprites ([ASSET-INVENTORY.md](ASSET-INVENTORY.md)) and collaborating with 3D modellers ([MODELLERS.md](MODELLERS.md)).
 - Restoring missing FUE5 animations/glows (e.g., roboport doors, refinery/reactor/beacon glow, pump/pumpjack motion).
-- 3D foliage (`C14`), wind in plants/trees, improved character run cycle, and cheaper indirect lighting/shadows.
+- 3D foliage, wind in plants/trees, improved character run cycle, and cheaper indirect lighting/shadows.
 
 ### 5. Space Age
 
@@ -52,7 +52,7 @@ Versions use `state.release.hotfix` (`0` while pre-1.0, second digit for feature
 ### 6. Mods and add-ons
 
 - Mod-declared model packs, animated modded buildings polish, and testing large overhaul mods.
-- Expanding add-on API hooks (`docs/ADDONS.md`, currently `1.91`) as community add-ons need them.
+- Expanding add-on API hooks ([ADDONS.md](ADDONS.md)) as community add-ons need them.
 
 ## Released
 
@@ -64,6 +64,26 @@ Real Factorio 2.1 (base + Space Age) playable in 3D: model coverage for base + S
 
 Client-side Factorio-accurate belt simulation, Vasillo's textured logistics & drill pack (`Zenith.zip`), Cinematic shaders, contact shading, 3D grass, 8K screenshots, creature hull models, LAN TCP relay (`server/relay.py`), and mod graphics (`gfx`).
 
-### 0.3 (dev-channel pre-release): Horizon, weather, FSR 2.2 & C++ speedup
+### 0.2.2: Model packs and lighting
+
+Model packs with their own window, FUE5's converted models, new lighting, and the fixes from two play-test lists.
+
+### 0.3.0: Horizon, weather, FSR 2.2 & C++ speedup
 
 Bundled **Immersive Weather**, **Distant Horizon** (`512`-chunk 2.5D terrain & factory silhouettes), **AMD FSR 2.2**, redone card-based Graphics settings, per-pack PBR shading (`108`-model Vasillo PBR support + FUE5/Wube3DP PBR), **Binary Wire `v1–5`** with `nack` ring & `rb` robot sim, **13-class C++ GDExtension**, cargo wagon Alt-mode, and Factorio 2.1 default key bindings.
+
+### 0.3.1: Playability
+
+Direct3D 12 on Windows with about half the memory of Vulkan, work on the frame rate of big bases, the logistics network as in Factorio 2.1, a rebuilt rocket launch, and animated assembling machines.
+
+### 0.3.2: Refinements
+
+Zenith's own engine build on Windows with a much shorter first start, AMD FSR 3.1 and 4.1 (and optional NVIDIA DLSS), Factorio's own interface sounds, trains as in Factorio 2.1, and three more looks (Cozy, Cell Shaded, Grim Industrial).
+
+### 0.3.3: Belt V2
+
+Zenith simulates belts whole lines at a time (Belt V2, with the older engine one click away), Godot 4.8 and the native library on every platform, Vasillo's armour, turret and assembling machine 1, the Tooltips add-on, and an instant map the next time you join a world.
+
+### 0.3.4: Nauvis scenery & your own saves
+
+Factorio's and Zenith's worlds in one list and played as they are, new Nauvis trees, cliffs and plants, space platforms in 3D, `168` item models redone, Factorio's sounds, controls and machine states in many more places, gaps on belts that close much sooner, and the looks Cozy, Grim Industrial and Cell Shaded as optional add-ons.

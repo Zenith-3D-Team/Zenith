@@ -1,7 +1,7 @@
 """The mock's side of shots.lua and combat.lua's `shot`: what the character's guns and capsules
 fire, flown as the game does (Factorio 2.1.23's speeds and cooldowns, from its prototypes), and
-reported as the mod does: `pj` every other tick while anything flies, `gf` (fires and clouds)
-four times a second, `shot` for each round of a gun that isn't a stream.
+reported as the mod does: `pj` every other tick while anything flies, `gf` (fires, clouds and scorch
+marks) four times a second, `shot` for each round of a gun that isn't a stream.
 
 `--guns shotgun,rocket-launcher,flamethrower` puts those guns (and their ammo) in the character's
 gun slots instead of the pistol, for trying each weapon against the mock.
@@ -31,8 +31,14 @@ STREAM_TICKS = 20  # how long a stream outlasts the last tick the gun fed it (it
 FIRE_INTERVAL = 10
 BEAM_TICKS = 30
 FIRE_TICKS = 600
+FLARE_TICKS = 600
 CLOUD_TICKS = 1200
 GROUND_INTERVAL = 15
+
+# projectile -> the scorch mark it leaves, for MARK_TICKS (client/data/weapon_fx.json `hit` and `sc`)
+MARKS = {"grenade": "small-scorchmark-tintable", "cluster-grenade": "small-scorchmark-tintable", "rocket": "small-scorchmark-tintable"}
+MARK_TICKS = 36000
+MARKS_WHOLE = 600
 
 # capsule -> (projectile, explosion where it lands or None, cloud it leaves or None)
 CAPSULES = {
@@ -53,7 +59,7 @@ def fixed(v):
 def state(srv):
     st = getattr(srv, "_shots", None)
     if st is None:
-        st = srv._shots = {"next_id": 1, "flying": [], "beams": [], "booms": [], "ended": [], "ground": [], "sent": False, "grounded": False}
+        st = srv._shots = {"next_id": 1, "flying": [], "beams": [], "booms": [], "ended": [], "ground": [], "marks": [], "marks_new": [], "marks_whole": -MARKS_WHOLE, "sent": False, "grounded": False}
     return st
 
 
@@ -125,6 +131,12 @@ def thrown(srv, item, x, y):
     _fly(state(srv), projectile, p["x"], p["y"], x, y, GRENADE_SPEED, GRENADE_ACCELERATION, then={"boom": boom, "cloud": cloud})
 
 
+def flare(srv, x, y):
+    """The artillery remote's mark, for as long as a mock shell would take."""
+    st = state(srv)
+    st["ground"].append({"id": _id(st), "name": "artillery-flare", "x": x, "y": y, "until": srv.tick + FLARE_TICKS, "ttl": False})
+
+
 def tick(srv):
     st = state(srv)
     p = srv.player
@@ -137,6 +149,8 @@ def tick(srv):
         if f["left"] <= 1e-6:
             st["flying"].remove(f)
             st["ended"] += [f["id"], fixed(f["x"]), fixed(f["y"])]
+            if f["name"] in MARKS:
+                st["marks_new"].append({"name": MARKS[f["name"]], "x": f["x"], "y": f["y"], "until": srv.tick + MARK_TICKS})
             then = f["then"]
             if then.get("boom"):
                 st["booms"].append((then["boom"], f["x"], f["y"]))
@@ -171,6 +185,22 @@ def tick(srv):
         l = []
         for g in st["ground"]:
             l += [g["id"], g["name"], fixed(g["x"]), fixed(g["y"]), g["until"] - srv.tick if g["ttl"] else -1]
-        if l or st["grounded"]:
-            srv.send_now({"t": "gf", "l": l})
-        st["grounded"] = bool(l)
+        msg = {"t": "gf", "l": l}
+        flares = [v for g in st["ground"] if g["name"] == "artillery-flare" for v in (g["id"], fixed(g["x"]), fixed(g["y"]))]
+        if flares or st.get("flared"):
+            msg["si"], msg["fl"] = srv.surface_index(), flares
+        st["marks"] = [m for m in st["marks"] if m["until"] > srv.tick]
+        whole = bool(st["marks"] or st["marks_new"]) and srv.tick - st["marks_whole"] >= MARKS_WHOLE
+        told = st["marks"] + st["marks_new"] if whole else st["marks_new"]
+        if told:
+            names = sorted({m["name"] for m in told})
+            msg["m"] = [v for m in told for v in (fixed(m["x"]), fixed(m["y"]), names.index(m["name"]) + 1)]
+            msg["mn"] = names
+            if whole:
+                msg["ma"] = [fixed(p["x"]), fixed(p["y"]), fixed(48)]
+                st["marks_whole"] = srv.tick
+        st["marks"] += st["marks_new"]
+        st["marks_new"] = []
+        if l or told or st["grounded"]:
+            srv.send_now(msg)
+        st["grounded"], st["flared"] = bool(l), bool(flares)

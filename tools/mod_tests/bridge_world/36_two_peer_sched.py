@@ -149,7 +149,7 @@ def ts_same(text):
     heads = tuple("/string:f3d_extra/%d/" % p for p in ts_late)
     # (f3d_parked: the character a client left, kept for its return: the same puppet again.)
     return "\n".join(line for line in text.split("\n")
-                     if not (heads and (line.startswith("/string:f3d_parked/")
+                     if not (heads and (line.startswith(("/string:f3d_parked/", "/string:f3d_parked_rest/"))
                                         or (line.startswith(heads) and "/string:bs/" not in line))))
 
 

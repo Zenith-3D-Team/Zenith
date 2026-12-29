@@ -1,19 +1,27 @@
 extends RefCounted
-## Disk cache for Factoriopedia's static prototype index and pages (`user://pedia-cache/<gf>.bin`),
-## keyed by the mod graphics fingerprint so repeated sessions skip `pedia_index` and static `pedia`
+## Disk cache for Factoriopedia's static prototype index and pages (`user://pedia-cache/<key>.bin`),
+## keyed by the mod graphics fingerprint and the bridge (key_of) so repeated sessions skip `pedia_index` and static `pedia`
 ## bridge round-trips. Force-dependent pages (`recipe`, `technology`) are never saved to disk.
 
 const Switches := preload("res://scripts/switches.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 const CACHE_DIR := "user://pedia-cache"
-const VERSION := 4  # 3: entity pages' energy-source pollution (`poll`); 4: turrets' `tur`, projectile damage
+const VERSION := 7  # 3: entity pages' energy-source pollution (`poll`); 4: turrets' `tur`, projectile damage; 5: chances, a planet's usual values and what it holds; 6: surface conditions (`sc`); 7: space-connection pages
 const KEEP := 12
 const SAVE_DELAY_MSEC := 3000
 ## Matches mod/factorio-3d-bridge/scripts/pedia.lua FORCE_PAGES: depends on force research state.
 const FORCE_KINDS := {"recipe": true, "technology": true}
 
 static var enabled := Switches.on("--pedia-cache")
+
+
+## The key of the pages a bridge gives, from its welcome: the game's graphics list (its mods), the bridge's version and
+## that of its pages (`pv`, pedia.lua VERSION; none from bridges before it). Without the last two an old bridge's pages
+## would be read from the disk for the new one's. "" without a graphics list: nothing is kept.
+static func key_of(welcome: Dictionary) -> String:
+	var gf := str(welcome.get("gf", ""))
+	return "%s-%s-%d" % [gf, welcome.get("mod", ""), int(welcome.get("pv", 0))] if gf != "" else ""
 
 
 ## Whether a Factoriopedia entry kind is pure prototype data safe to persist across sessions.

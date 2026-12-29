@@ -211,6 +211,26 @@ func _through_cache() -> void:
 	p.queue_free()
 
 
+## A welcome that configures the same save on another surface (a reconnect there): none of the
+## first surface's pollution goes with it, and it's there again on return.
+func _configure_surface() -> void:
+	var p := Pollution.new()
+	p._cache_enabled = true
+	root.add_child(p)
+	var dir := "user://pollution-configure-test"
+	p.configure("cfgtest", 1, dir)
+	p.handle_sparse({"md": 60, "l": [3, 4, 900.0]})
+	p.configure("cfgtest", 2, dir)
+	var bled: bool = p.has_cached_chunk(Vector2i(3, 4))
+	p.configure("cfgtest", 1, dir)
+	_check(not bled and p.has_cached_chunk(Vector2i(3, 4)), "pollution.gd: configure() of the same save on another surface keeps each surface's own (bled %s)" % bled)
+	p.queue_free()
+	DirAccess.remove_absolute(dir.path_join("cfgtest/s1.zpol"))
+	DirAccess.remove_absolute(dir.path_join("cfgtest/s2.zpol"))
+	DirAccess.remove_absolute(dir.path_join("cfgtest"))
+	DirAccess.remove_absolute(dir)
+
+
 func _initialize() -> void:
 	if not NativeLibrary.ensure() or not ClassDB.class_exists(&"PollutionNative"):
 		_check(false, "PollutionNative in the native library")
@@ -223,5 +243,6 @@ func _initialize() -> void:
 	_case("all zero", 5, 0, 500, 10, true)
 	_through_pollution()
 	_through_cache()
+	_configure_surface()
 	print("pollution_native_test: %s (%d failures)" % ["PASS" if _fails == 0 else "FAIL", _fails])
 	quit(1 if _fails > 0 else 0)

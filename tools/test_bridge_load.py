@@ -5,10 +5,13 @@ run of 2 players against tools/mock_server.py with every message both ways check
 import contextlib
 import io
 import json
+import os
 import pathlib
 import random
+import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 TOOLS = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -23,6 +26,30 @@ def check(name, ok, detail=""):
     print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""), flush=True)
     if not ok:
         failures.append(name)
+
+
+# The real runs against the mock take their time in real seconds, mostly waiting: they run side by side, each in a process of
+# its own with the mock in another, started here and read where they are checked. One for every two cores at most: four at
+# once on GitHub's two cores left the mock too little to keep its 60 ticks a second, which the smoke run checks.
+RUN = "import json, random, sys, bridge_load as bl; random.seed(0); bl.run(bl.parse_args(sys.argv[1:]))"
+
+
+RUNNERS = ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 1) // 2))
+
+
+class MockRun:
+    def __init__(self, *argv):
+        self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.out = pathlib.Path(self.dir.name)
+        cmd = [sys.executable, "-c", RUN, "--mock", *argv, "--warmup", "0", "--join-gap", "0.5", "--check", "--out", self.dir.name]
+        self.run = RUNNERS.submit(subprocess.run, cmd, cwd=TOOLS / "bench", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  errors="replace", timeout=300)
+
+    def summary(self):
+        done = self.run.result()
+        if done.returncode != 0:
+            raise SystemExit(f"bridge_load.py {' '.join(done.args[3:])} ended with {done.returncode}:\n{done.stdout[-3000:]}")
+        return json.loads((self.out / "summary.json").read_text(encoding="utf-8"))
 
 
 def refused_profile(raw):
@@ -49,6 +76,12 @@ def _try(fn):
         return str(e)
     return ""
 
+
+RELAY_RUNS = (("mux", ["--mock-arg=--mux"], [], True), ("--no-mux", ["--mock-arg=--mux"], ["--relay-arg=--no-mux"], False))
+smoke = MockRun("--players", "1,2", "--step-seconds", "5")
+smoke_ups = MockRun("--players", "1", "--step-seconds", "13", "--report-ups")
+relay_smoke = {label: MockRun("--relay", *mock_args, *relay_args, "--players", "1,2", "--step-seconds", "5")
+               for label, mock_args, relay_args, _muxed in RELAY_RUNS}
 
 # --- profiles ------------------------------------------------------------------------------------
 for name in ("average", "idle", "heavy"):
@@ -334,11 +367,8 @@ check("the last gv array seen in a wb is kept and reported", gvr.report(3.0)["gv
 gvr.close()
 
 # --- the smoke run against the mock ----------------------------------------------------------------
-with tempfile.TemporaryDirectory() as tmp:
-    random.seed(0)
-    with contextlib.redirect_stdout(io.StringIO()) as out:
-        s = bl.run(bl.parse_args(["--mock", "--players", "1,2", "--step-seconds", "5", "--warmup", "0", "--join-gap", "0.5",
-                                  "--check", "--out", tmp]))
+s = smoke.summary()
+with smoke.dir as tmp:
     files = sorted(p.name for p in pathlib.Path(tmp).iterdir())
     check("smoke: summary.json and summary.md written", "summary.json" in files and "summary.md" in files, files)
     st = s["steps"]
@@ -356,11 +386,8 @@ with tempfile.TemporaryDirectory() as tmp:
     md = pathlib.Path(tmp, "summary.md").read_text(encoding="utf-8")
     check("smoke: the markdown table has a row a step", md.count("\n| 1 | 1 |") == 1 and md.count("\n| 2 | 2 |") == 1, md[:800])
 
-with tempfile.TemporaryDirectory() as tmp:
-    random.seed(0)
-    with contextlib.redirect_stdout(io.StringIO()):
-        s2 = bl.run(bl.parse_args(["--mock", "--players", "1", "--step-seconds", "13", "--warmup", "0", "--join-gap", "0.5",
-                                   "--check", "--report-ups", "--out", tmp]))
+s2 = smoke_ups.summary()
+with smoke_ups.dir as tmp:
     st2 = s2["steps"][0]
     check("smoke --report-ups: completes, the mock ignores `ups` (no errors, no problems), reports were sent",
           st2["joined"] == 1 and st2["errors"] == 0 and not st2["problems"] and st2["per_player"][0]["sent"].get("ups", 0) >= 5
@@ -377,13 +404,9 @@ check("--relay: the plan names the relay and its arguments", a_dry.relay and a_d
 check("no --relay: not a relay run", not bl.parse_args(["--mock"]).relay)
 base_kinds = {t for p in s["steps"][1]["per_player"] for t, n in p["types_in"].items() if n >= 5}
 MUX_LINE = "the bridge sends through the mux socket"
-for label, mock_args, relay_args, muxed in (("mux", ["--mock-arg=--mux"], [], True),
-                                            ("--no-mux", ["--mock-arg=--mux"], ["--relay-arg=--no-mux"], False)):
-    with tempfile.TemporaryDirectory() as tmp:
-        random.seed(0)
-        with contextlib.redirect_stdout(io.StringIO()):
-            sr = bl.run(bl.parse_args(["--mock", "--relay", *mock_args, *relay_args, "--players", "1,2", "--step-seconds", "5",
-                                       "--warmup", "0", "--join-gap", "0.5", "--check", "--out", tmp]))
+for label, _mock_args, relay_args, muxed in RELAY_RUNS:
+    sr = relay_smoke[label].summary()
+    with relay_smoke[label].dir as tmp:
         relay_log = pathlib.Path(tmp, "relay.out").read_text(encoding="utf-8", errors="replace")
         str_ = sr["steps"]
         check(f"relay ({label}): completes, 1 then 2 players joined, none refused or starved, no protocol problems, nothing lost",
@@ -402,6 +425,41 @@ for label, mock_args, relay_args, muxed in (("mux", ["--mock-arg=--mux"], [], Tr
         check(f"relay ({label}): the relay {'reads' if muxed else 'does not read'} the bridge's datagrams from its mux socket",
               (MUX_LINE in relay_log) == muxed, relay_log[-400:])
         check(f"relay ({label}): no relay error in its log", "Traceback" not in relay_log, relay_log[-400:])
+
+# --- --rejoin: chunk cache (rs, rv, n), sub.h emission, and rejoin step ---------------------------------
+a_rj = bl.parse_args(["--mock", "--rejoin", "--dry-run"])
+check("--rejoin parses and appears in plan", a_rj.rejoin and "rejoin:" in bl.plan_text(a_rj, bl.MockServer(".", [])))
+check("no --rejoin: default off", not bl.parse_args(["--mock"]).rejoin)
+
+rj_rec = UpsRec(send_have=True)
+rj_rec.started = 0.0
+rj_rec.on_welcome({"t": "welcome", "u": 1, "x": 0, "y": 0, "si": 2}, 0.0)
+rj_rec.pos = (0.0, 0.0)
+rj_rec.on_chunk({"t": "chunk", "cx": 0, "cy": 0, "rs": 2, "rv": 42, "n": 7, "tiles": [0, 1024]}, 0.1)
+rj_rec.on_kept({"t": "kept", "rs": 2, "l": [1, 0, 55, 3]}, 0.2)
+rj_rec.on_chunk({"t": "chunk", "cx": 0, "cy": 0, "rs": 2, "same": 42}, 0.3)
+check("--rejoin: tracks full/same counts and remembers chunk & kept revisions",
+      rj_rec.stats.chunks_full == 1 and rj_rec.stats.chunks_same == 1
+      and rj_rec.chunk_cache == {(2, 0, 0): (42, 7), (2, 1, 0): (55, 3)},
+      (rj_rec.stats.chunks_full, rj_rec.stats.chunks_same, rj_rec.chunk_cache))
+rj_rec.subs, rj_rec.sub_center = set(), None
+rj_rec._subscribe(1.0)
+sub_h = [m for m in rj_rec.out if m["t"] == "sub"][-1].get("h")
+check("--rejoin: _subscribe sends sub.h with [si, cx, cy, rv, n] for cached chunks",
+      sub_h == [[2, 0, 0, 42, 7], [2, 1, 0, 55, 3]] and not rj_rec.stats.problems,
+      (sub_h, rj_rec.stats.problems))
+rj_rec.close()
+
+with tempfile.TemporaryDirectory() as tmp:
+    random.seed(0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        srj = bl.run(bl.parse_args(["--mock", "--rejoin", "--players", "1,2", "--step-seconds", "3",
+                                    "--warmup", "0", "--join-gap", "0.5", "--check", "--out", tmp]))
+    rj = srj.get("rejoin")
+    md_rj = pathlib.Path(tmp, "summary.md").read_text(encoding="utf-8")
+    check("smoke --rejoin: completes, rejoins player 1 with cached chunks, writes rejoin markdown",
+          isinstance(rj, dict) and rj["player"] == 1 and rj["welcomed"] is True and rj["cached_chunks"] > 0
+          and not rj["problems"] and "## Rejoin (player 1)" in md_rj, (rj, md_rj[-300:]))
 
 if failures:
     print(f"\n{len(failures)} check(s) failed: {', '.join(failures)}")

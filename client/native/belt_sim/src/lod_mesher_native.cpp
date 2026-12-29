@@ -1,7 +1,10 @@
 // LodMesherNative: see lod_mesher_native.h. Read scripts/world/lod_mesher.gd beside this.
 #include "lod_mesher_native.h"
 
+#include "far_shore.h"
+
 #include <godot_cpp/core/class_db.hpp>
+#include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/transform3d.hpp>
@@ -148,6 +151,10 @@ struct Mesher {
 	int64_t ent_glow_n = 0;
 	const uint8_t *seat = nullptr;
 	int64_t seat_n = 0;
+	// (apart) Three floats an id: width and depth in tiles, and the area the cells' density counts it with.
+	const float *ent_foot = nullptr;
+	int64_t ent_foot_n = 0;
+	bool apart = false;
 	Layer S, W;
 
 	Color tile_color(int tid) const { return (tid >= 0 && tid < tile_colors_n) ? tile_colors[tid] : Color(0.35f, 0.35f, 0.3f); }
@@ -162,6 +169,10 @@ struct Mesher {
 	void box_layer(const std::vector<uint8_t> &cats, const std::vector<float> &heights, const std::vector<int32_t> &qkeys, bool is_forest);
 	void box_walls(const std::vector<uint8_t> &cats, const std::vector<float> &heights, const std::vector<int32_t> &qkeys, bool is_forest, bool is_ns);
 	void trees(const std::vector<uint8_t> &cats);
+	double fill_of(int idx) const { return has_flags ? clampd(((double)(flags[idx] & 15) - 1.0) / 14.0, 0.05, 1.0) : 1.0; }
+	void set_apart(const std::vector<uint8_t> &cats, std::vector<float> &heights);
+	void units(std::vector<uint8_t> &shape);
+	void strips(const std::vector<uint8_t> &shape, const std::vector<uint8_t> &links);
 };
 
 void Mesher::terrain(const std::vector<int32_t> &flat_pid, const std::vector<uint8_t> &flat_kind, bool has_flat) {
@@ -232,7 +243,8 @@ void Mesher::terrain(const std::vector<int32_t> &flat_pid, const std::vector<uin
 			double x1 = (double)(x + w) * ct, z1 = (double)(y + h) * ct;
 			Color raw_col = tile_color(tid);
 			if (k == TILE_WATER) {
-				emit_top(W, x0, z0, x1, z1, WATER_Y, encode_color(raw_col, 0.2, 0.0), false, Vector2());
+				// (For water the palette's roughness is how much sky it shows; full metal says that this is so.)
+				emit_top(W, x0, z0, x1, z1, WATER_Y, encode_color(raw_col, rough_of(tid), 1.0), false, Vector2());
 			} else if (k == TILE_LAVA) {
 				emit_top(S, x0, z0, x1, z1, WATER_Y, encode_color(raw_col, 0.6, 0.0), true, Vector2(1.0f, (float)KIND_LAVA));
 			} else {
@@ -398,6 +410,9 @@ void Mesher::entities(const std::vector<int32_t> &flat_pid, bool has_flat) {
 		qkeys[i] = (int32_t)std::llround(qh * 100.0);
 	}
 	if (has_boxes) {
+		if (apart) {
+			set_apart(cats, heights);
+		}
 		box_layer(cats, heights, qkeys, false);
 	}
 	if (has_trees) {
@@ -409,6 +424,192 @@ void Mesher::entities(const std::vector<int32_t> &flat_pid, bool has_flat) {
 	}
 	if (has_poles) {
 		poles(cats);
+	}
+}
+
+// (--dh-buildings) Takes out of the slabs what reads as something else from far off: buildings of 2 x 2
+// tiles and up are drawn one by one (units), single lines of belts, pipes, rails and walls as narrow as
+// they are (strips). Their cells' heights go to 0, so the slabs beside them get their walls. Fields of
+// small things (a belt bus) and full cells stay slabs.
+void Mesher::set_apart(const std::vector<uint8_t> &cats, std::vector<float> &heights) {
+	const uint8_t UNIT = 1, STRIP = 2;
+	std::vector<uint8_t> shape(n * n, 0), links(n * n, 0);
+	bool any_unit = false, any_strip = false;
+	for (int i = 0; i < n * n; i++) {
+		int64_t f = (int64_t)protos[i] * 3;
+		if (cats[i] == CAT_BUILDING && heights[i] > 0.0f && f + 2 < ent_foot_n && ent_foot[f] >= 1.5f && ent_foot[f + 1] >= 1.5f) {
+			shape[i] = UNIT;
+			any_unit = true;
+		}
+	}
+	auto same = [&](int x, int y, int cat) {
+		return x >= 0 && y >= 0 && x < n && y < n && cats[y * n + x] == cat && shape[y * n + x] != UNIT;
+	};
+	for (int y = 0; y < n; y++) {
+		for (int x = 0; x < n; x++) {
+			int i = y * n + x;
+			int cat = cats[i];
+			if ((cat != CAT_LOW && cat != CAT_BUILDING) || shape[i] == UNIT || heights[i] <= 0.0f || fill_of(i) > 0.75) {
+				continue;
+			}
+			bool w = same(x - 1, y, cat), e = same(x + 1, y, cat), u = same(x, y - 1, cat), d = same(x, y + 1, cat);
+			int count = (int)w + (int)e + (int)u + (int)d;
+			bool corner = count == 2 && (w || e) && (u || d);
+			if (count > 2 || (corner && same(x + (e ? 1 : -1), y + (d ? 1 : -1), cat))) {
+				continue; // part of a field
+			}
+			// A straight line that ends at the section's edge goes on in the next one: up to the edge.
+			if (count == 1) {
+				w = w || (e && x == 0);
+				e = e || (w && x == n - 1);
+				u = u || (d && y == 0);
+				d = d || (u && y == n - 1);
+			}
+			shape[i] = STRIP;
+			links[i] = (uint8_t)((w ? 1 : 0) | (e ? 2 : 0) | (u ? 4 : 0) | (d ? 8 : 0));
+			any_strip = true;
+		}
+	}
+	for (int i = 0; i < n * n; i++) {
+		if (shape[i]) {
+			heights[i] = 0.0f;
+		}
+	}
+	if (any_unit) {
+		units(shape);
+	}
+	if (any_strip) {
+		strips(shape, links);
+	}
+}
+
+// Each run of cells of one kind holds as many boxes as its density says are built there, spread evenly:
+// the count and the size are the real ones, the places near them.
+void Mesher::units(std::vector<uint8_t> &shape) {
+	for (int y = 0; y < n; y++) {
+		for (int x = 0; x < n; x++) {
+			int idx = y * n + x;
+			if (shape[idx] != 1) {
+				continue;
+			}
+			int pid = protos[idx];
+			int w = 1, h = 1;
+			while (x + w < n && shape[idx + w] == 1 && protos[idx + w] == pid) {
+				w++;
+			}
+			for (; y + h < n; h++) {
+				bool row_ok = true;
+				for (int dx = 0; dx < w && row_ok; dx++) {
+					int r = (y + h) * n + x + dx;
+					row_ok = shape[r] == 1 && protos[r] == pid;
+				}
+				if (!row_ok) {
+					break;
+				}
+			}
+			double filled = 0.0, dens = 0.0;
+			for (int dy = 0; dy < h; dy++) {
+				for (int dx = 0; dx < w; dx++) {
+					int r = (y + dy) * n + x + dx;
+					shape[r] = 3; // taken
+					filled += fill_of(r);
+					dens += has_flags ? (double)(flags[r] & 15) / 15.0 : 1.0;
+				}
+			}
+			double cells = (double)(w * h);
+			const float *foot = ent_foot + (int64_t)pid * 3;
+			double fw = foot[0], fd = foot[1];
+			double span_x = w * ct, span_z = h * ct;
+			double want = filled * ct * ct / std::max((double)foot[2], 1.0);
+			// The end cells of a run are seldom full (a lone roboport touches two a side), and what stands beside
+			// the buildings counts in the density too: no more than fit in the run less part of a cell.
+			auto fit = [this](int run, double size) {
+				double room = run > 1 ? (run - 0.6) * ct / size + 0.5 : ct / size + 0.35;
+				return std::max(1, (int)std::floor(room));
+			};
+			int max_x = fit(w, fw), max_z = fit(h, fd);
+			double thin = std::sqrt(clampd(want / ((double)max_x * (double)max_z), 0.0, 1.0));
+			int nx, nz;
+			if (max_x <= max_z) { // the tighter side first: its count has the least room to be wrong
+				nx = clampi_((int)std::llround(max_x * thin), 1, max_x);
+				nz = clampi_((int)std::llround(want / nx), 1, max_z);
+			} else {
+				nz = clampi_((int)std::llround(max_z * thin), 1, max_z);
+				nx = clampi_((int)std::llround(want / nz), 1, max_x);
+			}
+			double top_h = pid < ent_heights_n ? (double)ent_heights[pid] : 1.0;
+			top_h = top_h > 0.15 ? top_h : 0.15;
+			double pw = span_x / nx, pd = span_z / nz;
+			double hx = (fw < pw ? fw : pw) * 0.47, hz = (fd < pd ? fd : pd) * 0.47;
+			double inset = std::min(0.24 * std::min(hx, hz), 0.35 * top_h);
+			double rough = pid < ent_rough_n ? (double)ent_rough[pid] : 0.75;
+			double metal = pid < ent_metal_n ? (double)ent_metal[pid] : 0.0;
+			double glow = pid < ent_glow_n ? ((double)ent_glow[pid] / 3.0) * clampd(dens / cells, 0.2, 1.0) : 0.0;
+			const Vector2 uv((float)glow, (float)box_kind(pid));
+			Color raw_top = pid < ent_top_n ? ent_top[pid] : Color(0.55f, 0.55f, 0.55f);
+			Color raw_side = pid < ent_side_n ? ent_side[pid] : raw_top * 0.8f;
+			for (int j = 0; j < nz; j++) {
+				for (int i = 0; i < nx; i++) {
+					double cx = x * ct + (i + 0.5) * pw, cz = y * ct + (j + 0.5) * pd;
+					float shade = (float)(0.93 + 0.14 * hash12((float)((origin.x + cx) * 0.37), (float)((origin.y + cz) * 0.37)));
+					Color tcol = encode_color(raw_top * shade, rough, metal), scol = encode_color(raw_side * shade, rough, metal);
+					double x0 = cx - hx, x1 = cx + hx, z0 = cz - hz, z1 = cz + hz;
+					double a0 = x0 + inset, a1 = x1 - inset, b0 = z0 + inset, b1 = z1 - inset;
+					emit_top(S, a0, b0, a1, b1, top_h, tcol, true, uv);
+					emit_quad(S, vv(a1, top_h, b0), vv(a0, top_h, b0), vv(x0, 0.0, z0), vv(x1, 0.0, z0), scol, scol, uv);
+					emit_quad(S, vv(a0, top_h, b1), vv(a1, top_h, b1), vv(x1, 0.0, z1), vv(x0, 0.0, z1), scol, scol, uv);
+					emit_quad(S, vv(a0, top_h, b0), vv(a0, top_h, b1), vv(x0, 0.0, z1), vv(x0, 0.0, z0), scol, scol, uv);
+					emit_quad(S, vv(a1, top_h, b1), vv(a1, top_h, b0), vv(x1, 0.0, z0), vv(x1, 0.0, z1), scol, scol, uv);
+				}
+			}
+		}
+	}
+}
+
+void Mesher::strips(const std::vector<uint8_t> &shape, const std::vector<uint8_t> &links) {
+	for (int y = 0; y < n; y++) {
+		for (int x = 0; x < n; x++) {
+			int idx = y * n + x;
+			if (shape[idx] != 2) {
+				continue;
+			}
+			int pid = protos[idx];
+			int l = links[idx];
+			double fill = fill_of(idx);
+			double half = 0.5 * (l ? clampd(ct * fill, 0.6, ct) : clampd(ct * std::sqrt(fill), 0.6, ct));
+			double top_h = pid < ent_heights_n ? (double)ent_heights[pid] : 0.3;
+			top_h = top_h > 0.15 ? top_h : 0.15;
+			double rough = pid < ent_rough_n ? (double)ent_rough[pid] : 0.75;
+			double metal = pid < ent_metal_n ? (double)ent_metal[pid] : 0.0;
+			double glow = pid < ent_glow_n ? ((double)ent_glow[pid] / 3.0) * clampd((double)(has_flags ? flags[idx] & 15 : 15) / 15.0, 0.2, 1.0) : 0.0;
+			const Vector2 uv((float)glow, (float)box_kind(pid));
+			Color raw_top = pid < ent_top_n ? ent_top[pid] : Color(0.55f, 0.55f, 0.55f);
+			Color tcol = encode_color(raw_top, rough, metal);
+			Color scol = encode_color(pid < ent_side_n ? ent_side[pid] : raw_top * 0.8f, rough, metal);
+			double cx = (x + 0.5) * ct, cz = (y + 0.5) * ct;
+			auto bar = [&](double x0, double z0, double x1, double z1) {
+				emit_top(S, x0, z0, x1, z1, top_h, tcol, true, uv);
+				if (top_h < 0.4) {
+					return; // a belt's or a pipe's side is under a pixel at these distances
+				}
+				emit_quad(S, vv(x1, top_h, z0), vv(x0, top_h, z0), vv(x0, 0.0, z0), vv(x1, 0.0, z0), scol, scol, uv);
+				emit_quad(S, vv(x0, top_h, z1), vv(x1, top_h, z1), vv(x1, 0.0, z1), vv(x0, 0.0, z1), scol, scol, uv);
+				emit_quad(S, vv(x0, top_h, z0), vv(x0, top_h, z1), vv(x0, 0.0, z1), vv(x0, 0.0, z0), scol, scol, uv);
+				emit_quad(S, vv(x1, top_h, z1), vv(x1, top_h, z0), vv(x1, 0.0, z0), vv(x1, 0.0, z1), scol, scol, uv);
+			};
+			bool up = (l & 4) != 0, down = (l & 8) != 0;
+			if ((l & 3) || !(up || down)) {
+				bar((l & 1) ? x * ct : cx - half, cz - half, (l & 2) ? (x + 1) * ct : cx + half, cz + half);
+				if (up) {
+					bar(cx - half, y * ct, cx + half, cz - half);
+				}
+				if (down) {
+					bar(cx - half, cz + half, cx + half, (y + 1) * ct);
+				}
+			} else {
+				bar(cx - half, up ? y * ct : cz - half, cx + half, down ? (y + 1) * ct : cz + half);
+			}
+		}
 	}
 }
 
@@ -642,8 +843,8 @@ void Mesher::trees(const std::vector<uint8_t> &cats) {
 void LodMesherNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("build", "p"), &LodMesherNative::build);
 	ClassDB::bind_method(D_METHOD("merge", "groups"), &LodMesherNative::merge);
-	ClassDB::bind_method(D_METHOD("sample_grid", "n", "sec_chunks", "cell_tiles", "level", "ent_cat", "src", "side"),
-			&LodMesherNative::sample_grid);
+	ClassDB::bind_method(D_METHOD("sample_grid", "n", "sec_chunks", "cell_tiles", "level", "ent_cat", "src", "side", "tile_kind", "margin"),
+			&LodMesherNative::sample_grid, DEFVAL(PackedByteArray()), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("downsample", "tiles", "protos", "flags", "src_res", "target_res", "ent_prio", "ent_cat"),
 			&LodMesherNative::downsample);
 }
@@ -678,6 +879,7 @@ Dictionary LodMesherNative::build(const Dictionary &p) const {
 	PackedByteArray ent_cat = p["ent_cat"];
 	PackedByteArray ent_glow = p["ent_glow"];
 	PackedByteArray seat = p["seat"];
+	PackedFloat32Array ent_foot = p.get("ent_foot", PackedFloat32Array());
 	if (n <= 0 || tiles.size() != (int64_t)n * n) {
 		return out;
 	}
@@ -706,6 +908,9 @@ Dictionary LodMesherNative::build(const Dictionary &p) const {
 	m.ent_glow_n = ent_glow.size();
 	m.seat = seat.ptr();
 	m.seat_n = seat.size();
+	m.ent_foot = ent_foot.ptr();
+	m.ent_foot_n = ent_foot.size();
+	m.apart = (bool)p.get("apart", false) && tier == DETAIL_FULL;
 	bool have_protos = protos.size() == (int64_t)n * n && m.ent_cat_n > 0;
 	m.protos = protos.ptr();
 
@@ -779,6 +984,52 @@ Dictionary LodMesherNative::build(const Dictionary &p) const {
 	};
 	fill(m.S, sv, sc, &su, si);
 	fill(m.W, wv, wc, nullptr, wi);
+	auto layer_aabb = [](const Layer &L, AABB &out_aabb) -> bool {
+		if (L.v.empty()) {
+			return false;
+		}
+		float min_x = L.v[0].x, max_x = L.v[0].x;
+		float min_y = L.v[0].y, max_y = L.v[0].y;
+		float min_z = L.v[0].z, max_z = L.v[0].z;
+		for (size_t i = 1; i < L.v.size(); ++i) {
+			const V3 &pt = L.v[i];
+			if (pt.x < min_x) min_x = pt.x;
+			if (pt.y < min_y) min_y = pt.y;
+			if (pt.z < min_z) min_z = pt.z;
+			if (pt.x > max_x) max_x = pt.x;
+			if (pt.y > max_y) max_y = pt.y;
+			if (pt.z > max_z) max_z = pt.z;
+		}
+		// Match Godot ArrayMesh::add_surface_from_arrays() CMP_EPSILON (1e-5f) padding on zero-extent axes.
+		constexpr float kAxisEps = 1e-5f;
+		const float sx = std::max(max_x - min_x, kAxisEps);
+		const float sy = std::max(max_y - min_y, kAxisEps);
+		const float sz = std::max(max_z - min_z, kAxisEps);
+		out_aabb = AABB(Vector3(min_x, min_y, min_z), Vector3(sx, sy, sz));
+		return true;
+	};
+	AABB aabb;
+	AABB solid_aabb;
+	AABB water_aabb;
+	const bool has_s = layer_aabb(m.S, solid_aabb);
+	const bool has_w = layer_aabb(m.W, water_aabb);
+	if (has_s && has_w) {
+		const Vector3 pmin(
+			std::min(solid_aabb.position.x, water_aabb.position.x),
+			std::min(solid_aabb.position.y, water_aabb.position.y),
+			std::min(solid_aabb.position.z, water_aabb.position.z));
+		const Vector3 s_end = solid_aabb.position + solid_aabb.size;
+		const Vector3 w_end = water_aabb.position + water_aabb.size;
+		const Vector3 pmax(
+			std::max(s_end.x, w_end.x),
+			std::max(s_end.y, w_end.y),
+			std::max(s_end.z, w_end.z));
+		aabb = AABB(pmin, pmax - pmin);
+	} else if (has_s) {
+		aabb = solid_aabb;
+	} else if (has_w) {
+		aabb = water_aabb;
+	}
 	out["sv"] = sv;
 	out["sc"] = sc;
 	out["su"] = su;
@@ -786,6 +1037,7 @@ Dictionary LodMesherNative::build(const Dictionary &p) const {
 	out["wv"] = wv;
 	out["wc"] = wc;
 	out["wi"] = wi;
+	out["aabb"] = aabb;
 	return out;
 }
 
@@ -818,6 +1070,12 @@ void fill_i(const std::vector<int32_t> &s, PackedInt32Array &d) {
 
 } // namespace
 
+// The share of its leaves a tree has lost, from the number in its transform (tree_state.gdshaderinc tree_gone).
+static float tree_gone(int look) {
+	const float s = (float)((look >> 9) & 15) / 5.0f;
+	return s <= 1.0f ? 0.42f * s : (s <= 2.0f ? 0.42f + 0.36f * (s - 1.0f) : 0.78f + 0.22f * (s - 2.0f));
+}
+
 Dictionary LodMesherNative::merge(const Array &groups) const {
 	MLayer sol, nat, low;
 	std::vector<Vector3> cv;
@@ -848,8 +1106,15 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 		const Color *bcp = bc.ptr();
 		const Vector3 *crvp = crv.ptr();
 		const Color *crcp = crc.ptr();
+		bool crown_boxed = false;
+		Vector3 crown_mid;
 		for (int64_t xi = 0; xi < xn; xi++) {
 			Transform3D xf = xforms[xi];
+			// How the game draws a tree (nature_looks.gd stamp, tree_state.gdshaderinc), 0 when it isn't known.
+			const float look_y = kind == 1 ? (float)xf.basis.rows[1][2] : 0.0f;
+			const int look = look_y > 0.0f && look_y < 0.00013f ? (int)(look_y * 1073741824.0f + 0.5f) : 0;
+			const bool charred = look > 0 && (float)xf.origin.y == look_y;
+			const float gone = look > 0 ? tree_gone(look) : 0.0f;
 			if (bi.size() > 0) {
 				MLayer &L = kind == 2 ? low : (kind == 1 ? nat : sol);
 				int32_t base = (int32_t)L.v.size();
@@ -865,6 +1130,12 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 						const Color &c = bcp[k];
 						L.c[cat + k] = Color((float)((double)c.r * tr), (float)((double)c.g * tg), (float)((double)c.b * tb), c.a);
 					}
+				} else if (charred) {
+					const float dark = 0.4626f; // TREE_CHAR 0.2140, these colours being square roots
+					for (int64_t k = 0; k < bc.size(); k++) {
+						const Color &c = bcp[k];
+						L.c[cat + k] = Color(c.r * dark, c.g * dark, c.b * dark, c.a);
+					}
 				} else {
 					for (int64_t k = 0; k < bc.size(); k++) {
 						L.c[cat + k] = bcp[k];
@@ -877,12 +1148,28 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 					L.i[iat + k] = bip[k] + base;
 				}
 			}
-			if (!has_tint && cri.size() > 0) {
+			if (!has_tint && cri.size() > 0 && gone < 0.98f) {
 				int32_t c_base = (int32_t)cv.size();
 				size_t at = cv.size();
 				cv.resize(at + (size_t)crv.size());
-				for (int64_t k = 0; k < crv.size(); k++) {
-					cv[at + k] = xf.xform(crvp[k]);
+				if (gone > 0.0f) {
+					// What is left of its leaves, as a crown smaller about its middle: its area is their share.
+					if (!crown_boxed) {
+						crown_boxed = true;
+						AABB box(crvp[0], Vector3());
+						for (int64_t k = 1; k < crv.size(); k++) {
+							box.expand_to(crvp[k]);
+						}
+						crown_mid = box.get_center();
+					}
+					const real_t left = (real_t)std::sqrt(1.0f - gone);
+					for (int64_t k = 0; k < crv.size(); k++) {
+						cv[at + k] = xf.xform(crown_mid + (crvp[k] - crown_mid) * left);
+					}
+				} else {
+					for (int64_t k = 0; k < crv.size(); k++) {
+						cv[at + k] = xf.xform(crvp[k]);
+					}
 				}
 				float ox = xf.origin.x, oz = xf.origin.z;
 				size_t cat = cc.size();
@@ -895,6 +1182,9 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 					float hx = ox * 3.17f + 0.5f, hz = oz * 3.17f + 0.5f;
 					double seed = hash12(hx, hz);
 					int ti = (int)(fposmod_(seed * 13.37 + 0.21, 1.0) * (double)leaf.size());
+					if (look > 0) {
+						ti = (look >> 1) & 255;
+					}
 					ti = clampi_(ti, 0, (int)leaf.size() - 1);
 					Vector3 lt = leaf[ti];
 					double sr = std::sqrt(std::fmax((double)lt.x, 0.0));
@@ -905,7 +1195,20 @@ Dictionary LodMesherNative::merge(const Array &groups) const {
 						cc[cat + k] = Color((float)((double)c.r * sr), (float)((double)c.g * sg), (float)((double)c.b * sb), c.a);
 					}
 				}
-				cu.insert(cu.end(), (size_t)crv.size(), Vector2(ox, oz));
+				const float grey = look > 0 ? (float)((look >> 13) & 15) / 15.0f : 0.0f;
+				if (grey > 0.0f) {
+					// The whole colour, tint and the model's own (these are square roots of linear light).
+					for (size_t k = cat; k < cc.size(); k++) {
+						Color &c = cc[k];
+						const float r = c.r * c.r, g2 = c.g * c.g, b = c.b * c.b;
+						const float lum = r * 0.3f + g2 * 0.59f + b * 0.11f;
+						c.r = std::sqrt(r + (lum - r) * grey);
+						c.g = std::sqrt(g2 + (lum - g2) * grey);
+						c.b = std::sqrt(b + (lum - b) * grey);
+					}
+				}
+				// (A known tree's place is put outside the pollution's square: its leaves go by the game, not by that.)
+				cu.insert(cu.end(), (size_t)crv.size(), Vector2(look > 0 ? ox + 4.0e6f : ox, oz));
 				const int32_t *crip = cri.ptr();
 				size_t iat = ci.size();
 				ci.resize(iat + (size_t)cri.size());
@@ -1076,6 +1379,103 @@ struct MajorityTile {
 	}
 };
 
+// The section's cells with land and water (`ot`, n x n) as far_shore.h has them. The chunks' own cells are looked at all
+// in the finest size any of them has; nothing to do where the section's cells are no coarser than that.
+void keep_shores(int32_t *ot, int n, double cell_tiles, const Array &src, int side, int margin, const PackedByteArray &tile_kind) {
+	constexpr int CHUNK = 32;
+	const int64_t slots = std::min<int64_t>((int64_t)side * side, src.size());
+	std::vector<PackedInt32Array> rows((size_t)std::max<int64_t>(slots, 0));
+	int fine = 0; // the finest cells a chunk's side
+	for (int64_t i = 0; i < slots; ++i) {
+		if (src[i].get_type() != Variant::ARRAY) {
+			continue;
+		}
+		const Array row = src[i];
+		if (row.size() < 3) {
+			continue;
+		}
+		const PackedInt32Array tiles = row[0];
+		const int own = (int)std::llround(std::sqrt((double)tiles.size()));
+		if (own <= 0 || (int64_t)own * own != tiles.size() || (own & (own - 1)) != 0 || own > CHUNK) {
+			continue;
+		}
+		rows[(size_t)i] = tiles;
+		fine = std::max(fine, own);
+	}
+	const int block = (int)std::llround(cell_tiles * fine / CHUNK);
+	const int wide = side * fine;
+	const int first = margin * fine;
+	if (block < 2 || (block & (block - 1)) != 0 || first % block != 0 || first + (int64_t)n * block > wide) {
+		return;
+	}
+	std::vector<int32_t> ids((size_t)wide * wide, -1);
+	std::vector<uint8_t> kinds((size_t)wide * wide, FarShore::OTHER);
+	const uint8_t *tk = tile_kind.ptr();
+	const int64_t tk_n = tile_kind.size();
+	bool seen[2] = { false, false };
+	for (int64_t i = 0; i < slots; ++i) {
+		const PackedInt32Array &tiles = rows[(size_t)i];
+		if (tiles.is_empty()) {
+			continue;
+		}
+		const int own = (int)std::llround(std::sqrt((double)tiles.size()));
+		const int32_t *tp = tiles.ptr();
+		const int64_t x0 = i % side * fine, z0 = i / side * fine;
+		for (int z = 0; z < fine; ++z) {
+			for (int x = 0; x < fine; ++x) {
+				const int32_t tid = tp[z * own / fine * own + x * own / fine];
+				if (tid < 0) {
+					continue;
+				}
+				const int kind = tid < tk_n ? tk[tid] : TILE_LAND;
+				if (kind == TILE_VOID) {
+					continue;
+				}
+				const int64_t at = (z0 + z) * wide + x0 + x;
+				ids[(size_t)at] = tid;
+				kinds[(size_t)at] = kind == TILE_WATER ? FarShore::WATER : FarShore::LAND;
+				seen[kind == TILE_WATER ? 1 : 0] = true;
+			}
+		}
+	}
+	if (!seen[0] || !seen[1]) {
+		return;
+	}
+	const std::vector<uint8_t> look = kinds;
+	FarShore shore(block, std::move(kinds), wide, first);
+	MajorityTile maj;
+	for (int gy = 0; gy < n; ++gy) {
+		for (int gx = 0; gx < n; ++gx) {
+			const size_t at = (size_t)(first + gy * block) * wide + first + gx * block;
+			bool has[2] = { false, false };
+			for (int z = 0; z < block; ++z) {
+				for (int x = 0; x < block; ++x) {
+					const uint8_t kind = look[at + (size_t)z * wide + x];
+					if (kind <= FarShore::WATER) {
+						has[kind] = true;
+					}
+				}
+			}
+			if (!has[0] || !has[1]) {
+				continue;
+			}
+			const uint8_t shows = shore.cell(gx, gy);
+			maj.reset();
+			for (int z = 0; z < block; ++z) {
+				for (int x = 0; x < block; ++x) {
+					const size_t i = at + (size_t)z * wide + x;
+					if (look[i] == shows) {
+						maj.add(ids[i]);
+					}
+				}
+			}
+			if (maj.best_tile >= 0) {
+				ot[(size_t)gy * n + gx] = maj.best_tile;
+			}
+		}
+	}
+}
+
 struct DownsampleProto {
 	int32_t pid;
 	int prio;
@@ -1087,7 +1487,7 @@ struct DownsampleProto {
 } // namespace
 
 Array LodMesherNative::sample_grid(int n, int sec_chunks, double cell_tiles, int level,
-		const PackedByteArray &ent_cat, const Array &src, int side) const {
+		const PackedByteArray &ent_cat, const Array &src, int side, const PackedByteArray &tile_kind, int margin) const {
 	Array result;
 	if (n <= 0) {
 		result.append(PackedInt32Array());
@@ -1122,10 +1522,10 @@ Array LodMesherNative::sample_grid(int n, int sec_chunks, double cell_tiles, int
 		const int cells_per_chunk = std::max(1, (int)std::llround((double)CHUNK / cell_tiles));
 		for (int cy_off = 0; cy_off < sec_chunks; cy_off++) {
 			for (int cx_off = 0; cx_off < sec_chunks; cx_off++) {
-				if (cx_off >= side || cy_off >= side) {
+				if (cx_off + margin >= side || cy_off + margin >= side) {
 					continue;
 				}
-				const int64_t slot = (int64_t)cy_off * side + cx_off;
+				const int64_t slot = (int64_t)(cy_off + margin) * side + cx_off + margin;
 				if (slot < 0 || slot >= src_size || src[slot].get_type() != Variant::ARRAY) {
 					continue;
 				}
@@ -1225,12 +1625,12 @@ Array LodMesherNative::sample_grid(int n, int sec_chunks, double cell_tiles, int
 				int best_prio = -1;
 				uint8_t best_flag = 0;
 				for (int dy = 0; dy < chunks_per_cell; dy++) {
-					const int oy = gy * chunks_per_cell + dy;
+					const int oy = gy * chunks_per_cell + dy + margin;
 					if (oy >= side) {
 						continue;
 					}
 					for (int dx = 0; dx < chunks_per_cell; dx++) {
-						const int ox = gx * chunks_per_cell + dx;
+						const int ox = gx * chunks_per_cell + dx + margin;
 						if (ox >= side) {
 							continue;
 						}
@@ -1273,6 +1673,10 @@ Array LodMesherNative::sample_grid(int n, int sec_chunks, double cell_tiles, int
 				of[di] = best_flag;
 			}
 		}
+	}
+
+	if (!tile_kind.is_empty()) {
+		keep_shores(ot, n, cell_tiles, src, side, margin, tile_kind);
 	}
 
 	result.append(out_tiles);

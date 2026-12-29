@@ -48,7 +48,7 @@ func _screenshot_mode(api, host, fake, hud_layer: CanvasLayer) -> void:
 		and str(Settings.get_value("graphics", "lod_quality")) == "high" and int(Settings.get_value("graphics", "entity_radius")) == 256
 		and int(Settings.get_value("graphics", "belt_distance")) == 640 and int(Settings.get_value("graphics", "decorative_distance")) == 320
 		and str(Settings.get_value("graphics", "grass_3d")) == "far" and not bool(Settings.get_value("graphics", "merge_far")),
-		"full_detail: every distance at its top (view, entity, belts, decoratives, grass), far chunks whole")
+		"full_detail: high view, entity, belt and decorative ranges, grass at least Far, far chunks whole")
 	check(ItemCards.model_cap < 0 and ModelLods.full_detail and not BeltLods.enabled and UpsGovernor.lifted,
 		"Items in 3D uncapped, models at full level, no belt stand-ins, nothing held back for the UPS")
 	check(lamps.max_lights == LampLights.FULL_LIGHTS and lamps._lights.size() >= LampLights.FULL_LIGHTS and glow.radius == WorkingGlow.FULL_RADIUS,
@@ -61,6 +61,18 @@ func _screenshot_mode(api, host, fake, hud_layer: CanvasLayer) -> void:
 		and str(Settings.get_value("graphics", "lod_quality")) == lod_before and not ModelLods.full_detail and BeltLods.enabled
 		and not UpsGovernor.lifted and lamps.max_lights == LampLights.MAX_LIGHTS and glow.radius == WorkingGlow.RADIUS,
 		"and off: the player's own settings, levels, lamps and caps back")
+	var grass_stored := Settings.has_value("graphics", "grass_3d")
+	var grass_before := str(Settings.get_value("graphics", "grass_3d"))
+	for mode: String in ["extended", "horizon"]:
+		Settings.set_value("graphics", "grass_3d", mode, false)
+		api.view.full_detail(true)
+		check(Settings.get_value("graphics", "grass_3d") == mode, "full_detail keeps the %s grass range" % mode)
+		api.view.full_detail(false)
+		check(Settings.get_value("graphics", "grass_3d") == mode, "leaving full detail preserves %s grass" % mode)
+	if grass_stored:
+		Settings.set_value("graphics", "grass_3d", grass_before, false)
+	else:
+		Settings.reset_value("graphics", "grass_3d")
 
 	# A screenshot: the interface (and an add-on's overlay) hidden while it is taken, full detail on,
 	# a file written on a worker thread, everything back.
@@ -320,6 +332,275 @@ func _shot_settle(w) -> void:
 
 ## The Cinematic shaders add-on (its clone, AddonSources): the add-on is the look, on while it is on, with TAA
 ## while its look is in use; switched off, the Factorio look and the player's own TAA come back.
+
+
+## The look the player picked is still saved after Zenith closes (the host leaving the tree stops every add-on)
+## and after an add-on's reload; only switching its add-on off puts back the one it replaced.
+func _look_kept_on_quit(fake) -> void:
+	var dir := "user://look-kept/look-kept"
+	var look_id := "look-kept/look"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	FileAccess.open(dir.path_join("addon.json"), FileAccess.WRITE).store_string(JSON.stringify(
+		{"id": "look-kept", "name": "Look kept", "version": "1.0.0", "api": 1, "entry": "main.gd"}))
+	FileAccess.open(dir.path_join("main.gd"), FileAccess.WRITE).store_string("extends Node\nfunc addon_start(api) -> void:\n"
+		+ "\tapi.shaders.add_look(\"%s\", {\"name\": \"Look kept\"})\n\tapi.shaders.use_look(\"%s\")\n" % [look_id, look_id])
+	var was := {}
+	for key: String in ["look", "look_before", "look_chosen"]:
+		if Settings.has_value("graphics", key):
+			was[key] = Settings.get_value("graphics", key)
+	Settings.set_value("addons", "look-kept", true)
+	Settings.set_value("graphics", "look", look_id)
+	Settings.set_value("graphics", "look_before", "gone/look")  # as an earlier look add-on left it
+	Settings.set_value("graphics", "look_chosen", true)
+	var look_env := Environment.new()
+	var look_sun := DirectionalLight3D.new()
+	var game_looks := Looks.new()
+	add_child(look_sun)
+	add_child(game_looks)
+	game_looks.attach(look_env, look_sun)
+	for launch in 2:
+		var host := AddonHost.new()
+		host.autoload = false
+		host.main = fake
+		add_child(host)
+		host.load_all([[dir, "command line"]])
+		await get_tree().process_frame
+		check(host.find("look-kept").has("node"), "look kept: its add-on starts (launch %d)" % [launch + 1])
+		game_looks.use_setting(str(Settings.get_value("graphics", "look")))
+		check(game_looks.current == look_id, "look kept: launch %d draws the picked look: %s" % [launch + 1, game_looks.current])
+		host.queue_free()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		check(str(Settings.get_value("graphics", "look")) == look_id,
+			"look kept: closing Zenith leaves the picked look saved: %s" % [Settings.get_value("graphics", "look")])
+	var dev := AddonHost.new()
+	dev.autoload = false
+	dev.main = fake
+	add_child(dev)
+	dev.reload_on = true
+	dev.load_all([[dir, "command line"]])
+	await get_tree().process_frame
+	Settings.set_value("graphics", "look", look_id)
+	game_looks.use_setting(look_id)
+	var again: bool = await dev.reload(dev.find("look-kept"))
+	check(again and str(Settings.get_value("graphics", "look")) == look_id and game_looks.current == look_id,
+		"look kept: a reload keeps the picked look saved and drawn: %s, %s" % [Settings.get_value("graphics", "look"), game_looks.current])
+	Settings.set_value("graphics", "look_before", "factorio")
+	dev.set_enabled("look-kept", false)
+	await get_tree().process_frame
+	check(str(Settings.get_value("graphics", "look")) == "factorio" and game_looks.current == "factorio",
+		"look kept: switched off, the look it replaced still comes back: %s, %s" % [Settings.get_value("graphics", "look"), game_looks.current])
+	dev.queue_free()
+	for key: String in ["look", "look_before", "look_chosen"]:
+		if was.has(key):
+			Settings.set_value("graphics", key, was[key])
+		else:
+			Settings.reset_value("graphics", key)
+	Settings.reset_value("addons", "look-kept")
+	game_looks.queue_free()
+	look_sun.queue_free()
+	await get_tree().process_frame
+
+
+## Switching a look add-on on shows its look, over an add-on's one too, and off gives back the one before; at later
+## starts the look is the player's. The same for the launcher's switch, which only writes the settings.
+func _look_on_switching(fake) -> void:
+	var dir := "user://look-switch/look-switch"
+	var own := "look-switch/look"
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	FileAccess.open(dir.path_join("addon.json"), FileAccess.WRITE).store_string(JSON.stringify(
+		{"id": "look-switch", "name": "Look switch", "version": "1.0.0", "api": 1, "entry": "main.gd"}))
+	FileAccess.open(dir.path_join("main.gd"), FileAccess.WRITE).store_string("extends Node\nfunc addon_start(api) -> void:\n"
+		+ "\tapi.shaders.add_look(\"%s\", {\"name\": \"Look switch\"})\n\tapi.shaders.use_look(\"%s\")\n" % [own, own])
+	var was := {}
+	for key: String in ["look", "look_before", "look_chosen"]:
+		if Settings.has_value("graphics", key):
+			was[key] = Settings.get_value("graphics", key)
+	var shown: Variant = Settings.get_value("meta", "looks_shown") if Settings.has_value("meta", "looks_shown") else null
+	Looks.register("other-shaders/other", {"name": "Other"}, "other-shaders")
+	var look := func() -> String: return str(Settings.get_value("graphics", "look"))
+	var pick := func(id: String) -> void:  # as Settings > Graphics > Look does
+		Settings.remember_look(look.call(), id)
+		Settings.set_value("graphics", "look_chosen", true)
+		Settings.set_value("graphics", "look", id)
+	var launch := func() -> AddonHost:
+		var h := AddonHost.new()
+		h.autoload = false
+		h.main = fake
+		add_child(h)
+		h.load_all([[dir, "user"]])
+		return h
+
+	# A settings file from before this rule, the add-on on in it: the player's look stays.
+	Settings.reset_value("meta", "looks_shown")
+	Settings.set_value("addons", "look-switch", true)
+	Settings.set_value("graphics", "look_before", "factorio")
+	pick.call("other-shaders/other")
+	var host: AddonHost = launch.call()
+	check(host.find("look-switch").has("node") and look.call() == "other-shaders/other",
+		"look switch: an older file's add-on that was on leaves the look: %s" % look.call())
+	for round in 2:
+		host.set_enabled("look-switch", false)
+		check(look.call() == "other-shaders/other", "look switch: off, the look before is back (%d): %s" % [round, look.call()])
+		host.set_enabled("look-switch", true)
+		check(look.call() == own, "look switch: on, its look shows (%d): %s" % [round, look.call()])
+	pick.call("factorio")
+	host.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	host = launch.call()
+	check(look.call() == "factorio", "look switch: one picked by hand while it is on stays at the next start: %s" % look.call())
+	host.set_enabled("look-switch", false)
+	check(look.call() == "factorio", "look switch: and when it is switched off: %s" % look.call())
+	pick.call("other-shaders/other")
+	host.set_enabled("look-switch", true)
+	pick.call("factorio")
+	pick.call(own)
+	host.set_enabled("look-switch", false)
+	check(look.call() == "factorio", "look switch: its look picked by hand gives back the one before that: %s" % look.call())
+	host.queue_free()
+	await get_tree().process_frame
+	await get_tree().process_frame
+
+	# The launcher: only the settings change while Zenith is closed.
+	pick.call("other-shaders/other")
+	for on: bool in [true, false, true]:
+		Settings.set_value("addons", "look-switch", on)
+		for start in 2:
+			host = launch.call()
+			check(look.call() == (own if on else "other-shaders/other"),
+				"look switch: %s in the launcher, start %d: %s" % ["on" if on else "off", start + 1, look.call()])
+			host.queue_free()
+			await get_tree().process_frame
+			await get_tree().process_frame
+	# A 0.3.3 settings file with the add-on on in it: [what, look, picked by hand, the look at the next two starts].
+	for old: Array in [["the default look", "factorio", false, own], ["the download's default look", Settings.ZENITH_LOOK, false, own],
+			["Factorio's picked by hand", "factorio", true, "factorio"], ["another picked by hand", "other-shaders/other", true, "other-shaders/other"],
+			["one of 0.3.2, picked or not", "other-shaders/other", false, "other-shaders/other"], ["its own picked", own, true, own]]:
+		_old_look_file(old[1], old[2])
+		for start in 2:
+			host = launch.call()
+			check(look.call() == old[3], "look switch: 0.3.3 file, %s, start %d: %s" % [old[0], start + 1, look.call()])
+			host.queue_free()
+			await get_tree().process_frame
+			await get_tree().process_frame
+		if not bool(old[2]) and old[3] == own:
+			check(str(Settings.get_value("graphics", "look_before")) == old[1], "look switch: 0.3.3 file, %s comes back later" % old[0])
+	# Kept on by an update without the player ever switching it (addon_loader.gd _keep_moved_out): the look stays.
+	_old_look_file("factorio", false)
+	var loader: GDScript = AddonHost.AddonLoader
+	loader._kept = {"look-switch": false}
+	loader.settle_looks([{"id": "look-switch", "source": "Zenith"}])
+	loader.forget_kept()
+	check(not loader.look_due({"id": "look-switch", "source": "Zenith"}), "look switch: one nobody switched on isn't due")
+	# Two look add-ons switched off in the launcher, whichever is found first and whichever's look is on.
+	for on_top: String in ["look-a", "look-b"]:
+		for found: Array in [["look-a", "look-b"], ["look-b", "look-a"]]:
+			for id: String in found:
+				Settings.set_value("addons", id, false)
+			Settings.set_value("meta", "looks_shown", ["look-a", "look-b"])
+			Settings.set_value("graphics", "look_before", ("look-b" if on_top == "look-a" else "look-a") + "/look")
+			Settings.set_value("graphics", "look", on_top + "/look")
+			loader.settle_looks(found.map(func(id: String) -> Dictionary: return {"id": id, "source": "user"}))
+			check(look.call() == "factorio", "look switch: both off, %s's look on, found %s: %s" % [on_top, found, look.call()])
+	for id: String in ["look-a", "look-b"]:
+		Settings.reset_value("addons", id)
+	Looks.remove_owner("other-shaders")
+	Looks.remove_owner("look-switch")
+	for key: String in ["look", "look_before", "look_chosen"]:
+		if was.has(key):
+			Settings.set_value("graphics", key, was[key])
+		else:
+			Settings.reset_value("graphics", key)
+	if shown != null:
+		Settings.set_value("meta", "looks_shown", shown)
+	Settings.reset_value("addons", "look-switch")
+
+
+## Cozy and Grim Industrial came switched on in 0.3.3's download and are add-ons of their own since: the update never
+## puts on a look nobody asked for. Stand-ins with their ids and versions; each case is started twice.
+func _looks_left_download(fake) -> void:
+	var loader: GDScript = AddonHost.AddonLoader
+	var root := "user://looks-left"
+	var bundled_was: String = loader.bundled_file
+	loader.bundled_file = root.path_join("bundled.json")
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(root))
+	FileAccess.open(loader.bundled_file, FileAccess.WRITE).store_string("{}")  # 0.3.4's names neither
+	for id: String in ["cozy-shaders", "grim-industrial"]:
+		for version: String in ["0.1.0", "0.2.0", "0.7.0", "0.8.0"]:
+			var dir := root.path_join(id + "_" + version).path_join(id)
+			DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+			FileAccess.open(dir.path_join("addon.json"), FileAccess.WRITE).store_string(JSON.stringify(
+				{"id": id, "name": id, "version": version, "api": 1, "entry": "main.gd"}))
+			FileAccess.open(dir.path_join("main.gd"), FileAccess.WRITE).store_string("extends Node\nfunc addon_start(api) -> void:\n"
+				+ "\tapi.shaders.add_look(\"%s/look\", {\"name\": \"%s\"})\n\tapi.shaders.use_look(\"%s/look\")\n" % [id, id, id])
+	var download := [["Zenith", "cozy-shaders_0.7.0"], ["Zenith", "grim-industrial_0.1.0"]]
+	var cozy := "cozy-shaders/look"
+	var grim := "grim-industrial/look"
+	# [what, the add-ons found, those the player switched on, the look picked by hand, the look after ("" as before)]
+	var cases := [
+		["A: neither there", [], [], "", ""],
+		["B: unpacked over 0.3.3", download, [], "", ""],
+		["C: and Cozy installed", download + [["user", "cozy-shaders_0.8.0"]], [], "", cozy],
+		["C: and switched on", download + [["user", "cozy-shaders_0.8.0"]], ["cozy-shaders"], "", cozy],
+		["D: old zips put into the user folder", [["user", "cozy-shaders_0.7.0"], ["user", "grim-industrial_0.1.0"]], [], "", ""],
+		["D: Cozy on, an old Grim", [["user", "cozy-shaders_0.8.0"], ["user", "grim-industrial_0.1.0"]], ["cozy-shaders"], "", cozy],
+		["D: Cozy on, a new Grim", [["user", "cozy-shaders_0.8.0"], ["user", "grim-industrial_0.2.0"]], ["cozy-shaders"], "", cozy],
+		["D: Grim on, a new Cozy", [["user", "cozy-shaders_0.8.0"], ["user", "grim-industrial_0.2.0"]], ["grim-industrial"], "", grim],
+		["D: Cozy picked, a new Grim", [["user", "cozy-shaders_0.8.0"], ["user", "grim-industrial_0.2.0"]], [], cozy, cozy],
+	]
+	var was := {}
+	for key: String in ["look", "look_before", "look_chosen"]:
+		if Settings.has_value("graphics", key):
+			was[key] = Settings.get_value("graphics", key)
+	for before: String in ["factorio", Settings.ZENITH_LOOK]:
+		for case: Array in cases:
+			for key: String in ["looks_shown", "looks_left_download"]:
+				Settings.reset_value("meta", key)
+			for id: String in ["cozy-shaders", "grim-industrial"]:
+				Settings.reset_value("addons", id)
+				if (case[2] as Array).has(id):
+					Settings.set_value("addons", id, true)
+			for key: String in ["look", "look_before", "look_chosen"]:
+				Settings.reset_value("graphics", key)
+			Settings.set_value("graphics", "look", before if case[3] == "" else case[3])
+			if case[3] != "":
+				Settings.set_value("graphics", "look_chosen", true)
+			var want: String = before if case[4] == "" else case[4]
+			for start in 2:
+				var host := AddonHost.new()
+				host.autoload = false
+				host.main = fake
+				add_child(host)
+				host.load_all((case[1] as Array).map(func(a: Array) -> Array: return [root.path_join(a[1]), a[0]]) if case[1] != [] else [[root.path_join("none"), "user"]])
+				var got := str(Settings.get_value("graphics", "look"))
+				check(got == want, "looks left: %s, from %s, start %d: %s" % [case[0], before, start + 1, got])
+				if want != before and case[3] == "":
+					check(Settings.get_value("graphics", "look_before") == before, "looks left: %s, from %s, start %d, comes back: %s" % [
+						case[0], before, start + 1, Settings.get_value("graphics", "look_before")])
+				host.queue_free()
+				await get_tree().process_frame
+				await get_tree().process_frame
+	for id: String in ["cozy-shaders", "grim-industrial"]:
+		Settings.reset_value("addons", id)
+		Looks.remove_owner(id)
+	for key: String in ["look", "look_before", "look_chosen"]:
+		Settings.reset_value("graphics", key)
+		if was.has(key):
+			Settings.set_value("graphics", key, was[key])
+	Settings.set_value("meta", "looks_left_download", true)
+	Settings.set_value("meta", "looks_shown", [])
+	loader.bundled_file = bundled_was
+
+
+func _old_look_file(look: String, chosen: bool) -> void:
+	Settings.reset_value("meta", "looks_shown")
+	Settings.reset_value("graphics", "look_before")
+	Settings.reset_value("graphics", "look_chosen")
+	if chosen:
+		Settings.set_value("graphics", "look_chosen", true)
+	Settings.set_value("graphics", "look", look)
+	Settings.set_value("addons", "look-switch", true)
 
 
 func _cinematic_shaders(fake) -> void:
@@ -782,6 +1063,7 @@ func _noon_rig() -> void:
 	add_child(lk)
 	lk.attach(e, s)
 	lk.use("factorio", true)
+	sky_node.table_light = lk.table_light("nauvis", 0.0, false)
 	sky_node.apply(e, s, 0.0, 0.0, 0.016, false)
 	lk.apply(0.0, 0.0, "nauvis", false, sky_node.state)
 	var rig := Looks.noon_rig()
@@ -1444,7 +1726,7 @@ func _sunset_look(api) -> void:
 func _shaders(api) -> void:
 	var sh = api.shaders
 	var ids: Array = sh.looks().map(func(c: Array) -> String: return str(c[1]))
-	check(ids.has("factorio") and ids.has("classic"), "shaders: Zenith's Factorio and Classic looks are listed: %s" % [ids])
+	check(ids.has("factorio") and not ids.has("classic"), "shaders: the retired look is absent from choices: %s" % [ids])
 	var env := Environment.new()
 	var sun := DirectionalLight3D.new()
 	var looks := Looks.new()

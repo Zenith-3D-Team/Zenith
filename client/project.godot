@@ -11,9 +11,10 @@ config_version=5
 [application]
 
 config/name="Zenith"
-config/version="0.3.3"
+config/version="0.3.4"
 config/description="3D client for a running Factorio game, via the factorio-3d-bridge mod."
 run/main_scene="res://scenes/boot.tscn"
+run/flush_stdout_on_print=true
 config/features=PackedStringArray("4.8", "Forward Plus")
 config/icon="res://icon.png"
 config/windows_native_icon="res://icon.ico"
@@ -71,6 +72,14 @@ f3d_tree_matte={
 "type": "float",
 "value": 1.0
 }
+f3d_tree_far_light={
+"type": "float",
+"value": 1.0
+}
+f3d_ghost_look={
+"type": "float",
+"value": 1.0
+}
 f3d_nature_grain_on={
 "type": "float",
 "value": 0.0
@@ -82,6 +91,10 @@ f3d_ground={
 f3d_ground_on={
 "type": "float",
 "value": 0.0
+}
+f3d_paving_border={
+"type": "vec4",
+"value": Vector4(0, 0, 45, 60)
 }
 f3d_cliff_fit={
 "type": "float",
@@ -138,6 +151,10 @@ f3d_ground_mix={
 f3d_ground_flip={
 "type": "float",
 "value": 0.0
+}
+f3d_thruster_smoke={
+"type": "bool",
+"value": true
 }
 f3d_anim_time={
 "type": "vec2",
@@ -206,6 +223,10 @@ f3d_decor_mask={
 f3d_decor_mask_on={
 "type": "float",
 "value": 0.0
+}
+f3d_decor_track={
+"type": "sampler2D",
+"value": ""
 }
 f3d_look_ground_specular={
 "type": "float",
@@ -287,6 +308,34 @@ f3d_lamp_light_rect={
 "type": "vec4",
 "value": Vector4(0, 0, 2, 0)
 }
+f3d_lamp_ground={
+"type": "sampler2D",
+"value": ""
+}
+f3d_lamp_day={
+"type": "vec4",
+"value": Vector4(1, 1, 1, 1)
+}
+f3d_lamp_tint={
+"type": "vec4",
+"value": Vector4(1, 1, 1, 0)
+}
+f3d_lamp_shape={
+"type": "vec4",
+"value": Vector4(1, 1, 0, 0)
+}
+f3d_lamp_sun={
+"type": "vec4",
+"value": Vector4(0, 1, 0, 0)
+}
+f3d_lamp_fill={
+"type": "vec4",
+"value": Vector4(0, 1, 0, 0)
+}
+f3d_lamp_shine={
+"type": "vec4",
+"value": Vector4(0, 0, 0, 0)
+}
 f3d_weather_wet={
 "type": "vec4",
 "value": Vector4(0, 0, 0, 0)
@@ -316,6 +365,10 @@ f3d_weather_impulse_bounds={
 "value": Vector4(0, 0, 0, 0)
 }
 f3d_belt_reactive={
+"type": "float",
+"value": 0.0
+}
+f3d_machine_reactive={
 "type": "float",
 "value": 0.0
 }
@@ -354,6 +407,18 @@ f3d_v2_jump={
 f3d_v2_fast_fetch={
 "type": "float",
 "value": 1.0
+}
+f3d_standing_now={
+"type": "float",
+"value": 0.0
+}
+f3d_standing_focus={
+"type": "vec3",
+"value": Vector3(0, 0, 0)
+}
+f3d_glow_clock={
+"type": "float",
+"value": 0.0
 }
 
 [xr]

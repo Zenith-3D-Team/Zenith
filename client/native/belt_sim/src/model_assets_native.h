@@ -78,6 +78,8 @@ public:
 	int tex_source(const Variant &p_tex) const;
 	bool tex_can_wire(const Dictionary &p_doc, int p_bin_at, bool p_webp_wire = true) const;
 	Dictionary tex_parse_glb(const PackedByteArray &p_bytes) const;
+	/// model_check_native.h.
+	Dictionary gltf_check(const Dictionary &p_doc, const PackedByteArray &p_bytes, int64_t p_bin_at, int64_t p_bin_len) const;
 	Dictionary tex_extract_glb_images(const Dictionary &p_doc, const PackedByteArray &p_bytes, int p_bin_at,
 			bool p_with_pictures = true) const;
 	Array tex_pixel_counts(const Ref<Image> &p_img) const;
@@ -97,6 +99,21 @@ public:
 	Vector4 belt_return_cover(const Array &p_arrays, int p_shape) const;
 	Variant belt_return_build(const Array &p_arrays, int p_shape) const;
 	Array belt_return_joined(const Array &p_arrays, const Array &p_ret, bool p_first = true) const;
+
+	// --- model_library.gd, remnants ---
+	// Soot on a broken model: surface -> its vertices' COLOR (what they had, darkened), which brings the whole of it, by
+	// the area it shows from above, to `p_target` (linear luminance). `p_broken`: surface -> its arrays; `p_rows`: surface
+	// -> its materials [[colour (linear), picture's RGBA8 bytes or none, its width, its height, share of part colours,
+	// what grime leaves, tint (linear)], ...], more than one for a merged surface (CUSTOM2 the row). A piece keeps its own
+	// light and dark to the power of `p_keeps`, and the soot differs by up to e^`p_spread` from one `p_cell` to the next.
+	Dictionary wreck_soot(const Dictionary &p_broken, const Array &p_rows, double p_target, double p_keeps, double p_spread,
+			double p_cell, int64_t p_seed) const;
+
+	// --- mirrored_models.gd ---
+	// A surface's arrays mirrored across x = 0 (Factorio's flipped buildings), its triangles wound the other way.
+	Array mirror_surface(const Array &p_arrays) const;
+	// A baked animation's bone matrices (3 texels a bone, a row a frame) for a model mirrored that way.
+	Ref<Image> mirror_bake(const Ref<Image> &p_image) const;
 };
 
 } // namespace godot

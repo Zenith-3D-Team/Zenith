@@ -161,7 +161,7 @@ void fragment() {
 			discard;
 		}
 		// Keep top-down F6 factory views crisp while giving angled, horizon, and first-person views full plumes.
-		float high_view = mix(1.0, 0.35, smoothstep(-0.72, -0.96, dir.y));
+		float high_view = mix(1.0, 0.35, 1.0 - smoothstep(-0.96, -0.72, dir.y));
 		vec3 sd = normalize(sun_dir);
 		float sun_above = smoothstep(-0.02, 0.14, sd.y) * clamp(sun_strength, 0.0, 1.5);
 		float phase = clamp(smog_hg(dot(dir, sd), 0.56) * 1.45, 0.0, 3.0);
@@ -235,7 +235,7 @@ void fragment() {
 				}
 				float far_n = textureLod(smog_noise, (p.xz - TIME * vec2(1.7, 0.7) - vec2(h * 0.25, h * 0.1)) * 0.0038, 3.0).r;
 				float billow = smoothstep(0.15, 0.88, far_n);
-				float dist_fade = smoothstep(far, far - 250.0, t);
+				float dist_fade = 1.0 - smoothstep(far - 250.0, far, t);
 				float sigma = density * 0.68 * vertical * (0.45 + 0.90 * billow) * clamp(strength * 1.4, 0.0, 1.5) * dist_fade;
 				if (sigma <= 1e-5) {
 					continue;

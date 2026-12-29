@@ -20,6 +20,7 @@ class Pal extends RefCounted:
 	var ent_cat := PackedByteArray()
 	var ent_glow := PackedByteArray()
 	var ent_seat := PackedByteArray()
+	var ent_foot := PackedFloat32Array()
 
 var fails := 0
 
@@ -84,6 +85,8 @@ func _init() -> void:
 			m.run()
 			_check(m.used_native == 1, "build used native (tier %d n %d)" % [tier, n])
 			_check(m.tri_count > 0, "build produced triangles (tier %d n %d)" % [tier, n])
+			_check(m.mesh != null and m.aabb.size != Vector3.ZERO and m.aabb.is_equal_approx(m.mesh.get_aabb()),
+				"build worker aabb matches mesh.get_aabb() (tier %d n %d)" % [tier, n])
 			var sa0 := m.solid_arrays.duplicate()
 			var wa0 := m.water_arrays.duplicate()
 			var tris0 := m.tri_count
@@ -95,12 +98,206 @@ func _init() -> void:
 			cases += 1
 			print("build tier %d n %3d tris %6d  native %6d us" % [tier, n, tris0, t_nat])
 
+	_test_worker_aabb_edge_cases(pal)
+	_test_apart()
 	_test_sample_grid(pal, rng)
 	_test_downsample()
 	_far_merge(rng)
 	print("TOTAL %d build cases: native %d us (avg %.1f us/case)" % [cases, total_nat, float(total_nat) / maxf(1.0, cases)])
 	print("lod_mesher_native_test: %s" % ("OK" if fails == 0 else "%d FAILED" % fails))
 	quit(1 if fails > 0 else 0)
+
+
+func _test_worker_aabb_edge_cases(pal: Pal) -> void:
+	# 1. Empty / all-void grid -> 0 tris, empty AABB(), null mesh
+	var m_empty := LodMesher.new()
+	m_empty.palette = pal
+	m_empty.grid_n = 8
+	m_empty.cell_tiles = 4.0
+	m_empty.section_origin = Vector2(0.0, 0.0)
+	m_empty.tiles = PackedInt32Array()
+	m_empty.tiles.resize(64)
+	m_empty.tiles.fill(-1)
+	m_empty.protos = PackedInt32Array()
+	m_empty.protos.resize(64)
+	m_empty.protos.fill(0)
+	m_empty.flags = PackedByteArray()
+	m_empty.flags.resize(64)
+	m_empty.flags.fill(0)
+	m_empty.run()
+	_check(m_empty.used_native == 1 and m_empty.tri_count == 0 and m_empty.mesh == null and m_empty.aabb == AABB(),
+		"worker aabb empty/void grid returns AABB() (%s)" % [m_empty.aabb])
+
+	# 2. Flat land-only grid (size.y == 0, size != Vector3.ZERO) matches mesh.get_aabb()
+	var m_flat := LodMesher.new()
+	m_flat.palette = pal
+	m_flat.grid_n = 8
+	m_flat.cell_tiles = 4.0
+	m_flat.section_origin = Vector2(64.0, -128.0)
+	m_flat.tiles = PackedInt32Array()
+	m_flat.tiles.resize(64)
+	m_flat.tiles.fill(0)  # pal.tile_kind[0] == 0 (land)
+	m_flat.protos = PackedInt32Array()
+	m_flat.protos.resize(64)
+	m_flat.protos.fill(0)
+	m_flat.flags = PackedByteArray()
+	m_flat.flags.resize(64)
+	m_flat.flags.fill(0)
+	m_flat.run()
+	_check(m_flat.used_native == 1 and m_flat.solid_tris > 0 and m_flat.water_tris == 0 and m_flat.mesh != null
+		and m_flat.aabb.size != Vector3.ZERO and m_flat.aabb.size.y <= 0.001
+		and m_flat.aabb.is_equal_approx(m_flat.mesh.get_aabb()),
+		"worker aabb flat land-only matches mesh.get_aabb() (%s vs %s)" % [m_flat.aabb, m_flat.mesh.get_aabb() if m_flat.mesh != null else AABB()])
+
+	# 3. Water-only grid (solid_tris == 0, water_tris > 0) matches mesh.get_aabb()
+	var m_water := LodMesher.new()
+	m_water.palette = pal
+	m_water.grid_n = 8
+	m_water.cell_tiles = 4.0
+	m_water.section_origin = Vector2(-512.0, -768.0)
+	m_water.tiles = PackedInt32Array()
+	m_water.tiles.resize(64)
+	m_water.tiles.fill(3)  # pal.tile_kind[3] == 1 (water)
+	m_water.protos = PackedInt32Array()
+	m_water.protos.resize(64)
+	m_water.protos.fill(0)
+	m_water.flags = PackedByteArray()
+	m_water.flags.resize(64)
+	m_water.flags.fill(0)
+	m_water.run()
+	_check(m_water.used_native == 1 and m_water.solid_tris == 0 and m_water.water_tris > 0 and m_water.mesh != null
+		and m_water.aabb.size != Vector3.ZERO and m_water.aabb.is_equal_approx(m_water.mesh.get_aabb()),
+		"worker aabb water-only with negative origin matches mesh.get_aabb() (%s vs %s)" % [m_water.aabb, m_water.mesh.get_aabb() if m_water.mesh != null else AABB()])
+
+	# 4. Mixed solid + water + building at negative origin matches mesh.get_aabb()
+	var m_mix := LodMesher.new()
+	m_mix.palette = pal
+	m_mix.grid_n = 8
+	m_mix.cell_tiles = 4.0
+	m_mix.section_origin = Vector2(-256.0, -384.0)
+	m_mix.tiles = PackedInt32Array()
+	m_mix.tiles.resize(64)
+	for i in 64:
+		m_mix.tiles[i] = 3 if i < 16 else 0
+	m_mix.protos = PackedInt32Array()
+	m_mix.protos.resize(64)
+	m_mix.protos.fill(0)
+	m_mix.protos[40] = 1  # building
+	m_mix.flags = PackedByteArray()
+	m_mix.flags.resize(64)
+	m_mix.flags.fill(15)
+	m_mix.run()
+	_check(m_mix.used_native == 1 and m_mix.solid_tris > 0 and m_mix.water_tris > 0 and m_mix.mesh != null
+		and m_mix.aabb.is_equal_approx(m_mix.mesh.get_aabb()),
+		"worker aabb mixed solid+water+building matches mesh.get_aabb() (%s vs %s)" % [m_mix.aabb, m_mix.mesh.get_aabb() if m_mix.mesh != null else AABB()])
+
+
+## (--dh-buildings) One grid of 4-tile cells, `cells` = {cell: [entity id, density]}: 1 a 3 x 3 machine, 2 a
+## 4 x 4 one, 3 a belt, 4 a cliff.
+func _apart_run(cells: Dictionary, apart: bool, tier := 0) -> LodMesher:
+	var p := Pal.new()
+	p.tile_colors = PackedColorArray([Color.BLACK, Color(0.3, 0.3, 0.3)])
+	p.tile_kind = PackedByteArray([0, 0])
+	p.tile_rough = PackedFloat32Array([0.9, 0.9])
+	for i in 5:
+		p.ent_top_colors.append(Color(0.5, 0.5, 0.5))
+		p.ent_side_colors.append(Color(0.4, 0.4, 0.4))
+		p.ent_metal.append(0.2)
+		p.ent_rough.append(0.7)
+		p.ent_glow.append(0)
+		p.ent_seat.append(1 if i == 4 else 0)
+	p.ent_cat = PackedByteArray([0, LodMesher.CAT_BUILDING, LodMesher.CAT_BUILDING, LodMesher.CAT_LOW, LodMesher.CAT_CLIFF])
+	p.ent_heights = PackedFloat32Array([0.0, 2.0, 2.6, 0.15, 2.0])
+	p.ent_foot = PackedFloat32Array([0, 0, 0, 3, 3, 6.25, 4, 4, 12.25, 1, 1, 0.25, 4, 4, 12.25])
+	var m := LodMesher.new()
+	m.palette = p
+	m.grid_n = 16
+	m.cell_tiles = 4.0
+	m.detail_tier = tier
+	m.keep_arrays = true
+	m.apart = apart
+	m.tiles.resize(256)
+	m.tiles.fill(1)
+	m.protos.resize(256)
+	m.flags.resize(256)
+	for c: Vector2i in cells:
+		m.protos[c.y * 16 + c.x] = int(cells[c][0])
+		m.flags[c.y * 16 + c.x] = int(cells[c][1])
+	m.run()
+	return m
+
+
+## The flat tops over the ground: Rect2 each, in the section's tiles.
+func _tops(m: LodMesher) -> Array[Rect2]:
+	var out: Array[Rect2] = []
+	var v: PackedVector3Array = m.solid_arrays[Mesh.ARRAY_VERTEX]
+	for i in range(0, v.size() - 3, 4):
+		if v[i].y > 0.1 and v[i + 1].y == v[i].y and v[i + 2].y == v[i].y and v[i + 3].y == v[i].y:
+			out.append(Rect2(v[i].x, v[i].z, v[i + 2].x - v[i].x, v[i + 2].z - v[i].z).abs())
+	return out
+
+
+func _test_apart() -> void:
+	# A full field of 3 x 3 machines, 12 x 12 cells = 48 x 48 tiles: 16 x 16 of them (15 allowed for: a run's
+	# end cells are seldom full), each its own size, none over another, inside the field.
+	var field := {}
+	for y in range(2, 14):
+		for x in range(2, 14):
+			field[Vector2i(x, y)] = [1, 15]
+	var tops := _tops(_apart_run(field, true))
+	_check(tops.size() >= 15 * 15 and tops.size() <= 16 * 16, "apart: a full field holds as many machines as fit (%d)" % tops.size())
+	var inside := true
+	var over := 0
+	for i in tops.size():
+		inside = inside and Rect2(8, 8, 48, 48).encloses(tops[i]) and tops[i].size.x > 1.5 and tops[i].size.x < 3.0
+		for j in range(i + 1, tops.size()):
+			over += int(tops[i].intersects(tops[j]))
+	_check(inside and over == 0, "apart: each machine its own size, inside the field, none over another (%d)" % over)
+	_check(_tops(_apart_run(field, false)).size() == 1, "apart off: the field is one slab")
+	# Half as dense: about half as many.
+	for c: Vector2i in field:
+		field[c] = [1, 6]
+	var thin := _tops(_apart_run(field, true)).size()
+	_check(thin > 100 and thin < 160, "apart: a third full, about 131 machines (%d)" % thin)
+	# One 4 x 4 machine over four cells, a pole and rails beside it counted in with them: still one.
+	var lone := {Vector2i(5, 5): [2, 9], Vector2i(6, 5): [2, 7], Vector2i(5, 6): [2, 7], Vector2i(6, 6): [2, 6]}
+	_check(_tops(_apart_run(lone, true)).size() == 1, "apart: a lone machine over four cells is one box")
+	# A single line of belts with a corner: 1 tile wide in its 4-tile cells, and whole at the corner.
+	var line := {}
+	for x in range(3, 9):
+		line[Vector2i(x, 4)] = [3, 4]
+	for y in range(5, 9):
+		line[Vector2i(8, y)] = [3, 4]
+	var strip := _tops(_apart_run(line, true))
+	var area := 0.0
+	for r in strip:
+		area += r.get_area()
+	_check(strip.size() >= 10 and area > 25.0 and area < 45.0, "apart: a line of belts is as narrow as it is (%d pieces, %.1f tiles)" % [strip.size(), area])
+	# A line right across the section reaches both its edges, where the next section's goes on.
+	var across := {}
+	for x in 16:
+		across[Vector2i(x, 4)] = [3, 4]
+		across[Vector2i(4, x)] = [3, 4] if x != 4 else [3, 5]
+	for x in range(3, 6):
+		across.erase(Vector2i(4, x))
+	across[Vector2i(4, 4)] = [3, 4]
+	var reach := Rect2(32, 18, 0, 0)
+	for r in _tops(_apart_run(across, true)):
+		reach = reach.merge(r)
+	_check(reach.is_equal_approx(Rect2(0, 0, 64, 64)), "apart: lines go on to the section's edges (%s)" % reach)
+	# The bounds the ground and the culling use are the mesh's own.
+	var boxed := _apart_run(field, true)
+	_check(boxed.aabb.is_equal_approx(boxed.mesh.get_aabb()), "apart: worker aabb is the mesh's")
+	# A belt bus (a field of them), a cliff, and any tier past the first: as before.
+	var bus := {}
+	for y in range(4, 8):
+		for x in range(2, 14):
+			bus[Vector2i(x, y)] = [3, 8]
+	bus[Vector2i(2, 12)] = [4, 5]
+	var on := _apart_run(bus, true)
+	var off := _apart_run(bus, false)
+	_check(_cmp(on.solid_arrays, off.solid_arrays) == 0.0 and on.tri_count == off.tri_count, "apart: a belt bus and a cliff stay as they were")
+	_check(_cmp(_apart_run(field, true, 1).solid_arrays, _apart_run(field, false, 1).solid_arrays) == 0.0, "apart: only in the nearest ring's detail")
 
 
 func _test_sample_grid(pal: Pal, rng: RandomNumberGenerator) -> void:

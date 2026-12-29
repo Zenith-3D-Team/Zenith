@@ -12,6 +12,7 @@ signal closed
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
+const Controls := preload("res://scripts/player/controls.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const ControlsInfo := preload("res://scripts/menu/controls_info.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
@@ -90,11 +91,11 @@ func _input(event: InputEvent) -> void:
 	if _capturing == "":
 		return
 	var key := event as InputEventKey
-	if key == null or not key.pressed or key.echo:
-		return
+	if key != null and key.pressed:
+		get_viewport().set_input_as_handled()
+	if not Controls.captures(event):
+		return  # a modifier held waits for the key it goes with, or for being let go
 	get_viewport().set_input_as_handled()
-	if key.physical_keycode in [KEY_SHIFT, KEY_CTRL, KEY_ALT, KEY_META]:
-		return  # a modifier on its own: wait for the key it goes with
 	var target := _capturing
 	_capturing = ""
 	if key.physical_keycode != KEY_ESCAPE:

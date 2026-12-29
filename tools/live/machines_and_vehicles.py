@@ -115,6 +115,14 @@ def check_circuits(c, hello):
                  'b.logistic_condition.first_signal.name)')
     live_lib.report(out == "true iron-plate≥7 true true signal-S true copper-plate",
            "set_cc writes an inserter's enable condition, hand read mode, stack size signal, logistic condition", out)
+    # One filter changed: the others keep their quality (the client sends every slot's item).
+    lua_on("fast-inserter", 'e.set_filter(1, { name = "iron-plate", quality = "rare", comparator = "≥" }) e.set_filter(2, "coal")')
+    c.send({"t": "set_inserter", "u": ents["fast-inserter"][0], "f": ["iron-plate", "copper-plate"]})
+    c.pump(0.4, every=hello)
+    out = lua_on("fast-inserter", 'local a, b = e.get_filter(1), e.get_filter(2) rcon.print(a.name .. "/" .. tostring(a.quality) .. "/" .. '
+                 'tostring(a.comparator) .. " " .. b.name)')
+    live_lib.report(out == "iron-plate/rare/≥ copper-plate", "set_inserter: changing one filter keeps the others' quality", out)
+    lua_on("fast-inserter", "for i = 1, 2 do e.set_filter(i, nil) end")
     g = open_gui("fast-inserter")
     f = (g.get("cc") or {}).get("f", {})
     live_lib.report(f.get("circuit_enable_disable") == 1 and f.get("circuit_hand_read_mode") == "hold"
@@ -207,6 +215,57 @@ def check_circuits(c, hello):
     open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": sections[:1]}}, wait=0.4)
     out = lua_on("constant-combinator", 'rcon.print(e.get_control_behavior().sections_count)')
     live_lib.report(out == "1", "constant combinator: remove_section", out)
+    # A section in a logistic group: the group's filters are other buildings' and characters' requests too, with a
+    # maximum, a planet, sources and a quality comparison the window doesn't show. Only what was changed is written.
+    # (The game takes a range of qualities with a count of 0 alone.)
+    lua_on("constant-combinator", 'local s = e.get_control_behavior().get_section(1) s.group = "f3d kept" s.filters = { '
+           '{ value = { type = "item", name = "iron-plate", quality = "uncommon", comparator = "≥" }, min = 0, max = 200, import_from = "nauvis", '
+           'minimum_delivery_count = 25, request_from = "all" }, { value = { type = "item", name = "copper-plate", quality = "normal", comparator = "=" }, min = 10, max = 20, '
+           'request_from = "platforms" } }')
+    kept = ('local out = {} for _, f in ipairs(e.get_control_behavior().get_section(1).filters) do out[#out + 1] = f.value.name .. "/" .. '
+            'f.value.quality .. "/" .. f.value.comparator .. "/" .. f.min .. "/" .. tostring(f.max) .. "/" .. '
+            'tostring(type(f.import_from) == "string" and f.import_from or f.import_from and f.import_from.name) .. "/" .. tostring(f.minimum_delivery_count) .. "/" .. '
+            'tostring(f.request_from) end '
+            'rcon.print(tostring(e.get_control_behavior().enabled) .. " " .. table.concat(out, ","))')
+    before = lua_on("constant-combinator", kept)
+    shown = (open_gui("constant-combinator").get("cb") or {}).get("sections") or []
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": False, "sections": shown}}, wait=0.4)
+    out = lua_on("constant-combinator", kept)
+    live_lib.report(before.startswith("true iron-plate/uncommon/≥/0/200/nauvis/25/all,copper-plate/normal/=/10/20/") and before.endswith("/platforms") and out == before.replace("true ", "false ", 1),
+           "constant combinator: its switch leaves its logistic group's maximums, planets, sources and comparisons alone", f"{before} -> {out}")
+    if shown and shown[0].get("s"):
+        shown[0]["s"][1][2] = 15
+        shown.append({"g": "", "on": 1, "m": 1, "s": [["virtual", "signal-A", 5]]})
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": shown}}, wait=0.4)
+    out = lua_on("constant-combinator", kept)
+    live_lib.report(out == before.replace("/10/20/", "/15/20/", 1), "constant combinator: a changed count changes only that", f"{before} -> {out}")
+    if shown and shown[0].get("s"):
+        shown[0]["s"][0][2] = 80
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": shown}}, wait=0.4)
+    out = lua_on("constant-combinator", kept)
+    live_lib.report(out.startswith("true iron-plate/uncommon/=/80/200/nauvis/25/all,copper-plate/normal/=/15/20/"),
+           "constant combinator: a count given to a range of qualities is taken by the game, the rest kept", f"{before} -> {out}")
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": shown[1:]}}, wait=0.4)
+    out = lua_on("constant-combinator", 'local b = e.get_control_behavior() local s = b.get_section(1) '
+                 'rcon.print(b.sections_count .. " [" .. s.group .. "] " .. #s.filters .. " " .. s.filters[1].value.name)')
+    live_lib.report(out == "1 [] 1 signal-A", "constant combinator: deleting a grouped section leaves the next its own signals", out)
+    # Joining the group and changing something else before the answer, then leaving it.
+    members = ('local s = e.get_control_behavior().get_section(1) local out = {} for _, f in ipairs(s.filters) do out[#out + 1] = f.value.name .. "/" .. f.min .. "/" .. '
+               'tostring(f.max) end rcon.print("[" .. s.group .. "] " .. s.multiplier .. " " .. table.concat(out, ","))')
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": [{"g": "f3d kept", "on": 1, "m": 1}]}}, wait=0.4)
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": [{"g": "f3d kept", "on": 1, "m": 3}]}}, wait=0.4)
+    out = lua_on("constant-combinator", members)
+    live_lib.report(out == "[f3d kept] 3 iron-plate/80/200,copper-plate/15/20", "constant combinator: a section joined to a group has the group's signals, untouched", out)
+    lua_on("constant-combinator", 'e.get_control_behavior().get_section(1).group = ""')
+    print("INFO what the game keeps in a section after group = '':", lua_on("constant-combinator", members))
+    lua_on("constant-combinator", 'e.get_control_behavior().get_section(1).group = "f3d kept"')
+    shown = (open_gui("constant-combinator").get("cb") or {}).get("sections") or [{}]
+    shown[0]["g"] = ""
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": shown}}, wait=0.4)
+    out = lua_on("constant-combinator", members)
+    live_lib.report(out == "[] 3 iron-plate/80/200,copper-plate/15/20", "constant combinator: a section that leaves its group keeps the signals", out)
+    lua_on("constant-combinator", 'pcall(function() e.force.delete_logistic_group("f3d kept") end)')
+    open_gui("constant-combinator", {"t": "set_cb", "cb": {"enabled": True, "sections": sections[:1]}}, wait=0.4)
     decider = {"conditions": [
         {"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 5, "first_signal_networks": {"red": True, "green": False}},
         {"first_signal": {"type": "virtual", "name": "signal-A"}, "comparator": "=", "second_signal": {"type": "virtual", "name": "signal-B"},
@@ -233,6 +292,13 @@ def check_circuits(c, hello):
                                   "quality_destination_signal": {"type": "virtual", "name": "signal-each"}},
              "time": {"game_tick_signal": {"type": "virtual", "name": "signal-T"}},
              "quality-select": {"select_highest_quality": False}}
+    # What the window sends when a mode is picked: the operation alone. The API doc marks quality transfer's output
+    # signal as required, so the game may refuse it, and the mode could then never be chosen.
+    open_gui("selector-combinator", {"t": "set_cb", "cb": {"operation": "select"}}, wait=0.3)
+    open_gui("selector-combinator", {"t": "set_cb", "cb": {"operation": "quality-transfer"}}, wait=0.3)
+    cb = open_gui("selector-combinator", wait=0.6).get("cb") or {}
+    live_lib.report(cb.get("operation") == "quality-transfer",
+           "selector: quality transfer can be picked with no signal yet", str(cb)[:300])
     bad = []
     for op, extra in modes.items():
         open_gui("selector-combinator", {"t": "set_cb", "cb": {"operation": op, **extra}}, wait=0.3)
@@ -1072,6 +1138,40 @@ t.w.health = 100""".replace("\n", " "))
             "storage.f3d.puppet.get_main_inventory().remove({ name = 'repair-pack', count = 3 }) storage.f3d_repair = nil rcon.print('ok')")
 
 
+def _check_equipment_requests(c, hello, at):
+    """A tank whose item request proxy still waits for equipment (`grid_count`, as one built from a blueprint has it) and
+    has a battery in its grid marked to come out: `modreq` on its trunk, a request, a removal and both taken back, leaves
+    both of the equipment's plans as they are. modules.lua writes removal_plan in a pcall: a plan the game refuses shows
+    here as an `out:` that didn't follow the click."""
+    find = f"local e = game.get_entity_by_unit_number({at['u']}) local p = e.item_request_proxy "
+    plans = ("local function flat(plans) local t = {} for _, pl in pairs(plans or {}) do "
+             "if (pl.items.grid_count or 0) > 0 then t[#t + 1] = pl.id.name .. '=' .. pl.items.grid_count end "
+             "for _, at in pairs(pl.items.in_inventory or {}) do t[#t + 1] = pl.id.name .. '@' .. at.stack end end "
+             "table.sort(t) return table.concat(t, ' ') end "
+             "rcon.print(p and ('in: ' .. flat(p.insert_plan) .. ', out: ' .. flat(p.removal_plan) .. ';') or 'no proxy')")
+    put = live_lib.mod_lua(f"{find} rcon.print(e.grid and e.grid.put({{ name = 'battery-equipment' }}) and "
+                           "e.grid.count('battery-equipment') or 'none')")
+    live_lib.report(put == "1", "equipment requests: a battery in the tank's grid", put)
+    made = live_lib.mod_lua(f"{find} if not p then p = e.surface.create_entity({{ name = 'item-request-proxy', position = e.position, "
+                            "force = e.force, target = e, modules = { { id = { name = 'energy-shield-equipment' }, "
+                            "items = { grid_count = 2 } } }, removal_plan = { { id = { name = 'battery-equipment' }, "
+                            f"items = {{ grid_count = 1 }} }} }} }}) end {plans}")
+    live_lib.report(made == "in: energy-shield-equipment=2, out: battery-equipment=1;",
+                    "equipment requests: a tank's proxy waits for two shields and for its battery to come out", made)
+    got = []
+    for cmd in ({"item": "iron-plate", "n": 5, "s": 5}, {"rm": 1, "s": 1}, {"clr": 1, "s": 1}, {"clr": 1, "s": 5}):
+        c.send({"t": "modreq", **at, "role": "trunk", **cmd})
+        c.pump(0.6, every=hello)
+        got.append(live_lib.mod_lua(find + plans))
+    live_lib.report(got == ["in: energy-shield-equipment=2 iron-plate@4, out: battery-equipment=1;",
+                            "in: energy-shield-equipment=2 iron-plate@4, out: battery-equipment=1 iron-plate@0;",
+                            "in: energy-shield-equipment=2 iron-plate@4, out: battery-equipment=1;",
+                            "in: energy-shield-equipment=2, out: battery-equipment=1;"],
+                    "equipment requests: a trunk slot's request, removal and both cancelled keep the shields asked for and "
+                    "the battery marked to come out", str(got))
+    live_lib.mod_lua(f"{find} if p then p.destroy() end if e.grid then e.grid.clear() end rcon.print('ok')")
+
+
 def check_vehicle_items(c, hello):
     """N2, N3, N4: the bridge's commands on vehicles in the real game. N2: Ctrl+click (`fast`) on a car, a tank, a
     spidertron, a locomotive and a cargo wagon (LuaEntity.insert: fuel to the fuel slot, ammo to the ammo slots, the
@@ -1166,6 +1266,7 @@ def check_vehicle_items(c, hello):
     live_lib.report(count("car", "fuel", "wood") == 10 and count("car", "car_ammo", "firearm-magazine") == 10,
            "N2: and leaves the car's fuel and ammo where they are",
            f"fuel {count('car', 'fuel', 'wood')} wood, ammo {count('car', 'car_ammo', 'firearm-magazine')} magazines")
+    _check_equipment_requests(c, hello, target("tank"))
     w0 = main("wood")
     msgs = fast("locomotive")
     texts = [m["text"] for m in live_lib.of_type(msgs, "msg")]
@@ -1219,13 +1320,14 @@ def check_vehicle_items(c, hello):
             live_lib.report(left in ("4", "5") and main("wood") == w0, f"N2: Ctrl+click on a {name} with an empty hand leaves its fuel",
                    f"fuel 5 -> {left}, main wood {w0} -> {main('wood')}, {texts}")
     # A lab's packs and a gun turret's ammo are taken, as before the fuel fix (Factorio's wiki only says "takes
-    # anything the entity has"; whether Factorio does for these is the owner's to try).
+    # anything the entity has"; whether Factorio does for these is the owner's to try). The turret stands still: one that
+    # shoots has nothing left to take when a busy PC holds this test up.
     holders = [("lab", x + 5, y + 10.5, "lab_input", "automation-science-pack"),
                ("gun-turret", x + 9, y + 10, "turret_ammo", "firearm-magazine")]
     lua = "local c = storage.f3d.puppet local out = {} "
     for name, hx, hy, inv, item in holders:
         lua += (f'local e = c.surface.create_entity({{ name = "{name}", position = {{ {hx}, {hy} }}, force = c.force, raise_built = true }}) '
-                f"if e then e.get_inventory(defines.inventory.{inv}).insert({{ name = '{item}', count = 3 }}) end "
+                f"if e then e.get_inventory(defines.inventory.{inv}).insert({{ name = '{item}', count = 3 }}) e.disabled_by_script = true end "
                 'out[#out + 1] = e and (e.unit_number .. " " .. e.position.x .. " " .. e.position.y) or "0 0 0" ')
     vals = live_lib.mod_lua(lua + 'rcon.print(table.concat(out, " "))').split()
     live_lib.mod_lua(f"storage.f3d.puppet.teleport({{ {x + 6}, {y + 7} }})")
@@ -1236,16 +1338,24 @@ def check_vehicle_items(c, hello):
             continue
         u = int(float(vals[3 * i]))
         ents[name] = (u, float(vals[3 * i + 1]), float(vals[3 * i + 2]))
-        total = lambda: live_lib.mod_lua(f"rcon.print(storage.f3d.puppet.get_item_count('{item}'))")
-        t0 = total()
+        # Counted inventory by inventory: a turret's magazines may go into the character's ammo slots. And magazines by the
+        # shots left in them: two opened ones go together into one, as in Factorio.
+        counts = lambda: live_lib.mod_lua(
+            f"local item, size = '{item}', prototypes.item['{item}'].type == 'ammo' and prototypes.item['{item}'].magazine_size "
+            "local function units(i) local n = 0 for k = 1, i and #i or 0 do local st = i[k] if st.valid_for_read and st.name == item then "
+            "n = n + (size and (st.count - 1) * size + st.ammo or st.count) end end return n end "
+            f"local held = 0 for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ name = '{name}', position = {{ {ents[name][1]}, {ents[name][2]} }}, radius = 0.5 }})) do "
+            f"if e.unit_number == {u} then held = units(e.get_inventory(defines.inventory.{inv})) end end "
+            "local c, n, out = storage.f3d.puppet, 0, '' for _, k in ipairs({ 'character_main', 'character_ammo', 'character_trash' }) do "
+            "local m = units(c.get_inventory(defines.inventory[k])) n = n + m out = out .. ' ' .. m end "
+            "rcon.print(held .. ' ' .. n .. ' =' .. out .. ', items ' .. c.get_item_count(item))")
+        t0 = counts()
         msgs = fast(name)
-        left = live_lib.mod_lua(f"local n = -1 for _, e in pairs(storage.f3d.puppet.surface.find_entities_filtered({{ name = '{name}', "
-                       f"position = {{ {ents[name][1]}, {ents[name][2]} }}, radius = 0.5 }})) do "
-                       f"if e.unit_number == {u} then n = e.get_inventory(defines.inventory.{inv}).get_item_count('{item}') end end rcon.print(n)")
-        t1 = total()
-        live_lib.report(left == "0" and t0.isdigit() and t1.isdigit() and int(t1) - int(t0) >= 2,  # (2.1.24 counted 30 -> 32 once: into the ammo slots)
+        t1 = counts()
+        (held, had), (left, has) = (tuple(int(v) for v in s.split()[:2]) for s in (t0, t1))
+        live_lib.report(left == 0 and has - had == held > 0,
                f"N2: Ctrl+click on a {name} with an empty hand takes its {item}, as before",
-               f"left {left}, the character's {t0} -> {t1}, {[m['text'] for m in live_lib.of_type(msgs, 'msg')]}")
+               f"the {name}'s and the character's (magazines by their shots): {t0} -> {t1}, {[m['text'] for m in live_lib.of_type(msgs, 'msg')]}")
 
     # --- N3: the vehicle's guns while the character sits in it ---
     def enter(k, dx=0.0, dy=2.5):

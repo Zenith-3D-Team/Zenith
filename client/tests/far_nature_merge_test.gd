@@ -39,5 +39,23 @@ func _init() -> void:
 	n.groups = [[_bake(), xf, null, true]]
 	n.run()
 	check(n.mesh.get_surface_count() == 1 and n.mesh.surface_get_material(0) == FarChunks.nature_material(), "trees only: one matte surface")
+	# --tree-impostor-atlas: a tree with pictures becomes one quad; a charred or bare one keeps its puffs.
+	var native: Object = FarChunks.Bake._ensure_bake_native()
+	check(native != null and native.has_method(&"impostor_quads"), "native library")
+	if native != null and native.has_method(&"impostor_quads"):
+		var tree: Variant = _bake()
+		tree.imp_layer = 8
+		tree.imp = {"center_y": 1.0, "half": 2.0}
+		var bare := Transform3D(Basis(), Vector3(9, 0, 0))
+		bare.basis.z.y = float(1 | (15 << 9)) / 1073741824.0
+		var q := FarChunks.Merge.new()
+		q.material = FarChunks.material()
+		q.nature_material = FarChunks.nature_material()
+		q.impostor_material = StandardMaterial3D.new()
+		q.groups = [[tree, [xf[0], xf[1], bare], null, true]]
+		q.run()
+		check(q.mesh != null and q.mesh.get_surface_count() == 2, "puffs' surface and the quads'")
+		check(q.triangles == 5, "two quads and the bare tree's one triangle")
+		check(q.mesh.surface_get_material(1) == q.impostor_material, "the last surface is the pictures'")
 	print("far_nature_merge_test: %s" % ("PASS" if fails == 0 else "FAILS %d" % fails))
 	quit(1 if fails else 0)

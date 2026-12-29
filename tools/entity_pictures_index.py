@@ -26,6 +26,7 @@ import icon_index  # noqa: E402
 OUT = os.path.join(icon_index.REPO, "client", "data", "entity_pictures.json")
 MOD = os.path.join(icon_index.REPO, "mod", "factorio-3d-bridge")
 # Only the mods Zenith's own entities come from: a player's other mods come with a game's list.
+PICTURES = ("n", "e", "s", "w", "kn", "ke", "ks", "kw")  # (the list's records say more: gfx_extract.lua add_facts)
 MODS = ("__base__/", "__core__/", "__space-age__/", "__quality__/", "__elevated-rails__/")
 
 
@@ -80,7 +81,7 @@ def main():
     out = {}
     for i in range(1, len(entries) + 1):
         e = entries[i]
-        rec = from_lua(lua, ex.NULL, e[4])
+        rec = {k: v for k, v in (from_lua(lua, ex.NULL, e[4]) or {}).items() if k in PICTURES}
         if rec and all(str(f).startswith(MODS) for f in files(rec)):
             out[str(e[3])] = rec
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:

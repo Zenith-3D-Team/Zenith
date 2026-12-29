@@ -35,10 +35,12 @@ const END_DEAD := 0
 const END_SINK := 1
 const END_OBSERVED := 2
 const END_NEXT := 3
+const END_SPLIT := 4
 const SH_STRAIGHT := 0
 const SH_CURVE := 1
 const SH_HIDDEN := 2
 const SH_SPLITTER := 3
+const SH_LOADER := 4
 
 const BUS_ROW_HOLDS := 4096
 const BUS_ROW_FLOW := 8192
@@ -94,6 +96,8 @@ func _init() -> void:
 		opt_whole_carry_guard, opt_sink_shift_cap, opt_cross_piece_ask, opt_rw_coalesce_override, opt_pc_escalate])
 
 	_test_case1_whole_pullback_ask()
+	_test_asks_while_busy()
+	_test_asks_in_view()
 	_test_case2_batch_and_rw_coalesce()
 	_test_case3_end_sink_shift_cap()
 	_test_grew_4_to_7_carry_guard()
@@ -110,6 +114,13 @@ func _init() -> void:
 	_test_sink_shift_rehold_stop_go()
 	_test_hidden_gap_overcap()
 	_test_ew_budget_isolated_transition()
+	_test_creep_budget()
+	_test_edge_names()
+	_test_edge_names_after()
+	_test_moving_line_through_rebuild()
+	_test_moving_line_new_front()
+	_test_take_order()
+	_test_take_read_window()
 	_test_packed_no_dup()
 	_test_same_line_keep()
 	_test_ring_wrap_turbo_120()
@@ -244,6 +255,96 @@ func _test_case1_whole_pullback_ask() -> void:
 	var inv: PackedInt64Array = e.call("invariant_counts")
 	_ok(inv == _zero7(), "case1: invariant_counts zero7 (got %s)" % inv)
 	_ok(bool(e.call("ledger_ok")), "case1: ledger_ok")
+
+
+# 1b. The requests come out while the worker still has work. A staged job counts as work, so "busy" is certain here, not a race.
+func _test_asks_while_busy() -> void:
+	for each_job: bool in [true, false]:
+		var e := _new_eng()
+		e.call("set_asks_each_job", each_job)
+		e.call("build", PackedInt64Array([
+			1112, 256, 16, -1, END_DEAD, SH_STRAIGHT,
+			1122, 256, 16, 1112, END_DEAD, SH_STRAIGHT,
+			1120, 256, 16, 1122, END_DEAD, SH_STRAIGHT,
+		]), PackedInt64Array([
+			1112, 13, 2827, 7, 1,
+			1112, 77, 258993643, 7, 1,
+			1112, 141, 258985553, 7, 1,
+			1112, 205, 258986757, 7, 1,
+			1122, 13, 258993918, 7, 1,
+			1122, 77, 258994319, 7, 1,
+			1122, 215, 258994816, 7, 1,
+			1120, 151, 258979662, 7, 1,
+		]), 100)
+		e.call("set_defer", true)
+		e.call("observe_wire_async", [{"sl": PackedInt64Array([
+			1120, 100, 4,
+			258986757, 7, 13, 1,
+			258993918, 7, 77, 1,
+			258994319, 7, 141, 1,
+			258994816, 7, 205, 1,
+		])}], 100)
+		e.call("wait")
+		e.call("observe_wire_async", [], 101)
+		var busy: bool = e.call("busy")
+		var asks: PackedInt64Array = e.call("take_wire_asks_leveled")
+		_ok(busy, "asks_while_busy: the engine has work left")
+		if each_job:
+			_ok(_ask_level_for(asks, 1122) == 5, "asks_while_busy: the finished job's request is there (got %s)" % asks)
+			_ok((e.call("take_wire_asks_leveled") as PackedInt64Array).is_empty(), "asks_while_busy: and handed over once")
+		else:
+			_ok(asks.is_empty(), "asks_while_busy, off: held back until the engine is idle, as before (got %s)" % asks)
+		e.call("wait")
+		asks = e.call("take_wire_asks_leveled")
+		_ok(_ask_level_for(asks, 1122) == (0 if each_job else 5), "asks_while_busy: once in all, switch %s (got %s)" % [each_job, asks])
+
+
+## An engine that only wants lanes read again.
+class AskingEngine extends RefCounted:
+	var wants := PackedInt64Array()
+
+	func take_wire_asks_leveled() -> PackedInt64Array:
+		var w := wants
+		wants = PackedInt64Array()
+		return w
+
+
+# 1c. Of the engine's requests those for lanes in view go out, at most ASKS_A_TAKE at a time, and each lane once.
+func _test_asks_in_view() -> void:
+	var was: Array = [BeltV2.det_split, BeltV2.fullread_ask_suppress, BeltV2.async_on, BeltV2.asks_each_job]
+	BeltV2.det_split = true
+	BeltV2.fullread_ask_suppress = true
+	BeltV2.async_on = false
+	for each_job: bool in [true, false]:
+		BeltV2.asks_each_job = each_job
+		var lm := PackedInt64Array()
+		var all := PackedInt64Array()
+		var far_lane := 8001 + 8 * 300
+		for i in 301:  # (300 lanes side by side at x 1 to 4, one at x 100)
+			var key := 8001 + 8 * i
+			var x := 256 * 100 if key == far_lane else 256 + 2 * i
+			lm.append_array(PackedInt64Array([key, i + 1, 256, 16, x, 0, 0, 0, x, 256, 0, -1]))
+			all.append_array(PackedInt64Array([key, 5]))
+		var ad: RefCounted = BeltV2.new()
+		ad.call("route", [{"t": "bs", "k": 100, "p": 6, "part": 1, "parts": 1, "lm": lm}])
+		ad.newest = 100
+		_ok(ad.has_v2(8001) and ad.has_v2(far_lane), "asks_in_view: the lanes are the engine's")
+		var eng := AskingEngine.new()
+		ad.eng = eng
+		eng.wants = PackedInt64Array([8001, 5, far_lane, 5, 8001, 5])
+		ad.ask_view = Rect2(-5, -5, 20, 20)
+		var got: Dictionary = ad.call("take_asks_leveled")
+		var want := PackedInt64Array([8001]) if each_job else PackedInt64Array([8001, far_lane])
+		_ok(got["l"] == want, "asks_in_view: lanes out of view are let go, switch %s (got %s)" % [each_job, got])
+		ad._inflight_asks.clear()
+		eng.wants = all
+		got = ad.call("take_asks_leveled")
+		var n: int = (got["l"] as PackedInt64Array).size()
+		_ok(n == (BeltV2.ASKS_A_TAKE if each_job else 301), "asks_in_view: a flood is cut to what a take may hold, switch %s (got %d)" % [each_job, n])
+	BeltV2.det_split = was[0]
+	BeltV2.fullread_ask_suppress = was[1]
+	BeltV2.async_on = was[2]
+	BeltV2.asks_each_job = was[3]
 
 
 # 2. Case 2: Chain 360 (2782 -> 2222 -> 2220 -> 2216), same-tick batch + coalesced rw.
@@ -929,13 +1030,6 @@ func _test_temp_ttl_recovery_ask() -> void:
 	_ok(a_off.is_empty(), "temp_ttl(d): off emits zero asks (got %s)" % a_off)
 	_ok(int((e_off.call("wire_stats") as Dictionary).get("temp_tracked", -1)) == 0, "temp_ttl(d): off clears tracking")
 
-	# (e) Adapter flag parsing (--belt-v2-temp-ttl=off / =180).
-	var saved_ttl: int = BeltV2.temp_ttl
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-temp-ttl=off"]))
-	_ok(BeltV2.temp_ttl == 0, "temp_ttl(e): --belt-v2-temp-ttl=off sets 0 (got %d)" % BeltV2.temp_ttl)
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-temp-ttl=180"]))
-	_ok(BeltV2.temp_ttl == 180, "temp_ttl(e): --belt-v2-temp-ttl=180 sets 180 (got %d)" % BeltV2.temp_ttl)
-	BeltV2.temp_ttl = saved_ttl
 
 	# (f) Non-PROV_TEMP provisional UID (e.g. fill_loaders bit51 only) is NOT flagged as a TEMP placeholder ask.
 	var e_fl := _new_eng()
@@ -1097,13 +1191,6 @@ func _test_sink_shift_rehold_stop_go() -> void:
 	_ok(it_off.size() >= 8 and int(it_off[0]) == 14652 and int(it_off[3]) == 40,
 		"sink_shift_rehold(off,280): control drains 14624 and shifts 14652 to 40 (got %s)" % [it_off])
 
-	# Adapter flag parsing (--belt-v2-sink-shift-rehold=off / =on).
-	var saved_rehold: bool = BeltV2.sink_shift_rehold
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-sink-shift-rehold=off"]))
-	_ok(not BeltV2.sink_shift_rehold, "sink_shift_rehold(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-sink-shift-rehold=on"]))
-	_ok(BeltV2.sink_shift_rehold, "sink_shift_rehold(flag): =on sets true")
-	BeltV2.sink_shift_rehold = saved_rehold
 
 
 # 14. Wave 5-1: SHAPE_HIDDEN over-cap observed_gap (stream.bin 176627: len=256, spd=8, 20 items spaced 12..13).
@@ -1208,12 +1295,370 @@ func _test_hidden_gap_overcap() -> void:
 	_ok(int(e_norm.call("piece_items", 176699).size() / 4) == 4 and bool(e_norm.call("ledger_ok")),
 		"hidden_gap(on): normal-capacity SHAPE_HIDDEN unaffected")
 
-	var saved_hg: bool = BeltV2.hidden_gap
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-hidden-gap=off"]))
-	_ok(not BeltV2.hidden_gap, "hidden_gap(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-hidden-gap=on"]))
-	_ok(BeltV2.hidden_gap, "hidden_gap(flag): =on sets true")
-	BeltV2.hidden_gap = saved_hg
+
+
+# 15c. (--belt-v2-edge-names) A full lane leading out, and a read of a belt in its middle that has every item where the engine has it,
+# under the names one item back. names: the lane stands: only names change. kind: one item is of another kind: that is no name.
+# loader: a loader drains the lane's end, single items and stacks: as before. moved: the lane really went on by one item between two
+# reads. mixed: kinds that come round every 2 or 4 items, the lane went on by as many: all matches though they are other items.
+func _test_edge_names() -> void:
+	const N := 6
+	var other := {}
+	for on: bool in [true, false]:
+		for case: String in ["names", "kind", "loader1", "loader4", "moved", "mixed2", "mixed4"]:
+			var e := _new_eng()
+			e.call("set_window", 64)
+			e.call("set_relabel", true)
+			e.call("set_edge_names", on)
+			e.call("set_sink_guess_new", false)
+			var stack := 4 if case == "loader4" else 1
+			var period: int = {"mixed2": 2, "mixed4": 4}.get(case, 1)
+			var by: int = period # items the game's lane is ahead by
+			var recs := PackedInt64Array()
+			var its := PackedInt64Array()
+			for b in N:
+				recs.append_array(PackedInt64Array([900 + b * 8, 256, 24, -1 if b == 0 else 892 + b * 8, END_SINK, SH_LOADER if case.begins_with("loader") and b == 0 else SH_STRAIGHT]))
+				for q in 4:
+					its.append_array(PackedInt64Array([900 + b * 8, 64 * q, 100 + b * 4 + q, 2 + (b * 4 + q) % period, stack]))
+			e.call("build", recs, its, 100)
+			e.call("sink", 100, 900, 0, 0, 0)
+			var read := func(piece: int, tick: int) -> void:
+				var o := PackedInt64Array([OBS_READ, 900 + piece * 8, tick, 4])
+				for q in 4:
+					var i := piece * 4 + q + by
+					o.append_array(PackedInt64Array([100 + i if i < N * 4 else 500 + i, 9 if case == "kind" and q == 0 else 2 + i % period, 64 * q, stack]))
+				e.call("observe", o, tick)
+			read.call(2, 104)
+			var tag := "edge_names=%s, %s" % ["on" if on else "off", case]
+			var ids := func() -> Array:
+				var all: PackedInt64Array = e.call("items")
+				var u := {}
+				for i in range(0, all.size(), 5):
+					u[all[i]] = true
+				return [int(all.size() / 5), u.size()]
+			var n: Array = ids.call()
+			_ok(n[0] == n[1], "%s: no name twice (%s)" % [tag, n])
+			if case in ["kind", "loader1", "loader4"]:
+				var got := Array(e.call("piece_items", 916))
+				if on:
+					other[case] = got
+				else:
+					_ok(other[case] == got, "%s: the same with it on or off (%s, %s)" % [tag, other[case], got])
+			else:
+				_ok((n[0] == N * 4) == on, "%s: %s (%s of %d items left)" % [tag, "no item goes" if on else "as before, items go", n[0], N * 4])
+			# the other belts read after it, front to back: at the end every belt is as read
+			for b in N:
+				read.call(b, 110 + b * 6)
+			n = ids.call()
+			_ok(n[0] == n[1], "%s: read all over: no name twice (%s)" % [tag, n])
+			if on and not case.begins_with("loader"):
+				var wrong := 0
+				for b in N:
+					var p := Array(e.call("piece_items", 900 + b * 8))
+					for q in 4:
+						var i := b * 4 + q + by
+						if p.size() != 16 or not p.has(100 + i if i < N * 4 else 500 + i):
+							wrong += 1
+				_ok(wrong == 0 and n[0] == N * 4, "%s: read all over: every name where the game has it (%d wrong, %s items)" % [tag, wrong, n[0]])
+			_ok(bool(e.call("ledger_ok")), "%s: ledger kept" % tag)
+
+
+# 15e. (--belt-v2-edge-names) What comes after a rename. The game's full lane leading out went on by one item, its splitter let one
+# in from the belt behind; the read of the lane's last belt says so, its last name is the one the engine has in front of the
+# splitter. Then a hand takes by name: one of the new names, a name of another belt, or one dated before the read. Then the
+# lane is let go: the splitter goes on.
+func _test_edge_names_after() -> void:
+	const N := 4
+	const IN0 := 8101
+	const IN1 := 8102
+	const OUT0 := 8103
+	const OUT1 := 8104
+	for case: String in ["none", "take new name", "take other belt", "take before the read"]:
+		var e := _new_eng()
+		e.call("set_window", 64)
+		e.call("set_relabel", true)
+		e.call("set_edge_names", true)
+		e.call("set_sink_guess_new", false)
+		var recs := PackedInt64Array()
+		var its := PackedInt64Array()
+		for b in N:
+			recs.append_array(PackedInt64Array([900 + b * 8, 256, 24, -1 if b == 0 else 892 + b * 8, END_SINK, SH_STRAIGHT]))
+			for q in 4:
+				its.append_array(PackedInt64Array([900 + b * 8, 64 * q, 100 + b * 4 + q, 2, 1]))
+		recs.append_array(PackedInt64Array([OUT0, 128, 24, 900 + (N - 1) * 8, END_SINK, SH_SPLITTER, OUT1, 128, 24, -1, END_DEAD, SH_SPLITTER,
+			IN0, 179, 24, -1, END_SPLIT, SH_SPLITTER, IN1, 179, 24, -1, END_SPLIT, SH_SPLITTER]))
+		its.append_array(PackedInt64Array([OUT0, 0, 116, 2, 1, OUT0, 64, 117, 2, 1, OUT1, 0, 201, 2, 1, OUT1, 64, 202, 2, 1,
+			IN0, 0, 118, 2, 1, IN0, 64, 119, 2, 1]))
+		e.call("build", recs, its, 100)
+		e.call("set_junctions", PackedInt64Array([1, 100, 0, IN0, IN1, OUT0, OUT1, -1, -1, 0, 0]))
+		e.call("sink", 100, 900, 0, 0, 0)
+		e.call("step_to", 104)
+		var count := func() -> Array:
+			var all: PackedInt64Array = e.call("items")
+			var u := {}
+			for i in range(0, all.size(), 5):
+				u[all[i]] = true
+			return [int(all.size() / 5), u.size()]
+		var start: int = count.call()[0]
+		# the belt before the splitter in the game's state: 117 and 118 stand on it now
+		e.call("observe", PackedInt64Array([OBS_READ, OUT0, 104, 2, 117, 2, 0, 1, 118, 2, 64, 1]), 104)
+		var tag := "after edge_names, %s" % case
+		_ok(Array(e.call("piece_items", OUT0)).slice(0, 1) == [117] and int(e.call("find_uid", 118)) == int(e.call("find_uid", 117)), "%s: the belt has the read's names" % tag)
+		_ok(count.call() == [start, start], "%s: none gone, no name twice (%s of %d)" % [tag, count.call(), start])
+		var gone := 0
+		if case != "none":
+			var uid: int = {"take new name": 118, "take other belt": 105, "take before the read": 116}[case]
+			gone = 1
+			e.call("step_to", 108)
+			e.call("take", 102 if case == "take before the read" else 108, uid, 908 if uid == 105 else OUT0)
+			_ok(count.call() == [start - 1, start - 1], "%s: one item gone, no name twice (%s of %d)" % [tag, count.call(), start])
+			_ok(int(e.call("find_uid", uid)) < 0, "%s: the one taken is gone" % tag)
+		# the read of the belt behind the splitter: 119 is in front now
+		e.call("observe", PackedInt64Array([OBS_READ, IN0, 110, 1, 119, 2, 0, 1]), 110)
+		_ok(count.call()[0] == count.call()[1], "%s: belt behind the splitter read: no name twice (%s)" % [tag, count.call()])
+		e.call("sink", 112, 900, 1, -1, 0)
+		e.call("step_to", 200)
+		_ok(_piece_count(e, IN0) == 0, "%s: let go, the splitter goes on (%d left before it)" % [tag, _piece_count(e, IN0)])
+		_ok(count.call()[0] == count.call()[1] and bool(e.call("ledger_ok")), "%s: at the end no name twice, ledger kept (%s)" % [tag, count.call()])
+
+
+# 15b. (--belt-v2-creep-budget) A full lane at the edge of the loaded belts that creeps: a read 40 ticks after the last shows the
+# next item in front. It goes on by that one item and stands; before, it ran free (another front item than last time) and drained.
+func _test_creep_budget() -> void:
+	const K0 := 3978114
+	const K1 := 3978122
+	const IDS := [8498, 839, 9435, 4685, 3543, 4682, 5933, 7989]
+
+	var make_chain := func(on: bool) -> Object:
+		var e := _new_eng()
+		e.call("set_window", 64)
+		e.call("set_creep_budget", on)
+		e.call("set_sink_guess_new", false)
+		e.call("set_sink_quiet_out", 7)
+		e.call("set_quiet_after", 12)
+		var its := PackedInt64Array()
+		for i in 8:
+			its.append_array(PackedInt64Array([K0 if i < 4 else K1, 13 + 64 * (i % 4), IDS[i], 2, 1]))
+		e.call("build", PackedInt64Array([
+			K0, 256, 16, -1, END_SINK, SH_STRAIGHT,
+			K1, 256, 16, K0, END_SINK, SH_STRAIGHT,
+		]), its, 100)
+		return e
+	# A read of K0 on `tick` with the lane moved on by `gone` items and `off` more.
+	var read := func(e: Object, tick: int, gone: int, now: int) -> PackedInt64Array:
+		var o := PackedInt64Array([OBS_READ, K0, tick, 4 if gone <= 4 else 8 - gone])
+		for q in (4 if gone <= 4 else 8 - gone):
+			o.append_array(PackedInt64Array([IDS[gone + q], 2, 13 + 64 * q, 1]))
+		return e.call("observe", o, now)
+
+	var e_bind := _new_eng()
+	_ok(e_bind.has_method("get_creep_budget") and bool(e_bind.call("get_creep_budget")), "creep_budget: on by default")
+	for on: bool in [true, false]:
+		var e: Object = make_chain.call(on)
+		read.call(e, 100, 0, 100)
+		read.call(e, 101, 0, 101)
+		var r: PackedInt64Array = read.call(e, 141, 1, 141)
+		e.call("observe", PackedInt64Array(), 160)
+		var gone := 8 - int(e.call("items").size() / 5)
+		if on:
+			var k0: PackedInt64Array = e.call("piece_items", K0)
+			_ok(gone == 1, "creep_budget(on): one item in 40 ticks: one item goes, then the lane stands (gone %d)" % gone)
+			_ok(k0.size() >= 4 and int(k0[0]) == IDS[1] and int(k0[3]) == 13, "creep_budget(on): the next item where the read has it (%s)" % [k0])
+			_ok(int(r[3]) == OUT_SAME, "creep_budget(on): the read finds the lane right (%s)" % [r])
+			_ok(bool(e.call("ledger_ok")), "creep_budget(on): ledger_ok")
+			# The same item read again: it stays held; then a belt that runs at full speed is let go as before.
+			read.call(e, 165, 1, 165)
+			read.call(e, 173, 3, 173)
+			var ss: PackedInt64Array = e.call("sink_state", K0)
+			_ok(ss.size() >= 2 and int(ss[0]) == 1 and int(ss[1]) == -1, "creep_budget(on): two items in 8 ticks is full speed: it runs free (%s)" % [ss])
+		else:
+			_ok(gone >= 3, "creep_budget(off): as before, the lane runs off (gone %d)" % gone)
+	# A wall (`ew`) with the same front item 8 further on, 40 ticks after the read before: that far, not free.
+	for on: bool in [true, false]:
+		var e: Object = make_chain.call(on)
+		e.call("observe", PackedInt64Array([OBS_READ, K0, 100, 4, IDS[0], 2, 13, 1, IDS[1], 2, 77, 1, IDS[2], 2, 141, 1, IDS[3], 2, 205, 1]), 100)
+		e.call("observe", PackedInt64Array([OBS_READ, K0, 101, 4, IDS[0], 2, 13, 1, IDS[1], 2, 77, 1, IDS[2], 2, 141, 1, IDS[3], 2, 205, 1]), 101)
+		e.call("observe", PackedInt64Array([OBS_WALL, K0, 141, IDS[0], 5]), 141)
+		e.call("observe", PackedInt64Array(), 160)
+		var gone := 8 - int(e.call("items").size() / 5)
+		if on:
+			var k0: PackedInt64Array = e.call("piece_items", K0)
+			_ok(gone == 0 and int(k0[3]) == 5, "creep_budget(on, wall): the same item 8 further on: that far (gone %d, %s)" % [gone, k0])
+		else:
+			_ok(gone >= 2, "creep_budget(off, wall): as before, it runs off (gone %d)" % gone)
+	var saved: bool = BeltV2.creep_budget
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-creep-budget=off"]))
+	_ok(not BeltV2.creep_budget, "creep_budget(flag): =off")
+	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-creep-budget=on"]))
+	_ok(BeltV2.creep_budget, "creep_budget(flag): =on")
+	BeltV2.creep_budget = saved
+
+
+# 14b. A packed moving line leading out of the loaded area keeps moving when a chunk edge makes the lines again (track
+# station A's packed straight: held at each rebuild till its next read, its items piled up and were rewritten).
+func _test_moving_line_through_rebuild() -> void:
+	const K0 := 8901
+	const K1 := 8902
+	const K2 := 8903
+	for hold in [false, true]:
+		var e := _new_eng()
+		if not e.has_method("set_sink_hold_rebuild"):
+			_ok(false, "rebuild_moving: missing set_sink_hold_rebuild binding")
+			return
+		e.call("set_sink_guess_new", false)
+		e.call("set_bus_fix", 1) # (BUS_SINK_KEEP, as the client sets it)
+		e.call("set_sink_hold_rebuild", hold)
+		var pcs := PackedInt64Array([
+			K0, 256, 8, -1, END_SINK, SH_STRAIGHT,
+			K1, 256, 8, K0, END_SINK, SH_STRAIGHT,
+		])
+		var its := PackedInt64Array()
+		for i in 8:
+			its.append_array(PackedInt64Array([K0 if i < 4 else K1, 32 + 64 * (i % 4), 7001 + i, 7, 1]))
+		e.call("build", pcs, its, 100)
+		e.call("step_to", 102)
+		var before := int(e.call("items").size() / 5)
+		# (the next lane upstream comes into the square: the line is made again, K0 still its front)
+		e.call("patch", PackedInt64Array([K2, 256, 8, K1, END_SINK, SH_STRAIGHT]), PackedInt64Array(), PackedInt64Array(),
+			PackedInt64Array([K2]), 102)
+		e.call("step_to", 126)
+		var left := int(e.call("items").size() / 5)
+		if hold:
+			_ok(left == before, "rebuild_moving(hold=on): as before, the line stands at its end after the rebuild (%d of %d left)" % [left, before])
+		else:
+			_ok(before - left == 3, "rebuild_moving: 24 ticks at 8 after the rebuild, 3 of %d items went on out (%d)" % [before, before - left])
+		_ok(bool(e.call("ledger_ok")), "rebuild_moving(hold=%s): ledger_ok" % hold)
+
+
+# 14b2. The same when the next lane downstream comes into the square: a front no read has shown yet, then a wire update that
+# reads another lane only (it held such a front at once, whatever the rebuild did).
+func _test_moving_line_new_front() -> void:
+	const F0 := 8911
+	const K0 := 8912
+	const K1 := 8913
+	const OTHER := 8914
+	for hold in [false, true]:
+		var e := _new_eng()
+		e.call("set_sink_guess_new", false)
+		e.call("set_bus_fix", 1)
+		e.call("set_sink_hold_rebuild", hold)
+		var its := PackedInt64Array()
+		for i in 8:
+			its.append_array(PackedInt64Array([K0 if i < 4 else K1, 32 + 64 * (i % 4), 7101 + i, 7, 1]))
+		e.call("build", PackedInt64Array([
+			K0, 256, 8, -1, END_SINK, SH_STRAIGHT,
+			K1, 256, 8, K0, END_SINK, SH_STRAIGHT,
+			OTHER, 256, 8, -1, END_DEAD, SH_STRAIGHT,
+		]), its, 100)
+		e.call("step_to", 102)
+		e.call("patch", PackedInt64Array([F0, 256, 8, -1, END_SINK, SH_STRAIGHT, K0, 256, 8, F0, END_SINK, SH_STRAIGHT]),
+			PackedInt64Array(), PackedInt64Array(), PackedInt64Array([F0]), 102)
+		e.call("observe", PackedInt64Array([0, OTHER, 103, 0]), 104)
+		# (the first item is 16 past K0's end by 102, 240 from the new front's: out on tick 133, the next 8 later)
+		e.call("step_to", 150)
+		var left := int(e.call("items").size() / 5)
+		if hold:
+			_ok(left == 8, "new_front(hold=on): as before, the line stands at the new front (%d of 8 left)" % left)
+		else:
+			_ok(left < 8, "new_front: the line goes on out over a front no read has shown yet (%d of 8 left)" % left)
+		_ok(bool(e.call("ledger_ok")), "new_front(hold=%s): ledger_ok" % hold)
+
+
+# 14c. (--belt-v2-take-order) A hand's pick (take_hand) chooses its item after the tick's belt movement, as the game does.
+func _test_take_order() -> void:
+	const P0 := 8951
+	const P1 := 8952
+	const T := 101
+	var mk := func(items: Array) -> Object:
+		var e := _new_eng()
+		var its := PackedInt64Array()
+		for it: Array in items:
+			its.append_array(PackedInt64Array([it[0], it[1], it[2], 7, 1]))
+		e.call("build", PackedInt64Array([P0, 256, 8, -1, END_DEAD, SH_STRAIGHT, P1, 256, 8, P0, END_DEAD, SH_STRAIGHT]), its, 100)
+		return e
+	var uids := func(e: Object) -> Array:
+		var out: Array = []
+		for p in [P0, P1]:
+			var have: PackedInt64Array = e.call("piece_items", p)
+			for q in range(0, have.size(), 4):
+				out.append(int(have[q]))
+		return out
+	if not _new_eng().has_method("set_take_after_walk"):
+		_ok(false, "take_order: missing set_take_after_walk binding")
+		return
+	for late in [false, true]:
+		for game in [true, false]:
+			ClassDB.class_call_static("BeltLinesNative", "set_take_after_walk", game)
+			# 501 rolls onto the hand's belt on the pick's own tick: 4 from the belt's end at 8 a tick
+			var e: Object = mk.call([[P1, 4, 501], [P1, 150, 502]])
+			if late:
+				e.call("step_to", T + 6)
+			e.call("take_hand", T, P0, -1, 7, 1)
+			e.call("step_to", T + 6)
+			_ok(uids.call(e) == ([502] if game else [501, 502]),
+				"take_order(%s,late=%s): an item rolling in on the pick's tick (left %s)" % ["game" if game else "old", late, uids.call(e)])
+			_ok(bool(e.call("ledger_ok")), "take_order(game=%s,late=%s): ledger_ok" % [game, late])
+	ClassDB.class_call_static("BeltLinesNative", "set_take_after_walk", false)
+
+
+# 14d. A pick known to within some ticks (a hand waiting at the belt) whose lane was read in between: the read has the item
+# off, so the pick takes no second one, whichever of the two comes first. A read before that window, or on the pick's own
+# tick, changes nothing.
+func _test_take_read_window() -> void:
+	const P0 := 8961
+	const P1 := 8962
+	const T := 104
+	var run := func(within: int, gone_at: int, read_at: int, pick_first: bool) -> Array:
+		var e := _new_eng()
+		var its := PackedInt64Array()
+		for i in 8:
+			its.append_array(PackedInt64Array([P0 if i < 4 else P1, 64 * (i % 4), 601 + i, 7, 1]))
+		e.call("build", PackedInt64Array([P0, 256, 8, -1, END_DEAD, SH_STRAIGHT, P1, 256, 8, P0, END_DEAD, SH_STRAIGHT]), its, 100)
+		# the game: 604 taken at the end of tick `gone_at`, the four behind it walk up 8 a tick from the next
+		var reads := PackedInt64Array()
+		for p in [P0, P1]:
+			var here := PackedInt64Array()
+			var n := 0
+			for i in 8:
+				if i == 3 and read_at >= gone_at:
+					continue
+				var at := 64 * i - (mini(64, 8 * (read_at - gone_at)) if i > 3 and read_at > gone_at else 0)
+				if (at < 256) == (p == P0):
+					here.append_array(PackedInt64Array([601 + i, 7, at % 256, 1]))
+					n += 1
+			reads.append_array(PackedInt64Array([0, p, read_at, n]))
+			reads.append_array(here)
+		if within < 0:
+			e.call("observe", reads, T + 2) # (the read alone)
+		elif pick_first:
+			e.call("step_to", T + 1)
+			e.call("take_hand", T, P0, -1, 7, 1, within)
+			e.call("observe", reads, T + 2)
+		else:
+			# (a hand has picked before, so the lanes' reads are kept)
+			e.call("take_hand", 101, 9999, -1, 7, 1, 1)
+			e.call("observe", reads, T + 2)
+			e.call("take_hand", T, P0, -1, 7, 1, within)
+		e.call("step_to", T + 20)
+		var left: Array = []
+		for p in [P0, P1]:
+			var have: PackedInt64Array = e.call("piece_items", p)
+			for q in range(0, have.size(), 4):
+				left.append(int(have[q]))
+		left.append(bool(e.call("ledger_ok")))
+		return left
+	var want := [601, 602, 603, 605, 606, 607, 608, true]
+	for first in [true, false]:
+		var how := "the pick's record first" if first else "the read first"
+		_ok(run.call(1, T - 1, T - 1, first) == want, "take_read(within 1, read on T-1, %s): one item gone (%s)" % [how, run.call(1, T - 1, T - 1, first)])
+		_ok(run.call(2, T - 2, T - 2, first) == want, "take_read(within 2, read on T-2, %s): one item gone (%s)" % [how, run.call(2, T - 2, T - 2, first)])
+		# (605 has walked up into the first lane by that read, which names it in 604's stead there: as the read alone does)
+		var alone: Array = run.call(-1, T - 2, T - 1, first)
+		_ok(alone.size() == want.size() and run.call(2, T - 2, T - 1, first) == alone, "take_read(within 2, read on T-1, %s): as the read alone, one item gone (%s, alone %s)" % [how, run.call(2, T - 2, T - 1, first), alone])
+		_ok(run.call(1, T, T - 2, first) == want, "take_read(within 1, read before the window, %s): the pick is taken (%s)" % [how, run.call(1, T, T - 2, first)])
+		_ok(run.call(0, T, T, first) == want, "take_read(certain, read on its own tick, %s): one item gone (%s)" % [how, run.call(0, T, T, first)])
+	# (the fault itself: told as certain, the same pick takes a second item)
+	_ok(run.call(0, T - 1, T - 1, true).size() == want.size() - 1, "take_read(control): without the window a second item goes (%s)" % [run.call(0, T - 1, T - 1, true)])
 
 
 # 15. Wave 5-1: bounded isolated ew (OBS_WALL) exit on non-loader END_SINK (ch=348: 3978114, spd=16).
@@ -1333,12 +1778,6 @@ func _test_ew_budget_isolated_transition() -> void:
 		_ok(ss_ef.size() >= 3 and int(ss_ef[1]) == 128 and int(ss_ef[2]) == 500,
 			"ew_budget(on,ef): edge-owned sink_budget is preserved (got %s)" % [ss_ef])
 
-	var saved_eb: bool = BeltV2.ew_budget
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ew-budget=off"]))
-	_ok(not BeltV2.ew_budget, "ew_budget(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ew-budget=on"]))
-	_ok(BeltV2.ew_budget, "ew_budget(flag): =on sets true")
-	BeltV2.ew_budget = saved_eb
 
 
 # 16. Wave 6-1: try_packed() rset.count(all[src].uid) must not mint duplicate temp_uid() inflating packed span count.
@@ -1415,12 +1854,6 @@ func _test_packed_no_dup() -> void:
 	_ok(on_inv.size() == 7 and on_inv[0] == 0 and on_inv[1] == 0 and on_inv[2] == 0 and on_inv[3] == 0 and on_inv[5] == 0 and on_inv[6] == 0,
 		"packed_no_dup(on): structural invariants 0 (got %s)" % [on_inv])
 
-	var saved_nd: bool = BeltV2.packed_no_dup
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-packed-no-dup=off"]))
-	_ok(not BeltV2.packed_no_dup, "packed_no_dup(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-packed-no-dup=on"]))
-	_ok(BeltV2.packed_no_dup, "packed_no_dup(flag): =on sets true")
-	BeltV2.packed_no_dup = saved_nd
 
 
 # 17. Wave 6-1: same-line stale read P matching unread packed Q items preserves Q's count when displaced < stolen.
@@ -1489,12 +1922,6 @@ func _test_same_line_keep() -> void:
 			and int(on_0["ask_q1"]) == 5 and int(on_0["ask_q2"]) == 5 and bool(on_0["ledger"]),
 		"same_line_keep(on,disp=0): Q1 stays 3, Q2 stays 4 with lvl=5 asks (got %s)" % [on_0])
 
-	var saved_slk: bool = BeltV2.same_line_keep
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-same-line-keep=off"]))
-	_ok(not BeltV2.same_line_keep, "same_line_keep(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-same-line-keep=on"]))
-	_ok(BeltV2.same_line_keep, "same_line_keep(flag): =on sets true")
-	BeltV2.same_line_keep = saved_slk
 
 
 func _ring_snap_has_uid(snap: PackedInt64Array, uid: int) -> Dictionary:
@@ -1595,12 +2022,6 @@ func _test_ring_wrap_turbo_120() -> void:
 		_ok(on_inv.size() == 7 and on_inv[0] == 0 and on_inv[1] == 0 and on_inv[2] == 0 and on_inv[3] == 0 and on_inv[5] == 0 and on_inv[6] == 0,
 			"ring_wrap_turbo_120(on,rs=%d): structural invariants 0 (got %s)" % [rs_mode, on_inv])
 
-	var saved_rw: bool = BeltV2.ring_wrap
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ring-wrap=off"]))
-	_ok(not BeltV2.ring_wrap, "ring_wrap(flag): =off sets false")
-	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-ring-wrap=on"]))
-	_ok(BeltV2.ring_wrap, "ring_wrap(flag): =on sets true")
-	BeltV2.ring_wrap = saved_rw
 
 
 # 19. Wave 7-1 (Rank 2, Station A): 3-color closed loop front-item preservation when pos=14 shifts across seam (d=-78).

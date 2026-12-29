@@ -3,17 +3,19 @@
 Builds 5 Factorio 2.1 HR-matched models in Z-up tile space (+X east, +Y north, +Z up):
   - fusion-generator    (3x5, Aquilo plasma-turbine, north coolant ports, spinning CoilRotor & gear mesh)
   - cargo-landing-pad   (8x8, weathered olive/steel/red drop hub, NE pit, NW command, SW turbine, SE dish)
-  - selector-combinator (1x2, Batch 008 combinator family in muted teal with dual R/G & ochre hoses)
+  - selector-combinator (1x2, Batch 008 combinator family in green with dual R/G leads and brass hoses)
   - display-panel       (1x1, olive pedestal cabinet, tilted dark-glass monitor, compact R/G posts)
-  - power-switch        (2x2, twin fulgora_blue housings, copper knife blades & hinged SwitchBlade lever)
+  - power-switch        (2x2, split blue housings, sliding twin contacts and a working arc)
 """
 import math
 from math import cos, pi, radians, sin, sqrt, tau
 from pathlib import Path
 
-from circuits_signals import _combinator_base, _insulator_post, _wire
+import finish
+from circuits_signals import _logic_case, _insulator_post, _wire
 from fittings import coupling
 from forge import Model, O, X, Y, Z, add, basis, cross, dot, mul, rotate, sub, unit
+from glow_parts import check_glow, mouth, quad, slit
 from mechanisms import check_gear_mesh, curved_pipe, gear_wheel
 from orbital_infra import _louver_box, _parabolic_dish, _pit_interior
 from power_grid import _bellows_hose
@@ -21,6 +23,9 @@ from power_grid import _bellows_hose
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "model-packs" / "foundry"
+
+# Factorio's plasma ({1, 0, 0.4} on the screen: fusion-system-pictures.lua glow_color), in linear light.
+finish.GLOW["plasma"] = [1.0, .004, .133]
 
 
 # ---------------------------------------------------------------------------
@@ -103,10 +108,13 @@ def _rounded_frame_pts(rx, rz, cr, segs=2):
 # ---------------------------------------------------------------------------
 
 def build_fusion_generator(profile="zenith"):
-    """Aquilo longitudinal plasma-turbine generator (3x5) with north coolant couplings."""
+    """Aquilo longitudinal plasma-turbine generator (3x5) with north coolant couplings.
+
+    At work its plasma shows as in Factorio (fusion-generator-north-glow.png): a closed ring round the coil between
+    drum and turbine, slits between the drum's windings, one on the turbine's back, and the two inputs."""
     m = Model("fusion-generator", seconds=2.0)
     b = m.body
-    glow = m.part("glow")
+    glow = m.part("anim_glow_plasma")
 
     # 14 swatches (<= 16 limit):
     # fulgora_blue, cap_steel, steel, iron, charcoal, black, rubber,
@@ -200,10 +208,16 @@ def build_fusion_generator(profile="zenith"):
         b.box("rustic_copper", (cx, 1.17, cz), (0.20, 0.30, 0.16), rot=(0, -a, 0))
         b.box("iron", (1.28 * cos(a + 0.15), 1.17, drum_cz + 1.28 * sin(a + 0.15)),
               (0.14, 0.36, 0.06), rot=(0, -(a + 0.15), 0))
-    for i in range(6):
-        a = radians(18 + 144 * i / 5)
-        glow.box("plasma", (1.09 * cos(a), 1.17, drum_cz + 1.09 * sin(a)),
-                 (0.08, 0.24, 0.07), rot=(0, -a, 0))
+    for i in range(9):
+        # In the open gap past each winding's clamp; none under the louvered hood on top.
+        a = radians(4 + 172 * i / 9) + 0.222
+        if abs(cos(a)) < 0.36:
+            continue
+        out = (cos(a), 0.0, sin(a))
+        along = (-0.05 * sin(a), 0.0, 0.05 * cos(a))
+        mid = (1.14 * cos(a), 1.17, drum_cz + 1.14 * sin(a))
+        ends = [add(mid, (0, dy, 0)) for dy in (-0.15, 0.15)]
+        quad(glow, "plasma", [add(ends[0], along), add(ends[1], along), sub(ends[1], along), sub(ends[0], along)], out)
 
     # Rear north center cap hood between the two coolant couplings.
     b.box("fulgora_blue", (0.0, 1.88, 1.22), (0.98, 0.68, 1.02), bevel=0.08)
@@ -284,9 +298,17 @@ def build_fusion_generator(profile="zenith"):
         a = radians(18 + 144 * i / 8)
         b.box("charcoal", (0.68 * cos(a), -0.32, 0.92 + 0.64 * sin(a)),
               (0.09, 0.16, 0.04), rot=(0, -a, 0))
-    # Top cowling recessed vent slit with plasma glow core.
-    b.box("iron", (0.0, -1.52, 1.18), (0.44, 0.24, 0.09), bevel=0.015)
-    glow.box("plasma", (0.0, -1.52, 1.19), (0.30, 0.10, 0.06))
+    # The plasma's own ring round the coil's middle, held between two steel hoops: the coil turns inside it.
+    for i in range(24):
+        a0, a1 = tau * i / 24, tau * (i + 1) / 24
+        if sin((a0 + a1) / 2) < -0.6:
+            continue  # (its foot is inside the chassis)
+        ring = [(0.672 * cos(a), y, rotor_cz + 0.672 * sin(a)) for a, y in ((a0, 0.25), (a1, 0.25), (a1, 0.39), (a0, 0.39))]
+        quad(glow, "plasma", ring, (cos((a0 + a1) / 2), 0.0, sin((a0 + a1) / 2)))
+    for y in (0.205, 0.39):
+        b.ring("rustic_steel", (0.0, y, rotor_cz), (0.0, y + 0.045, rotor_cz), 0.70, 0.64, 16)
+    # A plasma slit across the turbine's back.
+    slit(b, glow, [((0.0, -1.42, 1.215), unit((0, -0.36, 1))), ((0.0, -1.58, 1.155), unit((0, -0.36, 1)))], (1, 0, 0), 0.15, "iron")
     # Twin small circular top cap hatches flanking the forward nose.
     for sx in (-1, 1):
         b.cyl("rustic_blue", (sx * 0.26, -1.86, 0.96), (sx * 0.26, -1.86, 1.07), 0.09, 8)
@@ -295,15 +317,19 @@ def build_fusion_generator(profile="zenith"):
     # South nose plasma nozzle throat (recessed glowing plasma core).
     b.ring("rustic_blue", (0.0, -2.30, 0.62), (0.0, -2.10, 0.62), 0.29, 0.19, 12)
     b.ring("rustic_copper", (0.0, -2.32, 0.62), (0.0, -2.24, 0.62), 0.21, 0.13, 10)
-    glow.cyl("plasma", (0.0, -2.26, 0.62), (0.0, -2.12, 0.62), 0.14, 10)
+    mouth(glow, (0.0, -2.262, 0.62), (0, -1, 0), 0.128)
     b.box("iron", (0.0, -2.20, 0.28), (0.94, 0.42, 0.34), bevel=0.03)
 
     # Twin south plasma intake ports at (±1.0, -2.5) (flush inside y >= -2.50!).
     for sx in (-1.0, 1.0):
         b.box("rustic_blue", (sx, -2.22, 0.48), (0.58, 0.44, 0.56), bevel=0.04)
         b.ring("iron", (sx, -2.49, 0.48), (sx, -2.36, 0.48), 0.25, 0.17, 10)
-        b.cyl("black", (sx, -2.44, 0.48), (sx, -2.26, 0.48), 0.16, 10)
-        glow.cyl("plasma", (sx, -2.40, 0.48), (sx, -2.28, 0.48), 0.11, 8)
+        mouth(glow, (sx, -2.455, 0.48), (0, -1, 0), 0.165)
+        # What shows of it from above once it stands against a reactor: a pair of slits leaning together, as Factorio's.
+        for side in (-1, 1):
+            along = unit((-side * 0.26, 1, 0))
+            foot = (sx + side * 0.15, -2.38, 0.76)
+            slit(b, glow, [(foot, (0, 0, 1)), (add(foot, mul(along, 0.30)), (0, 0, 1))], cross(along, (0, 0, 1)), 0.045, "iron")
 
     # Side circular turbine domes & curved steel coolant manifold pipes.
     b.cyl("fulgora_blue", (1.06, -0.78, 0.62), (1.06, -0.78, 1.02), 0.30, 10)
@@ -334,240 +360,288 @@ def build_fusion_generator(profile="zenith"):
     # Diagonal intake arm brackets tying forward nose to the lower chassis.
     for sx in (-1, 1):
         b.beam("iron", (sx * 0.42, -1.96, 0.48), (sx * 0.88, -1.52, 0.46), 0.18, 0.22)
+    check_glow(m)
     return m
 
 
 # ---------------------------------------------------------------------------
-# 2. Cargo Landing Pad (8x8, <= 9,500 tris, olive/steel/red drop hub)
+# 2. Cargo Landing Pad (8x8, <= 20,000 tris, olive/steel/red drop hub)
 # ---------------------------------------------------------------------------
+
+def _pad_studs(part, x, y, z, radius, count, size=0.046, mat="steel"):
+    """Seat a circle of hex bolts on an upward-facing plate."""
+    for k in range(count):
+        a = tau * (k + 0.5) / count
+        cx, cy = x + radius * cos(a), y + radius * sin(a)
+        part.cyl(mat, (cx, cy, z - 0.005), (cx, cy, z + size * 0.63), size, 6)
+
+
+def _pad_receiver(m):
+    """Split the receiving drum and its travel stops from the pod-driven upper hatch."""
+    b = m.body
+    x, y, z = 1.10, 1.38, 2.41
+    _pit_interior(b, x, y, 1.56, 1.95, 0.26, z, "iron", segs=24)
+    # A dark sump above the deck plates, with a separate impact buffer at the bottom.
+    b.cyl("black", (x, y, 0.54), (x, y, 0.70), 1.61, 24)
+    b.ring("iron", (x, y, 0.69), (x, y, 0.76), 0.90, 0.68, 12)
+    b.ring("black", (x, y, z - 0.34), (x, y, z - 0.18), 1.98, 1.94, 24)
+    for k in range(12):
+        a = (k + 0.5) * tau / 12
+        ca, sa = cos(a), sin(a)
+        # Recessed wall panels with a line of external tension straps around the rim.
+        b.box("iron", (x + 1.96 * ca, y + 1.96 * sa, 1.31),
+              (0.15, 0.23, 2.22), rot=(0, 0, a))
+        b.box("rustic_steel", (x + 1.94 * ca, y + 1.94 * sa, z - 0.06),
+              (0.26, 0.27, 0.20), rot=(0, 0, a))
+        b.box("black", (x + 1.52 * ca, y + 1.52 * sa, z - 0.24),
+              (0.14, 0.17, 0.40), rot=(0, 0, a))
+    for angle in (0.1, 1.82, 3.34, 4.42):
+        d = (cos(angle), sin(angle), 0)
+        b.pipe("rustic_copper", [add((x, y, h), mul(d, r))
+                                for r, h in ((1.58, 2.23), (1.36, 2.14), (1.36, 1.13),
+                                             (1.23, 0.96), (1.06, 0.70))], 0.055, 6)
+
+    # Positive lid_pad rotation lifts the inboard edge around a NW-SE axle.
+    def at(along, across, h):
+        return (x + (along - across) * sqrt(0.5), y + (along + across) * sqrt(0.5), z + h)
+
+    pivot = at(1.98, 0, 0.28)
+    lid = m.part("anim_lid_pad", pivot=pivot)
+    lid.cyl("black", (x, y, z + 0.03), (x, y, z + 0.12), 1.75, 32)
+    lid.cyl("deck", (x, y, z + 0.12), (x, y, z + 0.25), 1.78, 32, r2=1.69)
+    lid.cyl("iron", (x, y, z + 0.25), (x, y, z + 0.31), 0.99, 24)
+    lid.cyl("gunmetal", (x, y, z + 0.31), (x, y, z + 0.36), 0.98, 24, r2=0.93)
+    _pad_studs(lid, x, y, z + 0.36, 0.79, 12, 0.052, "iron")
+    # Paint follows the curved steel rim. Keep each segment on the same atlas page.
+    for start in (12, 28):
+        for k in range(start, start + 8):
+            a, b1 = k * tau / 32, (k + 1) * tau / 32
+            lid.face("fulgora_blue", [(x + r * cos(t), y + r * sin(t), z + 0.256)
+                                     for t, r in ((a, 1.14), (a, 1.68), (b1, 1.68), (b1, 1.14))])
+    _pad_studs(lid, x, y, z + 0.257, 1.54, 24)
+    b.cyl("iron", at(1.98, -0.99, 0.28), at(1.98, 0.99, 0.28), 0.12, 10)
+    for side in (-1, 1):
+        s = side * 0.48
+        b.box("iron", at(2.08, side * 0.82, -0.88), (0.48, 0.33, 2.56), rot=(0, 0, pi/4))
+        b.box("rustic_yellow", at(2.05, side * 0.82, 0.28), (0.54, 0.31, 0.40),
+              bevel=0.05, rot=(0, 0, pi/4))
+        lid.cyl("rustic_steel", at(1.98, s-0.16, 0.28), at(1.98, s+0.16, 0.28), 0.20, 10)
+        lid.beam("iron", at(0.42, s, 0.41), at(1.99, s, 0.28), 0.22, 0.17)
+        lid.cyl("steel", at(0.79, s, 0.47), at(1.82, s, 0.39), 0.055, 6)
+        lid.beam("rustic_steel", at(-1.61, s, 0.28), at(-0.98, s, 0.28), 0.15, 0.09)
+    lid.beam("rustic_steel", at(0.44, -0.59, 0.40), at(0.44, 0.59, 0.40), 0.13, 0.15)
+    lid.beam("iron", at(-1.53, -0.62, 0.32), at(-1.53, 0.62, 0.32), 0.16, 0.14)
+
+
+def _pad_command(b, glow):
+    """Red armoured communications cabinet, inspection well and two ceramic aerials."""
+    x, y = -2.14, 1.92
+    _louver_box(b, "iron", "black", (x, y, 1.02), (2.38, 2.56, 1.58))
+    _louver_box(b, "rustic_olive", "black", (-3.26, y, 0.95), (0.60, 2.38, 1.42), face="-x")
+    b.prism("deck", _chamfer_rect_xy(1.26, 1.29, 0.32, x, y, 1.72), (0, 0, 0.57))
+    b.prism("rustic_red", _chamfer_rect_xy(1.07, 1.10, 0.29, x, y, 2.27), (0, 0, 0.36))
+    b.cyl("black", (x, y, 2.62), (x, y, 2.65), 0.45, 16)
+    b.ring("rustic_steel", (x, y, 2.62), (x, y, 2.76), 0.51, 0.34, 16)
+    _pad_studs(b, x, y, 2.76, 0.425, 10, 0.047)
+    for dy in (-0.87, 0.87):
+        b.box("deck", (x, y + dy, 2.66), (0.88, 0.28, 0.12), bevel=0.035)
+        for dx in (-0.31, 0.31):
+            b.cyl("iron", (x + dx, y + dy, 2.71), (x + dx, y + dy, 2.77), 0.059, 5)
+    for side in (-1, 1):
+        dx = x + 0.93 * side
+        b.box("rustic_red", (dx, y, 2.54), (0.41, 1.50, 0.30), bevel=0.07)
+        for t in (-0.56, 0, 0.56):
+            b.cyl("steel", (dx, y+t, 2.68), (dx, y+t, 2.73), 0.058, 5)
+        b.pipe("rustic_steel", [(dx, 1.01, 2.40), (dx, 0.49, 2.31),
+                                (dx, 0.29, 2.10), (dx, 0.29, 1.02)], 0.112, 7)
+    # Separate cable runs terminate at sockets, away from the opening hatch.
+    for yy, mat in ((1.55, "rustic_red"), (2.29, "rustic_green")):
+        b.pipe(mat, [(-1.84, yy, 2.62), (-1.64, yy, 2.76), (-1.26, yy, 2.76),
+                     (-0.94, yy, 2.46), (-0.86, yy, 1.93)], 0.060, 6)
+    b.cyl("fulgora_blue", (-2.12, 2.79, 2.71), (-2.12, 2.79, 3.21), 0.16, 10)
+    b.cyl("gunmetal", (-2.47, 2.79, 2.71), (-2.47, 2.79, 3.73), 0.12, 10, r2=0.08)
+    b.cyl("steel", (-2.47, 2.79, 3.73), (-2.47, 2.79, 4.97), 0.04, 6, r2=0.02)
+    glow.cyl("signal_red", (-2.47, 2.79, 4.95), (-2.47, 2.79, 5.04), 0.048, 6)
+    b.pipe("rustic_yellow", [(-2.47, 2.79, 4.27), (-2.32, 2.79, 4.16),
+                             (-2.29, 2.79, 3.58), (-2.12, 2.79, 3.18)], 0.025, 5)
+
+
+def _pad_turbine(m):
+    """Induction fan under a fixed bridge, with a ribbed return and exhaust hood."""
+    b = m.body
+    x, y = -1.59, -0.99
+    b.cyl("iron", (x, y, 0.23), (x, y, 0.70), 1.37, 20)
+    b.cyl("black", (x, y, 0.70), (x, y, 0.76), 1.28, 20)
+    b.ring("rustic_olive", (x, y, 0.63), (x, y, 1.63), 1.34, 1.13, 24)
+    b.ring("tarnish", (x, y, 1.63), (x, y, 1.71), 1.36, 1.12, 24)
+    b.ring("iron", (x, y, 0.95), (x, y, 1.04), 1.38, 1.32, 24)
+    for k in range(8):
+        a = tau*k/8
+        b.box("rustic_steel", (x + 1.33*cos(a), y + 1.33*sin(a), 1.22),
+              (0.14, 0.20, 0.82), rot=(0,0,a))
+    for i in range(9):
+        a = (i-4)*0.17
+        b.box("gunmetal", (x+1.44*cos(a), y+1.44*sin(a), 1.53),
+              (0.36, 0.105, 0.18), rot=(0, 0, a))
+    b.ring("iron", (x, y, 1.09), (x, y, 1.41), 1.14, .955, 28)
+    rotor = m.part("PadTurbine", pivot=(x, y, 1.10), axis=Z, motion=lambda t: (O, tau*t))
+    rotor.cyl("rustic_copper", (x, y, 0.78), (x, y, 1.48), 0.35, 12)
+    # The 32 animation frames advance about four vane pitches anticlockwise.
+    # Sweep successive radial sections of each blade back from the hub.
+    for k in range(32):
+        a = tau*k/32
+        def vane(r, bend, h):
+            return (x+r*cos(a+bend), y+r*sin(a+bend), h)
+        for r0, r1, a0, a1 in ((.342, .53, 0, -.045), (.53, .73, -.045, -.133),
+                               (.73, .907, -.133, -.25)):
+            corners = [vane(r0, a0, 1.315), vane(r1, a1, 1.315),
+                       vane(r1, a1+.102, 1.184), vane(r0, a0+.102, 1.184)]
+            rotor.face("deck", corners)
+            rotor.face("iron", [add(q, (0, 0, -.022)) for q in reversed(corners)])
+            for j in ((0, 2, 1) if r1 > .9 else (0, 2)):
+                q, s = corners[j], corners[(j+1)%4]
+                rotor.face("rustic_steel", [s, q, add(q, (0, 0, -.022)), add(s, (0, 0, -.022))])
+    b.cyl("iron", (x, y, 1.42), (x, y, 1.89), 0.29, 12)
+    b.cyl("steel", (x, y, 1.89), (x, y, 2.01), 0.25, 8, r2=0.18)
+    b.beam("gunmetal", (x, y, 1.81), (-2.47, -2.01, 1.67), 0.36, 0.19)
+    b.pipe("rustic_steel", [(x, y, 1.69), (-0.66, -0.93, 1.69),
+                            (-0.42, -1.05, 1.67), (-0.21, -1.47, 1.17)], 0.075, 6)
+
+    # The curved shroud terminates in a slatted throat and a banded return line.
+    b.box("rustic_steel", (-2.67, -2.38, 1.18), (0.96, 1.53, 0.84), 0.14, (0.32, 0, -0.59))
+    b.box("black", (-3.04, -2.96, 0.78), (0.77, 0.23, 0.52), 0.05, (0, 0, -0.59))
+    for i in range(-2, 3):
+        b.box("rustic_copper", (-3.13+0.11*i, -3.09-0.073*i, 0.78),
+              (0.057, 0.08, 0.40), rot=(0, 0, -0.59))
+    b.pipe("iron", [(-3.32, 0.92, 1.08), (-3.32, -0.23, 1.08), (-3.55, -0.51, 0.96),
+                    (-3.55, -2.83, 0.55), (-3.20, -3.32, 0.55), (-2.20, -3.32, 0.55),
+                    (-2.02, -3.04, 0.73), (-2.02, -2.25, 0.73)], 0.135, 8)
+    for yy in (-2.42, -1.44, -0.76):
+        h = 0.96 + (yy+0.51)*0.41/2.32
+        b.cyl("deck", (-3.55, yy+0.06, h), (-3.55, yy-0.06, h-0.02), 0.17, 8)
+
+
+def _pad_telemetry(m, glow):
+    """Stepped service platform, switchgear and a fixed antenna with a braced rim."""
+    b = m.body
+    b.prism("iron", _chamfer_rect_xy(1.57, 1.04, 0.32, 1.66, -2.30, 0.28), (0, 0, 0.67))
+    b.prism("rustic_olive", _chamfer_rect_xy(1.61, 1.07, 0.34, 1.66, -2.30, 0.89), (0, 0, 0.18))
+    _louver_box(b, "deck", "black", (0.98, -1.27, 1.16), (1.38, 1.18, 0.82))
+    b.box("iron", (0.98, -1.27, 1.59), (1.11, 0.84, 0.09))
+    for i in range(6):
+        b.box("tarnish", (0.54+0.18*i, -1.27, 1.65), (0.097, 0.78, 0.107))
+    b.box("rustic_steel", (1.78, -2.48, 1.24), (1.78, 0.80, 0.42), bevel=0.11)
+    for i in range(3):
+        x = 1.22+0.54*i
+        b.box("gunmetal", (x, -2.54, 1.50), (0.44, 0.54, 0.16), 0.04, (0.38, 0, 0))
+        b.box("black", (x, -2.60, 1.57), (0.28, 0.24, 0.04), rot=(0.38, 0, 0))
+        glow.box("signal_red" if i == 2 else "lime", (x, -2.62, 1.60),
+                 (0.13, 0.10, 0.043), rot=(0.38, 0, 0))
+    for dx in (0.66, 1.11):
+        b.box("iron", (dx, -3.47, 0.61), (0.085, 0.36, 0.81))
+    for k in range(4):
+        b.box("deck", (0.885, -3.62, 0.37+0.19*k), (0.44, 0.21, 0.064))
+    for k in range(7):
+        b.box("black", (1.65+0.16*k, -3.35, 0.61), (0.086, 0.07, 0.38))
+
+    x, y = 2.51, -1.02
+    _louver_box(b, "rustic_steel", "black", (x, y, 1.11), (1.28, 1.28, 1.63), face="+x")
+    b.cyl("iron", (x,y,1.92), (x,y,2.09), 0.55, 12)
+    b.cyl("deck", (x,y,2.09), (x,y,2.59), 0.30, 10, r2=0.21)
+    _pad_studs(b, x, y, 2.09, 0.43, 8)
+    dish = m.part("RadarDish")  # Fixed tracking direction in the installed hub artwork.
+    center = (x, y, 2.62)
+    forward = unit((.55, .22, .82))
+    _parabolic_dish(dish, "tarnish", "iron", "gunmetal", center, forward,
+                    radius=1.02, depth=0.25, n_az=16, n_rad=3)
+    u, v = basis(forward)
+    rim = add(center, mul(forward, 0.25))
+    dish.ring("gunmetal", rim, add(rim, mul(forward, 0.04)), 1.035, 0.98, 16)
+    dish.cyl("steel", add(center, mul(forward, .67)), add(center, mul(forward, 1.25)), .035, 8)
+    dish.cyl("tarnish", add(center, mul(forward, 1.04)), add(center, mul(forward, 1.18)), .069, 10)
+    dish.ring("rustic_steel", add(center, mul(forward, .065)),
+              add(center, mul(forward, .094)), .556, .524, 20)
+    for k in range(12):
+        a = tau*k/12
+        radial = add(mul(u,cos(a)), mul(v,sin(a)))
+        dish.beam("rustic_steel", add(center, mul(radial, 0.13)),
+                  add(rim, mul(radial, 1.01)), 0.043, 0.045, up=forward)
+
 
 def build_cargo_landing_pad():
-    """Factorio 2.1 HR cargo-landing-pad: NE deep pit, NW red command, SW turbine, SE dish."""
-    m = Model("cargo-landing-pad", seconds=4.0)
-    b = m.body
-    glow = m.part("glow")
-
-    # EXACTLY 16 swatches (max page limit):
-    # olive, moss, steel, iron, charcoal, gunmetal, tarnish, red,
-    # copper, oxide, ochre_smooth, fulgora_blue, ceramic, green, lime, signal_red
-
-    # -----------------------------------------------------------------------
-    # Grounded 8x8 chamfered octagonal armor plinth deck (z = 0.0 .. 0.18)
-    # -----------------------------------------------------------------------
-    b.prism("charcoal", _chamfer_rect_xy(3.72, 3.60, 0.56, cx=0.04, cy=-0.02, z=0.0), (0.0, 0.0, 0.16))
-    b.prism("iron", _chamfer_rect_xy(3.52, 3.40, 0.50, cx=0.04, cy=-0.02, z=0.16), (0.0, 0.0, 0.06))
-    # Subtle stepped structural armor plates covering the central deck quadrants.
-    b.box("moss", (-0.65, -0.18, 0.34), (4.60, 4.90, 0.28), bevel=0.04)
-    b.box("gunmetal", (0.55, -0.82, 0.46), (3.85, 3.25, 0.36), bevel=0.04)
-    b.box("moss", (1.28, -2.52, 0.54), (2.75, 1.55, 0.56), bevel=0.05)
-
-    # -----------------------------------------------------------------------
-    # NE Quadrant: Deep Circular Recessed Cargo Landing Pit (open, readable)
-    # -----------------------------------------------------------------------
-    px, py, pz = 1.06, 1.38, 2.52
-    _pit_interior(b, px, py, 1.48, 1.94, 0.18, pz, "tarnish", segs=22)
-    # Crimson hydraulic conduits curving neatly around the inner pit rim.
-    for z_ring in (0.98, 1.72):
-        b.ring("rustic_red", (px, py, z_ring - 0.032), (px, py, z_ring + 0.032), 1.42, 1.34, 18)
-    # Outer buttress clamps gripping the NE pit rim (matching ref-north.png).
-    for ang_deg in (20, 88, 145, 225, 285, 338):
-        ra = radians(ang_deg)
-        b.box("iron", (px + 1.98 * cos(ra), py + 1.98 * sin(ra), pz - 0.42),
-              (0.24, 0.30, 0.86), bevel=0.025, rot=(0, 0, ra))
-        b.box("rustic_steel", (px + 2.04 * cos(ra), py + 2.04 * sin(ra), pz - 0.18),
-              (0.08, 0.16, 0.34), rot=(0, 0, ra))
-    # Prominent NE corner ochre-yellow structural fin brackets (iconic silhouette).
-    for bx, by, bz in ((2.72, 3.06, 2.86), (3.24, 2.34, 2.48)):
-        b.box("iron", (bx, by, bz * 0.48), (0.44, 0.38, bz - 0.28), bevel=0.03)
-        b.box("rustic_yellow", (bx, by, bz - 0.16), (0.48, 0.44, 0.44), bevel=0.04)
-        b.cyl("charcoal", (bx, by - 0.23, bz - 0.16), (bx, by - 0.26, bz - 0.16), 0.08, 8)
-    # Split armored hatch lids resting neatly retracted open beside the pit rim (anim_lid_pad).
-    for sx_off, rot_z in ((-1, 0.24), (1, -0.24)):
-        hx = px + sx_off * 1.94
-        hy = py + 1.18 if sx_off < 0 else py + 1.32
-        b.box("tarnish", (hx, hy, pz + 0.14), (0.28, 1.44, 0.62), bevel=0.03, rot=(0.0, sx_off * 0.18, rot_z))
-        b.box("rustic_steel", (hx, hy, pz + 0.44), (0.32, 1.28, 0.08), rot=(0.0, sx_off * 0.18, rot_z))
-
-    # -----------------------------------------------------------------------
-    # NW Quadrant: Raised Red-and-Steel Command Module & Antenna Mast
-    # -----------------------------------------------------------------------
-    _louver_box(b, "gunmetal", "charcoal", (-2.04, 1.92, 0.92), (2.18, 2.28, 1.48), slats=4, face="-y")
-    _louver_box(b, "moss", "charcoal", (-3.18, 1.72, 0.88), (0.72, 2.22, 1.36), slats=4, face="-x")
-    # Upper steel command deck + iconic weathered red armored rim collar.
-    b.box("rustic_steel", (-2.02, 1.96, 1.96), (2.06, 2.08, 0.72), bevel=0.06)
-    b.box("rustic_red", (-2.02, 1.96, 2.34), (1.92, 1.96, 0.34), bevel=0.05)
-    # Recessed circular top access well on the command module roof.
-    b.ring("rustic_steel", (-2.02, 1.96, 2.42), (-2.02, 1.96, 2.58), 0.56, 0.40, 14)
-    b.cyl("charcoal", (-2.02, 1.96, 2.38), (-2.02, 1.96, 2.46), 0.41, 14)
-    # Heavy red coolant conduits linking command module east into the pit wall.
-    for py_pipe in (1.42, 2.28):
-        curved_pipe(b, "rustic_red", [
-            (-1.08, py_pipe, 2.08),
-            (-0.62, py_pipe, 2.04),
-            (-0.34, py_pipe - 0.14, 1.62),
-        ], 0.10, n=7, bend_r=0.14, flanges=False)
-    # Green & red circuit jumper wires on the command roof.
-    curved_pipe(b, "rustic_green", [(-2.68, 2.58, 2.52), (-2.34, 2.74, 2.66), (-1.98, 2.58, 2.52)],
-                0.032, n=5, bend_r=0.06, flanges=False)
-    curved_pipe(b, "rustic_red", [(-1.38, 1.44, 2.50), (-1.12, 1.72, 2.56), (-0.98, 2.08, 2.32)],
-                0.032, n=5, bend_r=0.06, flanges=False)
-    # Tall NW vertical sensor antenna mast + blue capacitor drum + ochre cable.
-    b.cyl("fulgora_blue", (-2.16, 2.74, 2.50), (-2.16, 2.74, 3.04), 0.16, 10)
-    b.cyl("rustic_enamel", (-2.56, 2.76, 2.50), (-2.56, 2.76, 3.68), 0.11, 8)
-    b.cyl("rustic_steel", (-2.56, 2.76, 3.68), (-2.56, 2.76, 4.96), 0.036, 6, r2=0.014)
-    glow.cyl("signal_red", (-2.56, 2.76, 4.94), (-2.56, 2.76, 5.04), 0.048, 6)
-    curved_pipe(b, "rustic_yellow", [
-        (-2.52, 2.76, 4.10),
-        (-2.34, 2.76, 3.66),
-        (-2.18, 2.74, 3.06),
-    ], 0.025, n=5, bend_r=0.08, flanges=False)
-    # NW vertical access steel riser pipe dropping down the west flank.
-    curved_pipe(b, "rustic_steel", [
-        (-2.96, 1.98, 1.88),
-        (-3.36, 1.82, 1.76),
-        (-3.36, 0.72, 0.92),
-        (-3.04, 0.36, 0.56),
-    ], 0.095, n=6, bend_r=0.14, flanges=False)
-
-    # -----------------------------------------------------------------------
-    # SW Quadrant: Olive-Moss Cylindrical Rotor Housing & Spinning PadTurbine
-    # -----------------------------------------------------------------------
-    tx, ty, tz = -1.52, -0.96, 1.64
-    b.ring("moss", (tx, ty, 0.34), (tx, ty, tz), 1.38, 1.06, 20)
-    b.ring("moss", (tx, ty, tz - 0.14), (tx, ty, tz + 0.04), 1.42, 1.04, 20)
-    b.cyl("charcoal", (tx, ty, 0.34), (tx, ty, 0.56), 1.08, 18)
-    # Curved olive intake cowl arching over the south-west rim into a louvered steel hood.
-    b.box("rustic_steel", (tx - 0.78, ty - 1.24, 1.06), (0.98, 1.34, 0.86), bevel=0.12, rot=(0.30, 0.0, 0.42))
-    b.box("charcoal", (tx - 0.98, ty - 1.68, 0.72), (0.72, 0.18, 0.44), rot=(0.24, 0.0, 0.42))
-    # West side oxide horizontal tank & SW twin exhaust stacks.
-    b.cyl("rust_smooth", (-3.12, -0.92, 0.78), (-2.38, -0.92, 0.78), 0.38, 10)
-    for cx_s, cy_s in ((-2.96, -2.58), (-2.42, -2.62)):
-        b.cyl("rustic_steel", (cx_s, cy_s, 0.22), (cx_s, cy_s, 0.86), 0.22, 10)
-        b.cyl("iron", (cx_s, cy_s, 0.86), (cx_s, cy_s, 0.96), 0.16, 8)
-    # Blue electrical relay junction boxes mounted on the SW deck flank.
-    b.box("fulgora_blue", (-0.98, -1.96, 0.86), (0.48, 0.36, 0.42), bevel=0.03)
-    b.box("fulgora_blue", (-0.18, -2.66, 0.72), (0.56, 0.38, 0.36), bevel=0.03)
-    # Overhead bridge arm straddling the turbine hub center.
-    b.beam("rustic_steel", (tx, ty + 1.08, tz + 0.06), (tx, ty, tz + 0.14), 0.36, 0.16)
-    b.cyl("rustic_steel", (tx, ty, tz - 0.12), (tx, ty, tz + 0.26), 0.28, 10)
-    b.cyl("iron", (tx, ty, tz + 0.26), (tx, ty, tz + 0.34), 0.20, 8)
-
-    # Animated spinning turbine rotor inside the recessed SW green-olive housing.
-    turbine = m.part("PadTurbine", pivot=(tx, ty, 0.86), axis=Z, motion=lambda t: (O, tau * t))
-    turbine.cyl("iron", (tx, ty, 0.62), (tx, ty, 1.32), 0.34, 10)
-    turbine.cyl("rustic_copper", (tx, ty, 0.82), (tx, ty, 1.12), 0.38, 10)
-    for k in range(6):
-        a = k * tau / 6
-        bx, by = tx + 0.64 * cos(a), ty + 0.64 * sin(a)
-        turbine.box("tarnish", (bx, by, 0.96), (0.72, 0.08, 0.26), rot=(0.38, 0.0, a))
-
-    # -----------------------------------------------------------------------
-    # SE Quadrant: Console Deck, Indicator LEDs & Sweeping Parabolic Radar Dish
-    # -----------------------------------------------------------------------
-    # Stepped olive-moss command deck & angled control terminal banks.
-    _louver_box(b, "tarnish", "charcoal", (1.28, -1.24, 1.08), (1.36, 0.92, 0.62), slats=5, face="+y")
-    b.box("moss", (2.16, -2.18, 0.92), (1.58, 1.12, 0.64), bevel=0.05)
-    b.box("rustic_steel", (1.64, -2.18, 1.24), (0.58, 0.42, 0.24), bevel=0.03, rot=(0.38, 0.0, 0.0))
-    b.box("rustic_steel", (2.34, -2.02, 1.32), (0.56, 0.48, 0.26), bevel=0.03, rot=(0.38, 0.0, -0.35))
-    # Subtle indicator status lamps along the SE control console deck.
-    glow.box("lime", (1.54, -2.26, 1.37), (0.12, 0.08, 0.06))
-    glow.box("lime", (2.22, -2.08, 1.46), (0.11, 0.08, 0.06))
-    glow.box("signal_red", (2.46, -1.96, 1.46), (0.11, 0.08, 0.06))
-    b.box("charcoal", (2.06, -2.76, 0.56), (0.98, 0.06, 0.34))
-    # Recessed south ladder/grating pad.
-    b.box("rustic_steel", (1.96, -3.22, 0.44), (0.34, 0.58, 0.08))
-    # Dish pedestal tower rising from the SE corner.
-    b.box("tarnish", (2.36, -0.68, 1.28), (1.16, 1.12, 1.18), bevel=0.08)
-    b.cyl("rustic_steel", (2.36, -0.68, 1.86), (2.36, -0.68, 2.22), 0.34, 10)
-    b.cyl("iron", (2.36, -0.68, 2.22), (2.36, -0.68, 2.48), 0.22, 8)
-    # Gently sweeping lattice-backed parabolic radar dish.
-    dish = m.part(
-        "RadarDish",
-        pivot=(2.36, -0.68, 2.48),
-        axis=Z,
-        motion=lambda t: (O, 0.34 * sin(tau * t)),
-    )
-    _parabolic_dish(
-        dish, "tarnish", "iron", "charcoal",
-        center=(2.36, -0.68, 2.66),
-        forward=(-0.36, -0.44, 0.82),
-        radius=0.92,
-        depth=0.22,
-        n_az=14,
-        n_rad=3,
-    )
-
-    # Central connecting pipe manifold tying SW turbine, NE pit & SE console deck.
-    curved_pipe(b, "rustic_copper", [
-        (-0.34, -0.58, 0.92),
-        (0.32, -0.52, 0.98),
-        (0.88, -0.82, 0.98),
-        (1.48, -0.92, 1.06),
-    ], 0.07, n=6, bend_r=0.14, flanges=False)
-    curved_pipe(b, "rustic_steel", [
-        (-0.56, 0.42, 1.12),
-        (-0.18, 0.28, 1.28),
-        (0.42, -0.02, 1.18),
-        (1.18, -0.22, 1.18),
-    ], 0.08, n=6, bend_r=0.14, flanges=False)
-    curved_pipe(b, "rustic_red", [
-        (0.48, 0.06, 1.34),
-        (0.66, -0.46, 1.30),
-        (1.26, -0.68, 1.28),
-    ], 0.055, n=5, bend_r=0.10, flanges=False)
+    """Receiving station. The fan runs continuously and the lid follows pod arrivals."""
+    m = Model("cargo-landing-pad", seconds=8*64/60, bake_ao=True)
+    b, glow = m.body, m.part("glow")
+    b.prism("black", _chamfer_rect_xy(3.72, 3.68, 0.56), (0, 0, 0.18))
+    b.prism("iron", _chamfer_rect_xy(3.59, 3.54, 0.57, z=0.18), (0, 0, 0.11))
+    b.prism("rustic_olive", _chamfer_rect_xy(3.14, 3.03, 0.62, z=0.29), (0, 0, 0.31))
+    _pad_receiver(m)
+    _pad_command(b, glow)
+    _pad_turbine(m)
+    _pad_telemetry(m, glow)
+    # Riveted service plates, paired drops below the command box, and the
+    # banded run from the dish pedestal to the sloping instrument deck.
+    for x in (-2.72, -2.39, -2.06, -1.73):
+        b.pipe("deck", [(x, .92, 1.94), (x, .49, 1.91), (x, .29, 1.68),
+                        (x, .29, 1.27), (x, .18, 1.06)], .089, 8)
+        b.cyl("iron", (x, .29, 1.42), (x, .29, 1.54), .115, 8)
+    for dx in (-.61, .61):
+        b.box("gunmetal", (-2.14+dx, 1.92, 2.67), (.124, 1.13, .107), .026)
+        for dy in (-.45, 0, .45):
+            b.cyl("iron", (-2.14+dx, 1.92+dy, 2.71), (-2.14+dx, 1.92+dy, 2.75), .04, 6)
+    b.pipe("rustic_copper", [(2.76, -1.19, 1.88), (2.98, -1.55, 1.94),
+                             (2.98, -2.62, 1.51), (2.71, -3, 1.28), (2.43, -3, .95)], .076, 8)
+    for t in (.17, .47, .77):
+        c = (2.98, -1.55-1.07*t, 1.94-.43*t)
+        b.cyl("iron", c, add(c, (0, -.067, -.027)), .105, 8)
+    for i in range(8):
+        b.cyl("steel", (1.35+i*.196, -3.352, .875), (1.35+i*.196, -3.397, .875), .03, 6)
+    # Distribution manifold crosses the front apron to the instrument deck.
+    _louver_box(b, "fulgora_blue", "black", (-0.69, -2.69, 0.70), (1.31, 0.73, 0.65))
+    for i, mat in enumerate(("rustic_copper", "iron", "rustic_steel")):
+        y = -3.39 + 0.20*i
+        b.pipe(mat, [(-2.06,y,0.51), (-1.68,y,0.51), (-1.43,y,0.62),
+                     (-1.36,-2.77,0.68)], 0.093, 6)
+        b.pipe(mat, [(-0.19,-2.88+0.19*i,0.74), (0.06,-2.86+0.19*i,1.14),
+                     (0.27,-2.65+0.19*i,1.19), (0.54,-2.56+0.19*i,1.19),
+                     (0.61,-2.47+0.19*i,1.03)], 0.072, 6)
+    b.pipe("rustic_copper", [(2.84,0.68,1.48), (3.38,0.54,1.29), (3.49,0.22,1.10),
+                             (3.49,-2.65,0.83), (2.93,-3.04,0.64)], 0.11, 7)
+    for h, mat in ((1.77, "rustic_red"), (1.66, "rustic_green")):
+        b.pipe(mat, [(2.05,-1.51,1.75), (1.66,-1.44,h), (1.56,-0.66,h),
+                     (1.12,-0.54,h), (0.91,-0.46,1.45)], 0.047, 6)
     return m
 
 
 # ---------------------------------------------------------------------------
-# 3. Selector Combinator (1x2, <= 1,600 tris, Batch 008 family in teal)
-# ---------------------------------------------------------------------------
+# 3. Selector combinator
+
 
 def build_selector_combinator():
-    """Factorio 2.1 HR selector-combinator reusing Batch 008 combinator family in teal."""
-    m = Model("selector-combinator", seconds=2.0)
+    m = Model("selector-combinator")
     b = m.body
-    glow = m.part("glow")
-    pulse = m.part(
-        "StatusPulse",
-        pivot=(0.0, 0.215, 0.647),
-        axis=Z,
-        motion=lambda t: ((0.0, 0.0, 0.010 * sin(tau * t)), 0.0),
-    )
-    _combinator_base(
-        b, glow, pulse,
-        body_mat="teal",
-        width=0.88,
-        y_front=-0.72,
-        y_back=0.72,
-        body_h=0.58,
-        pod_h=0.36,
-        is_decider=False,
-    )
-    # Selector-specific east ochre corrugated flex hose tucked inside 1.0 width.
-    _bellows_hose(b, "rustic_brass", [
-        (0.41, 0.26, 0.22),
-        (0.45, 0.04, 0.34),
-        (0.40, -0.20, 0.44),
-    ], 0.028, segs=6, amp=0.14)
-    # Extra front-left/right crossed red/green signal jumper loops matching ref-north.png.
-    _wire(b, "rustic_red", [
-        (-0.24, -0.52, 0.32),
-        (-0.41, -0.34, 0.46),
-        (-0.32, -0.10, 0.48),
-    ], r=0.020, n=5, bend_r=0.06)
-    _wire(b, "rustic_green", [
-        (0.24, -0.52, 0.32),
-        (0.41, -0.34, 0.46),
-        (0.32, -0.10, 0.48),
-    ], r=0.020, n=5, bend_r=0.06)
-    # Front central louvered selector bank vent strip visible above the pod channel.
-    b.box("rustic_steel", (0.0, -0.24, 0.45), (0.48, 0.05, 0.14))
-    b.box("grille", (0.0, -0.265, 0.45), (0.42, 0.02, 0.10))
+    _logic_case(b, "rustic_rocket_green", .58, .35, .705, .52)
+    # Deep transverse intake on the south shoulder below the symbol.
+    b.box("tarnish", (0, -.273, .526), (.61, .203, .126), .022)
+    b.box("black", (0, -.275, .59), (.55, .16, .014))
+    for i in range(-4, 5):
+        b.box("rib", (i*.059, -.274, .601), (.016, .166, .025))
+    for s, colour in ((-1, "red"), (1, "green")):
+        _wire(b, colour, [(s*.18, -.57, .39), (s*.33, -.471, .464),
+                          (s*.39, -.335, .52), (s*.365, -.12, .556)], .03)
+        _wire(b, colour, [(s*.25, .71, .51), (s*.365, .764, .285),
+                          (s*.46, .55, .29), (s*.47, .21, .28), (s*.41, .12, .33)], .023)
+        _bellows_hose(b, "rustic_brass", [(s*.37, .43, .51), (s*.454, .36, .58),
+                                          (s*.46, .1, .46), (s*.46, -.19, .34),
+                                          (s*.405, -.31, .285)], .04, segs=16, amp=.2)
+        b.box("tarnish", (s*.407, -.435, .155), (.05, .23, .137), .012)
+        for i in range(4):
+            b.box("black", (s*.435, -.51+i*.05, .15), (.016, .024, .08))
     return m
 
 
 # ---------------------------------------------------------------------------
-# 4. Display Panel (1x1, <= 1,000 tris, olive pedestal & tilted glass monitor)
+# 4. Display Panel (1x1, <= 10,000 tris, olive pedestal & tilted glass monitor)
 # ---------------------------------------------------------------------------
 
 def build_display_panel():
@@ -608,6 +682,22 @@ def build_display_panel():
         (0.24, 0.22, 0.48),
     ], 0.036, segs=6, amp=0.14)
 
+    for i in range(5):
+        b.box("black", (-.205+i*.044, -.307, .16), (.019, .017, .122))
+    for side in (-1, 1):
+        b.box("tarnish", (side*.34, -.055, .169), (.065, .34, .172), .017)
+        for y in (-.166, .057):
+            b.cyl("steel", (side*.37, y, .166), (side*.39, y, .166), .028, 6)
+    b.cyl("iron", (0, 0, .467), (0, 0, .523), .224, 16)
+    _bellows_hose(b, "brass", [(.185, -.263, .227), (.24, -.33, .368),
+                              (.298, -.26, .482), (.282, -.106, .53), (.214, -.05, .495)],
+                  .033, segs=14, amp=.18)
+
+    # Only the cabinet and leads follow the circuit orientation. The display
+    # faces the camera side of the factory in all four sprite directions.
+    cabinet = b
+    b = m.part("anim_upright_still")
+    b.cyl("rib", (0, 0, .522), (0, 0, .549), .215, 16)
     # Twin cast-steel monitor yoke support arms lifting to the tilted display frame.
     for sx in (-1, 1):
         b.box("rustic_steel", (sx * 0.18, 0.02, 0.56), (0.08, 0.14, 0.26), bevel=0.012)
@@ -621,8 +711,8 @@ def build_display_panel():
         rx, ry, rz = rotate((lx, ly, lz), (tilt, 0.0, 0.0))
         return (pivot[0] + rx, pivot[1] + ry, pivot[2] + rz)
 
-    outer_pts = _rounded_frame_pts(0.38, 0.31, 0.09, segs=2)
-    inner_pts = _rounded_frame_pts(0.31, 0.24, 0.06, segs=2)
+    outer_pts = _rounded_frame_pts(0.38, 0.31, 0.115, segs=4)
+    inner_pts = _rounded_frame_pts(0.346, 0.276, 0.096, segs=4)
     # Rear solid rounded shell (depth ly in [-0.05, +0.08]).
     ring_back = [_xform(x, 0.08, z) for x, z in outer_pts]
     ring_front = [_xform(x, -0.05, z) for x, z in outer_pts]
@@ -636,16 +726,22 @@ def build_display_panel():
         j = (i + 1) % n_p
         b.face("charcoal", [ring_front[i], ring_front[j], ring_bezel[j], ring_bezel[i]])
         b.face("iron", [ring_bezel[i], ring_bezel[j], ring_screen[j], ring_screen[i]])
-    b.face("black", ring_screen)
+    # Slight convexity catches a highlight on the unlit glass.
+    inner = [_xform(x*.77, -.074, z*.77) for x, z in inner_pts]
+    for i in range(n_p):
+        j = (i+1) % n_p
+        b.face("black", [ring_screen[i], ring_screen[j], inner[j], inner[i]])
+    b.face("black", inner)
+    b = cabinet
 
     # Compact side/rear R/G ceramic wire insulator posts (reusing _insulator_post scaled compact).
-    for sx, band in ((-1, "rustic_red"), (1, "rustic_green")):
-        ix = sx * 0.33
+    for sx, band in ((-1, "red"), (1, "green")):
+        ix = sx * 0.39
         b.cyl("iron", (ix, 0.22, 0.34), (ix, 0.28, 0.56), 0.024, 6)
         _insulator_post(b, (ix, 0.28, 0.56), (sx * 0.14, 0.16, 0.96), scale=0.72, band_mat=band)
         _wire(b, band, [
             (sx * 0.28, 0.16, 0.38),
-            (sx * 0.38, 0.24, 0.46),
+            (sx * 0.453, 0.10, 0.265),
             (ix, 0.28, 0.58),
         ], r=0.016, n=4, bend_r=0.04)
 
@@ -653,90 +749,66 @@ def build_display_panel():
 
 
 # ---------------------------------------------------------------------------
-# 5. Power Switch (2x2, <= 1,800 tris, twin fulgora_blue housings & SwitchBlade)
-# ---------------------------------------------------------------------------
+# 5. Power switch
+
+
+def _switch_cabinet(b, side):
+    # Open air below the contacts. Separate front aprons taper into the steel guides.
+    x = side*.626
+    b.box("iron", (x, -.04, .049), (.674, 1.73, .098), .028)
+    section = [(.299, .067), (.944, .067), (.88, .646), (.783, .753),
+               (.458, .753), (.306, .555)]
+    b.prism("rustic_blue", [(side*u, -.82, z) for u, z in section], (0, 1.57, 0))
+    for y in (-.60, .45):
+        b.beam("rib", (side*.93, y, .15), (side*.87, y, .649), .083, .04)
+        b.cyl("steel", (side*.90, y, .52), (side*.929, y, .52), .031, 6)
+    b.box("rustic_blue", (x, .61, .79), (.38, .34, .173), .039)
+    b.cyl("rib", (x, .61, .87), (x, .61, .93), .116, 10)
+    _insulator_post(b, (x, .61, .92), (side*.56, .05, .83), 1.53, "steel")
+    for y in (-.695, .18):
+        b.cyl("steel", (side*.765, y, .74), (side*.765, y, .77), .032, 6)
+
 
 def build_power_switch():
-    """Factorio 2.1 HR power-switch: twin angled blue housings, copper jaws & hinged SwitchBlade."""
-    m = Model("power-switch", seconds=2.0)
+    """State moves the carriage. Only the light inside the jaw cycles under power."""
+    m = Model("power-switch", seconds=88/60)
     b = m.body
-    glow = m.part("glow")
+    for side in (-1, 1):
+        _switch_cabinet(b, side)
+    b.box("iron", (-.605, -.838, .288), (.435, .146, .321), .031)
+    for x, band in ((-.702, "red"), (-.486, "green")):
+        _insulator_post(b, (x, -.87, .286), (0, -.94, -.34), .83, band)
+        _wire(b, band, [(x, -.91, .308), (x+.05, -.92, .455),
+                        (-.305, -.865, .452), (-.323, -.75, .664), (-.431, -.68, .688)], .024)
+    b.box("rib", (.603, -.835, .27), (.314, .069, .229), .019)
+    for i in range(-2, 3):
+        b.box("black", (.603+.054*i, -.875, .27), (.031, .019, .143))
+    for y, mat in ((-.29, "green"), (-.476, "red")):
+        b.cyl("iron", (.68, y, .746), (.68, y, .825), .078, 10)
+        b.cyl(mat, (.68, y, .82), (.68, y, .857), .049, 10, r2=.035)
 
-    # 12 swatches (<= 16 limit):
-    # charcoal, iron, steel, fulgora_blue, copper, ceramic, red, green,
-    # grille, tarnish, lime, signal_red
-
-    # Grounded dark plinth deck spanning both housings with central recessed gap channel.
-    b.box("charcoal", (0.0, 0.0, 0.035), (1.68, 1.50, 0.07))
-    b.box("iron", (0.0, 0.0, 0.072), (0.52, 1.18, 0.025))
-
-    # Left (West) & Right (East) angled fulgora_blue cast housings across the central air gap.
-    for sx in (-1, 1):
-        hx = sx * 0.56
-        # Tapered cast housing extruded along Y (wider base, angled inner shoulder facing air gap).
-        xz_prof = [
-            (hx - sx * 0.31, -0.70, 0.05),
-            (hx + sx * 0.29, -0.70, 0.05),
-            (hx + sx * 0.26, -0.70, 0.72),
-            (hx + sx * 0.06, -0.70, 0.90),
-            (hx - sx * 0.24, -0.70, 0.90),
-            (hx - sx * 0.31, -0.70, 0.52),
-        ]
-        b.prism("fulgora_blue", xz_prof, (0.0, 1.40, 0.0))
-        # Steel corner armor straps along outer vertical shoulders (matching ref-north.png).
-        for sy in (-0.34, 0.34):
-            b.box("rustic_steel", (hx + sx * 0.28, sy, 0.44), (0.05, 0.14, 0.36))
-        # Top-north high-voltage ceramic insulator stalk angled gently outward & north.
-        b.cyl("iron", (hx + sx * 0.04, 0.54, 0.88), (hx + sx * 0.04, 0.54, 0.96), 0.095, 8)
-        _insulator_post(b, (hx + sx * 0.04, 0.54, 0.95), (sx * 0.28, 0.22, 0.93), scale=1.42, band_mat="rustic_enamel")
-
-    # Left (West) housing inner steel jaw carrier plate facing east (+X).
-    b.box("iron", (-0.28, 0.06, 0.62), (0.14, 0.76, 0.56), bevel=0.02)
-    b.box("rustic_steel", (-0.22, 0.06, 0.62), (0.08, 0.64, 0.48), bevel=0.015)
-    # West-south circuit terminal box + twin R/G ceramic insulators & jumper loops (ref-north.png).
-    b.box("iron", (-0.54, -0.70, 0.32), (0.42, 0.14, 0.28), bevel=0.015)
-    for ox, band in ((-0.12, "rustic_red"), (0.10, "rustic_green")):
-        ix = -0.54 + ox
-        _insulator_post(b, (ix, -0.74, 0.30), (0.0, -0.82, 0.56), scale=0.88, band_mat=band)
-        _wire(b, band, [
-            (ix, -0.68, 0.38),
-            (ix + 0.08, -0.62, 0.54),
-            (-0.30, -0.32, 0.56),
-        ], r=0.020, n=5, bend_r=0.05)
-
-    # Right (East) housing recessed steel blade receiver plate facing west (-X).
-    b.box("iron", (0.28, 0.06, 0.62), (0.14, 0.78, 0.56), bevel=0.02)
-    b.box("rustic_steel", (0.23, 0.06, 0.62), (0.06, 0.66, 0.46))
-    # Twin recessed copper contact jaw slots receiving the moving knife blades.
-    for by in (-0.12, 0.24):
-        b.box("charcoal", (0.20, by, 0.62), (0.04, 0.08, 0.30))
-        b.box("rustic_copper", (0.20, by - 0.045, 0.62), (0.08, 0.025, 0.22))
-        b.box("rustic_copper", (0.20, by + 0.045, 0.62), (0.08, 0.025, 0.22))
-
-    # Right (East) housing green & red status LED indicators (matching ref-north.png).
-    for ly, lmat in ((-0.26, "lime"), (-0.44, "signal_red")):
-        b.cyl("iron", (0.58, ly, 0.88), (0.58, ly, 0.94), 0.065, 8)
-        glow.cyl(lmat, (0.58, ly, 0.94), (0.58, ly, 0.99), 0.042, 8)
-    # Right-south louver vent access panel.
-    b.box("tarnish", (0.54, -0.71, 0.28), (0.34, 0.06, 0.26))
-    b.box("grille", (0.54, -0.742, 0.28), (0.24, 0.02, 0.18))
-
-    # Animated hinged SwitchBlade lever: oscillating cleanly between closed (0) & open (-0.72 rad UP).
-    hinge_x, hinge_z = -0.22, 0.62
-    blade = m.part(
-        "SwitchBlade",
-        pivot=(hinge_x, 0.06, hinge_z),
-        axis=Y,
-        motion=lambda t: (O, -0.72 * (0.5 - 0.5 * cos(tau * t))),
-    )
-    # Twin heavy copper knife-switch blades bridging the central air gap (-0.22 .. +0.20).
-    for by in (-0.12, 0.24):
-        blade.cyl("iron", (hinge_x, by - 0.045, hinge_z), (hinge_x, by + 0.045, hinge_z), 0.036, 8)
-        blade.box("rustic_copper", (hinge_x + 0.21, by, hinge_z), (0.44, 0.040, 0.105), bevel=0.006)
-    # Insulated dark steel & charcoal crossbar handle joining the twin blade tips.
-    blade.box("rustic_steel", (hinge_x + 0.36, 0.06, hinge_z + 0.04), (0.075, 0.48, 0.075), bevel=0.01)
-    blade.cyl("charcoal", (hinge_x + 0.36, -0.18, hinge_z + 0.09), (hinge_x + 0.36, 0.30, hinge_z + 0.09), 0.032, 8)
-
+    # The native switch slide moves (+.30, 0, -.30) in generator coordinates.
+    # Open fingers end at -.09. Closed fingers seat at +.21 in the paired slots.
+    carriage = m.part("anim_switch")
+    b.box("iron", (-.466, .028, .765), (.234, 1.21, .31), .04)
+    b.box("tarnish", (-.47, .028, .924), (.201, 1.152, .042), .012)
+    b.box("rib", (.322, .028, .527), (.158, 1.156, .447), .023)
+    b.beam("tarnish", (.248, .028, .731), (.46, .028, .805), 1.145, .074)
+    carriage.box("tarnish", (-.343, .028, .752), (.267, .983, .237), .047)
+    carriage.box("steel", (-.336, .028, .874), (.224, .937, .035), .014)
+    for y in (-.248, .304):
+        carriage.box("rustic_copper", (-.198, y, .829), (.216, .093, .067), .01)
+        for dy in (-.078, .078):
+            b.box("rustic_copper", (.239, y+dy, .529), (.14, .059, .156), .01)
+        b.box("black", (.346, y, .81), (.215, .102, .032), rot=(0, -.334, 0))
+        # Keep the discharge inside each recessed contact window, including at coast-down.
+        arc = m.part("ContactArc" + ("A" if y < 0 else "B"),
+                     motion=lambda t: ((0, .012*sin(7*tau*t), .009*cos(4*tau*t)), 0))
+        arc.pipe("arc", [(.267, y, .787), (.319, y+.02, .812),
+                         (.362, y-.014, .826), (.413, y, .838)], .008, 5)
+    for y in (-.45, .506):
+        b.beam("iron", (-.425, y, .85), (-.111, y, .536), .069, .063)
+        carriage.cyl("rib", (-.35, y, .875), (-.35, y, .91), .034, 6)
     return m
 
 

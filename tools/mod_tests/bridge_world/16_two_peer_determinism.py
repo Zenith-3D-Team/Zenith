@@ -24,6 +24,7 @@ fresh_world()
 # with stock Lua's pairs/next (merge-032-fix: left swapped, every later slice's checks read 0).
 tp_raw_next, tp_raw_pairs = g.next, g.pairs
 
+# (Many slices take this text out of this file by these very marks: the call here and the line that ends it.)
 lua.execute(r"""
 -- Factorio's Lua iterates tables in an order every peer shares, a loaded save's too; stock Lua's
 -- depends on each table's history, so a copy iterates otherwise. Both peers here get pairs/next in
@@ -43,11 +44,18 @@ local function kcmp(a, b)
   return tostring(a) < tostring(b)
 end
 local function sorted_keys(t)
-  local ks = {}
+  local ks, n, kind = {}, 0, nil
   for k in raw_next, t do
-    ks[#ks + 1] = k
+    n = n + 1
+    ks[n] = k
+    local tk = type(k)
+    kind = (kind == nil or kind == tk) and tk or "mixed"
   end
-  table.sort(ks, kcmp)
+  if kind == "number" or kind == "string" then
+    table.sort(ks) -- (the same order without a call for every comparison: nearly every table)
+  elseif n > 1 then
+    table.sort(ks, kcmp)
+  end
   return ks
 end
 function next(t, k)
@@ -218,27 +226,40 @@ local function raise_on(handlers, id, data)
     f(data)
   end
 end
+-- (Every peer gives a drawing the same id; the fake's counter is one for both.)
+function F_each_peer(peer_a, peer_b, fn)
+  local id = F.render_id
+  for _, p in ipairs({ peer_a, peer_b }) do
+    F.render_id = id
+    storage = p.storage
+    fn(p)
+    p.storage = storage
+  end
+  storage = peer_a.storage
+end
 function F_two_tick(peer_a, peer_b)
   game.tick = game.tick + 1
   local queue = F.destroyed_queue
   F.destroyed_queue = {}
-  for _, p in ipairs({ peer_a, peer_b }) do
-    storage = p.storage
+  F_each_peer(peer_a, peer_b, function(p)
     for _, n in ipairs(queue) do
       raise_on(p.handlers, defines.events.on_object_destroyed, { registration_number = n, useful_id = 0, type = 1 })
     end
     raise_on(p.handlers, defines.events.on_tick, {})
+  end)
+end
+function F_two_event(peer_a, peer_b, name, data)
+  for _, p in ipairs({ peer_a, peer_b }) do
+    storage = p.storage
+    raise_on(p.handlers, defines.events[name], F_deep_copy(data))
     p.storage = storage
   end
   storage = peer_a.storage
 end
 function F_two_packet(peer_a, peer_b, payload, port)
-  for _, p in ipairs({ peer_a, peer_b }) do
-    storage = p.storage
+  F_each_peer(peer_a, peer_b, function(p)
     raise_on(p.handlers, defines.events.on_udp_packet_received, { payload = payload, source_port = port, player_index = 0 })
-    p.storage = storage
-  end
-  storage = peer_a.storage
+  end)
 end
 """)
 
@@ -251,7 +272,7 @@ peer_a.on_load()
 
 tp_x, tp_y = 4000.5, 4000.5
 tp_cx, tp_cy = math.floor(tp_x / 32), math.floor(tp_y / 32)
-tp_hello = {"t": "hello", "v": 1, "sid": "two-peer", "w": 0, "b": 1, "ie": 2, "ho": 1}
+tp_hello = {"t": "hello", "v": 1, "sid": "two-peer", "w": 0, "b": 1, "ie": 2, "ho": 1, "mst": 1}
 tp_keepalive = {**tp_hello, "w": 1}
 send(tp_hello)
 send({"t": "budget", "u": 2000})
@@ -282,6 +303,8 @@ for i in range(3):
     lp.always_on = True
     lp.color = lua.table_from({"r": 0.2, "g": 0.6, "b": 1.0, "a": 1.0})
     tp_lamps.append(lp)
+for i in range(3):  # (worms: which are raised is said by reliable messages)
+    spawn("small-worm-turret", tp_x + 14.0 + 2.0 * i, tp_y + 14.0, force="enemy")
 send({"t": "altc", "on": 1, "g": 1, "lf": 1})
 
 
@@ -337,6 +360,14 @@ for step in range(600):
     if step == 450:
         # Another chest's contents change (no event): both read the same world.
         F.inventories[tp_chests[5]]["chest"].insert(lua.table_from({"name": "coal", "count": 50}))
+    if step in (100, 200):
+        # (permissions.lua) The Default group changes while both run: refusals are counted in storage, the group never is.
+        F.default_group.set_allows_action(g.defines.input_action.start_walking, step == 200)
+    if step in (101, 110, 150):
+        g.F_two_packet(peer_a, peer_b, json.dumps({"t": "walk", "d": 4}), CLIENT_PORT)
+    if step == 151:
+        tp_said = [(int(p.storage.f3d.perm_said.walk), p.storage.f3d.walk is None) for p in (peer_a, peer_b)]
+        check(tp_said == [(int(g.game.tick) - 1, True)] * 2, f"two peers: a locked action is refused on both: {tp_said}")
     g.F_two_tick(peer_a, peer_b)
     if step % 10 == 9 or step == 599:
         a_text, b_text = g.F_flatten(peer_a.storage), g.F_flatten(peer_b.storage)
@@ -356,7 +387,7 @@ check(tp_altc is not None and tp_altc.lc_meta is not None and tp_altc.lc_meta.li
 tp_mp_was = F.multiplayer
 F.multiplayer = True
 tp_port2 = CLIENT_PORT + 13
-tp_hello2 = {"t": "hello", "v": 1, "sid": "two-peer-b", "w": 0, "b": 1, "ie": 2, "ho": 1, "z": 1, "bl": 1, "bs": 1}
+tp_hello2 = {"t": "hello", "v": 1, "sid": "two-peer-b", "w": 0, "b": 1, "ie": 2, "ho": 1, "z": 1, "bl": 1, "bs": 1, "mst": 1}
 tp_ins = []
 for i in range(8):
     e = spawn("inserter", tp_x - 8.0 + 2.0 * i, tp_y + 16.0, force="player", direction=4)
@@ -381,6 +412,8 @@ peer_a.storage = g.storage
 peer_c.storage = g.F_deep_copy(g.storage)
 peer_c.on_load()
 tp_mp_diff = None
+F.make_offline_player(7, "talker", tp_x, tp_y)
+F.prints = lua.table()
 for step in range(300):
     if int(g.game.tick) % 200 == 0:
         g.F_two_packet(peer_a, peer_c, json.dumps(tp_keepalive), CLIENT_PORT)
@@ -392,6 +425,16 @@ for step in range(300):
         g.F_two_packet(peer_a, peer_c, json.dumps({"t": "ups", "u": 300, "ul": 300, "ld": 0, "h": 1}), CLIENT_PORT)
         g.F_two_packet(peer_a, peer_c, json.dumps({"t": "ups", "u": 310, "ul": 310, "ld": 0, "h": 1}), tp_port2)
     # (mp.lua) A third client joins and leaves while both peers run: slots, rate floors and budget shares in storage.
+    # (chat_lines.lua) A line, a mute, more lines than allowed and a death: the same prints and the same storage.
+    if step in (20, 40):
+        g.F_two_packet(peer_a, peer_c, json.dumps({"t": "chat", "text": "on my way"}), CLIENT_PORT)
+    if step == 30:
+        g.F_two_event(peer_a, peer_c, "on_player_muted", lua.table_from({"player_index": 7}))
+        g.F_two_packet(peer_a, peer_c, json.dumps({"t": "mux", "p": 40000}), tp_port2)
+    if step == 50:
+        for _ in range(12):
+            g.F_two_packet(peer_a, peer_c, json.dumps({"t": "chat", "text": "spam", "to": "*"}), tp_port2)
+        g.F_two_event(peer_a, peer_c, "on_player_died", lua.table_from({"player_index": 7}))
     if step == 60:
         g.F_two_packet(peer_a, peer_c, json.dumps({"t": "hello", "v": 1, "sid": "two-peer-c", "w": 0}), tp_port2 + 2)
     if step == 120:
@@ -405,6 +448,10 @@ for step in range(300):
             tp_mp_diff = tp_diff(a_text, c_text, int(g.game.tick))
             break
 F.take_sent()
+tp_prints = [p.to for p in F.prints.values()]
+check(tp_prints == ["force player"] * 4 + ["*"] * 20 and peer_c.storage.f3d_muted[7] is True and peer_c.storage.f3d_extra[tp_port2].client.rl is True,
+      f"two peers: both say the same lines: {tp_prints}")
+F.players[7], F.players_by[7], F.players_by["talker"] = None, None, None
 check(int(peer_c.storage.f3d_mp.n) == 2 and peer_c.storage.f3d_extra[tp_port2].mp_slot is not None,
       "two peers: mp.lua counted the clients on the joiner too (two left after the third's bye)")
 check(int(peer_a.storage.f3d_gov.p) >= 1 and int(peer_c.storage.f3d_gov.p) == int(peer_a.storage.f3d_gov.p),
@@ -417,6 +464,80 @@ check(tp_mp_diff is None,
 g.F_two_packet(peer_a, peer_c, json.dumps({"t": "bye"}), tp_port2)
 g.F_two_tick(peer_a, peer_c)
 F.take_sent()
+
+# Row 1.5 + 1.7 (shared_revs=true + rev_extra_events=true): two peers stay identical across
+# multi-client events, rotation, late join, area/brush clones, chunk deletion, and surface clear.
+g.storage = peer_a.storage
+F.handlers = peer_a.handlers
+peer_a.loaded["scripts.session"].perf_command(lua.table_from({"name": "f3d-perf", "parameter": "shared_revs on"}))
+peer_a.loaded["scripts.session"].perf_command(lua.table_from({"name": "f3d-perf", "parameter": "rev_extra_events on"}))
+tp_sr_belt = spawn("transport-belt", tp_x + 2.0, tp_y + 18.0, force="player", direction=0)
+F["raise"]("script_raised_built", lua.table_from({"entity": tp_sr_belt}))
+send(tp_hello2, port=tp_port2)
+tick(10)
+F.take_sent()
+peer_sr = g.F_load_peer(control_path)
+peer_a.storage = g.storage
+peer_sr.storage = g.F_deep_copy(g.storage)
+peer_sr.on_load()
+tp_sr_diff = None
+tp_sr_port3 = tp_port2 + 4
+for step in range(40):
+    if step == 5:
+        tp_sr_belt.direction = 4
+        for p_ in (peer_a, peer_sr):
+            g.storage = p_.storage
+            h_rot = p_.handlers[g.defines.events.on_player_rotated_entity]
+            h_rot(lua.table_from({"name": g.defines.events.on_player_rotated_entity, "tick": g.game.tick,
+                                  "entity": tp_sr_belt, "previous_direction": 0}))
+            p_.storage = g.storage
+        g.storage = peer_a.storage
+    if step == 10:
+        g.F_two_packet(peer_a, peer_sr, json.dumps({"t": "hello", "v": 1, "sid": "two-peer-sr-late", "w": 0}), tp_sr_port3)
+    if step == 15:
+        for p_ in (peer_a, peer_sr):
+            g.storage = p_.storage
+            p_.handlers[g.defines.events.on_area_cloned](lua.table_from({
+                "name": g.defines.events.on_area_cloned, "tick": g.game.tick,
+                "source_surface": g.game.surfaces[1], "destination_surface": g.game.surfaces[1],
+                "source_area": {"left_top": {"x": 0, "y": 0}, "right_bottom": {"x": 8, "y": 8}},
+                "destination_area": {"left_top": {"x": 40, "y": 40}, "right_bottom": {"x": 48, "y": 48}},
+            }, recursive=True))
+            p_.handlers[g.defines.events.on_brush_cloned](lua.table_from({
+                "name": g.defines.events.on_brush_cloned, "tick": g.game.tick,
+                "source_surface": g.game.surfaces[1], "destination_surface": g.game.surfaces[1],
+                "source_positions": [{"x": 2, "y": 2}],
+                "source_offset": {"x": 0, "y": 0}, "destination_offset": {"x": 64, "y": 64},
+            }, recursive=True))
+            p_.handlers[g.defines.events.on_chunk_deleted](lua.table_from({
+                "name": g.defines.events.on_chunk_deleted, "tick": g.game.tick,
+                "surface_index": 1, "positions": [{"x": 4, "y": 4}],
+            }, recursive=True))
+            p_.handlers[g.defines.events.on_surface_cleared](lua.table_from({
+                "name": g.defines.events.on_surface_cleared, "tick": g.game.tick,
+                "surface_index": 9,
+            }, recursive=True))
+            p_.storage = g.storage
+        g.storage = peer_a.storage
+    if step == 20:
+        g.F_two_packet(peer_a, peer_sr, json.dumps({"t": "sub", "c": [[tp_cx, tp_cy]], "h": [[1, tp_cx, tp_cy, 0, 1]]}), tp_sr_port3)
+    if step == 35:
+        g.F_two_packet(peer_a, peer_sr, json.dumps({"t": "bye"}), tp_sr_port3)
+        g.F_two_packet(peer_a, peer_sr, json.dumps({"t": "bye"}), tp_port2)
+    g.F_two_tick(peer_a, peer_sr)
+    if step % 10 == 9 or step == 39:
+        a_text, sr_text = g.F_flatten(peer_a.storage), g.F_flatten(peer_sr.storage)
+        if a_text != sr_text:
+            tp_sr_diff = tp_diff(a_text, sr_text, int(g.game.tick))
+            break
+F.take_sent()
+check(tp_sr_diff is None and peer_a.storage.f3d_revs is not None and peer_a.storage.f3d_revs_floor is not None,
+      f"two peers (shared_revs + rev_extra_events): storage stays identical across rotation, extra events, and late join: {tp_sr_diff}")
+tp_sr_belt.destroy()
+g.storage = peer_a.storage
+peer_a.loaded["scripts.session"].perf_command(lua.table_from({"name": "f3d-perf", "parameter": "shared_revs default"}))
+peer_a.loaded["scripts.session"].perf_command(lua.table_from({"name": "f3d-perf", "parameter": "rev_extra_events default"}))
+
 for e in tp_ins + tp_belts:
     e.destroy()
 F.multiplayer = tp_mp_was

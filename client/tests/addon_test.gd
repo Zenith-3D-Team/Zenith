@@ -16,6 +16,7 @@ extends "res://tests/addon_test_base.gd"
 
 
 const AddonTestBase := preload("res://tests/addon_test_base.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const AreaCharacter := preload("res://tests/addon_area_character.gd")
 const AreaShaders := preload("res://tests/addon_area_shaders.gd")
 const AreaApiAuthor := preload("res://tests/addon_area_api_author.gd")
@@ -153,7 +154,7 @@ func _ready() -> void:
 	_write(DISK + "/refcounted/main.gd", "extends RefCounted\n")
 	_write(DISK + "/level-addon/addon.json", JSON.stringify({"id": "level-addon", "name": "Needs 1.1", "version": "1", "api": 1.1, "entry": "main.gd"}))
 	_write(DISK + "/level-addon/main.gd", "extends Node\n")
-	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 1.99", "version": "1", "api": 1.99, "entry": "main.gd"}))
+	_write(DISK + "/later-addon/addon.json", JSON.stringify({"id": "later-addon", "name": "Needs 2.5", "version": "1", "api": 2.5, "entry": "main.gd"}))
 	_write(DISK + "/later-addon/main.gd", "extends Node\n")
 	_write(DISK + "/level17-addon/addon.json", JSON.stringify({"id": "level17-addon", "name": "Needs 1.7", "version": "1", "api": 1.7, "entry": "main.gd"}))
 	_write(DISK + "/level17-addon/main.gd", "extends Node\n")
@@ -212,8 +213,8 @@ func _ready() -> void:
 	AddonLoader.test_folders = kept_folders
 	check(by_id.has("level17-addon") and by_id["level17-addon"]["ok"] and by_id.has("level18-addon") and by_id["level18-addon"]["ok"] and by_id.has("level19-addon") and by_id["level19-addon"]["ok"],
 		"1.9: add-ons asking for API 1.7, 1.8 and 1.9 all load")
-	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 1.99; this Zenith has 1.98)"),
-		"1.9: one asking for 1.99 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
+	check(by_id.has("later-addon") and not by_id["later-addon"]["ok"] and str(by_id["later-addon"]["problem"]).contains("needs a newer Zenith (add-on API 2.5; this Zenith has 1.99)"),
+		"1.9: one asking for 2.5 is refused with the newer-Zenith message: " + str(by_id.get("later-addon", {}).get("problem", "")))
 
 	area_api_author._trust(where, by_id)
 	# The add-ons the rest of the test starts, switched on as a player would (new ones are off); dup-two
@@ -262,7 +263,7 @@ func _ready() -> void:
 	check(node != null and node.started == 1 and node.api != null, "the entry script was started with its API")
 	var api = node.api if node != null else null
 	check(api != null and api.version == AddonLoader.API_VERSION and api.id == "test-addon", "the API says its version and the add-on's id")
-	check(api != null and is_equal_approx(api.level, 1.98), "and its level, 1.98")
+	check(api != null and is_equal_approx(api.level, 1.99), "and its level, 1.99")
 	if api != null:
 		# 1.94: a viewpoint announced ahead of a cut, by this add-on's id, let go with release_view.
 		var ViewAhead := preload("res://scripts/world/view_ahead.gd")
@@ -379,6 +380,11 @@ func _ready() -> void:
 	check(not spy.keys.has(KEY_W), "and W still doesn't reach Zenith's controls")
 	fake.hud.ui.debug_menu.open = false
 	check(not host.windows_open() and api.keys.pressed(_event(KEY_W), "fly"), "closed: the camera keys work again")
+	check(not api.ui.typing(), "nothing typed in")
+	fake.hud.ui.writing = true
+	check(api.ui.typing() and not api.keys.pressed(_event(KEY_W), "fly") and not api.keys.pressed(_event(KEY_F8), "toggle"),
+		"while a text waits for the icon chooser the player is typing, without a text box in focus: add-ons' keys rest")
+	fake.hud.ui.writing = false
 	# Alt-mode toggles on plain Alt press+release while an add-on holds the camera.
 	check(not fake.hud.ui.alt_mode, "alt_mode starts off")
 	spy.keys.clear()
@@ -565,6 +571,7 @@ func _ready() -> void:
 	# Data per save and for all saves.
 	check(api.storage.save_key() == "My base", "the save key is the save's name: " + api.storage.save_key())
 	check(api.storage.write({"paths": [[1.0, 2.0, 3.0]]}, "paths") and api.storage.read("paths").get("paths") == [[1.0, 2.0, 3.0]], "per-save data round trips")
+	SafeFile.settle()  # (written on a worker thread)
 	check(FileAccess.file_exists("user://addon-test/data/test-addon/saves/My base/paths.json"), "under user://, the add-on's folder, the save's")
 	fake.front_end.launcher.save_path = "C:/somewhere/saves/Other.zip"
 	check(api.storage.read("paths").is_empty(), "another save has its own")
@@ -750,6 +757,9 @@ func _ready() -> void:
 		and AddonLoader.bundled_defaults("user://no-such-file.json").is_empty(),
 		"bundled.json gives a download's add-ons their first state (the camera on, the hills off)")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path("user://bundled-test.json"))
+	await area_shaders._look_kept_on_quit(fake)
+	await area_shaders._look_on_switching(fake)
+	await area_shaders._looks_left_download(fake)
 	await area_shaders._cinematic_shaders(fake)
 	await area_shaders._look_switch_reset()
 	await area_weather_enemies._immersive_weather(fake)

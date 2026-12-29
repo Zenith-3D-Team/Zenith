@@ -12,9 +12,23 @@ func _dlss_prompt() -> void:
 		"nvidia_files": true, "engine_hook": true, "dlss_build": true}
 	Settings.set_value("graphics", "dlss_consent", false)
 	Settings.set_value("graphics", "upscaler", "fsr2")
+	# Without NVIDIA's files: greyed, and a line under Upscaling says that the launcher can get them.
+	var without: Dictionary = Upscalers.fake_caps.duplicate()
+	without["nvidia_files"] = false
+	var whole: Dictionary = Upscalers.fake_caps
+	Upscalers.fake_caps = without
+	var before: Node = SettingsWindow.new()
+	add_child(before)
+	await get_tree().process_frame
+	var gets := before.find_child("LauncherGetsDlss", true, false) as Label
+	check(gets != null and gets.text.contains("Settings > Get DLSS") and gets.is_visible_in_tree(), "NVIDIA's files missing: the line about the launcher's Get DLSS")
+	before.queue_free()
+	Upscalers.fake_caps = whole
+	await get_tree().process_frame
 	var w: Node = SettingsWindow.new()
 	add_child(w)
 	await get_tree().process_frame
+	check(w.find_child("LauncherGetsDlss", true, false) == null, "and no such line with the files there")
 	var up := w.find_child("graphics-upscaler", true, false) as OptionButton
 	var dlss_i := -1
 	var auto_i := -1
@@ -41,6 +55,8 @@ func _dlss_prompt() -> void:
 		and text.contains("Zenith sends nothing itself") and text.contains("Use DLSS?"), "picking DLSS opens the prompt, in plain words: %s" % text)
 	check(str(Settings.get_value("graphics", "upscaler")) == "fsr2" and not bool(Settings.get_value("graphics", "dlss_consent")),
 		"while it asks nothing is saved")
+	var plain: Array = load("res://tests/menu_look.gd").call("missing", prompt) if prompt != null else ["no prompt"]
+	check(plain.is_empty(), "the DLSS question has the menus' frame, buttons and text: %s" % [plain])
 	var cancel: Button = (prompt.find_child("Cancel", true, false) as Button) if prompt != null else null
 	if cancel != null:
 		cancel.pressed.emit()
@@ -65,7 +81,16 @@ func _dlss_prompt() -> void:
 	if use != null:
 		use.pressed.emit()
 	await get_tree().process_frame
-	await get_tree().process_frame
+	var starts := w.find_child("DlssStarts", true, false)
+	var line := ""
+	if starts != null:
+		for l: Node in starts.find_children("*", "Label", true, false):
+			line += (l as Label).text + " "
+	check(line.contains("Zenith gets DLSS ready.") and str(Settings.get_value("graphics", "upscaler")) == "fsr2",
+		"a line says that DLSS gets ready before it starts: %s" % line)
+	for i in 8:
+		await get_tree().process_frame
+	check(w.find_child("DlssStarts", true, false) == null, "and goes when that is over")
 	check(bool(Settings.get_value("graphics", "dlss_consent")) and str(Settings.get_value("graphics", "upscaler")) == "dlss"
 		and Settings.upscaler_in_effect() == "dlss", "Use DLSS saves the OK and DLSS")
 	var withdraw := w.find_child("graphics-dlss_consent", true, false) as Button
@@ -77,6 +102,14 @@ func _dlss_prompt() -> void:
 	check(not bool(Settings.get_value("graphics", "dlss_consent")) and Settings.upscaler_in_effect() == "fsr3"
 		and str(Settings.get_value("graphics", "upscaler")) == "dlss", "Withdraw clears the OK: DLSS off (FSR 3.1 here), the choice kept")
 	check(w.find_child("graphics-dlss_consent", true, false) == null, "withdrawn: the row is gone")
+	# Once DLSS has drawn in this run, choosing it again takes no time and needs no line.
+	var DlssHost: GDScript = load("res://scripts/menu/dlss_host.gd")
+	var started_was: bool = DlssHost.started
+	DlssHost.started = true
+	w.call("_dlss_prompt_answer", "dlss", true)
+	check(w.find_child("DlssStarts", true, false) == null and bool(Settings.get_value("graphics", "dlss_consent")), "DLSS started before in this run: no line, at once")
+	DlssHost.started = started_was
+	await get_tree().process_frame
 	w.queue_free()
 	Upscalers.fake_caps = caps_was
 	Settings.set_value("graphics", "dlss_consent", false)
@@ -470,6 +503,7 @@ func _pack_shading_look() -> void:
 	var step := func(frames: int) -> void:
 		for i in frames:
 			planet_sky.apply(env, sun, 0.0, 0.0, 1.0 / 60.0, false)
+			looks.forget_told()  # (what `over` held last frame is put back)
 			looks.apply(0.0, 0.0, "nauvis", false, planet_sky.state)
 			for k in over:
 				if k == "sun":
@@ -787,6 +821,7 @@ func _pbr_stage(look_id := "factorio", sky_env := false, daytime := 0.0) -> Dict
 				planet_sky.sky_twilight = looks.sky_twilight()
 				planet_sky.noon_yaw = looks.noon_yaw(SkyScript.YAW_NOON)
 			planet_sky.apply(env, sun, daytime, 0.0, 1.0 / 60.0, false)
+			looks.forget_told()  # (what `over` held last frame is put back)
 			looks.apply(daytime, 0.0, "nauvis", false, planet_sky.state)
 			for k in over:
 				RenderingServer.global_shader_parameter_set(k, over[k])

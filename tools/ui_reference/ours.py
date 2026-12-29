@@ -26,6 +26,8 @@ from capture import main_checkout  # noqa: E402
 # Godot 4.8 as the other tools find it: $GODOT, else our 4.8 build (tools/check.py godot_path).
 sys.path.insert(0, str(HERE.parent))
 import check  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
 
 GODOT = Path(check.godot_path() or "godot")
 
@@ -120,7 +122,9 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--size", default="1920x1080", help="window size, e.g. 1280x720")
     ap.add_argument("--ui-scale", default="1", help="the client's UI scale (Factorio picks 75%% by itself at 1280x720)")
+    frame_cap.add_argument(ap, "look")
     args = ap.parse_args()
+    cap = frame_cap.choose("look", args.fps_cap)
 
     out = args.out or main_checkout() / "art-src" / "ui_reference" / "ours"
     out.mkdir(parents=True, exist_ok=True)
@@ -142,14 +146,14 @@ def main() -> int:
             "--log-file", (out / f"{name}.godot.log").resolve().as_posix(), "--",
             f"--factorio-port={args.factorio_port}", f"--port={args.port}", "--borderless", f"--ui-scale={args.ui_scale}",
             f"--settings-file={settings.as_posix()}", f"--screenshot={png.as_posix()}@{args.delay}", *SHOTS[name]]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = owner_game.open_window(cap.apply(cmd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         start = time.time()
         while time.time() - start < args.delay + 25 and not png.exists():
             time.sleep(0.5)
         time.sleep(1.0)
         proc.kill()  # only the client this script started
         proc.wait(20)
-        print(name, "ok" if png.exists() else "MISSING")
+        print(name, "ok" if png.exists() else "MISSING", cap.result(log=out / f"{name}.godot.log", no_ups="no game"))
     return 0
 
 

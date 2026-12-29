@@ -97,7 +97,7 @@ AXIS_BASES = (
 MATERIAL_CLASSES = (
     ("fulgurite", "fulgurite"), ("scrap", "scrap"), ("wreck_yellow", "wreck_paint"),
     ("glass", "glass"), ("screen_glass", "glass"), ("panel_blue", "glass"),
-    ("leaf", "foliage"), ("flesh", "organic"), ("chitin", "organic"), ("bone_", "organic"),
+    ("leaf", "foliage"), ("flesh_bloom", "bloom"), ("flesh_cyan", "bloom"), ("flesh_stem", "stem"), ("flesh", "organic"), ("chitin", "organic"), ("bone_", "organic"),
     ("fish_", "organic"), ("ice", "ice"), ("snow", "ice"),
     ("rubber", "dark"), ("belt_surface", "dark"), ("hazard_black", "dark"), ("soot", "dark"),
     ("steel_black", "steel_black"),
@@ -209,6 +209,20 @@ CLASS_PARAMS = {
         "grime": 0.45, "dust": 0.10, "grain": 0.12, "bump": 0.26, "aniso": (1.2, 0.7, 1.2),
         "edge_col": (0.78, 0.60, 0.52), "edge_metal": 0.0, "edge_rough": 0.48,
         "part_wear": (0.0, 0.20, 0.50, 0.10), "ao_pow": 1.0, "ground_h": 0.45,
+    },
+    # Plants (gleba_plants.py): their colours are what Factorio's pictures show in the light, and the client shades folds
+    # itself. A stem darkens only in its deepest folds; fruit, caps, hair and puffs (Factorio's harvest layer) not at all.
+    "stem": {
+        "metal": 0.0, "rough": 0.62, "rust": 0.0, "streaks": 0.0, "edge_wear": 0.06,
+        "grime": 0.20, "dust": 0.0, "grain": 0.16, "bump": 0.28, "aniso": (1.2, 0.7, 1.2),
+        "edge_col": (0.78, 0.60, 0.52), "edge_metal": 0.0, "edge_rough": 0.52,
+        "part_wear": (0.0, 0.10, 0.30, 0.0), "ao_pow": 0.8, "ground_h": 0.30,
+    },
+    "bloom": {
+        "metal": 0.0, "rough": 0.48, "rust": 0.0, "streaks": 0.0, "edge_wear": 0.0,
+        "grime": 0.0, "dust": 0.0, "grain": 0.10, "bump": 0.20, "aniso": (1.0, 1.0, 1.0),
+        "edge_col": (0.80, 0.76, 0.72), "edge_metal": 0.0, "edge_rough": 0.44,
+        "part_wear": (0.0, 0.0, 0.0, 0.0), "ao_pow": 0.35, "ground_h": 0.30,
     },
     "scrap": {
         "metal": 0.48, "rough": 0.72, "rust": 0.70, "streaks": 0.40, "edge_wear": 0.80,
@@ -1697,7 +1711,7 @@ def bake_entity_glb(path, adaptive_charts=False, atlas_size=0, high_detail=None,
         })
 
     out_doc = {
-        "asset": {"version": "2.0", "generator": doc.get("asset", {}).get("generator", "factorio-3d tools/models/bake_pbr.py")},
+        "asset": {"version": "2.0", "generator": doc.get("asset", {}).get("generator", "Zenith tools/models/bake_pbr.py")},
         "scene": doc.get("scene", 0),
         "scenes": doc.get("scenes", [{"nodes": list(range(len(nodes)))}]),
         "nodes": nodes,
@@ -1856,7 +1870,7 @@ def bake_item_glb(path, filter_mode="nearest"):
         })
 
     out_doc = {
-        "asset": {"version": "2.0", "generator": doc.get("asset", {}).get("generator", "Factorio 3D tools/models/bake_pbr.py")},
+        "asset": {"version": "2.0", "generator": doc.get("asset", {}).get("generator", "Zenith tools/models/bake_pbr.py")},
         "scene": doc.get("scene", 0),
         "scenes": doc.get("scenes", [{"nodes": list(range(len(nodes)))}]),
         "nodes": nodes,
@@ -1988,6 +2002,9 @@ def update_pack_json(zenith_ents, zenith_items, rig_bases, include_zenith=False)
             else:
                 shading_models["items/" + it] = "factorio"
 
+    # mech_finish.py preserves the pose rig in the second UV set. Keep it
+    # out of the generic bake, but enable its finished maps.
+    shading_models.pop("character-mech-armor", None)
     data["shading"] = "pbr"
     data["shading_models"] = shading_models
     _write_pack_json(pj_path, data)
@@ -2086,8 +2103,9 @@ def verify_placeholders(zenith_zip_path, include_zenith=False, expected_filter=N
         name = os.path.splitext(os.path.basename(p))[0]
         doc, _ = read_glb(p)
         imgs = len(doc.get("images", []))
-        excluded = is_rigged_entity(name, rig_bases) or (
-            not include_zenith and is_zenith_covered(name, z_ents, z_ent_bases, strip_dir=True)
+        excluded = name != "character-mech-armor" and (
+            is_rigged_entity(name, rig_bases) or
+            (not include_zenith and is_zenith_covered(name, z_ents, z_ent_bases, strip_dir=True))
         )
         if excluded:
             untouched_ents += 1
@@ -2101,8 +2119,9 @@ def verify_placeholders(zenith_zip_path, include_zenith=False, expected_filter=N
             mimes = [im.get("mimeType") for im in doc["images"]]
             if not all(m in ("image/jpeg", "image/png") for m in mimes):
                 errors.append(f"entity {name}: bad image mimeTypes {mimes}")
-            if expected_sampler and doc.get("samplers") != [expected_sampler]:
-                errors.append(f"entity {name}: samplers {doc.get('samplers')} != {[expected_sampler]}")
+            sampler = SAMPLER_PRESETS["linear"] if name == "character-mech-armor" else expected_sampler
+            if sampler and doc.get("samplers") != [sampler]:
+                errors.append(f"entity {name}: samplers {doc.get('samplers')} != {[sampler]}")
 
     baked_items = 0
     untouched_items = 0

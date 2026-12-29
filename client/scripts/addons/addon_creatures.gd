@@ -6,6 +6,7 @@ extends RefCounted
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const CorpsePictures := preload("res://scripts/world/corpse_pictures.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const CreatureModels := preload("res://scripts/world/creature_models.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
@@ -115,6 +116,9 @@ func _init(host, api) -> void:
 func make_ragdoll_node(proto: String) -> MeshInstance3D:
 	if proto == "" or not ModelLibrary.ready(proto):
 		return null
+	var picture := CorpsePictures.node(proto)  # (Gleba's dead spawners: Factorio's picture, as Zenith's own)
+	if picture != null:
+		return picture
 	var mesh := ModelLibrary.mesh_for(proto)
 	if mesh == null:
 		return null
@@ -330,8 +334,8 @@ func set_unit_wounds(unit: int, blood: float, hits: int) -> void:
 
 
 ## Sets a transient runtime model-pack override for `family` (e.g. "big-biter" ->
-## "builtin:placeholders"). Applies only when the player has no explicit pack choice for `family`
-## and never modifies settings.cfg. Pass `""` to clear; automatically cleared on clear()/stop.
+## "builtin:placeholders"). Applies only when the player has no explicit pack choice for `family` and
+## the look in use has no pack of its own with that model (Cozy's biters stay with the Cozy look), and never modifies settings.cfg. Pass `""` to clear; automatically cleared on clear()/stop.
 func set_pack_override(family: String, pack_id: String) -> void:
 	var fam := family.strip_edges().to_lower()
 	if fam == "":
@@ -530,6 +534,8 @@ static func clear_leg_cache(mesh: Mesh = null) -> void:
 func precut(proto: String, limbs := 0) -> bool:
 	if proto == "" or not ModelLibrary.ready(proto):
 		return false
+	if CorpsePictures.wanted(proto + "-corpse"):
+		CorpsePictures.coming()  # its corpse's picture too, before its death
 	_nat()
 	var mesh := ModelLibrary.mesh_for(proto)
 	if mesh == null:

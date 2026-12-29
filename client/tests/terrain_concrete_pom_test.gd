@@ -67,8 +67,10 @@ func _initialize() -> void:
 	_test_staged_first_commit_sync_cap()
 	_test_staged_first_commit_async_upload()
 	_test_hazard_missing_and_mismatched_source()
+	_test_paint_before_packed_slab()
 	_test_old_switch_commit()
 	_test_shader_uniforms()
+	_test_slab_elevations()
 	_test_factorio_install_tiles()
 
 	TerrainTextures.upload_thread = upload_was
@@ -92,8 +94,10 @@ func _test_depth_tables_and_switch() -> void:
 	var drhcl := TerrainTextures.depth_of("refined-hazard-concrete-left")
 	var drhcr := TerrainTextures.depth_of("refined-hazard-concrete-right")
 	var dsp := TerrainTextures.depth_of("stone-path")
-	_check(dc.x >= 0.035 and dc.y >= 0.38 and dc.z <= 0.78, "concrete has raised depth and measured crisp lo..hi: %s" % dc)
-	_check(drc.x >= 0.028 and drc.y >= 0.50 and drc.z <= 0.92, "refined-concrete has raised depth and measured crisp lo..hi: %s" % drc)
+	_check(dc.x >= 0.03 and dc.x < TerrainTextures.PAVING_RISE["concrete"] and dc.z - dc.y >= 0.4,
+		"concrete recess stays inside the slab and has a gradual shoulder: %s" % dc)
+	_check(drc.x >= 0.026 and drc.x < dc.x and drc.x < TerrainTextures.PAVING_RISE["refined-concrete"]
+		and drc.y > dc.y and drc.z - drc.y >= 0.35, "refined concrete has shallower joints: %s" % drc)
 	_check(dhcl == dc and dhcr == dc, "hazard-concrete-left/right match concrete depth: %s / %s" % [dhcl, dhcr])
 	_check(drhcl == drc and drhcr == drc, "refined-hazard-concrete-left/right match refined-concrete depth: %s / %s" % [drhcl, drhcr])
 	_check(is_equal_approx(dsp.x, 0.045), "stone-path depth unchanged: %s" % dsp)
@@ -221,6 +225,8 @@ func _check_staged_commit_variants(use_upload_thread: bool, cap: int, label: Str
 			and is_equal_approx(got_d.z, exp_d.z) and is_equal_approx(got_d.w, 8.0),
 			"%s: %s tile_depth populated on first staged commit (%s)" % [label, n, got_d])
 		_check(shore_depths[g.layer] == got_d, "%s: %s shore tile_depth synced" % [label, n])
+		_check(srcs[g.layer].y == 2.0 and shore_srcs[g.layer].y == 2.0,
+			"%s: %s uses concrete tracing inland and by water" % [label, n])
 
 	_check(int(round(srcs[gc.layer].x)) == gc.layer + 1 and srcs[gc.layer].y > 0.5,
 		"%s: concrete uses own layer + crisp flag (%s)" % [label, srcs[gc.layer]])
@@ -275,6 +281,36 @@ func _test_hazard_missing_and_mismatched_source() -> void:
 		"mismatched hazard/concrete layout refuses cross-layer height sampling (%s)" % srcs[grh.layer])
 
 
+func _test_paint_before_packed_slab() -> void:
+	# The backing material can occupy a higher index in a staged upload.
+	# Paint has no PBR maps of its own and must inherit the same zero plane.
+	_reset_textures()
+	var names := PackedStringArray(["concrete", ""])
+	var info := Color(0, 8, 8, 1)
+	var layers := PackedColorArray([info, info])
+	var pbr := PackedColorArray([Color(-1, 0, 1, 1), Color(0, 7, 1, 0.6)])
+	var slab := Vector4(-0.027, 0.54, 0, 8)
+	var depths := PackedVector4Array([Vector4(-0.027, 0.5, 0, 8), slab])
+	var params := PackedVector4Array([Vector4(0, 2, 0.032, 0), Vector4(0, 2, 0.032, 0)])
+	TerrainTextures._published_layers["concrete"] = 1
+	TerrainTextures._apply(layers, PackedFloat32Array([0, 0]), pbr, depths, names, params)
+	for mat: ShaderMaterial in [Visuals.terrain_material(), Visuals.terrain_shore_material()]:
+		var actual: PackedVector4Array = mat.get_shader_parameter(&"tile_depth")
+		var maps: PackedVector4Array = mat.get_shader_parameter(&"tile_pbr")
+		_check(actual[0] == slab and actual[1] == slab and maps[0] == maps[1],
+			"earlier paint inherits the full slab profile in the same upload")
+	depths[0] = Vector4(0.022, 0.29, 0.76, 8)
+	depths[1] = Vector4(0.017, 0.29, 0.76, 8)
+	params.fill(Vector4(0, 3, 0.032, 0))
+	TerrainTextures._apply(layers, PackedFloat32Array([0, 0]), pbr, depths, names, params)
+	for mat: ShaderMaterial in [Visuals.terrain_material(), Visuals.terrain_shore_material()]:
+		var actual: PackedVector4Array = mat.get_shader_parameter(&"tile_depth")
+		var maps: PackedVector4Array = mat.get_shader_parameter(&"tile_pbr")
+		_check(actual[0] == depths[1] and maps[0] == maps[1],
+			"paint inherits a fitted backing slab's overridden span")
+	_reset_textures()
+
+
 func _test_old_switch_commit() -> void:
 	Switches.set_test_args(PackedStringArray(["--concrete-pom=old"]))
 	_reset_textures()
@@ -309,12 +345,41 @@ func _test_shader_uniforms() -> void:
 		_check(sh != null and has_depth and has_src, "%s compiles with tile_depth and tile_depth_src" % path)
 
 
+func _test_slab_elevations() -> void:
+	# Strong dark seams identify the test slabs but must never become pits.
+	var atlas := Image.create_empty(2048, 1024, false, Image.FORMAT_RGBA8)
+	atlas.fill(Color(0.4, 0.4, 0.4))
+	for i in range(1, 24):
+		atlas.fill_rect(Rect2i(roundi(i * 512.0 / 24.0) - 1, 0, 2, 512), Color.BLACK)
+	var generator := TerrainTextures._tex_gen()
+	for refined: bool in [false, true]:
+		var depth := TerrainTextures.depth_of("refined-concrete" if refined else "concrete")
+		var fitted: Image = generator.call(&"concrete_relief", atlas, refined, depth.x)
+		_check(fitted != null and fitted.get_size() == atlas.get_size(), "slab atlas matches the source")
+		if fitted == null:
+			continue
+		var low := 1.0
+		var high := 0.0
+		var flat := 0
+		for x in range(6, 506):
+			var h := fitted.get_pixel(x, 16).a
+			low = minf(low, h)
+			high = maxf(high, h)
+			if is_equal_approx(h, fitted.get_pixel(x + 1, 16).a):
+				flat += 1
+		_check(flat > 450 and low > 0.15 and high - low > 0.3, "level faces at different heights without mortar pits")
+		_check(fitted.get_pixel(511, 16).a == fitted.get_pixel(512, 16).a, "variants meet at the reference plane")
+		if refined:
+			_check(fitted.get_pixel(25, 16).a == fitted.get_pixel(25, 32).a, "tongue stays attached to its panel")
+
+
 func _test_factorio_install_tiles() -> void:
 	if ItemIcons.factorio_data_dir() == "" or TerrainTextures.disabled:
 		print("skip Factorio install concrete POM check: no Factorio data dir")
 		return
 	Switches.set_test_args(PackedStringArray())
 	_reset_textures()
+	TerrainTextures.lookup("red-refined-concrete")
 	TerrainTextures.lookup("hazard-concrete-left")
 	TerrainTextures.lookup("refined-hazard-concrete-right")
 	TerrainTextures.finish_all()
@@ -328,6 +393,14 @@ func _test_factorio_install_tiles() -> void:
 		"looking up refined-hazard-concrete-right auto-loads unpainted refined-concrete")
 	if gh != null and gc != null and grh != null and grc != null:
 		var srcs: PackedVector4Array = Visuals.terrain_material().get_shader_parameter(&"tile_depth_src")
+		var pbr: PackedVector4Array = Visuals.terrain_material().get_shader_parameter(&"tile_pbr")
+		var gred := TerrainTextures.peek("red-refined-concrete")
+		_check(gred != null and gred.layer >= 0, "the red floor has its picture")
+		for pair: Array in [[gc, gh], [grc, grh]] + ([[grc, gred]] if gred != null and gred.layer >= 0 else []):
+			var slab: int = pair[0].layer
+			var paint: int = pair[1].layer
+			_check(srcs[slab].y == 3.0 and srcs[paint].y == 3.0 and pbr[slab].x >= 0.0
+				and pbr[slab] == pbr[paint], "paint and base share one fitted slab field")
 		_check(int(round(srcs[gh.layer].x)) == gc.layer + 1,
 			"Factorio hazard-concrete-left points to concrete layer (%s -> %d)" % [srcs[gh.layer], gc.layer])
 		_check(int(round(srcs[grh.layer].x)) == grc.layer + 1,

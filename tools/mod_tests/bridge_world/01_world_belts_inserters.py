@@ -33,13 +33,14 @@ names = {rec[1]: rec for rec in protos}
 check("assembling-machine-1" in names, "entity prototypes are sent")
 check(names.get("assembling-machine-1", [0] * 12)[3:7] == [-1.5, -1.5, 1.5, 1.5], "prototype box is the selection box")
 tprotos = [rec for m in of_type(msgs, "tprotos") for rec in m["l"]]
-check({rec[1] for rec in tprotos} == {"grass-1", "water", "concrete", "stone-path", "space-platform-foundation", "empty-space"}, "tile prototypes are sent")
+check({rec[1] for rec in tprotos} == {"grass-1", "water", "concrete", "stone-path", "space-platform-foundation", "empty-space", "lava"}, "tile prototypes are sent")
 check(of_type(msgs, "ready"), "ready marks the end of the handshake")
 eprops = of_type(msgs, "eprops")
 ep = {rec[0]: rec for rec in eprops[0]["l"]} if eprops else {}
 pid = {rec[1]: rec[0] for m in of_type(msgs, "protos") for rec in m["l"]}
 check(ep.get(pid["underground-belt"], [0, 0])[1] == 5 and ep.get(pid["small-electric-pole"], [0, 0, 0, 0])[2:4] == [7.5, 2.5],
       f"eprops gives underground reach and pole wire reach and supply area: {eprops[:1]}")
+check(ep.get(pid["beacon"], [0, 0, 0, 0])[1:4] == [0, 0, 3], f"eprops gives a beacon's supply area: {ep.get(pid['beacon'])}")
 BUILD_KEYS = ("fg", "cb", "wb")  # the build cursor's own (bughunt build2): tested by tools/live/building_and_planners.py check_build_rules
 strip = lambda rows: [{k: v for k, v in r.items() if k not in BUILD_KEYS} for r in rows]
 over = {name: strip((ep.get(pid[name]) or [0] * 5)[4:]) for name in ("inserter", "roboport", "offshore-pump")}
@@ -93,7 +94,7 @@ STEP_BUDGET = 4096
 def steps_of(msgs):
     """The whole `steps` list from its parts: (parts, sounds, {key: [records]}, u)."""
     parts = of_type(msgs, "steps")
-    sounds, lists, u, nv = [], {k: [] for k in ("tl", "el", "dl", "al")}, None, None
+    sounds, lists, u, nv = [], {k: [] for k in ("tl", "el", "dl", "al", "xl", "nl", "tm", "af", "ac", "ap", "at")}, None, None
     for m in parts:
         sounds += m.get("s", [])
         for k in lists:
@@ -124,6 +125,15 @@ check(step_sound["tl"] == {tid["grass-1"]: 1, tid["water"]: 0, tid["concrete"]: 
       and step_sound["el"] == {pid["straight-rail"]: 3, pid["iron-ore"]: 4}
       and step_sound["dl"] == {did["brown-asterisk"]: 5} and step_sound["al"] == {iid: [6, 0]},
       f"steps: tiles (water silent, an unknown name left out), rails and resources, decoratives, armours by id: {step_sound}")
+xid = {n: int(g.package.loaded["scripts.registry"].entity_id(n)) for n in ("wooden-chest", "small-biter", "assembling-machine-1")}
+check(sorted(st_lists["xl"]) == sorted([[xid["wooden-chest"], "rd", 4], [xid["small-biter"], "dy", 6, "wm", 2, "wp", 1389, "ws", 5]])
+      and st_lists["nl"] == [["fire-flame", 4, 5]] and st_lists["tm"] == [[tid["grass-1"], 1, 2]] and st_lists["af"] == [[iid, 6, 5, 4]],
+      f"steps: event sounds by entity id with their codes in order, by name for a fire, tiles' and armours', unknown names left out: "
+      f"{[st_lists[k] for k in ('xl', 'nl', 'tm', 'af')]}")
+check(st_lists["ac"] == [[xid["assembling-machine-1"], 32, 500, 4, 5, 0, 20, 6, 3]]
+      and st_lists["ap"] == [[xid["wooden-chest"], 5, 75, 10, 30, 100, 80, -30], [xid["wooden-chest"], 4, 70, 1, 20, 50, 0, 0]]
+      and st_lists["at"] == [[tid["water"], 1, 60, 5, 40, 80, 20, 0]],
+      f"steps: a machine's accents, an entity's and a tile's ambient sounds, one record each: {[st_lists[k] for k in ('ac', 'ap', 'at')]}")
 # L8: a drill's resource categories and that it needs a resource under it; a pumpjack's output arrow shows (no
 # fo: its output is always there, a burner drill's has no fluid box); crude oil marked while a pumpjack is held.
 pj_ep = (ep.get(pid["pumpjack"]) or [0] * 5)[4:]
@@ -190,6 +200,8 @@ planet = of_type(msgs, "planet")
 check(planet and planet[-1]["name"] == "nauvis" and planet[-1]["props"].get("gravity") == 10 and planet[-1]["day"] == 25000
       and planet[-1]["dusk"] == 250 and [eid["heating-tower"], 12] in planet[-1]["heat"],
       f"planet: the surface's planet, properties, day and heating radii come with the handshake: {planet[-1:]}")
+check(planet and planet[-1].get("lut") == [[0, ""], [450, "core/graphics/color_luts/lut-night.png"]],
+      f"planet: a planet without a colour table of its own has the game's: {planet[-1].get('lut') if planet else None}")
 check(msgs.index(of_type(msgs, "iprotos")[0]) < msgs.index(of_type(msgs, "ready")[0]), "item prototypes come before ready")
 check(not of_type(msgs, "clog"), "no clog before the force has character logistic requests (no requester point)")
 # A save made with an older bridge (on_configuration_changed): what its storage lacks is made again.
@@ -276,6 +288,23 @@ tick(1)
 added = [m for m in of_type(take(), "add") if m["e"][1] == eid["small-remnants"]]
 check(added and added[0]["e"][5] == {"rm": 0},
       f"a death's remnants are sent as they appear; shared ones name no single source: {added}")
+# A mod's building that leaves shared remnants is named, so the client draws it broken; the game's own keeps the heap.
+own_lab = spawn("small-remnants", 13.5, 16.5)
+F["raise"]("on_post_entity_died", lua.table_from({"prototype": g.prototypes.entity["lab"], "corpses": lua.table_from([own_lab])}))
+F["prototype_history"] = F.prototype_history or lua.table_from({})
+F.prototype_history["lab/lab"] = lua.table_from({"created": "my-mod", "changed": lua.table_from([])})
+mod_lab = spawn("small-remnants", 14.5, 16.5)
+F["raise"]("on_post_entity_died", lua.table_from({"prototype": g.prototypes.entity["lab"], "corpses": lua.table_from([mod_lab])}))
+F.prototype_history["lab/lab"] = None
+tick(1)
+added = {m["e"][2]: m["e"][5] for m in of_type(take(), "add") if m["e"][1] == eid["small-remnants"]}
+check(added == {fixed(13.5): {"rm": 0}, fixed(14.5): {"rm": eid["lab"]}},
+      f"shared remnants of a mod's building say which it was, the game's own don't: {added}")
+mod_lab.destroy()
+own_lab.destroy()
+tick(2)
+take()
+check(len(dict(g.storage.f3d_corpses.wreck.items())) == 0, "remnants that go take what was kept of them")
 # The owner's "when I die I need to be able to see my corpse" (corpses.lua): a dead character's corpse
 # is sent as it appears, gets a skull marker on the map, and its going (mined, emptied) sends `del` and
 # takes the marker away. f3d-character-corpses off: neither.
@@ -1411,7 +1440,8 @@ check(not of_type(ie_msgs, "ih"), "ie: no `ih` samples while events are sent (sa
 F.set_hand(ins, 12.9, 2.1, "iron-plate")
 tick(44)
 picks = ie_records(of_type(take(), "ie"), 1)
-check(picks and picks[0][1][3:5] == [1, iid["iron-plate"]] and picks[0][1][6:8] == [int(12.9 * 256 + 0.5), int(2.1 * 256 + 0.5)],
+# (where: the inserter's pickup position, as the hand is over half a tile from it at the check)
+check(picks and picks[0][1][3:5] == [1, iid["iron-plate"]] and picks[0][1][6:8] == [int(13.5 * 256), int(2.5 * 256)],
       f"ie: the hand filled: a picked record (count 1, the item, where): {picks[:1]}")
 said = ins_mod.command("")
 check(any("sending events" in str(said[i]) for i in (1, 2)), f"/f3d-ih says what is sent and the hands' states: {said[2] if len(said) > 2 else said}")
@@ -1447,6 +1477,12 @@ F.set_hand(ins, 12.0, 2.5, None)
 take()
 sky = of_type(msgs, "sky")
 check(sky and sky[-1]["d"] == 500 and sky[-1]["n"] == 850, f"time of day is sent once a second: {sky[-1:]}")
+check(sky and "ad" not in sky[-1], "sky: an ordinary surface says nothing of always day")
+F.surface.always_day = True
+tick(60)
+sky = of_type(take(), "sky")
+check(sky and sky[-1].get("ad") == 1 and sky[-1]["d"] == 500, f"sky: a surface set to always day says so, whatever its clock: {sky[-1:]}")
+F.surface.always_day = False
 lamp_states = [m["l"] for m in of_type(msgs, "st")]
 check(any(lamp.unit_number in l[::2] for l in lamp_states), "a powered lamp is reported as working")
 

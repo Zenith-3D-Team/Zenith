@@ -130,7 +130,23 @@ func _test_reasons() -> void:
 	var rtx_no_files := RTX_D3D12.duplicate()
 	rtx_no_files["nvidia_files"] = false
 	check(Upscalers.unavailable_reason("dlss", rtx_no_files) == Upscalers.REASON_NVIDIA_FILES, "DLSS built, RTX, no vendor/nvidia: NVIDIA's files aren't installed")
-	check(Upscalers.REASON_NVIDIA_FILES.contains("vendor/nvidia"), "the files reason says where they go")
+	check(Upscalers.REASON_NVIDIA_FILES.contains("nvngx_dlss.dll") and Upscalers.REASON_NVIDIA_FILES.contains("vendor\\nvidia next to Zenith.exe"), "the files reason names the file and where it goes")
+	for f: String in DlssHost.PLAYER_FILES:
+		check(Upscalers.REASON_NVIDIA_FILES.contains(f), "the files reason names %s" % f)
+	check(Upscalers.REASON_NVIDIA_FILES.contains("Zenith's launcher can get DLSS for you: Settings > Get DLSS"), "and that the launcher can get them")
+	check(Upscalers.wants_nvidia_files(rtx_no_files) and not Upscalers.wants_nvidia_files(RTX_D3D12) and not Upscalers.wants_nvidia_files(AMD_D3D12) and not Upscalers.wants_nvidia_files(GTX_D3D12),
+		"the launcher is named only where NVIDIA's files are what is missing")
+	# Only nvngx_dlss.dll, what 0.3.3 asked for: the other two are named, the one that is there isn't.
+	var had_033 := rtx_no_files.duplicate()
+	had_033["nvidia_missing"] = PackedStringArray(["sl.common.dll", "sl.dlss.dll"])
+	var more := Upscalers.unavailable_reason("dlss", had_033)
+	check(more.contains("sl.common.dll and sl.dlss.dll") and not more.contains("nvngx_dlss.dll") and more.contains("vendor\\nvidia") and more.contains(Upscalers.LAUNCHER_GETS_DLSS), "0.3.3's file alone: the reason names the two that are missing (%s)" % more)
+	var wrong := rtx_no_files.duplicate()
+	wrong["nvidia_problem"] = "sl.common.dll is version 2.1.0, Zenith needs 2.14.16"
+	check(Upscalers.unavailable_reason("dlss", wrong).contains("sl.common.dll is version 2.1.0"), "a file that doesn't fit: the reason names it")
+	var no_part := rtx_no_files.duplicate()
+	no_part["zenith_dlss_files"] = false
+	check(Upscalers.unavailable_reason("dlss", no_part) == Upscalers.REASON_ZENITH_FILES, "a download without Zenith's own DLSS files says so, not that NVIDIA's files are missing")
 	rtx_no_files["renderer"] = "vulkan"
 	check(Upscalers.unavailable_reason("dlss", rtx_no_files) == Upscalers.REASON_NVIDIA_FILES, "DLSS: the files reason before the renderer")
 	check(Upscalers.unavailable_reason("dlss", RTX_VULKAN) == Upscalers.REASON_D3D12, "DLSS built: Vulkan needs D3D12")
@@ -478,8 +494,8 @@ func _test_upscale_inputs() -> void:
 		f.call("set_ortho_depth_mode", 1)
 		check(int(f.call("get_ortho_depth_mode")) == 1, "native: AMD FSR ortho depth mode can switch to 1 (raw)")
 	check(Switches.is_known("--ortho-upscaler=fallback") and Switches.is_known("--fsr-ortho-depth=raw")
-		and Switches.is_known("--dlss-ortho-depth=raw") and Switches.is_known("--f7-ortho=per-view"),
-		"ortho upscaler and F7 switches are registered")
+		and Switches.is_known("--dlss-ortho-depth=raw") and Switches.is_known("--f6-ortho=off"),
+		"ortho upscaler and F6 switches are registered")
 
 
 ## ZenithDlssUpscaler headless: the mode table, the runtime checks (missing files; a manifest that doesn't match),
@@ -522,8 +538,9 @@ func _test_dlss_native() -> void:
 		w.store_string("# not a real file\n" if f.ends_with(".txt") else "MZ not a real DLL")
 		w.close()
 	var fake := str(ClassDB.class_call_static(cls, "runtime_problem", dir))
-	check(fake.contains("another folder") if loaded else (fake.contains("signed") or fake.contains("doesn't match") or fake.contains("can't be read")),
+	check(fake.contains("another folder") if loaded else (fake.contains("signed") or fake.contains("isn't NVIDIA's") or fake.contains("doesn't match") or fake.contains("can't be read")),
 		"native: fake files refused (%s)" % fake)
+	check(loaded or fake.contains("sl.common.dll") or fake.contains("nvngx_dlss.dll"), "native: the refusal names the file (%s)" % fake)
 	check(not bool(ClassDB.class_call_static(cls, "runtime_loads", dir)), "native: fake files never load")
 	for f: String in DlssHost.FILES:
 		DirAccess.remove_absolute(dir.path_join(f))

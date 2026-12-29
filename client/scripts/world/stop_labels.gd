@@ -32,22 +32,36 @@ var _tag_re := RegEx.create_from_string(r"\[[^\]]*\]")
 
 
 func _exit_tree() -> void:
-	if is_instance_valid(_wired) and _wired.entities_changed.is_connected(_on_changed):
-		_wired.entities_changed.disconnect(_on_changed)
+	_unwire()
+
+
+func _unwire() -> void:
+	if is_instance_valid(_wired):
+		if _wired.entities_changed.is_connected(_on_changed):
+			_wired.entities_changed.disconnect(_on_changed)
+		if _wired.world_reset.is_connected(_on_reset):
+			_wired.world_reset.disconnect(_on_reset)
 
 
 func _on_changed(c: Vector2i) -> void:
 	_stops.erase(c)
 
 
+## The world was forgotten: its names with it, at once; the next look is in the next frame.
+func _on_reset() -> void:
+	_stops.clear()
+	_show([])
+	_timer = 0.0
+
+
 func _process(delta: float) -> void:
 	if _wired != world:
-		if is_instance_valid(_wired) and _wired.entities_changed.is_connected(_on_changed):
-			_wired.entities_changed.disconnect(_on_changed)
+		_unwire()
 		_wired = world
 		_stops.clear()
 		if world != null:
 			world.entities_changed.connect(_on_changed)
+			world.world_reset.connect(_on_reset)
 	_timer -= delta
 	if _timer > 0.0:
 		return

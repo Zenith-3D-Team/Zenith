@@ -13,6 +13,9 @@ const REGISTRY: Dictionary = {
 	"--addon-errors": true,
 	"--addon-fx": true,
 	"--addon-lazy-hooks": true,
+	"--addon-models": true,
+	"--addon-placeholders": true,  # Permanent, default "on" (on|off|all)
+	"--addon-recommend": true,
 	"--addon-reload": true,
 	"--addon-requires": true,
 	"--addon-settings-cache": true,
@@ -21,6 +24,7 @@ const REGISTRY: Dictionary = {
 	"--addons": true,
 	"--addons-default": true,
 	"--addons-dev": true,
+	"--alert-hover": true,
 	"--alert-rmb-mute": true,
 	"--alert-sounds": true,
 	"--action-sounds": true,
@@ -30,10 +34,23 @@ const REGISTRY: Dictionary = {
 	"--pipette-placeable-by": true,
 	"--players-window-lazy": true,
 	"--pole-drag-exact": true,
+	"--wire-hover": true,  # Permanent, default "on" (on|off)
+	"--beacon-area": true,
+	"--beacon-module-tint": true,  # Permanent, default "on" (on|off)
+	"--chest-coverage": true,
+	"--mix-preview": true,
+	"--stock-couple-mark": true,
 	"--roboport-coverage": true,
 	"--roboport-coverage-edge": true,
 	"--map-vehicles": true,
 	"--settings-more": true,
+	"--settings-reset": true,  # Permanent, default "on" (on|off)
+	"--settings-two-columns": true,  # Permanent, default "on" (on|off)
+	"--ui-scale-small": true,  # Permanent, default "on" (on|off)
+	"--mod-settings": true,  # Permanent, default "all" (all|own)
+	"--mod-settings-tabs": true,  # Permanent, default "on" (on|off)
+	"--mod-shortcuts": true,  # Permanent, default "on" (on|off)
+	"--mod-views": true,  # Permanent, default "on" (on|off)
 	"--shift-ghost-decon": true,
 	"--shore-bank": true,
 	"--shore-corners": true,
@@ -42,6 +59,9 @@ const REGISTRY: Dictionary = {
 	"--undo-fast-replace": true,
 	"--vehicle-map-facing": true,
 	"--turret-color": true,
+	"--plant-growth": true,  # Permanent, default "on"
+	"--frozen-look": true,  # Permanent, default "on"
+	"--heat-range": true,  # Permanent, default "off"
 	"--turret-tooltip": true,
 	"--upgrade-icons": true,
 	"--ghost-cursor": true,
@@ -49,6 +69,7 @@ const REGISTRY: Dictionary = {
 	"--boot-countdown": true,
 	"--alt-ammo-fuel": true,
 	"--arm-lod": true,
+	"--artillery-flares": true,  # Permanent, default "on"
 	"--alt-splitter": true,
 	"--splitter-ui": true,
 	"--alt-arrows-opt": true,
@@ -87,7 +108,18 @@ const REGISTRY: Dictionary = {
 	"--audio-driver": true,
 	"--auto-sort-open": true,
 	"--autosave-save": true,
+	"--combine-saves": true,  # Permanent, default "" (asked once): ask|now|off, Zenith's worlds into a folder among Factorio's saves
+	"--save-mode": true,  # Permanent, default "" (the setting): in-place|copy
+	"--play-in-place": true,  # Permanent, default "" (none): the save to play, as --menu-launch= with --save-mode=in-place
+	"--world-facts": true,  # Permanent, default "" (the setting): on|off
+	"--new-worlds": true,  # Permanent, default "zenith" (factorio|zenith): where --menu-new= makes a world
+	"--new-world-file": true,  # Permanent, default "" (none): the settings and mods of --menu-new=, the launcher's
+	"--world-mods": true,  # Permanent, default "on" (on|off): each world's own mods as chosen in the launcher (world_mods.gd)
 	"--load-direct": true,
+	"--pause-in-menu": true,  # Permanent, default "" (the setting): on|off
+	"--pause-still": true,  # Permanent, default "" (the setting): on|off
+	"--seam-levels": true,
+	"--gear-levels": true,
 	"--server-lock-wait": true,
 	"--backdrop-wait": true,
 	"--baked-anim": true,
@@ -123,6 +155,7 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-shift": true,
 	"--belt-v2-snap": true,
 	"--belt-v2-snap-delta": true,  # Experimental, default "on"
+	"--belt-v2-playback": true,  # Experimental, default off (absent): <file> of recorded readings drawn instead of the prediction
 	"--belt-v2-tier-join": true,
 	"--belt-v2-sink-quiet": true,
 	"--belt-v2-debug-key": true,
@@ -143,6 +176,9 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-quiet-redo": true,
 	"--belt-v2-drain-tier": true,
 	"--belt-v2-join-speed": true,
+	"--belt-v2-ug-join": true,  # Experimental, owner belts, default off, graduation 0.3.5
+	"--belt-v2-side-back": true,  # Experimental, owner belts, default off, graduation 0.3.5
+	"--belt-v2-side-step": true,  # Experimental, owner belts, default off, graduation 0.3.5
 	"--belt-v2-new-backdate": true,
 	"--belt-v2-tier-limit": true,
 	"--belt-v2-read-rekind": true,
@@ -156,8 +192,13 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-hold-trickle": true,
 	"--belt-v2-in-prio": true,
 	"--belt-v2-predict-takes": true,
+	"--belt-v2-take-order": true,
 	"--belt-v2-pick-now": true,
 	"--belt-v2-drop-now": true,
+	"--machine-state": true,  # Permanent, default "on" (on|old): machines at their real speed, their status from the bridge (`mst`) on their lamps
+	"--machine-motion": true,  # Permanent, default "on" (on|old): machines move what Factorio's move (factorio_motion.gd)
+	"--lamp-on-model": true,  # Compatibility, default "on" (on|off): a drill model's own lamp lit in its status colour, not a round glow beside it
+	"--belt-playback": true,  # Experimental, owner belts, default off, graduation 0.3.5
 	"--belt-v2-edge-flow": true,
 	"--belt-v2-edge-flow-log": true,
 	"--belt-v2-edge-flow-sched": true,
@@ -165,12 +206,13 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-ef-order-held": true,
 	"--belt-v2-ef-no-cap": true,
 	"--belt-v2-ef-hold-obs": true,
-	"--belt-v2-ef-handback-seed": true,
 	"--belt-v2-ef-sync-join": true,
 	"--belt-v2-fate-past-hold": true,
 	"--belt-v2-gone-all": true,
 	"--belt-v2-rekind-shift": true,
 	"--belt-v2-gone-backdate": true,
+	"--belt-v2-cross-kept": true,
+	"--belt-v2-cross-date": true,
 	"--belt-v2-put-backdate": true,
 	"--belt-v2-capture-yield": true,
 	"--belt-v2-yield-resync": true,
@@ -198,10 +240,16 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-patch-rehome": true,
 	"--belt-v2-draw-jump": true,
 	"--belt-v2-jump-hold": true,
+	"--belt-blend-limit": true,
 	"--belt-v2-rehome-partial": true,
 	"--belt-v2-gone-ghost": true,
 	"--belt-v2-turn-ghost": true,
 	"--belt-v2-row-flow": true,
+	"--belt-v2-names-leave": true,
+	"--belt-v2-shift-room": true,
+	"--belt-v2-stand-fill": true,
+	"--belt-v2-ring-far": true,
+	"--belt-v2-put-side": true,
 	"--belt-v2-shift-packed": true,
 	"--belt-v2-packed-quiet": true,
 	"--belt-v2-shift-quiet": true,
@@ -211,36 +259,24 @@ const REGISTRY: Dictionary = {
 	"--belt-v2-sink-start-free": true,
 	"--belt-v2-sink-guess-backdate": true,
 	"--belt-v2-sink-guess-new": true,
+	"--belt-v2-sink-hold-rebuild": true,
 	"--belt-v2-sink-trace": true,
 	"--belt-v2-row-mid": true,
+	"--belt-v2-row-since-max": true,
+	"--belt-v2-asks-each-job": true,
 	"--belt-v2-capture-coalesce": true,
 	"--belt-v2-draw-clock": true,
 	"--belt-v2-draw-edge": true,
 	"--belt-v2-draw-floor": true,
 	"--belt-v2-draw-catchup": true,
-	"--belt-v2-whole-carry-guard": true,
-	"--belt-v2-sink-shift-cap": true,
-	"--belt-v2-sink-mid-free": true,
-	"--belt-v2-sink-shift-rehold": true,
-	"--belt-v2-temp-ttl": true,
-	"--belt-v2-hidden-gap": true,
-	"--belt-v2-ew-budget": true,
-	"--belt-v2-packed-no-dup": true,
-	"--belt-v2-same-line-keep": true,
-	"--belt-v2-ring-wrap": true,
-	"--belt-v2-gpu-mv-uid": true,
+	"--belt-v2-creep-budget": true,
 	"--belt-v2-row-flow-bp": true,
-	"--belt-v2-cross-piece-ask": true,
-	"--belt-v2-rw-coalesce": true,
-	"--belt-v2-pc-escalate": true,
-	"--belt-v2-gpu-job-cfg": true,
-	"--belt-v2-presented-truth": true,
-	"--belt-v2-seam-hold": true,
 	"--belt-v2-no-stack": true,
 	"--belt-v2-ease": true,
 	"--belt-v2-sweep": true,
 	"--belt-v2-junctions": true,
 	"--belt-v2-outprio": true,
+	"--split-filters": true,  # Compatibility, default "on" (on|old)
 	"--belt-v2-evidence": true,
 	"--belt-v2-absent-place": true,
 	"--belt-v2-hints": true,
@@ -338,8 +374,12 @@ const REGISTRY: Dictionary = {
 	"--belt-draw-dump-parks": true,
 	"--belt-record": true,
 	"--belt-replay": true,
+	"--belt-replay-chunks": true,
+	"--belt-replay-end": true,
 	"--belt-replay-log": true,
+	"--belt-replay-hash": true,
 	"--belt-replay-fps": true,
+	"--belt-replay-jitter": true,
 	"--belt-replay-lockstep": true,
 	"--belt-replay-pace": true,
 	"--belt-truth-log": true,
@@ -442,6 +482,7 @@ const REGISTRY: Dictionary = {
 	"--belt-path-area": true,
 	"--belt-path-probe": true,
 	"--belt-reactive-mask": true,
+	"--machine-reactive-mask": true,  # Permanent, default "on" (on|off|0-1): working machines' turning parts in FSR 2.2's reactive mask
 	"--belt-return": true,
 	"--belt-return-first": true,
 	"--belt-sim-ahead": true,
@@ -540,6 +581,8 @@ const REGISTRY: Dictionary = {
 	"--budget-fast": true,
 	"--budget-fast-drain": true,
 	"--budget-floor-cap": true,
+	"--late-frame-share": true,
+	"--first-builds": true,
 	"--budget-hard-cap": true,
 	"--budget-predict": true,
 	"--budget-spent": true,
@@ -555,9 +598,9 @@ const REGISTRY: Dictionary = {
 	"--build-parts": true,
 	"--queue-order": true,
 	"--build-rec-cache": true,
+	"--build-smoke": true,
 	"--build-sounds": true,
 	"--build-spend": true,
-	"--build-spend-reach": true,
 	"--build-wire": true,
 	"--building-swing": true,
 	"--bullet-tracers": true,
@@ -574,6 +617,9 @@ const REGISTRY: Dictionary = {
 	"--vehicle-run": true,
 	"--vehicle-sound": true,
 	"--vehicle-sound-follow": true,
+	"--win-screen": true,
+	"--goal-text": true,
+	"--intro": true,
 	"--zoom-to-cursor": true,
 	"--zoom-out-map": true,
 	"--zoom-out-map-scrolls": true,
@@ -585,6 +631,7 @@ const REGISTRY: Dictionary = {
 	"--zoom-lod-near": true,
 	"--zoom-lod-px": true,
 	"--char-lod-zoom": true,
+	"--char-model-async": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 	"--chat": true,
 	"--chat-names": true,
 	"--chunk-disk-cache": true,
@@ -592,6 +639,8 @@ const REGISTRY: Dictionary = {
 	"--chunk-disk-cache-mb": true,
 	"--chunk-mm-worker": true,
 	"--circuit-wire-select": true,
+	"--pad-circuit-side": true,
+	"--stop-map-button": true,
 	"--clean-shot": true,
 	"--click-open-held": true,
 	"--cliff-fit": true,
@@ -609,6 +658,7 @@ const REGISTRY: Dictionary = {
 	"--collect-cache": true,
 	"--collector-cache": true,
 	"--timed-shaders-ahead": true,
+	"--join-settle": true,
 	"--anim-write-hoist": true,
 	"--resolve-memo": true,
 	"--walk-shape": true,
@@ -617,9 +667,11 @@ const REGISTRY: Dictionary = {
 	"--stream-joint": true,
 	"--gh-async-grid": true,
 	"--gh-blocks-slice": true,
+	"--gh-native-apply": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 
 	"--build-walk-worker": true,
 	"--combat-lights": true,
+	"--combat-shadow-lights": true,  # Compatibility, default by the Shadows setting
 	"--combat-shadows": true,
 	"--combat-sound-limit": true,
 	"--combat-sounds-extra": true,
@@ -650,14 +702,19 @@ const REGISTRY: Dictionary = {
 	"--decor-cull": true,
 	"--depth-prepass": true,
 	"--decor-models": true,
+	"--decor-models-near": true,
+	"--decor-models-ahead": true,
 	"--decor-nodes": true,
 	"--decor-parallel-load": true,
 	"--decor-baker-pool": true,
+	"--decor-bake-overlap": true,  # Experimental, owner decor, default off, graduation 0.3.5
 	"--decor-sheet": true,
 	"--decor-sheet-compress": true,
 	"--decor-texture-thread": true,
 	"--depleted-drill-filter": true,
+	"--planner-quality": true,
 	"--dh-async-io": true,
+	"--dh-buildings": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 	"--dh-cache-slice": true,
 	"--dh-handoff": true,
 	"--dh-invalidate-wait": true,
@@ -668,11 +725,14 @@ const REGISTRY: Dictionary = {
 	"--dh-retire-index": true,
 	"--dh-sample-worker": true,
 	"--dh-seam-fade": true,
+	"--dh-spike-slice": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
+	"--dh-settle": true,  # Compatibility, default "on" (on|off)
 	"--dh-sub-scan": true,
 	"--dh-vis-incremental": true,
 	"--disk-flush-sliced": true,
 	"--disk-flush-fine": true,
 	"--disk-promote-sliced": true,
+	"--display-panels": true,  # Permanent, default "on": display panels' icons and text over them; "off" as before
 	"--distant-horizon": true,
 	"--distant-horizon-detail-lod": true,
 	"--distant-horizon-dropoff": true,
@@ -690,9 +750,12 @@ const REGISTRY: Dictionary = {
 	"--enable-lua-udp": true,
 	"--entity-info-pack": true,
 	"--esc-tooltip": true,
+	"--event-sounds": true,  # Permanent, default "on"
+	"--layered-music": true,  # Permanent, default "on"
 	"--exchange-string": true,
 	"--f6-leave": true,
-	"--f7-ortho": true,
+	"--f6-ortho": true,
+	"--surface-hold": true,
 	"--factorio": true,
 	"--factorio-config": true,
 	"--factorio-data": true,
@@ -751,6 +814,7 @@ const REGISTRY: Dictionary = {
 	"--schedule-clicks": true,
 	"--fluid-mining-hints": true,
 	"--fluid-windows-index": true,
+	"--footfalls": true,
 	"--fp-pick": true,
 	"--frame-budget": true,
 	"--frame-budget-belts": true,
@@ -784,8 +848,11 @@ const REGISTRY: Dictionary = {
 	"--god-rays": true,
 	"--governor-apply": true,
 	"--governor-belts-last": true,
+	"--governor-belt-floor": true,
 	"--governor-call-pace": true,  # Compatibility, default "on"
 	"--governor-full-detail": true,
+	"--governor-recover": true,  # Compatibility, default "fast" (fast|old)
+	"--governor-short-pause": true,  # Compatibility, default "on"
 	"--governor-v2": true,
 	"--grade-focus-uniform": true,
 	"--graphics-layout": true,
@@ -811,11 +878,16 @@ const REGISTRY: Dictionary = {
 	"--heat-glow": true,
 	"--heavy-lods": true,
 	"--held-pipe-joins": true,
+	"--highlight-spike-cap": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 	"--hover-cache": true,  # Compatibility, default "on"
 	"--hover-highlight-cache": true,
 	"--hover-panel": true,
+	"--tips-unlocked": true,  # Permanent, default "on"
+	"--factorio-picker": true,  # Permanent, default "on"
+	"--held-info": true,  # Permanent, default "on"
 	"--hover-prebuild": true,
 	"--hover-rate": true,
+	"--hide-look-packs": true,  # Permanent, default on
 	"--hud-layout": true,
 	"--icons-ahead": true,
 	"--icons-ahead-scan": true,
@@ -842,6 +914,7 @@ const REGISTRY: Dictionary = {
 	"--inserter-sprite-arms": true,
 	"--interrupt-list": true,
 	"--interrupt-params": true,
+	"--interrupt-window": true,
 	"--inv-move-sfx": true,
 	"--inv-filter-copy": true,
 	"--inv-hover-highlight": true,
@@ -851,6 +924,7 @@ const REGISTRY: Dictionary = {
 	"--item-bench": true,
 	"--item-contact": true,
 	"--item-contact-decal": true,
+	"--item-picker-signals": true,
 	"--item-picker-tabs": true,
 	"--item-dress-usec": true,
 	"--item-geom-lod": true,
@@ -891,6 +965,7 @@ const REGISTRY: Dictionary = {
 	"--live-inserter-radius": true,
 	"--load-mods": true,
 	"--loco-fuel-icons": true,
+	"--loco-remote": true,
 	"--loco-light-pool": true,
 	"--lod-anchor": true,
 	"--lod-cpu-copy": true,
@@ -938,7 +1013,13 @@ const REGISTRY: Dictionary = {
 	"--menu": true,
 	"--menu-backdrop": true,
 	"--menu-backdrop-camera": true,
+	"--menu-backdrop-detail": true,  # Compatibility, default "game"
+	"--menu-backdrop-items": true,  # Compatibility, default "near"
+	"--menu-backdrop-pace": true,  # Compatibility, default on
+	"--menu-backdrop-layers": true,  # Compatibility, default "on"
+	"--menu-backdrop-only": true,  # Compatibility, default "on"
 	"--menu-backdrop-save": true,
+	"--menu-backdrop-sounds": true,  # Permanent, default "on"
 	"--menu-connect": true,
 	"--menu-esc-after": true,
 	"--menu-exit-after": true,
@@ -981,6 +1062,10 @@ const REGISTRY: Dictionary = {
 	"--models-first": true,
 	"--models-dir": true,
 	"--move-tag": true,
+	"--networks-map": true,  # Permanent, default "on" (on|off)
+	"--mod-helicopters": true,  # Permanent, default "on": HelicopterRevival's helicopters drawn at their altitude
+	"--plane-height": true,  # Permanent, default "on": mods' planes drawn at a height while they fly
+	"--mod-effects": true,  # Permanent, default "on": a mod machine's fire and smoke while it works (a flare stack's)
 	"--mover-lift": true,
 	"--mover-pick-3d": true,
 	"--mover-pick-all": true,
@@ -988,6 +1073,7 @@ const REGISTRY: Dictionary = {
 	"--mover-skip-still": true,
 	"--native-rail-height": true,
 	"--native-walk-ext": true,
+	"--native-walk-extras": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 	"--native-mover-sweep": true,
 	"--native-movers-ingest": true,
 	"--native-msg-decode": true,
@@ -1019,6 +1105,7 @@ const REGISTRY: Dictionary = {
 	"--native-inserters": true,
 	"--native-lod-decode": true,
 	"--native-lod-mesher": true,
+	"--native-main-trim": true,  # Experimental, owner: zenith, default "on", graduate 0.4.0
 	"--native-movers": true,
 	"--weather-rain-zoom": true,
 	# The bundled add-ons' own, read by the add-ons (addons-src/): Immersive Weather's
@@ -1046,6 +1133,7 @@ const REGISTRY: Dictionary = {
 	"--no-menu": true,
 	"--no-merged-materials": true,
 	"--no-part-levels": true,
+	"--turret-head-levels": true,  # Compatibility, default on
 	"--opaque-blend": true,
 	"--opaque-early-z": true,
 	"--opaque-fade-twin-mb": true,
@@ -1057,6 +1145,7 @@ const REGISTRY: Dictionary = {
 	"--ore-density": true,
 	"--ore-look": true,
 	"--ore-scatter": true,
+	"--ore-stages": true,
 	"--organic-surface": true,
 	"--ortho-min-pitch": true,
 	"--ortho-shadow-cascades": true,
@@ -1067,6 +1156,7 @@ const REGISTRY: Dictionary = {
 	"--brick-depth": true,
 	"--brick-shade": true,
 	"--concrete-pom": true,
+	"--tile-finish": true,
 	"--depth-ab": true,
 	"--depth-cost": true,
 	"--depth-ref": true,
@@ -1107,6 +1197,7 @@ const REGISTRY: Dictionary = {
 	"--pipe-end": true,
 	"--pipe-fluids": true,
 	"--pipe-insides": true,
+	"--pipe-warm-complete": true,  # Experimental, owner zenith, default "on", graduation 0.4.0
 	"--pipe-warm-extra": true,
 	"--render-warm-match": true,
 	"--render-warm-env": true,
@@ -1121,6 +1212,8 @@ const REGISTRY: Dictionary = {
 	"--placeholder-pbr": true,
 	"--plain-terrain": true,
 	"--planet-clouds": true,
+	"--planet-models": true,
+	"--space-debris": true,
 	"--plat-board": true,
 	"--port": true,
 	"--port-base": true,
@@ -1137,12 +1230,14 @@ const REGISTRY: Dictionary = {
 	"--probe-fly-speed": true,
 	"--probe-frame-sleep": true,
 	"--probe-lines": true,
+	"--probe-pso-diag": true,  # Diagnostic, owner perf, default "off" (3000-node PSO signature dump during --stutter-probe), graduation 0.3.4
 	"--probe-render-reads": true,
 	"--probe-rt-marks": true,
 	"--probe-render-times": true,
 	"--probe-shot-after": true,
 	"--probe-shot-camera": true,
 	"--probe-shots": true,
+	"--probe-stamps": true,  # Diagnostic, owner perf, default "on" (when --stutter-probe runs), graduation 0.3.4
 	"--probe-stay": true,
 	"--probe-timing": true,
 	"--probe-trace": true,
@@ -1155,12 +1250,15 @@ const REGISTRY: Dictionary = {
 	"--quality-marks-opt": true,
 	"--quality-marks-static-cache": true,
 	"--quit-probe": true,
+	"--quit-settle": true,
+	"--slow-disk": true,
 	"--quick-pipette": true,
 	"--quickbar-records": true,
 	"--raycast-into": true,
 	"--rail-from": true,
 	"--rail-signal-blocks": true,
 	"--rail-avoid": true,
+	"--rail-shift-layers": true,
 	"--stock-replace": true,
 	"--train-vis": true,
 	"--stock-keys": true,
@@ -1173,8 +1271,10 @@ const REGISTRY: Dictionary = {
 	"--recipe-cache": true,
 	"--recipe-made-in": true,
 	"--recipe-notifications": true,
+	"--recipe-tint": true,
 	"--recipe-tooltip": true,
 	"--relay": true,
+	"--relay-password-file": true,
 	"--reliable-reorder": true,
 	"--relief-fade": true,
 	"--remote": true,
@@ -1190,6 +1290,8 @@ const REGISTRY: Dictionary = {
 	"--research-list": true,
 	"--research-open": true,
 	"--research-orange": true,
+	"--research-queue-clicks": true,
+	"--research-tree-rows": true,
 	"--resource-hints": true,
 	"--rest-arm-basic": true,
 	"--rest-arm-shadows": true,
@@ -1198,11 +1300,13 @@ const REGISTRY: Dictionary = {
 	"--rest-arms-job": true,
 	"--rest-arms-region": true,
 	"--resync-guard": true,
+	"--silent-resume": true,  # Compatibility, default "on" (on|off)
 	"--review-aim": true,
 	"--review-box": true,
 	"--review-fly": true,
 	"--review-shots": true,
 	"--review-views": true,
+	"--rich-text-button": true,
 	"--ride": true,
 	"--robot-charge-sparks": true,
 	"--robot-dock-anim": true,
@@ -1213,6 +1317,7 @@ const REGISTRY: Dictionary = {
 	"--robot-probe": true,
 	"--robot-sim": true,
 	"--rocket-vfx": true,
+	"--rocket-models": true,
 	"--silo-red-lights": true,
 	"--silo-shaft-skip": true,
 	"--saves-dir": true,
@@ -1225,6 +1330,7 @@ const REGISTRY: Dictionary = {
 	"--core-split": true,
 	"--main-cores": true,
 	"--server-settings": true,
+	"--version-note": true,
 	"--settings-file": true,
 	"--settings-layout": true,
 	"--settings-probe": true,
@@ -1243,8 +1349,11 @@ const REGISTRY: Dictionary = {
 	"--shader-refresh-clean-failed": true,
 	"--shader-refresh-parent": true,
 	"--shader-refresh-restarted": true,
+	"--warm-threads": true,
+	"--warm-threads-restore": true,
 	"--shader-variants": true,
 	"--shadow-filter": true,
+	"--shadow-filter-early": true,
 	"--shadow-fit": true,
 	"--shadow-pancake": true,
 	"--shadow-proxy-lod1": true,
@@ -1257,6 +1366,8 @@ const REGISTRY: Dictionary = {
 	"--signal-lights": true,
 	"--signal-omni-lights": true,
 	"--signal-skip-same": true,
+	"--stop-lights": true,  # Permanent, default "on"
+	"--train-rear-lights": true,  # Permanent, default "on"
 	"--server-mod-copy": true,
 	"--skip-menu": true,
 	"--sky": true,
@@ -1270,6 +1381,8 @@ const REGISTRY: Dictionary = {
 	"--sound-pool": true,
 	"--spatial-audio": true,
 	"--space-ambient": true,
+	"--space-asteroid-levels": true,
+	"--space-asteroids": true,
 	"--spider-orders": true,
 	"--spike-cam": true,
 	"--spike-log": true,
@@ -1283,13 +1396,16 @@ const REGISTRY: Dictionary = {
 	"--ssil-zoom-fade": true,
 	"--st-slice": true,
 	"--stall-watchdog": true,
+	"--start-hold": true,
 	"--start-server": true,
 	"--static-mv": true,
 	"--stats": true,
+	"--step-marks": true,
 	"--steps": true,
 	"--stop-labels": true,
 	"--stop-name-count": true,
 	"--stream-lookahead": true,
+	"--stream-lookahead-walk": true,  # Experimental, owner zenith, default "on", graduate 0.4.0
 	"--stream-window": true,
 	"--stutter-probe": true,
 	"--sub-incremental": true,
@@ -1317,14 +1433,18 @@ const REGISTRY: Dictionary = {
 	"--tight-cull": true,
 	"--toggle-entity": true,
 	"--tooltip-keys": true,
+	"--train-arrow": true,
 	"--train-distance": true,
+	"--schedule-stripes": true,
 	"--train-state-icons": true,
 	"--train-paths": true,
 	"--train-pip": true,
 	"--train-pip-area": true,
 	"--trains-overview": true,
+	"--tree-far-light": true,  # Experimental, owner rendering, default "on" (on|old), graduation 0.3.5
 	"--tree-hull-lod": true,
 	"--tree-impostor": true,
+	"--tree-impostor-atlas": true,  # Experimental, owner far view, default "off" (on), graduation 0.4.0
 	"--tree-lod": true,
 	"--tree-shadow-decimate": true,
 	"--tree-shadow-shape": true,
@@ -1369,6 +1489,8 @@ const REGISTRY: Dictionary = {
 	"--upscaler-watchdog": true,
 	"--vehicle-anim": true,
 	"--vehicle-brake-hold": true,
+	"--vehicle-clips": true,
+	"--wagon-doors": true,  # Permanent, default "on"
 	"--vehicle-driving-mode": true,
 	"--vehicle-lights": true,
 	"--vehicle-tracks": true,
@@ -1382,17 +1504,88 @@ const REGISTRY: Dictionary = {
 	"--wall-drag": true,
 	"--webp-wire": true,
 	"--warm-ahead": true,
+	"--warning-icons": true,
 	"--warm-rings": true,
 	"--warm-shaders": true,
 	"--weapon-slot-pick": true,
 	"--weapons-demo": true,
 	"--wet-metal": true,
 	"--wet-rock": true,
+	"--wire-connectors": true,
+	"--wire-far-ends": true,
+	"--wire-points": true,
 	"--worker-threads": true,
 	"--world-fast-add": true,
+	"--worm-rise": true,  # Permanent, default "on" (on|old)
 	"--worm-state": true,
+	"--combinator-display": true,
+	"--combinator-arrows": true,  # Permanent, default "on"
+	"--circuit-connectors": true,  # Permanent, default "on"
+	"--wall-lights": true,  # Permanent, default "on"
+	"--mine-arming": true,
+	"--platform-damage": true,
+	"--platform-overboard": true,
 	"--wube3dp-models": true,
 	"--wube3dp-pbr": true,
+	# Nauvis review: each group adds its switches under its own line.
+	# nauvis night
+	"--ghost-look": true,  # Permanent, default "factorio" (factorio|old)
+	"--lamp-circle": true,  # Compatibility, default "factorio" (factorio|old)
+	"--lamp-light": true,  # Permanent, default "white" (white|warm)
+	"--planet-light": true,  # Compatibility, default "factorio" (factorio|old)
+	"--zenith-lamps": true,  # Experimental, default "own" (own|circles)
+	"--zenith-nights": true,  # Experimental, default "own" (own|factorio)
+	# nauvis water
+	"--water-look": true,
+	# nauvis shores
+	"--ground-edges": true,
+	"--shore-line": true,
+	# nauvis plants
+	"--ground-plants": true,
+	"--ground-pieces": true,
+	# nauvis trees
+	"--tree-shapes": true,
+	"--tree-state": true,
+	# nauvis blastfx
+	"--blast-fx": true,
+	# nauvis blastworld
+	"--corpses": true,
+	# nauvis movers
+	"--health-bar-style": true,
+	"--stickers": true,
+	"--mod-drawings": true,  # Experimental, default "off" (off|on)
+	"--vehicle-paint": true,
+	# nauvis builds
+	"--flipped-buildings": true,
+	"--heat-joints": true,
+	"--rail-ends": true,
+	"--robot-doors": true,
+	"--wagon-arm": true,
+	"--wreck-ghosts": true,
+	# nauvis smoke
+	"--smoke-data": true,
+	"--launch-cloud": true,
+	# nauvis glow
+	"--glow-layers": true,  # Compatibility, default "new"
+	# the mod Disco Science
+	"--disco-science": true,  # Permanent, default "on" (on|off)
+	# nauvis models
+	"--model-tones": true,
+	# nauvis facts
+	# nauvis rest
+	"--wreck-tones": true,
+	# nauvis cards
+	"--entity-status": true,
+	"--silo-window": true,
+	# nauvis hands
+	"--hand-reach": true,
+	# nauvis speaker
+	"--alert-click": true,
+	"--speakers": true,
+	"--mod-alerts": true,
+	# nauvis map
+	"--map-planning": true,
+	# nauvis end
 }
 
 const PASSTHROUGH_PREFIXES: Array[String] = [
@@ -1404,6 +1597,7 @@ const PASSTHROUGH_PREFIXES: Array[String] = [
 
 const PASSTHROUGH_FLAGS: Dictionary = {
 	"--audio-driver": true,
+	"--xr-mode": true,  # (Godot's own: a restart for the shaders passes it on in VR)
 	"--bind": true,
 	"--config": true,
 	"--create": true,
@@ -1437,6 +1631,8 @@ static var _addon_switches: Dictionary = {}
 static var _cached_args := PackedStringArray()
 static var _has_cache := false
 static var _args_gen := 0
+static var _pwc_gen := -1
+static var _pwc_val := true
 
 
 static func args() -> PackedStringArray:
@@ -1530,6 +1726,13 @@ static func is_known(arg: String) -> bool:
 
 static func belt_v2_shift_no_overlap() -> bool:
 	return on("--belt-v2-shift-no-overlap", true)
+
+
+static func pipe_warm_complete() -> bool:
+	if _pwc_gen != _args_gen:
+		_pwc_val = on("--pipe-warm-complete", true)
+		_pwc_gen = _args_gen
+	return _pwc_val
 
 
 static func unknown_args(args: PackedStringArray) -> PackedStringArray:

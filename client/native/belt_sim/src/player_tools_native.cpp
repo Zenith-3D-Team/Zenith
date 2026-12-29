@@ -926,6 +926,152 @@ bool PlayerToolsNative::pipe_points_at(const Vector2 &p_rec_pos, int p_rec_dir, 
 	return false;
 }
 
+// --- FluidMix ---
+
+namespace {
+
+// A connection: the tile of the piece it is on and the tile beyond it.
+struct FluidJoint {
+	Vector2i own;
+	Vector2i next;
+};
+
+const Vector2i kSides[4] = { Vector2i(0, -1), Vector2i(1, 0), Vector2i(0, 1), Vector2i(-1, 0) };
+
+Vector2i tile_at(const Vector2 &p_at) {
+	return Vector2i((int32_t)std::floor(p_at.x), (int32_t)std::floor(p_at.y));
+}
+
+// A storage tank's connections (`eprops` x.fj, for one facing north).
+std::vector<FluidJoint> tank_joints(const Dictionary &p_eprops, int p_proto_id, const Vector2 &p_pos, int p_dir, bool p_mirrored) {
+	std::vector<FluidJoint> out;
+	const Dictionary props = p_eprops.get(p_proto_id, Dictionary());
+	const Dictionary x = props.get("x", Dictionary());
+	const Array joins = x.get("fj", Array());
+	for (int64_t i = 0; i < joins.size(); i++) {
+		const Array c = joins[i];
+		if (c.size() < 3) {
+			continue;
+		}
+		Vector2 at((float)(double)c[0], (float)(double)c[1]);
+		int way = (int)c[2];
+		if (p_mirrored) {
+			at.x = -at.x;
+			way = 16 - way;
+		}
+		const Vector2i own = tile_at(p_pos + turn_dir16(at, p_dir));
+		out.push_back({ own, own + Vector2i(dir_vector16(way + p_dir).round()) });
+	}
+	return out;
+}
+
+} // namespace
+
+PackedStringArray PlayerToolsNative::fluid_mix(Object *p_world, const Dictionary &p_fluids, const Dictionary &p_eprops,
+		const String &p_type, int p_proto_id, const Vector2 &p_pos, int p_dir, bool p_mirrored, Object *p_partner) {
+	PackedStringArray found;
+	if (p_world == nullptr) {
+		return found;
+	}
+	const auto add_fluid_of = [&](Object *p_rec) {
+		const Array boxes = p_fluids.get(p_rec->get("unit"), Array());
+		for (int64_t i = 0; i < boxes.size(); i++) {
+			const Dictionary box = boxes[i];
+			const String fluid = box.get("fluid", "");
+			if (!fluid.is_empty() && !found.has(fluid)) {
+				found.push_back(fluid);
+			}
+		}
+	};
+
+	std::vector<FluidJoint> joints;
+	const Vector2i tile = tile_at(p_pos);
+	if (p_type == "storage-tank") {
+		joints = tank_joints(p_eprops, p_proto_id, p_pos, p_dir, p_mirrored);
+	} else if (p_type == "pipe-to-ground") {
+		joints.push_back({ tile, tile + kSides[(p_dir >> 2) & 3] });
+		if (p_partner != nullptr) {
+			add_fluid_of(p_partner);
+		}
+	} else {
+		for (const Vector2i &side : kSides) {
+			joints.push_back({ tile, tile + side });
+		}
+	}
+
+	Object *protos = p_world->get("protos");
+	if (protos == nullptr) {
+		return found;
+	}
+	for (const FluidJoint &j : joints) {
+		Variant rec_var = p_world->call("pipe_at", j.next);
+		Object *rec = rec_var;
+		if (rec == nullptr) {
+			rec_var = p_world->call("pick", Vector2(j.next) + Vector2(0.5f, 0.5f));
+			rec = rec_var;
+		}
+		if (rec == nullptr) {
+			continue;
+		}
+		const Dictionary extra = rec->get("extra");
+		const int proto_id = (int)rec->get("proto_id");
+		const Variant proto_var = protos->call("entity", proto_id);
+		Object *proto = proto_var;
+		if (proto == nullptr || extra.has("gh")) {
+			continue;
+		}
+		const String type = proto->get("type");
+		const int dir = (int)rec->get("dir");
+		bool joins = type == "pipe" || type == "infinity-pipe";
+		if (type == "pipe-to-ground") {
+			joins = j.next + kSides[(dir >> 2) & 3] == j.own;
+		} else if (type == "storage-tank") {
+			for (const FluidJoint &back : tank_joints(p_eprops, proto_id, rec->get("pos"), dir, extra.has("mi"))) {
+				joins = joins || (back.own == j.next && back.next == j.own);
+			}
+		}
+		if (joins) {
+			add_fluid_of(rec);
+		}
+	}
+	return found;
+}
+
+// --- StockCouple ---
+
+PackedVector2Array PlayerToolsNative::stock_couplings(const Vector2 &p_pos, int p_dir, const PackedVector2Array &p_centres,
+		const PackedFloat32Array &p_yaws, double p_joints, double p_pitch, double p_nearer, double p_further) {
+	const Vector2 axis = dir_vector16(p_dir);
+	const int64_t n = std::min(p_centres.size(), p_yaws.size());
+	int64_t nearest[2] = { -1, -1 }; // in front, behind
+	double distance[2] = { p_pitch + p_further, p_pitch + p_further };
+	for (int64_t i = 0; i < n; i++) {
+		const Vector2 to = p_centres[i] - p_pos;
+		const Vector2 facing(-std::sin(p_yaws[i]), -std::cos(p_yaws[i]));
+		if (std::abs(to.cross(axis)) > 0.5 || std::abs(facing.dot(axis)) < 0.99) {
+			continue; // on another track, or turned another way
+		}
+		const double along = to.dot(axis);
+		if (std::abs(along) < p_pitch - p_nearer) {
+			return PackedVector2Array(); // in the way
+		}
+		const int side = along > 0.0 ? 0 : 1;
+		if (std::abs(along) < distance[side]) {
+			distance[side] = std::abs(along);
+			nearest[side] = i;
+		}
+	}
+	PackedVector2Array out;
+	for (int side = 0; side < 2; side++) {
+		if (nearest[side] >= 0) {
+			const Vector2 half = axis * (float)((side == 0 ? 0.5 : -0.5) * p_joints);
+			out.push_back(p_pos + half);
+			out.push_back(p_centres[nearest[side]] - half);
+		}
+	}
+	return out;
+}
+
 // --- SpiderRemote ---
 
 PackedInt32Array PlayerToolsNative::spiders_in_rect(const PackedVector2Array &p_positions,
@@ -1033,7 +1179,7 @@ PackedInt32Array PlayerToolsNative::tile_brush_eval(const Vector2 &p_at, int p_n
 			w[i] = 2;
 		} else if (p_ghost_mode) {
 			w[i] = 3;
-		} else if (std::hypot((double)tx + 0.5 - (double)p_reach_from.x, (double)ty + 0.5 - (double)p_reach_from.y) > p_max_reach) {
+		} else if (!in_reach(p_reach_from, Vector2((real_t)(tx + 0.5), (real_t)(ty + 0.5)), Vector2i(1, 1), p_max_reach)) {
 			w[i] = 2;
 		} else {
 			w[i] = 1;
@@ -1449,6 +1595,16 @@ void PlayerToolsNative::_bind_methods() {
 	ClassDB::bind_static_method("PlayerToolsNative", D_METHOD("pipe_points_at", "rec_pos", "rec_dir", "offsets", "dirs",
 									 "flows", "use_fc", "has_fo", "crafter", "fa", "outputs_only", "tile"),
 			&PlayerToolsNative::pipe_points_at);
+
+	// FluidMix
+	ClassDB::bind_static_method("PlayerToolsNative", D_METHOD("fluid_mix", "world", "fluids", "eprops", "type", "proto_id",
+									 "pos", "dir", "mirrored", "partner"),
+			&PlayerToolsNative::fluid_mix);
+
+	// StockCouple
+	ClassDB::bind_static_method("PlayerToolsNative", D_METHOD("stock_couplings", "pos", "dir", "centres", "yaws", "joints",
+									 "pitch", "nearer", "further"),
+			&PlayerToolsNative::stock_couplings);
 
 	// SpiderRemote
 	ClassDB::bind_static_method("PlayerToolsNative", D_METHOD("spiders_in_rect", "positions", "half_sizes", "units", "rect"),

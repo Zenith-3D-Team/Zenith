@@ -20,7 +20,7 @@ local LAB = "f3d-ui-lab"
 local function only_wanted(name)
 	if not config.only or #config.only == 0 then return true end
 	for _, n in pairs(config.only) do
-		if name == n or name:find(n, 1, true) then return true end
+		if name == n or (not config.exact and name:find(n, 1, true)) then return true end
 	end
 	return false
 end
@@ -721,6 +721,7 @@ local function on_platform(name, offset)
 end
 step("entity_cargo_bay_platform", on_platform("cargo-bay", {0, 6}))
 step("entity_thruster_platform", on_platform("thruster", {-8, 22}))
+step("acc_owed_recipes_platform", on_platform("assembling-machine-3", {0, 6}), nil, true)  -- its recipes, some greyed
 
 -- The platform's panel in each of its states (`--only platform_panel`, owner's H3 and H7): stopped,
 -- paused, waiting at a stop with another next, waiting for departure (a rocket on its way up), travelling
@@ -939,6 +940,81 @@ step("rules_openable", function(p)
 	return {note = #found .. " entities"}
 end, nil, true)
 
+-- --- what a script can read of the player ------------------------------------------------
+-- look_run.py's log: written before and after each step, and during the mouse steps whenever it
+-- changes, so that an answer does not rest on a picture alone.
+
+local function name_in(list, value)
+	for k, v in pairs(list) do if v == value then return k end end
+end
+
+local function read_player(p)
+	local out = {surface = p.surface.name, controller = name_in(defines.controllers, p.controller_type)}
+	local function try(key, fn)
+		local ok, v = pcall(fn)
+		if ok then out[key] = v end
+	end
+	try("at", function() return {p.position.x, p.position.y} end)
+	try("character_at", function()
+		return p.physical_surface == p.surface and {p.physical_position.x, p.physical_position.y} or nil
+	end)
+	try("zoom", function() return p.zoom end)
+	try("hand", function()
+		local c = p.cursor_stack
+		return c and c.valid_for_read and (c.name .. " x" .. c.count) or nil
+	end)
+	try("ghost_in_hand", function()
+		local g = p.cursor_ghost
+		return g and (type(g.name) == "string" and g.name or g.name.name) or nil
+	end)
+	try("gui", function() return name_in(defines.gui_type, p.opened_gui_type) end)
+	try("opened", function() return p.opened_gui_type == defines.gui_type.entity and p.opened.name or nil end)
+	try("selected", function() return p.selected and p.selected.name or nil end)
+	try("inventory", function()
+		local list = {}
+		for _, it in pairs(p.character.get_main_inventory().get_contents()) do list[#list + 1] = it.name .. " x" .. it.count end
+		return table.concat(list, ", ")
+	end)
+	try("queue", function()
+		local list = {}
+		for _, t in pairs(p.force.research_queue) do list[#list + 1] = t.name end
+		return table.concat(list, ", ")
+	end)
+	try("gun", function() return p.character.vehicle and p.character.vehicle.selected_gun_index or nil end)
+	-- what stands round the character on the small surfaces the checks make
+	if p.surface.name:find("^f3d%-") then
+		try("things", function()
+			local n = {}
+			for _, e in pairs(p.surface.find_entities_filtered{position = p.position, radius = 40}) do
+				local key = e.name
+				if e.type == "entity-ghost" or e.type == "tile-ghost" then key = key .. ":" .. e.ghost_name end
+				if e.to_be_deconstructed() then key = key .. " marked" end
+				if e.to_be_upgraded() then key = key .. " upgrade" end
+				n[key] = (n[key] or 0) + 1
+			end
+			return n
+		end)
+	end
+	return out
+end
+
+local function look_line(t)
+	if not config.look then return end
+	t.tick = game.tick
+	helpers.write_file(OUT .. "look.jsonl", helpers.table_to_json(t) .. "\n", true)
+end
+
+-- The map would write the player's name, their Steam name, beside their dot.
+local function began(p)
+	pcall(function() p.map_view_settings = {["show-player-names"] = false} end)
+	look_line({began = true, gui_scale = p.display_scale})
+end
+
+local function read_with(fn, p)
+	local ok, v = pcall(fn or read_player, p)
+	return ok and v or {error = tostring(v)}
+end
+
 -- --- the driver ------------------------------------------------------------------------
 
 local function wanted_steps()
@@ -956,6 +1032,7 @@ end
 
 local function reset(p)
 	storage.keep_selected = nil
+	if p.character and p.character.vehicle then pcall(function() p.driving = false end) end
 	for _, e in pairs(storage.marked or {}) do
 		if e.valid then
 			pcall(function() e.cancel_deconstruction(p.force, p) end)
@@ -985,6 +1062,7 @@ script.on_event(defines.events.on_tick, function()
 	local p = player()
 	if not p or not p.connected then return end
 	storage.t = (storage.t or 0) + 1
+	if storage.t == 1 then began(p) end
 	if storage.t < START_DELAY then return end
 	local list = wanted_steps()
 	storage.idx = storage.idx or 1
@@ -1002,12 +1080,17 @@ script.on_event(defines.events.on_tick, function()
 		local ok, res = pcall(s.fn, p)
 		storage.current_ok = ok
 		if ok and type(res) == "table" then
-			held = {ready = res.ready, after = res.after, timeout = res.timeout}
-			res.ready, res.after, res.timeout = nil, nil, nil
+			held = {ready = res.ready, after = res.after, timeout = res.timeout, read = res.read, pictures = res.pictures}
+			res.ready, res.after, res.timeout, res.read, res.pictures = nil, nil, nil, nil, nil
 		end
 		storage.results[#storage.results + 1] = {name = s.name, ok = ok,
 			error = (not ok) and tostring(res) or nil, info = ok and res or nil}
-		if not ok then log("[f3d-ui-capture] " .. s.name .. ": " .. tostring(res)) end
+		if not ok then
+			log("[f3d-ui-capture] " .. s.name .. ": " .. tostring(res))
+			look_line({step = s.name, ok = false, error = tostring(res)})
+		elseif config.look then
+			held.before = read_with(held.read, p)
+		end
 	elseif phase >= SHOT_TICKS and storage.current_ok and not storage.shot_at then
 		-- a step that waits for something holds its picture until then (or its timeout)
 		if held.ready then
@@ -1020,9 +1103,15 @@ script.on_event(defines.events.on_tick, function()
 		for k2, v in pairs(s.shot) do opts[k2] = v end
 		game.take_screenshot(opts)
 		storage.shot_at = phase
+		held.gui = opts.show_gui
 		if held.after then
 			local ok, found = pcall(held.after, p)
 			storage.results[#storage.results].shot = ok and found or tostring(found)
+			held.note = storage.results[#storage.results].shot
+		end
+		if config.look then
+			look_line({step = s.name, ok = true, before = held.before, after = read_with(held.read, p), note = held.note, gui = held.gui,
+				pictures = held.pictures or {s.name .. ".png"}})
 		end
 	end
 	-- the next step as many ticks after the picture as before (STEP_TICKS in all, unheld)
@@ -1040,7 +1129,7 @@ end)
 -- then presses Ctrl+Shift+F9 (data.lua's f3d-ui-next): the next step starts after that.
 
 local hover_steps = {}
-local function hover(name, ticks, fn) hover_steps[#hover_steps + 1] = {name = name, ticks = ticks, fn = fn} end
+local function hover(name, ticks, fn, opt_in) hover_steps[#hover_steps + 1] = {name = name, ticks = ticks, fn = fn, opt_in = opt_in} end
 local function grab_at(name, x, y, extra)
 	local a = {{"move", x, y}, {"wait", 1.4}, {"grab", name}}
 	for _, e in pairs(extra or {}) do a[#a + 1] = e end
@@ -1048,7 +1137,9 @@ local function grab_at(name, x, y, extra)
 end
 
 -- The screen position (GUI pixels) of a map position at zoom 1, the character in the middle.
+local asked_world  -- whether the step now being set up asked for a place in the world (f3d-look's stage)
 local function screen_of(p, pos)
+	asked_world = true
 	local c = p.character or p
 	return math.floor(960 + (pos.x - c.position.x) * 32), math.floor(540 + (pos.y - c.position.y) * 32)
 end
@@ -1277,7 +1368,7 @@ end)
 local function hover_wanted()
 	local out = {}
 	for _, s in pairs(hover_steps) do
-		if only_wanted(s.name) then out[#out + 1] = s end
+		if only_wanted(s.name) and not (s.opt_in and not (config.only and #config.only > 0)) then out[#out + 1] = s end
 	end
 	return out
 end
@@ -1287,6 +1378,7 @@ local function hover_tick()
 	local p = player()
 	if not p or not p.connected then return end
 	storage.t = (storage.t or 0) + 1
+	if storage.t == 1 then began(p) end
 	if storage.t < START_DELAY then return end
 	local list = hover_wanted()
 	storage.hi = storage.hi or 1
@@ -1306,15 +1398,186 @@ local function hover_tick()
 				helpers.table_to_json({name = s.name, actions = res}))
 		else
 			log("[f3d-ui-capture] " .. s.name .. ": " .. tostring(res))
+			-- nothing to do, but hover.py still answers, so the steps after it run
+			helpers.write_file(OUT .. string.format("hover_%03d.json", storage.hi),
+				helpers.table_to_json({name = s.name, actions = {}, error = tostring(res)}))
+		end
+		if config.look then
+			held = {before = read_with(nil, p), ok = ok, error = not ok and tostring(res) or nil}
+			held.last = helpers.table_to_json(held.before)
 		end
 	elseif (storage.acked and k > OPEN_TICKS + 10) or k >= s.ticks * 8 then
+		look_line({step = s.name, ok = held.ok, error = held.error, before = held.before, after = read_with(nil, p),
+			timed_out = not storage.acked or nil})
 		storage.acked = nil
 		storage.hi = storage.hi + 1
 		storage.h_at = storage.t + 1
+	elseif config.look and k > OPEN_TICKS and k % 5 == 0 then
+		local now = read_with(nil, p)
+		local text = helpers.table_to_json(now)
+		if text ~= held.last then
+			held.last = text
+			look_line({during = s.name, now = now})
+		end
 	end
 end
+
+-- --- the in-game checks (checks.lua, checks/*.lua) ---------------------------------------
+local Checks = require("checks")
+local checks_api = {
+	step = step, out = OUT, lab = lab, next_slot = next_slot, player = player, character_of = character_of,
+	move_next_to = move_next_to, find_or_make = find_or_make, open_entity = open_entity, insert = insert, wire = wire,
+	scratch = scratch, grab_at = grab_at, screen_of = screen_of, near = near, on_platform = on_platform, ref_platform = ref_platform,
+	hover = function(name, ticks, fn) hover("acc_" .. name, ticks, fn, true) end,
+}
+Checks.setup(checks_api)
 
 if config.hover then
 	script.on_event(defines.events.on_tick, hover_tick)
 	script.on_event("f3d-ui-next", function() storage.acked = true end)
 end
+
+-- Nobody is there to press Tab: no welcome message and no crash site on a new map.
+script.on_init(function()
+	if remote.interfaces["freeplay"] then
+		pcall(remote.call, "freeplay", "set_skip_intro", true)
+		pcall(remote.call, "freeplay", "set_disable_crashsite", true)
+	end
+end)
+
+-- --- without a window (probe.py step:<name>, mouse:<name>; look_run.py --dry) ------------
+-- Every step's own script with a stand-in for the player: it shows that the Lua runs and what it
+-- sets up, never what is drawn or what a click does.
+
+local stand_in
+local function element()
+	return {style = {}, valid = true, destroy = function() end, add = function() return element() end}
+end
+local function player_stand_in()
+	if stand_in and stand_in.character.valid then
+		stand_in.cursor_stack.clear()
+		stand_in.cursor_ghost, stand_in.opened, stand_in.view, stand_in.page, stand_in.zoom = nil, nil, nil, nil, 1
+		return stand_in
+	end
+	local force, s = game.forces.player, lab()
+	local c = s.create_entity{name = "character", position = {8, 12}, force = force}
+	local nothing = function() end
+	local p = {valid = true, connected = true, index = 1, name = "nobody", force = force, character = c, surface = s,
+		physical_surface = s, position = c.position, controller_type = defines.controllers.character, display_scale = 1,
+		opened_gui_type = defines.gui_type.item,
+		cursor_stack = game.create_inventory(1)[1], gui = {screen = element()}, map_view_settings = {}, game_view_settings = {},
+		clear_cursor = nothing, exit_remote_view = nothing, zoom = 1,
+		print = nothing, add_custom_alert = nothing}
+	p.teleport = function(at, surface)
+		c.teleport(at, surface)
+		p.surface, p.physical_surface, p.position = c.surface, c.surface, c.position
+	end
+	-- what a real player would be looking at: kept for `stage`
+	p.set_controller = function(t) if t.type == defines.controllers.remote then p.view = t end end
+	p.open_technology_gui = function(t) p.page = {"technology", type(t) == "string" and t or t and t.name or ""} end
+	p.open_factoriopedia_gui = function(of)
+		p.page = {(of.object_name or ""):gsub("^Lua", ""):gsub("Prototype$", ""), of.name}
+	end
+	p.insert = function(stack) return c.insert(stack) end
+	p.get_main_inventory = function() return c.get_main_inventory() end
+	p.clear_cursor = function() p.cursor_stack.clear() end
+	stand_in = p
+	return p
+end
+
+local function named(list, name)
+	for _, s in pairs(list) do if s.name == name then return s end end
+	error("no step " .. tostring(name))
+end
+
+local function hover_seconds(actions)
+	local cost = {move = 0.06, click = 0.07, key = 0.11, hold = 0.06, release = 0.06, down = 0.06, up = 0.06, wheel = 0.01, grab = 0.4}
+	local t = 0.7  -- the mod's own ticks and Ctrl+Shift+F9
+	for _, a in pairs(actions) do
+		t = t + (a[1] == "wait" and a[2] or a[1] == "type" and 0.11 * #a[2] or cost[a[1]] or 0)
+	end
+	return t
+end
+
+local dry = {}
+
+-- One step set up for another player than Factorio's own (tools/look/closer_looks.py: Zenith on this server): what the step
+-- prepared, and its pictures or its mouse and key actions. The stand-in's things lie in its character's inventory, the
+-- hand's in the last slot of it that was free.
+local function stage(name)
+	asked_world = false
+	local p = player_stand_in()
+	local spec = Checks.where(name)
+	local mouse, step_of = pcall(named, hover_steps, name)
+	if not mouse then step_of = named(steps, name) end
+	local res = step_of.fn(p)
+	res = type(res) == "table" and res or {}
+	local c, stack, ghost = p.character, p.cursor_stack, p.cursor_ghost
+	local out = {tick = game.tick, mouse = mouse, spec = spec, actions = mouse and res or nil, world = asked_world, pictures = res.pictures, ticks = res.ticks,
+		surface = c.surface.index, surface_name = c.surface.name, x = c.position.x, y = c.position.y, zoom = p.zoom, page = p.page,
+		ghost = ghost and (type(ghost) == "string" and ghost or type(ghost.name) == "string" and ghost.name or ghost.name.name) or nil}
+	if stack.valid_for_read then
+		out.hand = stack.name
+		local free = c.get_main_inventory().find_empty_stack()
+		if free then free.set_stack(stack) end
+	end
+	local o = p.opened
+	if type(o) == "userdata" or type(o) == "table" then
+		if o.object_name == "LuaEntity" then out.opened = {name = o.name, x = o.position.x, y = o.position.y} end
+	end
+	if p.view then
+		local at = p.view.position
+		out.view = {surface = p.view.surface and p.view.surface.index or c.surface.index, platform = p.view.surface ~= nil and p.view.surface.platform ~= nil,
+			x = at.x or at[1], y = at.y or at[2]}
+	end
+	return out
+end
+
+remote.add_interface("f3d-look", {
+	where = function(name)
+		local ok, res = xpcall(Checks.where, debug.traceback, name)
+		return ok and {ok = true, spec = res} or {ok = false, error = tostring(res)}
+	end,
+	stage = function(name)
+		local ok, res = xpcall(stage, debug.traceback, name)
+		if not ok then return {ok = false, error = tostring(res)} end
+		res.ok = true
+		return res
+	end,
+	-- the stand-in goes, so that nobody else stands in the picture; the next step makes a new one
+	gone = function()
+		if stand_in and stand_in.character.valid then stand_in.character.destroy() end
+	end,
+	-- the small surfaces of the mouse steps: a step tried again starts on new ground (deleted when the tick ends)
+	forget = function()
+		for _, s in pairs(game.surfaces) do
+			if s.name:find("^f3d%-acc%-") or s.name:find("^f3d%-hover%-") then game.delete_surface(s) end
+		end
+	end,
+	-- what the running step noted last (building.lua's watch)
+	said = function() return {text = checks_api.said and checks_api.said() or nil} end,
+	things = function(surface, x, y)
+		return read_player({surface = game.surfaces[surface], position = {x = x, y = y}}).things
+	end,
+	mouse = function(name)
+		local p = player_stand_in()
+		local ok, res = xpcall(named(hover_steps, name).fn, debug.traceback, p)
+		if not ok then return {ok = false, error = tostring(res)} end
+		local grabs = {}
+		for _, a in pairs(res) do if a[1] == "grab" then grabs[#grabs + 1] = a[2] end end
+		return {ok = true, seconds = hover_seconds(res), actions = #res, grabs = grabs, before = read_with(nil, p)}
+	end,
+	start = function(name)
+		local p = player_stand_in()
+		local ok, res = xpcall(named(steps, name).fn, debug.traceback, p)
+		if not ok then return {ok = false, error = tostring(res)} end
+		res = type(res) == "table" and res or {}
+		dry[name] = {ready = res.ready, read = res.read, from = game.tick}
+		return {ok = true, seconds = res.seconds or 0.6, before = read_with(res.read, p)}
+	end,
+	finish = function(name)
+		local d, p = dry[name], player_stand_in()
+		if d.ready and not d.ready(p) then return {ready = false} end
+		return {ready = true, ticks = game.tick - d.from, after = read_with(d.read, p)}
+	end,
+})

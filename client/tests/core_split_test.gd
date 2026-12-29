@@ -6,6 +6,7 @@ extends SceneTree
 ##   godot --headless --audio-driver Dummy --path client --log-file <abs> -s res://tests/core_split_test.gd [-- --core-split=off]
 
 const CoreSplit := preload("res://scripts/menu/core_split.gd")
+const Programs := preload("res://scripts/menu/programs.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 
 var fails := 0
@@ -114,9 +115,10 @@ func _fallback() -> void:
 	root.add_child(cs)
 	await process_frame
 	# The split "applied" by hand on a pid that runs: this test's own process (undo then gives every CPU back to it,
-	# which it already has; on Windows that PowerShell isn't waited for).
+	# which it already has; on Windows that PowerShell isn't waited for). Elsewhere a child: Godot knows of no others there.
+	var sleeper := -1 if OS.get_name() == "Windows" else OS.create_process("/bin/sh", ["-c", "exec sleep 60"])
 	cs.state = "applied"
-	cs._pid = OS.get_process_id()
+	cs._pid = OS.get_process_id() if sleeper < 0 else sleeper
 	cs.big_mask = 0xff
 	cs.all_mask = 0
 	# Already 20 s under 55 (2 s ago at tick 0, 40 UPS since), past the grace.
@@ -126,12 +128,15 @@ func _fallback() -> void:
 	cs.sample_source = fake_ready
 	cs._watch = {"ready_at": now - 100.0, "times": [now - 2.0], "ticks": [0], "low_since": now - 20.0}
 	cs._tick()
+	Programs.stop(sleeper)
 	_ok(cs.state == "undone", "UPS under 55 for 10 s -> undone (%s)" % cs.state)
 	_ok(cs.why.contains("every core given back"), "undo logged: %s" % cs.why)
 	_ok(cs.notice_text.contains("Split CPU cores between Factorio and Zenith"), "notice names the setting")
 	var notice := cs.find_child("CoreSplitNotice", true, false)
 	_ok(notice != null, "notice shown")
 	if notice != null:
+		var plain: Array = load("res://tests/menu_look.gd").call("missing", notice)
+		_ok(plain.is_empty(), "the notice has the menus' frame, buttons and text: %s" % [plain])
 		(notice.get("never") as CheckBox).button_pressed = true
 		notice.call("close")
 	_ok(not bool(Settings.get_value("factorio", "core_split_notice")), "Don't show again saved")
@@ -166,7 +171,7 @@ func _windows_real() -> void:
 	var hybrid := bool(CoreSplit.split_mask(parsed["classes"], parsed["many"])["ok"])
 	_ok(cs.state == ("applied" if hybrid else "skipped"), "real apply: %s (%s)" % [cs.state, cs.why])
 	cs.stop()
-	OS.kill(child)
+	Programs.stop(child)
 	# A pid that has gone: refused, every core "given back", logged as undone.
 	var gone := OS.create_process("cmd.exe", ["/c", "exit"])
 	t0 = Time.get_ticks_msec()

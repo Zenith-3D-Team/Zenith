@@ -50,6 +50,7 @@ func _ready() -> void:
 		set_open(not is_open()))
 	add_child(button)
 	_linger = Timer.new()
+	_linger.ignore_time_scale = true
 	_linger.one_shot = true
 	_linger.timeout.connect(refresh)
 	add_child(_linger)

@@ -1,6 +1,6 @@
 extends SceneTree
 ## Verifies the Godot 4.8 runtime features Zenith uses and the switches that keep the old behaviour:
-## - Screen-Space Contact Shadows (`--item-contact=sscs|mesh|off`, `Visuals.sscs_active()`, `Looks`)
+## - Sun contact shadows and belt footprints (`--item-contact=hybrid|sscs|mesh|off`)
 ## - Multi-Bounce AO (`--ao-multibounce=off`, `Visuals.configure_ao_multibounce`)
 ## - Zero-alloc raycasts (`--raycast-into=off`, `AimPick.physics_raycast_into`, `CameraRig.ray_physics`)
 ## - Texture mip streaming bridge (`TextureStream48`, `--tex-mip-stream=off`)
@@ -14,6 +14,7 @@ const Looks := preload("res://scripts/world/looks.gd")
 const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
+const ItemModels := preload("res://scripts/world/item_models.gd")
 const TextureStream48 := preload("res://scripts/world/texture_stream_48.gd")
 
 var _fails := 0
@@ -76,7 +77,7 @@ func _test_sscs_and_ao() -> void:
 	_check(ClassDB.class_has_method(&"Light3D", &"set_allow_contact_shadows"), "Godot 4.8: Light3D has contact shadows")
 
 	Switches.set_test_args(PackedStringArray())
-	_check(Visuals.item_contact_mode() == "sscs" and Visuals.sscs_active(), "--item-contact defaults to sscs")
+	_check(Visuals.item_contact_mode() == "hybrid" and Visuals.sscs_active(), "default hybrid keeps sun contact shadows")
 
 	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
 	_check(Visuals.item_contact_mode() == "mesh" and not Visuals.sscs_active(), "--item-contact=mesh disables sscs")
@@ -126,7 +127,7 @@ func _test_sscs_and_ao() -> void:
 	ContactShade.enabled = was_cs
 
 	Switches.set_test_args(PackedStringArray())
-	_check(not ItemCards.contact_mesh_allowed(), "ItemCards.contact_mesh_allowed skips mesh box under the default sscs")
+	_check(not ItemCards.contact_mesh_allowed(), "default hybrid skips the legacy contact box")
 	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
 	_check(ItemCards.contact_mesh_allowed(), "ItemCards.contact_mesh_allowed enables mesh box under --item-contact=mesh")
 	Switches.set_test_args(PackedStringArray(["--item-contact=off"]))
@@ -150,7 +151,7 @@ func _test_sscs_and_ao() -> void:
 
 	# ItemCards mesh decal gating on Visuals.sscs_active() / --item-contact + --item-contact-decal.
 	Switches.set_test_args(PackedStringArray())
-	_check(not ItemCards.mesh_contact_active(), "ItemCards skips mesh contact decal when SSCS is active (default)")
+	_check(not ItemCards.mesh_contact_active(), "hybrid does not enable mesh decals for all items")
 	_check(ItemCards.contact_decal_tilt_invariant(), "ItemCards contact decal tilt-invariant mode on by default")
 
 	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
@@ -168,7 +169,7 @@ func _test_sscs_and_ao() -> void:
 	box_mesh.size = Vector3(0.25, 0.1, 0.25)
 	Switches.set_test_args(PackedStringArray())
 	_check(cards._with_contact(box_mesh, null, 1.0, true) == null,
-		"ItemCards._with_contact returns null when SSCS is active (default)")
+		"ground items without belt footprints keep the original mesh")
 	Switches.set_test_args(PackedStringArray(["--item-contact=mesh"]))
 	var with_decal := cards._with_contact(box_mesh, null, 1.0, true)
 	_check(with_decal != null and with_decal.get_surface_count() == 2,
@@ -211,6 +212,95 @@ func _test_sscs_and_ao() -> void:
 	_check(ContactShade.apply_prepared(parent3d, null, prep) == null,
 		"ContactShade.apply_prepared returns null when --contact-rim=sscs")
 	parent3d.free()
+
+
+func _check_belt_quad(cards: ItemCards, item: String, height: float) -> void:
+	var look := BoxMesh.new()
+	look.size = Vector3(0.22, height, 0.22)
+	var material := StandardMaterial3D.new()
+	var mesh := cards._with_contact(look, material, 1.0, true)
+	_check(mesh != null and mesh.get_surface_count() == 2, "%s adds one footprint surface" % item)
+	if mesh == null or mesh.get_surface_count() != 2:
+		return
+	var shadow := mesh.surface_get_material(1) as ShaderMaterial
+	_check(mesh.surface_get_material(0) == material and look.get_surface_count() == 1, "%s preserves the item material and source mesh" % item)
+	_check(shadow != null and shadow == cards._contact_material and shadow.shader == ItemCards.ContactShader,
+		"%s uses the batch contact material" % item)
+	var arrays := mesh.surface_get_arrays(1)
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+	var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	_check(vertices.size() == 4 and indices.size() == 6 and uv.size() == 4, "%s costs two triangles" % item)
+	if vertices.size() != 4 or indices.size() != 6 or uv.size() != 4:
+		return
+	var mask := ItemModels.belt_mask(look)
+	_check(not mask.is_empty(), "%s has a projected belt mask" % item)
+	if mask.is_empty():
+		return
+	var good := true
+	for i in 4:
+		good = good and is_equal_approx(uv[i].y, float(mask[1]) + 1.0) and is_equal_approx(vertices[i].y, vertices[0].y)
+	# Godot winds clockwise when viewed from the front.
+	for t in [0, 3]:
+		var a := vertices[indices[t]]
+		var b := vertices[indices[t + 1]]
+		var c := vertices[indices[t + 2]]
+		good = good and (c - a).cross(b - a).y > 0.0
+	_check(good, "%s has a flat upward-facing footprint with the correct shape" % item)
+
+
+func _test_belt_footprints() -> void:
+	Switches.set_test_args(PackedStringArray())
+	var cards := ItemCards.new()
+	cards.contact = true
+	cards.belt_footprints = true
+	root.add_child(cards)
+	_check_belt_quad(cards, "iron-plate", 0.025)
+	_check_belt_quad(cards, "automation-science-pack", 0.220)
+	_check(cards._with_contact(ItemCards._card(), null, ItemCards.CONTACT_CARD) == null,
+		"flat icon cards do not shade themselves")
+	var mat := cards._contact_material
+	if mat != null:
+		_check(mat.get_shader_parameter("belt_footprint") == true and float(mat.get_shader_parameter("min_gap")) < 0.0,
+			"flush belt deck receives the footprint at zero gap")
+		_check(float(mat.get_shader_parameter("strength")) >= 0.7,
+			"packed belt contacts use the stronger near profile")
+		_check(is_equal_approx(float(mat.get_shader_parameter("footprint_range")), 30.0), "footprints end at 30 tiles")
+		cards.allow_lod = true
+		cards._lod_d1 = 12.0
+		cards._sync_footprint_range()
+		var limit := float(mat.get_shader_parameter("footprint_range"))
+		_check(limit > 0.0 and limit <= 12.0 - ItemCards._lod_jitters(12.0, cards._lod_d2).x + 0.001,
+			"short near bands end the fade before LOD jitter can drop the shadow")
+		cards.split_bands = true
+		cards._sync_footprint_range()
+		_check(float(mat.get_shader_parameter("footprint_range")) <= 12.0 - ItemCards.band_hyst,
+			"split batches fade inside the return threshold")
+		cards._lod_d1 = 0.0
+		cards._sync_footprint_range()
+		_check(is_zero_approx(float(mat.get_shader_parameter("footprint_range"))), "hidden near band draws no footprint")
+	var look := BoxMesh.new()
+	_check(cards._with_contact(look, null, 1.0, false) == null, "excluded kinds omit the footprint")
+	cards.contact = false
+	_check(cards._with_contact(look, null, 1.0) == null, "hands with contact disabled never get a footprint")
+	cards.contact = true
+	var was_enabled := ContactShade.enabled
+	for enabled: bool in [false, true]:
+		ContactShade.enabled = enabled
+		cards._process(0.0)
+		_check(cards._contact_material != null and cards._contact_material.get_shader_parameter("on") == enabled,
+			"live Contact shading setting updates the belt footprint (%s)" % enabled)
+	ContactShade.enabled = was_enabled
+	cards._process(0.0)
+	var allowed := ItemCards.contact_allowed
+	ItemCards.contact_allowed = false
+	_check(cards._with_contact(look, null, 1.0) == null and Visuals.sscs_active(), "belt-only opt-out keeps sun shadows")
+	ItemCards.contact_allowed = allowed
+	for mode: String in ["sscs", "off"]:
+		Switches.set_test_args(PackedStringArray(["--item-contact=" + mode]))
+		_check(cards._with_contact(look, null, 1.0) == null, "%s omits the extra belt surface" % mode)
+	cards.free()
+	Switches.set_test_args(PackedStringArray())
 
 
 func _test_raycast_into() -> void:
@@ -312,6 +402,7 @@ func _test_texture_stream() -> void:
 func _initialize() -> void:
 	await process_frame
 	_test_switches()
+	_test_belt_footprints()
 	_test_sscs_and_ao()
 	_test_raycast_into()
 	_test_texture_stream()

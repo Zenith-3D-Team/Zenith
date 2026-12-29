@@ -15,6 +15,7 @@ const TestEnv := preload("res://tests/test_env.gd")
 # Loaded once the autoloads exist: preloads would compile before them.
 var EntityInfo: Script
 var Kit: Script
+var GuiAssets: Script
 var WorldMirror: Script
 var ProtoDB: Script
 var ModelPacks: Script
@@ -37,6 +38,7 @@ func check(ok: bool, what: String) -> void:
 class HoverModel:
 	var hover_info := {}
 	var map_patch := {}
+	var frozen := {}
 
 	func pedia_data(_kind: String, name: String) -> Dictionary:
 		if name == "wooden-chest":
@@ -55,6 +57,7 @@ func _initialize() -> void:
 	TestEnv.isolate("hover_panel_update_test")
 	EntityInfo = load("res://scripts/ui/factorio/entity_info.gd")
 	Kit = load("res://scripts/ui/factorio/kit.gd")
+	GuiAssets = load("res://scripts/ui/factorio/gui_assets.gd")
 	WorldMirror = load("res://scripts/world/world.gd")
 	ProtoDB = load("res://scripts/world/protos.gd")
 	ModelPacks = load("res://scripts/world/model_packs.gd")
@@ -155,7 +158,7 @@ func _run() -> void:
 	root.add_child(_world)
 	_world.protos = ProtoDB.new()
 	var stand := GDScript.new()
-	stand.source_code = "extends Node\nvar world\nvar combat\n"
+	stand.source_code = "extends Node\nvar world\nvar combat\nvar cursor_item := \"\"\nvar cursor_quality := \"normal\"\n"
 	stand.reload()
 	var player: Node = stand.new()
 	player.world = _world
@@ -171,6 +174,21 @@ func _run() -> void:
 	var info = _panel(model, player)  # as the switch says (in place by default)
 	var plain = _panel(model, player)  # --hover-panel=old
 	var mode: bool = EntityInfo.in_place
+	# A building in the hand, nothing hovered: its stats (--held-info); nothing for an item that builds nothing.
+	var held = _panel(model, player)
+	player.cursor_item = "assembling-machine-2"
+	held.show_entity(null)
+	check(held.visible and held._title.text != "" and held._lines.get_child_count() > 0,
+		"the held building's stats show with nothing hovered")
+	player.cursor_quality = "rare"
+	held.show_entity(null)
+	check(held._lines.find_child("QualityMark", true, false) != null, "a held building above normal quality has its marker")
+	player.cursor_quality = "normal"
+	player.cursor_item = "iron-plate"
+	held.show_entity(null)
+	check(not held.visible, "nothing for a held item that builds nothing")
+	player.cursor_item = ""
+	held.queue_free()
 	# The hidden first build (--hover-prebuild) runs as in the game.
 	for i in 30:
 		EntityInfo.in_place = mode
@@ -248,6 +266,27 @@ func _run() -> void:
 	print("an answer's show_entity: this panel median %.2f ms (max %.2f), old median %.2f ms (max %.2f)" % [new_ms[mid], new_ms[-1],
 		old_ms[mid], old_ms[-1]])
 	check(new_ms[mid] < old_ms[mid] * 0.5, "an answer costs less than half (%.2f vs %.2f ms)" % [new_ms[mid], old_ms[mid]])
+	# Frozen: the state the bridge answers with (`reason`), also for what has no working state of its own (a pipe, an
+	# inserter). Until that answer comes the panel doesn't say so.
+	_world.working.erase(chest.unit)
+	var frozen_word: String = load("res://scripts/ui/factorio/machine_screen.gd").status_text("frozen")
+	for r in [machine, chest]:
+		var answer: Dictionary = _machine_answer(r.unit, 0) if r == machine else _chest_answer(r.unit, 0)
+		model.hover_info = answer
+		info.show_entity(r)
+		var before: String = info._status.text
+		var shown: bool = info._status.get_parent().visible
+		model.frozen = {r.unit: true}
+		info.show_entity(r)
+		check(info._status.text != frozen_word, "a frozen %s waits for the bridge's answer: %s" % [r.key, info._status.text])
+		model.hover_info = answer.merged({"reason": "frozen"})
+		info.show_entity(r)
+		check(info._status.get_parent().visible and info._status.text == frozen_word and frozen_word != before
+			and info._dot.texture == GuiAssets.status_dot("red"), "and says so with it: %s" % info._status.text)
+		model.frozen = {}
+		model.hover_info = answer
+		info.show_entity(r)
+		check(info._status.get_parent().visible == shown and (not shown or info._status.text == before), "thawed: as before")
 	info.queue_free()
 	plain.queue_free()
 	player.queue_free()

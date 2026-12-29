@@ -13,14 +13,14 @@ flowchart TB
         SIM["Simulation (unchanged)<br/>entities, rails, saves, other mods"] <--> MOD["factorio-3d-bridge mod (Lua)<br/>data-final-fixes + control + scripts/"]
     end
 
-    MOD <== "Binary Wire v1-9 (0xF3) or JSON over UDP :34200<br/>(or TCP :34200 via optional server/relay.py)" ==> NET
+    MOD <== "Binary Wire v1-10 (0xF3) or JSON over UDP :34200<br/>(or TCP :34200 via optional server/relay.py)" ==> NET
 
     subgraph C["Zenith client (Godot 4.8)"]
         direction TB
         INPUT["Player Input & Switches<br/>(player/*.gd, switches.gd)"] --> NET["Bridge + WireDecodeNative<br/>(net/bridge.gd, native/belt_sim)"]
         NET --> WORLD["World Mirror + C++ Belt/Robot Sim<br/>(world/*.gd, Distant Horizon 2.5D)"]
         NET --> UI["ui_model.gd -> Factorio UI<br/>(ui/factorio/*.gd)"]
-        WORLD --> ADDONS["Add-on Host (API 1.91)<br/>+ optional api.game mod link"]
+        WORLD --> ADDONS["Add-on Host<br/>+ optional api.game mod link"]
     end
 
     INSTALL[("Player's Factorio install<br/>sprites, icons, sounds, fonts, config.ini<br/>read at runtime, never copied")] -.-> C
@@ -48,21 +48,21 @@ flowchart TB
 
 ## Wire protocol & recovery
 
-Payloads run over localhost UDP (or LAN TCP frames `ZRL1`/`ZRC1` via `server/relay.py`). Positions use signed integers in **`1/256` tile**; batches combine messages up to `60 KB` (`b: 1`), tracked with datagram counters (`dq: 1`). Binary frames (`0xF3`, wire `v1–10`, negotiated independently of `PROTOCOL = 1`) pack hot streams (`mv`, `bs`, `bfar`, `chunk`, `ents`, `st`, `ih`, `rb`, and `sx` splitter hints) in little-endian binary to avoid JSON text overhead. Protocol changes must stay in lockstep across five places: mod, client, `tools/mock_server.py`, `tools/protocol.py`, and [docs/PROTOCOL.md](docs/PROTOCOL.md).
+Payloads run over localhost UDP (or LAN TCP frames `ZRL1`/`ZRC1` via `server/relay.py`). Positions use signed integers in **`1/256` tile**; batches combine messages up to `60 KB` (`b: 1`), tracked with datagram counters (`dq: 1`). Binary frames (`0xF3`, wire `v1–12`, negotiated independently of `PROTOCOL = 1`) pack hot streams (`mv`, `bs`, `bfar`, `chunk`, `ents`, `st`, `ih`, `rb`, and `sx` splitter hints) in little-endian binary to avoid JSON text overhead. Protocol changes must stay in lockstep across five places: mod, client, `tools/mock_server.py`, `tools/protocol.py`, and [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ```mermaid
 sequenceDiagram
     participant C as Client (Bridge)
     participant M as Bridge Mod (Lua)
 
-    C->>M: hello (v:1, sid, bin:9, b:1, dq:1)
-    M->>C: welcome (bin:9), protos, eprops, steps, gfx, ready
+    C->>M: hello (v:1, sid, bin:10, b:1, dq:1)
+    M->>C: welcome (bin:10), protos, eprops, steps, gfx, ready
     C->>M: sub / lod_sub (nearest chunks + horizon), focus
     M->>C: chunk + ents (binary v3, reliable r), lod_chunk
 
     loop Every tick
         M->>C: add / upd / del / died (reliable r)
-        M->>C: bs / bfar / rb / mv / ih / st (binary v1-9 immediate)
+        M->>C: bs / bfar / rb / mv / ih / st (binary v1-10 immediate)
     end
 
     C->>M: walk, build, rotate, open, craft, ext (commands)
@@ -84,12 +84,12 @@ flowchart LR
     BR --> OUT(["UDP Commands"])
 
     BR --> WM["World Mirror & Layering<br/>(chunks, MultiMesh, far_chunks, Distant Horizon)"]
-    BR --> SIM["Belt & Robot Simulators<br/>(BeltSimNative / GDScript fallback)"]
+    BR --> SIM["Belt & Robot Simulators<br/>(C++: BeltLinesNative v2, BeltSimNative v1)"]
     BR --> UM["ui_model.gd"]
 
     UM --> UI["Factorio UI Windows<br/>(ui/factorio/*.gd)"]
     UI -- "actions -> commands" --> UM
-    WM --> ADD["Add-on Host (API 1.91)<br/>(addons/*.gd, api.game)"]
+    WM --> ADD["Add-on Host<br/>(addons/*.gd, api.game)"]
     SIM --> WM
 
     classDef io fill:#e5e5e5,stroke:#777,color:#111
@@ -98,12 +98,12 @@ flowchart LR
     class INP,FE,BR,WM,SIM,UM,UI,ADD core
 ```
 
-- **Networking & C++ native twin (`scripts/net/`, `native/belt_sim/`):** `Bridge` decodes UDP/relay frames via `WireDecodeNative` / `UdpSocketNative` (`native/belt_sim/` registers 13 C++ GDExtension classes: `BeltSimNative`, `BeltDrawNative`, `BeltItemsNative`, `BeltLatticeNative`, `BeltMvNative`, `MoversNative`, `InserterArmsNative`, `ChunkBuildNative`, `LodMesherNative`, `DecorNative`, `TerrainFieldNative`, `WireDecodeNative`, and `UdpSocketNative`). Every native path falls back cleanly to GDScript when absent or disabled via [SWITCHES.md](docs/SWITCHES.md).
+- **Networking & the C++ library (`scripts/net/`, `native/belt_sim/`):** `Bridge` decodes UDP/relay frames via `WireDecodeNative` / `UdpSocketNative` (`native/belt_sim/`, whose classes are listed in `src/register_types.cpp`). Both belt engines, the wire decoding and the add-ons' own maths exist only in C++, so every download carries the library; a few older parts keep a GDScript version behind a switch ([SWITCHES.md](docs/SWITCHES.md)).
 - **World rendering (`scripts/world/`):** Draws `MultiMeshInstance3D` batches per chunk per mesh (never one node per belt), worker-threaded `.glb` imports (`model_library.gd`), GPU-driven animations/robots/creatures (`anim.gd`, `mover_records.gd`, `robot_swarm.gd`), far chunk merging (`far_chunks.gd`), **Distant Horizon** 2.5D terrain/silhouettes (`lod_horizon`), and view-fitted sun shadows (`sun_shadows.gd`).
 - **Model packs & graphics (`model_packs.gd`, `mod_graphics.gd`):** Resolves stacked packs (**Zenith.zip**, **FUE5**, **Wube3DP**, **Placeholders**, **Factorio** 2D cutouts + user folders/zips), per-pack PBR vs Factorio sprite balance, and runtime-extracted icons/tiles/sprite cards for external Factorio mods.
 - **UPS & frame pacing (`ups_governor.gd`):** Adapts `rate` levels, bridge `budget`, distances, and FPS cap automatically to preserve `60 UPS` on slow ticks without overwriting saved settings.
 - **CLI switches & UI (`switches.gd`, `scripts/ui/factorio/`):** `Switches` centralizes all CLI flags (`--*`); `ui_model.gd` decouples bridge state/commands from Factorio UI windows; `menu/*.gd` handles server lifecycle, Factorio `config.ini` defaults sync, and `Settings.dev_tools()` gating.
-- **Add-on runtime (`scripts/addons/`):** Runs sandbox-switched user add-ons against versioned **API `1.91`** (camera, keys, settings, custom UI, read-only world, events, shaders, terrain, weather, audio, creatures, storage, and `api.game` mod messaging).
+- **Add-on runtime (`scripts/addons/`):** Runs the add-ons the player switched on, with the player's own permissions, against a versioned API (camera, keys, settings, custom UI, read-only world, events, shaders, terrain, weather, audio, creatures, storage, and `api.game` mod messaging).
 
 ## Testing & verification pipeline
 
@@ -111,12 +111,12 @@ Run [tools/check.py](tools/check.py) to run only checks matching modified files 
 
 | Check | What it verifies | Environment |
 |---|---|---|
-| `tools/mod_tests/test_bridge.py` + `--binary` | Split bridge suites (`01..09`) in Lua 5.2 against strict `fake_factorio.lua` (JSON + Binary v1–9) | Python, `lupa` |
+| `tools/mod_tests/test_bridge.py` + `--binary` | Split bridge suites in Lua 5.2 against strict `fake_factorio.lua` (JSON + Binary v1–10) | Python, `lupa` |
 | `tools/mod_tests/test_{fuzz,binary,data_stage}.py` | Packet fuzzing, binary vs JSON parity, mod `gfx` data stage | Python, `lupa` |
 | `tools/test_{mock_server,mock_fuzz,relay,events,protocol_sync}.py` | Mock UDP server, fuzzing, TCP relay reconnects, protocol & table sync | Python |
 | `tools/test_{check,code_health,safe_delete}.py` + `gdparse` | `check.py` area map & `SECTION_ORDER`, code health metrics, Windows junction-safe deletes, GDScript parse | Python, `gdtoolkit` |
 | `tools/models/check.py` + `tools/release/leak_scan.py` | `.glb` footprints, origins, poly budgets; zero leaked credentials or local paths | Python |
-| `client/tests/ui_test.tscn`, `addon_test.tscn`, `switches_test.gd` | Split UI suites (`16` area modules), add-on API `1.91` (`4` area modules), CLI `Switches` registry | Godot 4.8 |
+| `client/tests/ui_test.tscn`, `addon_test.tscn`, `switches_test.gd` | Split UI suites, add-on API, CLI `Switches` registry | Godot 4.8 |
 | `client/tests/belt_sim_native_test.gd`, `wire_decode_native_test.gd` | Step-for-step C++ GDExtension parity vs GDScript | Godot 4.8 |
 | `client/tests/{model_load,mod_files,model_packs,decor,vr}_test` | Model worker loads, mod file indexing, pack layering, decoratives, VR panel | Godot 4.8 |
 | `tools/live_check.py` + `tools/busy_base.py --big --measure` | Modular live suite (`tools/live/*.py`) & UPS perf budget against real Factorio headless | Running Factorio 2.1 |

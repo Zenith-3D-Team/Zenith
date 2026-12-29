@@ -16,6 +16,7 @@ extends CanvasLayer
 ##     opens that page at start; esc opens the in-game menu once a game (launched, or direct) is
 ##     running, save-as its Save as window, settings[:tab] (in a game) its Settings window
 ##   --menu-launch=<save name or path>   start that save as Load would
+##   --play-in-place=<path>   the same with --save-mode=in-place, whatever the setting says
 ##   --menu-new=<name>[:<preset>[:<seed>]]   create a map and start it, as New game would (the
 ##     map generator's remembered settings when the preset is "last")
 ##   --menu-connect=<host:port>   connect as Connect to address would (the mock server, a running bridge)
@@ -31,6 +32,8 @@ extends CanvasLayer
 ##     test gave no numbers, 1 when it stopped), printing where the results file is. Dev builds only
 ##     (Settings.dev_tools()): a public download says so and quits with exit code 3
 
+const Workers := preload("res://scripts/world/workers.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const ExitGuard := preload("res://scripts/menu/exit_guard.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
@@ -44,6 +47,11 @@ const BugReport := preload("res://scripts/menu/bug_report.gd")
 const UpdateCheck := preload("res://scripts/menu/update_check.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ServerLauncher := preload("res://scripts/menu/server_launcher.gd")
+const SaveFiles := preload("res://scripts/menu/save_files.gd")
+const WorldMods := preload("res://scripts/menu/world_mods.gd")
+const WorldSave := preload("res://scripts/menu/world_save.gd")
+const CombineWindow := preload("res://scripts/menu/combine_window.gd")
+const WorldFacts := preload("res://scripts/menu/world_facts.gd")
 const MenuBackground := preload("res://scripts/menu/menu_background.gd")
 const MenuWarmup := preload("res://scripts/menu/menu_warmup.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
@@ -58,28 +66,21 @@ const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
-const NativeLibrary := preload("res://scripts/native_library.gd")
-const NATIVE_CLASS := &"MenuCoreNative"
-
-static var _nat: RefCounted = null
-
-
-static func _native() -> RefCounted:
-	if _nat == null:
-		NativeLibrary.ensure()
-		if ClassDB.class_exists(NATIVE_CLASS):
-			_nat = ClassDB.instantiate(NATIVE_CLASS)
-	return _nat
 const BackdropList := preload("res://scripts/menu/backdrop_list.gd")
-const BACKDROP_TIP := "What the main menu shows behind it: Zenith's own factory, or one of the views you recorded in your games"
+const BACKDROP_TIP := "What the main menu shows behind it: Zenith's own space platform, or one of the views you recorded in your games; whether its camera turns and whether it is heard"
 const BACKDROP_RECORD_TIP := "Record this spot as it is now (the camera's view and a few seconds of what moves) and show it behind the main menu"
 const MODEL_PACKS_TIP := "Which 3D models Zenith draws: the packs in use and their order, and a pack for any one model"
 const AddonRequests := preload("res://scripts/addons/addon_requests.gd")
 const GameSwap := preload("res://scripts/menu/game_swap.gd")
 const Rcon := preload("res://scripts/menu/rcon.gd")
+const NetAddress := preload("res://scripts/net/net_address.gd")
+const RelayDoor := preload("res://scripts/net/relay_door.gd")
+const MenuPause := preload("res://scripts/menu/menu_pause.gd")
+const IntroMessage := preload("res://scripts/menu/intro_message.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const PerfTest := preload("res://scripts/menu/perf_test.gd")
 const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 ## Zenith's version, from the project settings (application/config/version, the same as the mod's
 ## info.json: tools/release/package.py checks the two agree).
@@ -97,12 +98,34 @@ const READY_GRACE_MSEC := 6000
 ## a frame for 0.2-0.9 s in play. At most this long after "ready"; `--join-warm=off` skips it.
 const WARM_GRACE_MSEC := 25000
 const LOOK_SWAP_GRACE_MSEC := 20000
+## On a start that compiled shaders the screen stays on after that while the renderer makes what only the world
+## draws (a frame of 5.7 s about 6 s after the join on a GTX 1070): at least SETTLE_MIN, then until no pipeline was
+## compiled and no frame was long for SETTLE_QUIET, never past SETTLE_MAX. Once a run; warm starts don't wait;
+## `--join-settle=off` skips it.
+const SETTLE_MIN_MSEC := 10000
+const SETTLE_QUIET_MSEC := 3000
+const SETTLE_MAX_MSEC := 30000
+const SETTLE_LONG_FRAME_MSEC := 250
 
 enum State { MENU, BUSY, CONNECTING, PLAYING }
+
+var _settle_since := 0
+var _settle_quiet_since := 0
+var _settle_last := 0
+var _settle_pipes := 0
 
 ## main.gd: start_game(), end_game(), set_game_input(on), loaded_chunks(), hud.
 var main: Node
 var launcher := ServerLauncher.new()
+## Worlds played in place: the copy, saving it back and what is asked first (docs/SAVES-IN-PLACE.md).
+var world_save := WorldSave.new()
+## Zenith's own worlds into a folder among Factorio's saves.
+var combine := CombineWindow.new()
+## Single player stands still while the Esc menu is open.
+var menu_pause := MenuPause.new()
+var intro_message := IntroMessage.new()
+## What is written down about each world for the launcher (world_facts.gd).
+var world_facts := WorldFacts.new()
 var state := State.MENU
 ## How the current game was reached: "launched" (our server), "address" or "direct".
 var session := ""
@@ -194,7 +217,25 @@ func _ready() -> void:
 	name = "FrontEnd"
 	UiSounds.install(self)  # the menus' clicks by Factorio's styles (--ui-clicks)
 	launcher.name = "ServerLauncher"
+	world_save.name = "WorldSave"
+	world_save.fe = self
+	world_save.launcher = launcher
+	menu_pause.name = "MenuPause"
+	menu_pause.fe = self
+	add_child(world_save)
+	combine.name = "CombineSavesWindow"
+	combine.fe = self
+	combine.launcher = launcher
+	combine.world_save = world_save
+	add_child(combine)
+	world_facts.name = "WorldFacts"
+	world_facts.fe = self
+	add_child(world_facts)
 	add_child(launcher)
+	add_child(menu_pause)
+	intro_message.name = "IntroMessage"
+	intro_message.fe = self
+	add_child(intro_message)
 	launcher.progress.connect(_on_launch_progress)
 	_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -219,7 +260,15 @@ func open_menu() -> void:
 	state = State.MENU
 	_show_background(true)
 	_start_update_check()
+	if combine.unfinished():  # (first: Continue may be one of these worlds, and so may the one that is started below)
+		await combine.finish_last()
+		if not is_inside_tree():
+			return
 	_show_main_menu()
+	combine.at_start()
+	var start_problem := GameSwap.take_start_problem()
+	if start_problem != "":
+		_show_message("Start from Factorio", start_problem)
 	if _update_check != null:
 		_update_check.start_auto()
 	var page := Settings.arg_value("--menu=")
@@ -249,26 +298,42 @@ func open_menu() -> void:
 			_show_settings(page.get_slice(":", 1) if page.contains(":") else "")
 		"progress":
 			_show_progress("Starting world", "Loading map…", 0.45, false)
-	var launch := Settings.arg_value("--menu-launch=")
+	var launch := Settings.arg_value("--play-in-place=")  # (the launcher's: a Zenith that doesn't know it opens its menu and touches nothing)
+	if launch == "":
+		launch = Settings.arg_value("--menu-launch=")
 	if launch != "":
-		var path := launch if launch.contains("/") or launch.contains("\\") else Paths.saves_dir().path_join(launch.trim_suffix(".zip") + ".zip")
-		_launch.call_deferred(path)
+		_go_on.call_deferred(_named_world(launch))
 	var hosted := Settings.arg_value("--menu-host=")
 	if hosted != "":
-		var host_path := Paths.saves_dir().path_join(hosted.get_slice(":", 0).trim_suffix(".zip") + ".zip")
+		var host_path := _named_world(hosted.get_slice(":", 0))
 		var host_port := int(hosted.get_slice(":", 1)) if hosted.contains(":") else 34197
 		_launch.call_deferred(host_path, {"name": "Zenith test", "port": host_port, "lan": true, "max_players": 2})
 	var address := Settings.arg_value("--menu-connect=")
 	if address != "":
-		_connect_address.call_deferred(address.get_slice(":", 0), int(address.get_slice(":", 1)))
+		var where := parse_address(address)
+		if where.is_empty():
+			_show_message.call_deferred("Couldn't connect", NetAddress.NOT_AN_ADDRESS)
+		else:
+			_connect_address.call_deferred(str(where[0]), int(where[1]))
 	var create := Settings.arg_value("--menu-new=")
 	if create != "":
 		var parts := create.split(":")
 		var preset := parts[1] if parts.size() > 1 else "default"
 		var map_settings: Variant = preset
+		var more := WorldMods.new_world(Settings.arg_value("--new-world-file="))
+		if more.has("problem"):
+			_show_message.call_deferred("No new world", str(more["problem"]))
+			create = ""
+		elif not more.is_empty():
+			map_settings = more["settings"]
 		if preset == "last":
 			map_settings = MapGen.from_stored(str(Settings.get_value("new_game", "settings")) if Settings.has_value("new_game", "settings") else "")
-		_create_and_launch.call_deferred(parts[0], map_settings, parts[2] if parts.size() > 2 else "")
+		# From the command line it is made in Zenith's saves folder, as ever: tools and tests mustn't write to the player's
+		# own. --new-worlds=factorio (the launcher's): in Factorio's, as New game does.
+		parts[0] = SaveFiles.file_name(parts[0])
+		var into := SaveFiles.new_world_path(parts[0]) if Switches.value("--new-worlds") == "factorio" and SaveFiles.in_place() else ""
+		if create != "":
+			_create_and_launch.call_deferred(parts[0], map_settings, parts[2] if parts.size() > 2 else "", str(more.get("exchange", "")), {}, into, more.get("mods"))
 	if Settings.has_arg("--perf-test") and not Settings.dev_tools():
 		printerr("--perf-test is in Zenith's development builds only; this is a public download")
 		QuitTrace.note("--perf-test refused in a public build")
@@ -304,7 +369,34 @@ func covers_game() -> bool:
 	return state != State.PLAYING or _esc_menu != null or _settings != null or not _overlays.is_empty() or not _progress.is_empty()
 
 
+func at_menu() -> bool:
+	return state == State.MENU
+
+
+## While a window is open at the main menu: ModelPacks.version when it opened (-1: none open).
+var _packs_were := -1
+
+
+## The backdrop keeps the models it was made with: made again, once, when the windows are closed and the model packs
+## changed meanwhile, from the Model packs window or a look with its own packs (main.gd _sync_look_packs).
+func _watch_packs() -> void:
+	if state != State.MENU or _background == null:
+		_packs_were = -1
+	elif _settings != null or not _overlays.is_empty():
+		if _packs_were < 0:
+			_packs_were = ModelPacks.version
+	elif _packs_were >= 0 and ModelPacks.is_ready():
+		if _packs_were != ModelPacks.version:
+			_rebuild_background()
+		_packs_were = -1
+
+
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
+	_watch_packs()
+	if _background != null and not _quitting:
+		_background.let_sounds(state == State.MENU)  # (a game starting is quiet, as Factorio's loading screens)
+	_tell_files()
 	var swapped := GameSwap.poll()
 	if swapped != "" and main != null and main.hud != null:
 		main.hud.show_message(swapped)
@@ -345,6 +437,7 @@ func _process(delta: float) -> void:
 ## Ctrl+F9 ("Show in Factorio"), or the Factorio button at the HUD's top left: the same game in
 ## Factorio's own window, started joined to the menu's server if it isn't open.
 func _show_factorio() -> void:
+	menu_pause.let_run()
 	var said := GameSwap.show_factorio(launcher.game_port if session == "launched" and launcher.is_running() else 0,
 		"" if Bridge.server_on_this_pc() else Bridge.factorio_host)
 	if said != "" and main != null and main.hud != null:
@@ -398,7 +491,14 @@ func _unhandled_input(event: InputEvent) -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		QuitTrace.note("window close request (WM_CLOSE_REQUEST: the user, Windows or the window manager closed the window)")
-		_quit(true)
+		if combine.closing():
+			return  # (worlds are being moved: the one on its way is ended first, and then Zenith closes)
+		if state == State.PLAYING and _playing_in_place():
+			_close_window()
+		elif _copy_saving:
+			_close_after_save = true
+		else:
+			_quit(true)
 	elif what == NOTIFICATION_APPLICATION_FOCUS_OUT and bool(Settings.get_value("graphics", "minimize_on_focus_loss")) 			and not AddonRequests.keeps_drawing():  # an add-on recording: a minimised window draws nothing
 		# Factorio's "Minimize on focus loss", for full screen only (a window can just stay behind).
 		var mode := DisplayServer.window_get_mode()
@@ -463,6 +563,9 @@ func _show_background(on: bool) -> void:
 		_sfx.name = "MenuSfx"
 		_background.add_child(_sfx)
 	elif not on and _background != null:
+		# (Out of the tree at once: the game made next sets things for the whole renderer that its layers would undo.)
+		if _background.get_parent() != null:
+			_background.get_parent().remove_child(_background)
 		_background.queue_free()
 		_background = null
 		_sfx = null
@@ -480,13 +583,16 @@ func _on_menu_warmed() -> void:
 func _rebuild_background() -> void:
 	if _background == null:
 		return
-	_background.get_parent().remove_child(_background)  # (its name free for the new one at once)
+	if _packs_were >= 0:
+		_packs_were = ModelPacks.version
 	_show_background(false)
 	_show_background(true)
 
 
 ## Factorio's main menu, or one of its submenus ("single", "multi") in the same window.
 func _show_main_menu(sub := "") -> void:
+	if _unsaved == "":
+		_unsaved = SaveFiles.unsaved()
 	var page := Control.new()
 	page.name = "MainMenu"
 	if sub != "":
@@ -544,17 +650,18 @@ func _show_main_menu(sub := "") -> void:
 		"single":
 			add.call("New game", func() -> void: _show_new_game({}), "The map generator, then play the new map")
 			add.call("Load game", func() -> void: _show_worlds("load"), "The server's saves and your own Factorio saves")
-			add.call("Single-player (hybrid)", _show_hybrid, "Play your own single-player Factorio game through the 3D client")
+			add.call("Single-player (hybrid)", _show_hybrid, "Play the world that is open in Factorio on this computer")
 			add.call("Back", func() -> void: _show_main_menu(), "", false, "gui-back")
 		"multi":
 			add.call("Host new game", func() -> void: _show_host({}), "A new map that normal Factorio players on your network can join")
 			add.call("Host saved game", func() -> void: _show_worlds("host"), "Open a save to normal Factorio players on your network")
-			add.call("Connect to address", _show_connect, "Join a bridge that is already running on this computer: a server started by hand, or the mock server")
+			add.call("Connect to address", _show_connect, "Play on a Factorio server that runs Zenith's relay, on this computer, your home network or a VPN. A friend's game is joined from Factorio itself")
 			add.call("Back", func() -> void: _show_main_menu(), "", false, "gui-back")
 		_:
 			var latest := _latest_server_save()
 			if latest != "":
-				add.call("Continue", func() -> void: _launch(latest), "Load %s, the save played last" % latest.get_file().get_basename(), true, "gui-green-confirm")
+				var last := SaveFiles.last_played() if SaveFiles.in_place() else ""
+				add.call("Continue", func() -> void: _go_on(last if last != "" else latest), "Load %s, the save played last" % _world_called(latest), true, "gui-green-confirm")
 			add.call("Single player", func() -> void: _show_main_menu("single"))
 			add.call("Multiplayer", func() -> void: _show_main_menu("multi"))
 			add.call("Settings", func() -> void: _show_settings(""))
@@ -614,7 +721,15 @@ func _show_worlds(mode := "load", in_game := false) -> void:
 	_worlds_in_game = in_game
 	_worlds_dir = {}
 	_sync_with_save = false
+	_tab = _worlds_tab()
 	_list_worlds()
+	if _tab != "all" and _selected < 0:  # nothing under the tab of last time, but there are worlds: All, the tab kept for next time
+		var kept := _tab
+		_tab = "all"
+		_list_worlds()
+		if _selected < 0:
+			_tab = kept
+			_list_worlds()
 	var page := MenuKit.overlay(0.35 if in_game else 0.0)
 	page.name = "Worlds"
 	if not in_game:
@@ -630,8 +745,12 @@ func _show_worlds(mode := "load", in_game := false) -> void:
 	left.add_theme_constant_override("separation", Kit.px(4))
 	columns.add_child(left)
 	left.add_child(Kit.label("Saves", "FHeading"))
-	var deep: Array = Kit.deep_scroll(Kit.pxv(440, 420))
-	left.add_child(deep[0])
+	var stack := VBoxContainer.new()
+	stack.add_theme_constant_override("separation", 0)
+	left.add_child(stack)
+	stack.add_child(_worlds_tab_bar())
+	var deep: Array = Kit.deep_scroll(Kit.pxv(440, 420 - 32))  # (the tabs' 32 off, so both columns end level)
+	stack.add_child(deep[0])
 	var list := VBoxContainer.new()
 	list.name = "List"
 	list.add_theme_constant_override("separation", 0)
@@ -669,16 +788,24 @@ func _show_worlds(mode := "load", in_game := false) -> void:
 	delete.name = "Delete"
 	_on(delete, _confirm_delete)
 	actions.add_child(delete)
+	if SaveFiles.in_place():
+		var backups := MenuKit.button("Backups")
+		backups.name = "BackupsButton"
+		backups.tooltip_text = "Saves Zenith backed up before it overwrote them, to put one back"
+		_on(backups, func() -> void: world_save.show_backups(func() -> void:
+			_list_worlds()
+			_fill_worlds()))
+		actions.add_child(backups)
 	var spacer := Control.new()
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	actions.add_child(spacer)
 	if not in_game:
 		var connect := MenuKit.button("Connect to address")
-		connect.tooltip_text = "Join a bridge that is already running: a server started by hand, or the mock server"
+		connect.tooltip_text = "Play on a Factorio server that runs Zenith's relay, on this computer, your home network or a VPN"
 		_on(connect, _show_connect)
 		actions.add_child(connect)
 		var hybrid := MenuKit.button("Single-player (hybrid)")
-		hybrid.tooltip_text = "Play your own single-player Factorio game through the 3D client"
+		hybrid.tooltip_text = "Play the world that is open in Factorio on this computer"
 		_on(hybrid, _show_hybrid)
 		actions.add_child(hybrid)
 
@@ -706,16 +833,106 @@ func _show_worlds(mode := "load", in_game := false) -> void:
 	_fill_worlds()
 
 
+## Whose saves the load screen lists, in the words and order of the launcher's Worlds page: "all", "zenith" or
+## "factorio". As there, a save is whose folder it is in: Factorio's saves folder, else Zenith's.
+const WORLDS_TABS := [["all", "All"], ["zenith", "Zenith"], ["factorio", "Factorio"]]
+const NO_SAVES := {"all": "No saves yet. Start a new game.", "zenith": "Zenith has no saves yet. Start a new game.",
+	"factorio": "Factorio has no saves on this computer."}
+
+
+## The empty Zenith tab while Factorio has worlds: new ones are made in its folder (SaveFiles.new_world_path).
+const NEW_ARE_FACTORIOS := "Nothing here. New worlds are saved with Factorio's: see All or Factorio."
+
+var _tab := "all"  # the one the open window shows
+
+
+static func _worlds_tab() -> String:
+	var tab := str(Settings.get_value("interface", "load_tab"))
+	return tab if NO_SAVES.has(tab) else "all"
+
+
+## In Factorio's saves folder, whatever else names that folder or one in it (the saves setting, --saves-dir): Factorio's, as the
+## launcher's core/saves.gd list() counts it.
+static func _is_factorios(path: String) -> bool:
+	if SaveFiles.inside(path, Saves.zenith_dir()):
+		return false  # (Zenith's own among them, combine_saves.gd; the launcher counts them so too)
+	for dir: String in [Paths.factorio_saves_dir()] + Paths.factorio_other_saves_dirs():
+		if SaveFiles.inside(path, dir):
+			return true
+	return false
+
+
+## What was kept of a world of Factorio's is under both: it may be the newer of the two.
+static func _in_tab(e: Dictionary, tab: String) -> bool:
+	if tab == "all" or e.get("up", false):
+		return true
+	if str(e["source"]) == "kept":
+		return tab == "zenith" or _is_factorios(str(e["of"]))
+	var theirs: bool = str(e["source"]) == "factorio" or e.get("folder", false) and _is_factorios(str(e["path"]))
+	return theirs == (tab == "factorio")
+
+
+func _worlds_tab_bar() -> Control:
+	var tabs := HBoxContainer.new()
+	tabs.name = "Tabs"
+	tabs.add_theme_constant_override("separation", 0)
+	var group := ButtonGroup.new()
+	for t: Array in WORLDS_TABS:
+		var b := Button.new()
+		b.text = str(t[1])
+		b.name = "Tab" + str(t[1])
+		b.theme_type_variation = "FTab"
+		b.toggle_mode = true
+		b.button_group = group
+		b.button_pressed = str(t[0]) == _tab
+		b.focus_mode = Control.FOCUS_NONE
+		b.custom_minimum_size = Kit.pxv(92, 32)
+		b.add_theme_font_override("font", Kit.font("bold"))
+		var id := str(t[0])
+		b.pressed.connect(func() -> void:
+			Sfx.play_ui("gui-tab")
+			_set_worlds_tab(id))
+		tabs.add_child(b)
+	return tabs
+
+
+## The chosen save stays chosen when the new tab has it, else the first. A folder that isn't the tab's is left.
+func _set_worlds_tab(tab: String) -> void:
+	var had := str(_saves[_selected]["path"]) if _selected >= 0 and _selected < _saves.size() else ""
+	_tab = tab
+	Settings.set_value("interface", "load_tab", tab)
+	if not _worlds_dir.is_empty() and not _in_tab({"folder": true, "source": _worlds_dir["source"], "path": _worlds_dir["dir"]}, tab):
+		_worlds_dir = {}
+	_list_worlds()
+	for i in _saves.size():
+		if str(_saves[i]["path"]) == had and not _saves[i].get("folder", false):
+			_selected = i
+	_fill_worlds()
+
+
 ## The entries of the folder the load screen shows (_worlds_dir): at the top every root's folders and
 ## saves, inside a folder "[..]" and that folder's; the first save selected.
 func _list_worlds() -> void:
 	_saves = []
-	if _worlds_dir.is_empty():
+	if _worlds_dir.is_empty() and SaveFiles.in_place():
+		_put_aside()
+		_saves = Saves.worlds()
+	elif _worlds_dir.is_empty():
+		var together := Saves.norm(Saves.zenith_dir())
 		for root: Array in Saves.roots():
-			_saves.append_array(Saves.entries(str(root[0]), str(root[1])))
+			for e: Dictionary in Saves.entries(str(root[0]), str(root[1])):
+				if not e.get("folder", false) or together == "" or Saves.norm(str(e["path"])) != together:  # (a root itself)
+					_saves.append(e)
 	else:
 		_saves.append({"up": true, "folder": true, "name": "..", "source": _worlds_dir["source"], "path": str(_worlds_dir["dir"]).get_base_dir()})
 		_saves.append_array(Saves.entries(str(_worlds_dir["source"]), str(_worlds_dir["dir"])))
+		if SaveFiles.in_place():
+			_saves = _saves.filter(func(e: Dictionary) -> bool: return not Saves.leftover(str(e["path"])))
+	for e: Dictionary in _saves:
+		if not e.get("folder", false) and e["source"] in ["server", "zenith"] and _is_factorios(str(e["path"])):
+			e["source"] = "factorio"
+	WorldSave.tell_apart(_saves)  # (of them all: a copy is told from its original in every tab)
+	_saves = _saves.filter(func(e: Dictionary) -> bool: return _in_tab(e, _tab))
 	_selected = -1
 	for i in _saves.size():
 		if not _saves[i].get("folder", false):
@@ -727,10 +944,12 @@ func _list_worlds() -> void:
 func _open_worlds_folder(entry: Dictionary) -> void:
 	var source := str(entry["source"])
 	var root := ""
-	for r: Array in Saves.roots():
-		if str(r[0]) == source:
-			root = str(r[1])
 	var dir := str(entry["path"])
+	# (Factorio can have two saves folders: the one this entry is in, not the last of its kind.)
+	for r: Array in Saves.roots():
+		var at := str(r[1]).simplify_path()
+		if str(r[0]) == source and (dir.simplify_path() + "/").begins_with(at + "/") and at.length() > root.length():
+			root = at
 	if entry.get("up", false) and dir.simplify_path().length() <= root.simplify_path().length():
 		_worlds_dir = {}
 	else:
@@ -746,11 +965,12 @@ func _fill_worlds() -> void:
 	for c in list.get_children():
 		c.queue_free()
 	var last_source := ""
+	var one_list := SaveFiles.in_place()  # each save says where it is from; as a copy, a heading over each folder's
 	for i in _saves.size():
 		var s: Dictionary = _saves[i]
-		if s["source"] != last_source:
+		if s["source"] != last_source and (not _worlds_dir.is_empty() or not one_list and _tab == "all"):
 			last_source = s["source"]
-			var where := "  " + _source_heading(last_source)
+			var where := "  " + (_source_heading(last_source) if not one_list else "Factorio's saves" if last_source == "factorio" else "Zenith's saves")
 			if not _worlds_dir.is_empty():
 				where += "  ›  " + str(_worlds_dir["dir"]).trim_prefix(str(_worlds_dir["root"])).trim_prefix("/")
 			var head := Kit.label(where, "FHeading")
@@ -767,34 +987,16 @@ func _fill_worlds() -> void:
 			f.custom_minimum_size.y = Kit.px(28)
 			f.alignment = HORIZONTAL_ALIGNMENT_LEFT
 			f.clip_text = true
+			f.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 			f.text = "  [%s]" % s["name"]
+			f.tooltip_text = str(s["name"])
 			var entry := s
 			_on(f, func() -> void: _open_worlds_folder(entry))
 			list.add_child(f)
 			continue
-		var b := Button.new()
-		b.theme_type_variation = "FListItemSelected" if i == _selected else "FListItem"
-		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size.y = Kit.px(28)
-		b.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		b.clip_text = true
-		var row := HBoxContainer.new()
-		row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-		row.offset_left = Kit.px(8)
-		row.offset_right = -Kit.px(8)
-		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var name_label := Kit.label(str(s["name"]))
-		name_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		name_label.clip_text = true
-		name_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		var date := Kit.label(Saves.when(int(s["modified"])))
-		date.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-		if i == _selected:
-			name_label.add_theme_color_override("font_color", Kit.BLACK)
-			date.add_theme_color_override("font_color", Kit.BLACK)
-		row.add_child(name_label)
-		row.add_child(date)
-		b.add_child(row)
+		# Under a tab only "Kept" says more than the tab does.
+		var from := _tab == "all" or str(s["source"]) == "kept"
+		var b := WorldSave.save_row(s, i == _selected, from) if one_list else _copy_row(s, i == _selected)
 		var index := i
 		b.pressed.connect(func() -> void:
 			_selected = index
@@ -806,10 +1008,36 @@ func _fill_worlds() -> void:
 				_load_selected())
 		list.add_child(b)
 	if _saves.is_empty():
-		var none := MenuKit.paragraph("No saves yet. Start a new game.", 400)
+		var said := str(NO_SAVES[_tab])
+		if _tab == "zenith" and one_list and Saves.worlds().any(func(e: Dictionary) -> bool: return e["source"] == "factorio" and not e.get("folder", false)):
+			said = NEW_ARE_FACTORIOS
+		var none := MenuKit.paragraph(said, 400)
 		none.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 		list.add_child(none)
 	_fill_details()
+
+
+## A save's row with --save-mode=copy, as before: its name and date.
+func _copy_row(s: Dictionary, selected: bool) -> Button:
+	var b := Button.new()
+	b.theme_type_variation = "FListItemSelected" if selected else "FListItem"
+	b.focus_mode = Control.FOCUS_NONE
+	b.custom_minimum_size.y = Kit.px(28)
+	b.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	b.clip_text = true
+	var row := HBoxContainer.new()
+	row.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	row.offset_left = Kit.px(8)
+	row.offset_right = -Kit.px(8)
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var date := Kit.label(Saves.when(int(s["modified"])))
+	date.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	if selected:
+		date.add_theme_color_override("font_color", Kit.BLACK)
+	row.add_child(WorldSave.name_cell(s, selected, b))
+	row.add_child(date)
+	b.add_child(row)
+	return b
 
 
 ## The load screen's heading over a root's saves.
@@ -833,8 +1061,8 @@ func _fill_details() -> void:
 	var delete: Button = _worlds_root.find_child("Delete", true, false)
 	load.disabled = _selected < 0
 	var is_current_save := _worlds_in_game and session == "launched" and _selected >= 0 \
-		and str(_saves[_selected].get("path", "")).replace("\\", "/").simplify_path() == launcher.save_path.replace("\\", "/").simplify_path()
-	delete.disabled = _selected < 0 or _saves[_selected]["source"] != "server" or is_current_save
+		and str(_saves[_selected].get("path", "")).replace("\\", "/").simplify_path() == launcher.world_path().replace("\\", "/").simplify_path()
+	delete.disabled = _selected < 0 or not _may_delete(_saves[_selected]) or is_current_save
 	if _selected < 0 or _saves[_selected].get("folder", false):
 		return
 	var s: Dictionary = _saves[_selected]
@@ -857,15 +1085,22 @@ func _fill_details() -> void:
 	dbox.add_child(frame)
 	var title := Kit.label(str(s["name"]), "FCaption")
 	title.clip_text = true
+	title.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	title.tooltip_text = str(s["name"])
+	title.mouse_filter = Control.MOUSE_FILTER_PASS
 	title.custom_minimum_size.x = Kit.px(344)
 	dbox.add_child(title)
 	dbox.add_child(Kit.label("Last played: %s" % Saves.when(int(s["modified"]))))
 	dbox.add_child(Kit.label("Size: %.1f MB" % (int(s["size"]) / 1048576.0)))
 	var where := "The 3D server's saves"
+	if SaveFiles.inside(str(s["path"]), Saves.zenith_dir()):
+		where = "In the folder Zenith among Factorio's saves. It is played itself, not a copy, so your progress is there in Factorio too."
 	if s["source"] == "zenith":
 		where = "Saved by a downloaded Zenith (your user folder). Load makes a copy in the server's saves; the original isn't touched."
 	elif s["source"] == "factorio":
 		where = "Your Factorio saves. Load makes a copy in the server's saves; the original isn't touched."
+	if SaveFiles.in_place():
+		where = WorldSave.source_note(s)
 	var note := MenuKit.paragraph(where, 344)
 	note.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	dbox.add_child(note)
@@ -881,8 +1116,11 @@ func _fill_details() -> void:
 	dbox.add_child(sync)
 	var chosen := ModChoices.added(ModChoices.states())
 	var mods_text := "Loads with the save's own mods."
+	var own_mods := WorldMods.note(str(s["path"]), _sync_with_save)
 	if _sync_with_save:
-		mods_text = "Loads with exactly the save's mods, at its versions."
+		mods_text = "Loads with exactly the save's mods, at its versions. " + own_mods
+	elif own_mods != "":
+		mods_text = own_mods
 	elif not chosen.is_empty():
 		var names := ", ".join(chosen.slice(0, 6)) + (" and %d more" % (chosen.size() - 6) if chosen.size() > 6 else "")
 		mods_text = "Loads with the save's own mods and those turned on in the Mods window: %s." % names
@@ -892,7 +1130,62 @@ func _fill_details() -> void:
 	dbox.add_child(mods_note)
 
 
+## Zenith's own saves; in Factorio's folder only a world that was made in Zenith.
+func _may_delete(s: Dictionary) -> bool:
+	if s.get("folder", false):
+		return false
+	if not SaveFiles.in_place():
+		return s["source"] == "server"
+	return s["source"] != "factorio" or bool(SaveFiles.remembered(str(s["path"]), SaveFiles.world_mark(str(s["path"]))).get("made", false))
+
+
+## The save --menu-launch= means: a path, also one from before Zenith's worlds were moved, or a name alone, Zenith's own first.
+func _named_world(said: String) -> String:
+	if said.contains("/") or said.contains("\\"):
+		return combine.now_at(said)
+	var file := said.trim_suffix(".zip") + ".zip"
+	var path := Paths.saves_dir().path_join(file)
+	if FileAccess.file_exists(path):
+		return path
+	path = combine.now_at(path)
+	for dir: String in [Saves.zenith_dir(), Paths.factorio_saves_dir() if SaveFiles.in_place() else ""]:
+		if not FileAccess.file_exists(path) and dir != "":
+			path = dir.path_join(file)
+	return path
+
+
+## Zenith's worlds lie elsewhere now (combine_window.gd): the page that names them is made again.
+func saves_moved() -> void:
+	if state == State.MENU and _worlds_root == null and _page != null and _page.name == "MainMenu":
+		_show_main_menu()
+
+
+## What a last session left in Zenith's copy and never got into its save goes on the load screen.
+func _put_aside() -> void:
+	if SaveFiles.in_place() and not launcher.folder_in_use():
+		var why := SaveFiles.put_aside(launcher._data_dir())
+		if why != "":
+			print("menu: ", why)
+		SaveFiles.mend_last()
+
+
+## A save's name as the load screen has it: a kept one's file has its time in its name too.
+func _world_called(path: String) -> String:
+	if path.get_base_dir().get_file() == SaveFiles.KEPT:
+		for e: Dictionary in Saves.worlds():
+			if e["path"] == path:
+				return str(e["name"])
+	return path.get_file().get_basename()
+
+
+## Continue: the world played last. What was kept of it, when it never got into its save (_put_aside).
 func _latest_server_save() -> String:
+	if SaveFiles.in_place():
+		_put_aside()
+		var last := SaveFiles.last_played()
+		if last != "":
+			var on := SaveFiles.progress_of(last, launcher._data_dir())
+			return last if on.is_empty() else str(on["path"])
 	var newest := ""
 	var newest_time := 0
 	for s in Saves.list():
@@ -902,26 +1195,36 @@ func _latest_server_save() -> String:
 	return newest
 
 
+## Plays the world `path` on: with what was played of it and never got into its save, when there is that (world_save.gd progress).
+func _go_on(path: String) -> void:
+	if SaveFiles.in_place():
+		_put_aside()
+		path = await world_save.progress(path, launcher._data_dir())
+		if path == "":
+			return
+	_launch(path)
+
+
 func _load_selected() -> void:
 	if _copy_task >= 0 or _selected < 0 or _selected >= _saves.size() or _saves[_selected].get("folder", false):
 		return
 	var s: Dictionary = _saves[_selected]
 	var path := str(s["path"])
-	if s["source"] != "server":
+	if s["source"] != "server" and not SaveFiles.in_place():  # (in place: launcher.start makes the copy that is played)
 		Paths.saves_dir()
 		StallWatchdog.mark("menu: launch copy save")
 		_show_progress("Loading " + path.get_file().get_basename(), "Copying save…", 0.02, false)
 		var out := [""]
 		var src := path
 		var copy_work := func() -> void:
-			out[0] = Saves.copy_to_server(src)
-		_copy_task = WorkerThreadPool.add_task(copy_work, false, "copy save to server")
+			out[0] = SaveFiles.copy_to_zenith(src)
+		_copy_task = Workers.add(copy_work, false, "copy save to server")
 		while not WorkerThreadPool.is_task_completed(_copy_task):
 			if _copy_cancelled or not is_inside_tree():
 				WorkerThreadPool.wait_for_task_completion(_copy_task)
 				_copy_task = -1
 				return
-			await get_tree().create_timer(0.05).timeout
+			await get_tree().create_timer(0.05, true, false, true).timeout
 		WorkerThreadPool.wait_for_task_completion(_copy_task)
 		_copy_task = -1
 		if _copy_cancelled or not is_inside_tree():
@@ -930,6 +1233,10 @@ func _load_selected() -> void:
 		if path == "":
 			_hide_progress()
 			_show_message("Error", "Couldn't copy %s into %s." % [s["path"], Paths.saves_dir()])
+			return
+	if SaveFiles.in_place():
+		path = await world_save.progress(path, launcher._data_dir(), true)
+		if path == "" or not is_inside_tree():
 			return
 	if _worlds_in_game:
 		_hide_progress()
@@ -941,7 +1248,7 @@ func _load_selected() -> void:
 				session_address, target_path.get_file().get_basename()], "Load", do_switch)
 		else:
 			var do_switch := func(save: bool) -> void: _switch_to_save(target_path, save, exact)
-			_ask_save("Load game", do_switch, "Save and load")
+			_ask_save("Load game", do_switch, "Save and load", target_path)
 		return
 	if _worlds_mode == "host":
 		_hide_progress()
@@ -951,12 +1258,17 @@ func _load_selected() -> void:
 
 
 func _confirm_delete() -> void:
-	if _selected < 0 or _saves[_selected]["source"] != "server":
+	if _selected < 0 or not _may_delete(_saves[_selected]):
 		return
 	var s: Dictionary = _saves[_selected]
 	_show_confirm("Delete save", "Delete \"%s\"? It goes to the recycle bin." % s["name"], "Delete", func() -> void:
-		if not Saves.delete(str(s["path"])):
+		var mark: String = await world_save._job(func() -> String: return SaveFiles.world_mark(str(s["path"])))
+		if not bool(SaveFiles._trash.call(str(s["path"]))):
 			_show_message("Error", "Couldn't delete %s." % s["path"])
+		else:
+			if s["source"] == "kept":
+				SaveFiles.forget_kept(str(s["path"]))  # (what is remembered beside it)
+			Workers.add(func() -> void: WorldFacts.save_deleted(mark), false, "world facts")
 		_list_worlds()
 		_fill_worlds(), true)
 
@@ -973,11 +1285,13 @@ func _show_new_game(host: Dictionary, tab := "") -> void:
 		if save_name == "":
 			_show_message("Error", "Give the new game a name.")
 			return
-		if FileAccess.file_exists(Paths.saves_dir().path_join(save_name + ".zip")):
-			_show_message("Error", "There is already a save called \"%s\"." % save_name)
+		var into := SaveFiles.new_world_path(save_name) if SaveFiles.in_place() else ""
+		var no := _name_problem(save_name, into)
+		if no != "":
+			_show_message("Error", no)
 			return
 		_clear_overlays()
-		_create_and_launch(save_name, map_settings, seed_text, exchange, host))
+		_create_and_launch(save_name, map_settings, seed_text, exchange, host, into))
 	_push_overlay(o)
 	if tab != "":
 		window.open_tab.call_deferred(tab.capitalize())
@@ -985,8 +1299,21 @@ func _show_new_game(host: Dictionary, tab := "") -> void:
 		window.make_preview.call_deferred()
 
 
+## Why no new world can be made under this name, or "". A name counts as taken when any of the folders has it: one list shows them all.
+func _name_problem(save_name: String, into: String) -> String:
+	var no := SaveFiles.name_problem(save_name)
+	if no != "":
+		return no
+	if SaveFiles.taken(Paths.saves_dir().path_join(save_name + ".zip")) or (into != "" and (SaveFiles.taken(into) or SaveFiles.name_there(save_name))):
+		return "There is already a save called \"%s\"." % save_name
+	return ""
+
+
 ## Multiplayer → Host: the server's name, password, port and player limit, like Factorio's
 ## "Host game" panel. `host.save` set: host that save; otherwise the map generator follows.
+const NO_PASSWORD := "Without a password anybody who can reach this port can join, under any name: Factorio accounts aren't checked for a game hosted here. Set one before you forward the port on your router."
+
+
 func _show_host(host: Dictionary) -> void:
 	var o := MenuKit.overlay(0.35)
 	o.name = "Host"
@@ -1033,6 +1360,11 @@ func _show_host(host: Dictionary) -> void:
 	var note := MenuKit.paragraph("Players join with normal Factorio (Multiplayer → Connect to address, this computer's address and the port). The 3D client plays as the bridge's character. Allow the port through the firewall for other computers.", 460)
 	note.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	box.add_child(note)
+	var open_door := MenuKit.paragraph(NO_PASSWORD, 460)
+	open_door.name = "HostNoPassword"
+	open_door.add_theme_color_override("font_color", Color(1.0, 0.78, 0.35))
+	box.add_child(open_door)
+	password.text_changed.connect(func(t: String) -> void: open_door.visible = t == "")
 	var row: Array = MenuKit.dialog_buttons("Back", "Host" if host.has("save") else "Next")
 	box.add_child(row[0])
 	_on(row[1], _pop_overlay, "gui-back")
@@ -1094,9 +1426,9 @@ func open_model_packs(pack: String, fam: String) -> void:
 	_push_overlay(o)
 
 
-## The main menu's Menu backdrop: what the menu shows behind it; the saved backdrops (backdrop_list.gd),
-## newest first under Default (Zenith's own), each with its name (edited in place), Use and Delete, the
-## one in use marked; Open folder; and how to record another.
+## The main menu's and the Esc menu's Menu backdrop, in every build: what the menu shows behind it; Zenith's own and, newest
+## first, the saved backdrops (backdrop_list.gd), each with its name (edited in place), Use and Delete, the
+## one in use marked; Open folder; the camera's turn, the sounds; and how to record another.
 func _show_backdrop_window() -> void:
 	var o := MenuKit.overlay(0.35)
 	o.name = "MenuBackdrop"
@@ -1106,19 +1438,14 @@ func _show_backdrop_window() -> void:
 	var entries := BackdropList.entries()
 	var using := BackdropList.in_use()
 	var chosen := MenuBackground.chosen_path()
-	var shown := "Zenith's own factory (the default)."
 	# (A missing or broken file: Default is what shows, so Default is marked.)
 	var readable := false
+	var called := ""
 	if chosen != "":
-		var snap := BackdropRecorder.read(chosen)
-		readable = not snap.is_empty()
-		var called := _backdrop_name(entries, using, snap)
-		shown = ("\"%s\"." % called) if not snap.is_empty() else "Zenith's own factory: \"%s\" can't be read." % called
-	if MenuBackground.force_default:
-		shown += " (--menu-backdrop=default: the default this time.)"
-	var text := "Shown now: " + shown
-	text += "\n\nIn a game: Esc > Use this view as the menu backdrop adds the view to this list. The camera stays where you left it, and what moves there moves behind the menu too."
-	var label := MenuKit.paragraph(text, 560)
+		var snap := BackdropRecorder.head(chosen)
+		readable = bool(snap["ok"])
+		called = _backdrop_name(entries, using, snap)
+	var label := MenuKit.paragraph(_shown_text(called, readable), 560)
 	label.name = "Shown"
 	box.add_child(label)
 	var head := HBoxContainer.new()
@@ -1140,15 +1467,31 @@ func _show_backdrop_window() -> void:
 	list.add_theme_constant_override("separation", Kit.px(4))
 	list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	deep[1].add_child(list)
-	_backdrop_row(list, BackdropList.DEFAULT, "Default: Zenith's own factory", not readable)
+	for id: String in BackdropList.BUILT_IN:
+		_backdrop_row(list, id, BackdropList.BUILT_IN[id][1], not readable and id == MenuBackground.built_in())
 	for e: Dictionary in entries:
-		_backdrop_row(list, str(e["id"]), str(e["name"]), readable and str(e["id"]) == using)
+		var on := readable and str(e["id"]) == using
+		var renamed := func(to: String) -> void:
+			if on:
+				label.text = _shown_text(to, true)
+		_backdrop_row(list, str(e["id"]), str(e["name"]), on, renamed)
+	var turn := MenuKit.checkbox("Turn the camera slowly round the view", bool(Settings.get_value("interface", "backdrop_turn")))
+	turn.name = "Turn"
+	turn.tooltip_text = "The camera goes round the spot it looks at, once in two minutes, whichever backdrop is in use. Off: it stays where it was and sways a little."
+	turn.toggled.connect(func(on: bool) -> void: Settings.set_value("interface", "backdrop_turn", on))
+	box.add_child(turn)
+	var sounds := MenuKit.checkbox("Play the backdrop's sounds", bool(Settings.get_value("interface", "backdrop_sounds")))
+	sounds.name = "Sounds"
+	sounds.tooltip_text = "The machines, weapons and everything else the backdrop shows are heard, more quietly than in a game. Settings > Sound's volumes count here too."
+	sounds.toggled.connect(func(on: bool) -> void: Settings.set_value("interface", "backdrop_sounds", on))
+	box.add_child(sounds)
 	var from_world := MenuKit.menu_button("Choose from a world…")
 	from_world.name = "ChooseFromAWorld"
-	from_world.tooltip_text = "Load a save, go to the spot you want, then Esc > Use this view as the menu backdrop (your own Factorio saves are copied first, never changed)"
+	from_world.tooltip_text = "Load a save, go to the spot you want, then Esc > Use this view as the menu backdrop.\nSettings > Factorio > Factorio's saves decides what saving does. Play them as they are: saving writes into your save; Zenith asks before it first does, with a backup. Always play a copy: a save of Factorio's own is never written to."
 	_on(from_world, func() -> void:
 		_clear_overlays()
 		_show_worlds("load"))
+	from_world.visible = state == State.MENU  # (in a game the Esc menu's own button takes the view)
 	box.add_child(from_world)
 	var row: Array = MenuKit.dialog_buttons("Back", "")
 	box.add_child(row[0])
@@ -1156,15 +1499,27 @@ func _show_backdrop_window() -> void:
 	_push_overlay(o)
 
 
+## What the window says: the backdrop shown (`called`, "" for the default; not `readable`: the default instead of it)
+## and how to add one.
+static func _shown_text(called: String, readable: bool) -> String:
+	var shown := "Zenith's own space platform (the default)." if MenuBackground.built_in() == BackdropList.DEFAULT \
+		else "Zenith's platform over Aquilo (the default before 0.3.4)."
+	if called != "":
+		shown = ("\"%s\"." % called) if readable else "Zenith's own space platform: \"%s\" can't be read." % called
+	if MenuBackground.forced != "":
+		shown += " (This time only: %s.)" % ("--menu-backdrop=default" if MenuBackground.forced == BackdropList.DEFAULT else "--menu-backdrop=aquilo")
+	return "Shown now: " + shown + "\n\nIn a game: Esc > Use this view as the menu backdrop adds the view to this list. The camera stays where you left it, and what moves there moves behind the menu too."
+
+
 ## One backdrop in the window's list: its name (a text box for a saved one: Enter or leaving it renames
 ## it), Use (greyed "In use" for the one shown) and Delete (asks first).
-func _backdrop_row(list: Container, id: String, called: String, in_use: bool) -> void:
+func _backdrop_row(list: Container, id: String, called: String, in_use: bool, on_renamed := Callable()) -> void:
 	var row := HBoxContainer.new()
 	row.name = "Default" if id == BackdropList.DEFAULT else id
 	row.add_theme_constant_override("separation", Kit.px(8))
 	row.set_meta("in_use", in_use)
 	list.add_child(row)
-	if id == BackdropList.DEFAULT:
+	if BackdropList.BUILT_IN.has(id):
 		var label := Kit.label(called)
 		label.name = "Name"
 		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -1177,8 +1532,9 @@ func _backdrop_row(list: Container, id: String, called: String, in_use: bool) ->
 		edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		edit.tooltip_text = "Its name: click to change it"
 		var renamed := func() -> void:
-			if is_instance_valid(edit) and edit.text.strip_edges() != called:
-				BackdropList.rename(id, edit.text)
+			if is_instance_valid(edit) and edit.text.strip_edges() != BackdropList.name_of(id):
+				if BackdropList.rename(id, edit.text) and on_renamed.is_valid():
+					on_renamed.call(BackdropList.name_of(id))
 		var submitted := func(_t: String) -> void:
 			renamed.call()
 			edit.release_focus()
@@ -1191,7 +1547,7 @@ func _backdrop_row(list: Container, id: String, called: String, in_use: bool) ->
 	use.tooltip_text = "Shown behind the main menu now" if in_use else "Show this behind the main menu"
 	_on(use, _choose_backdrop.bind(id))
 	row.add_child(use)
-	if id != BackdropList.DEFAULT:
+	if not BackdropList.BUILT_IN.has(id):
 		var delete := MenuKit.button("Delete", "FRedButton")
 		delete.name = "Delete"
 		delete.tooltip_text = "Delete this backdrop's file"
@@ -1207,7 +1563,7 @@ func _backdrop_row(list: Container, id: String, called: String, in_use: bool) ->
 				_show_backdrop_window(), true))
 		row.add_child(delete)
 	else:
-		# (Default can't be deleted: a gap the width of Delete keeps the Use buttons in one column.)
+		# (Zenith's own can't be deleted: a gap the width of Delete keeps the Use buttons in one column.)
 		var gap := Control.new()
 		gap.custom_minimum_size = Kit.pxv(108, 28)
 		row.add_child(gap)
@@ -1225,7 +1581,7 @@ static func _backdrop_name(entries: Array, id: String, snap: Dictionary) -> Stri
 	for e: Dictionary in entries:
 		if str(e["id"]) == id:
 			return str(e["name"])
-	return BackdropList.default_name(str(snap.get("save", "")), int(snap.get("taken", 0)))
+	return BackdropList.default_name(str(snap["save"]), int(snap["taken"]))
 
 
 ## The Esc menu's "Use this view as the menu backdrop": records the spot the camera shows
@@ -1235,7 +1591,7 @@ func _record_backdrop() -> void:
 	var rig = main.get("rig") if main != null else null
 	if rec == null or rig == null or _recording_backdrop or rec.recording():
 		return  # (one at a time: a second press while one records does nothing)
-	var save := launcher.save_path.get_file().get_basename() if session == "launched" and launcher.save_path != "" else session_address
+	var save := launcher.save_path.get_file().get_basename() if session == "launched" and launcher.save_path != "" else BackdropList.game_name(session_address)
 	var avatar = main.get("avatar")
 	var now := int(Time.get_unix_time_from_system())
 	# A new file each time (--menu-backdrop-save=overwrite: the one in use replaced, as before 0.2.2).
@@ -1247,6 +1603,11 @@ func _record_backdrop() -> void:
 	if main.get("_space") == true:  # (null on a main without it: not in space)
 		info["space"] = true
 		info["planet"] = str(main.get("_sky_planet")).strip_edges()
+		info["platform"] = int(main.get("_space_platform")) if main.get("_space_platform") != null else 0
+		if main.get("space_sky") != null:
+			info["spin"] = main.get("space_sky").spin.told()
+	elif main.get("_planet_sky") != null:  # on the ground: the planet whose light the menu puts on it
+		info["planet"] = str(main.get("_planet_sky").planet)
 	if not rec.done.is_connected(_on_backdrop_done):
 		rec.done.connect(_on_backdrop_done)
 		rec.failed.connect(_on_backdrop_failed)
@@ -1257,6 +1618,10 @@ func _record_backdrop() -> void:
 		return
 	DirAccess.make_dir_recursive_absolute(BackdropList.dir)
 	rec.path = BackdropList.path_of(id)
+	rec.belts = main.get("belt_items")
+	rec.standing = func() -> Dictionary:
+		var rocks: Node = main.get("passing_asteroids") if main.get("_space") == true else null
+		return {"passing": rocks.told()} if rocks != null else {}
 	if not rec.record(rig.focus_point(), BackdropRecorder.camera_dict(rig.camera), info):
 		_show_message("Menu backdrop", "The view can't be recorded yet: the game is still loading.")
 		return
@@ -1324,6 +1689,11 @@ func _on_backdrop_done(_path: String) -> void:
 const JOIN_STREAM_SECONDS := 20.0
 
 
+## A game on our own server that isn't open to others (whether someone has joined all the same, the bridge says).
+func plays_alone() -> bool:
+	return state == State.PLAYING and session == "launched" and launcher.hosting.is_empty()
+
+
 ## The join still loading: the loading screen up, or the chunks round the view not all drawn yet
 ## (the first stream after it, world.gd square_drawn). A recording waits till it is over.
 func _join_loading() -> bool:
@@ -1338,9 +1708,11 @@ func _join_loading() -> bool:
 ## The Esc menu's backdrop button: greyed (with why) while it can't record, else its normal tooltip.
 func _set_backdrop_button(button: Button) -> void:
 	button.tooltip_text = BACKDROP_RECORD_TIP
-	button.disabled = main.get("backdrop_recorder") == null or main.get("rig") == null or _recording_backdrop \
-		or main.backdrop_recorder.recording()
-	if _recording_backdrop:
+	var ready := main.get("backdrop_recorder") != null and main.get("rig") != null
+	button.disabled = not ready or _recording_backdrop or main.backdrop_recorder.recording()
+	if not ready:
+		button.tooltip_text = "The game's camera isn't ready yet: a moment"
+	elif button.disabled:
 		button.tooltip_text = "Recording the view: a moment"
 	elif _join_loading():
 		button.disabled = true
@@ -1416,12 +1788,13 @@ func _show_connect() -> void:
 	var parts := MenuKit.window("Connect to address")
 	MenuKit.overlay_center(o).add_child(parts[0])
 	var box: VBoxContainer = parts[1]
-	box.add_child(MenuKit.paragraph("The address of a running bridge. On this PC: Factorio started with --enable-lua-udp <port> and the factorio-3d-bridge mod (server/run-server.ps1 uses 34200), or the mock server (python tools/mock_server.py). On another PC: that PC's address and the port of the relay running beside its server (python3 server/relay.py, TCP 34200), like 192.168.1.20:34200.", 460))
+	box.add_child(MenuKit.paragraph("The address of a Factorio server that runs Zenith's relay, like 192.168.1.20:34200. A friend's game that Zenith hosts is joined from Factorio itself.", 460))
+	box.add_child(MenuKit.paragraph(NetAddress.WORKS, 460))
 	var last := str(Settings.get_value("factorio", "last_address"))
 	var edit := MenuKit.textbox(last if last != "" else "127.0.0.1:34200")
 	edit.custom_minimum_size.x = Kit.px(460)
 	box.add_child(edit)
-	box.add_child(MenuKit.paragraph("RCON password and optional port (optional: lets Zenith run server console commands and pause; for a local server it auto-reads server/data/rcon-password.txt on port 34198, or for another PC's relay it uses the relay's port):", 460))
+	box.add_child(MenuKit.paragraph("The server's RCON password and port, if you want: without them you can play, but not pause, save from the menu or use the server's console. They work on this computer, and in a home network or VPN when the relay was started with --rcon-port.", 460))
 	var rcon_row := HBoxContainer.new()
 	rcon_row.add_theme_constant_override("separation", Kit.px(6))
 	var password := MenuKit.textbox("", "none")
@@ -1441,7 +1814,7 @@ func _show_connect() -> void:
 		var text := edit.text.strip_edges()
 		var address := parse_address(text)
 		if address.is_empty():
-			_show_message("Error", "\"%s\" isn't an address. Write it as host:port, like 127.0.0.1:34200 or 192.168.1.20:34200." % text)
+			_show_message("Error", NetAddress.NOT_AN_ADDRESS)
 			return
 		var rp_text := rcon_port.text.strip_edges()
 		var rp := int(rp_text) if rp_text.is_valid_int() and int(rp_text) > 0 else 0
@@ -1460,48 +1833,19 @@ func _show_connect() -> void:
 ## "host:port", "host" (port 34200), "port" (this PC), "[v6 address]:port" -> [host, port]; [] when it
 ## isn't one. "localhost" is 127.0.0.1.
 static func parse_address(text: String) -> Array:
-	var nat := _native()
-	if nat != null:
-		return nat.call("front_end_parse_address", text)
-	text = text.strip_edges()
-	var host := "127.0.0.1"
-	var port_text := ""
-	if text.begins_with("["):
-		host = text.get_slice("]", 0).trim_prefix("[")
-		port_text = text.get_slice("]", 1).trim_prefix(":")
-		if port_text == "":
-			port_text = "34200"
-	elif text.count(":") == 1:
-		host = text.get_slice(":", 0)
-		port_text = text.get_slice(":", 1)
-	elif text.count(":") > 1:
-		host = text  # an IPv6 address alone
-		port_text = "34200"
-	elif text.is_valid_int():
-		port_text = text
-	else:
-		host = text
-		port_text = "34200"
-	if not port_text.is_valid_int() or host.contains(" "):
-		return []
-	var port := int(port_text)
-	if port <= 0 or port > 65535:
-		return []
-	if host == "" or host.to_lower() == "localhost":
-		host = "127.0.0.1"
-	return [host, port]
+	return NetAddress.parse(text)
 
 
 func _show_hybrid() -> void:
 	var o := MenuKit.overlay(0.35)
-	var parts := MenuKit.window("Single-player (hybrid)")
+	var parts := MenuKit.window("Play the world open in Factorio (hybrid)")
 	MenuKit.overlay_center(o).add_child(parts[0])
 	var box: VBoxContainer = parts[1]
 	var steps := [
-		"The 3D client can drive your own character in a normal single-player Factorio game:",
+		"Zenith draws the world that is open in Factorio on this computer, and you play your own character there. Nothing leaves this computer.",
 		"1.  Link or copy the mod folder into Factorio's mods (%APPDATA%\\Factorio\\mods):\n      " + Paths.mod_dir().replace("/", "\\"),
 		"2.  Add --enable-lua-udp 34200 to Factorio's launch options (Steam: Properties → Launch Options).",
-		"3.  Start Factorio, load a save, then press Connect below (127.0.0.1:34200).",
+		"3.  Start Factorio, load a save, then press Connect below.",
 		"Inventory, crafting and machine windows work in the Factorio window as usual. Type /f3d-selftest in Factorio's console (~) to check the bridge.",
 	]
 	for s in steps:
@@ -1648,6 +1992,7 @@ func _show_settings_page(tab: String, list: Control, close_all: Callable, scroll
 	o.name = "SettingsPage"
 	var window := SettingsWindow.new()
 	window.in_game = state == State.PLAYING
+	window.run_game = menu_pause.run_under_menu
 	window.start_tab = tab
 	window.scroll_to_control = scroll_to
 	window.highlight_label = highlight_label
@@ -1663,6 +2008,10 @@ func _show_settings_page(tab: String, list: Control, close_all: Callable, scroll
 			window.rcon = local_rcon
 		elif remote_rcon != null and remote_rcon.is_open():
 			window.rcon = remote_rcon
+		window.rcon_shared = window.rcon != null and window.rcon == remote_rcon
+		if main != null and main.get("hud") != null and main.hud.get("ui") != null:
+			window.ask_bridge = main.hud.ui.chat.console.ask_mod
+			window.tell = main.hud.show_message
 	MenuKit.overlay_center(o).add_child(window)
 	list.visible = false
 	window.closed.connect(func() -> void:
@@ -1675,6 +2024,43 @@ func _show_settings_page(tab: String, list: Control, close_all: Callable, scroll
 	_root.add_child(o)
 
 
+## What couldn't be written or read (safe_file.gd): a window in the menu, a line in a game.
+func _tell_files() -> void:
+	if _quitting or (state != State.MENU and state != State.PLAYING):
+		return
+	for text in SafeFile.untold():
+		if state == State.PLAYING and main != null and main.hud != null:
+			main.hud.show_message(text)
+		else:
+			_show_message("Zenith's files", text)
+	if _unsaved != "":
+		_tell_unsaved()
+
+
+## What was lost as Zenith or a game ended the last time (save_files.gd note_unsaved), read as the main menu comes up. Told once: a
+## window until it is closed, or a line in the game when one is started right away.
+var _unsaved := ""
+var _unsaved_window: Control = null
+var _unsaved_shown := false
+
+
+func _tell_unsaved() -> void:
+	if state == State.PLAYING:
+		if main == null or main.hud == null:
+			return
+		main.hud.show_message(_unsaved)
+	elif not _unsaved_shown:
+		_show_message("Your last game", _unsaved)
+		_unsaved_window = _overlays.back()
+		_unsaved_shown = true
+		return
+	elif is_instance_valid(_unsaved_window) and not _unsaved_window.is_queued_for_deletion():
+		return
+	_unsaved = ""
+	_unsaved_shown = false
+	SaveFiles.unsaved_told()
+
+
 func _show_message(title: String, text: String) -> void:
 	var parts: Array = MenuKit.message(title, text)
 	_on(parts[1], _pop_overlay)
@@ -1685,12 +2071,27 @@ func _show_message(title: String, text: String) -> void:
 const BUG_TIP := "Opens GitHub's bug report page and a zip of Zenith's recent logs to add to it"
 
 
+const BUG_TEXT := "Zenith packs these into one zip:\n" \
+	+ "- its own logs, of this run and the two before\n" \
+	+ "- the logs of the server it runs on this PC\n" \
+	+ "- your own Factorio's last log\n" \
+	+ "- a list of versions, your system, processor and graphics card\n\n" \
+	+ "Taken out first: the local server's console password and other passwords, your user name and folder names with it, this PC's name, and the internet addresses of players and servers. Players' names in the game stay readable. Look into the zip before you attach it: everyone can read what is in a report.\n\n" \
+	+ "Then GitHub's bug report page opens in your browser, and the folder with the zip. Drag the zip into the report. A GitHub account is needed to post it. GitHub gets Zenith's version and the zip's name as soon as its page opens; the zip goes there only when you drag it in."
+
+
 ## Report a bug: what it will open first, then the logs' zip, GitHub's page and the zip's folder
 ## (bug_report.gd).
 func _report_bug() -> void:
-	_show_confirm("Report a bug",
-		"Zenith packs its recent logs (and the server's) into one zip, then opens GitHub's bug report page in your browser and the folder with the zip. Drag the zip into the report. A GitHub account is needed to post it. The logs may show your user name in file paths.",
-		"Open", func() -> void: BugReport.open())
+	_show_confirm("Report a bug", BUG_TEXT, "Open", _send_report)
+
+
+func _send_report() -> void:
+	var left_out: Array = []
+	var path: String = await BugReport.open(get_tree(), left_out)
+	var text := BugReport.problem_text(path, left_out)
+	if text != "" and is_inside_tree() and not _quitting:
+		_show_message("Report a bug", text)
 
 
 ## "A new version is available" (update_check.gd). The "Check for updates" button (bottom left of the main
@@ -1946,7 +2347,8 @@ func _show_perf_results(outcome: Dictionary) -> void:
 
 ## A window with a progress bar, like Factorio's "Connecting to server"; over the menu (or a dark
 ## screen while the game world loads behind it). Cancel stops the launch.
-func _show_progress(title: String, text: String, fraction: float, opaque: bool, on_cancel := Callable()) -> void:
+## `can_cancel` false: without the Cancel button, for what can't be stopped (a save being written, the end of a game).
+func _show_progress(title: String, text: String, fraction: float, opaque: bool, on_cancel := Callable(), can_cancel := true) -> void:
 	_hide_progress()
 	var o := MenuKit.overlay(0.35)
 	if opaque:
@@ -1972,11 +2374,13 @@ func _show_progress(title: String, text: String, fraction: float, opaque: bool, 
 	bar.value = fraction
 	bar.custom_minimum_size = Kit.pxv(420, 12)
 	col.add_child(bar)
-	var row: Array = MenuKit.dialog_buttons("Cancel", "")
-	box.add_child(row[0])
-	_on(row[1], on_cancel if on_cancel.is_valid() else _cancel_launch, "gui-back")
 	_root.add_child(o)
-	_progress = {"root": o, "label": label, "bar": bar, "cancel": row[1]}
+	_progress = {"root": o, "label": label, "bar": bar}
+	if can_cancel:
+		var row: Array = MenuKit.dialog_buttons("Cancel", "")
+		box.add_child(row[0])
+		_on(row[1], on_cancel if on_cancel.is_valid() else _cancel_launch, "gui-back")
+		_progress["cancel"] = row[1]
 	if _page != null:
 		_page.visible = false
 
@@ -2032,8 +2436,8 @@ func begin_look_swap(target_look: String, settings_page: Control = null, setting
 	var prev_look := str(Settings.get_value("graphics", "look"))
 	if target_look == prev_look:
 		return
-	var prev_order: Array = ModelPacks.saved_order().duplicate()
-	var prev_off: Array = ModelPacks.saved_off().duplicate()
+	var prev_order: Array = ModelLibrary.wanted_packs("order")
+	var prev_off: Array = ModelLibrary.wanted_packs("off")
 	var prev_look_pack_ids: Array[String] = []
 	for pid in ModelPacks.look_pack_ids:
 		prev_look_pack_ids.append(pid)
@@ -2042,6 +2446,7 @@ func begin_look_swap(target_look: String, settings_page: Control = null, setting
 	_look_swap = {
 		"token": token,
 		"prev_look": prev_look,
+		"prev_before": str(Settings.get_value("graphics", "look_before")),
 		"target_look": target_look,
 		"prev_order": prev_order,
 		"prev_off": prev_off,
@@ -2070,6 +2475,7 @@ func begin_look_swap(target_look: String, settings_page: Control = null, setting
 		return
 	if main != null:
 		main.defer_look_pack_sync = true
+	Settings.remember_look(prev_look, target_look)
 	Settings.set_value("graphics", "look", target_look)
 	if main != null:
 		main.defer_look_pack_sync = false
@@ -2151,6 +2557,7 @@ func _cancel_look_swap() -> void:
 	_look_swap["cancelling"] = true
 	_look_swap_token += 1
 	var prev_look := str(_look_swap.get("prev_look", "factorio"))
+	var prev_before := str(_look_swap.get("prev_before", "factorio"))
 	var prev_order_v: Variant = _look_swap.get("prev_order", [])
 	var prev_order: Array = prev_order_v if prev_order_v is Array else []
 	var prev_off_v: Variant = _look_swap.get("prev_off", [])
@@ -2177,6 +2584,7 @@ func _cancel_look_swap() -> void:
 
 	if main != null:
 		main.defer_look_pack_sync = true
+	Settings.set_value("graphics", "look_before", prev_before)
 	Settings.set_value("graphics", "look", prev_look)
 	if main != null:
 		main.defer_look_pack_sync = false
@@ -2204,22 +2612,35 @@ func _cancel_look_swap() -> void:
 
 # --- launching and connecting ----------------------------------------------------------------
 
-## `map_settings`: map_gen.gd settings, or a preset's name. `host` set: hosted on the network.
-func _create_and_launch(save_name: String, map_settings: Variant, seed_text: String, exchange := "", host := {}) -> void:
+## `map_settings`: map_gen.gd settings, or a preset's name. `host` set: hosted on the network. `into`: the new save's path,
+## "" for Zenith's saves folder. `mods`: the world's own list (launcher create_map).
+func _create_and_launch(save_name: String, map_settings: Variant, seed_text: String, exchange := "", host := {}, into := "", mods: Variant = null) -> void:
 	if state != State.MENU:
+		return
+	var no := _name_problem(save_name, into)  # (--menu-new=; New game has looked already)
+	if no != "":
+		print("menu: no new world: ", no)
+		_show_message("Error", no)
 		return
 	state = State.BUSY
 	_clear_overlays()
-	var path := Paths.saves_dir().path_join(save_name + ".zip")
+	var path := into if into != "" else Paths.saves_dir().path_join(save_name + ".zip")
 	_show_progress("New game: " + save_name, "Creating map…", 0.02, false)
-	var ok: bool = await launcher.create_map(path, map_settings, seed_text, exchange)
-	if state != State.BUSY:
+	var ok: bool = await launcher.create_map(path, map_settings, seed_text, exchange, mods)
+	if _given_up():
 		return  # cancelled meanwhile
 	if not ok:
 		_hide_progress()
 		state = State.MENU
 		_show_message("Map creation failed", launcher.error)
 		return
+	var mark := SaveFiles.world_mark(path)
+	var now := SaveFiles.identity(path) if mark == "" else {}  # (without a mark it is known by what is in it)
+	SaveFiles.remember(path, mark, {"made": true} if now.is_empty() else {"made": true, "sum": now["sum"], "size": now["size"]})
+	if mods is Dictionary:
+		var unwritten := WorldMods.keep_own(SaveFiles.world_mark(path))
+		if unwritten != "":
+			print("menu: the Mods window's mods are added to this world too: ", unwritten)
 	state = State.MENU
 	_launch(path, host)
 
@@ -2231,12 +2652,14 @@ func _launch(path: String, host := {}, exact_mods := false) -> void:
 	state = State.BUSY
 	StallWatchdog.mark("menu: launch start")
 	_clear_overlays()
+	await _save_finished()
 	if _progress.is_empty():
-		_show_progress(("Hosting " if not host.is_empty() else "Loading ") + path.get_file().get_basename(), "Starting server…", 0.05, false)
+		_show_progress(("Hosting " if not host.is_empty() else "Loading ") + _world_called(path), "Starting server…", 0.05, false)
 	else:
 		_set_progress("Starting server…", 0.3)
+	launcher.world_save = world_save if SaveFiles.in_place() else null
 	var ok: bool = await launcher.start(path, host, exact_mods)
-	if state != State.BUSY:
+	if _given_up():
 		if ok and launcher.is_running():
 			await launcher.stop(false)
 		return  # cancelled meanwhile
@@ -2257,10 +2680,12 @@ func _switch_to_save(path: String, save_current: bool, exact_mods := false) -> v
 	if state != State.PLAYING:
 		return
 	state = State.BUSY
+	await _save_finished()
 	var title := "Loading " + path.get_file().get_basename()
 	var was_launched := session == "launched"
 	_close_esc_menu()
 	_clear_overlays()
+	await _game_runs(title)
 	_recording_backdrop = false
 	var stop_text := "Disconnecting…"
 	if was_launched:
@@ -2271,14 +2696,18 @@ func _switch_to_save(path: String, save_current: bool, exact_mods := false) -> v
 	_close_rcon_connections()
 	if was_launched and launcher.is_running():
 		await launcher.stop(save_current)
+		if launcher.unsaid != "":
+			SafeFile.tell(launcher.unsaid)
+			launcher.unsaid = ""
 	elif is_inside_tree():
 		await get_tree().process_frame  # let end_game()'s queue_free() finish before start_game()
-	if state != State.BUSY:
+	if _given_up():
 		return  # cancelled meanwhile
 	session = ""
 	_set_progress("Starting server…", 0.2)
+	launcher.world_save = world_save if SaveFiles.in_place() else null
 	var ok: bool = await launcher.start(path, {}, exact_mods)
-	if state != State.BUSY:
+	if _given_up():
 		if ok and launcher.is_running():
 			await launcher.stop(false)
 		return  # cancelled meanwhile
@@ -2353,6 +2782,7 @@ static func resolve_local_rcon_config(explicit_password := "", explicit_port := 
 
 
 func _close_rcon_connections() -> void:
+	_rcon_waiting = []
 	if remote_rcon != null:
 		remote_rcon.close()
 		if Rcon.rcon_safe() and remote_rcon.has_method("clear_target"):
@@ -2365,22 +2795,152 @@ func _close_rcon_connections() -> void:
 		local_rcon = null
 
 
-func _connect_address(host: String, port: int, rcon_password := "", rcon_port := 0) -> void:
+## `agreed`: the public address the player has just been asked about.
+func _connect_address(host: String, port: int, rcon_password := "", rcon_port := 0, agreed := "") -> void:
 	if state != State.MENU:
 		return
+	var ip := NetAddress.kind(host)
+	if ip != "":
+		ip = host
+	else:
+		state = State.BUSY
+		_show_progress("Connect to address", "Looking for %s…" % host, 0.1, false, Callable(), false)
+		ip = await NetAddress.look_up_waiting(get_tree(), host)
+		_hide_progress()
+		if state != State.BUSY or _quitting:
+			return
+		state = State.MENU
+		if ip == "":
+			_show_message("Couldn't connect", "Can't find %s. Is the name right, and that computer on?" % host)
+			return
+	var public := NetAddress.kind(ip) == "public"
+	if public and agreed != ip:
+		_ask_public(host, ip, port, rcon_password != "")
+		return
+	if _background != null and _background.sounding():
+		state = State.BUSY
+		await _quiet_backdrop()
+		if state != State.BUSY or _quitting:
+			return
 	_close_rcon_connections()
+	_rcon_waiting = [ip, port, rcon_password] if rcon_password != "" and not public and Bridge.through_relay(ip) else []
 	session = "address"
-	session_address = ("[%s]:%d" if host.contains(":") else "%s:%d") % [host, port]
+	session_address = NetAddress.text_of(host, port)
+	_connected_with = [host, port, rcon_password, rcon_port, agreed]
+	Bridge.public_ok = agreed
+	Bridge.relay_password = str(_relay_passwords.get(NetAddress.text_of(ip, port), _relay_password_arg))
+	_relay_at = NetAddress.text_of(ip, port)
 	# A server on another PC goes through its relay (TCP): no UDP port of ours to pick.
-	var remote: bool = Bridge.through_relay(host)
+	var remote: bool = Bridge.through_relay(ip)
 	var listen := 0 if remote else ServerLauncher.free_udp_port(34201 if port == 34200 else port + 1)
-	_enter_game(host, port, listen, "Connecting to " + session_address)
-	if remote and rcon_password != "":
-		_open_remote_rcon(host, port, rcon_password)
-	elif not remote and local_rcon_enabled():
+	_enter_game(ip, port, listen, "Connecting to " + session_address)
+	if not remote and local_rcon_enabled():
 		var cfg := resolve_local_rcon_config(rcon_password, rcon_port)
 		if not cfg.is_empty():
-			_open_local_rcon(host, cfg)
+			_open_local_rcon(ip, cfg)
+
+
+## The relays' passwords given in this run, by address; they aren't written down.
+var _relay_passwords := {}
+var _relay_password_arg: String = Bridge.relay_password
+var _relay_at := ""
+var _connected_with: Array = []
+## The server's RCON through the relay ([address, port, password]), until the relay has let the game in.
+var _rcon_waiting: Array = []
+
+
+func _relay_let_in() -> void:
+	if _rcon_waiting.is_empty():
+		return
+	var with := _rcon_waiting
+	_rcon_waiting = []
+	_open_remote_rcon(with[0], with[1], with[2])
+
+
+## A public address is asked about each time, whatever was agreed to before: the way there isn't encrypted.
+func _ask_public(host: String, ip: String, port: int, with_rcon: bool) -> void:
+	var o := MenuKit.overlay(0.35)
+	o.name = "PublicAddress"
+	var parts := MenuKit.window(NetAddress.WARNING_TITLE)
+	MenuKit.overlay_center(o).add_child(parts[0])
+	var box: VBoxContainer = parts[1]
+	box.add_child(MenuKit.paragraph(NetAddress.WARNING % (host if host == ip else "%s (%s)" % [host, ip]), 460))
+	box.add_child(MenuKit.paragraph(NetAddress.INSTEAD, 460))
+	if with_rcon:
+		box.add_child(MenuKit.paragraph("The RCON password isn't sent there.", 460))
+	var tick := MenuKit.checkbox(NetAddress.UNDERSTOOD, false)
+	tick.name = "Understood"
+	box.add_child(tick)
+	var row: Array = MenuKit.dialog_buttons("Back", "Connect")
+	box.add_child(row[0])
+	(row[2] as Button).name = "PublicConnect"
+	(row[2] as Button).disabled = true
+	tick.toggled.connect(func(on: bool) -> void: (row[2] as Button).disabled = not on)
+	_on(row[1], _pop_overlay, "gui-back")
+	_on(row[2], func() -> void:
+		if tick.button_pressed:
+			_clear_overlays()
+			_connect_address(ip, port, "", 0, ip), "gui-green-confirm")
+	_push_overlay(o)
+
+
+## A relay that wants its password, or another one than was given: asked for, then connected again.
+func _ask_relay_password(why: String) -> void:
+	var with := _connected_with
+	var at := _relay_at
+	await _leave_game(false)
+	var o := MenuKit.overlay(0.35)
+	o.name = "RelayPassword"
+	var parts := MenuKit.window("The relay's password")
+	MenuKit.overlay_center(o).add_child(parts[0])
+	var box: VBoxContainer = parts[1]
+	box.add_child(MenuKit.paragraph("The relay at %s %s." % [session_address, why.trim_prefix("refused: ").get_slice(" (", 0)], 460))
+	box.add_child(MenuKit.paragraph("The password is on that computer, in server/data/relay-password.txt. Zenith doesn't send it, it only shows that it knows it. Zenith forgets it when you close it.", 460))
+	var edit := MenuKit.textbox("", "Password")
+	edit.name = "RelayPasswordEdit"
+	edit.secret = true
+	box.add_child(edit)
+	var row: Array = MenuKit.dialog_buttons("Back", "Connect")
+	box.add_child(row[0])
+	(row[2] as Button).name = "RelayPasswordConnect"
+	_on(row[1], _pop_overlay, "gui-back")
+	var go := func() -> void:
+		if edit.text.strip_edges() == "":
+			return
+		_relay_passwords[at] = edit.text.strip_edges()
+		_clear_overlays()
+		_connect_address.callv(with)
+	_on(row[2], go, "gui-green-confirm")
+	edit.text_submitted.connect(func(_t: String) -> void: go.call())
+	_push_overlay(o)
+	edit.grab_focus.call_deferred()
+
+
+## A relay that asks for no password although one was given for it: said, and connected to without one only if the player
+## wants that (somebody else may answer at its address).
+func _ask_no_password() -> void:
+	var with := _connected_with.duplicate()
+	var rcon := str(with[2]) != ""
+	with[2] = ""
+	var at := _relay_at
+	await _leave_game(false)
+	var o := MenuKit.overlay(0.35)
+	o.name = "RelayNoPassword"
+	var parts := MenuKit.window("This relay has no password")
+	MenuKit.overlay_center(o).add_child(parts[0])
+	var box: VBoxContainer = parts[1]
+	box.add_child(MenuKit.paragraph("Zenith knows a password for the relay at %s, but it asks for none. If you didn't turn it off there, another computer may be answering." % session_address, 460))
+	if rcon:
+		box.add_child(MenuKit.paragraph("The RCON password isn't sent this time.", 460))
+	var row: Array = MenuKit.dialog_buttons("Back", "Connect without it")
+	box.add_child(row[0])
+	(row[2] as Button).name = "NoPasswordConnect"
+	_on(row[1], _pop_overlay, "gui-back")
+	_on(row[2], func() -> void:
+		_relay_passwords[at] = ""
+		_clear_overlays()
+		_connect_address.callv(with), "gui-green-confirm")
+	_push_overlay(o)
 
 
 func _open_local_rcon(host: String, cfg: Dictionary) -> void:
@@ -2405,6 +2965,7 @@ func _open_local_rcon(host: String, cfg: Dictionary) -> void:
 ## another PC. Said on the HUD when it can't be had: the game plays on without it.
 func _open_remote_rcon(host: String, port: int, password: String) -> void:
 	var rcon := Rcon.new()
+	rcon.relay_password = Bridge.relay_password
 	remote_rcon = rcon
 	var ok: bool = await rcon.open(get_tree(), port, password, host, true)
 	if remote_rcon != rcon:
@@ -2431,6 +2992,7 @@ func _enter_game(host: String, port: int, listen: int, title: String) -> void:
 	main.start_game()
 	get_tree().root.theme = MenuKit.theme()  # the HUD set Kit's; this one has it all and the menus' too
 	main.set_game_input(false)
+	SettingsWindow.OtherModSettings.new_game()
 	Bridge.connect_to(host, port, listen)
 	StallWatchdog.mark("menu: launch connecting")
 	_show_progress(title, ("Connecting to the relay at %s…" if Bridge.via_relay else "Connecting to the bridge at %s…") % session_address, 0.8, true)
@@ -2439,6 +3001,7 @@ func _enter_game(host: String, port: int, listen: int, title: String) -> void:
 	_connect_waited = 0
 	_connect_last = _connect_started
 	_ready_since = 0
+	_settle_since = 0
 	var freeze := Settings.arg_value("--connect-freeze=")  # test: the main thread stuck this many seconds while connecting
 	if freeze != "":
 		OS.delay_msec(int(float(freeze) * 1000.0))
@@ -2455,8 +3018,17 @@ func _update_connecting() -> void:
 	if session == "launched" and not launcher.is_running():
 		_fail_connect("The server stopped while the client was connecting.\n" + launcher._log_errors(0))
 		return
+	var relay := Bridge.relay_status() if Bridge.via_relay else ""
+	if relay == "connected":
+		_relay_let_in()
 	if not Bridge.connected:
-		var relay := Bridge.relay_status() if Bridge.via_relay else ""
+		menu_pause.wake_loaded(_connect_waited)
+		if RelayDoor.asks_password(relay):
+			_ask_relay_password(relay)
+			return
+		if RelayDoor.has_none(relay):
+			_ask_no_password()
+			return
 		if relay.begins_with("refused"):
 			_fail_connect("The relay at %s %s." % [session_address, relay])
 			return
@@ -2469,7 +3041,7 @@ func _update_connecting() -> void:
 			if relay == "connected":
 				_fail_connect("The relay at %s answers, but no bridge behind it.\nIs Factorio running on that PC with --enable-lua-udp and the factorio-3d-bridge mod, and the relay's --bridge-port the same port?" % session_address)
 			elif Bridge.via_relay:
-				_fail_connect("No relay answers at %s (%s).\nIs python3 server/relay.py running on that PC, its TCP port open in the firewall, and this PC's address allowed (--allow; the default is the local network)?" % [session_address, relay])
+				_fail_connect("No relay answers at %s (%s).\nIs python3 server/relay.py --lan running on that computer (without --lan it only lets itself in), its TCP port open in the firewall there, and this computer's address allowed (--allow; the default is the home network, a VPN such as Tailscale needs --allow 100.64.0.0/10)?" % [session_address, relay])
 			else:
 				_fail_connect("No answer from the bridge at %s.\nIs Factorio running with --enable-lua-udp %d and the factorio-3d-bridge mod enabled?\nOn a dedicated server with nobody connected, also check that server-settings.json has \"auto_pause\": false: a paused game runs no ticks, so the bridge never reads the hello." % [session_address, Bridge.factorio_port])
 		return
@@ -2489,6 +3061,9 @@ func _update_connecting() -> void:
 	if left > 0 and waited <= WARM_GRACE_MSEC:
 		_set_progress("Preparing models and shaders… (%d left)" % left, 0.96 + 0.04 * minf(1.0, float(waited) / WARM_GRACE_MSEC))
 		return
+	if _settle_wanted() and settle_hold(Time.get_ticks_msec(), _pipelines_built()):
+		_set_progress("Preparing shaders for the first start…", 0.99)
+		return
 	if main.has_method("set_joining"):
 		main.set_joining(false)
 	_hide_progress()
@@ -2502,6 +3077,8 @@ func _update_connecting() -> void:
 			main.hud.show_message("Mods from the Mods window added to this game: " + ", ".join(launcher.added_mods))
 		if not launcher.left_out_mods.is_empty():
 			main.hud.show_message("Left out from the Mods window: " + "; ".join(launcher.left_out_mods))
+		if not launcher.unlinked_mods.is_empty():
+			main.hud.show_message(launcher.unlinked_text())
 	if Settings.arg_value("--menu=").get_slice(":", 0) in ["esc", "save-as", "settings"]:
 		_toggle_esc_menu()
 		if Settings.arg_value("--menu=") == "save-as":
@@ -2510,23 +3087,72 @@ func _update_connecting() -> void:
 			_show_settings(Settings.arg_value("--menu=").get_slice(":", 1))  # as the Esc menu's Settings button
 
 
+## True when this run's boot screen compiled shaders and nobody has waited out a join yet.
+func _settle_wanted() -> bool:
+	var script := main.get_script() as Script
+	return script != null and script.get(&"boot_compiled") == true and Settings.arg_value("--join-settle=") != "off"
+
+
+## Once a frame while the loading screen is up and everything else is ready: true = keep it up.
+func settle_hold(now: int, pipes: int) -> bool:
+	if _settle_since == 0:
+		_settle_since = now
+		_settle_quiet_since = now
+	elif pipes != _settle_pipes or now - _settle_last > SETTLE_LONG_FRAME_MSEC:
+		_settle_quiet_since = now
+	_settle_last = now
+	_settle_pipes = pipes
+	var held := now - _settle_since
+	if held < SETTLE_MAX_MSEC and (held < SETTLE_MIN_MSEC or now - _settle_quiet_since < SETTLE_QUIET_MSEC):
+		return true
+	var script := main.get_script() as Script if main != null else null
+	if script != null:
+		script.set(&"boot_compiled", false)
+	print("menu: first start's shaders settled after %.1f s" % (held / 1000.0))
+	return false
+
+
+static func _pipelines_built() -> int:
+	var total := 0
+	for m in [Performance.PIPELINE_COMPILATIONS_CANVAS, Performance.PIPELINE_COMPILATIONS_MESH,
+			Performance.PIPELINE_COMPILATIONS_SURFACE, Performance.PIPELINE_COMPILATIONS_DRAW]:
+		total += int(Performance.get_monitor(m))
+	return total
+
+
 func _fail_connect(text: String) -> void:
 	var was := session
 	await _leave_game(false)
 	_show_message("Couldn't connect" if was != "launched" else "Couldn't start the game", text)
 
 
+var _cancelling := false
+
+
+## Whether the launch under way was cancelled while it waited for something.
+func _given_up() -> bool:
+	return state != State.BUSY or _cancelling
+
+
 func _cancel_launch() -> void:
+	if _leaving or _cancelling:
+		return  # (the game is ending already, once what is being saved is written)
 	if remote_rcon != null:
 		remote_rcon.drain_idle()
 	if local_rcon != null:
 		local_rcon.drain_idle()
 	match state:
 		State.BUSY:
-			state = State.MENU  # _launch / _switch_to_save sees this when start() returns
+			# _launch / _switch_to_save sees this when start() returns. BUSY until then: no other world is loaded
+			# while the cancelled one still copies its save.
+			_cancelling = true
 			_hide_progress()
-			_show_progress("Cancelling", "Stopping the server…", 0.5, false)
-			await launcher.stop(false)
+			_show_progress("Cancelling", "Stopping the server…" if launcher.is_running() else "Waiting for the last step to finish…", 0.5, false, Callable(), false)
+			await launcher.cancel_start()
+			_cancelling = false
+			if _quitting:
+				return  # (the window was closed meanwhile)
+			state = State.MENU
 			_hide_progress()
 			_show_background(true)
 			_show_main_menu()
@@ -2535,27 +3161,54 @@ func _cancel_launch() -> void:
 
 
 func _server_died() -> void:
+	world_save.server_died()
 	await _leave_game(false)
 	_show_message("The server stopped", "The Factorio server has stopped.\n" + launcher._log_errors(0))
 
 
 ## Back to the main menu: closes the game, stops our server (saving first if asked).
 func _leave_game(save: bool) -> void:
+	if _leaving:  # (the server has died while the player was leaving)
+		while _leaving and is_inside_tree():
+			await get_tree().process_frame
+		return
+	_leaving = true
 	state = State.BUSY
+	await _save_finished()
 	_close_esc_menu()
 	_clear_overlays()
+	await _game_runs("Exit to menu")
 	_recording_backdrop = false  # (main.gd end_game stops the recording)
 	if main != null:
 		main.end_game()
 	_close_rcon_connections()
 	if session == "launched" and launcher.is_running():
-		_show_progress("Exit to menu", "Saving and stopping the server…" if save else "Stopping the server…", 0.3, true)
+		_show_progress("Exit to menu", "Saving and stopping the server…" if save else "Stopping the server…", 0.3, true, Callable(), false)
 		await launcher.stop(save)
 	_hide_progress()
 	session = ""
 	state = State.MENU
+	_leaving = false
 	_show_background(true)
 	_show_main_menu()
+	_say_unsaid()
+	combine.at_start(true)
+
+
+var _leaving := false
+
+
+## A save being written is finished first: nothing else touches the copy or the save meanwhile.
+func _save_finished() -> void:
+	while (world_save.busy() or _copy_saving) and is_inside_tree():
+		await get_tree().process_frame
+
+
+## A game paused by the menu runs again, before its server is left.
+func _game_runs(title: String) -> void:
+	if menu_pause.paused:
+		_show_progress(title, "Stopping the server…", 0.1, true, Callable(), false)
+	await menu_pause.let_go()
 
 
 func _exit_to_menu(save: bool) -> void:
@@ -2566,29 +3219,68 @@ func _exit_to_menu(save: bool) -> void:
 		_quit(false)
 
 
+var _quitting := false
+var _close_after_save := false
+var _copy_saving := false
+
+
+## The menu's sounds fade out rather than stop dead: half a second.
+func _quiet_backdrop() -> void:
+	var until := Time.get_ticks_msec() + 700
+	while _background != null and is_inside_tree() and _background.sounding() and Time.get_ticks_msec() < until:
+		_background.let_sounds(false)
+		await get_tree().process_frame
+
+
 ## Quits the program; our server is stopped first (saved when `save`).
 func _quit(save: bool) -> void:
-	if state == State.BUSY and launcher._stopping:
+	if _quitting or menu_pause.letting_go:
 		return
+	_close_after_save = false
+	if state == State.BUSY and launcher.making_map:
+		_cancel_launch()  # (the window closed instead of Cancel: nothing half made stays among the player's saves either)
+	if _cancelling:
+		_quitting = true  # (so the menu doesn't come back first, _cancel_launch)
+		while _cancelling and is_inside_tree():
+			await get_tree().process_frame
+	elif state == State.BUSY and launcher._stopping:
+		return
+	await _save_finished()
 	if _perf != null:
 		# The test's Zenith and server stop first; its own clean-up then quits (_start_perf_test).
 		_perf.set_meta("quit", true)
 		_perf.cancel()
 		return
 	_close_esc_menu()
+	await _game_runs("Quit")
+	if launcher.world_save != null and state != State.PLAYING:
+		save = false  # nothing was played yet
 	if main != null and state in [State.PLAYING, State.CONNECTING]:
 		main.end_game()
 	_close_rcon_connections()
 	if launcher.is_running():
 		state = State.BUSY
-		_show_progress("Quit", "Saving and stopping the server…" if save else "Stopping the server…", 0.5, true)
+		_show_progress("Quit", "Saving and stopping the server…" if save else "Stopping the server…", 0.5, true, Callable(), false)
 		await launcher.stop(save)
+	if launcher.unsaid != "" and not world_save.windowless:  # (read before Zenith goes; closing again goes at once)
+		_hide_progress()
+		_say_unsaid()
+		while not _overlays.is_empty() and is_inside_tree():
+			await get_tree().process_frame
 	Bridge.disconnect_from()
 	ExitGuard.arm()
+	_quitting = true
+	state = State.BUSY  # (nothing starts a game meanwhile)
+	if _background != null and _background.sounding():
+		await _quiet_backdrop()
 	# The renderer on its own thread: its queue drained (a frame drawn) before Godot stops it, so nothing of ours
-	# is left waiting on it; ExitGuard ends the program if even that sticks.
+	# is left waiting on it. A minimised window draws none, so not for long.
 	if int(ProjectSettings.get_setting("rendering/driver/threads/thread_model", 1)) == 2 and is_inside_tree():
-		await RenderingServer.frame_post_draw
+		var drawn := [false]
+		RenderingServer.frame_post_draw.connect(func() -> void: drawn[0] = true, CONNECT_ONE_SHOT)
+		var until := Time.get_ticks_msec() + 500
+		while not drawn[0] and Time.get_ticks_msec() < until:
+			await get_tree().process_frame
 	get_tree().quit()
 
 
@@ -2637,6 +3329,8 @@ func _toggle_esc_menu() -> void:
 		save.tooltip_text = why
 	elif not _autosave_save_old() and launcher.needs_save_name():
 		save.tooltip_text = "Choose a save name (autosaves aren't overwritten)"
+	elif _playing_in_place():
+		save.tooltip_text = "Save %s now: into %s" % [launcher.active_save_name(), launcher.world_path()]
 	elif not _autosave_save_old() and launcher.is_autosave_session():
 		save.tooltip_text = "Save %s now (loaded from %s)" % [launcher.save_target_name, launcher.save_path.get_file().get_basename()]
 	else:
@@ -2646,7 +3340,8 @@ func _toggle_esc_menu() -> void:
 	var save_as := MenuKit.menu_button("Save as")
 	save_as.name = "SaveAs"
 	save_as.disabled = not can_save
-	save_as.tooltip_text = "Save a copy under another name; the game goes on in this one" if can_save else why
+	save_as.tooltip_text = why if not can_save else "Save under another name; the game goes on in that save" if _playing_in_place() \
+		else "Save a copy under another name; the game goes on in this one"
 	_on(save_as, _show_save_as)
 	buttons.add_child(save_as)
 	var settings := MenuKit.menu_button("Settings")
@@ -2668,6 +3363,11 @@ func _toggle_esc_menu() -> void:
 	_set_backdrop_button(backdrop_button)
 	_on(backdrop_button, _record_backdrop)
 	buttons.add_child(backdrop_button)
+	var backdrops := MenuKit.menu_button("Menu backdrop")
+	backdrops.name = "MenuBackdrop"
+	backdrops.tooltip_text = BACKDROP_TIP
+	_on(backdrops, _show_backdrop_window)
+	buttons.add_child(backdrops)
 	var bug := MenuKit.menu_button("Report a bug")
 	bug.name = "ReportABug"
 	bug.tooltip_text = BUG_TIP
@@ -2698,6 +3398,7 @@ func _toggle_esc_menu() -> void:
 	_root.add_child(o)
 	_esc_menu = o
 	main.set_game_input(false)
+	menu_pause.want(true)
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 
 
@@ -2736,27 +3437,128 @@ func _close_esc_menu() -> void:
 		return
 	_esc_menu.queue_free()
 	_esc_menu = null
+	menu_pause.want(false)
 	if state == State.PLAYING and main != null:
 		main.set_game_input(true)
 
 
+## A world of ours, played in place: saving asks and writes it back (world_save.gd).
+func _playing_in_place() -> bool:
+	return session == "launched" and launcher.world_save != null and not world_save.world.is_empty()
+
+
+## The world being played on our own server, for world_facts.gd: {} for none and in somebody else's game. "ref" stays the same
+## Dictionary while it is that world, "saved" changes whenever its save was written.
+func played_world() -> Dictionary:
+	if state != State.PLAYING or session != "launched":
+		return {}
+	var in_place := _playing_in_place()
+	if not in_place:
+		if launcher.world_save != null:
+			return {}
+		if str(_played_copy.get("path", "")) != launcher.save_path:
+			_played_copy = {"path": launcher.save_path, "name": launcher.active_save_name()}
+	var world: Dictionary = world_save.world if in_place else _played_copy
+	return {"ref": world, "in_place": in_place, "mark": str(world.get("mark", "")), "name": str(world["name"]), "path": str(world["path"]),
+		"pending": bool(world.get("pending", false)), "saved": WorldFacts.saved_as(world), "surface": main.world.surface_index if main != null and main.world != null else 0}
+
+
+## (Worlds always played as a copy, --save-mode=copy, have no world_save.gd to know them.)
+var _played_copy := {}
+
+
+## Where a game's facts are asked for; null while no game is ready to answer.
+func facts_model() -> Object:
+	return main.hud.ui.model if Bridge.world_ready and main != null and main.hud != null else null
+
+
+## /server-save typed in the game: Save game. False when the world isn't one Zenith writes back.
+func save_from_console() -> bool:
+	if not _playing_in_place():
+		return false
+	_save_game()
+	return true
+
+
+func _save_in_place(as_new: bool) -> void:
+	_open_esc_menu()
+	var ok := false
+	if as_new:
+		ok = await world_save.save_as()
+	else:
+		ok = await world_save.save()
+	var want_close := _close_after_save
+	_close_after_save = false
+	if ok:
+		if want_close:
+			_quit(false)
+			return
+		_close_esc_menu()
+		if main != null and main.hud != null:
+			main.hud.show_message(world_save.said)
+
+
+## The questions come over the Esc menu: the game's own input is off then and the mouse is there.
+func _open_esc_menu() -> void:
+	if _esc_menu == null and main != null and state == State.PLAYING:
+		_toggle_esc_menu()
+
+
+## The window is closed in a game: asked whether to save, unless nothing was played since the last save. Closed again while it asks (or says
+## why it couldn't save): what was played stays in Zenith's copy, on the load screen, and the program ends.
+## Closed while a save is already writing: waits until it is safely written, then closes by itself.
+func _close_window() -> void:
+	if world_save.busy():
+		_close_after_save = true
+		return
+	var asked := func(o: Control) -> bool: return is_instance_valid(o) and str(o.name).begins_with("AskSave")
+	if world_save.asking() or _overlays.any(asked):
+		_close_after_save = false
+		_quit(true)
+		return
+	_open_esc_menu()
+	_ask_quit()  # never saved without a word: what is in the save may be what the player wants back
+
+
 func _save_game() -> void:
+	if _playing_in_place():
+		_save_in_place(false)
+		return
+	if _copy_saving:
+		return
 	if not _autosave_save_old() and launcher.needs_save_name():
 		_show_save_as(true)
 		return
 	var target_name := launcher.active_save_name()
 	if target_name == "":
 		target_name = launcher.save_path.get_file().get_basename()
-	_show_progress("Save game", "Saving %s…" % target_name if target_name != "" else "Saving…", 0.3, false)
-	var ok: bool = await launcher.save()
+	_copy_saving = true
+	_show_progress("Save game", "Saving %s…" % target_name if target_name != "" else "Saving…", 0.3, false, Callable(), false)
+	var ok: bool = await menu_pause.while_running(launcher.save)
+	_copy_saving = false
+	if ok:
+		target_name = launcher.active_save_name()  # (another, when a newer save was left alone)
 	_hide_progress()
 	print("menu: save game: %s" % ("saved " + target_name if ok else launcher.error))
+	var want_close := _close_after_save
+	_close_after_save = false
 	if ok:
+		if want_close:
+			_quit(true)  # as any close of a world played as a copy: its server saves it as it stops
+			return
 		_close_esc_menu()
 		if main != null and main.hud != null:
 			main.hud.show_message("Saved " + target_name)
+		_say_unsaid()
 	else:
 		_show_message("Save game", launcher.error)
+
+
+## What the last save or stop has to tell the player.
+func _say_unsaid() -> void:
+	if launcher.unsaid != "":
+		_show_message("Save game", launcher.unsaid)
+		launcher.unsaid = ""
 
 
 ## Factorio's "Save game" / "Save as": a name (or an existing save to overwrite), saved with RCON
@@ -2766,6 +3568,9 @@ func _save_game() -> void:
 ## `on_saved` is set, calls it once saved (used when saving before exit/load).
 func _show_save_as(for_save_game := false, on_saved := Callable()) -> void:
 	if not (session == "launched" and (launcher.rcon.is_open() or (Rcon.rcon_safe() and launcher.is_running() and launcher.rcon.can_reconnect()))):
+		return
+	if _playing_in_place():
+		_save_in_place(true)
 		return
 	var o := MenuKit.overlay(0.35)
 	o.name = "SaveAs"
@@ -2812,8 +3617,8 @@ func _show_save_as(for_save_game := false, on_saved := Callable()) -> void:
 		if not _autosave_save_old() and Saves.is_autosave_name(save_name):
 			_show_message("Save game", Saves.CANT_SAVE_OVER_AUTOSAVES)
 			return
-		var target := Paths.saves_dir().path_join(save_name + ".zip")
-		if target == launcher.save_path and not on_saved.is_valid():
+		var target := _save_as_path(save_name)
+		if SaveFiles.same_path(target, launcher.save_path) and not on_saved.is_valid():
 			_pop_overlay()
 			_save_game()
 			return
@@ -2831,14 +3636,38 @@ func _show_save_as(for_save_game := false, on_saved := Callable()) -> void:
 	name_edit.grab_focus.call_deferred()
 
 
+## Played as a copy: where Save as puts a world of this name. A world that is there keeps its place, the one that is played first.
+func _save_as_path(save_name: String) -> String:
+	var path := Paths.saves_dir().path_join(save_name + ".zip")
+	var together := Saves.zenith_dir()
+	if together == "":
+		return path
+	if SaveFiles.inside(launcher.save_path, together) and SaveFiles.same_path(launcher.save_path.get_base_dir().path_join(save_name + ".zip"), launcher.save_path):
+		return launcher.save_path
+	var there := together.path_join(save_name + ".zip")
+	return there if FileAccess.file_exists(there) and not FileAccess.file_exists(path) else path
+
+
 func _save_game_as(save_name: String, adopt_target := false, on_saved := Callable()) -> void:
-	_show_progress("Save game", "Saving %s…" % save_name, 0.3, false)
-	var ok: bool = await launcher.save_as(save_name)
+	if _copy_saving:
+		return
+	_copy_saving = true
+	_show_progress("Save game", "Saving %s…" % save_name, 0.3, false, Callable(), false)
+	var target := _save_as_path(save_name)
+	if target.get_base_dir() == Paths.saves_dir():
+		target = ""  # (where it goes unless told otherwise)
+	var ok: bool = await menu_pause.while_running(launcher.save_as.bind(save_name, target))
+	_copy_saving = false
 	_hide_progress()
 	print("menu: save as %s: %s" % [save_name, "saved" if ok else launcher.error])
+	var want_close := _close_after_save
+	_close_after_save = false
 	if ok:
 		if adopt_target and not _autosave_save_old():
-			launcher.adopt_save_target(save_name)
+			launcher.adopt_save_target(save_name, target)
+		if want_close:
+			_quit(true)  # (the save under the new name isn't the server's own: that one is written too)
+			return
 		if on_saved.is_valid():
 			on_saved.call()
 			return
@@ -2877,7 +3706,35 @@ func _ask_quit() -> void:
 	_ask_save("Quit game", func(save: bool) -> void: _quit(save))
 
 
-func _ask_save(title: String, then: Callable, confirm_label := "Save and exit") -> void:
+var _asking_leave := false
+
+
+## Leaving our server's world: whether to save it first, then `then` (called with whether the server has to save as it stops).
+## `next`: the save that is loaded then.
+func _ask_save(title: String, then: Callable, confirm_label := "Save and exit", next := "") -> void:
+	if _asking_leave:
+		return
+	if _playing_in_place():
+		# One window for both questions, whether to save and what about the save there is (world_save.gd).
+		_asking_leave = true
+		await _save_finished()
+		var asks: bool = await world_save.asks_on_leaving()
+		_asking_leave = false
+		if state != State.PLAYING or not is_inside_tree():
+			return  # (the server has died meanwhile)
+		if asks:
+			var ok: bool = await world_save.save(title, next)
+			var want_close := _close_after_save
+			_close_after_save = false
+			if ok and want_close:
+				_quit(false)
+				return
+			if ok or world_save.left:
+				then.call(false)
+			return
+		if await world_save.nothing_unsaved():
+			then.call(false)
+			return
 	var o := MenuKit.overlay(0.35)
 	o.name = "AskSave"
 	var parts := MenuKit.window(title)
@@ -2886,12 +3743,12 @@ func _ask_save(title: String, then: Callable, confirm_label := "Save and exit") 
 	var need_name := not _autosave_save_old() and launcher.needs_save_name()
 	if need_name:
 		box.add_child(MenuKit.paragraph(
-			"Save before the server stops? (Loaded from %s — choose a save name so the autosave isn't overwritten.)" % launcher.save_path.get_file().get_basename(), 420))
+			"Save your world first? You loaded the autosave \"%s\", so it needs a name of its own." % launcher.save_path.get_file().get_basename(), 420))
 	else:
 		var shown := launcher.active_save_name()
 		if shown == "":
 			shown = launcher.save_path.get_file().get_basename()
-		box.add_child(MenuKit.paragraph("Save %s before the server stops?" % shown, 420))
+		box.add_child(MenuKit.paragraph("Save \"%s\" first?" % shown, 420))
 	var row: Array = MenuKit.dialog_buttons("Cancel", "Save as…" if need_name else confirm_label)
 	var discard := MenuKit.button("Don't save", "FRedButton")
 	discard.name = "DontSave"
@@ -2904,7 +3761,20 @@ func _ask_save(title: String, then: Callable, confirm_label := "Save and exit") 
 	_on(discard, func() -> void:
 		_pop_overlay()
 		then.call(false))
-	if need_name:
+	if _playing_in_place():
+		# Written into the player's save first; then the server only has to stop.
+		var in_place := func() -> void:
+			_pop_overlay()
+			var ok: bool = await world_save.save(title, next)
+			var want_close := _close_after_save
+			_close_after_save = false
+			if ok and want_close:
+				_quit(false)
+				return
+			if ok or world_save.left:
+				then.call(false)
+		_on(row[2], in_place, "gui-green-confirm")
+	elif need_name:
 		var save_then := func() -> void:
 			_pop_overlay()
 			_show_save_as(true, func() -> void: then.call(false))

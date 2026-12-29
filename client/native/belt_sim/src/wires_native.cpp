@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "wires_native.h"
+#include "dict_set.h"
 #include "belt_native_common.h"
 
 #include <godot_cpp/classes/mesh.hpp>
@@ -95,6 +96,36 @@ void append_tube_line(const Vector3 *pts, int n, double radius, const Color &col
 			indices.push_back(b);
 			indices.push_back(c);
 			indices.push_back(d);
+		}
+	}
+}
+
+// The box from `lo` to `hi` without its underside.
+void append_box(const Vector3 &lo, const Vector3 &hi, const Color &color,
+		std::vector<Vector3> &verts, std::vector<Vector3> &normals,
+		std::vector<Color> &colors, std::vector<int32_t> &indices) {
+	// Each side's normal and the way along it to the right as seen from outside; up is their cross product.
+	const Vector3 sides[5][2] = {
+		{ Vector3(0, 1, 0), Vector3(1, 0, 0) },
+		{ Vector3(0, 0, 1), Vector3(1, 0, 0) },
+		{ Vector3(0, 0, -1), Vector3(-1, 0, 0) },
+		{ Vector3(1, 0, 0), Vector3(0, 0, -1) },
+		{ Vector3(-1, 0, 0), Vector3(0, 0, 1) },
+	};
+	const Vector3 mid = (lo + hi) * 0.5f;
+	const Vector3 half = (hi - lo) * 0.5f;
+	for (const Vector3(&side)[2] : sides) {
+		const int32_t start = (int32_t)verts.size();
+		const Vector3 up = side[0].cross(side[1]);
+		for (int k = 0; k < 4; k++) {
+			const real_t u = (k == 1 || k == 2) ? 1.0f : -1.0f;
+			const real_t v = k >= 2 ? 1.0f : -1.0f;
+			verts.push_back(mid + (side[0] + side[1] * u + up * v) * half);
+			normals.push_back(side[0]);
+			colors.push_back(color);
+		}
+		for (int32_t k : { 0, 2, 1, 0, 3, 2 }) { // clockwise from outside
+			indices.push_back(start + k);
 		}
 	}
 }
@@ -452,8 +483,9 @@ Array compose_one(const Variant &raw_var, const Dictionary &loc) {
 		}
 		nc.push_back(j < counts.size() ? (int32_t)counts[j] : 1);
 		nc.push_back(j + 1 < counts.size() ? (int32_t)counts[j + 1] : 1);
-		int32_t h0 = has_h ? (int32_t)piles[j] : 1;
-		int32_t h1 = has_h ? (int32_t)piles[j + 1] : 1;
+		// (check the length before reading: the lists can be shorter than the belts)
+		int32_t h0 = has_h && j < piles.size() ? (int32_t)piles[j] : 1;
+		int32_t h1 = has_h && j + 1 < piles.size() ? (int32_t)piles[j + 1] : 1;
 		nh.push_back(h0);
 		nh.push_back(h1);
 		if (has_h && (h0 > 1 || h1 > 1)) {
@@ -529,6 +561,7 @@ struct RawChunkIndex {
 
 void WiresNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("build_wires", "starts", "ends", "kinds"), &WiresNative::build_wires);
+	ClassDB::bind_method(D_METHOD("build_connectors", "points"), &WiresNative::build_connectors);
 	ClassDB::bind_method(D_METHOD("build_line", "points", "radius", "color"), &WiresNative::build_line);
 	ClassDB::bind_method(D_METHOD("belt_tiles", "l"), &WiresNative::belt_tiles);
 	ClassDB::bind_method(D_METHOD("far_tile_mask", "chunk", "l"), &WiresNative::far_tile_mask);
@@ -578,6 +611,25 @@ Array WiresNative::build_wires(const PackedVector3Array &starts, const PackedVec
 			pts[s] = p;
 		}
 		append_tube_line(pts, WIRE_SEGMENTS + 1, WIRE_RADIUS[k], colors[k], verts, normals, cols, indices);
+	}
+	return pack_tube_arrays(verts, normals, cols, indices);
+}
+
+Array WiresNative::build_connectors(const PackedVector3Array &points) const {
+	const Color foot(0.1f, 0.1f, 0.11f);
+	const Color body(0.78f, 0.52f, 0.08f);
+	std::vector<Vector3> verts, normals;
+	std::vector<Color> cols;
+	std::vector<int32_t> indices;
+	const size_t n = (size_t)points.size();
+	verts.reserve(n * 40);
+	normals.reserve(n * 40);
+	cols.reserve(n * 40);
+	indices.reserve(n * 60);
+	const Vector3 *pp = points.ptr();
+	for (size_t i = 0; i < n; i++) {
+		append_box(pp[i] + Vector3(-0.14f, -0.02f, -0.11f), pp[i] + Vector3(0.14f, 0.03f, 0.11f), foot, verts, normals, cols, indices);
+		append_box(pp[i] + Vector3(-0.11f, 0.03f, -0.08f), pp[i] + Vector3(0.11f, 0.12f, 0.08f), body, verts, normals, cols, indices);
 	}
 	return pack_tube_arrays(verts, normals, cols, indices);
 }
@@ -933,7 +985,7 @@ Dictionary WiresNative::take_snapshots(const PackedInt64Array &snap, const Dicti
 		} else {
 			Variant lv = local_mut.get(cc, Variant());
 			if (lv.get_type() == Variant::DICTIONARY) {
-				loc = lv;
+				set_dict(loc, lv);
 			} else {
 				local_mut[cc] = loc;
 			}
@@ -959,8 +1011,8 @@ Dictionary WiresNative::take_snapshots(const PackedInt64Array &snap, const Dicti
 				e[4] = ri.l[idx + 4];
 				e[5] = j < ri.cs.size() ? ri.cs[j] : 1;
 				e[6] = j + 1 < ri.cs.size() ? ri.cs[j + 1] : 1;
-				e[7] = ri.has_h ? ri.hs[j] : 1;
-				e[8] = ri.has_h ? ri.hs[j + 1] : 1;
+				e[7] = ri.has_h && j < ri.hs.size() ? ri.hs[j] : 1;
+				e[8] = ri.has_h && j + 1 < ri.hs.size() ? ri.hs[j + 1] : 1;
 				e[9] = unit;
 			} else {
 				e[0] = fixed.x;

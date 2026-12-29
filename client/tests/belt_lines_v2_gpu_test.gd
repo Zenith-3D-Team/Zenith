@@ -4430,6 +4430,7 @@ func _test_swarm_lod_bands_and_shadow_audit() -> void:
 	draw.mode = "gpu"
 	draw.frame_nowait = false
 	root.add_child(draw)
+	_ok(draw._cards.contact and draw._cards.belt_footprints, "V2 GPU belt batches enable contact footprints")
 	draw.native.call("set_gpu_audit_mode", "strict")
 	draw._cards.begin()
 	_setup_cards_kind(draw, 1, 2, true)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "far_bake_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/importer_mesh.hpp>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -1096,7 +1098,7 @@ Dictionary FarBakeNative::diff_annulus_runs(const Dictionary &p_rows, const Dict
 		if (specs[k].active && p_prev_runs.has(specs[k].key)) {
 			Variant pv = p_prev_runs[specs[k].key];
 			if (pv.get_type() == Variant::DICTIONARY) {
-				prev_dicts[k] = pv;
+				set_dict(prev_dicts[k], pv);
 			}
 		}
 	}
@@ -1131,7 +1133,7 @@ Dictionary FarBakeNative::diff_annulus_runs(const Dictionary &p_rows, const Dict
 				continue;
 			}
 			if (!row_loaded) {
-				row = p_rows[ry_v];
+				set_dict(row, p_rows[ry_v]);
 				row_loaded = true;
 			}
 			const bool was_empty = was_run.x > was_run.y;
@@ -1383,7 +1385,359 @@ Array FarBakeNative::sort_far_priority(const Array &p_entries, const Vector2 &p_
 	return out;
 }
 
+// --- Tree impostors (--tree-impostor-atlas) --------------------------------------------------------
+namespace {
+
+// The camera's pitch the pictures are taken at (radians).
+constexpr float IMP_ELEVATION = 0.70f;
+constexpr int IMP_SUPER = 2;
+
+struct ImpTri {
+	Vector3 p[3];
+	Vector3 n[3];
+	Vector3 rgb[3]; // linear
+	Vector2 uv[3];
+	bool leaf = false;
+	bool card = false; // a leaf card: cut to the round spray leaf_cut casts
+};
+
+void imp_collect(const Array &p_surfaces, bool p_leaf, std::vector<ImpTri> &out) {
+	for (int64_t si = 0; si < p_surfaces.size(); si++) {
+		if (p_surfaces[si].get_type() != Variant::ARRAY) {
+			continue;
+		}
+		const Array s = p_surfaces[si];
+		std::vector<Vector3> v, n;
+		std::vector<Color> c;
+		std::vector<int32_t> idx;
+		append_surface(s, v, n, c, idx);
+		const int64_t vn = (int64_t)v.size();
+		PackedVector2Array uvs;
+		if (p_leaf && s.size() > 7 && s[7].get_type() == Variant::PACKED_VECTOR2_ARRAY) {
+			uvs = s[7];
+		}
+		const bool has_uv = uvs.size() == vn && vn > 0;
+		const bool all_core = s.size() > 8 && (bool)s[8];
+		for (size_t t = 0; t + 2 < idx.size(); t += 3) {
+			ImpTri tri;
+			bool ok = true;
+			for (int k = 0; k < 3; k++) {
+				const int32_t i = idx[t + (size_t)k];
+				if (i < 0 || i >= vn || i >= (int64_t)c.size()) {
+					ok = false;
+					break;
+				}
+				tri.p[k] = v[(size_t)i];
+				tri.n[k] = n[(size_t)i];
+				const Color &q = c[(size_t)i]; // (square roots of linear)
+				tri.rgb[k] = Vector3(q.r * q.r, q.g * q.g, q.b * q.b);
+				tri.uv[k] = has_uv ? uvs[i] : Vector2(-1.0f, -1.0f);
+			}
+			if (!ok) {
+				continue;
+			}
+			tri.leaf = p_leaf;
+			tri.card = p_leaf && has_uv && !all_core && tri.uv[0].x >= -0.5f;
+			out.push_back(tri);
+		}
+	}
+}
+
+// noise.gdshaderinc hash12, as lod_mesher_native.cpp picks a tree's leaf colour.
+double imp_hash12(float px_in, float py_in) {
+	const auto wrap = [](double v, double by) { return v - std::floor(v / by) * by; };
+	double x = wrap(wrap((double)px_in, 4096.0) * 0.1031, 1.0);
+	double y = wrap(wrap((double)py_in, 4096.0) * 0.1031, 1.0);
+	double z = x;
+	const double d = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33);
+	x += d;
+	y += d;
+	z += d;
+	return wrap((x + y) * z, 1.0);
+}
+
+uint8_t imp_byte(float v) {
+	return (uint8_t)std::lround(std::min(std::max(v, 0.0f), 1.0f) * 255.0f);
+}
+
+// One view into `color` and `normal` (tile * tile * 4 bytes each). Colour: square root of linear, A the
+// share of the pixel covered. Normal: view space * 0.5 + 0.5, A the share of it that is leaf.
+void imp_view(const std::vector<ImpTri> &tris, const Vector3 &centre, float half, float yaw, int tile,
+		uint8_t *color, uint8_t *normal) {
+	const float ce = std::cos(IMP_ELEVATION), se = std::sin(IMP_ELEVATION);
+	const float sa = std::sin(yaw), ca = std::cos(yaw);
+	const Vector3 toward(ce * sa, se, ce * ca);
+	const Vector3 right(ca, 0.0f, -sa);
+	const Vector3 up(-se * sa, ce, -se * ca);
+	const int w = tile * IMP_SUPER;
+	const size_t px = (size_t)w * (size_t)w;
+	std::vector<float> depth(px, -1.0e30f);
+	std::vector<Vector3> col(px), nor(px);
+	std::vector<uint8_t> hit(px, 0); // 0 none, 1 wood, 2 leaf
+	const float scale = (float)w / (2.0f * half);
+	for (const ImpTri &t : tris) {
+		float x[3], y[3], d[3];
+		for (int k = 0; k < 3; k++) {
+			const Vector3 r = t.p[k] - centre;
+			x[k] = ((float)r.dot(right) + half) * scale;
+			y[k] = (half - (float)r.dot(up)) * scale;
+			d[k] = (float)r.dot(toward);
+		}
+		const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+		if (std::fabs(area) < 1.0e-6f) {
+			continue;
+		}
+		const int x0 = std::max(0, (int)std::floor(std::min(x[0], std::min(x[1], x[2]))));
+		const int x1 = std::min(w - 1, (int)std::ceil(std::max(x[0], std::max(x[1], x[2]))));
+		const int y0 = std::max(0, (int)std::floor(std::min(y[0], std::min(y[1], y[2]))));
+		const int y1 = std::min(w - 1, (int)std::ceil(std::max(y[0], std::max(y[1], y[2]))));
+		for (int py = y0; py <= y1; py++) {
+			for (int qx = x0; qx <= x1; qx++) {
+				const float sx = (float)qx + 0.5f, sy = (float)py + 0.5f;
+				const float b1 = ((sx - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (sy - y[0])) / area;
+				const float b2 = ((x[1] - x[0]) * (sy - y[0]) - (sx - x[0]) * (y[1] - y[0])) / area;
+				const float b0 = 1.0f - b1 - b2;
+				if (b0 < 0.0f || b1 < 0.0f || b2 < 0.0f) {
+					continue;
+				}
+				const float z = b0 * d[0] + b1 * d[1] + b2 * d[2];
+				const size_t at = (size_t)py * (size_t)w + (size_t)qx;
+				if (z <= depth[at]) {
+					continue;
+				}
+				if (t.card) {
+					const Vector2 uv = t.uv[0] * b0 + t.uv[1] * b1 + t.uv[2] * b2;
+					const float du = (float)uv.x - 0.5f, dv = (float)uv.y - 0.5f;
+					if (du * du + dv * dv > 0.25f) {
+						continue;
+					}
+				}
+				depth[at] = z;
+				col[at] = t.rgb[0] * b0 + t.rgb[1] * b1 + t.rgb[2] * b2;
+				Vector3 nm = (t.n[0] * b0 + t.n[1] * b1 + t.n[2] * b2).normalized();
+				if (nm.dot(toward) < 0.0f) {
+					nm = -nm;
+				}
+				if (t.leaf) {
+					// Leaf cards point anywhere: mostly the crown's own roundness lights them.
+					const Vector3 round = (t.p[0] * b0 + t.p[1] * b1 + t.p[2] * b2 - centre).normalized();
+					nm = (nm * 0.4f + round * 0.6f).normalized();
+				}
+				nor[at] = Vector3(nm.dot(right), nm.dot(up), nm.dot(toward));
+				hit[at] = t.leaf ? 2 : 1;
+			}
+		}
+	}
+	for (int ty = 0; ty < tile; ty++) {
+		for (int tx = 0; tx < tile; tx++) {
+			Vector3 c, n;
+			int covered = 0, leaves = 0;
+			for (int j = 0; j < IMP_SUPER; j++) {
+				for (int i = 0; i < IMP_SUPER; i++) {
+					const size_t at = (size_t)(ty * IMP_SUPER + j) * (size_t)w + (size_t)(tx * IMP_SUPER + i);
+					if (hit[at] == 0) {
+						continue;
+					}
+					c += col[at];
+					n += nor[at];
+					covered++;
+					leaves += hit[at] == 2 ? 1 : 0;
+				}
+			}
+			const size_t o = ((size_t)ty * (size_t)tile + (size_t)tx) * 4;
+			const float inv = covered > 0 ? 1.0f / (float)covered : 0.0f;
+			c *= inv;
+			n = covered > 0 ? n.normalized() : Vector3(0.0f, 0.0f, 1.0f);
+			color[o] = imp_byte(std::sqrt(std::max((float)c.x, 0.0f)));
+			color[o + 1] = imp_byte(std::sqrt(std::max((float)c.y, 0.0f)));
+			color[o + 2] = imp_byte(std::sqrt(std::max((float)c.z, 0.0f)));
+			color[o + 3] = imp_byte((float)covered / (float)(IMP_SUPER * IMP_SUPER));
+			normal[o] = imp_byte((float)n.x * 0.5f + 0.5f);
+			normal[o + 1] = imp_byte((float)n.y * 0.5f + 0.5f);
+			normal[o + 2] = imp_byte((float)n.z * 0.5f + 0.5f);
+			normal[o + 3] = imp_byte((float)leaves * inv);
+		}
+	}
+	// Spread colours into the empty pixels, so the mipmaps don't darken the edges.
+	std::vector<uint8_t> filled((size_t)tile * (size_t)tile);
+	for (size_t i = 0; i < filled.size(); i++) {
+		filled[i] = color[i * 4 + 3] > 0;
+	}
+	for (int pass = 0; pass < 6; pass++) {
+		std::vector<uint8_t> next = filled;
+		for (int ty = 0; ty < tile; ty++) {
+			for (int tx = 0; tx < tile; tx++) {
+				const size_t at = (size_t)ty * (size_t)tile + (size_t)tx;
+				if (filled[at]) {
+					continue;
+				}
+				const int around[4][2] = { { tx - 1, ty }, { tx + 1, ty }, { tx, ty - 1 }, { tx, ty + 1 } };
+				for (const auto &a : around) {
+					if (a[0] < 0 || a[1] < 0 || a[0] >= tile || a[1] >= tile) {
+						continue;
+					}
+					const size_t from = (size_t)a[1] * (size_t)tile + (size_t)a[0];
+					if (!filled[from]) {
+						continue;
+					}
+					std::memcpy(color + at * 4, color + from * 4, 3);
+					std::memcpy(normal + at * 4, normal + from * 4, 4);
+					next[at] = 1;
+					break;
+				}
+			}
+		}
+		filled.swap(next);
+	}
+}
+
+} // namespace
+
+extern "C" const char zenith_source_mark[]; // source_mark.gen.cpp, written by SConstruct
+
+// Part of the pictures' cache key: new with every change of the library's sources, so a changed baker never
+// reads pictures an older one made, with no number to raise by hand. (Not the build's time: the same sources
+// give the same library, and the Linux and macOS builds refuse __DATE__.)
+String FarBakeNative::impostor_version() const {
+	return String(zenith_source_mark);
+}
+
+Dictionary FarBakeNative::impostor(const Array &p_surfaces, const Array &p_crown_surfaces, int p_views, int p_tile) const {
+	Dictionary out;
+	if (p_views < 1 || p_views > 32 || p_tile < 8 || p_tile > 256) {
+		return out;
+	}
+	std::vector<ImpTri> tris;
+	imp_collect(p_surfaces, false, tris);
+	imp_collect(p_crown_surfaces, true, tris);
+	if (tris.empty()) {
+		return out;
+	}
+	Vector3 lo = tris[0].p[0], hi = tris[0].p[0];
+	for (const ImpTri &t : tris) {
+		for (int k = 0; k < 3; k++) {
+			lo = lo.min(t.p[k]);
+			hi = hi.max(t.p[k]);
+		}
+	}
+	// On the model's own upright axis (x = z = 0), so a turned tree stays where it stands.
+	const Vector3 centre(0.0f, (lo.y + hi.y) * 0.5f, 0.0f);
+	const float ce = std::cos(IMP_ELEVATION), se = std::sin(IMP_ELEVATION);
+	float half = 0.05f;
+	for (const ImpTri &t : tris) {
+		for (int k = 0; k < 3; k++) {
+			const Vector3 r = t.p[k] - centre;
+			const float reach = std::sqrt((float)(r.x * r.x + r.z * r.z));
+			half = std::max(half, std::max(reach, std::fabs((float)r.y) * ce + reach * se));
+		}
+	}
+	const size_t one = (size_t)p_tile * (size_t)p_tile * 4;
+	PackedByteArray color, normal;
+	color.resize((int64_t)(one * (size_t)p_views));
+	normal.resize((int64_t)(one * (size_t)p_views));
+	for (int v = 0; v < p_views; v++) {
+		const float yaw = (float)v * 6.28318530718f / (float)p_views;
+		imp_view(tris, centre, half, yaw, p_tile, color.ptrw() + one * (size_t)v, normal.ptrw() + one * (size_t)v);
+	}
+	out["color"] = color;
+	out["normal"] = normal;
+	out["center_y"] = (double)centre.y;
+	out["half"] = (double)half;
+	return out;
+}
+
+// The quads that stand for trees in a far merge. p_trees: [layer, center_y, half, leaf tints, transforms]
+// a model. A tree that has lost much of its leaves, or is charred, keeps its puffs: its transform comes
+// back in "rest" (one Array a model). The per-tree tint, grey and pollution place are worked out as
+// LodMesherNative::merge does for the puff crowns.
+Dictionary FarBakeNative::impostor_quads(const Array &p_trees) const {
+	PackedVector3Array verts;
+	PackedVector2Array uv, uv2;
+	PackedColorArray colors;
+	PackedFloat32Array custom;
+	PackedInt32Array indices;
+	Array rest;
+	float max_half = 0.0f;
+	for (int64_t m = 0; m < p_trees.size(); m++) {
+		const Array g = p_trees[m];
+		const int layer = (int)g[0];
+		const float center_y = (float)(double)g[1];
+		const float half = (float)(double)g[2];
+		const PackedVector3Array leaf = g[3];
+		const Array xforms = g[4];
+		Array left;
+		for (int64_t xi = 0; xi < xforms.size(); xi++) {
+			const Transform3D xf = xforms[xi];
+			const float look_y = (float)xf.basis.rows[1][2];
+			const int look = look_y > 0.0f && look_y < 0.00013f ? (int)(look_y * 1073741824.0f + 0.5f) : 0;
+			// (tree_state.gdshaderinc tree_gone's first step: past a fifth of the leaves gone, puffs.)
+			const bool bare = look > 0 && (((look >> 9) & 15) > 2 || (float)xf.origin.y == look_y);
+			if (bare) {
+				left.push_back(xf);
+				continue;
+			}
+			const float ox = xf.origin.x, oz = xf.origin.z;
+			Color tint(1.0f, 1.0f, 1.0f, 0.0f);
+			if (leaf.size() > 0) {
+				const float hx = ox * 3.17f + 0.5f, hz = oz * 3.17f + 0.5f;
+				const double seed = imp_hash12(hx, hz);
+				double f = seed * 13.37 + 0.21;
+				f -= std::floor(f);
+				int ti = (int)(f * (double)leaf.size());
+				if (look > 0) {
+					ti = (look >> 1) & 255;
+				}
+				ti = std::min(std::max(ti, 0), (int)leaf.size() - 1);
+				const Vector3 lt = leaf[ti];
+				tint.r = std::sqrt(std::max((float)lt.x, 0.0f));
+				tint.g = std::sqrt(std::max((float)lt.y, 0.0f));
+				tint.b = std::sqrt(std::max((float)lt.z, 0.0f));
+			}
+			tint.a = look > 0 ? (float)((look >> 13) & 15) / 15.0f : 0.0f;
+			const Vector3 sx(xf.basis.rows[0][0], xf.basis.rows[1][0], xf.basis.rows[2][0]);
+			const Vector3 sz(xf.basis.rows[0][2], 0.0f, xf.basis.rows[2][2]);
+			// (rows[1][2], in the z column, carries the look: the yaw leaves it out.)
+			const Vector3 sy(xf.basis.rows[0][1], xf.basis.rows[1][1], xf.basis.rows[2][1]);
+			const float wide = (float)sx.length();
+			const float scale = std::max(wide, (float)sy.length());
+			const float yaw = std::atan2((float)sz.x, (float)sz.z);
+			const Vector3 at = xf.origin + Vector3(0.0f, center_y * (float)sy.length(), 0.0f);
+			const float h = half * scale;
+			max_half = std::max(max_half, h);
+			const int32_t base = (int32_t)verts.size();
+			for (int k = 0; k < 4; k++) {
+				verts.push_back(at);
+				uv.push_back(Vector2(k == 1 || k == 2 ? 1.0f : -1.0f, k >= 2 ? 1.0f : -1.0f));
+				uv2.push_back(Vector2(look > 0 ? ox + 4.0e6f : ox, oz));
+				colors.push_back(tint);
+				custom.push_back((float)layer);
+				custom.push_back(yaw);
+				custom.push_back(h);
+				custom.push_back(0.0f);
+			}
+			const int32_t tri[6] = { 0, 2, 1, 0, 3, 2 };
+			for (int k = 0; k < 6; k++) {
+				indices.push_back(base + tri[k]);
+			}
+		}
+		rest.push_back(left);
+	}
+	Dictionary out;
+	out["v"] = verts;
+	out["uv"] = uv;
+	out["uv2"] = uv2;
+	out["c"] = colors;
+	out["custom"] = custom;
+	out["i"] = indices;
+	out["rest"] = rest;
+	out["half"] = (double)max_half;
+	return out;
+}
+
 void FarBakeNative::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("impostor", "surfaces", "crown_surfaces", "views", "tile"), &FarBakeNative::impostor);
+	ClassDB::bind_method(D_METHOD("impostor_version"), &FarBakeNative::impostor_version);
+	ClassDB::bind_method(D_METHOD("impostor_quads", "trees"), &FarBakeNative::impostor_quads);
 	ClassDB::bind_method(D_METHOD("bake", "surfaces", "crown_surfaces", "simplify_error", "cell", "crown_cell", "cell_coarse", "min_triangles"),
 			&FarBakeNative::bake, DEFVAL(0.8), DEFVAL(200));
 	ClassDB::bind_method(D_METHOD("cluster_into", "verts", "colors", "indices", "cell"),

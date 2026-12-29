@@ -16,6 +16,8 @@ const BeltItems := preload("res://scripts/world/belt_items.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
+const MachineReactive := preload("res://scripts/world/machine_reactive.gd")
+const Anim := preload("res://scripts/world/anim.gd")
 const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 
@@ -884,8 +886,10 @@ func _test_belt_mv_threads() -> void:
 	var mv_off := BeltMv.new()
 	BeltMv.mv_threads = true
 	var mv_on := BeltMv.new()
-	check(not bool(mv_off._native.call("get_threads")) and bool(mv_on._native.call("get_threads")),
-		"--belt-mv-threads=off reaches BeltMvNative.set_threads")
+	# (on: only with a pool of 3 threads or more, below; a PC with few cores has fewer)
+	var pool := BeltMv.pool_threads()
+	check(not bool(mv_off._native.call("get_threads")) and bool(mv_on._native.call("get_threads")) == (pool >= 3),
+		"--belt-mv-threads=off reaches BeltMvNative.set_threads (on: %s, a pool of %d)" % [mv_on._native.call("get_threads"), pool])
 	# A pool under 3 threads (Settings.worker_threads_cap on <= 3 cores, --worker-threads=1|2) steps inline:
 	# the waiting main thread doesn't run tasks itself (perf-fix-r1).
 	check(BeltMv.pool_threads(-1, 1, 3) == 1 and BeltMv.pool_threads(-1, -1, 8) == 8 and BeltMv.pool_threads(2, 6, 8) == 2 			and BeltMv.pool_threads(-1, 5, 8) == 5, "--belt-mv-threads: pool_threads = min(pool setting, worker_threads_cap)")
@@ -1302,6 +1306,7 @@ func _test_belt_reactive_and_shaders() -> void:
 	# Modified & added shaders compile cleanly
 	var shader_paths := [
 		"res://shaders/belt_reactive.gdshader",
+		"res://shaders/machine_reactive.gdshader",
 		"res://shaders/robot_shadow.gdshader",
 		"res://shaders/item.gdshader",
 		"res://shaders/item_own.gdshader",
@@ -1316,6 +1321,89 @@ func _test_belt_reactive_and_shaders() -> void:
 	for sp in shader_paths:
 		var sh := load(sp) as Shader
 		check(sh != null and not sh.code.is_empty(), "shader loads cleanly: %s" % sp)
+
+
+class FakeChunk:
+	var anim_groups: Array = []
+	var _nodes := {}
+
+
+## Working machines' parts in FSR 2.2's reactive mask: only a near part with an instance at work gets the overlay, it
+## goes when the last one stops, when the chunk is far, and when FSR 2.2 isn't what draws.
+func _test_machine_reactive() -> void:
+	var mat := ShaderMaterial.new()
+	mat.shader = ModelLibrary.FactorioShader
+	mat.set_shader_parameter("anim_mode", Anim.MOTION_SPIN)
+	mat.set_shader_parameter("anim_rate", 0.5)
+	var part := ModelLibrary.AnimPart.new()
+	part.kind = "spin_drill"
+	part.model = "assembling-machine-3"
+	part.mesh = _make_triangle_mesh(mat)
+	var chunk := FakeChunk.new()
+	var made: Array[MultiMeshInstance3D] = []
+	for custom in [Color(0, 0, -2.0, 0), Color(0, 0, -1.0, 0)]:  # one at work, one standing
+		var group := Anim.Group.new()
+		group.kind = Anim.KIND_TIMED
+		group.part = part
+		group.mm = MultiMesh.new()
+		group.customs = PackedColorArray([Color(0, 0, -1.0, 0), custom])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = group.mm
+		chunk.anim_groups.append(group)
+		chunk._nodes[[part.mesh, made.size()]] = mmi
+		made.append(mmi)
+	var mask := MachineReactive.new()
+	var chunks := {Vector2i(0, 0): chunk}
+	var rounds := func(at: Vector3) -> void:
+		for i in 40:
+			mask.step(chunks, at)
+	MachineReactive.active = false
+	rounds.call(Vector3(16, 10, 16))
+	check(made[0].material_overlay == null, "machine mask: nothing while FSR 2.2 doesn't draw")
+	MachineReactive.active = true
+	rounds.call(Vector3(16, 10, 16))
+	var over := made[0].material_overlay as ShaderMaterial
+	check(over != null and over.shader == MachineReactive.Reactive and over.render_priority == -95, "machine mask: a working part near the camera wears it")
+	check(over != null and int(over.get_shader_parameter("anim_mode")) == Anim.MOTION_SPIN and is_equal_approx(float(over.get_shader_parameter("anim_rate")), 0.5), "machine mask: with the part's own motion")
+	var belted := ShaderMaterial.new()
+	belted.shader = ModelLibrary.FactorioShader
+	belted.set_shader_parameter("belt_speed", 1.0)
+	var belt_part := ModelLibrary.AnimPart.new()
+	belt_part.mesh = _make_triangle_mesh(belted)
+	ModelLibrary._attach_belt_reactive(belt_part.mesh)
+	ModelLibrary.sync_belt_reactive(true)
+	var over_belt := MachineReactive.overlay(belt_part)
+	ModelLibrary.sync_belt_reactive(true)  # as a new window size does
+	check(belted.next_pass != null and over_belt.next_pass == null, "machine mask: a part with a belt's surface doesn't get the belts' mask twice")
+	ModelLibrary.sync_belt_reactive(false)
+	check(made[1].material_overlay == null, "machine mask: a part of which every machine stands doesn't")
+	rounds.call(Vector3(400, 10, 16))
+	check(made[0].material_overlay == null, "machine mask: gone when the camera is far")
+	rounds.call(Vector3(16, 10, 16))
+	(chunk.anim_groups[0] as Anim.Group).customs[1] = Color(0, 0, -1.0, 0)
+	rounds.call(Vector3(16, 10, 16))
+	check(made[0].material_overlay == null and mask.count() == 0, "machine mask: gone when the last machine stops")
+	part.kind = "baked"
+	part.model = "transport-belt"
+	(chunk.anim_groups[0] as Anim.Group).customs[1] = Color(0, 0, -2.0, 0)
+	check(not MachineReactive.wants(chunk.anim_groups[0]), "machine mask: belts' rollers are left out")
+	var vp := SubViewport.new()
+	vp.size = Vector2i(32, 32)
+	root.add_child(vp)
+	vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+	check(not Settings.machine_reactive_mask_active(vp), "machine mask: off without FSR 2.2")
+	vp.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2
+	check(Settings.machine_reactive_mask_active(vp), "machine mask: on with FSR 2.2")
+	Settings.vendor_upscaler_running = true
+	check(not Settings.machine_reactive_mask_active(vp), "machine mask: off while DLSS or FSR 3.1/4.1 draws")
+	Settings.vendor_upscaler_running = false
+	Settings.machine_reactive_override = 0.0
+	check(not Settings.machine_reactive_mask_active(vp), "machine mask: off by its switch")
+	Settings.machine_reactive_override = -1.0
+	MachineReactive.active = false
+	vp.queue_free()
+	for mmi in made:
+		mmi.free()
 
 
 ## The render review's item 5: n past the buffer's cap, and a page shorter than per_page (the last
@@ -1356,6 +1444,7 @@ func _initialize() -> void:
 	_test_mover_records_and_actors()
 	_test_belt_mv_and_item_cards()
 	_test_belt_reactive_and_shaders()
+	_test_machine_reactive()
 
 	Settings.temporal_mv_override = orig_mv
 	Settings.belt_reactive_override = orig_br

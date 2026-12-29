@@ -16,12 +16,13 @@ the docs' dev-build parts (between <!-- dev --> and <!-- /dev --> marks, cut fro
 copies), and START HERE.txt says it is a development build.
 
 Every download carries Zenith's own add-ons (BUNDLED: Cinematic shaders, Immersive Enemies, Immersive
-Weather, the Cinematic camera, Terrain Elevation and the look add-ons Cozy shaders, Cell Shaded shaders and
-Grim Industrial, all switched on; plus optional in-repo add-ons in IN_REPO_ADDONS such as Tooltips from
-addons/tooltips/, switched off by default), each GitHub add-on from its pinned release tag in BUNDLED (never
+Weather, the Cinematic camera and Terrain Elevation, all switched on, and
+Tooltips, switched off by default), each GitHub add-on from its pinned
+release tag in BUNDLED (IN_REPO_ADDONS, add-ons kept in this repo, is empty now; never
 floating on an unpinned branch) into addons/<id>_<version>.zip, with addons/bundled.json giving each one's
 first state (addon_loader.gd) and BUILD.json recording the build's version, channel, and bundled add-ons.
-OTHER_ADDONS lists the organization's add-on repos that are known but not in the downloads (none at present).
+OTHER_ADDONS lists the organization's add-on repos that are known but not in the downloads: the look add-ons Cozy
+shaders, Grim Industrial and Cell Shaded shaders, which players install from their own GitHub releases (the launcher's Add-ons page).
 --addon <folder>[:off] bundles a local folder (an add-on's clone, a work in progress)
 instead of (or besides)
 them, the old way; --no-addons leaves them all out; --addons-dry-run prints the add-on list a build would
@@ -38,8 +39,8 @@ agreed (the dev builds with Vasillo's models): the models aren't Zenith's, and t
 the models folder's README.txt say so. --zenith-zip <out.zip> (or its old name
 --default-zip) writes that zip alone (a source build's models/Zenith.zip) and builds nothing else.
 --extra-pack <folder> (repeatable) zips another model pack folder as it is (pack.json and all) into the download's
-models/<folder name>.zip: the look add-ons' packs (Cozy, GrimIndustrial), off in a new settings file and turned on by
-their look (settings.gd DEFAULTS model_packs off, "Model packs follow look").
+models/<folder name>.zip. A look's pack is off in a new settings file and turned on by its look (settings.gd DEFAULTS
+model_packs off, "Model packs follow look"). No release build passes it at present: Cozy's pack is in its add-on.
 --pack-textures webp (default) writes the zip's .glb files with their pictures as WebP
 (tools/models/compress_pack.py: colour maps lossy at 90, normal and data maps lossless; about a
 quarter of the size); png puts the modeller's files in as they are, as before.
@@ -62,7 +63,8 @@ it). Every download gets the .gdextension and its platform's library from client
 committed; nothing here builds them: Windows x86_64 by client/native/belt_sim/build.bat with MSVC, the
 others by build_cross.py with Zig) beside the program: Zenith.exe, Zenith.x86_64 / Zenith.arm64, and
 macOS's inside Zenith.app/Contents/MacOS/ (the universal dylib). Each library is checked first
-(native_check.py: its format, architecture and belt_sim_library_init exported). A platform whose library
+(native_check.py: its format, architecture, belt_sim_library_init exported, and built from the C++ sources
+as they are here, by the mark the build puts in it, so none that was built from older sources ships). A platform whose library
 is missing or wrong stops the build; --allow-missing-native packages it without one (the old way: that
 download runs belt_sim.gd and the GDScript twins). The upscalers library
 (client/native/upscalers.gdextension and its git-ignored DLL, client/native/upscalers/build.bat; AMD FSR
@@ -93,11 +95,11 @@ tools/release/fetch_vendor_runtimes.py fills). Default none: no vendor files, so
 carries them when the owner turns it on. No other platform, and no source archive, ever gets them
 (tools/release/leak_scan.py checks that on every zip).
 
---ship-nvidia (default off; needs --vendor-runtimes <dir>) also puts Zenith's own Streamline build, from
-<dir>/streamline-built/ (tools/dlss/build_streamline.ps1: sl.interposer.dll, sl.common.dll, sl.dlss.dll,
-zenith-sl-manifest.txt and Streamline's MIT license.txt; the DLLs' SHA-256s are checked against the manifest), into the Windows x86_64 download's
+--ship-nvidia (default off; needs --vendor-runtimes <dir>) also puts Zenith's own build of Streamline's open part, from
+<dir>/streamline-interposer/ (tools/dlss/build_streamline.ps1: sl.interposer.dll, zenith-sl-manifest.txt, Streamline's
+MIT license.txt and THIRD-PARTY-NOTICES.txt; the DLL's SHA-256 is checked against the manifest), into the Windows x86_64 download's
 vendor/nvidia/, and BUILD.json then says "vendor": "amd+nvidia", the one case leak_scan.py lets vendor/nvidia/
-through. NVIDIA's own nvngx_dlss.dll is never shipped: the player downloads it. Without the flag, no NVIDIA file.
+through. NVIDIA's own sl.common.dll, sl.dlss.dll and nvngx_dlss.dll are never shipped: the player downloads them. Without the flag, no NVIDIA file.
 """
 
 import argparse
@@ -108,6 +110,7 @@ import urllib.error
 import urllib.request
 import os
 import pathlib
+import posixpath
 import re
 import shutil
 import subprocess
@@ -138,6 +141,7 @@ NATIVE_DEST = {"macos": "Zenith.app/Contents/MacOS"}
 UPSCALERS_CONFIG = ROOT / "client" / "native" / "upscalers.gdextension"
 UPSCALERS_DLL = "upscalers.windows.template_release.x86_64.dll"
 NATIVE_BIN = ROOT / "client" / "native" / "bin"
+NATIVE_SOURCES = native_check.SOURCES  # (None: a library's names aren't compared with them)
 MOD = ROOT / "mod" / "factorio-3d-bridge"
 # platform -> (export preset, the program's name in the folder). macOS's export is a .zip holding
 # Zenith.app, whose entries go into the download as they are.
@@ -172,8 +176,10 @@ to run slower than on an x64 PC. If Factorio isn't found, set it in Settings -> 
     "macos": ("macOS (Apple Silicon and Intel)", """
 Zenith.app is a universal app (Apple Silicon and Intel) exported on Windows: it is not signed with
 an Apple developer ID (only ad-hoc) and not notarized, so macOS refuses to open it the first time.
-Right-click Zenith.app and choose Open, or run in Terminal:
-    xattr -dr com.apple.quarantine Zenith.app
+Open Terminal in the unpacked Zenith folder and run:
+    xattr -dr com.apple.quarantine .
+Right-click and Open alone is not enough: macOS then runs Zenith.app from a hidden copy, where it can't
+find the folders beside it.
 
 Keep the mod and server folders beside Zenith.app: Zenith starts Factorio with the bridge mod from
 there. Factorio has a native macOS build; if Zenith doesn't find it, set Settings -> Factorio
@@ -182,15 +188,21 @@ Zenith's menu starts Factorio by itself.
 """),
 }
 # relay.py: the user guide's "The server on another PC" runs it from the download's server folder.
-SERVER_FILES = ["server-settings.json", "run-server.ps1", "run-headless.sh", "download-headless.sh", "factorio-with-zenith.ps1",
-                "relay.py"]
+SERVER_FILES = ["server-settings.json", "run-server.ps1", "core_split.ps1", "run-headless.sh", "download-headless.sh",
+                "factorio-with-zenith.ps1", "relay.py"]
+# A path a PowerShell or shell script makes from its own folder or the one above it: Join-Path $here "x", "$here/x", "$repo/x".
+SCRIPT_PATH = re.compile(r"""(?:Join-Path\s+\(?|["'])\$\{?(here|PSScriptRoot|repo)\}?["']?(?:\s+["']|[\\/])([\w.\\/-]+)""", re.I)
+SCRIPT_KINDS = (".ps1", ".psm1", ".sh", ".py", ".json", ".cmd", ".bat")
 # The models from Wube's printable release (CC BY-NC) and from FUE5 (CC BY-NC-SA) ship inside the game:
 # their per-model lists and licence terms go beside it, as the licences ask.
 DOCS = [("LICENSE", "LICENSE.txt"), ("LICENSING.md", "LICENSING.md"), ("CREDITS.md", "CREDITS.md"), ("docs/USER-GUIDE.md", "USER-GUIDE.md"),
         ("docs/ADDONS.md", "ADDONS.md"), ("docs/MODELLERS.md", "MODELLERS.md"),
+        ("docs/MODEL-PACK-STANDARD.md", "MODEL-PACK-STANDARD.md"), ("docs/MODEL-PACK-ENTITIES.md", "MODEL-PACK-ENTITIES.md"),
         ("client/assets/models/packs/wube3dp/CREDITS.md", "MODEL-CREDITS.md"),
         ("client/assets/models/packs/fue5/README.md", "FUE5-MODELS.md"),
-        ("client/assets/branding/README.md", "LOGO-LICENCE.md")]
+        ("client/assets/branding/README.md", "LOGO-LICENCE.md"),
+        # Godot's MIT licence text and those of the parts in the engine: they ship with every copy of its binary.
+        ("tools/release/GODOT-COPYRIGHT.txt", "GODOT-COPYRIGHT.txt")]
 # The testing tools' own docs, only in a dev build.
 DEV_DOCS = [("docs/PERFORMANCE-TEST.md", "PERFORMANCE-TEST.md")]
 CHANNELS = ["public", "dev"]
@@ -220,7 +232,8 @@ Names are Factorio's internal names, for example:
   burner-mining-drill.glb, burner-mining-drill-east.glb, -south.glb, -west.glb
 
 1 unit = 1 tile, the origin at the footprint's centre on the ground, facing north (Blender +Y).
-MODELLERS.md, beside Zenith, has every name, the moving parts and the materials belts need.
+Beside Zenith, MODELLERS.md shows how to make a first model, MODEL-PACK-ENTITIES.md has every name
+and size, and MODEL-PACK-STANDARD.md the rest: moving parts, materials, belts, pack.json.
 
 To start Zenith with its own models only, without removing these: move the packs to Available in
 the Model packs window, or start it with
@@ -243,9 +256,11 @@ DEFAULT_PACK = {
     "name": "Zenith",
     "author": "Vasillo",
     "licence": "\u00a9 David (Vasillo), used in Zenith with his permission; not under Zenith's GPL licence",
+    # The link at the top of the pack's details, here and in the launcher.
+    "homepage": "https://www.patreon.com/cw/Vasillo",
     # The Model packs window's line over the preview (pack.json "credit", used as it is).
     "credit": "© Vasillo · used with permission",
-    "description": "Vasillo's textured models made for Zenith: the engineer character (with light and heavy armor, pickaxe, and pistol), transport belts of every tier with curves, start and end pieces, underground belts, splitters, inserters, mining drills, assembling machine 1, pipes, gun turret, stone walls, gate, ores, and item models (including science packs, engines, ammo, rockets, and grenades).",
+    "description": "Vasillo's textured models made for Zenith: the engineer character (with light and heavy armor, pickaxe, pistol, and submachine gun), transport belts of every tier with curves, start and end pieces, underground belts, splitters, inserters, mining drills, assembling machine 1, pipes, gun turret, stone walls, gate, ores, and item models (including science packs, engines, ammo, rockets, and grenades).",
     "icon": "transport-belt-curve-left",
     # Zenith's gear (Vasillo's too, client/assets/branding/README.md), put in the zip by default_zip.
     "icon_image": "zenith.png",
@@ -285,13 +300,17 @@ graphics, sounds and fonts from your own copy and never copies them.
    background with the bridge mod from the mod folder here, and connects by itself.
 3. If Factorio isn't found, set its folder in Settings -> Factorio install.
 
-Your settings, Zenith worlds and server data are kept in Zenith's user folder
-(%APPDATA%\\Godot\\app_userdata\\Zenith on Windows), not in this folder, so updating is just
-unpacking the new version. Older versions kept worlds in their own server\\saves folder:
-unpack this one over such a version to bring them across, or copy them into the user folder's
-saves.
+Your worlds are in Factorio's own saves folder. Settings, backups, server data and worlds made with
+0.3.3 or older are in Zenith's user folder (%APPDATA%\\Godot\\app_userdata\\Zenith on Windows).
+None of it is in this folder, so updating is just unpacking the new version. Much older versions kept
+worlds in their own server\\saves folder: unpack this one over such a version to bring them across,
+or copy them into the user folder's saves.
 
 Ctrl+F9 opens the same game in Factorio itself; Ctrl+F9 there comes back.
+There is also a launcher, which installs Zenith, keeps it up to date and has your worlds, add-ons and
+model packs in one window: https://github.com/Zenith-3D-Team/Zenith-Launcher
+To use this copy with it, press "I have it already" there.
+
 USER-GUIDE.md has the controls and everything else. Bug reports are welcome on the project's
 issue tracker.
 """
@@ -320,10 +339,10 @@ V1_ARGS = ("--belt-engine=v1",
            "--dh-narrow-inval=off")
 V1_ARGS_TEXT = " ".join(f'"{a}"' if "," in a else a for a in V1_ARGS)  # commas quoted for cmd's sake
 START_HERE_V1 = """
-Belts: Zenith 0.3.3 simulates belts itself with Belt V2, its new default engine: whole lines of belts
+Belts: Zenith simulates belts itself with Belt V2, its default engine since 0.3.3: whole lines of belts
 at a time in its native library, checked against the game's reads. V2 is not finished yet: more belt
 work is planned before 0.4.0. "{launcher}" starts Zenith the old way instead, with the belt v1 engine
-and the new bridge optimizations off (the same as starting {exe} with: -- --belt-engine=v1 and the
+and the bridge optimizations of 0.3.3 off (the same as starting {exe} with: -- --belt-engine=v1 and the
 bridge switches in the launch file). Use it if belts look wrong with V2. It applies only while Zenith
 is started with this launch file: start {exe} itself and the same save runs with Belt V2 again.{extra}
 """
@@ -521,6 +540,53 @@ def channel_doc(text, channel):
     return DEV_INLINE.sub("", DEV_BLOCK.sub("", text))
 
 
+PUBLIC_REPO = "https://github.com/Zenith-3D-Team/Zenith"
+MD_LINK = re.compile(r"(\]\()([^)\s#]+)(#[^)\s]*)?(\))")
+
+
+def missing_server_files(names=None, folder=None):
+    """What the server scripts of a download call that isn't in it, as "run-server.ps1: core_split.ps1"."""
+    names = SERVER_FILES if names is None else names
+    folder = folder or ROOT / "server"
+    missing = []
+    for script in names:
+        if not script.endswith((".ps1", ".psm1", ".sh")):
+            continue
+        code = "\n".join(line for line in (folder / script).read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+        called = set()
+        for where, path in SCRIPT_PATH.findall(code):
+            path = path.replace("\\", "/")
+            if where.lower() == "repo":  # the download's own folder: only mod/ and server/ are there for a script
+                if path.startswith("server/"):
+                    called.add(path.removeprefix("server/"))
+                elif path.split("/")[0] != "mod":
+                    called.add("../" + path)
+            elif path.endswith(SCRIPT_KINDS):
+                called.add(path)
+        # However it is called: any other file of server/ the code names.
+        called |= {f.name for f in folder.iterdir()
+                   if f.name.endswith(SCRIPT_KINDS) and re.search(r"(?<![\w.-])" + re.escape(f.name) + r"(?![\w-])", code)}
+        missing += [f"{script}: {f}" for f in sorted(called) if f not in names]
+    return missing
+
+
+def zip_links(text, src):
+    """A doc's relative links as they work in a download, where the docs lie flat: the file beside it when the
+    download carries it (under the name it has there), else the page in the public repo."""
+    names = dict(DOCS + DEV_DOCS)
+
+    def link(m):
+        target = m.group(2)
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|/", target):
+            return m.group(0)
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(src), target))
+        if path.startswith("..") or not (ROOT / path).exists():
+            return m.group(0)
+        kind = "tree" if (ROOT / path).is_dir() else "blob"
+        return m.group(1) + names.get(path, f"{PUBLIC_REPO}/{kind}/main/{path}") + (m.group(3) or "") + m.group(4)
+    return MD_LINK.sub(link, text)
+
+
 def godot_log(name):
     """`--log-file` for a build's Godot run: its log in art-src/release-logs/ (git-ignored), not the
     project's user://logs/, where it would rotate the player's own logs away."""
@@ -548,14 +614,13 @@ def export(godot, preset, out_exe, headless=True):
 EXECUTABLE = (".x86_64", ".arm64", ".sh", ".command")
 
 
-# In-repo add-ons bundled directly from this repository ({id: {"path", "default_on"}}).
-# tools/test_profile.py also reads entries here; optional add-ons start off in addons/bundled.json.
-IN_REPO_ADDONS = {
-    "tooltips": {"path": "addons/tooltips", "default_on": False},
-}
+# In-repo add-ons bundled directly from this repository ({id: {"path", "default_on"}}). Empty: every add-on,
+# Tooltips included, has its own repo and is in BUNDLED. The mechanism stays for a new add-on born in this repo;
+# tools/test_profile.py also reads entries here.
+IN_REPO_ADDONS = {}
 
 # Zenith's own add-ons, in every download unless --no-addons is passed: each a public GPL-3.0 repo in the
-# Zenith-3D-Team organization, fetched from its pinned release tag; "on" is its first state in the download.
+# Zenith-3D-Team organization, fetched from its pinned release tag; "on" is its first state in the download (Tooltips starts off).
 # The add-on id is the repo's name in lower case without "Zenith-" (bundled_id). A new add-on version: release
 # a tag in its repo, then bump the tag here (docs/ADDONS.md, "Zenith's own add-ons").
 BUNDLED = [
@@ -564,16 +629,18 @@ BUNDLED = [
     {"repo": "Zenith-3D-Team/Zenith-Immersive-Weather", "tag": "v0.3.6", "on": True},
     {"repo": "Zenith-3D-Team/Zenith-Cinematic-Camera", "tag": "v0.3.4", "on": True},
     {"repo": "Zenith-3D-Team/Terrain-Elevation", "tag": "v0.1.14", "on": True},
-    # The look add-ons: on in the download too (owner: every add-on on). One look draws at a time (Settings, Graphics,
-    # Look): Cinematic shaders keeps it at the first start; the others' effects run only under their own look.
-    {"repo": "Zenith-3D-Team/Zenith-Cozy-Shaders", "tag": "v0.7.0", "on": True},
-    {"repo": "Zenith-3D-Team/Zenith-Cell-Shaded-Shaders", "tag": "v0.1.0", "on": True},
-    {"repo": "Zenith-3D-Team/Zenith-Grim-Industrial", "tag": "v0.1.0", "on": True},
+    # Optional: off in the download until the player switches it on in Add-ons.
+    {"repo": "Zenith-3D-Team/Zenith-Tooltips", "tag": "v0.1.0", "on": False},
 ]
 
-# The organization's other add-on repos, known (tests and tools find their clones) but not in the downloads:
-# none at present. Same entry shape as BUNDLED; `--addon <its clone>[:off]` bundles one locally.
-OTHER_ADDONS = []
+# The organization's other add-on repos, known (tests and tools find their clones) but not in the downloads: players
+# install them from their releases (the launcher's catalogue, launcher/hub/entries/addons/). Same entry shape as
+# BUNDLED; `--addon <its clone>[:off]` bundles one locally.
+OTHER_ADDONS = [
+    {"repo": "Zenith-3D-Team/Zenith-Cozy-Shaders", "tag": "v0.8.1", "on": False},
+    {"repo": "Zenith-3D-Team/Zenith-Grim-Industrial", "tag": "v0.2.0", "on": False},
+    {"repo": "Zenith-3D-Team/Zenith-Cell-Shaded-Shaders", "tag": "v0.1.0", "on": False},
+]
 
 
 def bundled_id(repo):
@@ -869,7 +936,7 @@ def vendor_label(vendor_runtimes, ship_nvidia=False):
 
 def native_library_problem(path, archs):
     """Why a native library can't ship (missing, unreadable, an architecture or belt_sim_library_init
-    missing), or "" when it can."""
+    missing, a Linux one that can be unloaded, one not built from these sources), or "" when it can."""
     path = pathlib.Path(path)
     if not path.is_file():
         return f"no {path.name} in client/native/bin"
@@ -880,9 +947,7 @@ def native_library_problem(path, archs):
     have = [i["arch"] for i in infos]
     if sorted(have) != sorted(archs):
         return f"{path.name} holds {', '.join(have)}, not {', '.join(archs)}"
-    if not all(native_check.ENTRY in i["exports"] for i in infos):
-        return f"{path.name} does not export {native_check.ENTRY}"
-    return ""
+    return next((f"{path.name} {why}" for why in (native_check.problem(i, sources=NATIVE_SOURCES) for i in infos) if why), "")
 
 
 def require_native(platform, bin_dir=None):
@@ -978,9 +1043,9 @@ NVIDIA_MANIFEST = "zenith-sl-manifest.txt"
 
 
 def copy_nvidia_runtimes(src, folder):
-    """Copy <src>/streamline-built/ (Zenith's Streamline build: three DLLs + zenith-sl-manifest.txt) to
-    <folder>/vendor/nvidia/, all four or an error, each DLL's SHA-256 matching the manifest. Never nvngx_dlss.dll."""
-    built = pathlib.Path(src) / "streamline-built"
+    """Copy <src>/streamline-interposer/ (Zenith's sl.interposer.dll, its manifest and licence texts) to
+    <folder>/vendor/nvidia/, all or an error, the DLL's SHA-256 matching the manifest. Never a file of NVIDIA's own."""
+    built = pathlib.Path(src) / "streamline-interposer"
     missing = [n for n in NVIDIA_FILES if not (built / n).is_file()]
     if missing:
         raise SystemExit(f"--ship-nvidia: {built} lacks {', '.join(missing)} (tools/dlss/build_streamline.ps1)")
@@ -990,7 +1055,7 @@ def copy_nvidia_runtimes(src, folder):
         if len(parts) == 2 and not line.lstrip().startswith("#"):
             pins[parts[1]] = parts[0].lower()
     for n in NVIDIA_FILES:
-        if not n.endswith(".dll"):  # the manifest and Streamline's MIT license.txt
+        if not n.endswith(".dll"):  # the manifest and the licence texts
             continue
         got = hashlib.sha256((built / n).read_bytes()).hexdigest()
         if pins.get(n) != got:
@@ -998,7 +1063,7 @@ def copy_nvidia_runtimes(src, folder):
     (folder / "vendor" / "nvidia").mkdir(parents=True)
     for n in NVIDIA_FILES:
         shutil.copy2(built / n, folder / "vendor" / "nvidia" / n)
-    print(f"  vendor/nvidia: {', '.join(NVIDIA_FILES)} (Zenith's Streamline build; no nvngx_dlss.dll)")
+    print(f"  vendor/nvidia: {', '.join(NVIDIA_FILES)} (Zenith's Streamline interposer; none of NVIDIA's own files)")
 
 
 def copy_vendor_runtimes(src, folder):
@@ -1043,6 +1108,21 @@ def v1_launcher(platform, exe):
     return V1_LAUNCHER + ".sh", text.encode("ascii")
 
 
+def dlss_problems(z):
+    """What stops NVIDIA DLSS in a finished Windows x86_64 zip once the player adds NVIDIA's files: Zenith's own part not
+    complete in vendor/nvidia/, its DLL not matching the manifest beside it, or a file of NVIDIA's own in it."""
+    names = {i.filename.split("/", 1)[-1]: i for i in z.infolist()}
+    found = [f"{n} must not be shipped" for n in names
+             if "nvngx" in n.lower() or n.lower().endswith(("sl.common.dll", "sl.dlss.dll"))]
+    missing = [n for n in NVIDIA_FILES if "vendor/nvidia/" + n not in names]
+    if missing:
+        return found + [f"vendor/nvidia/ lacks {', '.join(missing)}"]
+    text = z.read(names["vendor/nvidia/" + NVIDIA_MANIFEST]).decode("utf-8-sig", "replace")
+    pins = {p[1]: p[0].lower() for p in map(str.split, text.splitlines()) if len(p) == 2 and not p[0].startswith("#")}
+    return found + [f"vendor/nvidia/{n} doesn't match {NVIDIA_MANIFEST}" for n in NVIDIA_FILES if n.endswith(".dll")
+                    and pins.get(n) != hashlib.sha256(z.read(names["vendor/nvidia/" + n])).hexdigest()]
+
+
 def package(godot, platform, version, addons=(), channel="public", models=(), windows_template=None,
             vendor_runtimes=None, ship_nvidia=False, shader_baker=False, extra_packs=(),
             pack_textures="webp", allow_missing_native=False):
@@ -1077,12 +1157,14 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
     shutil.copytree(MOD, folder / "mod" / "factorio-3d-bridge",
                     ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "Thumbs.db"))
     (folder / "server").mkdir()
+    if missing_server_files():
+        sys.exit("server/ scripts call files that SERVER_FILES leaves out: " + ", ".join(missing_server_files()))
     for name in SERVER_FILES:
         shutil.copy2(ROOT / "server" / name, folder / "server" / name)
     for src, dst in DOCS + (DEV_DOCS if dev else []):
         if src.endswith(".md"):
             text = (ROOT / src).read_bytes().decode("utf-8")  # its own line endings kept
-            (folder / dst).write_text(channel_doc(text, channel), encoding="utf-8", newline="")
+            (folder / dst).write_text(zip_links(channel_doc(text, channel), src), encoding="utf-8", newline="")
         else:
             shutil.copy2(ROOT / src, folder / dst)
     shown = "Zenith.app" if platform == "macos" else exe
@@ -1127,9 +1209,9 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
                 continue
             info = zipfile.ZipInfo.from_file(p, f"{folder.name}/{p.relative_to(folder).as_posix()}")
             info.compress_type = zipfile.ZIP_DEFLATED
-            if p.name.endswith(EXECUTABLE):
-                info.external_attr = (0o100755 << 16)
-                info.create_system = 3  # Unix, so unzip on Linux and macOS applies the permissions
+            # Built on Windows a file says "everybody may write"; as Unix, unzip on Linux and macOS applies what is said here.
+            info.external_attr = (0o100755 if p.name.endswith(EXECUTABLE) else 0o100644) << 16
+            info.create_system = 3
             z.writestr(info, p.read_bytes())
         if app_zip:
             # Godot's own zip of Zenith.app, entry by entry with its permissions and links.
@@ -1142,9 +1224,11 @@ def package(godot, platform, version, addons=(), channel="public", models=(), wi
         # (The scan's yes is this run's own --ship-nvidia, never the zip's BUILD.json alone.)
         problems = leak_scan.vendor_problems(out.name, [i.filename for i in zf.infolist()],
                                              bool(ship_nvidia) and leak_scan.zip_ships_nvidia(zf))
+        if windows and vendor_runtimes and (ship_nvidia or not dev):
+            problems += dlss_problems(zf)
     if problems:
         out.unlink()
-        raise SystemExit("vendor files in the wrong place, zip removed: " + "; ".join(problems))
+        raise SystemExit("vendor files wrong, zip removed: " + "; ".join(problems))
     print(f"wrote {out} ({out.stat().st_size // (1024 * 1024)} MB)")
 
 
@@ -1155,7 +1239,7 @@ def main():
                              "art-src/godot-build/out/4.8-clang/)")
     parser.add_argument("--platform", choices=list(PRESETS) + ["supported", "unsupported", "all"], default="windows")
     parser.add_argument("--channel", choices=CHANNELS, default="public",
-                        help="public (the release; no testing tools) or dev (dev: the performance test and debug menu)")
+                        help="public (the release; no testing tools) or dev (the performance test and debug menu)")
     parser.add_argument("--addon", action="append", default=[], help="a local add-on folder to bundle, :off for off (repeatable)")
     parser.add_argument("--no-addons", action="store_true", help="bundle no add-ons")
     parser.add_argument("--addons-dry-run", action="store_true",
@@ -1164,7 +1248,7 @@ def main():
     parser.add_argument("--models", help="a folder of a modeller's models to put in the download's models/" + BUNDLED_ZIP)
     parser.add_argument("--extra-pack", action="append", default=[], metavar="FOLDER",
                         help="another model pack folder (with its pack.json) to zip as it is into the download's "
-                             "models/<folder name>.zip (repeatable; the look add-ons' Cozy and GrimIndustrial)")
+                             "models/<folder name>.zip (repeatable)")
     parser.add_argument("--zenith-zip", "--default-zip", dest="zenith_zip", metavar="OUT",
                         help="with --models: write that " + BUNDLED_ZIP + " to OUT and nothing else (--default-zip: its old name)")
     parser.add_argument("--pack-textures", choices=PACK_TEXTURES, default="webp",
@@ -1177,7 +1261,7 @@ def main():
                         help="a folder holding amd/ (tools/release/fetch_vendor_runtimes.py) to put in the Windows "
                              "x86_64 download's vendor/amd/; none (default): no vendor files")
     parser.add_argument("--ship-nvidia", action="store_true",
-                        help="with --vendor-runtimes: also put Zenith's Streamline build (<dir>/streamline-built/) in the "
+                        help="with --vendor-runtimes: also put Zenith's Streamline interposer (<dir>/streamline-interposer/) in the "
                              "Windows x86_64 download's vendor/nvidia/ (never nvngx_dlss.dll); default off")
     parser.add_argument("--allow-missing-native", action="store_true",
                         help="package a platform whose native library (client/native/bin) is missing or wrong without "
@@ -1207,7 +1291,9 @@ def main():
     except SystemExit as exc:
         sys.exit(str(exc))
     if args.ship_nvidia and not vendor:
-        sys.exit("--ship-nvidia needs --vendor-runtimes <dir> (its streamline-built/ folder)")
+        sys.exit("--ship-nvidia needs --vendor-runtimes <dir> (its streamline-interposer/ folder)")
+    if vendor and args.channel == "public" and not args.ship_nvidia:
+        sys.exit("a public download with vendor files needs --ship-nvidia: without Zenith's Streamline build players can't add DLSS")
     if args.zenith_zip:
         if not args.models:
             sys.exit("--zenith-zip needs --models <folder>")
@@ -1220,9 +1306,12 @@ def main():
     except ValueError as exc:
         sys.exit(str(exc))
     groups = {"all": list(PRESETS), "supported": SUPPORTED, "unsupported": list(UNSUPPORTED)}
+    platforms = groups.get(args.platform, [args.platform])
+    if not args.allow_missing_native:  # before anything is zipped: no library that wasn't built from these sources ships
+        for platform in platforms:
+            require_native(platform)
     models = bundled_models(args.models) if args.models else []
     addons = gather_addons(args)
-    platforms = groups.get(args.platform, [args.platform])
     require_godot_48(args.godot, platforms, template)
     for platform in platforms:
         package(args.godot, platform, version, addons, args.channel, models, template,

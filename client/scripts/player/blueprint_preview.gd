@@ -20,6 +20,7 @@ const WorldMirror := preload("res://scripts/world/world.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Ghosts := preload("res://scripts/world/ghosts.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
 const AltArrows := preload("res://scripts/world/alt_arrows.gd")
@@ -44,6 +45,8 @@ const DEPTH_PRIORITY := 1
 const COLOR_PRIORITY := 2
 ## A model not read yet is waited for this long before the layout goes on without it (a box).
 const MODEL_WAIT_MSEC := 3000
+## Entities built between two looks at the clock (64 took 2 ms on a fast PC, most of a frame's share).
+const BUILD_STEP := 16
 ## Tiles a world entity's footprint may reach past its chunk (a silo is 9 x 9): its neighbours' are
 ## looked at within this of a chunk when indexing it.
 const REACH := 6.0
@@ -77,8 +80,12 @@ var xprops := Callable()
 var refused := Callable()
 ## UiModel (optional): used to check `character_info["cde"]` (cliff deconstruction enabled) for forced mode.
 var ui_model = null
+## The 2D map's (map_planner.gd): laid out and checked as ever, but no models are read or drawn.
+var flat := false
 
 var _material: ShaderMaterial
+var _picture_materials := {}  # _material with a model's own picture (Ghosts.with_picture)
+var _pictures_for := -1  # ModelPacks.version they were made for
 ## What is laid out: the caller's key, entries, tiles, turn and flip.
 var _key: Variant = null
 var _entries: Array = []
@@ -120,6 +127,7 @@ var _items: Array = []  # [proto, local centre, footprint (as turned), Mesh or n
 ## What is drawn: its entities (as _items), each model's MultiMesh, and which are red.
 var _shown: Array = []
 var _mm_of := {}
+var _mm_more := {}  # Mesh -> the other MultiMeshes of a model with several pictures, instance for instance the same
 var _shown_xfs := {}  # Mesh -> Array of Transform3D, as the MultiMeshes were filled
 var _bad := PackedByteArray()
 ## The check round the entities: the next one, how many still to check for the latest state.
@@ -131,6 +139,7 @@ var _check_left := 0
 var _native_bp: Object = null
 ## Time spent and entities laid out and checked, for tests and probes.
 var usec_spent := 0
+var _listing := false
 var laid_out := 0
 var checked := 0
 
@@ -156,6 +165,7 @@ func _ready() -> void:
 	if world != null:
 		world.entities_changed.connect(_on_changed)
 		world.tiles_changed.connect(_on_changed)
+		world.world_reset.connect(_on_world_reset)
 
 
 ## Draws `entries` ([{"p": proto id, "at": offset from the middle (tiles), "d", "x"?: the model's
@@ -165,7 +175,8 @@ func _ready() -> void:
 ## `mode` is Factorio's build mode for what stands in the way: 0 normal, 1 forced (trees and rocks
 ## are marked for deconstruction instead), 2 super-forced (everything in the way is). Call every
 ## frame while it shows: the layout and the check go on a slice a frame.
-func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2, turn: int, mirror: bool, mode: int) -> void:
+func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2, turn: int, mirror: bool, mode: int, listed_usec := 0) -> void:
+	_listing = false
 	if world == null or (entries.is_empty() and tiles.is_empty()):
 		clear()
 		return
@@ -185,7 +196,7 @@ func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2,
 		if sig != _alt_sig:
 			_apply_alt_state(sig)
 		return
-	var t0 := Time.get_ticks_usec()
+	var t0 := Time.get_ticks_usec() - listed_usec  # (this frame's share of listing them counts)
 	var allow := FrameBudget.grant(&"blueprint")
 	_work(t0, allow)
 	var used := Time.get_ticks_usec() - t0
@@ -193,15 +204,22 @@ func show_blueprint(key: Variant, entries: Array, tiles: Array, centre: Vector2,
 	FrameBudget.spent(&"blueprint", used, (_entries.size() if _stage != 0 else 0) + _check_left)
 
 
+## A blueprint is held whose entities are still being listed (planner_ui.gd held_preview_step): nothing drawn yet.
+func wait_for_list() -> void:
+	clear()
+	_listing = true
+
+
 ## Nothing held any more: hidden (the layout is kept, should the same blueprint come back).
 func clear() -> void:
+	_listing = false
 	visible = false
 	_centre = Vector2.INF
 
 
 ## The layout is drawn and every entity checked where it stands now.
 func settled() -> bool:
-	return _stage == 0 and _check_left == 0
+	return _stage == 0 and _check_left == 0 and not _listing
 
 
 ## For tests: the drawn entities ([proto, local centre, footprint, Mesh or null, instance]).
@@ -211,6 +229,29 @@ func shown_items() -> Array:
 
 func is_bad(i: int) -> bool:
 	return i >= 0 and i < _bad.size() and _bad[i] == 1
+
+
+## Which are red, one byte (0 or 1) for each of shown_items().
+func bad_flags() -> PackedByteArray:
+	return _bad
+
+
+## The layout is whole (what is in its way may still be looked at).
+func laid() -> bool:
+	return _stage == 0
+
+
+## The middles of its tiles as turned and flipped, offsets from the middle.
+func tile_middles() -> PackedVector2Array:
+	var out := PackedVector2Array()
+	for t: Vector2 in _tiles:
+		var c := t + Vector2(0.5, 0.5)
+		if _mirror:
+			c.x = -c.x
+		for q in _turn:
+			c = Vector2(-c.y, c.x)
+		out.append(c)
+	return out
 
 
 func bad_count() -> int:
@@ -319,7 +360,7 @@ func _step_place() -> void:
 	_i = int(res.get("next", _entries.size()))
 	if bool(res.get("done", true)):
 		turret_spots = res.get("turret_spots", [])
-		_stage = 2
+		_stage = 4 if flat else 2  # (4: no joins and models to wait for)
 		_i = 0
 
 
@@ -463,7 +504,7 @@ func _step_build() -> void:
 	if nat == null:
 		_stage = 5
 		return
-	var rows: Array = nat.call("bp_get_build_slice", _i, 64)
+	var rows: Array = nat.call("bp_get_build_slice", _i, BUILD_STEP)
 	if rows.is_empty():
 		_i = _entries.size()
 	else:
@@ -480,6 +521,9 @@ func _step_build() -> void:
 			var b_ends := int(pa[5])
 			var size: Vector2i = pa[6]
 			var gpos: Vector2 = pa[7]
+			if flat:
+				_items.append([proto, at, size, null, -1])
+				continue
 			var flip := Basis.from_scale(Vector3(-1, 1, 1)) if flipped else Basis.IDENTITY
 			var fb: Variant = world._fluid_ports.get(proto.id) if world != null else null
 			var pieces := Ghosts.ghost_pieces(proto.name, proto.type, extra, dir, gpos, b_ends, flip, 0, fb) \
@@ -552,17 +596,19 @@ func _step_fill() -> void:
 	var list: Array = _xfs[_fill_meshes[_fill_m]]
 	var buf: PackedFloat32Array = nat.call("bp_pack_transforms", list, 0, -1) if nat != null else PackedFloat32Array()
 	_filled.append([_fill_meshes[_fill_m], buf, list.size()])
+	Ghosts.by_picture(_fill_meshes[_fill_m])  # (taken apart by its pictures here, a model a step, not all in _install)
 	_fill_m += 1
 
 
 func _install() -> void:
+	_mm_more.clear()
 	for c in get_children():
 		remove_child(c)
 		c.queue_free()
 	_mm_of.clear()
 	for f in _filled:
 		_mm_of[f[0]] = _add(f[0], f[1], int(f[2]), _material)
-	if _tile_count > 0:
+	if _tile_count > 0 and not flat:
 		_add(Visuals.box_mesh(), _tile_buf, _tile_count, _material)
 	var nat := _nat()
 	for card in _cards:
@@ -584,7 +630,31 @@ func _install() -> void:
 	_apply_alt_state(_current_alt_sig())
 
 
+## `_material`: a model whose surfaces have pictures of their own is drawn with them, one MultiMesh a picture.
 func _add(mesh: Mesh, buf: PackedFloat32Array, n: int, material: Material) -> MultiMesh:
+	if material != _material:
+		return _add_one(mesh, buf, n, material)
+	if _pictures_for != ModelPacks.version:
+		_pictures_for = ModelPacks.version
+		_picture_materials.clear()
+	var first: MultiMesh = null
+	for part: Array in Ghosts.by_picture(mesh):
+		var mm := _add_one(part[0], buf, n, Ghosts.with_picture(_material, part[1], _picture_materials))
+		if first == null:
+			first = mm
+		else:
+			_mm_more.get_or_add(mesh, []).append(mm)
+	return first
+
+
+## Instance `i` of `mesh` red or not, in every picture's MultiMesh.
+func _tell(mesh: Mesh, i: int, col: Color) -> void:
+	(_mm_of[mesh] as MultiMesh).set_instance_custom_data(i, col)
+	for mm: MultiMesh in _mm_more.get(mesh, []):
+		mm.set_instance_custom_data(i, col)
+
+
+func _add_one(mesh: Mesh, buf: PackedFloat32Array, n: int, material: Material) -> MultiMesh:
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
 	mm.use_custom_data = true
@@ -616,10 +686,10 @@ func _step_check(t0: int, allow: int) -> void:
 		var it: Array = _shown[i]
 		var col := Color(float(b), 0.0, 0.0, 0.0)
 		if it[3] != null:
-			(_mm_of[it[3]] as MultiMesh).set_instance_custom_data(int(it[4]), col)
+			_tell(it[3], int(it[4]), col)
 		if it.size() > 5:
 			for pair: Array in (it[5] as Array):
-				(_mm_of[pair[0]] as MultiMesh).set_instance_custom_data(int(pair[1]), col)
+				_tell(pair[0], int(pair[1]), col)
 
 
 func _can_decon_cliffs() -> bool:
@@ -632,6 +702,13 @@ func _on_changed(c: Vector2i) -> void:
 	var nat := _nat()
 	var touched := bool(nat.call("bp_on_changed", c)) if nat != null else false
 	if touched and visible:
+		_again()
+
+
+## The world was forgotten: what was indexed of it too, and a held blueprint is checked again.
+func _on_world_reset() -> void:
+	_forget_index()
+	if visible:
 		_again()
 
 
@@ -666,6 +743,8 @@ func _current_alt_sig() -> Array:
 
 func _apply_alt_state(sig: Array) -> void:
 	_alt_sig = sig
+	if flat:
+		return
 	var on := bool(sig[0])
 	if not on:
 		if _alt_root != null:

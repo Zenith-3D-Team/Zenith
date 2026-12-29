@@ -95,6 +95,7 @@ func _init() -> void:
 
 
 func _run() -> void:
+	_long_wait()
 	var times := []
 	for with_events in [true, false]:
 		for tpf in [1, 2, 6]:
@@ -105,6 +106,46 @@ func _run() -> void:
 			"events (hand-off)" if t[0] else "samples only", t[1], r["new_ms"], r["arms"], r["compared"]])
 	print("inserter_pose_native_test: %s (%d passed, %d failed)" % ["PASS" if fails == 0 else "FAIL", passes, fails])
 	quit(1 if fails > 0 else 0)
+
+
+## An hour of a hand that waits: six cycles, then a sync every 330 ticks with nothing changed, then it starts again.
+func _long_wait() -> void:
+	var pn: Object = ClassDB.instantiate("InserterPoseNative")
+	var slot: int = pn.add_arm()
+	var k := 0.0
+	for c in 6:
+		pn.add_event(slot, k + 10.0, Swing.Ev.PICKED, 1, 3, 0, 1.0, 0.0, 0)
+		pn.add_event(slot, k + 40.0, Swing.Ev.DROPPED, 0, 3, 0, -1.0, 0.0, 0)
+		k += 60.0
+	var sizes := []
+	for i in 655:  # one hour
+		k += 330.0
+		pn.add_event(slot, k, Swing.Ev.SYNC, 0, 0, 0, 1.0, 0.0, 0)
+		pn.add_sample(slot, k, 0.0, 1.0, 0, false)
+		if i % 164 == 163 or i == 654:
+			sizes.append((pn.arm_state(slot)["ev_ticks"] as PackedFloat64Array).size())
+	var waiting: PackedFloat64Array = pn.pose_one(slot, k - 5000.0, true, 0.0)
+	check(waiting[3] == 0.0 and waiting[4] == 0.0, "a waiting hand holds nothing")
+	check(int(sizes[-1]) <= 24, "events of a waiting hand stay few (%s)" % [sizes])
+	pn.add_event(slot, k + 10.0, Swing.Ev.PICKED, 1, 3, 0, 1.0, 0.0, 0)
+	pn.add_sample(slot, k + 10.0, 0.0, 1.0, 3, false)
+	var p: PackedFloat64Array = pn.pose_one(slot, k + 10.0, true, 0.0)
+	check(p[3] == 3.0 and p[4] == 1.0, "the item of the pick after a long wait")
+	# Working again: the longest step (the one that lets go of what was kept from before the wait).
+	var worst := 0
+	k += 10.0
+	for i in 8:
+		var t0 := Time.get_ticks_usec()
+		pn.add_event(slot, k + 30.0, Swing.Ev.DROPPED, 0, 3, 0, -1.0, 0.0, 0)
+		pn.add_event(slot, k + 60.0, Swing.Ev.PICKED, 1, 3, 0, 1.0, 0.0, 0)
+		worst = maxi(worst, Time.get_ticks_usec() - t0)
+		k += 60.0
+	print("an hour waiting: events kept %s; the longest step when it works again %d us" % [sizes, worst])
+	# A status that keeps changing with no cycle stays within the cap.
+	for i in 2000:
+		k += 330.0
+		pn.add_event(slot, k + 330.0, Swing.Ev.STATUS, 1, 3, i % 2 * 4, 1.0, 0.0, 0)
+	check((pn.arm_state(slot)["ev_ticks"] as PackedFloat64Array).size() <= 512, "events kept at most 512")
 
 
 func _scenario(with_events: bool, tpf: int, seed_v: int) -> Dictionary:

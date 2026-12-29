@@ -81,11 +81,14 @@ if (-not (Test-Path $Factorio)) {
 # data\saves too: /server-save writes there, and Factorio stops the game if it's missing.
 New-Item -ItemType Directory -Force -Path $mods, (Join-Path $data "saves"), (Split-Path $Save -Parent) | Out-Null
 $readData = (Resolve-Path (Join-Path (Split-Path $Factorio -Parent) "..\..\data")).Path
-@"
+$config = @"
 [path]
 read-data=$readData
 write-data=$data
-"@ | Set-Content -Encoding ASCII (Join-Path $data "config.ini")
+
+"@
+# UTF-8, for folders with letters ASCII doesn't have, and without the byte order mark that -Encoding UTF8 writes: Factorio can't read that.
+[IO.File]::WriteAllText((Join-Path $data "config.ini"), $config, (New-Object System.Text.UTF8Encoding($false)))
 
 # RCON lets tools/rcon.py send console commands; the password stays in the untracked data folder.
 $passwordFile = Join-Path $data "rcon-password.txt"

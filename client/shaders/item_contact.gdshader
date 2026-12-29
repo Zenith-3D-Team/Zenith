@@ -1,10 +1,11 @@
 // Contact shading under loose items (item_cards.gd contact): the soft dark rim round an item where it
-// lies on a belt or the ground, as contact_shade.gdshader draws round a building's foot (the same profile,
-// strength and rim width; the debug menu's sliders move both). Without it items on belts looked stood
+// lies on a belt or the ground, as contact_shade.gdshader draws round a building's foot (the debug
+// menu's strength and rim width sliders move both). Without it items on belts looked stood
 // above the belt rather than on it (owner: "contact shadows for items on belts?").
 //
-// One more surface on each kind's mesh (so it is drawn by the kind's own MultiMesh, placed on the GPU
-// with its items by belt_place(): nothing per item on the CPU, one more instanced draw a kind): a box round
+// Hybrid uses one upward quad in the closest belt batch. UV.y is the model mask slot plus one. The
+// depth test hides it behind cargo, and the receiver check accepts a flush belt but rejects gaps.
+// Mesh mode uses the same placement and vertex format with the legacy decal volume instead: a box round
 // the item's footprint reaching down from its base, drawn in the alpha pass as a decal. Each pixel the box
 // covers reads the opaque scene's depth there (the copy the cloud shadows already take each frame), and
 // darkens it by how far the surface there is outside the item's footprint and how far below its base: so the
@@ -22,8 +23,14 @@ render_mode world_vertex_coords, unshaded, blend_mul, depth_draw_never, cull_bac
 #include "res://shaders/ground_height.gdshaderinc"
 
 uniform sampler2D depth_texture : hint_depth_texture, filter_nearest;
+uniform sampler2D item_masks : filter_linear, repeat_disable, hint_default_white;
+uniform vec2 mask_grid = vec2(16.0, 64.0);
+uniform float mask_margin = 0.075;
+uniform float mask_range = 0.1;
 // Shown (Settings > Graphics > Contact shading; item_cards.gd sets it).
 uniform bool on = true;
+uniform bool belt_footprint = false;
+uniform float footprint_range = 30.0;
 // The rim's darkness at the footprint's edge and its falloff (tiles): contact_shade.gdshader's, and the
 // debug menu's Contact strength and rim width sliders set both. `strength` scales it for items.
 uniform float rim_dark = 0.47;
@@ -53,14 +60,16 @@ uniform float profile_gamma = 2.2;
 // Tilt-invariant pixel scale + outer taper that avoids packed-neighbor double-darkening (--item-contact-decal=old: false).
 uniform bool tilt_invariant = true;
 
-varying flat vec3 base;    // the item's base, world
+varying flat float footprint_fade;
+varying flat vec2 origin_xz; // item origin, stable even far from the world origin
 varying flat vec3 axes;    // its turn (cos, sin) and scale
 varying flat vec4 rect;    // CUSTOM0
 varying flat float cam_px; // tilt-invariant world tiles per screen pixel at the item
-varying vec3 box_world;
+varying vec3 receiver;     // world xz and the base height over this part of the belt
 
 void vertex() {
-	bool hide = !on;
+	bool hide = !on || (belt_footprint && footprint_range <= 0.0);
+	footprint_fade = 0.0;
 	vec3 o = vec3(0.0);
 	vec3 ax = vec3(1.0, 0.0, 0.0);
 	if (!hide) {
@@ -98,7 +107,7 @@ void vertex() {
 				}
 			}
 		} else if (belt_base == -2) {
-			if (INSTANCE_CUSTOM.x >= 64.0 || f3d_belt_clock < INSTANCE_CUSTOM.w) {
+			if (INSTANCE_CUSTOM.x >= 64.0 || f3d_belt_clock < INSTANCE_CUSTOM.w || v2_far_owns(o.xz)) {
 				hide = true;
 			}
 #ifndef BELT_NO_VIEW_CULL
@@ -110,7 +119,17 @@ void vertex() {
 		}
 	}
 	float v_cam_px = fade_to;
-	if (!hide) {
+	if (!hide && belt_footprint) {
+		// Fade once per quad, including subpixel rims when the camera zooms far out.
+		float dist = use_anchor ? length(o.xz - anchor_pos.xz) : length(o - INV_VIEW_MATRIX[3].xyz);
+		float clip_w = (PROJECTION_MATRIX * (VIEW_MATRIX * vec4(o, 1.0))).w;
+		v_cam_px = 2.0 * clip_w / max(abs(PROJECTION_MATRIX[0][0]) * VIEWPORT_SIZE.x, 0.001);
+		hide = dist >= footprint_range || clip_w <= 0.0 || v_cam_px >= fade_to;
+		if (!hide) {
+			footprint_fade = (1.0 - smoothstep(footprint_range * 0.5, footprint_range, dist))
+					* (1.0 - smoothstep(fade_from, fade_to, v_cam_px));
+		}
+	} else if (!hide) {
 		// Horizontal pixel scale perpendicular to the view ray (tiles per pixel): invariant to camera tilt.
 		vec4 c0 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o, 1.0);
 		vec4 c1 = PROJECTION_MATRIX * VIEW_MATRIX * vec4(o + INV_VIEW_MATRIX[0].xyz, 1.0);
@@ -126,31 +145,34 @@ void vertex() {
 	if (hide) {
 		VERTEX = vec3(0.0);
 		axes = vec3(1.0, 0.0, 1.0);
-		base = vec3(0.0);
+		origin_xz = vec2(0.0);
 		rect = CUSTOM0;
 		cam_px = fade_to;
-		box_world = vec3(0.0);
+		receiver = vec3(0.0);
 	} else {
 		float s = max(length(ax.xz), 1.0e-4);
-		float h = ground_h(o.xz);  // one height for the whole box: an item is small
+		// Follow the deck's vertex height on slopes, with the same single terrain lookup.
+		float h = ground_h(belt_footprint ? VERTEX.xz : o.xz);
 		VERTEX.y += h;
 		// (cos, sin) of the turn: belt_place turns x to (c, 0, -s).
 		axes = vec3(ax.x / s, -ax.z / s, s);
-		base = vec3(o.x, o.y + h + UV.x * s, o.z);
+		origin_xz = o.xz;
 		rect = CUSTOM0;
 		cam_px = v_cam_px;
-		box_world = VERTEX;
+		receiver = vec3(VERTEX.x, o.y + h + UV.x * s, VERTEX.z);
 	}
 }
 
 void fragment() {
 	// Legacy ground-projected pixel size (computed before any discard so quad derivatives stay valid).
-	float legacy_px = max(length(dFdx(box_world.xz)), length(dFdy(box_world.xz)));
+	float legacy_px = max(length(dFdx(receiver.xz)), length(dFdy(receiver.xz)));
 	// Tilt-invariant pixel scale avoids low-pitch dFdy foreshortening that prematurely faded/blurred rims.
-	float px = tilt_invariant ? cam_px : legacy_px;
+	float px = (belt_footprint || tilt_invariant) ? cam_px : legacy_px;
 	float fade = 1.0;
-	if (use_anchor) {
-		float ad = length(base.xz - anchor_pos.xz);
+	if (belt_footprint) {
+		fade = footprint_fade;
+	} else if (use_anchor) {
+		float ad = length(origin_xz - anchor_pos.xz);
 		if (ad >= anchor_fade_to) {
 			discard;
 		}
@@ -162,33 +184,51 @@ void fragment() {
 		fade = 1.0 - smoothstep(fade_from, fade_to, px);
 	}
 	float depth = texture(depth_texture, SCREEN_UV).r;
-	vec4 wp = INV_VIEW_MATRIX * INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0);
+	vec4 wp = INV_VIEW_MATRIX * (INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, depth, 1.0));
 	vec3 pos = wp.xyz / wp.w;
-	float gap = base.y - pos.y;
+	float gap = receiver.y - pos.y;
 	if (gap < min_gap || gap >= gap_gone) {
 		discard;
 	}
 	// Back into the item's own frame (belt_path.gdshaderinc's turn, undone), in its mesh's units.
-	vec2 w = (pos.xz - base.xz) / axes.z;
+	vec2 w = (pos.xz - origin_xz) / axes.z;
 	vec2 local = vec2(axes.x * w.x - axes.y * w.y, axes.y * w.x + axes.x * w.y) - rect.xy;
 	vec2 half_size = max(rect.zw, vec2(0.01));
-	float corner = min(half_size.x, half_size.y) * 0.5;
-	vec2 q = abs(local) - (half_size - vec2(corner));
-	float d = (length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner) * axes.z;
+	float d;
+	if (belt_footprint && UV.y > 0.5) {
+		// Use the actual projected triangles, including holes and separate pieces.
+		float slot = round(UV.y) - 1.0;
+		vec2 cell = vec2(mod(slot, mask_grid.x), floor(slot / mask_grid.x));
+		vec2 st = 0.5 + 0.5 * local / (rect.zw + vec2(mask_margin));
+		vec2 texel = clamp(st * mask_grid.y, vec2(0.5), vec2(mask_grid.y - 0.5));
+		vec2 at = (cell * mask_grid.y + texel) / vec2(textureSize(item_masks, 0));
+		d = textureLod(item_masks, at, 0.0).r * mask_range * axes.z;
+	} else {
+		float corner = min(half_size.x, half_size.y) * (belt_footprint ? 1.0 : 0.5);
+		vec2 q = abs(local) - (half_size - vec2(corner));
+		d = (length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - corner) * axes.z;
+	}
 	if (d >= reach) {
 		discard;
 	}
-	float eff_falloff = min(rim_falloff, reach * 0.55);
-	float k = max(eff_falloff, px * 0.7);
 	float dd = max(d, 0.0);
-	// Taper smoothly from footprint edge (0 -> reach) so packed neighbors overlapping at ~reach/2 halve each
-	// other's blend_mul contribution instead of double-darkening; legacy mode starts tapering at reach * 0.5.
-	float outer_taper = tilt_invariant ? (1.0 - smoothstep(0.0, reach, dd)) : (1.0 - smoothstep(reach * 0.5, reach, dd));
-	float rim = rim_dark * (eff_falloff / k) * exp(-dd / k) * outer_taper;
+	float rim;
+	if (belt_footprint) {
+		// One smooth fade over the available slat. Applying the box's exponential as well
+		// left almost all of a packed plate's visible contact in the first filtered pixel.
+		float width = clamp(rim_falloff, 0.0001, reach);
+		rim = rim_dark * (1.0 - smoothstep(0.0, width, dd));
+	} else {
+		float eff_falloff = min(rim_falloff, reach * 0.55);
+		float k = max(max(eff_falloff, px * 0.7), 0.0001);
+		float outer_taper = 1.0 - smoothstep(tilt_invariant ? 0.0 : reach * 0.5, reach, dd);
+		rim = rim_dark * (eff_falloff / k) * exp(-dd / k) * outer_taper;
+	}
 	// Inside the footprint: the rim's darkness at the edge, easing to `inner` of it at the middle.
 	float mid = min(half_size.x, half_size.y) * axes.z;
 	rim *= d < 0.0 ? mix(1.0, inner, clamp(-d / max(mid, 0.01), 0.0, 1.0)) : 1.0;
-	float gap_enter = tilt_invariant ? smoothstep(min_gap, min_gap + 0.012, gap) : 1.0;
+	// A flush deck must get full contact strength even at zero gap.
+	float gap_enter = (!belt_footprint && tilt_invariant) ? smoothstep(min_gap, min_gap + 0.012, gap) : 1.0;
 	float dark = rim * strength
 		* gap_enter
 		* (1.0 - smoothstep(gap_full, gap_gone, gap))

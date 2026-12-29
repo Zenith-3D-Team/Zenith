@@ -40,7 +40,10 @@ def drives(p):
         for t in (-1,1):
             p.cyl('steel',loc(3.178,1.404,t*.38),loc(3.178,1.404,t*.43),.107,6)
         p.beam('black',loc(2.802,.742),loc(3.186,1.405),.471,.319)
-        p.beam('ochre',loc(2.719,.944),loc(3.042,1.487),.384,.104)
+        # A forked hydraulic shoe and bright ram in place of a solid painted block.
+        for side in (-1,1):
+            p.beam('gunmetal',loc(2.719,.944,side*.177),loc(3.042,1.487,side*.177),.088,.104)
+        p.cyl('steel',loc(2.719,.947),loc(3.055,1.489),.073,6,caps=False)
         p.beam('gunmetal',loc(3.238,1.394),loc(3.523,.826),.426,.299)
         p.pipe('black',[loc(3.531,.775),loc(3.534,1.223),
                         loc(3.402,1.434),loc(3.27,1.451)],.062,6)
@@ -53,8 +56,8 @@ def deck(p):
         diagonal = 7.72 if x<0 and y>0 else 8.24
         return polar(k*min(4.46/max(abs(x),abs(y)),diagonal/(abs(x)+abs(y))),a,z)
     sections = [(3.81,.49),(3.71,.64),(3.56,1.04),(3.31,1.24),(3.19,1.24),
-                (3.12,1.19),(2.73,.546),(2.64,.428),(2.625,.335)]
-    mats = ['black','iron','deck','steel','gunmetal','collar','gunmetal','black']
+                (3.12,1.19),(2.86,1.012),(2.67,.68),(2.64,.428),(2.625,.335)]
+    mats = ['black','iron','deck','iron','gunmetal','rustic_steel','iron','black','black']
     for i in range(40):
         a,b = tau*i/40,tau*(i+1)/40
         aa,bb = outer(a,.984,.49),outer(b,.984,.49)
@@ -64,15 +67,16 @@ def deck(p):
         for j,mat in enumerate(mats):
             r,z = sections[j]
             s,t = sections[j+1]
-            edge = .003 if j in (2,5) else 0
+            edge = .005 if j in (2,5,6) and i%2==0 else 0
             if edge:
                 p.face('black',[polar(r,a,z),polar(r,a+edge,z),polar(s,a+edge,t),polar(s,a,t)])
             p.face(mat,[polar(r,a+edge,z),polar(r,b,z),polar(s,b,t),polar(s,a+edge,t)],
                    [(0,1),(1,1),(1,0),(0,0)])
-    for i in range(20):
-        a=tau*(i+.5)/20
-        if all(cos(a+.35+k*tau/3)<.99 for k in range(3)):
-            fastener(p,*polar(3.255,a,1.237),.066)
+    for i in range(10):
+        a=tau*(i+.5)/10
+        # Hooded warning lamps on the sloped side, clear of the door sweep.
+        p.cyl('iron',polar(2.73,a,.707),polar(2.634,a,.765),.071,6,caps=False)
+        p.cyl('signal_red',polar(2.65,a,.75),polar(2.626,a,.769),.042,6)
     # Leave the full 0.14 drop path under each sliding door clear.
     for i in range(40):
         a,b=tau*i/40,tau*(i+1)/40
@@ -93,39 +97,59 @@ def paint_leaf(p, top):
             if e>=0:
                 pts.append(b)
         return pts
-    for k in range(-7,8):
-        lo=k*.586+.11
-        pts=cut(cut(top,lo,1),lo+.586,-1)
+    pitch=.516
+    # Each band spans a range of x+y. Cover every clipped corner of the aperture.
+    for k in range(-8,8):
+        lo=k*pitch+.11
+        pts=cut(cut(top,lo,1),lo+pitch,-1)
         if len(pts)>2:
-            uv=[(.5+(x-y)/7.6,(x+y-lo)/.586) for x,y,z in pts]
+            uv=[(.5+(x-y)/7.6,(x+y-lo)/pitch) for x,y,z in pts]
             p.face('gate' if k%2 else 'black',pts,uv)
 
 
 def hatches(m):
-    """Two door leaves with a continuous warning pattern and separate service leads."""
+    """Interlocking doors. Clip the painted face to both sides of a shared dogleg seam."""
+    # Knots on the 40-sided circular rim avoid sliver triangles at the stripe cuts.
+    arc=[polar(APERTURE,-pi/2+pi*i/20,.178) for i in range(21)]
+    seam=[(0,0.),(3,-.14),(8,-.14),(9,.205),(11,.205),(12,-.14),(17,-.14),(20,0.)]
     for side,suffix in ((1,'e'),(-1,'w')):
         p=m.part('anim_door_silo_'+suffix)
-        start = -pi/2 if side>0 else pi/2
-        rim=[polar(APERTURE,start+pi*i/20,.150) for i in range(21)]
-        top=[(x,y,.178) for x,y,z in rim]
-        paint_leaf(p,top)
-        p.face('black',rim[::-1])
-        for i in range(len(rim)):
-            p.face('iron',[rim[i-1],rim[i],top[i],top[i-1]])
-        for y in (-2.05,-1.26,-.47,.47,1.26,2.05):
+        rim=[(side*x,y,z) for x,y,z in arc]
+        for (i,x0),(j,x1) in zip(seam,seam[1:]):
+            y0,y1=arc[i][1],arc[j][1]
+            top=rim[i:j+1]
+            if j<20:
+                top.append((x1,y1,.178))
+            if i>0:
+                top.append((x0,y0,.178))
+            top=top[::side]
+            paint_leaf(p,top)
+            p.face('black',[(x,y,.150) for x,y,z in top[::-1]])
+            p.face('black',[(x0,y0,.15),(x0,y0,.178),(x1,y1,.178),(x1,y1,.15)][::side])
+            # Raised steel lip. Pull both ends back so the runners stay inside the sill.
+            lo=max(y0,-2.58)
+            hi=min(y1,2.58)
+            lip=[(x0+(x1-x0)*(y-y0)/(y1-y0)+side*d,y,.15)
+                 for y,d in ((lo,.003),(lo,.089),(hi,.089),(hi,.003))]
+            p.prism('iron',lip,(0,0,.148))
+        for a,b in zip(rim,rim[1:]):
+            p.face('iron',[(a[0],a[1],.15),(b[0],b[1],.15),b,a][::side])
+        for y in (-1.98,-1.10,-.39,.39,1.10,1.98):
             end = sqrt(2.62**2-(abs(y)+.077)**2)
-            p.box('black',(side*(end+.045)/2,y,.219),(end-.045,.138,.091))
-            p.box('gunmetal',(side*(end+.047)/2,y,.268),(end-.047,.095,.019))
-            fastener(p,side*.23,y,.276,.037)
+            offset=.205 if abs(y)<.415 else -.14
+            start=.081+side*offset
+            p.box('black',(side*(end+start)/2,y,.219),(end-start,.138,.091))
+            p.box('gunmetal',(side*(end+start)/2,y,.268),(end-start,.089,.019))
+            fastener(p,side*.23+offset,y,.276,.037)
         for x in (.86,1.69):
             end=sqrt(2.593**2-x*x)
             p.box('iron',(side*x,0,.193),(.065,end*2,.040))
-        p.box('gunmetal',(side*.055,0,.236),(.107,5.205,.118))
-        p.box('black',(side*.24,0,.208),(.276,.52,.077),.018)
+        p.box('black',(side*.24+.205,0,.208),(.276,.52,.077),.018)
         p.box('iron',(side*2.29,0,.213),(.343,.57,.081),.018)
         for k in (-1,1):
-            pts=[(side*x,y*k,z) for x,y,z in ((.233,.121,.241),(.47,.121,.267),
-                 (.89,.213,.269),(1.34,.151,.274),(1.75,.112,.269),(2.24,.174,.248))]
+            pts=[(.205+side*.233,k*.121,.241),(.205+side*.47,k*.121,.267),
+                 (side*.91,k*.213,.269),(side*1.34,k*.151,.274),
+                 (side*1.75,k*.112,.269),(side*2.24,k*.174,.248)]
             p.pipe(('red' if side<0 else 'green') if k==1 else 'black',pts,.039,5)
         p.box('steel',(side*1.34,0,.287),(.086,.457,.054))
 
@@ -173,7 +197,7 @@ def compressor(m):
     p.cyl('gunmetal',axis(-3.68),axis(-2.25),.689,18,r2=.47)
     p.cyl('olive',axis(-3.17),axis(-2.64),.661,18,r2=.58,caps=False)
     p.ring('iron',axis(-4.063),axis(-3.659),.766,.659,20)
-    p.ring('steel',axis(-4.085),axis(-4.025),.775,.652,20)
+    p.ring('rustic_steel',axis(-4.085),axis(-4.025),.775,.652,20)
     p.cyl('black',axis(-3.74),axis(-3.659),.655,18)
     p.cyl('steel',axis(-3.89),axis(-3.702),.118,10)
     for t,r in ((-3.56,.713),(-3.21,.687),(-2.66,.597)):
@@ -199,7 +223,7 @@ def service_lift(m):
     def axis(z):
         return (x,y,z)
     p.ring('iron',axis(.48),axis(1.208),.583,.426,18)
-    p.ring('steel',axis(1.18),axis(1.261),.613,.425,18)
+    p.ring('rustic_steel',axis(1.18),axis(1.261),.613,.425,18)
     p.ring('black',axis(.54),axis(1.222),.428,.368,16)
     f=m.part('anim_lift_silo',axis(1.29))
     # The rising plug uncovers a louvred relief band, then seals on its shoulder.
@@ -231,7 +255,7 @@ def service_bay(p):
     # Northern fan housing, motor end bell and return manifold.
     p.box('black',(2.077,3.44,.693),(1.84,1.462,.435),.076)
     p.cyl('iron',(1.25,3.48,1.36),(2.885,3.48,1.36),.61,16)
-    p.cyl('deck',(1.52,3.48,1.36),(2.43,3.48,1.36),.644,16,caps=False)
+    p.cyl('rustic_steel',(1.52,3.48,1.36),(2.43,3.48,1.36),.644,16,caps=False)
     for x in (1.35,2.47):
         p.cyl('gunmetal',(x,3.48,1.36),(x+.093,3.48,1.36),.687,16)
     p.cyl('oxide',(2.743,3.48,1.36),(3.142,3.48,1.36),.39,12)
@@ -304,8 +328,41 @@ def plumbing(p):
                    (.295,-3.878,1.164),(1.37,-3.678,1.059),(1.697,-3.589,1.03)],.051,6)
 
 
+def feed_lines(p):
+    """Booster plumbing and tie-downs above the clamp drives and compressor."""
+    # The scavenge duct crosses the apron under the elbow of the larger hose.
+    trunk(p,[(-1.79,-3.64,1.39),(-1.24,-3.66,1.58),(-.67,-3.58,1.35),
+             (.39,-3.46,1.47),(.66,-3.21,1.79),(1.11,-3.04,1.52)],.107,n=7)
+    # Pressure regulator on the compressor can. Route the elbow above the lip of the fan.
+    p.cyl('iron',(-3.15,-3.21,1.79),(-3.15,-3.21,2.009),.197,10)
+    p.pipe('gunmetal',[(-3.15,-3.21,1.99),(-3.15,-3.21,2.19),
+            (-3.02,-3.37,2.25),(-2.55,-3.55,2.22),(-2.32,-3.63,1.94),
+            (-2.32,-3.63,1.49)],.094,8)
+    p.cyl('steel',(-2.32,-3.63,1.55),(-2.32,-3.63,1.70),.122,8,caps=False)
+    # Metallic supply and return pairs feed the western gearbox and the rear tank.
+    for q in (-1,1):
+        p.pipe('gunmetal',[(-3.77,.12+q*.12,.76),(-3.63,.12+q*.12,1.27),
+            (-3.29,-.29+q*.13,1.42),(-3.13,-1.03+q*.11,1.42),
+            (-2.80,-1.80+q*.09,1.32),(-2.36,-2.029+q*.11,1.20)],.073,6)
+        p.pipe('iron',[(2.46+q*.12,3.43,1.59),(2.46+q*.12,3.28-q*.086,2.088),
+            (2.27+q*.096,3.011-q*.091,2.137),(1.79+q*.092,2.655-q*.091,1.74),
+            (1.52+q*.115,2.753,1.15)],.079,6)
+    for x,y,h in ((-3.214,-.68,1.429),(1.52,2.753,1.32)):
+        p.box('steel',(x,y,h),(.474,.089,.121))
+    # Strapped starter and auxiliary lead down the outer face of the service cabinet.
+    for x in (3.242,3.758):
+        p.box('rustic_steel',(x,-4.086,1.35),(.078,.086,1.41))
+        p.box('steel',(x,-3.922,2.041),(.078,.351,.088))
+    for z in (.99,1.31,1.63):
+        p.box('gunmetal',(3.50,-4.088,z),(.47,.052,.066))
+    p.pipe('red',[(3.409,-3.54,2.142),(3.035,-3.345,2.148),
+                  (2.899,-3.168,1.862),(3.022,-3.065,1.414)],.041,5)
+    for x,y in ((3.95,3.93),(3.20,3.93),(3.15,3.063),(3.95,3.063)):
+        fastener(p,x,y,1.934,.062)
+
+
 def build():
-    m=Model('rocket-silo',seconds=4.25)
+    m=Model('rocket-silo',seconds=4.25,bake_ao=True)
     deck(m.body)
     drives(m.body)
     hatches(m)
@@ -313,6 +370,7 @@ def build():
     service_lift(m)
     service_bay(m.body)
     plumbing(m.body)
+    feed_lines(m.body)
     return m
 
 

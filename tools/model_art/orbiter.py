@@ -9,10 +9,16 @@ from forge import Model, unit
 
 NAME = 'rocket-silo-rocket'
 SHAFT = 2.65
-SINK = 15.5
-CROWN = 22.28
+SINK = 7.0
+CROWN = 13.78
 BELL_RING = 1.525
 BELL_Z = .73
+RACK = -1.662
+TANK = -1.933
+SKIN = 'rustic_rocket_skin'
+FRAME = 'rustic_rocket_frame'
+FUEL = 'rustic_rocket_red'
+GREEN = 'rustic_rocket_green'
 
 
 def radial(a, r, z, side=0.):
@@ -34,115 +40,88 @@ def shell(p, outline, n, centre=(0,0), phase=0., panels=1):
     def loop(z,r):
         return [(centre[0]+x*r,centre[1]+y*r,z) for x,y in rays]
     assert n % panels == 0
-    for (z,r,mat),(h,s,_) in zip(outline,outline[1:]):
+    # Follow the surface distance so one rolled panel spans the entire dome
+    # without repeating its rivets or collapsing UVs on horizontal flanges.
+    distance = [0.]
+    for (z,r,_),(h,s,_) in zip(outline,outline[1:]):
+        distance.append(distance[-1]+hypot(h-z,s-r))
+    for k,((z,r,mat),(h,s,_)) in enumerate(zip(outline,outline[1:])):
+        if k == 0 or mat != outline[k-1][2]:
+            start = distance[k]
+            end = next(distance[j] for j in range(k+1,len(outline)) if outline[j][2] != mat)
+        lo,hi = (distance[k]-start)/(end-start),(distance[k+1]-start)/(end-start)
         bot,top = loop(z,r),loop(h,s)
         normals = [unit((x*(h-z),y*(h-z),r-s)) for x,y in rays]
         for i in range(n):
             j = (i+1)%n
             u,v = (i%panels)/panels,(i%panels+1)/panels
-            p.face(mat,[bot[i],bot[j],top[j],top[i]],[(u,0),(v,0),(v,1),(u,1)],
+            p.face(mat,[bot[i],bot[j],top[j],top[i]],[(u,lo),(v,lo),(v,hi),(u,hi)],
                    [normals[i],normals[j],normals[j],normals[i]])
 
 
 def skirt(p):
-    # The recessed dark return behind each lip is also visible during ascent.
-    shell(p,[(.88,.39,'black'),(.015,.821,'iron'),(0,.891,'steel'),(.095,.904,'oxide'),
-             (.17,.852,'patina'),(.66,.74,'oxide'),(.74,.76,'iron'),(1.43,.555,'iron'),
-             (1.43,.895,'black'),(1.78,1.14,'iron'),(1.84,1.53,'steel'),(1.93,1.61,'oxide'),
-             (2.48,1.74,'black'),(2.62,1.74,'rib'),(3.64,1.74,'steel'),(3.72,1.81,'iron'),
-             (3.96,1.82,None)],20,panels=2)
-    p.cyl('black',(0,0,.86),(0,0,.91),.42,14)
-    # The renderer samples each quadrant's lowest lip vertices in the
-    # 0.65 .. 2.85 band. Keep the next row and support beams out of that band
-    # of lip samples so the four VFX markers stay at the visible mouths.
+    """Heat-stained centre bell, outboard motors and the return manifold."""
+    shell(p,[(.88,.39,'black'),(.015,.846,'iron'),(0,.928,'gunmetal'),(.092,.936,'oxide'),
+             (.16,.894,'patina'),(.48,.78,'iron'),(.52,.81,FRAME),
+             (.57,.81,'patina'),(1.21,.55,'black'),(1.29,.87,'iron'),(1.56,1.32,'patina'),
+             (1.67,1.55,'black'),(2.27,1.68,'iron'),(2.33,1.72,'rib'),(2.84,1.72,'iron'),
+             (2.92,1.79,'black'),(3.36,1.78,FRAME),(3.495,1.809,'iron'),(3.72,1.81,None)],16,panels=2)
+    p.cyl('black',(0,0,.86),(0,0,.91),.42,8)
+    # Isolate the four lower lips. The plume rig samples their centroids below
+    # BELL_Z + .42, ignoring the large bell on the centreline.
     for i in range(4):
         a = i*pi/2
         origin = radial(a,BELL_RING,0)[:2]
-        shell(p,[(1.26,.178,'black'),(BELL_Z,.366,'iron'),(BELL_Z,.424,'steel'),
-                 (.798,.424,'patina'),(1.25,.245,'steel'),(1.31,.278,'black'),
-                 (1.63,.24,'iron'),(1.925,.294,None)],10,origin,panels=2)
-        p.cyl('black',(*origin,1.22),(*origin,1.285),.2,8)
-        # Short arms seat the four cast housings in the underside of the skirt.
-        p.beam('iron',radial(a,.86,1.646),radial(a,1.575,1.77),.315,.21)
+        shell(p,[(1.26,.178,'black'),(BELL_Z,.404,'iron'),(BELL_Z,.472,'gunmetal'),
+                 (.798,.472,'tank_steel'),(1.17,.299,'iron'),(1.23,.338,'patina'),
+                 (1.38,.253,'black'),(1.51,.283,'gunmetal'),(1.83,.272,None)],8,origin,panels=2)
+        p.cyl('black',(*origin,1.22),(*origin,1.285),.2,6)
+        p.beam('iron',radial(a,.86,1.446),radial(a,1.575,1.61),.315,.21)
         for s in (-1,1):
-            p.pipe('gunmetal',[radial(a,1.62,1.54,.135*s),radial(a,1.776,1.81,.18*s),
-                               radial(a,1.81,2.25,.36*s),radial(a,1.595,2.39,.42*s)],.074,6)
-        # Bolt-on return channels between the four castings.
+            p.pipe(FUEL if s>0 else 'gunmetal',
+                   [radial(a,1.62,1.48,.135*s),radial(a,1.82,1.75,.22*s),
+                    radial(a,1.83,2.21,.34*s),radial(a,1.575,2.39,.42*s)],.089,5)
+        p.pipe('black',[radial(a,1.71,2.57,-.312),radial(a,1.91,2.69,-.312),
+                        radial(a,1.91,3.21,.267),radial(a,1.74,3.54,.283)],.113,6)
+        # Paired turbine housings and bolted flanges between the main castings.
         b = a+pi/4
-        plate(p,'iron',b,1.76,3.26,(.304,.62,.84),bevel=.066)
-        plate(p,'patina',b,1.924,3.26,(.055,.46,.594))
-        p.pipe('steel',[radial(b,1.49,2.18),radial(b,1.92,2.42),
-                        radial(b,1.92,2.72),radial(b,1.799,3.0)],.101,7)
+        plate(p,'iron',b,1.69,3.044,(.304,.75,1.15))
+        plate(p,FRAME,b,1.87,3.056,(.09,.57,.736))
+        p.pipe('gunmetal',[radial(b,1.27,1.58),radial(b,1.83,1.86),
+                           radial(b,1.92,2.18),radial(b,1.777,2.65)],.126,5)
+        p.cyl('iron',radial(b,1.22,1.51),radial(b,1.53,1.51),.205,8,caps=False)
+        p.cyl(FRAME,radial(b,1.51,1.51),radial(b,1.58,1.51),.162,6)
+        for z in (2.34,3.364):
+            sector = [radial(a+k*pi/8,1.834,z) for k in range(5)]
+            p.pipe('iron',sector,.095,5)
 
 
 def truss(p):
-    # An octagonal rack, with slotted louvres set well behind the struts.
-    # The inner drum closes the spaces between the slats at oblique angles.
-    shell(p,[(3.778,1.685,'iron'),(3.87,2.055,'gunmetal'),(4.048,2.055,'black'),
-             (4.048,1.715,'black'),(7.056,1.715,'iron'),(7.056,2.061,'gunmetal'),
-             (7.337,2.061,'iron'),(7.47,1.956,'black'),(7.47,.31,None)],8,phase=pi/8)
+    """Recessed olive shutters under a wide, braced, open steel cage."""
+    shell(p,[(3.61,1.695,'iron'),(3.681,2.014,FRAME),(3.882,2.014,'black'),
+             (3.882,1.666,'black'),(5.345,1.666,'iron'),(5.345,2.02,FRAME),
+             (5.533,2.02,'patina'),(5.533,1.24,None)],8,phase=RACK)
     for i in range(8):
-        a = i*pi/4
-        b = a + pi/8
-        plate(p,'iron',b,1.961,5.55,(.153,.18,3.11))
-        for z in (4.082,6.994):
-            plate(p,'patina',b,1.992,z,(.168,.267,.28))
-        for z in (4.49,4.946,5.402,5.858,6.314,6.77):
-            # Rolled profiles have a folded lip and one broad visible face.
-            lo = [radial(a,1.793,z-.177,s) for s in (-.677,.677)]
-            hi = [radial(a,1.63,z+.187,s) for s in (-.677,.677)]
-            back = [radial(a,1.59,z-.177,s) for s in (-.677,.677)]
-            p.face('olive',[lo[0],lo[1],hi[1],hi[0]])
+        b = RACK+i*pi/4
+        a = b+pi/8
+        plate(p,FRAME,b,1.977,4.594,(.176,.177,1.831))
+        for z in (3.77,5.35):
+            plate(p,'patina',b,1.971,z,(.197,.266,.294))
+            plate(p,'gunmetal',b,2.072,z,(.026,.091,.096))
+        for k in range(5):
+            z = 4.031+k*.321
+            lo = [radial(a,1.751,z-.153,s) for s in (-.667,.667)]
+            hi = [radial(a,1.60,z+.163,s) for s in (-.667,.667)]
+            back = [radial(a,1.57,z-.153,s) for s in (-.667,.667)]
+            p.face(GREEN if k>2 else 'rustic_olive',[lo[0],lo[1],hi[1],hi[0]])
             p.face('iron',[lo[1],lo[0],back[0],back[1]])
-        for s in (-1,1):
-            p.beam('gunmetal',radial(a,1.851,4.09,-s*.679),radial(a,1.851,6.997,s*.679),.103,.115)
-        plate(p,'iron',a,1.858,5.55,(.136,.24,.28))
-        if i%2:
-            plate(p,'ochre',a,1.85,7.294,(.16,.43,.186))
-
-
-def lobes(p):
-    # Lower rack and braces terminate at a service collar. The three runtime
-    # clamps can reach the inside of this waist without entering the cladding.
-    shell(p,[(7.446,.337,'iron'),(12.529,.337,'black'),(13.211,.733,None)],12)
-    for i in range(4):
-        a = i*pi/2+pi/4
-        d = 1.171
-        origin = radial(a,d,0)[:2]
-        shell(p,[(7.426,.685,'iron'),(7.62,.822,'enamel'),(9.182,.822,'gunmetal'),
-                 (9.21,.852,'iron'),(9.356,.852,'gunmetal'),(9.386,.822,'enamel'),
-                 (11.031,.822,'steel'),(11.08,.877,'iron'),(11.237,.877,'steel'),
-                 (11.287,.822,'collar'),(12.844,.822,'iron'),(13.16,.654,None)],
-              12,origin,a,panels=3)
-        for s in (-1,1):
-            b = a + s*.627
-            def stay(angle,z,r=.858):
-                x,y,_ = radial(angle,r,z)
-                return x+origin[0],y+origin[1],z
-            p.beam('iron',stay(b,7.434),stay(b,13.21),.102,.098)
-            p.beam('gunmetal',stay(a,9.269,.846),stay(b,9.269+s*1.67,.87),.068,.064)
-            p.beam('steel',stay(b,11.224),stay(b,11.54,.78),.151,.082)
-        plate(p,'iron',a,d+.833,9.264,(.085,.201,3.57))
-        plate(p,'gunmetal',a,d+.852,10.926,(.106,.29,.445))
-        plate(p,'ochre',a,d+.905,10.924,(.029,.122,.249))
-
-
-def umbilicals(p):
-    for i in range(4):
-        a = i*pi/2
-        paired = i in (0,3)
-        for s in ((-1.,1.) if paired else (0.,)):
-            material = 'red' if paired else 'gunmetal'
-            route = [(1.59,2.32),(1.93,2.62),(1.972,3.047),(1.972,3.53),
-                     (1.977,3.94),(1.977,7.357),(1.73,7.784),(1.42,8.2),
-                     (1.37,11.538),(1.37,12.423),(1.608,13.17)]
-            p.pipe(material,[radial(a,r,z,s*.107) for r,z in route],.083 if paired else .111,6)
-        for z,r in [(3.153,2.003),(4.17,2.003),(6.971,2.003),(8.265,1.445),(11.442,1.425)]:
-            width = .475 if paired else .308
-            plate(p,'patina',a,r-.074,z,(.25,width,.119))
-        plate(p,'iron',a,1.741,2.53,(.315,.524,.303))
-        for z in (8.265,11.442):
-            plate(p,'iron',a,1.31,z,(.162,.51,.152))
+        s = 1 if i%2 else -1
+        p.beam('patina',radial(a,1.804,3.903,-s*.674),radial(a,1.804,5.28,s*.674),.117,.115)
+        plate(p,'iron',a,1.81,4.61,(.156,.216,.234))
+        # The paired vertical fuel lines occupy two bays.
+        if i not in (0,4):
+            p.pipe('iron',[radial(a,1.66,3.931,-.438),radial(a,1.89,4.088,-.401),
+                           radial(a,1.89,4.088,.401),radial(a,1.66,3.931,.438)],.088,5)
 
 
 def dock_z():
@@ -151,98 +130,130 @@ def dock_z():
 
 
 def collar(p):
+    """Three narrow swept slots leave the rest of the armour uninterrupted."""
     h = dock_z()
-    shell(p,[(13.073,.22,'patina'),(13.073,2.036,'gunmetal'),(13.278,2.036,'black'),
-             (13.459,1.916,'oxide'),(13.554,1.916,'iron'),(14.019,1.286,'rib'),
-             (15.218,1.286,'steel'),(15.292,1.303,'black'),(h+.041,1.303,'iron'),
-             (h+.251,2.029,'gunmetal'),(16.102,2.029,'black'),(16.102,.373,None)],
-          18,panels=3)
+    shell(p,[(5.5,1.30,'rib'),(h,1.30,'iron'),(h+.228,1.901,FRAME),
+             (h+.328,1.901,'black'),(h+.328,.35,None)],12,panels=2)
     for i in range(3):
         a = -.35-i*tau/3
-        # These three shoes remain tangent to the upper edge of each hold-down.
-        plate(p,'gunmetal',a,1.394,h+.117,(.486,.552,.234),bevel=.037)
+        plate(p,'gunmetal',a,1.394,h+.117,(.486,.552,.234))
         plate(p,'iron',a,1.454,h+.292,(.721,.404,.162))
-        # Outriggers at either side of a shoe keep its centre free for the arm.
-        for sign in (-1,1):
-            b = a+sign*.43
-            p.beam('gunmetal',radial(b,1.829,13.387),radial(b,1.851,16.018),.19,.14)
-            p.beam('patina',radial(b,1.307,14.597),radial(b,1.8,15.896),.128,.139)
-        plate(p,'olive',a+pi/3,1.348,14.817,(.239,.845,1.653))
-        plate(p,'rib',a+pi/3,1.485,14.953,(.081,.68,.887))
+        # Fold the lower tank jackets back around the three docking pockets.
+        b = a+pi/3
+        def wall(t,z,r=1.875):
+            return radial(b+t,r,z)
+        for j in range(4):
+            u,v = (j-2)*.409,(j-1)*.409
+            p.face('rib',[wall(u,5.424,1.72),wall(v,5.424,1.72),wall(v,6.185),wall(u,6.185)])
+            p.face('rustic_enamel',[wall(u,6.185),wall(v,6.185),wall(v,7.53),wall(u,7.53)])
+            p.beam('patina',wall(u,6.177,1.938),wall(v,6.177,1.938),.102,.125)
+            p.beam(FRAME,wall(u,6.208,1.894),wall(v,7.49,1.894),.091,.077)
+        for s in (-1,1):
+            t = s*.818
+            p.beam('iron',wall(t,5.4),wall(t,7.51),.165,.142)
+            p.beam('patina',wall(t,5.5,1.52),wall(t,7.48,1.52),.125,.691,up=radial(b+t,1,0))
+        p.beam(FRAME,wall(0,5.407),wall(0,7.51),.145,.179)
+        plate(p,'iron',b,1.927,6.39,(.118,.218,.254))
 
 
-def shoulders(p):
-    # Four full rolled shoulders and a bolted retaining ring read above the
-    # pad at rest. Keep each segment's paint border aligned around the dome.
-    shell(p,[(16.04,.396,'black'),(18.373,.396,'iron'),(19.29,.727,None)],12)
-    for i in range(4):
-        a = i*pi/2+pi/4
-        d = 1.173
-        origin = radial(a,d,0)[:2]
-        shell(p,[(16.017,.687,'iron'),(16.193,.809,'enamel'),(16.977,.809,'black'),
-                 (17.007,.864,'patina'),(17.181,.864,'steel'),(17.217,.809,'enamel'),
-                 (18.04,.799,'enamel'),(18.654,.657,'enamel'),(19.093,.436,'gunmetal'),
-                 (19.175,.244,None)],12,origin,a,panels=3)
-        p.cyl('iron',(*origin,19.142),(*origin,19.29),.222,8)
-        p.beam('gunmetal',radial(a,d,19.219),radial(a,.563,19.635),.254,.194)
-        for sign in (-1,1):
-            side = sign*.398
-            p.beam('patina',radial(a,1.863,16.052,side),radial(a,1.91,17.356,side),.116,.113)
-        plate(p,'iron',a,1.992,17.042,(.106,.222,.411))
-        plate(p,'ochre',a,2.049,17.02,(.034,.124,.24))
-        # Scarlet cable pairs rise from their recessed terminal saddles.
-        b = a-pi/4
-        plate(p,'black',b,1.686,16.198,(.448,.585,.228))
-        if i in (0,3):
-            for s in (-1,1):
-                p.pipe('red',[radial(b,r,z,s*.098) for r,z in [
-                    (1.734,16.215),(1.753,16.598),(1.331,17.331),(1.331,18.292),
-                    (1.207,18.744)]],.078,6)
-            plate(p,'patina',b,1.348,17.844,(.187,.446,.106))
-        else:
-            p.beam('iron',radial(b,1.67,16.16),radial(b,1.189,18.814),.203,.184)
-        spring(p,b)
+def tank(p,a):
+    """Four riveted pressure vessels under broad straps and a brass lock."""
+    d = 1.045
+    origin = radial(a,d,0)[:2]
+    shell(p,[(7.398,.806,'patina'),(7.573,.907,'rustic_enamel'),(8.977,.918,'iron'),
+             (9.061,.966,FRAME),(9.295,.962,'black'),(9.34,.927,SKIN),
+             (10.068,.903,SKIN),(10.485,.782,SKIN),(10.802,.579,SKIN),
+             (11.061,.308,'iron'),(11.09,.23,None)],12,origin,a,panels=3)
+    p.cyl('gunmetal',(*origin,11.046),(*origin,11.167),.251,6)
+    p.beam('iron',radial(a,d,11.089),radial(a,.558,11.359),.294,.211)
+    for s in (-1,1):
+        # Spine, hinge and two narrow tie straps over the rolled seam.
+        p.beam(FRAME,radial(a,1.821,7.44,s*.43),radial(a,1.918,9.292,s*.394),.117,.099)
+        p.beam('iron',radial(a,1.969,7.515),radial(a,1.916,9.107,s*.429),.085,.082)
+        p.beam('tank_steel',radial(a,1.977,8.774,s*.215),
+               radial(a,1.954,9.701,s*.214),.103,.104)
+        plate(p,'iron',a,1.967,9.24,(.138,.157,.216),s*.213)
+        plate(p,'black',a,2.04,9.309,(.026,.073,.071),s*.214)
+    plate(p,'iron',a,1.979,8.2,(.094,.17,1.459))
+    plate(p,FRAME,a,2.009,8.402,(.119,.33,.35))
+    for s in (-1,1):
+        plate(p,'ochre',a,2.047,8.408,(.069,.063,.17),s*.118)
+    p.cyl('black',radial(a,2.049,8.4),radial(a,2.084,8.4),.089,6)
+
+
+def umbilical(p,a,paired,bend):
+    """Fuel and purge lines break out over the vent rack and return under the cowl."""
+    route = [(1.49,2.318),(1.88,2.605),(1.96,3.146),(1.87,3.563),
+             (1.959,3.95),(1.975,5.229),(1.925,5.582),(1.972,6.155),
+             (1.967,7.157),(1.765,7.693),(1.58,8.187),(1.592,9.429)]
+    def turn(z):
+        return bend*min(1.,max(0.,(9.-z)*.55))
+    for s in ((-1,1) if paired else (0,)):
+        path = [radial(a+turn(z),r,z,s*.137+.136*cos(z*1.84)) for r,z in route]
+        p.pipe(FUEL if paired else 'black',path,.106 if paired else .131,5)
+    for z,r in ((3.146,1.951),(3.98,1.957),(5.32,1.944),(6.528,1.934),(8.986,1.529)):
+        plate(p,FRAME,a+turn(z),r,z,(.202,.51 if paired else .311,.111),.136*cos(z*1.84))
+    a += bend
+    # Bent steel hood and stepped fitting above the lower elbow.
+    plate(p,'iron',a,1.936,3.567,(.218,.619,.393))
+    p.beam(FRAME,radial(a,2.003,3.416),radial(a,1.915,3.836),.674,.117)
+    plate(p,'tank_steel',a,1.952,3.762,(.175,.663,.077))
+    p.pipe('iron',[radial(a,1.55,5.72,-.55),radial(a,1.932,5.84,-.421),
+                   radial(a,1.916,6.158,-.293),radial(a,1.74,6.61,-.179)],.096,5)
 
 
 def spring(p,a):
-    # Stacked, relieved spring covers around a darker stem. The raised arrises
-    # catch real light under the helmet rim even from the gameplay camera.
-    pos = radial(a,1.182,0)[:2]
-    shell(p,[(18.581,.207,'gunmetal'),(18.699,.232,'olive'),(19.172,.212,'iron'),
-             (19.246,.218,'black'),(20.171,.132,'iron'),(20.308,.172,None)],8,pos)
-    for k in range(5):
-        z = 19.262 + .167*k
-        shell(p,[(z,.126,'patina'),(z+.051,.226,'gunmetal'),(z+.112,.126,None)],8,pos)
-    p.beam('iron',radial(a,.631,18.883),radial(a,1.205,18.764),.262,.178)
-    p.beam('iron',radial(a,.667,20.209),radial(a,1.278,20.192),.329,.235)
-    p.beam('collar',radial(a,1.184,20.238),radial(a,.743,21.216),.526,.265)
-    p.beam('ochre',radial(a,1.065,20.774),radial(a,.866,21.172),.352,.142)
+    """The four inclined shock struts slope inwards under the cap."""
+    def rod(z):
+        return radial(a,1.69-.205*(z-9.55),z)
+    p.cyl(GREEN,rod(9.03),rod(10.706),.235,8,.204,caps=False)
+    p.cyl('iron',rod(9.063),rod(9.212),.276,8,caps=False)
+    p.cyl('gunmetal',rod(10.589),rod(10.699),.259,8,caps=False)
+    p.cyl('black',rod(10.64),rod(11.812),.188,8,caps=False)
+    # Shared sloping stem under alternating ridges and undercuts.
+    for k in range(6):
+        z = 10.696+.166*k
+        p.cyl('tank_steel',rod(z),rod(z+.066),.205,7,.312,caps=False)
+        p.cyl('iron',rod(z+.066),rod(z+.127),.312,7,.206,caps=False)
+    p.beam('iron',radial(a,.596,10.697),rod(10.512),.33,.205)
+    p.beam('gunmetal',radial(a,.632,11.732),rod(11.713),.354,.246)
+    p.cyl('iron',rod(11.615),rod(11.724),.365,8)
+    p.cyl(SKIN,rod(11.713),rod(12.441),.378,8,.256,caps=False)
+    p.cyl(FRAME,rod(12.439),rod(12.534),.297,8,.314)
+    p.beam('iron',radial(a,1.196,12.377),radial(a,.601,13.168),.538,.356)
+    p.beam('ochre',radial(a,1.337,12.616),radial(a,.921,13.113),.338,.074)
+    p.beam('iron',radial(a,1.365,12.669),radial(a,1.012,13.077),.265,.058)
+    for s in (-1,1):
+        p.beam(FRAME,radial(a,1.326,12.461,s*.236),radial(a,.731,13.114,s*.236),.077,.115)
 
 
 def capsule(p):
-    shell(p,[(19.198,.655,'black'),(19.291,.833,'rib'),(19.947,.833,'patina'),
-             (20.143,.778,'enamel'),(21.077,.655,'steel'),(21.153,.701,'iron'),
-             (21.344,.609,'black'),(21.481,.49,'steel'),(21.825,.491,'gunmetal'),
-             (22.054,.432,'steel'),(22.191,.266,'iron'),(22.222,.145,'gunmetal'),
-             (CROWN,.145,None)],16,panels=4)
-    p.cyl('black',(0,0,CROWN-.035),(0,0,CROWN),.146,16)
+    shell(p,[(7.466,.821,'black'),(10.078,.839,'rib'),(10.965,.85,'iron'),
+             (11.683,.797,'patina'),(12.852,.666,'iron'),(12.989,.573,'black'),
+             (13.068,.507,'gunmetal'),(13.163,.539,SKIN),(13.361,.524,SKIN),
+             (13.566,.421,SKIN),(13.711,.268,'iron'),(13.727,.163,'gunmetal'),
+             (CROWN,.153,'black'),(13.703,.112,None)],12,panels=3)
+    p.cyl('black',(0,0,13.69),(0,0,13.713),.12,8)
     for i in range(4):
-        a = i*pi/2+pi/4
-        p.beam('black',radial(a,.701,21.109),radial(a,.799,20.224),.492,.169)
-        p.beam('gunmetal',radial(a,.786,21.034),radial(a,.898,20.339),.346,.122)
-        plate(p,'steel',a,.907,20.813,(.099,.235,.186))
-        p.beam('patina',radial(a,.444,21.647),radial(a,.735,21.035),.138,.134)
+        a = TANK+i*pi/2
+        p.beam('black',radial(a,.693,12.79),radial(a,.934,10.494),.552,.203)
+        p.beam(FRAME,radial(a,.806,12.653),radial(a,1.011,10.698),.393,.162)
+        plate(p,'gunmetal',a,.917,12.541,(.216,.423,.393))
+        plate(p,'steel',a,1.036,12.567,(.042,.314,.241))
+        for z in (10.882,11.327,11.772):
+            plate(p,'iron',a,1.032-(z-10.882)*.095,z,(.197,.471,.121))
+        p.beam('patina',radial(a,.481,13.261),radial(a,.726,12.752),.126,.11)
+        plate(p,'black',a,.522,13.196,(.078,.251,.088))
+        tank(p,a)
+        spring(p,a+pi/4)
+        # Keep the service looms out of all three clamp channels.
+        umbilical(p,a+pi/4,i%2==0,(0.,.05,.28,-.244)[i])
 
 
 def build():
-    vehicle = Model(NAME)
-    skirt(vehicle.body)
-    truss(vehicle.body)
-    lobes(vehicle.body)
-    umbilicals(vehicle.body)
-    collar(vehicle.body)
-    shoulders(vehicle.body)
-    capsule(vehicle.body)
+    vehicle = Model(NAME, bake_ao=True)
+    for assemble in (skirt, truss, collar, capsule):
+        assemble(vehicle.body)
     return vehicle
 
 

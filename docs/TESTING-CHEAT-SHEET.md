@@ -12,7 +12,7 @@ Pick the **fastest test that actually catches the failure mode**, verify downstr
 | **Bridge mod Lua / Factorio 2.1 API** | `python tools/mod_tests/test_bridge.py --only <slice> --timings` | `python tools/check.py --area bridge,protocol --fast --downstream -j auto` | `live_check.py --only <section>` (fresh `MAP_SEED=123456`, scratch ports) + `/f3d-status` check for `ERROR: step` | `zenith-test-gameplay-and-bridge` | Assuming `fake_factorio.lua` matches 2.1 `LuaObject` behavior, or running against a stale mod copy instead of a link |
 | **5-place protocol / binary frames** | `python tools/check.py --area protocol --fast -j auto` | `python tools/check.py --downstream -j auto` + `test_bridge.py --binary` | `live_check.py --only <section> --binary` | `zenith-protocol-change` / `zenith-test-gameplay-and-bridge` | Updating only mod or client instead of all 5 places (`mod/`, `client/`, `mock_server.py`, `protocol.py`, `PROTOCOL.md`) |
 | **Multiplayer / relay / UPS governor** | `test_bridge.py --area mp --timings` + `test_relay.py` | `python tools/check.py --area net,bridge --fast -j auto` | `tools/bench/bridge_load.py --players 1,2,4,8 --binary --relay` | `zenith-test-gameplay-and-bridge` | Testing single-player and missing `storage` peer divergence (`16_two_peer_determinism.py` + `forget()`) |
-| **UI windows / HUD / tooltips / planners** | `python tools/check.py --ui <sections>` | `python tools/check.py --area ui --fast --downstream -j auto` + `--no-factorio` | `live_check.py --only ui\|input\|invdiff\|infodiff\|craftdiff\|logidiff` + `tools/ui_reference/` | `zenith-test-ui-input-and-addons` | Running all 204 sections of `ui_test.tscn` on every edit instead of `--ui <sections>` |
+| **UI windows / HUD / tooltips / planners** | `python tools/check.py --ui <sections>` | `python tools/check.py --area ui --fast --downstream -j auto` + `--no-factorio` | `live_check.py --only ui\|input\|invdiff\|infodiff\|craftdiff\|logidiff` + `tools/ui_reference/` | `zenith-test-ui-input-and-addons` | Running every section of `ui_test.tscn` on every edit instead of `--ui <sections>` |
 | **Hotkeys / menus / boot / warmup** | `python tools/check.py --area menu --fast -j auto` | `python tools/check.py --no-factorio --area menu` | Windowed client start (`--rendering-driver d3d12` / `vulkan`, fresh settings) | `zenith-test-ui-input-and-addons` | Letting `%APPDATA%` / `config.ini` leak into tests (`TestEnv.isolate` + `--no-factorio`) |
 | **Shaders / lighting / shadows / PBR** | `python tools/check.py --area render --fast -j auto` + `render_sync_check.py --static --strict` | `python tools/check.py --downstream -j auto` + `render_sync_check.py --run` | Windowed client (`test_profile.py --profile shipped`) or `tools/look/factorio_reference.py` | `zenith-test-visual-and-rendering` | Trusting headless `--audio-driver Dummy` for pixel/flicker/D3D12 bugs |
 | **LODs / Distant Horizon / far chunks** | `python tools/check.py --area lod --fast -j auto` | `python tools/check.py --downstream -j auto` | `tools/bench/zoom_lod_census.py` + windowed camera fly/walk check | `zenith-test-visual-and-rendering` | Running `dh_sections_test` or `lod_mesher_test` in parallel with other Godot jobs |
@@ -55,7 +55,7 @@ python tools/check.py --all godot --no-factorio                 # verify no depe
 
 ### Targeted sub-runners (bypassing multi-minute full runs)
 ```powershell
-# Bridge Lua 5.2 slices (62 slices)
+# Bridge Lua 5.2 slices (`--list` names them)
 python tools/mod_tests/test_bridge.py --list
 python tools/mod_tests/test_bridge.py --only 22_eprops_parts --timings
 python tools/mod_tests/test_bridge.py --area sched,mp --timings
@@ -67,7 +67,7 @@ godot --headless --audio-driver Dummy --path client --log-file "<abs-main>/art-s
 # Real Factorio 2.1 targeted live checks (fresh seed 123456, scratch ports)
 $env:MAP_SEED = "123456"
 powershell -ExecutionPolicy Bypass -File server\run-server.ps1 -UdpPort 34210 -GamePort 34217 -RconPort 34298
-python tools/live_check.py --factorio-port 34210 --client-port 34211 --rcon-port 34298 --only <section> --binary
+python tools/live_check.py --factorio-port 34210 --client-port 34211 --rcon-port 34298 --scratch-world --only <section> --binary
 ```
 
 ---

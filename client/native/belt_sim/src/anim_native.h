@@ -1,15 +1,13 @@
 #pragma once
 // SPDX-License-Identifier: GPL-3.0-or-later
-// AnimNative: C++ hot-path engine for world/anim.gd, world/turrets.gd, world/collectors.gd,
-// and world/vehicle_anim.gd.
+// AnimNative: C++ hot-path engine for world/anim.gd, world/turrets.gd and world/vehicle_anim.gd
+// (asteroid collectors' arms: collector_arms_native.h).
 //
 // Owns:
 // - anim.gd: per-entity animation state (spin, glow, cycle, rock, bob, linear, strike, worms),
 //   per-group custom-data & 16-float MultiMesh buffer packing, epoch migration, and sliced sweep.
 // - turrets.gd: prototype configs, turret state store, batch head yaw/pitch/fold/recoil step,
 //   and MultiMesh transform packing.
-// - collectors.gd: asteroid collector Bezier arm kinematics, per-arm pose cache, and extra-arm /
-//   group MultiMesh transform packing.
 // - vehicle_anim.gd: tank track closed-loop contour & MultiMesh cleat packing, chassis spring
 //   physics, and spidertron/pentapod leg stepping & 2-bone IK.
 
@@ -61,8 +59,22 @@ public:
 	static constexpr int STATE_REPORTED = 1;
 	static constexpr int STATE_ARM = 2;
 	static constexpr int STATE_HEAT = 3;
+	static constexpr int STATE_POWER = 4;
+	// heat_working's values (anim.gd heat_changed): 1 lit whole (--heat-glow=onoff), else HEAT_STEP_BASE + how many
+	// eighths of the glow: Factorio lays its heated picture on by how far the temperature is between
+	// minimum_glow_temperature and max_temperature. That is a share of the picture's (sRGB) values, so of the light
+	// it is that to the power HEAT_GAMMA (the shader's anim_glow too). HEAT_GUESS_BASE + eighths: its temperature was
+	// never heard (too far), and it glows so only while it works.
+	static constexpr int HEAT_STEP_BASE = 16;
+	static constexpr int HEAT_GUESS_BASE = 32;
+	static constexpr int HEAT_STEPS = 8;
+	static constexpr int HEAT_STEP_FLAG = 4096; // the eighths in an instance's flags, above the machine's speed (16 to 4080)
+	static constexpr double HEAT_GAMMA = 2.2;
+	// Degrees a temperature must be past the middle between two eighths to change them.
+	static constexpr double HEAT_HOLD = 5.0;
 
 	static constexpr int SWITCHED_OFF = 5;
+	static constexpr int SPEED_ONE = 16;
 	static constexpr int SILO_OPENING = 2;
 	static constexpr int SILO_RISING = 3;
 	static constexpr int SILO_UP = 4;
@@ -82,12 +94,6 @@ public:
 	static constexpr double STRIKE_FADE = 2.5;
 	static constexpr double STRIKE_GONE = 4.0;
 
-	// collectors.gd part types
-	static constexpr int COL_PART_HEAD = 0;
-	static constexpr int COL_PART_CLAW_L = 1;
-	static constexpr int COL_PART_CLAW_R = 2;
-	static constexpr int COL_PART_LINK = 3;
-
 private:
 	// --- anim.gd state store ---
 	struct MotionState {
@@ -96,6 +102,8 @@ private:
 		bool stateful = true;
 		bool on = false;
 		bool glowing = false;
+		int factor = SPEED_ONE; // how fast it runs while on, in sixteenths (anim_set_speed)
+		int step = 0; // glowing by degree: eighths of the whole glow, 0 whole
 		double at = 0.0;
 		double speed = 0.0;
 		double dist = 0.0;
@@ -132,7 +140,32 @@ private:
 	std::unordered_map<int64_t, int32_t> anim_int_map_;
 	HashMap<String, int32_t> anim_str_map_;
 	std::unordered_map<int64_t, double> wounds_;
+	std::unordered_map<int64_t, int> speeds_; // machines not running at 1.0x, in sixteenths
+	Dictionary worm_states_; // unit -> `mst` value; empty where nothing is told (anim_worm_states)
 	int32_t native_sweep_idx_ = 0;
+
+	// --- anim.gd per-frame chunk grid sweep & tick-group selector (--native-main-trim) ---
+	struct TickGroupSlot {
+		uint64_t obj_id = 0;
+		int32_t kind = 0;
+		bool silo_door = false;
+		bool look_gated = false;
+		double look_timer = 0.0;
+		double last_gd_look = 0.0;
+	};
+	struct TickChunkReg {
+		int32_t cx = 0;
+		int32_t cy = 0;
+		std::vector<TickGroupSlot> groups;
+	};
+	std::unordered_map<uint64_t, TickChunkReg> tick_chunks_;
+	StringName sn_look_;
+	StringName sn_kind_;
+	StringName sn_silo_door_;
+	StringName sn_anim_tick_groups_;
+	StringName sn_anim_groups_;
+	bool tick_sn_ready_ = false;
+	void ensure_tick_sns();
 
 	int32_t get_or_create_anim_slot(const Variant &p_key);
 	int32_t find_anim_slot(const Variant &p_key) const;
@@ -141,7 +174,8 @@ private:
 	static double motion_speed_at(const MotionState &m, double t);
 	static double motion_dist_at(const MotionState &m, double t);
 	static double motion_glow_at(const MotionState &m, double t);
-	static void motion_change(MotionState &m, double t, bool on_now, bool glowing_now);
+	static double motion_glow_goal(const MotionState &m);
+	static void motion_change(MotionState &m, double t, bool on_now, bool glowing_now, int factor, int step_now);
 	static bool motion_at_rest(const MotionState &m);
 	static double lin_amount(const LinState &l, double rate, double phase, double t);
 
@@ -209,34 +243,6 @@ private:
 			double drop, double back, double squeeze, double pitch, double recoil_dist,
 			double recoil_time, double since_shot);
 
-	// --- collectors.gd Bezier arm cache & extra packing ---
-	struct CollectorArmCache {
-		bool used = false;
-		Transform3D key_base;
-		Vector3 key_head = Vector3(1e20f, 1e20f, 1e20f);
-		double key_open = -1.0;
-		Vector3 p_head;
-		double p_len = 0.0;
-		Vector3 p_c1;
-		Vector3 p_c2;
-		Vector3 p_tangent = Vector3(0.0f, 0.0f, -1.0f);
-		Vector3 world_tangent = Vector3(0.0f, 0.0f, -1.0f);
-		Transform3D part_cache[27];
-		uint8_t part_valid[27] = { 0 };
-	};
-
-	std::vector<CollectorArmCache> collector_arms_;
-	std::vector<int32_t> free_collector_arms_;
-	PackedFloat32Array collector_buf_;
-
-	static int collector_part_slot(int part_type, int link_index);
-	static void compute_collector_pose(const Transform3D &base, const Vector3 &head_world,
-			Vector3 &out_head, double &out_len, Vector3 &out_c1, Vector3 &out_c2,
-			Vector3 &out_tangent, Vector3 &out_world_tangent);
-	static Transform3D eval_collector_part(const Vector3 &head, double length, const Vector3 &c1,
-			const Vector3 &c2, const Vector3 &tangent, double open, int part_type, int link_index,
-			const Transform3D &pivot, const Transform3D &pivot_inv);
-
 	// --- vehicle_anim.gd tank contour & spidertron legs ---
 	struct TrackSeg {
 		bool is_line = true;
@@ -296,6 +302,8 @@ public:
 	int anim_state_count() const;
 	void anim_ensure_key(const Variant &p_key);
 	void anim_set_wound(int64_t p_unit, double p_packed);
+	void anim_set_speed(int64_t p_unit, int p_sixteenths);
+	void anim_worm_states(const Dictionary &p_states) { worm_states_ = p_states; }
 	void anim_clear_wounds();
 	double anim_dist_at(const Variant &p_key, double p_time) const;
 	Array anim_get_linear(const Variant &p_key, const String &p_part_kind, double p_time,
@@ -306,6 +314,15 @@ public:
 
 	// Packs custom data (and upright bases if stride > 0) for all instances in a chunk group.
 	// Returns [writes_done: int, updated_customs: PackedColorArray, updated_buf: PackedFloat32Array].
+	Array anim_heat_levels(const Dictionary &p_temps, const Dictionary &p_kinds, const Dictionary &p_before, bool p_whole) const;
+	Vector2 anim_screen_span(const PackedVector3Array &p_points) const;
+	PackedByteArray glow_lay(PackedByteArray p_canvas, int p_width, int p_height, const PackedByteArray &p_picture, int p_picture_width,
+			int p_picture_height, int p_x, int p_y) const;
+	Array glow_machine_changes(const PackedInt64Array &p_units, const PackedVector2Array &p_at, const PackedVector2Array &p_ranges,
+			const PackedInt32Array &p_was, const Dictionary &p_entities, const Dictionary &p_working, const Dictionary &p_temps,
+			const Vector2 &p_focus, double p_radius, double p_guess) const;
+	PackedFloat32Array glow_ore_buffer(const PackedInt32Array &p_ores, const PackedInt32Array &p_counts, const PackedFloat32Array &p_covers,
+			int p_chunk_x, int p_chunk_y, int p_variations) const;
 	Array anim_place_group(int p_kind, const Array &p_keys, const PackedInt64Array &p_units,
 			const PackedByteArray &p_stateful, const PackedByteArray &p_hint_sg, const Array &p_bases,
 			PackedColorArray p_customs, const Dictionary &p_working, const Dictionary &p_arm_working,
@@ -365,6 +382,21 @@ public:
 	PackedInt64Array anim_cleanup_all(const Dictionary &p_entities, Array p_state_keys,
 			Dictionary p_states, Dictionary p_wounds, Dictionary p_wound_groups);
 
+	// Per-frame chunk grid sweep & tick-group selection (--native-main-trim)
+	void anim_tick_clear_chunks();
+	void anim_tick_erase_chunk(int32_t p_cx, int32_t p_cy);
+	PackedInt32Array anim_tick_set_chunk(int32_t p_cx, int32_t p_cy, const Array &p_groups);
+	void anim_tick_set_group_look(int32_t p_cx, int32_t p_cy, int32_t p_slot, double p_look);
+	int32_t anim_tick_chunk_count() const { return static_cast<int32_t>(tick_chunks_.size()); }
+	// Mode A (registered chunks): returns [groups: Array, kinds: PackedInt32Array, slots: PackedInt32Array].
+	Array anim_tick_select_registered(const Vector2 &p_focus, double p_radius, double p_turret_radius,
+			double p_delta, bool p_check_behind, const Dictionary &p_bc_hidden,
+			const Dictionary &p_bc_to_hide, const Dictionary &p_bc_to_show);
+	// Mode B (world.chunks grid scan fallback): returns [groups: Array, kinds: PackedInt32Array].
+	Array anim_tick_scan_grid(const Dictionary &p_world_chunks, const Vector2 &p_focus, double p_radius,
+			double p_turret_radius, bool p_use_tick_groups, bool p_check_behind,
+			const Dictionary &p_bc_hidden, const Dictionary &p_bc_to_hide, const Dictionary &p_bc_to_show);
+
 	// --- turrets.gd API ---
 	void turret_clear();
 	void turret_forget(int64_t p_unit);
@@ -400,30 +432,12 @@ public:
 	void turret_set_shots(int64_t p_unit, const PackedFloat64Array &p_shots);
 	PackedInt64Array turret_all_units() const;
 
-	// --- collectors.gd API ---
-	int collector_add_arm();
-	void collector_remove_arm(int p_arm_id);
-	void collector_clear_arms();
-	Vector3 collector_arm_update_pose(int p_arm_id, const Transform3D &p_base,
-			const Vector3 &p_head_world, double p_open, bool p_cache_on);
-	Transform3D collector_arm_part_xform(int p_arm_id, const Transform3D &p_base,
-			const Vector3 &p_head_world, double p_open, int p_part_type, int p_link_index,
-			const Transform3D &p_pivot, const Transform3D &p_pivot_inv, bool p_cache_on);
-	PackedVector3Array collector_pack_group(const PackedInt32Array &p_arm_ids, const Array &p_bases,
-			const PackedVector3Array &p_heads, const PackedFloat64Array &p_opens, Array p_drawn,
-			const Ref<MultiMesh> &p_mm, int p_part_type, int p_link_index, const Transform3D &p_pivot,
-			const Transform3D &p_pivot_inv, bool p_cache_on);
-	void collector_flush_extra(const Ref<MultiMesh> &p_mm, const Array &p_xforms, const Array &p_customs,
-			Array p_last_xforms, Array p_last_customs, bool p_cache_on);
-	Array collector_step_arm_motion(int p_state, const Vector3 &p_head, const Vector3 &p_goal,
-			const Vector3 &p_rest, double p_open, double p_speed, double p_delta,
-			bool p_has_fixed, bool p_moving, bool p_folded_known, double p_head_radius);
-
 	// --- vehicle_anim.gd API ---
 	double track_perimeter();
 	Vector3 track_sample(double p_s);
 	Vector3 track_pack_mm(const Ref<MultiMesh> &p_mm, double p_track_x, double p_travel, int p_count);
 	void vehicle_step_parts(const Array &p_parts, double p_delta, double p_fan_turns, const Transform3D &p_chassis) const;
+	void vehicle_step_clips(const Array &p_clips, double p_delta, double p_distance, const Transform3D &p_chassis) const;
 	Array vehicle_step_chassis(double p_forward_accel, double p_lat_accel, double p_delta,
 			double p_stiffness, double p_damping, double p_pitch_gain, double p_roll_gain,
 			double p_max_pitch, double p_max_roll, double p_heave, double p_pivot_y,

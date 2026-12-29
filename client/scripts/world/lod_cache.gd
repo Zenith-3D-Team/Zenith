@@ -6,6 +6,8 @@ extends RefCounted
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
+const CacheTidy := preload("res://scripts/world/cache_tidy.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -13,7 +15,8 @@ const NativeLibrary := preload("res://scripts/native_library.gd")
 const REGION := 16
 const MAGIC := "ZLOD"
 ## 2: v1 regions dropped once (chunk counts by tick in the bridge, as chunk_disk_cache.gd VERSION 2).
-const VERSION := 2
+## 3: v2 regions dropped once: their cells had lost narrow strips of land and rivers (the bridge's far_shore.lua).
+const VERSION := 3
 
 const _HEADER_BYTES := 32
 const _CHUNK_HEADER_BYTES := 21
@@ -25,10 +28,16 @@ static var async_io := Switches.on("--dh-async-io")
 ## --dh-cache-slice=off: old single-frame flush_dirty_async and main-thread region file deletes.
 static var cache_slice := Switches.on("--dh-cache-slice")
 ## --dh-prune-async=off: the disk cap's scan and deletes on the main thread at the join (every .zlod file of every save
-## opened for its size: 3,493 files took 16.7 s with a virus scanner watching, 3.5 s on the owner's PC).
+## opened for its size: 3,493 files took 16.7 s with a virus scanner watching, 3.5 s on the owner's PC; cache_tidy.gd now).
 static var prune_async := Switches.on("--dh-prune-async")
 const FLUSH_SLICE_REGIONS := 2
 const FLUSH_SLICE_USEC := 400
+## The most the chunks held may take, counted as CHUNK_BYTES and their arrays: about twice what the default horizon
+## (96 chunks, 30,000 of them) takes. Past it distant_horizon.gd drops the regions farthest from the camera (trim);
+## those within the horizon stay whatever they take, or they would be read and dropped over and over.
+const MEMORY_LIMIT := 64 * 1024 * 1024
+## A chunk besides its arrays' contents: the object, three arrays and its places in two dictionaries.
+const CHUNK_BYTES := 700
 
 var _base_dir := "user://lod-cache"
 var _save_id := "default"
@@ -40,18 +49,24 @@ var _regions := {}  # Vector2i(rx, ry) -> {Vector2i(cx, cy): LodData.LodChunk}
 var _region_revs := {}  # Vector2i(rx, ry) -> int
 var _min_region_rev := {}  # Vector2i(rx, ry) -> int (from invalidate_region)
 var _dirty := {}  # Vector2i(rx, ry) -> true
+var memory_limit := MEMORY_LIMIT
+var _bytes := 0
+var _region_bytes := {}  # Vector2i(rx, ry) -> int
+var _queued: Array[WriteJob] = []  # surfaces left with regions not written yet, one job at a time
 var _loaded := {}  # Vector2i(rx, ry) -> true
 var _read_jobs := {}  # Vector2i(rx, ry) -> [task_id, ReadJob]
 var _write_task := -1
 var _write_pending: WriteJob = null
-var _prune_task := -1
-var _prune_job: PruneJob = null
+var _prune: CacheTidy = null
+var _prune_task: int:  # its slice running now, -1: none
+	get:
+		return _prune.task if _prune != null else -1
 ## --dh-invalidate-wait=on: invalidate_region first waits for the write job running on the worker pool, as
 ## before (the main thread blocked for the whole write: a `lodr` message's handler took 3.0 s on a first
 ## join, where the job was encoding and writing the regions just received). Default: the region's books are
 ## cleared at once and its file removed when the job is done (_write_done), the job's stale copy with it.
 static var invalidate_waits := Switches.has("--dh-invalidate-wait=on")
-var _invalidated_pending := {}  # Vector2i region -> true: its file to remove once the running write is done (legacy path)
+var _invalidated_pending := {}  # Vector2i region -> abs_path: its file to remove once the running write is done (legacy path)
 var _pending_deletes := {}  # Vector2i region -> abs_path: String, executed serially on _write_task worker (--dh-cache-slice)
 
 
@@ -142,21 +157,6 @@ class ReadJob:
 		return _wrap_decoded(nat.call("decode_zlod", bytes, expected_rx, expected_ry, expected_hash, false))
 
 
-## The disk cap's work (prune_disk's scan, sort and deletes), off the main thread: touches no shared state, the
-## paths it removed are applied in _prune_done.
-class PruneJob:
-	var abs_base := ""
-	var max_bytes := 0
-	var freed := 0
-	var removed: Array = []  # abs_paths deleted
-	var fn: Callable  # LodCache._prune_files (a script can't name itself)
-
-	func run() -> void:
-		var r: Array = fn.call(abs_base, max_bytes)
-		freed = int(r[0])
-		removed = r[1]
-
-
 class WriteJob:
 	var abs_dir := ""
 	var proto_hash := 0
@@ -164,6 +164,16 @@ class WriteJob:
 	var items: Array = []  # [[abs_path, PackedByteArray]]
 	var snapshots: Array = []  # [[abs_path, rx, ry, rrev, Array[LodChunk]]]
 	var written := 0
+
+	## Whether this job writes or removes the file.
+	func touches(abs_path: String) -> bool:
+		if abs_path in deletes:
+			return true
+		for list: Array in [items, snapshots]:
+			for entry: Array in list:
+				if entry[0] == abs_path:
+					return true
+		return false
 
 	func run() -> void:
 		if abs_dir != "" and SafeDelete.is_link(abs_dir):
@@ -180,7 +190,21 @@ class WriteJob:
 			if write_file(str(item[0]), item[1] as PackedByteArray):
 				written += 1
 		for snap: Array in snapshots:
-			var payload := encode_region_chunks(int(snap[1]), int(snap[2]), proto_hash, int(snap[3]), snap[4] as Array)
+			var rrev := int(snap[3])
+			var chunks: Array = snap[4]
+			# (A region that was never read in: its file's chunks are kept, by the same rule as a read's.)
+			if snap.size() > 5:
+				var disk := ReadJob.read_region_file(str(snap[0]), int(snap[1]), int(snap[2]), proto_hash)
+				if not disk.is_empty() and int(disk[0]) >= int(snap[5]):
+					var merged: Dictionary = disk[1]
+					for c: LodData.LodChunk in chunks:
+						var key := Vector2i(c.cx, c.cy)
+						var old: LodData.LodChunk = merged.get(key)
+						if old == null or not (old.rev > c.rev or (old.rev == c.rev and old.res < c.res)):
+							merged[key] = c
+					chunks = merged.values()
+					rrev = maxi(rrev, int(disk[0]))
+			var payload := encode_region_chunks(int(snap[1]), int(snap[2]), proto_hash, rrev, chunks)
 			if not payload.is_empty() and write_file(str(snap[0]), payload):
 				written += 1
 
@@ -245,25 +269,126 @@ static func _sanitize_save_id(save_id: String) -> String:
 
 
 func configure(save_id: String, surface_index: int, proto_hash: int, base_dir := "user://lod-cache") -> void:
-	wait_write()
+	_hand_over()
+	_discard_reads()
 	_base_dir = base_dir
 	_save_id = _sanitize_save_id(save_id)
 	_surface_index = surface_index
 	_proto_hash = proto_hash
 	_surface_dir = _base_dir.path_join(_save_id).path_join("s%d" % _surface_index)
-	clear_memory()
+	_forget()
+
+
+## The surface is left: all it has not written goes to a job of its own, after the one running. Nothing waits.
+func _hand_over() -> void:
+	if _surface_dir == "" or (_dirty.is_empty() and _pending_deletes.is_empty()):
+		return
+	var job := WriteJob.new()
+	job.abs_dir = ProjectSettings.globalize_path(_surface_dir)
+	job.proto_hash = _proto_hash
+	job.deletes = _pending_deletes.values()
+	for r: Vector2i in _dirty:
+		var snap := [ProjectSettings.globalize_path(_region_path(r.x, r.y)), r.x, r.y, int(_region_revs.get(r, 0)),
+			(_regions.get(r, {}) as Dictionary).values()]
+		if not _loaded.get(r, false):
+			snap.append(int(_min_region_rev.get(r, -1)))
+		job.snapshots.append(snap)
+	_pending_deletes.clear()
+	_dirty.clear()
+	_queued.append(job)
+	_next_write()
+
+
+func _next_write() -> void:
+	if _write_task >= 0 or _queued.is_empty():
+		return
+	_write_pending = _queued.pop_front()
+	_write_task = JobPool.task(Callable(_write_pending, "run"), JobPool.FAR, "lod_cache_write", _write_pending, "io")
+
+
+## Whether a job still to finish writes or removes this region's file.
+func _being_written(abs_path: String) -> bool:
+	if _write_pending != null and _write_pending.touches(abs_path):
+		return true
+	for job in _queued:
+		if job.touches(abs_path):
+			return true
+	return false
+
+
+func _writing_in(abs_dir: String) -> bool:
+	if _write_task >= 0 and (_write_pending == null or _write_pending.abs_dir == abs_dir):
+		return true
+	for job in _queued:
+		if job.abs_dir == abs_dir:
+			return true
+	return false
 
 
 func clear_memory() -> void:
 	_discard_reads()
 	wait_write()
+	_forget()
+
+
+func _forget() -> void:
+	_bytes = 0
+	_region_bytes.clear()
 	_regions.clear()
 	_region_revs.clear()
 	_min_region_rev.clear()
 	_dirty.clear()
 	_loaded.clear()
 	_pending_deletes.clear()
-	_invalidated_pending.clear()
+
+
+func memory_bytes() -> int:
+	return _bytes
+
+
+func _keep(r: Vector2i, reg: Dictionary, key: Vector2i, chunk: LodData.LodChunk) -> void:
+	var more := _cost(chunk) - _cost(reg.get(key))
+	reg[key] = chunk
+	_bytes += more
+	_region_bytes[r] = int(_region_bytes.get(r, 0)) + more
+
+
+static func _cost(chunk: LodData.LodChunk) -> int:
+	if chunk == null:
+		return 0
+	return CHUNK_BYTES + (chunk.tiles.size() + chunk.protos.size()) * 4 + chunk.flags.size()
+
+
+## Over the limit: written regions farther than `keep_chunks` from `center` are let go, the farthest first, until a
+## little under it. Returns them; they are read from disk when asked for again. One still to be written stays until it is.
+func trim(center: Vector2i, keep_chunks: int) -> Array[Vector2i]:
+	var out: Array[Vector2i] = []
+	if _bytes <= memory_limit or _surface_dir == "":
+		return out
+	var far: Array = []
+	for r: Vector2i in _region_bytes:
+		if _dirty.has(r) or _read_jobs.has(r):
+			continue
+		var near := center.clamp(r * REGION, r * REGION + Vector2i(REGION - 1, REGION - 1))
+		var away := Vector2(near - center).length()
+		if away > keep_chunks:
+			far.append([away, r])
+	far.sort_custom(func(a: Array, b: Array) -> bool: return a[0] > b[0])
+	for entry: Array in far:
+		@warning_ignore("integer_division")
+		if _bytes <= memory_limit - memory_limit / 8:
+			break
+		var r: Vector2i = entry[1]
+		_drop_region(r)
+		_loaded.erase(r)
+		out.append(r)
+	return out
+
+
+func _drop_region(r: Vector2i) -> void:
+	_bytes -= int(_region_bytes.get(r, 0))
+	_region_bytes.erase(r)
+	_regions.erase(r)
 
 
 func is_region_loaded(rx: int, ry: int) -> bool:
@@ -280,6 +405,8 @@ func request_region(rx: int, ry: int) -> void:
 	if _read_jobs.size() >= MAX_READ_JOBS:
 		return
 	var abs_path := ProjectSettings.globalize_path(_region_path(rx, ry))
+	if _being_written(abs_path):
+		return  # asked again once it is written: read now, it would be half there or taken for absent
 	if not FileAccess.file_exists(abs_path) or SafeDelete.is_link(abs_path):
 		_loaded[r] = true
 		return
@@ -337,7 +464,7 @@ func _apply_read_job(r: Vector2i, job: ReadJob) -> bool:
 		var disk_c: LodData.LodChunk = job.chunks[key]
 		var mem_c: LodData.LodChunk = reg.get(key)
 		if mem_c == null or disk_c.rev > mem_c.rev or (disk_c.rev == mem_c.rev and disk_c.res < mem_c.res):
-			reg[key] = disk_c
+			_keep(r, reg, key, disk_c)
 	return not job.chunks.is_empty()
 
 
@@ -378,7 +505,7 @@ func put_chunk(chunk: LodData.LodChunk, region_rev := -1) -> void:
 	if not replace and chunk.rev == cur.rev:
 		replace = chunk.res <= cur.res
 	if replace:
-		reg[key] = chunk
+		_keep(r, reg, key, chunk)
 		_pending_deletes.erase(r)
 		_invalidated_pending.erase(r)
 		_dirty[r] = true
@@ -390,11 +517,14 @@ func put_chunk(chunk: LodData.LodChunk, region_rev := -1) -> void:
 
 func region_revs() -> Dictionary:
 	wait_reads()
-	wait_write()
 	var out := {}
 	if _surface_dir == "":
 		return out
 	var abs_dir := ProjectSettings.globalize_path(_surface_dir)
+	# Only for jobs writing this surface's files (switched away and back at once), not for the surface just left.
+	while _writing_in(abs_dir):
+		JobPool.task_finish(_write_task, "io")
+		_write_done()
 	if not DirAccess.dir_exists_absolute(abs_dir) or SafeDelete.is_link(abs_dir):
 		return out
 	var dir := DirAccess.open(abs_dir)
@@ -440,7 +570,7 @@ func invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 		var r_entry: Array = _read_jobs[r]
 		JobPool.task_finish(int(r_entry[0]), "io")
 		_read_jobs.erase(r)
-	_regions.erase(r)
+	_drop_region(r)
 	_dirty.erase(r)
 	_loaded[r] = true
 	_region_revs[r] = new_rev
@@ -451,7 +581,7 @@ func invalidate_region(rx: int, ry: int, new_rev: int) -> void:
 		if _write_task >= 0:
 			# (default legacy) The job may be writing this region now: its file goes once the job is done (_write_done).
 			# The region's books are cleared above, so nothing loads the file meanwhile (`_loaded` says so).
-			_invalidated_pending[r] = true
+			_invalidated_pending[r] = ProjectSettings.globalize_path(_region_path(rx, ry))
 			return
 		_remove_region_file(rx, ry)
 		return
@@ -471,6 +601,8 @@ func load_region_sync(rx: int, ry: int) -> Dictionary:
 		var r_job := r_entry[1] as ReadJob
 		_apply_read_job(r, r_job)
 		return r_job.chunks if r_job != null and r_job.valid else {}
+	if _surface_dir != "" and _being_written(ProjectSettings.globalize_path(_region_path(rx, ry))):
+		wait_write()
 	_loaded[r] = true
 	if _surface_dir == "":
 		return {}
@@ -490,7 +622,7 @@ func load_region_sync(rx: int, ry: int) -> Dictionary:
 		var disk_c: LodData.LodChunk = chunks[key]
 		var mem_c: LodData.LodChunk = reg.get(key)
 		if mem_c == null or disk_c.rev > mem_c.rev or (disk_c.rev == mem_c.rev and disk_c.res < mem_c.res):
-			reg[key] = disk_c
+			_keep(r, reg, key, disk_c)
 	return chunks
 
 
@@ -524,9 +656,11 @@ func _write_done() -> void:
 	_write_task = -1
 	_write_pending = null
 	if not _invalidated_pending.is_empty():
-		for r: Vector2i in _invalidated_pending.keys():
-			_remove_region_file(r.x, r.y)
+		for path: String in _invalidated_pending.values():
+			if FileAccess.file_exists(path) and not SafeDelete.is_link(path):
+				DirAccess.remove_absolute(path)
 		_invalidated_pending.clear()
+	_next_write()
 	if not _pending_deletes.is_empty():
 		_start_delete_job()
 
@@ -639,36 +773,32 @@ func prune_disk_start(max_bytes := 268435456) -> void:
 	if not prune_async:
 		prune_disk(max_bytes)
 		return
-	if _prune_task >= 0:
+	if _prune != null:
 		return
 	var abs_base := ProjectSettings.globalize_path(_base_dir)
 	if _base_dir == "" or not DirAccess.dir_exists_absolute(abs_base) or SafeDelete.is_link(abs_base):
 		return
-	_prune_job = PruneJob.new()
-	_prune_job.abs_base = abs_base
-	_prune_job.max_bytes = max_bytes
-	_prune_job.fn = _prune_files
-	_prune_task = JobPool.task(Callable(_prune_job, "run"), JobPool.FAR, "lod_cache_prune", _prune_job, "io")
+	_prune = CacheTidy.new(abs_base, ".zlod", max_bytes)
+	_prune.start()
 
 
 func poll_prune() -> void:
-	if _prune_task >= 0 and JobPool.task_done(_prune_task, "io"):
-		JobPool.task_finish(_prune_task, "io")
+	if _prune != null and _prune.poll():
 		_prune_done()
 
 
 func wait_prune() -> void:
-	if _prune_task >= 0:
-		JobPool.task_finish(_prune_task, "io")
+	if _prune != null:
+		while not _prune.poll() and not Workers.quitting:
+			JobPool.wait(_prune.task)
 		_prune_done()
 
 
 func _prune_done() -> void:
-	var job := _prune_job
-	_prune_task = -1
-	_prune_job = null
-	if job != null:
-		_forget_removed(job.removed)
+	var tidy := _prune
+	_prune = null
+	if tidy != null:
+		_forget_removed(tidy.removed)
 
 
 ## Regions whose files the cap removed are no longer loaded (the current surface's only).
@@ -696,57 +826,11 @@ func prune_disk(max_bytes := 268435456) -> int:
 	return int(r[0])
 
 
-## The cap itself: [bytes freed, the abs_paths removed]. Oldest files first; thread-safe (static, touches no state).
+## The cap itself: [bytes freed, the abs_paths removed]. Oldest files first.
 static func _prune_files(abs_base: String, max_bytes: int) -> Array:
-	var entries: Array = []
-	var total := 0
-	_collect_zlod_files(abs_base, entries)
-	for entry: Array in entries:
-		total += int(entry[1])
-	if total <= max_bytes:
-		return [0, []]
-	var by_age := func(a: Array, b: Array) -> bool:
-		var ma := int(a[0])
-		var mb := int(b[0])
-		if ma != mb:
-			return ma < mb
-		return str(a[2]) < str(b[2])
-	entries.sort_custom(by_age)
-	var freed := 0
-	var removed: Array = []
-	var idx := 0
-	while total > max_bytes and idx < entries.size():
-		var entry: Array = entries[idx]
-		idx += 1
-		var fsize := int(entry[1])
-		var fpath := str(entry[2])
-		if DirAccess.remove_absolute(fpath) == OK:
-			freed += fsize
-			total -= fsize
-			removed.append(fpath)
-	return [freed, removed]
-
-
-static func _collect_zlod_files(abs_dir: String, out: Array) -> void:
-	if SafeDelete.is_link(abs_dir):
-		return
-	var dir := DirAccess.open(abs_dir)
-	if dir == null:
-		return
-	for sub: String in DirAccess.get_directories_at(abs_dir):
-		if dir.is_link(sub):
-			continue
-		_collect_zlod_files(abs_dir.path_join(sub), out)
-	for fname: String in DirAccess.get_files_at(abs_dir):
-		if not fname.ends_with(".zlod") or dir.is_link(fname):
-			continue
-		var fpath := abs_dir.path_join(fname)
-		var f := FileAccess.open(fpath, FileAccess.READ)
-		var fsize := f.get_length() if f != null else 0
-		if f != null:
-			f.close()
-		var mtime := FileAccess.get_modified_time(fpath)
-		out.append([mtime, fsize, fpath])
+	var tidy := CacheTidy.new(abs_base, ".zlod", max_bytes)
+	CacheTidy.whole(tidy)
+	return [tidy.freed, tidy.removed]
 
 
 func _region_path(rx: int, ry: int) -> String:

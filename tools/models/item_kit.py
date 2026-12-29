@@ -404,7 +404,7 @@ def write_glb(path, mesh, name):
         binary += blob + b"\0" * pad
         offset += len(blob) + pad
     doc = {
-        "asset": {"version": "2.0", "generator": "Factorio 3D tools/models/items.py"},
+        "asset": {"version": "2.0", "generator": "Zenith tools/models/items.py"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": name, "mesh": 0}],

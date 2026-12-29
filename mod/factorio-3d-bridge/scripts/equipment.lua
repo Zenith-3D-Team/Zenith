@@ -57,6 +57,7 @@ local function grid_message(kind, owner, g)
   end
   msg.w, msg.h = g.width, g.height
   local night = 0
+  local robots, spots, radius = 0, 0, 0 -- the personal roboports', mods' too
   for _, eq in pairs(g.equipment) do
     local name = eq.name
     local ghost = 0
@@ -73,9 +74,20 @@ local function grid_message(kind, owner, g)
       round(get(eq, "shield")), round(get(eq, "max_shield")), ghost,
     }
     msg.l[#msg.l + 1] = rec
+    if eq.type == "roboport-equipment" then
+      local lp = get(get(eq, "prototype"), "logistic_parameters")
+      if lp then
+        robots = robots + round(lp.robot_limit)
+        spots = spots + round(lp.charging_station_count)
+        radius = math.max(radius, round(lp.construction_radius))
+      end
+    end
     if eq.type == "night-vision-equipment" and ghost == 0 and (get(eq, "energy") or 0) > 0 then
       night = 1
     end
+  end
+  if robots > 0 then
+    msg.rp = { robots, spots, radius }
   end
   msg.sh, msg.msh = round(g.shield), round(g.max_shield)
   msg.bat, msg.mbat = round(g.available_in_batteries), round(g.battery_capacity)
@@ -130,6 +142,16 @@ local function number(v)
   return tonumber(v) or 0
 end
 
+-- The main inventory slots the worn armour adds: its own (more at higher quality) and what its grid's
+-- equipment gives (toolbelts).
+local function armor_slots(c, g)
+  local ok, own = pcall(function()
+    local stack = c.get_inventory(defines.inventory.character_armor)[1]
+    return stack.valid_for_read and stack.prototype.get_inventory_size_bonus(stack.quality) or 0
+  end)
+  return round((ok and number(own) or 0) + number(g and get(g, "inventory_bonus")))
+end
+
 local function send_info(c, s)
   local f = c.force
   local g = M.grid_of(c)
@@ -151,7 +173,7 @@ local function send_info(c, s)
     loot = round(10 * number(get(c, "loot_pickup_distance"))),
     drop = round(10 * number(get(c, "drop_item_distance"))),
     invb = round(number(get(c, "character_inventory_slots_bonus")) + number(get(f, "character_inventory_slots_bonus"))),
-    eqinv = g and round(number(get(g, "inventory_bonus"))) or 0,
+    eqinv = armor_slots(c, g),
     trash = round(number(get(f, "character_trash_slot_count")) + number(get(c, "character_trash_slot_count_bonus"))),
     hp = round(mhp),
     hpb = round(number(get(c, "character_health_bonus")) + number(get(f, "character_health_bonus"))),

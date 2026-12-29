@@ -9,8 +9,10 @@ local as_player = require("scripts.as_player")
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local permissions = require("scripts.permissions")
 local fluids_power = require("scripts.fluids_power")
 local circuits = require("scripts.circuits")
+local console = require("scripts.console")
 local circuit_settings = require("scripts.circuit_settings")
 local spoilage = require("scripts.spoilage")
 local planets = require("scripts.planets")
@@ -26,6 +28,9 @@ local belt_switch = require("scripts.belt_switch")
 local belt_sim = require("scripts.belt_sim")
 local tracker = require("scripts.tracker")
 local perf = require("scripts.perf")
+local conditions = require("scripts.surface_conditions")
+local stacks = require("scripts.stacks")
+local corpses = require("scripts.corpses")
 
 local M = {}
 
@@ -74,7 +79,7 @@ end
 
 local function kind_of(e)
   local t = inner_type(e)
-  if CONTAINER_TYPES[t] then
+  if CONTAINER_TYPES[t] or t == corpses.TYPE then
     return "container"
   end
   if e.type == "entity-ghost" then
@@ -125,6 +130,9 @@ local WAGON_INVENTORIES = {
 local function inventories(e, kind)
   if e.type == "entity-ghost" then
     return {}
+  end
+  if e.type == corpses.TYPE then
+    return { { "chest", corpses.inventory(e) } }
   end
   local out = {}
   local function add(role, inventory)
@@ -196,6 +204,52 @@ end
 -- entity prototype name -> sorted list of { name = recipe_name, group = { ... } }.
 local machine_candidates = {}
 
+local function machine_fluid_capacity(ip)
+  local in_boxes, out_boxes, both_boxes = 0, 0, 0
+  local ok, boxes = pcall(function() return ip.fluidbox_prototypes end)
+  if not (ok and type(boxes) == "table") then
+    return nil
+  end
+  for _, box in pairs(boxes) do
+    local okp, pt = pcall(function() return box.production_type end)
+    if okp then
+      if pt == "input" then
+        in_boxes = in_boxes + 1
+      elseif pt == "output" then
+        out_boxes = out_boxes + 1
+      elseif pt == "input-output" then
+        both_boxes = both_boxes + 1
+      end
+    end
+  end
+  return in_boxes, out_boxes, both_boxes
+end
+
+local function recipe_limits(recipe)
+  local item_in, fluid_in, fluid_out = 0, 0, 0
+  local oki, ings = pcall(function() return recipe.ingredients end)
+  if oki and type(ings) == "table" then
+    for _, ing in pairs(ings) do
+      if ing.type == "fluid" then
+        fluid_in = fluid_in + 1
+      else
+        item_in = item_in + 1
+      end
+    end
+  end
+  local okp, prods = pcall(function() return recipe.products end)
+  if okp and type(prods) == "table" then
+    for _, prod in pairs(prods) do
+      if prod.type == "fluid" then
+        fluid_out = fluid_out + 1
+      end
+    end
+  end
+  -- The runtime API has no allow_quality: only a recipe of fluids alone is known to take none.
+  local no_quality = item_in == 0 and fluid_in > 0
+  return item_in, fluid_in, fluid_out, no_quality
+end
+
 local function candidates_for(e)
   local ip = inner_proto(e)
   local pname = ip and ip.name or e.name
@@ -204,6 +258,13 @@ local function candidates_for(e)
     return cached
   end
   local cats = machine_categories(e)
+  local ok_ic, max_ing = pcall(function() return ip and ip.ingredient_count end)
+  max_ing = ok_ic and type(max_ing) == "number" and max_ing or nil
+  -- Not `ip and f(ip) or nil`, which keeps only the first of the three.
+  local in_fb, out_fb, both_fb
+  if ip then
+    in_fb, out_fb, both_fb = machine_fluid_capacity(ip)
+  end
   local list = {}
   for name, recipe in pairs(prototypes.recipe) do
     if not recipe.hidden and not puppet.is_parameter(recipe) then
@@ -215,7 +276,18 @@ local function candidates_for(e)
         end
       end
       if fits then
-        list[#list + 1] = { name = name, group = machine_info.recipe_group(recipe) }
+        local item_in, fluid_in, fluid_out, no_quality = recipe_limits(recipe)
+        local cant = false
+        if max_ing and item_in > max_ing then
+          cant = true
+        elseif in_fb ~= nil and (fluid_in > 0 or fluid_out > 0) then
+          local need_in = math.max(0, fluid_in - in_fb)
+          local need_out = math.max(0, fluid_out - out_fb)
+          if need_in + need_out > both_fb then
+            cant = true
+          end
+        end
+        list[#list + 1] = { name = name, group = machine_info.recipe_group(recipe), cant = cant or nil, no_q = no_quality or nil }
       end
     end
   end
@@ -224,23 +296,60 @@ local function candidates_for(e)
   return list
 end
 
--- Names and group entries of the force's enabled recipes allowed by this machine's categories.
+-- Names, group entries, uncraftable names (surface conditions or machine limits), and no-quality names
+-- (fluid ingredients only) of the force's enabled recipes allowed by this machine's categories.
 local function machine_recipes(c, e)
   local force_recipes = c.force.recipes
-  local names, groups = {}, {}
+  local names, groups, uncraftable, no_quality = {}, {}, {}, {}
+  local surface = e.surface
   for _, entry in ipairs(candidates_for(e)) do
     local r = force_recipes[entry.name]
     if r and r.enabled and not r.hidden then
       names[#names + 1] = entry.name
       groups[#groups + 1] = entry.group
+      local proto = prototypes.recipe[entry.name]
+      if entry.cant or (proto and conditions.failed(surface, proto) ~= nil) then
+        uncraftable[#uncraftable + 1] = entry.name
+      end
+      if entry.no_q then
+        no_quality[#no_quality + 1] = entry.name
+      end
     end
   end
-  return names, groups
+  return names, groups, uncraftable, no_quality
+end
+
+-- Lists of a window's state that an overhaul mod or a huge base makes too long for one datagram go ahead of it in
+-- `gl` parts, {u, lk, l} (`k` is every message's tick), and are left out of the state: the recipe choices (`rl`, `rg`) and train stop names.
+function M.split_lists(msg)
+  local function big(a, b)
+    return a and transport.list_bytes(a) + (b and transport.list_bytes(b) or 0) > transport.LIST_PART_BYTES
+  end
+  local function ahead(k, list)
+    transport.send_list(transport.send_now, { t = "gl", u = msg.u, lk = k }, list)
+  end
+  if big(msg.rl, msg.rg) then
+    ahead("rl", msg.rl)
+    ahead("rg", msg.rg or {})
+    msg.rl, msg.rg = nil, nil
+  end
+  if msg.tr and big(msg.tr.stops) then
+    ahead("stops", msg.tr.stops)
+    msg.tr.stops = nil
+  end
+end
+
+-- A corpse whose last thing was taken goes, as in Factorio.
+local function clear_emptied(sc)
+  if sc.full and sc.entity.valid and corpses.inventory(sc.entity).is_empty() then
+    sc.entity.destroy()
+  end
 end
 
 local function close(s, why)
   local sc = s.screen
   s.screen = nil
+  clear_emptied(sc)
   -- A recipe or filter set just before closing: Alt-mode's icon follows at once.
   if sc.entity.valid then
     alt_mode.check(sc.entity, sc.ai)
@@ -251,24 +360,30 @@ local function close(s, why)
   transport.send_now({ t = "gui", u = sc.unit, closed = true })
 end
 
--- K13: a tool's (a repair pack's, a science pack's) durability left on its top item, in thousandths
--- of its full durability at its quality, or nil when it is whole or isn't a tool. Factorio draws it
--- as a green bar under the slot. Which items are tools: a module-local cache from prototypes alone.
+-- K13: a tool's (a repair pack's, a science pack's) durability left on its top item, or a magazine's rounds
+-- left, in thousandths of the full one at its quality, or nil when it is whole or isn't either. Factorio draws
+-- it as a green bar under the slot (vehicles' and turrets' ammo slots too; `magazine_bars` off: tools alone).
+-- What items wear: a module-local cache from prototypes alone.
 local TOOL_TYPES = { tool = true, ["repair-tool"] = true }
-local is_tool = {}
+local wears = {}  -- name -> "tool", "ammo" or false
 
 local function wear(stack)
   local name = stack.name
-  local tool = is_tool[name]
-  if tool == nil then
+  local kind = wears[name]
+  if kind == nil then
     local item = prototypes.item[name]
-    tool = item ~= nil and TOOL_TYPES[item.type] == true
-    is_tool[name] = tool
+    kind = item ~= nil and (TOOL_TYPES[item.type] and "tool" or (item.type == "ammo" and "ammo")) or false
+    wears[name] = kind
   end
-  if not tool then
+  if not kind or (kind == "ammo" and not perf.on("magazine_bars")) then
     return nil
   end
-  local ok, left, full = pcall(function() return stack.durability, stack.prototype.get_durability(stack.quality) end)
+  local ok, left, full = pcall(function()
+    if kind == "ammo" then
+      return stack.ammo, stack.prototype.magazine_size
+    end
+    return stack.durability, stack.prototype.get_durability(stack.quality)
+  end)
   left, full = ok and tonumber(left), ok and tonumber(full)
   if not (left and full and full > 0) or left >= full then
     return nil
@@ -277,7 +392,7 @@ local function wear(stack)
 end
 
 -- [[item, count] or [item, count, quality] or, for a spoiling item, [item, count, quality,
--- freshness (thousandths)], or for a worn tool [item, count, quality, freshness or -1, durability
+-- freshness (thousandths)], or for a worn tool or part-used magazine [item, count, quality, freshness or -1, durability
 -- (thousandths)], or 0 for an empty slot, ...] for every slot.
 function M.slot_list(inventory)
   local list = {}
@@ -336,14 +451,6 @@ local function power_fill(e)
   return math.max(0, math.min(1000, math.floor(e.energy / size * 1000 + 0.5)))
 end
 
-local function list_inventory(list, role)
-  for _, pair in ipairs(list) do
-    if pair[1] == role then
-      return pair[2]
-    end
-  end
-end
-
 -- An inventory's slot filters ([[slot, item], ...]): Factorio's middle click on a slot.
 function M.filter_list(inventory)
   local out = {}
@@ -364,21 +471,16 @@ function M.filter_list(inventory)
   return out
 end
 
--- {u, i, item}: sets the filter of slot i of the open cargo wagon ("" clears it).
-function M.set_wagon_filter(cmd)
-  local inventory = M.inventory("cargo", cmd)
-  local i = math.floor(tonumber(cmd.i) or 0)
-  if not (inventory and i >= 1 and i <= #inventory) then
-    return
-  end
-  local item = tostring(cmd.item or "")
-  local ok, set = pcall(function() return inventory.set_filter(i, item ~= "" and item or nil) end)
-  if not (ok and set ~= false) then
-    puppet.refuse_any("Can't filter that slot")
-  end
-end
+-- The inventories whose slots Factorio filters: a cargo wagon's cargo, a car's, tank's or spidertron's trunk.
+M.FILTERED_ROLES = { cargo = true, trunk = true }
 
 local function send_state(c, e, sc)
+  if e.type == corpses.TYPE then
+    local inventory = corpses.inventory(e)
+    sc.sent = sc.sent + 1
+    return transport.send_now({ t = "gui", u = sc.unit, p = registry.entity_id(e.name), kind = "container",
+      inv = { chest = puppet.contents(inventory) }, slots = { chest = M.slot_list(inventory) } })
+  end
   local ghost = e.type == "entity-ghost"
   local t = inner_type(e)
   local ip = inner_proto(e)
@@ -417,14 +519,19 @@ local function send_state(c, e, sc)
   if not ghost then
     msg.status = status_name(e)
   end
-  -- Opened out of reach (`far`, remote view or locomotive opened anywhere / driven away): items
-  -- can't move, modules are requested instead (`mrq`, each module slot's requested module or "").
-  if not puppet.can_reach(c, e) then
+  -- Opened out of reach or in remote view (`far`): items can't move between character and entity,
+  -- requests are used instead (`mrq` for modules, additive `irq`/`rrq` for all inventories).
+  if sc.remote or not puppet.can_reach(c, e) then
     msg.far = 1
   end
   if slots.modules then
     local okm, requested = pcall(modules.slots, e)
     msg.mrq = okm and requested or nil
+  end
+  local okar, irq, rrq = pcall(modules.all_requests, e, list)
+  if okar then
+    msg.irq = irq
+    msg.rrq = rrq
   end
   if not ghost then
     local ok, boxes = pcall(fluid_boxes, e)
@@ -451,15 +558,17 @@ local function send_state(c, e, sc)
   if kind == "train" and not ghost then
     local ok3, info = pcall(trains.train_info, e)
     msg.tr = ok3 and info or nil
-    -- A cargo wagon's slot filters ([[slot, item], ...]), set with a middle click.
-    if slots.cargo then
-      msg.wfl = M.filter_list(list_inventory(list, "cargo"))
-    end
   elseif kind == "stop" and not ghost then
     local ok3, info = pcall(trains.stop_info, e)
     msg.stop = ok3 and info or nil
   end
-  if kind == "container" or kind == "roboport" or t == "spider-vehicle" then
+  -- A cargo wagon's or trunk's slot filters ([[slot, item], ...]), set with a middle click.
+  for _, pair in ipairs(list) do
+    if M.FILTERED_ROLES[pair[1]] then
+      msg.wfl = M.filter_list(pair[2])
+    end
+  end
+  if kind == "container" or kind == "roboport" or t == "spider-vehicle" or t == "car" then
     local ok4, info = pcall(logistics.screen_info, e)
     msg.lg = ok4 and info or nil
   end
@@ -474,6 +583,9 @@ local function send_state(c, e, sc)
   else
     entity_ui.fill(msg, e, kind, list)
     space.fill(msg, e, kind)
+    if sc.status_only then
+      msg.eei = nil
+    end
   end
   machine_info.fill(msg, e, kind, space, sc.sent % RECIPE_LIST_EVERY == 0)
   -- How fast the craft goes, so the client draws the bar on between states (I26).
@@ -482,15 +594,22 @@ local function send_state(c, e, sc)
     msg.ps = okr and rate or nil
   end
   if kind == "crafter" and sc.sent % RECIPE_LIST_EVERY == 0 then
-    local rl, rg = machine_recipes(c, e)
-    local sig = table.concat(rl, ",")
+    local rl, rg, ru, rnq = machine_recipes(c, e)
+    local sig = table.concat(rl, ",") .. "|" .. table.concat(ru, ",") .. "|" .. table.concat(rnq, ",")
     if sc.sent == 0 or sig ~= sc.rl_sig or sc.sent % RECIPE_LIST_RESEND == 0 then
       msg.rl = rl
       msg.rg = rg
+      if #ru > 0 then
+        msg.ru = ru
+      end
+      if #rnq > 0 then
+        msg.rnq = rnq
+      end
       sc.rl_sig = sig
     end
   end
   sc.sent = sc.sent + 1
+  M.split_lists(msg)
   transport.send_now(msg)
 end
 
@@ -512,26 +631,28 @@ local function remote_ok(c, sc)
 end
 
 -- The open screen's entity, if `cmd.u` names it and the character can still reach it. A screen
--- opened from the remote view out of reach takes settings but not items (`items`), as Factorio's.
-local function open_entity(cmd, items)
+-- opened from the remote view out of reach takes settings but not items (`items`), except intra-hub
+-- moves between hub_main and hub_trash (`intra_hub`).
+local function open_entity(cmd, items, intra_hub)
   local s = storage.f3d
   local sc = s.screen
   local c = puppet.get()
   if not (sc and c and sc.entity.valid and tonumber(cmd.u) == sc.unit) then
     return nil
   end
+  local hub_ok = intra_hub and sc.entity.type == "space-platform-hub" and sc.entity.force == c.force
   if sc.entity.type == "entity-ghost" then
     if items then
       puppet.refuse_any("Can't move items into a ghost")
       return nil
     end
   elseif not puppet.can_reach(c, sc.entity) then
-    if not remote_ok(c, sc) then
+    if not remote_ok(c, sc) and not hub_ok then
       close(s)
       puppet.refuse("Out of reach")  -- W2b: a move into a window out of reach is a refused action (W2's reach sound)
       return nil
     end
-    if items then
+    if items and not hub_ok then
       puppet.refuse("Out of reach")
       return nil
     end
@@ -547,22 +668,9 @@ local function count_arg(cmd)
   return math.max(1, math.min(MAX_MOVE, math.floor(tonumber(cmd.n) or 1)))
 end
 
--- Gives items to the character; what doesn't fit is spilled at its feet, as the game does.
-local function give(c, name, count, quality)
-  local stack = { name = name, count = count }
-  if type(quality) == "string" then
-    stack.quality = quality
-  end
-  local inserted = count > 0 and c.insert(stack) or 0
-  if inserted < count then
-    stack.count = count - inserted
-    pcall(function() c.surface.spill_item_stack({ position = c.position, stack = stack }) end)
-  end
-end
-
--- The open screen's inventory with that role, if `cmd.u` names the open entity and it is in reach.
-function M.inventory(role, cmd)
-  local c, e, kind = open_entity(cmd, true)
+-- The open screen's inventory with that role, if `cmd.u` names the open entity and it is in reach (or intra-hub).
+function M.inventory(role, cmd, intra_hub)
+  local c, e, kind = open_entity(cmd, true, intra_hub)
   if not e then
     return nil
   end
@@ -574,10 +682,36 @@ function M.inventory(role, cmd)
   return nil
 end
 
+-- {u, i, item}: sets the filter of slot i of the open wagon's cargo or vehicle's trunk ("" clears it).
+function M.set_open_filter(cmd)
+  local _, e, kind = open_entity(cmd, true)
+  local inventory
+  for _, pair in ipairs(e and inventories(e, kind) or {}) do
+    if M.FILTERED_ROLES[pair[1]] then
+      inventory = pair[2]
+    end
+  end
+  local i = math.floor(tonumber(cmd.i) or 0)
+  if not (inventory and i >= 1 and i <= #inventory) then
+    return
+  end
+  local item = tostring(cmd.item or "")
+  local ok, set = pcall(function() return inventory.set_filter(i, item ~= "" and item or nil) end)
+  if not (ok and set ~= false) then
+    puppet.refuse_any("Can't filter that slot")
+  end
+end
+
 -- The open screen's entity, if `cmd.u` names it and it is in reach (inventory.lua's transfers).
-function M.entity(cmd)
-  local _, e = open_entity(cmd, true)
+function M.entity(cmd, intra_hub)
+  local _, e = open_entity(cmd, true, intra_hub)
   return e
+end
+
+-- Whether `cmd.u` names the open window of a corpse: things are only taken out of it.
+function M.is_corpse(cmd)
+  local sc = storage.f3d.screen
+  return sc ~= nil and sc.entity.valid and sc.entity.type == corpses.TYPE and tonumber(cmd.u) == sc.unit
 end
 
 -- Sends the open screen on the next tick (after its contents changed).
@@ -608,6 +742,16 @@ end
 ---------------------------------------------------------------------------------------------
 -- Commands
 
+-- Whether the player who is played may open an entity's window, else what to say: a prototype's gui_mode "admins" (the
+-- infinity and linked chests, infinity pipe...) is for admins, "none" for nobody.
+local function may_open(proto)
+  local mode = entity_ui.gui_mode(proto)
+  if mode == "admins" then
+    return permissions.is_admin(console.from_player), "Only admins can open that"
+  end
+  return mode ~= "none", "Nothing to open there"
+end
+
 function M.open(cmd)
   local s = storage.f3d
   local c = puppet.get()
@@ -630,11 +774,15 @@ function M.open(cmd)
     if u and u > 0 then
       local ok_u, by_u = pcall(game.get_entity_by_unit_number, math.floor(u))
       if ok_u and by_u and by_u.valid and (by_u.type == "locomotive" or by_u.type == "train-stop") and by_u.force == c.force then
+        if by_u.surface ~= c.surface and not permissions.ask("open", { "remote_view_surface" }) then
+          return
+        end
         e = by_u
       end
     end
   end
-  if not (e and e.valid and e.unit_number) then
+  local corpse = e and e.valid and e.type == corpses.TYPE
+  if not (e and e.valid and (e.unit_number or corpse)) then
     return puppet.refuse_any("Nothing to open there")
   end
   -- A cargo bay opens its hub's or landing pad's window, as Factorio does (seen in 2.1.23); one on
@@ -646,10 +794,21 @@ function M.open(cmd)
   if entity_ui.NO_WINDOW[t] then
     return -- 2.1.23 opens no window for these
   end
-  if e.force ~= c.force then
+  -- (A corpse is nobody's: whoever the game lets reach it, with the character's own hands.)
+  if corpse and (cmd.rv or not puppet.can_reach(c, e)) then
+    return puppet.refuse("Out of reach")
+  end
+  if e.force ~= c.force and not corpse then
     return puppet.refuse_any("That belongs to another force")
   end
-  local remote = false
+  -- (An energy interface Factorio opens for nobody still shows its status here, without its settings.)
+  local may, why = may_open(ip)
+  if not may and t ~= "electric-energy-interface" then
+    return puppet.refuse_any(why)
+  end
+  -- The hub the character sits in is in reach, though the client's view round it is a remote one: items go both ways.
+  local own_hub = puppet.hub(c)
+  local remote = tonumber(cmd.rv) == 1 and not (own_hub and own_hub.unit_number == e.unit_number)
   if ghost then
     remote = true
   elseif not puppet.can_reach(c, e) then
@@ -677,7 +836,8 @@ function M.open(cmd)
       and not (not ghost and entity_ui.openable(e)) and not ghost_openable then
     return puppet.refuse_any("Nothing to open there")
   end
-  s.screen = { entity = e, unit = e.unit_number, sent = 0, due = game.tick, remote = remote or nil,
+  s.screen = { entity = e, unit = e.unit_number or corpses.window_id(e), sent = 0, due = game.tick, remote = remote or nil, status_only = not may or nil,
+    full = corpse and not corpses.inventory(e).is_empty() or nil,
     ai = alt_mode.TYPES[t] and select(3, alt_mode.state(e)) or nil }
   -- Mods that show their own window for a machine listen for on_gui_opened (as_player.lua).
   if not remote then
@@ -688,6 +848,9 @@ end
 function M.close()
   local sc = storage.f3d.screen
   storage.f3d.screen = nil
+  if sc then
+    clear_emptied(sc)
+  end
   if sc and sc.entity.valid then
     alt_mode.check(sc.entity, sc.ai)
     if not sc.remote then
@@ -705,9 +868,20 @@ function M.set_combinator(cmd)
   if kind ~= "combinator" or type(cmd.cb) ~= "table" then
     return puppet.refuse_any("That isn't a combinator")
   end
+  local before = circuits.operation(e)
   local ok, err = pcall(circuits.apply, e, cmd.cb)
   if not ok then
     puppet.refuse_any("Can't set that: " .. tostring(err))
+  end
+  if circuits.operation(e) ~= before then
+    tracker.settings_changed(e, before) -- its record has the symbol on its display
+  elseif e.type == "constant-combinator" then
+    local sc = storage.f3d.screen
+    local icon = select(3, alt_mode.state(e))
+    if icon ~= sc.ai then
+      tracker.everyone(alt_mode.check, e) -- its signals, in every client's Alt-mode
+      sc.ai = icon
+    end
   end
 end
 
@@ -792,7 +966,7 @@ end
 M.set_inserter = kind_command("inserter", entity_ui.set_inserter, "That isn't an inserter")
 M.set_splitter = kind_command("splitter", function(e, cmd)
   entity_ui.set_splitter(e, cmd)
-  tracker.configured(e)
+  tracker.everyone(tracker.configured, e)
 end, "That isn't a splitter")
 M.set_switch = kind_command("switch", entity_ui.set_switch, "That isn't a power switch")
 M.set_panel = kind_command("panel", entity_ui.set_panel, "That isn't a display panel")
@@ -822,6 +996,17 @@ M.flush = type_command({ ["storage-tank"] = true, pipe = true, ["pipe-to-ground"
 M.set_lamp = type_command({ lamp = true }, entity_ui.set_lamp, "That isn't a lamp")
 M.set_desc = kind_command("combinator", entity_ui.set_desc, "That isn't a combinator")
 M.set_speaker = type_command({ ["programmable-speaker"] = true }, entity_ui.set_speaker, "That isn't a programmable speaker")
+M.set_loader = kind_command("loader", function(e, cmd)
+  entity_ui.set_loader(e, cmd)
+  tracker.everyone(tracker.configured, e)
+end, "That isn't a loader")
+M.set_editor_entity = type_command(entity_ui.EDITOR_TYPES, function(e, cmd)
+  local may, why = may_open(inner_proto(e))
+  if not may then
+    return puppet.refuse_any(why)
+  end
+  entity_ui.set_editor(e, cmd)
+end, "That has no such settings")
 M.set_pump = type_command({ pump = true }, entity_ui.set_pump, "That isn't a pump")
 M.set_targets = kind_command("turret", entity_ui.set_targets, "That isn't a turret")
 
@@ -841,9 +1026,15 @@ function M.set_circuit(cmd)
   belt_switch.configured(e)
 end
 
--- {u, n}: the open chest's limit bar.
+-- {u, n}: the open chest's, cargo wagon's or asteroid collector's limit bar.
 function M.set_bar(cmd)
-  local inventory = M.inventory("chest", cmd) or M.inventory("cargo", cmd)
+  -- One open_entity, so a refusal is given once.
+  local _, e, kind = open_entity(cmd, true)
+  local by_role = {}
+  for _, pair in ipairs(e and inventories(e, kind) or {}) do
+    by_role[pair[1]] = pair[2]
+  end
+  local inventory = by_role.chest or by_role.cargo or (kind == "collector" and by_role.output) or nil
   if not inventory then
     return
   end
@@ -863,7 +1054,7 @@ M.set_chest_logistics = chest_command(function(e, cmd)
 end)
 M.set_storage_filter = chest_command(logistics.set_storage_filter)
 
--- Sets an assembler's recipe ("" clears it). Items the machine gives back go to the character.
+-- Sets an assembler's recipe ("" clears it). Items the machine gives back go to the character if it reaches it.
 function M.set_recipe(cmd)
   local c, e, kind = open_entity(cmd)
   if not e then
@@ -876,11 +1067,17 @@ function M.set_recipe(cmd)
   if name ~= "" and not can_make(e, c.force.recipes[name]) then
     return puppet.refuse_any("Can't make " .. name .. " here")
   end
+  local forbidden = name ~= "" and conditions.cant_craft(e.surface, name)
+  if forbidden then
+    return puppet.refuse_any(forbidden)
+  end
   -- {u, recipe, q?}: the recipe's quality (Space Age), from the qualities the force has.
   local quality = type(cmd.q) == "string" and cmd.q ~= "" and cmd.q ~= "normal" and cmd.q or nil
   if quality and not c.force.is_quality_unlocked(quality) then
     return puppet.refuse_any("That quality isn't researched")
   end
+  -- The game names what it gives back; what it was (its age) is read from the machine before.
+  local was = stacks.copies(e.type == "entity-ghost" and {} or stacks.machine_stacks(e))
   local ok, returned = pcall(function()
     if name == "" then
       return e.set_recipe()
@@ -890,18 +1087,20 @@ function M.set_recipe(cmd)
     return e.set_recipe(name)
   end)
   if not ok then
+    was.destroy()
     return puppet.refuse_any("Can't set the recipe: " .. tostring(returned))
   end
   -- 2.x returns {{name, count, quality}, ...}; 1.1 returned {name = count}.
   for k, v in pairs(returned or {}) do
     if type(v) == "table" then
-      give(c, v.name, v.count, v.quality)
+      stacks.give_back(c, was, v.name, v.count, v.quality, e)
     else
-      give(c, k, v)
+      stacks.give_back(c, was, k, v, nil, e)
     end
   end
+  was.destroy()
   if e.type == "entity-ghost" then
-    tracker.changed(e)
+    tracker.everyone(tracker.changed, e)
     local sc = storage.f3d.screen
     if sc and sc.entity == e then
       sc.ai = alt_mode.check(e, sc.ai)
@@ -922,17 +1121,8 @@ function M.take(cmd)
   if e.type == "inserter" and (cmd.inv == nil or cmd.inv == "hand") then
     local okh, held = pcall(function() return e.held_stack end)
     if okh and held and held.valid_for_read and (item == "" or held.name == item) and moved < want then
-      local okq, q = pcall(function() return held.quality.name end)
-      local stack = { name = held.name, count = math.min(want - moved, held.count), quality = okq and q or "normal" }
-      local inserted = c.insert(stack)
+      local inserted = stacks.move(held, want - moved, stacks.into(c))
       if inserted > 0 then
-        pcall(function()
-          if inserted >= held.count then
-            held.clear()
-          else
-            held.count = held.count - inserted
-          end
-        end)
         moved = moved + inserted
       else
         full = true
@@ -946,11 +1136,9 @@ function M.take(cmd)
       if okl and line then
         for _, entry in pairs(line.get_contents()) do
           if (item == "" or entry.name == item) and moved < want and not full then
-            local stack = { name = entry.name, count = math.min(want - moved, entry.count), quality = entry.quality }
-            local inserted = c.insert(stack)
+            local inserted = stacks.move_line_item(line, entry.name, entry.quality,
+              math.min(want - moved, entry.count), stacks.into(c))
             if inserted > 0 then
-              stack.count = inserted
-              line.remove_item(stack)
               moved = moved + inserted
               belt_moved = belt_moved + inserted
             else
@@ -969,18 +1157,10 @@ function M.take(cmd)
       local inventory = pair[2]
       for _, entry in pairs(inventory.get_contents()) do
         if entry.name == item and moved < want and not full then
-          local stack = { name = item, count = math.min(want - moved, entry.count), quality = entry.quality }
-          local removed = inventory.remove(stack)
-          if removed > 0 then
-            stack.count = removed
-            local inserted = c.insert(stack)
-            if inserted < removed then
-              stack.count = removed - inserted
-              inventory.insert(stack)
-              full = true
-            end
-            moved = moved + inserted
-          end
+          local n = math.min(want - moved, entry.count)
+          local inserted = stacks.move_item(inventory, item, entry.quality, n, stacks.into(c))
+          full = inserted < n
+          moved = moved + inserted
         end
       end
     end
@@ -1005,18 +1185,15 @@ function M.put(cmd)
   if not main then
     return
   end
+  if M.is_corpse(cmd) then
+    return puppet.refuse_any("Can't put that in there")
+  end
   local item = tostring(cmd.item or "")
   local want = count_arg(cmd)
   local moved = 0
   for _, entry in pairs(main.get_contents()) do
     if entry.name == item and moved < want then
-      local stack = { name = item, count = math.min(want - moved, entry.count), quality = entry.quality }
-      local inserted = e.insert(stack)
-      if inserted > 0 then
-        stack.count = inserted
-        main.remove(stack)
-        moved = moved + inserted
-      end
+      moved = moved + stacks.move_item(main, item, entry.quality, math.min(want - moved, entry.count), stacks.into(e))
     end
   end
   if moved == 0 then
@@ -1034,6 +1211,7 @@ function M.tick()
     return
   end
   local c = puppet.get()
+  clear_emptied(sc)
   if not (c and sc.entity.valid) then
     return close(s)
   end

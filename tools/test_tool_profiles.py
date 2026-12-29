@@ -147,9 +147,20 @@ def main() -> int:
                   (r.stdout or "")[:300] + (r.stderr or "")[-300:])
             check(f"soak --dry-run {extra or 'default'}: the client command", any(ln.startswith("client: ") and "--soak=" in ln for ln in lines))
 
+        # Elsewhere than on Windows (CI) it can be loaded and says its command line too: no Windows library is asked for.
+        code = ("import ctypes, runpy, sys\n"
+                "import subprocess, asyncio  # (what the standard library makes of the platform is this one's)\n"
+                "sys.path[:0] = [%r, %r]\n"
+                "import frame_cap, owner_game, stop_on, test_profile, test_telemetry\n"
+                "del ctypes.WinDLL\nsys.platform = 'linux'\nimport soak\nprint('LOADED')" % (str(TOOLS), str(TOOLS / "bench" / "soak")))
+        code = code.replace("del ctypes.WinDLL", "vars(ctypes).pop('WinDLL', None)")
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        check("soak loads without Windows' libraries", r.returncode == 0 and "LOADED" in r.stdout, r.stderr[-300:])
+
         # quit_soak
         import quit_soak
-        qa = argparse.Namespace(godot="godot", safe=False, factorio_port=1, port=2, settings_file="user://q.cfg")
+        qa = argparse.Namespace(godot="godot", safe=False, factorio_port=1, port=2, settings_file="user://q.cfg",
+                                headless=False, settle="on", client_arg=[])
         shipped_ok("quit_soak", quit_soak.build_cmd(qa, 5.0, tp.for_tool(None, ROOT)), models)
         bare_ok("quit_soak", quit_soak.build_cmd(qa, 5.0, tp.for_tool("bare", ROOT)))
 
@@ -193,7 +204,7 @@ def main() -> int:
         fake = base / "fake_repo"
         (fake / "models" / "Cozy").mkdir(parents=True)
         (fake / "models" / "Zenith.zip").write_bytes(b"PK" + b"\0" * 100)
-        (fake / "models" / "GrimIndustrial.zip").write_bytes(b"PK")
+        (fake / "models" / "Rustic.zip").write_bytes(b"PK")
         fp = tp.for_tool(None, fake, env={})
         zonly = fake.joinpath(*tp.ZENITH_ONLY_REL)
         check("for_tool with extra packs uses models-zenith/ + shared pack-cache",
@@ -201,8 +212,8 @@ def main() -> int:
               and f"--pack-cache={fake.joinpath(*tp.CACHE_REL).as_posix()}" in fp["args"], str(fp["args"]))
         frec = tp.record(fp)
         check("record() keeps excluded packs and no folder path",
-              frec.get("models_excluded") == ["Cozy", "GrimIndustrial.zip"]
-              and "excluded packs: Cozy, GrimIndustrial.zip" in frec["line"]
+              frec.get("models_excluded") == ["Cozy", "Rustic.zip"]
+              and "excluded packs: Cozy, Rustic.zip" in frec["line"]
               and "folder" not in str(frec) and base.name not in str(frec), str(frec))
         fp_extra = tp.for_tool(None, fake, env={tp.ENV_EXTRA_PACKS: "1"})
         check("for_tool with ZENITH_TEST_EXTRA_PACKS=1 keeps full models/",

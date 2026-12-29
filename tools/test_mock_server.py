@@ -134,10 +134,21 @@ check(len(steps_m) == 1 and kinds_m.index("steps") > kinds_m.index("eprops")
       and st_s[steps_m[0]["u"][0] - 1][0] == "core/sound/walking/transport-belt"
       and any(st_s[i - 1][0] == "base/sound/walking/plant/plant" for _, i in (r for r in steps_m[0]["dl"])),
       "the mock sends vanilla's steps' sounds after eprops: dirt-1 is sand, lava silent, the belts' metal, plants' rustle")
+check(not of_type(msgs, "smk"), "a client that doesn't say `smk` gets no smoke list")
+check(not protocol.problems({"t": "smk", "k": 1, "r": 1, **mock_server.SMK}) and {r[0] for r in mock_server.SMK["e"]} <= set(protos.values())
+      and len(mock_server.SMK["e"]) >= 4, f"what one that says it gets is as the bridge's: {protocol.problems({'t': 'smk', 'k': 1, 'r': 1, **mock_server.SMK})}")
+# Stickers' names in words, or as numbers of a list for a client that says `skn`; loads as a whole list after a resync.
+check(not any(protocol.problems({"k": 1, **m}) for m in ({"t": "sk", "l": [5, "fire-sticker", 60]}, {"t": "sk", "l": [5, 1, 60], "n": ["fire-sticker"]},
+                                                          {"t": "sk", "l": {}, "n": {}}, {"t": "smk", "r": 1, "ld": [], "w": [250, 2000], "all": 1}))
+      and all(protocol.problems({"k": 1, **m}) for m in ({"t": "sk", "l": [5, 1, 60]}, {"t": "sk", "l": [5, 2, 60], "n": ["fire-sticker"]},
+                                                         {"t": "sk", "l": [5, "fire-sticker", 60], "n": ["fire-sticker"]}, {"t": "smk", "r": 1, "w": [250, 2000], "all": 1})),
+      "protocol.py: `sk` with and without its list of names, `smk` `all`")
 # QOL E5: where prototypes come from (mod_owners.lua's phist), with the handshake.
 ph_rows = [r for m in of_type(msgs, "phist") for r in m["l"]]
 check(any(r[2] == "entity" and "assembling-machine-2" in r[3] and r[0] == "base" and r[1] == ["space-age"] for r in ph_rows),
       f"the mock sends phist with the handshake: {ph_rows}")
+mod_keys = [(m["s"], m["hk"]) for m in of_type(msgs, "mshort")]
+check(mod_keys and all(m == ([], []) for m in mod_keys), "mshort: sent with the handshake, empty without --mod-window")
 items = {rec[0]: rec[1] for m in of_type(msgs, "iprotos") for rec in m["l"]}
 check("iron-plate" in items.values(), "item dictionary sent")
 check(any(rec[1:] == ["rail", "straight-rail"] for m in of_type(msgs, "iprotos") for rec in m["l"]),
@@ -714,6 +725,18 @@ for sel in range(3):
         fires = [m["l"][i + 1] for m in of_type(msgs, "gf") for i in range(0, len(m["l"]), 5)]
         check("fire-flame" in fires and not of_type(msgs, "shot"), f"gf: the stream leaves fire-flame, and no shot for a stream gun: {fires[:3]}")
 game.player["guns"], game.player["sel"] = saved_guns, 0
+send({"t": "throw", "item": "artillery-targeting-remote", "x": 400 * 256, "y": 62 * 256})
+step(20)
+msgs = of_type(take(), "gf")
+check(msgs and "artillery-flare" in msgs[-1]["l"] and msgs[-1]["fl"][1:] == [400 * 256, 62 * 256],
+      f"gf: the artillery remote's flare on the ground and, with si, for the map: {msgs[-1:]}")
+for bad in ({"fl": [1, 2]}, {"si": 1}, {"si": 1, "fl": [1, 2]}, {"si": 1, "fl": [1, 2, "x"]}):
+    check(bool(protocol.problems({"t": "gf", "k": 1, "l": [], **bad})), f"gf rejects {bad}")
+check(protocol.problems({"t": "gf", "k": 1, "l": [], "si": 1, "fl": {}}) == [], "gf: an empty fl, as Lua sends it")
+send({"t": "throw", "item": "artillery-targeting-remote", "x": 410 * 256, "y": 62 * 256, "si": game.surface_index()})
+step(20)
+msgs = of_type(take(), "gf")
+check(msgs and 410 * 256 in msgs[-1]["fl"], f"gf: aimed by the surface it says (the welcome's `ra`): {msgs[-1:]}")
 game.player["inventory"]["grenade"] = 2
 send({"t": "throw", "item": "grenade", "x": 78 * 256, "y": 62 * 256})
 step(3)
@@ -771,6 +794,10 @@ check(eq and ["energy-shield-equipment", 8, 8] not in [r[:3] for r in eq[-1]["l"
 
 # driving the parked car: Enter, W, A, Enter
 car = next(m for m in game.movers if m["kind"] == "parked")
+game.player["x"], game.player["y"] = car["x"] + 1.0 + 3.1, car["y"]  # (it faces east: 1 tile to its front)
+check(car["o"] == 0.25 and game.car_distance(car) > mock_server.ENTER_DISTANCE, "enter: 3.1 tiles from the car's front is too far")
+game.player["x"] -= 0.2
+check(game.car_distance(car) < mock_server.ENTER_DISTANCE, "enter: 2.9 isn't")
 game.player["x"], game.player["y"] = car["x"], car["y"] - 2.0
 send({"t": "enter"})
 step(4)
@@ -875,6 +902,34 @@ msgs = take()
 rs = of_type(msgs, "rs")
 check(rs and rs[-1]["cur"] == "logistics" and rs[-1]["q"] == ["electronics"], f"research and its queue: {rs[-1:]}")
 check(any(m["text"] == "Can't research automation" for m in of_type(msgs, "msg")), "researched technologies are refused")
+# research_move: `to` counts the research in progress, which the mock's `q` leaves out.
+send({"t": "research", "name": "military"})
+step(2)
+take()
+send({"t": "research_move", "name": "military", "to": 1})
+step(2)
+msgs = take()
+rs = of_type(msgs, "rs")
+saved = {r[0]: r[12] for m in of_type(msgs, "techs") for r in m["l"]}
+check(rs and rs[-1]["cur"] == "military" and rs[-1]["q"] == ["logistics", "electronics"] and saved.get("logistics", 0) < 400,
+      f"research_move to the front: it is researched, the other keeps its progress: {rs[-1:]} {saved.get('logistics')}")
+send({"t": "research_move", "name": "logistics", "to": 1})
+send({"t": "research_move", "name": "military", "to": 9})
+step(2)
+rs = of_type(take(), "rs")
+check(rs and rs[-1]["cur"] == "logistics" and rs[-1]["q"] == ["military", "electronics"], f"and back; a place that isn't one changes nothing: {rs[-1:]}")
+send({"t": "research", "name": "automation-2"})
+send({"t": "research_move", "name": "automation-2", "to": 1})
+step(2)
+msgs = take()
+check([m["text"] for m in of_type(msgs, "msg")] == ["Can't move automation-2 there: automation-2 needs electronics first"]
+      and of_type(msgs, "rs")[-1]["cur"] == "logistics", f"not before one it needs: {of_type(msgs, 'msg')}")
+check(not protocol.client_problems({"t": "research_move", "name": "military", "to": 1})
+      and all(protocol.client_problems({"t": "research_move", **m}) for m in ({"name": "military"}, {"name": "military", "to": 1.5},
+              {"name": "military", "to": "1"}, {"name": "military", "to": 0}, {"to": 1}, {"name": "", "to": 1})),
+      "protocol.py: research_move's name and place")
+for name in ("automation-2", "steel-processing", "logistic-science-pack", "military"):
+    send({"t": "research_cancel", "name": name})
 send({"t": "research_cancel", "name": "electronics"})
 step(600)
 msgs = take()
@@ -981,6 +1036,34 @@ step(2)
 moved = mock_server.bp_decode("".join(m["s"] for m in of_type(take(), "bp")))
 check(ok and ok[-1]["i"] == slot_of["blueprint"] and moved["blueprint"]["label"] == "Edited" and moved["blueprint"]["entities"],
       "copy with to: Select new contents fills the same blueprint, its name kept")
+# An item's own number (`no`): written, whatever slot is named; one that isn't there any more: said, nothing written.
+send({"t": "bp_get", "q": 32, "i": slot_of["blueprint"]})
+step(2)
+bp_no = of_type(take(), "bp")[0].get("no", 0)
+send({"t": "bp_set", "q": 33, "i": slot_of["upgrade-planner"], "no": bp_no, "s": mock_server.bp_encode(moved)})
+send({"t": "bp_set", "q": 34, "i": slot_of["blueprint"], "no": 1, "s": mock_server.bp_encode(moved)})
+send({"t": "bp_del", "i": slot_of["blueprint"], "no": 1})
+step(2)
+msgs = take()
+check(bp_no > 0 and [(m["q"], m["i"], m.get("no")) for m in of_type(msgs, "bp_ok")] == [(33, slot_of["blueprint"], bp_no)]
+      and [m["q"] for m in of_type(msgs, "bp") if m.get("err")] == [34],
+      f"bp_set with no: into the blueprint of that number, else an err: {of_type(msgs, 'bp_ok')} {of_type(msgs, 'bp')}")
+# A long string on its way (`a`): told which part is the first missing; what comes twice is written once, answered twice.
+up_parts = [mock_server.bp_encode(moved)[k::1][:1] for k in range(5)] + [mock_server.bp_encode(moved)[5:]]
+up_msgs = [{"t": "bp_set", "q": 35, "i": slot_of["blueprint"], "id": 77, "a": 1, "part": k + 1, "parts": 6, "d": d} for k, d in enumerate(up_parts)]
+check(not any(protocol.client_problems(m) for m in up_msgs), "protocol: bp_set in parts with a")
+check(bool(protocol.client_problems({**up_msgs[0], "part": 7})) and bool(protocol.client_problems({**up_msgs[0], "id": 0})),
+      "protocol: not with a part past the last, or no id")
+for k in (0, 1, 3, 4):  # part 3 is lost
+    send(up_msgs[k])
+step(2)
+check([m["w"] for m in of_type(take(), "bp_up")] == [3, 3], "bp_up: part 3 is the first missing")
+for k in (2, 3, 4, 5, 5):
+    send(up_msgs[k])
+step(2)
+msgs = take()
+check([(m["q"], m["i"]) for m in of_type(msgs, "bp_ok")] == [(35, slot_of["blueprint"])] * 2 and [m["w"] for m in of_type(msgs, "bp_up")][:1] == [6],
+      f"bp_up says 6, then bp_ok, and once more for the part that came twice: {of_type(msgs, 'bp_up')} {of_type(msgs, 'bp_ok')}")
 send({"t": "blueprint", "i": slot_of["blueprint"], "x": 40 * 256, "y": 40 * 256, "d": 0, "m": 1})
 step(2)
 flipped = [m["e"] for m in of_type(take(), "add") if m["e"][1] == protos["entity-ghost"]]
@@ -1024,6 +1107,7 @@ send({"t": "set_cb", "u": const[0], "cb": {"enabled": True, "signals": [["item",
 step(2)
 g = [m for m in of_type(take(), "gui") if m["u"] == const[0]]
 check(g and g[-1]["cb"]["signals"] == [["item", "copper-plate", 7]], "set_cb changes a constant combinator")
+check(game.alt_icon(game.entities[const[0]]) == ["item", "copper-plate"], "its signals are its Alt-mode icon")
 send({"t": "set_desc", "u": const[0], "text": "Outpost"})
 step(2)
 g = [m for m in of_type(take(), "gui") if m["u"] == const[0]]
@@ -1046,6 +1130,11 @@ send({"t": "pedia_locked", "hide": 0})
 step(1)
 pl = of_type(take(), "plock")
 check(pl and pl[-1]["hide"] == 0 and not pl[-1]["l"], "... and shows them again")
+send({"t": "pedia_locked", "all": 1})
+step(1)
+pl = of_type(take(), "plock")
+check(pl and pl[-1]["hide"] == 0 and pl[-1].get("all") == 1 and any(r[0] == "technology" for r in pl[-1]["l"]),
+      f"pedia_locked with all=1 returns locked list while hide=0: {pl[-1:]}")
 # Wire tools: a green wire from the constant combinator to the lamp beside it, then off again.
 lamp = find_ent("small-lamp", 13.5, 2.5)
 game.player["x"], game.player["y"] = 14.0, 4.0
@@ -1076,6 +1165,62 @@ msgs = take()
 upd = {m["e"][0]: m["e"] for m in of_type(msgs, "upd")}
 check([m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_disconnect"], f"v032-snd-w2: the same wire again plays wire_disconnect: {of_type(msgs, 'ui_sfx')}")
 check(lamp[0] in upd and "g" not in (upd[lamp[0]][5:] or [{}])[0], "the same wire again removes it")
+# Which connector a wire is on (extra.wn): the decider fed back into itself, the switch between two big poles.
+mock_ents = {e.unit: e for e in game.entities.values() if e.unit}
+decider = next(e for e in mock_ents.values() if e.name == "decider-combinator")
+check(sorted(protocol.wire_ends(decider.extra)) == sorted([["r", const[0], 0, 0], ["g", find_ent("small-lamp", 13.5, 9.5)[0], 1, 0],
+                                                          ["g", decider.unit, 1, 0], ["g", decider.unit, 0, 1]]),
+      f"the decider's wires: {decider.extra}")
+switch = next(e for e in mock_ents.values() if e.name == "power-switch" and e.extra.get("w"))
+west, east = (mock_ents[u] for u in switch.extra["w"])
+check([e[2:] for e in protocol.wire_ends(switch.extra)] == [[0, 0], [1, 0]] and west.x < switch.x < east.x
+      and "wn" not in west.extra and "wn" not in east.extra, f"the switch's sides: {switch.extra} {west.extra} {east.extra}")
+check(east.extra.get("wf") == [3, 30 * 256, 0, protos["big-electric-pole"]] and "wf" not in west.extra, f"the long wire's end: {east.extra}")
+for e in (decider, switch, west, east):
+    check(not protocol.entity_record_problems(e.record(), "mock"), f"{protocol.entity_record_problems(e.record(), 'mock')}")
+before = json.dumps(decider.extra, sort_keys=True)
+own = {**end(decider.record()), "my": decider.record()[3] + 128}, {**end(decider.record()), "my": decider.record()[3] - 128}
+for ends in (6, 4, 6):  # a red wire from its input to its output, off, on again (undone below)
+    send({"t": "wire", "k": "r", "a": own[0], "b": own[1]})
+    step(2)
+    check(len(protocol.wire_ends(decider.extra)) == ends, f"a wire to itself on and off: {decider.extra}")
+send({"t": "undo", "h": of_type(take(), "hist")[-1]["h"]})
+step(2)
+take()
+check(json.dumps(decider.extra, sort_keys=True) == before, f"undone: {decider.extra}")
+# wire_clear on the east pole: its copper first, then its red and green wires as one entry; undo brings back each.
+far_pole = game.entities[east.extra["w"][1]]
+game.set_wire(east, far_pole, "r", True)
+game.set_wire(east, decider, "g", True, 0, 1)  # to the decider's output
+clear_was = {e.unit: sorted(protocol.wire_ends(e.extra)) for e in (east, switch, far_pole, decider)}
+clear_cmd = {"t": "wire_clear", "u": east.unit}
+take()
+send(clear_cmd)
+step()
+msgs = take()
+hist1 = of_type(msgs, "hist")
+check("w" not in east.extra and east.extra.get("r") == [far_pole.unit] and east.extra.get("g") == [decider.unit]
+      and east.extra.get("wf", [])[:4] == [1, 30 * 256, 0, protos["big-electric-pole"]], f"wire_clear takes the copper only: {east.extra}")
+check(len(hist1) == 1 and hist1[0].get("n") == 2 and hist1[0].get("nm") == "copper", f"as one entry: {hist1}")
+send(clear_cmd)
+step()
+msgs = take()
+hist2 = of_type(msgs, "hist")
+check(not any(k in east.extra for k in ("w", "r", "g", "wf")) and ["g", east.unit, 1, 0] not in protocol.wire_ends(decider.extra),
+      f"the next takes the red and green ones: {east.extra} {decider.extra}")
+check(len(hist2) == 1 and hist2[0].get("n") == 2 and "nm" not in hist2[0]
+      and [m["s"] for m in of_type(msgs, "ui_sfx")] == ["wire_disconnect"], f"as one entry of two colours: {hist2}")
+send(clear_cmd)
+step()
+check(not of_type(take(), "hist"), "a pole without wires: no entry")
+for hist in (hist2, hist1):
+    send({"t": "undo", "h": hist[-1]["h"] if hist else 0})
+    step()
+take()
+check({e.unit: sorted(protocol.wire_ends(e.extra)) for e in (east, switch, far_pole, decider)} == clear_was,
+      f"undo brings every wire back on its connector: {east.extra} {switch.extra} {decider.extra}")
+game.set_wire(east, far_pole, "r", False)
+game.set_wire(east, decider, "g", False, 0, 1)
 # QOL U1: wires made and removed are undo entries (wiring.lua), with what and how many (hist n, nm).
 send({"t": "wire", "k": "g", "a": end(const), "b": end(lamp)})
 step(2)
@@ -1218,6 +1363,10 @@ send({"t": "hinfo", "q": 8, "u": game.roboport.unit, "p": 0, "x": 0, "y": 0})
 step(1)
 hr = {m["q"]: m for m in of_type(take(), "hinfo")}.get(8, {})
 check(hr.get("rn") == [60 * 256, -6 * 256], f"hinfo: a roboport's links to the roboports beside it (H14): {hr}")
+lchest = game.add(mock_server.Entity(game._unit(), "requester-chest", 64.5, -2.5))
+check(game.hover_info({"u": lchest.unit, "q": 9}).get("rn", [])[:2] == [60 * 256, -6 * 256],
+      f"hinfo: a logistic chest's nearest roboport first: {game.hover_info({'u': lchest.unit, 'q': 9})}")
+game.remove(lchest)
 game.remove(rp)
 step(1)
 take()
@@ -1367,6 +1516,10 @@ check(tr and tr[-1]["l"] and tr[-1]["l"][0][6] == [700, 701, 702] and tr[-1]["l"
 # The 3D remote view far from the character: the train runs through the starter roboport's
 # construction area, which counts as seen (H13); with the roboport away no radar sees it.
 game.player["x"] -= 300
+while not 0 < loco.x < 40:  # (well inside that area: it runs on meanwhile)
+    step(1)
+    take()
+    loco = game.mover_entity(700)
 send({"t": "focus", "x": int(loco.x * 256), "y": int(loco.y * 256), "r": 48, "rv": 1})
 step(62)
 units = {rec[0] for m in of_type(take(), "mv") for rec in m["l"]}
@@ -1492,6 +1645,14 @@ send({"t": "set_section", "u": 0, "i": 0, "g": "Mall"})
 step(2)
 clog = of_type(take(), "clog")
 check(clog and [x["g"] for x in clog[-1]["sec"]] == ["", "Mall"], f"set_section u=0 adds a character section: {clog[-1:]}")
+for change in ({"now": ["iron-plate", "normal", 5, -1, "", -1]}, {"now": ["coal", "normal", 7, -1, "", -1]},
+               {"was": ["iron-plate", "normal", 5, -1, "", -1], "now": ["iron-plate", "normal", 9, -1, "", -1]},
+               {"was": ["coal", "normal", 7, -1, "", -1]}):
+    send({"t": "set_section", "u": 0, "i": 2, **change})
+step(2)
+clog = of_type(take(), "clog")
+check(clog and clog[-1]["sec"][1]["f"] == [["iron-plate", "normal", 9, -1, "", -1]] and clog[-1]["sec"][1]["n"] == 1,
+      f"set_section was and now change one request: {clog[-1:]}")
 send({"t": "set_section", "u": 0, "i": 2, "del": 1})
 step(2)
 clog = of_type(take(), "clog")
@@ -1547,6 +1708,7 @@ pipes = [r for r in ents if r[1] == protos["pipe"] and r[2] == int(-10.5 * 256)]
 check(sorted(r[5].get("pc") for r in pipes) == [4, 5, 5, 5], f"pipes say which sides connect (north and south, the open end only south): {[r[5] for r in pipes]}")
 ht = of_type(msgs, "ht")[-1]["l"] if of_type(msgs, "ht") else []
 check(len(ht) == 8 and ht[1] == 600, f"ht: heat pipe temperatures: {ht}")
+check(of_type(msgs, "ht")[-1].get("hr") == [protos["heating-tower"], 50, 1000], "ht: hr, the range of a glow that isn't 350 to 1000 degrees")
 pw = of_type(msgs, "pw")[-1]["l"] if of_type(msgs, "pw") else []
 check(2 in pw[1::2], f"pw: 2 for the lamp nobody wired up: {pw}")
 boiler = next(r for r in ents if r[1] == protos["boiler"])
@@ -1602,16 +1764,29 @@ check(tiles == {tile_ids["space-platform-foundation"], tile_ids["empty-space"]} 
       f"the platform's chunks: foundation, empty space and the hub: {tiles} {hub}")
 asteroids = [r for m in of_type(msgs, "mv") for r in m["l"] if r[1] == protos["medium-metallic-asteroid"]]
 check(asteroids and not [m for m in of_type(msgs, "bi") if m["l"]], f"asteroids fly past as movers, and no belt items from the planet: {len(asteroids)}")
-send({"t": "plat_go", "i": 1, "to": "vulcanus"})
+send({"t": "plat_del", "i": 1})
+step(2)
+msgs = take()
+check(any("passengers" in m["text"] for m in of_type(msgs, "msg")) and not game.platform.get("ends"), "plat_del: refused with the character on board")
+send({"t": "plat_name", "i": 1, "n": "Second Orbiter"})
+step(2)
+msgs = take()
+check(of_type(msgs, "plat")[-1]["l"][0]["n"] == "Second Orbiter" and any(r[3] == "Second Orbiter" for m in of_type(msgs, "surfs") for r in m["l"]),
+      f"plat_name: the new name in plat and surfs: {of_type(msgs, 'plat')}")
+send({"t": "plat_name", "i": 1, "n": "Mock Orbiter"})
+step(601)
+msgs = take()
+check(any(m["l"] for m in of_type(msgs, "ptd")) and any(m["l"] for m in of_type(msgs, "pej")), "ptd and pej: damaged foundation and items thrown overboard")
+game.platform.update(sched={"c": 1, "l": ["vulcanus"]}, pa=0)
 step(60 * 16)
 rec = of_type(take(), "plat")[-1]["l"][0]
 check(rec["st"] == "on_the_path" and rec["from"] == "nauvis" and rec["to"] == "vulcanus" and 400 < rec["d"] < 600,
-      f"plat_go: the platform travels: {rec}")
+      f"plat: the platform travels: {rec}")
 send({"t": "plat_board", "i": 0})
 step(1)
 check(any(m["text"] == "The platform must be stopped at a planet to drop to it" for m in of_type(take(), "msg")),
       "plat_board 0 is refused while travelling")
-send({"t": "plat_go", "i": 1, "to": "nauvis"})
+game.platform.update(sched={"c": 1, "l": ["nauvis"]}, pa=0)
 send({"t": "plat_pause", "i": 1, "p": 1})
 step(61)
 rec = of_type(take(), "plat")[-1]["l"][0]
@@ -1622,6 +1797,16 @@ send({"t": "plat_board", "i": 0})
 step(2)
 surf = of_type(take(), "surface")
 check(surf and surf[0].get("planet") == "nauvis" and game.surface == "nauvis", f"plat_board 0 drops back to the planet: {surf}")
+send({"t": "plat_del", "i": 1})
+step(2)
+msgs = take()
+pm = of_type(msgs, "plat")[-1]
+check(pm["l"] == [] and pm["dl"][0][:2] == [1, "Mock Orbiter"] and pm["dl"][0][2] > 17000 and not any(r[4] == 1 for m in of_type(msgs, "surfs") for r in m["l"]),
+      f"plat_del: the platform counts down in dl: {pm}")
+send({"t": "plat_del", "i": 1, "c": 1})
+step(2)
+pm = of_type(take(), "plat")[-1]
+check(pm["dl"] == [] and pm["l"][0]["i"] == 1, f"plat_del c: it is back: {pm}")
 # Riding up (#10) and life in the hub (#17), then down by cargo pod, on the mock's short timeline.
 send({"t": "ride", "u": 0, "to": 1})
 step(4)
@@ -1671,6 +1856,19 @@ step(2)
 g = screens(take(), ins)
 check(g and g[-1]["ins"]["f"][0] == "iron-plate" and g[-1]["ins"]["m"] == "blacklist" and g[-1]["ins"]["st"] == 2,
       f"set_inserter: {g[-1:]}")
+# Audit F126: a filter's quality and comparison, both ways.
+send({"t": "set_inserter", "u": ins[0], "f": ["iron-plate"], "q": ["rare"], "qc": ["="]})
+step(2)
+g = screens(take(), ins)
+check(g and g[-1]["ins"]["q"][0] == "rare" and g[-1]["ins"]["qc"][0] == "=", f"set_inserter takes a quality: {g[-1:]}")
+send({"t": "set_inserter", "u": ins[0], "f": ["iron-plate"]})
+step(2)
+g = screens(take(), ins)
+check(not g or g[-1]["ins"]["q"][0] == "rare", f"a name alone leaves a rare filter rare: {g[-1:]}")
+send({"t": "set_inserter", "u": ins[0], "f": ["iron-plate"], "q": ["normal"], "qc": ["="]})
+step(2)
+g = screens(take(), ins)
+check(g and "q" not in g[-1]["ins"], f"a plain filter again has no q: {g[-1:]}")
 send({"t": "alt", "on": 1})
 step(61)
 ai = of_type(take(), "ai")
@@ -1697,6 +1895,28 @@ msgs = take()
 ai = of_type(msgs, "ai")
 check(ai and all(r[0] != asm[0] for r in ai[-1]["l"]), f"Alt-mode: nothing over a machine with no recipe: {ai[-1:]}")
 check([asm[0], ""] in [row for m in of_type(msgs, "aiu") for row in m["l"]], "#9: and aiu clears its icon")
+# A display panel's message over it (extra.dpm), and its change in aiu's dpm.
+panel = find_ent("display-panel", 18.5, 8.5)
+check(panel and len(panel) == 6 and panel[5].get("dpm") == ["item", "iron-plate", "Iron plates", 1],
+      f"display panel: its record carries its message: {panel}")
+game.player["x"], game.player["y"] = 17.0, 7.0
+step(2)
+send(open_cmd(panel))
+send({"t": "set_panel", "u": panel[0], "text": "Copper", "icon": {"type": "virtual", "name": "signal-A"}, "show": 0})
+step(61)
+dpm = [row for m in of_type(take(), "aiu") for row in m.get("dpm", [])]
+check([panel[0], "virtual", "signal-A", "Copper", 0] in dpm, f"display panel: set_panel goes out as aiu dpm: {dpm}")
+send({"t": "set_panel", "u": panel[0], "text": "", "icon": {}})
+step(61)
+dpm = [row for m in of_type(take(), "aiu") for row in m.get("dpm", [])]
+check([panel[0], ""] in dpm, f"display panel: and aiu dpm clears it: {dpm}")
+send({"t": "set_panel", "u": panel[0], "text": "Iron plates", "icon": {"type": "item", "name": "iron-plate"}, "show": 1})
+send({"t": "close"})
+step(61)
+game.player["x"], game.player["y"] = 7.0, 0.0
+send(open_cmd(asm))
+step(2)
+take()
 send({"t": "set_recipe", "u": asm[0], "recipe": "iron-gear-wheel"})
 step(2)
 take()
@@ -1715,37 +1935,144 @@ take()
 send({"t": "drop", "item": "iron-plate", "x": 8 * 256, "y": 0})
 step(2)
 check(game.player["inventory"]["iron-plate"] == plates - 1 and game.ground[-1][0] == "iron-plate", "Z drops one item")
+lying = len(game.ground)
+game.tile_overrides[(8, 2)] = "lava"
+send({"t": "drop", "item": "iron-plate", "x": 8 * 256 + 128, "y": 2 * 256 + 128})
+step(2)
+puffs = [m for m in of_type(take(), "esnd") if m["c"] == "bd"]
+check(game.player["inventory"]["iron-plate"] == plates - 2 and len(game.ground) == lying and len(puffs) == 1 and puffs[0]["x"] == 8 * 256 + 128,
+      f"Z over lava: the item is gone, with a puff: {puffs}")
+del game.tile_overrides[(8, 2)]
 send({"t": "copy", "x1": 6 * 256, "y1": -4 * 256, "x2": 11 * 256, "y2": -1 * 256, "cut": 0, "bp": 0})
 step(2)
 clip = of_type(take(), "clip")
 check(clip and {r[0] for r in clip[-1]["l"]} >= {protos["assembling-machine-1"], protos["inserter"]}, f"copy: {clip[-1:]}")
+check(clip and "q" not in clip[-1] and "part" not in clip[-1], "a copy without a number is answered without one, whole")
+send({"t": "clip_get", "q": 77})
+step(2)
+again = of_type(take(), "clip")
+check(len(again) == 1 and again[0]["l"] == clip[-1]["l"] and again[0].get("g") == 77 and "q" not in again[0],
+      f"clip_get sends the clipboard again, naming the request: {again}")
+clip_was, clp_was = game.clipboard, game.client.get("clp")
+game.clipboard, game.clip_q, game.client["clp"] = [[1, i * 256, -i * 256, 4] for i in range(4000)], 5, True
+game.send_clip()
+step(20)
+big = of_type(take(), "clip")
+check(len(big) >= 3 and [m.get("part") for m in big] == list(range(1, len(big) + 1)) and all(m["parts"] == len(big) and m["q"] == 5 for m in big)
+      and [r for m in big for r in m["l"]] == game.clipboard, f"a big copy comes in parts: {[(m.get('part'), m.get('parts')) for m in big]}")
+game.clipboard, game.clip_q, game.client["clp"] = clip_was, 0, clp_was
+send({"t": "paste", "x": 40 * 256, "y": 40 * 256, "d": 4, "q": 9})
+step(2)
+other = take()
+check(not [m for m in of_type(other, "add") if m["e"][1] == protos["entity-ghost"]] and [m.get("g") for m in of_type(other, "clip")] == [9],
+      f"a paste naming another copy builds nothing and brings the clipboard: {of_type(other, 'clip')}")
 send({"t": "paste", "x": 40 * 256, "y": 40 * 256, "d": 4})
 step(2)
 ghosts = [m["e"] for m in of_type(take(), "add") if m["e"][1] == protos["entity-ghost"]]
 check(len(ghosts) == len(clip[-1]["l"]) if clip else False, f"paste places ghosts: {ghosts}")
 asm_ghost = next((g for g in ghosts if g[5]["gh"] == protos["assembling-machine-1"]), None)
 check(asm_ghost and asm_ghost[2] % 256 == 128 and asm_ghost[3] % 256 == 128, f"a pasted 3x3 machine sits on its tiles: {asm_ghost}")
+# `paste` bm and m (absent: forced, not flipped).
+check([protocol.paste_options(m) for m in ({}, {"bm": 0}, {"bm": 2, "m": 1}, {"bm": 7, "m": 0})]
+      == [(1, False), (0, False), (2, True), (1, False)], "paste's bm and m, and their defaults")
+for e in [e for x in (60.5, 61.5, 69.5, 70.5) for e in game.in_way_of(protos["wooden-chest"], x, 60.5, 0)]:
+    game.remove(e)  # (whatever grew there)
+paste_tree = game.add(mock_server.Entity(game._unit(), "tree-01", 60.5, 60.5))
+paste_clip, game.clipboard = game.clipboard, [[protos["inserter"], -128, 0, 4], [protos["wooden-chest"], 128, 0, 0]]
+take()
+pasted = {}
+for how in ({"bm": 0}, {}, {"bm": 0, "x": 70, "m": 1}):
+    send({"t": "paste", "d": 0, "y": 60 * 256 + 128, **how, "x": how.get("x", 61) * 256})
+    step(2)
+    msgs = take()
+    pasted[len(pasted)] = ([(m["e"][5]["gh"], m["e"][2] / 256, m["e"][4]) for m in of_type(msgs, "add") if m["e"][1] == protos["entity-ghost"]],
+                           "d" in paste_tree.extra)
+chest_id, ins_id = protos["wooden-chest"], protos["inserter"]
+check(pasted[0] == ([(chest_id, 61.5, 0)], False) and pasted[1] == ([(ins_id, 60.5, 4), (chest_id, 61.5, 0)], True)
+      and pasted[2][0] == [(ins_id, 70.5, 12), (chest_id, 69.5, 0)],
+      f"paste bm 0 leaves out what a tree is in the way of, without bm the tree is marked, m 1 is flipped: {pasted}")
+# A drag's pastes (`st`) are one undo entry, as a blueprint's; a redo brings them all back.
+def clip_ghosts():
+    return sorted(e.x for e in game.entities.values() if e.type == "entity-ghost" and e.y == 80.5)
+
+
+for e in [e for px in range(60, 72) for e in game.in_way_of(protos["wooden-chest"], px + 0.5, 80.5, 0)]:
+    game.remove(e)
+game.clipboard = [[protos["wooden-chest"], 0, 0, 0]]
+take()
+for paste_x, paste_st in ((62, 5), (64, 5), (66, 6)):
+    send({"t": "paste", "x": paste_x * 256 + 128, "y": 80 * 256 + 128, "d": 0, "bm": 0, "st": paste_st})
+    step(2)
+paste_hist = of_type(take(), "hist")
+check([m["n"] for m in paste_hist] == [1, 2, 1] and paste_hist[0]["h"] == paste_hist[1]["h"] != paste_hist[2]["h"],
+      f"a drag's pastes are one undo entry, the next another: {paste_hist}")
+send({"t": "undo", "h": paste_hist[0]["h"] if paste_hist else 0})
+step(2)
+paste_undone = clip_ghosts()
+send({"t": "redo", "h": paste_hist[0]["h"] if paste_hist else 0})
+step(2)
+check(paste_undone == [66.5] and clip_ghosts() == [62.5, 64.5, 66.5], f"undone and redone as one: {paste_undone} {clip_ghosts()}")
+take()
+game.clipboard = paste_clip
 send({"t": "chat", "text": "hi"})
 send({"t": "stats", "kind": "item", "prec": 3})
 step(2)
 msgs = take()
 check(any(m["text"] == "hi" for m in of_type(msgs, "chat")), "chat echoes")
+send({"t": "chat", "text": "psst", "to": "Alice"})
+step(2)
+chats = [m for m in of_type(take(), "chat") if m["text"] == "psst"]
+check([m.get("to") for m in chats] == ["Alice"], f"a whisper's echo says to whom: {chats}")
+join = {"t": "chat", "k": 1, "from": "", "ev": "join", "pi": 2, "ls": ["multiplayer.player-joined-game", "Bob"], "text": "Bob has joined"}
+check(not protocol.problems(join) and not protocol.problems({"t": "chat", "k": 1, "from": "Ann", "text": "x", "to": "*", "tg": "[AFK]"})
+      and not protocol.problems({"t": "chat", "k": 1, "from": "", "text": "x", "to": "*"}), f"protocol.py: chat's lines: {protocol.problems(join)}")
+check(all(protocol.problems({**join, **bad}) for bad in ({"ev": "won"}, {"from": "Ann"}, {"pi": -1}, {"ls": []}, {"ls": "x"}, {"text": ""}))
+      and protocol.problems({"t": "chat", "k": 1, "from": "Ann", "text": "x", "pi": 1}) and protocol.problems({"t": "chat", "k": 1, "from": "Ann", "text": "x", "to": 3}),
+      "protocol.py: and not those with a part missing or wrong")
+check(not protocol.client_problems({"t": "chat", "text": "x"}) and not protocol.client_problems({"t": "chat", "text": "x", "to": "*"})
+      and protocol.client_problems({"t": "chat"}) and protocol.client_problems({"t": "chat", "text": "x", "to": ["a"]})
+      and protocol.client_problems({"t": "chat", "text": "x", "to": "a" * 101}), "protocol.py: chat from the client")
+# Through the relay (hello `rl`): it stays for the port, and such a client is nobody's admin.
+send({"t": "cmd", "id": 71, "text": "/kick Alice"})
+send({**HELLO, "rl": 1})
+send(HELLO)
+send({"t": "cmd", "id": 72, "text": "/kick Alice"})
+step(2)
+told = {m["id"]: m for m in of_type(take(), "cmdr")}
+check(game.client["rl"] is True and not told[71]["l"] and "needs RCON" in told[72]["l"][0], f"hello rl: no /kick for a client of the relay: {told}")
+game.client["rl"] = False
 st = of_type(msgs, "stats")
 check(st and st[-1]["kind"] == "item" and st[-1]["l"][0][0] == "iron-plate", f"statistics: {st[-1:]}")
 send({"t": "stats", "kind": "pollution", "prec": 2, "si": 0, "g": []})
+send({"t": "stats", "kind": "item", "prec": 2, "q": "uncommon", "g": []})
+send({"t": "stats", "kind": "item", "prec": 2, "q": "merged", "g": []})
+send({"t": "stats", "kind": "electric", "prec": 2, "g": [], "sg": []})
 send({"t": "pedia_index"})
+send({"t": "sig_index"})
 send({"t": "pedia", "kind": "item", "name": "stone-furnace"})
 send({"t": "pedia", "kind": "technology", "name": "automation"})
+send({"t": "pedia", "kind": "space-connection", "name": "nauvis-vulcanus"})
 send({"t": "pedia", "kind": "item", "name": "nothing"})
 send({"t": "lnets"})
 send({"t": "lnet", "id": 2})
 step(61 - game.tick % 60)
 msgs = take()
 st = of_type(msgs, "stats")
-check(st and st[-1]["kind"] == "pollution" and st[-1]["si"] == 0 and len(st[-1]["gr"]) >= 1 and len(st[-1]["gr"][0][1]) == 60,
-      f"pollution statistics with graph lines: {st[-1:]}")
+poll_st = [m for m in st if m["kind"] == "pollution"]
+check(poll_st and poll_st[-1]["si"] == 0 and len(poll_st[-1]["gr"]) >= 1 and len(poll_st[-1]["gr"][0][1]) == 60,
+      f"pollution statistics with graph lines: {poll_st[-1:]}")
+unc_st = [m for m in st if m["kind"] == "item" and m.get("q") == "uncommon"]
+mrg_st = [m for m in st if m["kind"] == "item" and m.get("q") == "merged"]
+elec_st = [m for m in st if m["kind"] == "electric"]
+check(unc_st and unc_st[-1]["l"] and unc_st[-1]["l"][0][0] == "iron-plate@uncommon"
+      and mrg_st and mrg_st[-1]["l"][0][3] > 2520,
+      f"mock stats quality filtering: uncommon={unc_st[-1:]}, merged={mrg_st[-1:]}")
+check(elec_st and elec_st[-1].get("sgr") and len(elec_st[-1]["sgr"][0][1]) == 60,
+      f"mock electric stats includes accumulator storage graph (sgr): {elec_st[-1:]}")
 pidx = [r for m in of_type(msgs, "pidx") for r in m["l"]]
 check(any(r[:2] == ["item", "iron-plate"] for r in pidx) and any(r[0] == "technology" for r in pidx), f"pidx: {pidx[:4]}")
+sigx = [r[:2] for m in of_type(msgs, "sigx") for r in m["l"]]
+check(["virtual", "my-mod-signal"] in sigx and {r[0] for r in sigx} == protocol.SIGNAL_TYPES, f"sigx: a mod's signal and every type: {sigx[:4]}")
 pages = {(m["kind"], m["name"]): m for m in of_type(msgs, "pedia")}
 furnace = pages.get(("item", "stone-furnace"), {}).get("d", {})
 check(furnace.get("entity", {}).get("hp") == 200 and furnace.get("made") == ["stone-furnace"], f"pedia item page: {furnace}")
@@ -1769,13 +2096,53 @@ send({"t": "set_bar", "u": chest[0], "n": 6})
 step(2)
 g = screens(take(), chest)
 check(g and g[-1].get("bar") == 6, f"set_bar: {g[-1:]}")
+game.player["inventory"]["car"] = 1
+before = len(game.movers)
+for dx, dy in ((4, 4), (-4, 4), (7, 0), (-7, 0), (0, 8), (0, -8)):  # the first spot nothing stands on
+    if len(game.movers) == before:
+        send({"t": "build", "item": "car", "x": int((game.player["x"] + dx) * 256), "y": int((game.player["y"] + dy) * 256), "d": 4})
+        step(1)
+made = [m for m in of_type(take(), "esnd") if m["c"] == "bt"]
+check(len(made) == 1 and made[0]["p"] == protos["car"] and made[0]["o"] == 250 and len(game.movers) == before + 1,
+      f"a car placed is a mover, told by `esnd` bt: {made}")
+del game.movers[before:]
 car = next(m for m in game.movers if m["unit"] == 601)  # parked wherever the driving checks left it
 game.player["x"], game.player["y"] = car["x"] + 2, car["y"]
 send({"t": "open", "u": 601, "p": protos["car"], "x": int(car["x"] * 256), "y": int(car["y"] * 256)})
 step(2)
 g = [m for m in of_type(take(), "gui") if m["u"] == 601]
 check(g and g[-1]["kind"] == "vehicle" and set(g[-1]["inv"]) == {"fuel", "trunk", "car_ammo"}, f"a car opens with fuel, trunk and ammo: {g[-1:]}")
+check(g and g[-1].get("wfl") == [], f"a trunk without filters says so: {g[-1:]}")
+send({"t": "inv_filter", "u": 601, "i": 2, "item": "coal"})
+send({"t": "filter_copy", "inv": "trunk", "u": 601, "i": 2})
+send({"t": "filter_paste", "inv": "trunk", "u": 601, "i": 3})
+step(2)
+g = [m for m in of_type(take(), "gui") if m["u"] == 601]
+check(g and g[-1].get("wfl") == [[2, "coal"], [3, "coal"]], f"a trunk's slot filters, set and pasted: {g[-1:]}")
 send({"t": "close"})
+# A character's corpse: unit 0, its window by the number both sides make from its place; things only come out, and with
+# the last it goes.
+body = mock_server.Entity(0, "character-corpse", game.player["x"] + 1.5, game.player["y"])
+game.add(body, announce=True)
+wid = protocol.corpse_window(body.record()[2], body.record()[3])
+send({**open_cmd(body.record()), "rv": 1})
+step(2)
+check(not [m for m in of_type(take(), "gui") if m["u"] == wid], "a corpse doesn't open from the remote view")
+send(open_cmd(body.record()))
+step(2)
+g = [m for m in of_type(take(), "gui") if m["u"] == wid]
+check(g and g[-1]["kind"] == "container" and dict(map(tuple, g[-1]["inv"]["chest"])) == {"iron-plate": 30, "coal": 5}, f"a corpse opens like a chest: {g[-1:]}")
+send({"t": "take", "u": wid, "item": "iron-plate", "n": 10})
+send({"t": "put", "u": wid, "item": "iron-plate", "n": 5})
+step(2)
+g = [m for m in of_type(take(), "gui") if m["u"] == wid]
+check(g and dict(map(tuple, g[-1]["inv"]["chest"])) == {"iron-plate": 20, "coal": 5}, f"some is taken from it, nothing put in: {g[-1:]}")
+send({"t": "take", "u": wid, "item": "iron-plate", "n": 100})
+send({"t": "take", "u": wid, "item": "coal", "n": 100})
+step(2)
+got = take()
+check([m for m in of_type(got, "gui") if m["u"] == wid and m.get("closed")] and [m for m in of_type(got, "del") if m.get("p") == protos["character-corpse"]],
+      "with its last thing the corpse goes and its window closes")
 # The spidertron: its window (name, colour, auto targeting) and the remote (mock_vehicles.py).
 spider = next(m for m in game.movers if m["unit"] == mock_vehicles.SPIDER)
 game.player["x"], game.player["y"] = spider["x"] + 2, spider["y"]
@@ -1838,6 +2205,16 @@ send({"t": "resync", "full": 1})
 step(60)
 msgs = take()
 check(msgs and of_type(msgs, "welcome"), "full resync restarts with a welcome")
+check("intro" not in of_type(msgs, "welcome")[0], "no first words but with --new-world")
+check(of_type(msgs, "welcome")[0].get("ra") == 1, "the welcome says the artillery remote takes a surface")
+game.intro = ["msg-intro"]  # --new-world
+game.handshake()
+step(1)
+greeted = of_type(take(), "welcome")
+check(greeted and greeted[-1]["intro"] == ["msg-intro"] and not protocol.problems(greeted[-1]), f"--new-world: `intro`: {greeted}")
+check(all(protocol.problems({**greeted[-1], "intro": v}) for v in ([], "", 3, [3], ["a", {}], ["a", []])), "protocol.py: intro is a LocalisedString")
+check(not protocol.problems({**greeted[-1], "intro": ["", ["mod.key", 3, True], "x"]}), "protocol.py: with parameters inside")
+game.intro = None
 
 # the other planets: each one's surface, planet data and streams; landing from the platform
 def visit(planet, ticks):
@@ -1855,6 +2232,17 @@ check(planet and planet[-1]["name"] == "vulcanus" and planet[-1]["props"]["gravi
       f"planet on arriving at Vulcanus: {planet}")
 surf = of_type(msgs, "surface")
 check(surf and surf[-1]["planet"] == "vulcanus", f"surface names the planet: {surf}")
+check("ic" not in planet[-1], "planet: its conditions are checked")
+game.conditions_ignored = True
+game.send_planet()
+step(1)
+planet = of_type(take(), "planet")
+check(planet and planet[-1].get("ic") == 1 and planet[-1]["nb"] == [] and not protocol.problems(planet[-1]), f"planet: ic where Factorio checks none: {planet}")
+surf, game.surface = game.surface, "platform"
+free = game.cant_craft("stone-furnace")
+game.conditions_ignored = False
+check(free is None and game.cant_craft("stone-furnace"), "and no recipe is forbidden there")
+game.surface = surf
 seg = of_type(msgs, "seg")
 check(seg and len(seg[-1]["l"][0][2]) == 4 * 42 and seg[-1]["l"][0][1] == protos["small-demolisher"]
       and seg[-1]["l"][0][2][0] == protos["small-demolisher"] and seg[-1]["l"][0][2][-4] == protos["small-demolisher-tail-x0_32"],
@@ -1881,6 +2269,12 @@ send({"t": "close"})
 msgs = visit("aquilo", 61)
 fz = [v for m in of_type(msgs, "fz") for v in m["l"]]
 check(len(fz) == 2, f"fz: two inserters out of the heating tower's reach are frozen: {fz}")
+fz_by_cell = set()
+said = mock_server.mock_planets.frozen_messages([(5, 1, 1), (6, 40, 1)], fz_by_cell)
+said += mock_server.mock_planets.frozen_messages([(5, 1, 1)], fz_by_cell)
+check([(m["cx"], m["cy"], m["l"]) for m in said] == [(0, 0, [5]), (1, 0, [6]), (0, 0, [5]), (1, 0, [])]
+      and not any(protocol.problems({**m, "k": 1}) for m in said), f"fz by cells (hello fzc): a thawed cell once more and empty: {said}")
+check(protocol.problems({"t": "fz", "k": 1, "cx": 1, "l": [5]}), "fz: a cell has both cx and cy")
 planet = of_type(msgs, "planet")
 check(planet and [protos["heating-tower"], 12] in planet[-1]["heat"] and planet[-1]["sol"] == 10, f"planet: Aquilo's dim sun and heating radii: {planet}")
 send({"t": "land"})
@@ -1936,8 +2330,10 @@ check(any(m["text"] == "The rocket isn't ready" for m in of_type(take(), "msg"))
 step(mock_space.PARTS_NEEDED * mock_space.PART_TICKS + sum(n for _, n, _ in mock_space.SILO_STEPS) + 1)
 take()
 send({"t": "silo_launch", "u": silo.unit, "to": 1})
+game.space.rocket_wins = True  # --first-rocket-wins
 step(4)
 msgs = take()
+check(not of_type(msgs, "won"), "no `won` while the rocket is still there")
 rocket_id = protos["rocket-silo-rocket"]
 check(of_type(msgs, "rk") and any(r[1] == rocket_id for m in of_type(msgs, "mv") for r in m["l"]),
       f"silo_launch: rk, and the rocket rises as a mover: {[m['t'] for m in msgs][:20]}")
@@ -1948,6 +2344,15 @@ spots = [r[4:] for m in of_type(msgs, "cp") for r in m["l"]]
 check(spots and spots[-1] == [int(game.space.pad.x * 256), int(game.space.pad.y * 256)]
       and any(r[1] == protos["cargo-pod"] for m in of_type(msgs, "mv") for r in m["l"]),
       f"then a cargo pod comes down on the landing pad, saying where it lands: {spots[-1:]}")
+for x in game.movers:
+    if x.get("name") == "rocket-silo-rocket":
+        x["space_until"] = game.tick  # out of sight now, not after its half minute
+step(4)
+won = of_type(take(), "won")
+check([[m["w"], m["sa"], m["lv"]] for m in won] == [[1, 0, "freeplay"]] and won[0]["played"] > 0 and not protocol.problems(won[0]),
+      f"--first-rocket-wins: one `won` once the rocket has gone: {won}")
+check(all(protocol.problems({**{"t": "won", "k": 1, "r": 1, "w": 1, "played": 5, "sa": 0, "lv": "freeplay"}, **m})
+          for m in ({"w": 2}, {"played": -1}, {"played": 1.5}, {"sa": None}, {"lv": 3})), "protocol.py: won's four fields")
 send({"t": "close"})
 pad = game.space.pad
 game.player["x"], game.player["y"] = pad.x, pad.y + 5
@@ -1967,6 +2372,9 @@ msgs = take()
 planet = of_type(msgs, "planet")
 check(planet and [protos["burner-mining-drill"], "gravity", 0.1, 1e9] in planet[-1].get("nb", []), f"planet.nb on the platform: {planet[-1:]}")
 check(any(m["l"] for m in of_type(msgs, "ach")), "ach: asteroid chunks drift past the platform")
+send({"t": "craft", "recipe": "stone-furnace", "n": 1})
+step(2)
+check(any("pressure is 0" in m["text"] for m in of_type(take(), "msg")), "a recipe that needs pressure is refused on the platform")
 cols = sorted(e.unit for e in game.entities.values() if e.name == "asteroid-collector")
 rows = [r for m in of_type(msgs, "acol") for r in m.get("l", [])]
 check(cols and sorted(r[0] for r in rows) == cols and all(r[1:4] == [1, 200, 1] for r in rows),
@@ -2004,6 +2412,11 @@ send({"t": "gfx", "fp": w["gf"]})
 step(8)
 parts = sorted(m["part"] for m in of_type(take(), "gfx"))
 check(parts == list(range(1, w["gn"] + 1)), f"--mod-gfx: every part: {parts}")
+listed = mock_mod_gfx.LIST["tiles"]
+check(any("tint" in r for r in listed.values()) and any("liq" in r for r in listed.values())
+      and not protocol.gfx_problems({"fp": "x", "part": 1, "parts": 1, "d": mock_mod_gfx.LIST}),
+      "--mod-gfx: a tinted floor and coloured water in the list, as the protocol has them")
+check(mock_mod_gfx.LIST["icons"]["shortcut"] and {"vt", "nw"} <= set(mock_mod_gfx.LIST["looks"]), "--mod-gfx: a shortcut's icon, a recipe's tint, wires not drawn")
 send({"t": "gfx", "fp": w["gf"], "need": [2]})
 step(4)
 parts = [m["part"] for m in of_type(take(), "gfx")]
@@ -2018,6 +2431,31 @@ mock_server.MOD_WINDOW = False
 check(mg and all(len(m["l"]) == 1 and m["ids"] == [901, 902] and m.get("ds") == [1920, 1080, 1] for m in mg)
       and {m["l"][0]["i"] for m in mg} == {901, 902},
       f"mgui: one window a message, with ds, the top button too: {[(m['l'][0]['i'], m.get('ds')) for m in mg][:4]}")
+views = {n["t"]: n for m in mg if m["l"] for row in m["l"][0]["e"].get("a", []) for n in row.get("a", []) if "po" in n or "ent" in n}
+check(set(views) == {"minimap", "camera", "entity-preview"} and views["camera"]["po"] == [1280, 0] and views["entity-preview"]["ent"],
+      f"mgui: the mod window's minimap, camera and entity preview say what they show: {views}")
+# --mod-window: mod_shortcuts.lua's mshort and mshst.
+mock_server.MOD_WINDOW = True
+game.send_mod_shortcuts()
+step(601)
+got = take()
+mock_server.MOD_WINDOW = False
+check([r[0] for m in of_type(got, "mshort") for r in m["s"]] == ["mock-give-blueprint", "mock-overlay"]
+      and [r[:2] for m in of_type(got, "mshort") for r in m["hk"]] == [["mock-overlay", "CONTROL + SHIFT + O"], ["mock-unset", ""]]
+      and [m["l"] for m in of_type(got, "mshst")][:1] == [[["mock-overlay", 1, 1]]], f"mshort and mshst: {of_type(got, 'mshort')} {of_type(got, 'mshst')}")
+# --goal: goal.lua's `goal`.
+check(not of_type(got, "goal"), "no goal without --goal")
+game.goal = "One\nTwo"
+step(120)
+game.goal = ""
+got = of_type(take(), "goal")
+check([[m["text"], m["lv"]] for m in got][:1] == [["One\nTwo", "freeplay"]] and len(got) <= 2, f"goal: told once it changes: {got}")
+step(120)
+check(of_type(take(), "goal")[0]["text"] == "", "goal: and when it is gone")
+game.goal = None
+check(not protocol.problems({"t": "goal", "k": 1, "text": ["goal-ore", 5, ["item-name.iron-ore"]], "lv": "level-01", "cp": "tutorial"}), "protocol.py: goal")
+check(all(protocol.problems({**{"t": "goal", "k": 1, "text": "x", "lv": "a"}, **m}) for m in ({"text": 3}, {"text": []}, {"lv": None}, {"cp": 1})),
+      "protocol.py: goal's fields")
 # mset: the player's change to a mod's checkbox and textfield is set (a wrong kind of value isn't).
 mock_server.MOD_WINDOW = True
 send({"t": "mset", "ix": 919, "v": True})
@@ -2058,6 +2496,9 @@ check(mg and all(m["l"] == [] and m["ids"] == [] for m in mg), f"mgui: mg 0 clea
 game.build_belt_field(2, 6, x0=12, y0=-16)
 # --belts-off: the column's belts come as `st` 5, then 0, and are wired.
 game.wire_belts_off(1)
+if game.tick % 300 < 5:
+    step(60)  # (a turn on the last tick would come after it; a whole second, so that the keep-alives below stay where they are)
+    take()
 step(600)
 off_rows = [m["l"] for m in of_type(take(), "st") if game.belts_off[0].unit in m["l"]]
 check(len(off_rows) == 2 and {r[1] for r in off_rows} == {0, 5} and "r" in game.belts_off[0].extra,
@@ -2289,11 +2730,17 @@ after = of_type(take(), "ext")
 check([m.get("d") for m in after] == [{"echo": 2}], f"link: a closed channel is dropped, the others still answer: {after}")
 
 # Distant Horizon LOD (mock_server.py): hello.lod, welcome.lod, lod_sub map/revs/want/stop, procedural biomes.
-HELLO_LOD = dict(HELLO, sid="dh-mock", w=0, lod=1)
+HELLO_LOD = dict(HELLO, sid="dh-mock", w=0, lod=1, fc=1)
 send(HELLO_LOD)
 step(2)
 wel = of_type(take(), "welcome")
 check(wel and wel[-1].get("lod") == 1, f"dh mock: welcome carries lod=1 when asked: {wel[-1:]}")
+check(wel and wel[-1].get("fog") and not protocol.problems(wel[-1]),
+      "dh mock: an opted-in welcome carries validated arrival runs")
+if wel:
+    for bad in ([0, 1], [0, 0, 32], [0, 0, 3, 0, 1, 2], [1, 0, 1, 0, 0, 1], [0, 0, -1]):
+        check(protocol.problems(dict(wel[-1], x=0, y=0, fog=bad)),
+              f"dh mock: malformed arrival runs rejected: {bad}")
 
 send({"t": "lod_sub", "si": 1, "q": 11, "act": "map"})
 step(1)
@@ -2596,8 +3043,10 @@ check(bool(dg_msgs) and all(b["n"] > a["n"] for a, b in zip(dg_msgs, dg_msgs[1:]
 # Binary mode also emits valid KIND_DG frames and ie=2 emits both ie and ih:
 HELLO.update({"w": 1, "ie": 2, "bin": protocol.WIRE_VERSION})
 send(HELLO)
-step(10)
-msgs_both = take()
+msgs_both = []
+for _ in range(SWING_TICKS):
+    step(1)
+    msgs_both.extend(take())
 check(bool(of_type(msgs_both, "ie")) and bool(of_type(msgs_both, "ih")) and bool(of_type(msgs_both, "dg")),
       "ie=2 + dq=1 + bin emits ie, ih, and binary dg frames")
 
@@ -2618,6 +3067,7 @@ b3_msgs = take()
 b3_rdet = [m for m in of_type(b3_msgs, "rdet") if m.get("part") == 1]
 check(b3_rdet and "assembling-machine-1" in b3_rdet[0].get("cm", {}).get("crafting", []),
       f"mock rdet part 1 sends cm crafting machines: {b3_rdet[:1] and b3_rdet[0].get('cm')}")
+check(b3_rdet and b3_rdet[0].get("sc") == {"stone-furnace": [["pressure", 10, 1e9]]}, "and sc, the surface conditions")
 
 send({"t": "rblk", "u": [101, 102, 103]})
 step(1)
@@ -2740,6 +3190,30 @@ for mname in ("lab", "boiler", "steam-engine", "gun-turret", "inserter"):
     mhs = [m for m in of_type(take(), "hinfo") if m.get("q") == 102]
     check(len(mhs) == 1 and not protocol.problems(mhs[0]), f"mock server produces valid hinfo for {mname}: {mhs}")
     game.remove(ent)
+# What a combinator's signals are besides their names (`sg`): all four kinds.
+rare = {"type": "item", "name": "iron-plate", "quality": "rare"}
+iron_fluid = {"type": "fluid", "name": "water"}
+for cname, settings, want in (
+        ("arithmetic-combinator", {"first_signal": rare, "second_constant": 2, "operation": "*", "output_signal": iron_fluid},
+         {"k": "a", "op": "*", "s1": "iron-plate", "c2": 2, "out": "water", "sg": {"s1": ["item", "rare"], "out": ["fluid"]}}),
+        ("decider-combinator", {"conditions": [{"first_signal": rare, "comparator": ">", "constant": 5}], "outputs": [{"signal": iron_fluid}]},
+         {"k": "d", "cn": 1, "c": {"cmp": ">", "s1": "iron-plate", "c": 5, "sg": {"s1": ["item", "rare"]}}, "on": 1, "o": "water", "cp": 1,
+          "sg": {"o": ["fluid"]}}),
+        ("selector-combinator", {"operation": "count", "count_signal": iron_fluid},
+         {"k": "s", "op": "count", "max": 1, "c1": 0, "out": "water", "sg": {"out": ["fluid"]}}),
+        ("constant-combinator", {"enabled": True, "sections": [{"g": "", "on": 1, "m": 1, "s": [["item", "iron-plate", 10, "rare"], ["fluid", "water", 3]]}]},
+         {"k": "c", "on": 1, "n": 2, "s": [["iron-plate", 10, "rare"], ["water", 3]], "sg": {"s": [["item", "rare"], ["fluid"]]}})):
+    ent = game.add(mock_server.Entity(game._unit(), cname, 90.0, 90.0))
+    game.machine(ent)["cb"] = settings
+    hc = game.hover_info({"u": ent.unit, "q": 103})
+    check(hc.get("cb") == want and not protocol.problems({**hc, "k": 1}), f"hinfo: a {cname}'s signals with types and qualities: {hc}")
+    game.remove(ent)
+for bad_sg in ({"s1": ["item"]}, {"out": ["thing"]}, {"out": ["item", "normal"]}, {"out": "item"}, {}, {"k": ["item"]}):
+    check(bool(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "cb": {"k": "a", "out": "water", "sg": bad_sg}})),
+          f"protocol rejects a malformed sg: {bad_sg}")
+check(bool(protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "sw": {"on": 1, "cc": {"s1": "water", "sg": {"s1": []}}}})),
+      "protocol looks at a condition's sg too")
+check(not protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "cb": {"k": "a", "out": "water"}}), "and takes a summary without one")
 fseg_bad = protocol.problems({"t": "hinfo", "k": 1, "q": 1, "u": 1, "fseg": ["water", -1, 100, 15]})
 check(any("hinfo: fseg" in p for p in fseg_bad),
       f"protocol rejects invalid hinfo.fseg: {fseg_bad}")
@@ -2862,6 +3336,126 @@ step(2)
 rd_off = of_type(take(), "rd")
 check(any(m.get("u") == 0 for m in rd_off), f"R4: mock rd=0 stops remote driving: {rd_off}")
 
+# Belt playback: hello pb gives a `pb` every tick; put together, its lanes are the belts' own; without pb there is none.
+_pb_was = dict(HELLO)
+HELLO.update(bs=1, pb=1)
+send(HELLO)
+send({"t": "focus", "x": 0, "y": 0, "r": 48, "vr": 40})
+take()
+pb_lanes, pb_ks, pb_bad, pb_kinds = {}, [], [], set()
+for _ in range(150):
+    step()
+    for m in of_type(take(), "pb"):
+        pb_ks.append(m["k"])
+        pb_kinds |= set(m["n"][::3])
+        for key in m["d"]:
+            pb_lanes.pop(key, None)
+        for key, its in protocol.pb_lanes(m["l"]):
+            pb_lanes[key] = its
+        truth = {}
+        for uid, _, x, y in game.belt_items() + game.belt_field_items():
+            truth.setdefault(game.lane_key(x, y), set()).add(uid % 2 ** 32)
+        pb_bad += [key for key in pb_lanes if key // 8 // 65536 % 6 == m["k"] % 6 and {u for u, _ in pb_lanes[key]} != truth.get(key, set())]
+check(len(pb_ks) == 150 and all(b - a == 1 for a, b in zip(pb_ks, pb_ks[1:])), f"playback: a pb every tick ({len(pb_ks)} of 150)")
+check(len(pb_lanes) > 4 and not pb_bad, f"playback: {len(pb_lanes)} lanes, each as it is at its reading: {pb_bad[:4]}")
+check(all(u in pb_kinds for its in pb_lanes.values() for u, _ in its), "playback: every item listed was said what it is")
+HELLO.clear()
+HELLO.update(_pb_was)
+send(HELLO)
+step(2)
+take()
+step(20)
+check(not of_type(take(), "pb"), "playback: none for a client that doesn't ask")
+
+# Planned on the 2D map (`si`): a ghost however far, and nothing here for another surface.
+mp_at = {"x": 256 * 400 + 128, "y": 256 * 400 + 128, "d": 0}
+mp_here = game.surface_index()
+take()
+send({"t": "build", "item": "wooden-chest", "si": mp_here, **mp_at})
+step(2)
+mp_msgs = take()
+mp_ghosts = [e for e in game.entities.values() if e.type == "entity-ghost" and (e.x, e.y) == (400.5, 400.5)]
+check(len(mp_ghosts) == 1 and of_type(mp_msgs, "hist"), f"si: a click on the map places a ghost there, undoably: {len(mp_ghosts)} {of_type(mp_msgs, 'msg')}")
+send({"t": "build", "item": "wooden-chest", "si": mp_here + 50, **mp_at})
+step(2)
+check(any("surface" in m["text"] for m in of_type(take(), "msg")), "si: a surface the mock hasn't got is refused")
+
+# spks (speakers.lua's twin): a programmable speaker that sounds, changes its note, falls silent; its alert in `al`.
+sk = next(e for e in game.entities.values() if e.type == "programmable-speaker")
+sk_set = game.machine(sk)["spk"]
+sk_set.update(mode="surface", poly=1, vol=0.5, inst=3, note=2)
+sk_set["al"].update(show=1, map=1, icon={"type": "virtual", "name": "signal-A"}, msg="Out of coal")
+step(61)
+sk_none = take()
+check(not of_type(sk_none, "spks") and not any(r[0] == "custom" for m in of_type(sk_none, "al") for r in m["l"]),
+      "speakers: neither for a client that doesn't ask")
+HELLO.update(spks=1, w=1)  # (w 0 would begin a new handshake with each hello)
+send(HELLO)
+step(62)
+sk_msgs = take()
+sk_at = [mock_server.fixed(sk.x), mock_server.fixed(sk.y), 1]
+check([m["l"] for m in of_type(sk_msgs, "spks")] == [[[sk.unit, 1, *sk_at, 1, 10, 200, 50, "base/sound/programmable-speaker/piano1-03.ogg"]]],
+      f"speakers: one row as it begins: {[m['l'] for m in of_type(sk_msgs, 'spks')]}")
+sk_al = [r for m in of_type(sk_msgs, "al") for r in m["l"] if r[0] == "custom"]
+check(sk_al and sk_al[0] == ["custom", 1, [[*sk_at, sk.name, sk.unit, "Out of coal", ["virtual", "signal-A"], 1]]],
+      f"speakers: its alert with its message, icon and map mark: {sk_al[:1]}")
+send({"t": "alov"})
+step(1)
+sk_over = of_type(take(), "alov")
+check(sk_over and ["custom", 1, 1, *sk_at[:2], sk.unit, [[sk.name, 1]], "Out of coal", ["virtual", "signal-A"]] in sk_over[0]["l"]
+      and any(r[0] == "destroyed" for r in sk_over[0]["l"]) and not any(r[0] == "no_fuel" for r in sk_over[0]["l"]),
+      f"the Alert overview's lines, asked for: {sk_over[:1]}")
+sk_set.update(vol=0.25)
+step(2)  # (a reliable message made in a tick goes out with the next one's)
+sk_vol = [m["l"] for m in of_type(take(), "spks")]
+check(sk_vol == [[[sk.unit, 1, 25]]], f"speakers: only its new volume: {sk_vol} at tick {game.tick}")
+step(302)  # (each 300 ticks, and out with the tick after)
+check(any(m.get("on") == [sk.unit] for m in of_type(take(), "spks")), "speakers: every few seconds those that are on")
+sk_set["al"]["show"] = 0
+step(2)
+check([m["l"] for m in of_type(take(), "spks")] == [[[sk.unit, 0]]], "speakers: and one as it ends")
+check(protocol.problems({"t": "spks", "k": 1, "r": 1, "l": [[5, 1, 0, 0, 1, 3, 1, 200, 50, "a.ogg"]]})
+      and protocol.problems({"t": "spks", "k": 1, "r": 1, "l": [[5, 1]]})
+      and protocol.problems({"t": "al", "k": 1, "l": [["custom", 1, [[0, 0, 1, "programmable-speaker", 5, "hi"]]]]}),
+      "speakers: an unknown mode, a short row that is on and an alert without its icon are refused")
+HELLO.pop("spks")
+send(HELLO)
+step(2)
+take()
+
+# Machines' status and speed: hello mst gives `mst` on change; without it there is none.
+_mst_was = dict(HELLO)
+HELLO.update(mst=1, w=1)
+send(HELLO)
+take()
+mst_said, mst_codes = {}, set()
+for _ in range(640):
+    step()
+    for m in of_type(take(), "mst"):
+        for u, v in zip(m["l"][::2], m["l"][1::2]):
+            check(mst_said.get(u) != v, f"mst: only what changed: {u} {v}")
+            mst_said[u] = v
+            mst_codes.add(v & 255)
+check(16 in mst_codes, f"mst: the roboport recharging in its turn: {mst_codes}")
+check({32, 8, 16} <= {v >> 8 for v in mst_said.values()}, f"mst: one machine at 2x, one at half speed: {mst_said}")
+check([game.beacon_colours(-1)] == [0], "mst: a beacon without modules has no colours")
+for _mods, _want in (({"speed-module": 2}, 34), ({"efficiency-module": 1}, 1), ({"speed-module": 1, "efficiency-module": 1}, 18), ({"x": 1}, 15)):
+    game.machines[-7] = {"inv": {"modules": _mods}}
+    check(game.beacon_colours(-7) == _want, f"mst: a beacon's colours for {_mods}: {game.beacon_colours(-7)}")
+# hello mt: the two slots' tiers above the colour byte, 2 bits each (a name's -2 or -3, else 1).
+game.machines[-7] = {"inv": {"modules": {"speed-module-3": 1, "efficiency-module-2": 1}}}
+check([game.beacon_colours(-7), game.beacon_colours(-7, True)] == [18, 18 + 256 * (3 + 4 * 2)],
+      f"mst: a beacon's tiers by slot: {game.beacon_colours(-7, True)}")
+check(protocol.client_problems({**HELLO, "mt": 2}) and not protocol.client_problems({**HELLO, "mt": 1}), "mst: hello mt is 1 or absent")
+del game.machines[-7]
+HELLO.clear()
+HELLO.update(_mst_was)
+send(HELLO)
+step(2)
+take()
+step(40)
+check(not of_type(take(), "mst"), "mst: none for a client that doesn't ask")
+
 # Every RELIABLE | IMMEDIATE protocol type must be represented across tools/mock*.py:
 import re as _re
 _mock_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(pathlib.Path(__file__).resolve().parent.glob("mock*.py")))
@@ -2869,6 +3463,24 @@ _mock_types = set(_re.findall(r'["\']t["\']\s*:\s*["\']([a-z0-9_]+)["\']', _mock
 _mock_types |= set(_re.findall(r'send_(?:list|parts|now|reliable)\(\s*["\']([a-z0-9_]+)["\']', _mock_src))
 _missing_mock = sorted((protocol.RELIABLE | protocol.IMMEDIATE) - _mock_types)
 check(not _missing_mock, f"100% RELIABLE | IMMEDIATE mock coverage (missing: {_missing_mock})")
+
+# Lists too long for one message (`gl`, `rmap`), as with an overhaul mod: here with a small limit.
+_limit, mock_server.LIST_PART_BYTES = mock_server.LIST_PART_BYTES, 60
+ll_was = game.player["x"], game.player["y"]
+game.player["x"], game.player["y"] = 5.0, -1.0
+game.send_recipe_details()
+send({"t": "open", "u": asm[0], "p": asm[1], "x": asm[2], "y": asm[3]})
+step(58)
+ll_msgs = take()
+game.player["x"], game.player["y"] = ll_was
+mock_server.LIST_PART_BYTES = _limit
+ll_rdet, ll_rmap = of_type(ll_msgs, "rdet"), [m for m in of_type(ll_msgs, "rmap") if m["lk"] == "cm"]
+check("cm" not in ll_rdet[0] and [r for m in ll_rmap for r in m["l"]] == [["crafting", "assembling-machine-1"], ["crafting", "assembling-machine-2"]],
+      f"rmap: rdet's map follows it: {ll_rmap}")
+ll_gl, ll_gui = [m for m in of_type(ll_msgs, "gl") if m["lk"] == "rl"], of_type(ll_msgs, "gui")
+check(len(ll_gl) > 1 and "electronic-circuit" in [r for m in ll_gl for r in m["l"]] and ll_gui and "rl" not in ll_gui[0],
+      f"gl: a window's long list goes ahead of its state: {ll_gl[:2]}")
+check(not [p for m in ll_msgs if m["t"] in ("gl", "rmap") for p in protocol.problems(m)], "gl, rmap: as the protocol says")
 
 if failures:
     print(f"\n{len(failures)} check(s) failed")

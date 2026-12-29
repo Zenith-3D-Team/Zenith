@@ -24,7 +24,8 @@ def check_build_marks(c, hello, x, y):
     ug = c.proto_id("underground-belt")
     bx, by = math.floor(x), math.floor(y)
     # Each pair on its own line north of the test entities, within reach: [direction, first, second].
-    pairs = [(0, (-6, -6), (-6, -9)), (8, (-4, -9), (-4, -6)), (4, (-1, -7), (2, -7)), (12, (5, -9), (2, -9))]
+    # (Reach: 10 tiles to the nearest edge, wherever on its own tile the character stands.)
+    pairs = [(0, (-4, -6), (-4, -9)), (8, (-2, -9), (-2, -6)), (4, (-1, -7), (2, -7)), (12, (4, -9), (1, -9))]
     built, msgs = [], []
     for d, *ends in pairs:
         for k, (dx, dy) in enumerate(ends):
@@ -493,7 +494,7 @@ def check_pickup(c, hello):
         return
     x, y = c.me["x"] / 256, c.me["y"] / 256
     bx, y0 = math.floor(x) + 1.5, math.floor(y)
-    reach = float(live_lib.mod_lua("rcon.print(storage.f3d.puppet.item_pickup_distance)") or 1) + 0.5  # puppet.lua's PICKUP_SLACK
+    reach = float(live_lib.mod_lua("rcon.print(storage.f3d.puppet.item_pickup_distance)") or 1)
 
     def build():
         return live_lib.mod_lua(f"""
@@ -541,7 +542,7 @@ rcon.print(table.concat(out, " "))
     print(f"INFO pickup: Factorio's own picking_state on the bridge's player-less character ({took}) took {len(gone)} of "
           f"{len(before)} belt items in a second (+{live_lib.inv_count('iron-plate') - plates} plates), the furthest "
           f"{max((dist[u] for u in gone), default=0):.2f} tiles off as they lay; the nearest not taken "
-          f"{min((dist[u] for u in before if u in after), default=0):.2f}; item_pickup_distance {reach - 0.5}")
+          f"{min((dist[u] for u in before if u in after), default=0):.2f}; item_pickup_distance {reach}")
     live_lib.destroy_units([int(u) for u in units])
     c.pump(0.3, every=hello)
 
@@ -747,23 +748,33 @@ rcon.print(table.concat(out, " "))
            str(live_lib.inv_count("automation-science-pack")))
     # A machine's output slots take nothing from the hand (Factorio: products can only be taken out);
     # transfer_stack on a furnace's result slot would take anything.
+    # (It still smelts the ore from above: a plate it finishes itself meanwhile is in products_finished too, and isn't the hand's.)
+    def output():
+        """What is in the furnace's output slot, how many, and how many it has finished so far, all at one moment."""
+        name, n, done = live_lib.mod_lua(f"local e = {entity(furnace)} local st = e.get_output_inventory()[1] local some = st.valid_for_read "
+                                         "rcon.print((some and st.name or '-') .. ' ' .. (some and st.count or 0) .. ' ' .. e.products_finished)").split()
+        return name, int(n), int(done)
+
     main(("iron-plate", 20))
     live_lib.mod_lua(f"{entity(furnace)}.get_output_inventory().clear() rcon.print('ok')")
     c.send({"t": "open", **ident(furnace)})
     c.pump(0.4, every=hello)
+    was = output()
     c.send({"t": "move", "from": "main", "fi": 1, "to": "output", "ti": 1, "u": furnace})
     msgs = c.pump(0.4, every=hello)
-    res = live_lib.mod_lua(f"local st = {entity(furnace)}.get_output_inventory()[1] rcon.print(st.valid_for_read and (st.name .. ':' .. st.count) or '-')").split()
-    live_lib.report(res == ["-"] and slots()[0] == "iron-plate:20",
-           "move into a furnace's output slot is refused (the hand's stack stays)", f"result {res} main {slots()} {[m.get('text') for m in live_lib.of_type(msgs, 'msg')]}")
+    now = output()
+    live_lib.report(now[1] - was[1] == now[2] - was[2] and slots()[0] == "iron-plate:20",
+           "move into a furnace's output slot is refused (the hand's stack stays)",
+           f"output, finished: {was} -> {now} main {slots()} {[m.get('text') for m in live_lib.of_type(msgs, 'msg')]}")
     # ...nor by swapping: a stack taken from the output slot onto a different one in the inventory.
     main(("copper-plate", 20))
     live_lib.mod_lua(f"local o = {entity(furnace)}.get_output_inventory() o.clear() o.insert({{ name = 'iron-plate', count = 5 }}) rcon.print('ok')")
+    was = output()
     c.send({"t": "move", "from": "output", "fi": 1, "to": "main", "ti": 1, "u": furnace})
     c.pump(0.4, every=hello)
-    res = live_lib.mod_lua(f"local st = {entity(furnace)}.get_output_inventory()[1] rcon.print(st.valid_for_read and (st.name .. ':' .. st.count) or '-')").split()
-    live_lib.report(res == ["iron-plate:5"] and slots()[0] == "copper-plate:20",
-           "move from a furnace's output slot onto a different stack does not swap it into the output", f"result {res} main {slots()}")
+    now = output()
+    live_lib.report(now[0] == "iron-plate" and was[1] >= 5 and now[1] - was[1] == now[2] - was[2] and slots()[0] == "copper-plate:20",
+           "move from a furnace's output slot onto a different stack does not swap it into the output", f"output, finished: {was} -> {now} main {slots()}")
     live_lib.destroy_units(units)
     check_hand_stack(c, hello, x, y)
 
@@ -875,7 +886,7 @@ rcon.print(helpers.table_to_json({ how = how, w = g.width, h = g.height, l = lis
     live_lib.report(info and info[-1]["reach"] > 0 and info[-1]["slots"] > 0 and info[-1]["hp"] > 0 and info[-1]["eqmv"] == eq["mv"],
            "cinfo: the character tab (reach, slots, health, the equipment's running bonus)", str(info[-1:])[:300])
     pl = [c.last["pl"]] if "pl" in c.last else []
-    live_lib.report(pl and pl[-1]["u"] == c.me["u"] and len(pl[-1]["l"]) >= 1 and all(len(r) == 11 for r in pl[-1]["l"]),
+    live_lib.report(pl and pl[-1]["u"] == c.me["u"] and len(pl[-1]["l"]) >= 1 and all(len(r) in (11, 12) for r in pl[-1]["l"]),
            "pl: the game's players, and whose character the client plays", str(pl[-1:])[:300])
 
     # Make room for the shield: take the smallest piece out (into an empty slot), Shift+click the
@@ -970,6 +981,18 @@ rcon.print(helpers.table_to_json({ how = how, w = g.width, h = g.height, l = lis
 
     # Dying: the bridge's character waits out the character's respawn time, then comes back at the spawn.
     old = c.me["u"]
+    # What it requests is the player's in Factorio, not the body's: it comes back with it.
+    wanted = ("local p = storage.f3d.puppet and storage.f3d.puppet.get_requester_point() if not p then rcon.print('none') return end "
+              "local out = { tostring(p.enabled), tostring(p.trash_not_requested) } for _, s in pairs(p.sections) do "
+              "out[#out + 1] = s.group .. '/' .. tostring(s.active) .. '/' .. s.multiplier for _, f in pairs(s.filters) do if f.value then "
+              "out[#out + 1] = f.value.name .. ':' .. tostring(f.value.quality) .. ':' .. f.min .. ':' .. tostring(f.max) .. ':' .. tostring(f.request_from) end end end "
+              "rcon.print(table.concat(out, ' '))")
+    live_lib.mod_lua("local c = storage.f3d.puppet c.force.character_logistic_requests = true local p = c.get_requester_point() "
+                     "local v = function(n, q) return { type = 'item', name = n, quality = q, comparator = q and '=' or nil } end "
+                     "p.add_section('f3d live dead').filters = { { value = v('iron-plate', 'normal'), min = 100, max = 200 }, { value = v('coal'), min = 0, max = 0 } } "
+                     "local s = p.add_section() s.filters = { { value = v('copper-cable', 'normal'), min = 50 } } s.multiplier = 2 s.active = false "
+                     "p.trash_not_requested = true")
+    asked = live_lib.mod_lua(wanted)
     live_lib.mod_lua("local c = storage.f3d.puppet c.die()")
     msgs = c.pump(2.0, every=hello)
     dead = live_lib.of_type(msgs, "dead")
@@ -982,6 +1005,8 @@ rcon.print(helpers.table_to_json({ how = how, w = g.width, h = g.height, l = lis
                     "rcon.print(string.format('%.1f %s', math.sqrt((c.position.x - s.x)^2 + (c.position.y - s.y)^2), c.surface.name))")
     live_lib.report(welcome and welcome[-1]["u"] != old and float(where.split()[0]) < 16,
            "respawn: a new character at the force's spawn after the respawn time, with a new welcome", where)
+    got = live_lib.mod_lua(wanted)
+    live_lib.report("iron-plate" in asked and got == asked, "respawn: its logistic sections and switches are as they were", f"{got} | {asked}")
     msgs = c.pump(2.0, every=hello)
     eq7 = eq_of(msgs, "char")
     live_lib.report(eq7 is not None and eq7["w"] == 0, "eq: the respawned character has no armour (it is in the corpse)", str(eq7)[:120])

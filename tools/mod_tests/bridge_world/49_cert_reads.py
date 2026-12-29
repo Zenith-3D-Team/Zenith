@@ -882,6 +882,28 @@ check(post_chk > t_bre0 and post_chk - t_bre0 <= 18,
       f"cert_drift re-verifies within <= 18 ticks even under gov.p=8 (dt={post_chk - t_bre0})")
 lua.execute("storage.f3d_gov = nil")
 
+# An inserter that comes, goes or is linked anew looks at its own belts' inserters only. It went through every
+# inserter each time, some 540 times in the tick a belt of a large base was turned (about 300 ms).
+own_chest = spawn("wooden-chest", CR_X + 12, CR_Y + 12, force="player")
+for i in range(3):
+    own_belt = spawn("transport-belt", CR_X + 9 + i, CR_Y + 14, force="player", direction=4)
+    own_ins = spawn("inserter", CR_X + 9 + i, CR_Y + 13, force="player")
+    own_ins.pickup_target, own_ins.drop_target = own_chest, own_belt
+    for ent in (own_belt, own_ins):
+        F["raise"]("script_raised_built", lua.table_from({"entity": ent}))
+cr_run_ticks(12, hello_a={**h_ex, "w": 1})
+own_reads = cr_inspect(
+    "local cert_m = package.loaded['scripts.belt_sim'].cert; "
+    "local real, n = bs.actors, 0; "
+    "bs.actors = setmetatable({}, { __index = function(_, k) n = n + 1; return real[k] end }); "
+    "local ok, err = pcall(cert_m.on_actor_change, bs, a1, nil); "
+    "bs.actors = real; "
+    "return { ok, n, #bs.alist, tostring(err) }",
+    u_solo,
+)
+check(own_reads[1] is True and int(own_reads[2]) == 0 and int(own_reads[3]) >= 2,
+      f"a belt without inserters reads none of the others' when one changes: {list(own_reads.values())}")
+
 for name in ("cert_reads", "cert_v2", "cert_ceil", "cert_p", "cert_confirm", "cert_high", "cert_units", "cert_reserve",
              "grp", "grp_sum", "grp_read", "sched", "sched_send", "sched_noread", "sched_loader",
              "hand_puts", "split_quiet", "hrun_compress", "edge_flow", "edge_flow_dead"):

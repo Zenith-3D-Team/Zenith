@@ -3,6 +3,7 @@ shader_type spatial;
 // and pivoting vehicles, simulated purely on the GPU in one MultiMeshInstance3D draw call.
 render_mode cull_disabled, depth_draw_never, blend_mix;
 
+#include "res://shaders/lamp_light.gdshaderinc"
 global uniform vec4 f3d_weather_wet;
 
 uniform float now = 0.0;
@@ -145,7 +146,7 @@ void fragment() {
 			float jag = 0.78 + 0.22 * cos(theta * 3.0 + h2 * 6.2831853) + 0.14 * sin(theta * 5.0 - h0 * 6.2831853);
 			float n_edge = _vnoise(d * 18.0 + vec2(v_seed * 11.0, fi * 7.0)) * 0.18;
 			float rad = ((i == 0) ? 0.175 : mix(0.085, 0.145, h2)) * (jag + n_edge);
-			float m = smoothstep(rad + 0.025, rad - 0.025, r);
+			float m = 1.0 - smoothstep(rad - 0.025, rad + 0.025, r);
 			if (m > best) {
 				best = m;
 				// Subtle top-lit directional chunk relief.
@@ -172,7 +173,7 @@ void fragment() {
 		float n1 = _vnoise(p * 6.5 + vec2(v_seed * 13.7, v_life_t * 1.4));
 		float n2 = _vnoise(p * 13.5 - vec2(v_life_t * 1.1, v_seed * 23.1));
 		float fbm = n1 * 0.65 + n2 * 0.35;
-		float shape = smoothstep(0.50, 0.14, r + (fbm - 0.5) * 0.24);
+		float shape = 1.0 - smoothstep(0.14, 0.50, r + (fbm - 0.5) * 0.24);
 		float wet_atten = 1.0 - wet * 0.55;
 		float alpha = clamp(shape * (0.55 + 0.45 * fbm) * v_alpha * wet_atten, 0.0, 0.72);
 		if (alpha < 0.01) {
@@ -186,4 +187,5 @@ void fragment() {
 		SPECULAR = 0.08;
 		METALLIC = 0.0;
 	}
+	EMISSION += LAMP_DAY_EMISSION;
 }

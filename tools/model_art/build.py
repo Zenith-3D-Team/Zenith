@@ -1,4 +1,9 @@
-"""Generate the optional Foundry pack and fail on disconnected loops or invalid faces."""
+"""Generate the optional Foundry pack and fail on disconnected loops or invalid faces.
+
+The cliffs of Vulcanus, Gleba and Fulgora are not in it: cliffs_vulcanus.py, cliffs_gleba.py and cliffs_fulgora.py write
+them into the built-in Placeholders pack, which is drawn where Foundry has no model. Only there can the client change
+between them and the walls for ground with hills (model_library.gd cliff_piece).
+"""
 import argparse
 import json
 import math
@@ -6,23 +11,25 @@ from pathlib import Path
 
 from fittings import DIRECTIONAL, PROFILES
 import assemblers
+import biolab
 import boiler_power
 import chemical
 import circuits_signals
-import cliffs_fulgora
-import cliffs_gleba
-import cliffs_vulcanus
 import combat_bots
+import crash_site
 import em_plant
 import factory_utility
 import foundry_machine
 import fulgora_ruins
+import fulgora_ruins_more
 import fulgora_thermal
+import gleba_aquilo_nature
 import infra_logistics
 import inline_pump
 import lab
 import logistic_chests
 import nauvis_cliffs
+import nauvis_rocks_vents
 import orbital_grid
 import orbital_infra
 import orbital_rails
@@ -42,6 +49,7 @@ import turrets_nauvis
 import turrets_space
 import vehicles
 import valves_crash
+import vulcanus_rocks
 import wube_core
 from forge import cross, sub, dot
 
@@ -120,7 +128,7 @@ TARGETS = (
     ('asteroid-collector', space_orbital, space_orbital.build_asteroid_collector),
     ('thruster', space_orbital, space_orbital.build_thruster),
     ('agricultural-tower', space_orbital, space_orbital.build_agricultural_tower),
-    ('biolab', space_orbital, space_orbital.build_biolab),
+    ('biolab', biolab, biolab.build_biolab),
     ('train-stop', space_orbital, space_orbital.build_train_stop),
     ('space-platform-hub', orbital_infra, orbital_infra.build_space_platform_hub),
     ('cargo-bay', orbital_infra, lambda: [orbital_infra.build_cargo_bay(), *orbital_infra.build_cargo_bay_variants()]),
@@ -180,15 +188,17 @@ TARGETS = (
     ('crash-site-chest-2', valves_crash, valves_crash.build_crash_site_chest_2),
     ('fulgoran-ruin-vault', fulgora_ruins, fulgora_ruins.build_fulgoran_ruin_vault),
     ('fulgoran-ruin-attractor', fulgora_ruins, fulgora_ruins.build_fulgoran_ruin_attractor),
-    ('fulgoran-ruin-stonehenge', fulgora_ruins, fulgora_ruins.build_fulgoran_ruin_stonehenge),
-    ('fulgoran-ruin-colossal', fulgora_ruins, fulgora_ruins.build_fulgoran_ruin_colossal),
-    ('fulgoran-ruin-huge', fulgora_ruins, fulgora_ruins.build_fulgoran_ruin_huge),
+    ('fulgoran-ruin-stonehenge', fulgora_ruins, lambda: fulgora_ruins.variants('fulgoran-ruin-stonehenge')),
+    ('fulgoran-ruin-colossal', fulgora_ruins, lambda: fulgora_ruins.variants('fulgoran-ruin-colossal')),
+    ('fulgoran-ruin-huge', fulgora_ruins, lambda: fulgora_ruins.variants('fulgoran-ruin-huge')),
     ('nauvis-cliffs', nauvis_cliffs, nauvis_cliffs.build_all_cliffs),
     ('rails-ground', rails_ground, rails_ground.build_all_rails),
     ('rails-elevated', rails_elevated, lambda: list(rails_elevated.build_all_elevated_rails().values())),
-    ('vulcanus-cliffs', cliffs_vulcanus, cliffs_vulcanus.build_all_cliffs),
-    ('gleba-cliffs', cliffs_gleba, cliffs_gleba.build_all_cliffs),
-    ('fulgora-cliffs', cliffs_fulgora, cliffs_fulgora.build_all_cliffs),
+    ('crash-site', crash_site, lambda: [fn() for _, fn in crash_site.BUILDERS]),
+    ('fulgora-ruins-more', fulgora_ruins_more, lambda: [fn() for fn in fulgora_ruins_more.BUILDERS.values()]),
+    ('vulcanus-rocks', vulcanus_rocks, lambda: [fn() for fn in vulcanus_rocks.BUILDERS.values()]),
+    ('nauvis-rocks-vents', nauvis_rocks_vents, lambda: [fn() for fn in nauvis_rocks_vents.BUILDERS.values()]),
+    ('gleba-aquilo-nature', gleba_aquilo_nature, lambda: [fn() for fn in gleba_aquilo_nature.BUILDERS.values()]),
 )
 
 
@@ -227,7 +237,7 @@ def main():
         elif mod is steam:
             checked = mod.validate()
             models = (factory(args.profile, east=bool(i)) for i in range(2 if args.profile in DIRECTIONAL else 1))
-        elif mod in (refinery, turbine, inline_pump):
+        elif mod in (refinery, turbine, inline_pump, foundry_machine, em_plant):
             checked = mod.validate()
             models = (factory(args.profile),)
         elif key == 'offshore-pump':
@@ -246,7 +256,9 @@ def main():
             checked = {}
             models = (factory(args.profile),)
         elif key in ('cargo-bay', 'heat-pipe', 'nauvis-cliffs',
-                     'rails-ground', 'rails-elevated', 'vulcanus-cliffs', 'gleba-cliffs', 'fulgora-cliffs'):
+                     'fulgoran-ruin-stonehenge', 'fulgoran-ruin-colossal', 'fulgoran-ruin-huge',
+                     'rails-ground', 'rails-elevated',
+                     'crash-site', 'fulgora-ruins-more', 'vulcanus-rocks', 'nauvis-rocks-vents', 'gleba-aquilo-nature'):
             checked = {}
             models = tuple(factory())
         elif mod in (power_grid, infra_logistics, circuits_signals, space_industrial, space_orbital, orbital_infra,

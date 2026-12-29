@@ -492,6 +492,14 @@ func _test_rdone_rdet_and_incremental_scans() -> void:
 	var res: Dictionary = UiCore.get_instance().ui_apply_recipe_details(rdet_list, {}, ["crafting"], [])
 	var rdet_us := Time.get_ticks_usec() - t_rdet0
 	_check((res.get("recipes", []) as Array).size() == 400, "ui_apply_recipe_details processes all 400 recipes")
+	res = {}
+	var grown: Array[float] = []  # (three times, the least counts: other threads take memory meanwhile, a leak is in each)
+	for go in 3:
+		var before := Performance.get_monitor(Performance.MEMORY_STATIC)
+		for i in 5:
+			UiCore.get_instance().ui_apply_recipe_details(rdet_list, {}, ["crafting"], [])
+		grown.append(Performance.get_monitor(Performance.MEMORY_STATIC) - before)
+	_check(grown.min() < 262144.0, "and keeps none of them once they are dropped: %s bytes more" % [grown])
 	print("BENCH rdet_400=%.2fms" % (rdet_us / 1000.0))
 
 	m.handle({"t": "rdet", "part": 1, "parts": 1, "hc": ["crafting"], "l": rdet_list})
@@ -903,8 +911,8 @@ func _test_p14_walk_spikes() -> void:
 	var asked_third: int = um._pedia_asked.size()
 	fui._prefetch_items()
 	var asked_fourth: int = um._pedia_asked.size()
-	_check(asked_first == 4 and asked_second == 8 and asked_third == 10 and asked_fourth == 10,
-		"FactorioUi._prefetch_items drips 4 per flush and skips repeats (%d -> %d -> %d -> %d)" % [asked_first, asked_second, asked_third, asked_fourth])
+	_check(asked_first == 4 and asked_second == 8 and asked_third == 11 and asked_fourth == 11,
+		"FactorioUi._prefetch_items drips 4 per flush, the worn gun and the ten items, and skips repeats (%d -> %d -> %d -> %d)" % [asked_first, asked_second, asked_third, asked_fourth])
 	fui.free()
 	UiModel.slots_refresh_lean = lean_was
 

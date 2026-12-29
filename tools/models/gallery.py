@@ -37,7 +37,7 @@ sys.path.append(os.path.dirname(HERE))
 import factorio_install  # noqa: E402
 import packs  # noqa: E402
 FACTORIO = factorio_install.install()
-WUBE_GENERATOR = "factorio-3d tools/models/wube.py"
+WUBE_GENERATOR = "Zenith tools/models/wube.py"
 
 # compare.py arguments per building, copied from Factorio's prototype definitions
 # (data/base/prototypes/entity/*.lua and the sprite_load .lua files next to the sheets).

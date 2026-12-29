@@ -14,6 +14,7 @@ extends RefCounted
 
 const Paths := preload("res://scripts/menu/paths.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const NATIVE_CLASS := &"MenuCoreNative"
 
 static var _nat: RefCounted = null
@@ -112,11 +113,7 @@ static func write(choices: Dictionary, data_dir := "") -> void:
 		if name != "" and name != BRIDGE:
 			list.append({"name": name, "enabled": bool(choices[name])})
 	var file := path(data_dir)
-	DirAccess.make_dir_recursive_absolute(file.get_base_dir())
-	var f := FileAccess.open(file, FileAccess.WRITE)
-	if f != null:
-		f.store_string(JSON.stringify({"mods": list}, "  "))
-		f.close()
+	SafeFile.write_text(file, JSON.stringify({"mods": list}, "  "), "which mods are on")
 
 
 static func _entries(file: String) -> Array:

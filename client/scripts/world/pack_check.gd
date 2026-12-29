@@ -16,11 +16,13 @@ extends RefCounted
 ## the install's files of the same size, by hash. The install's sizes are listed once, on a worker,
 ## and kept in user://pack-check/install.json until the install changes (its base version, the
 ## modified time of base/info.json and its folder: install_stamp()); only files whose size matches
-## are hashed. Each pack's answer is kept in user://pack-check/packs.json by its id, its own stamp
+## are hashed. Each pack's answers are kept in user://pack-check/packs.json by its id, its own stamp
 ## (a zip's size and modified time, a folder's file list with modified times) and the install's, so
-## an unchanged pack costs nothing at start-up.
+## an unchanged pack costs nothing at start-up, and two versions of a pack (two Zeniths' built-in ones)
+## used in turns are checked once each. An answer counts for its own stamp and install alone.
 
 ## Files smaller than this (bytes) are never compared.
+const Workers := preload("res://scripts/world/workers.gd")
 const MIN_SIZE := 1024
 const CACHE_DIR := "user://pack-check"
 const INSTALL_FILE := "install.json"
@@ -38,6 +40,8 @@ const UNCHECKED := "Not checked for copies of Factorio's files: no Factorio inst
 ## Tests: the data folder to compare with instead of the player's install (a folder the test made;
 ## "" for none). null: the player's own.
 static var test_install: Variant = null
+## Tests: the time it is (-1: the clock's).
+static var test_now := -1
 ## Files hashed this run (tests: an unchanged pack costs none).
 static var hashed := 0
 ## Files a check looked at this run (over MIN_SIZE).
@@ -47,7 +51,12 @@ static var looked_at := 0
 static var _index := {}
 static var _index_changed := false
 static var _mods: Dictionary = {}  # the install's mod folders (lower case -> folder name), for same-path guesses
-## The packs' answers (packs.json): id -> {stamp, install, copies}. Main thread only.
+## Answers kept for one pack, the last used ones, and how long one that isn't used stays (days).
+const KEEP_ANSWERS := 8
+const KEEP_DAYS := 60
+const DAY := 86400
+## The packs' answers (packs.json): _answer_key() -> {id, stamp, install, copies, used (unix time, to a day)}. Main thread only.
+## A Zenith up to 0.3.4 has one a pack there, under its bare id, without `id` and `used`: read here, and left to it.
 static var _answers := {}
 static var _answers_read := false
 
@@ -110,8 +119,8 @@ static func _list(dir: String, rel: String, d: int, out: Dictionary) -> void:
 
 ## A folder pack's stamp: its files' paths and modified times (a file changed, added or removed
 ## changes it). A zip's is its unpacked copy's folder name (its size and modified time) instead.
-## `version`: a built-in pack's, Zenith's version and its paths alone (it changes only with Zenith,
-## an exported game's files have no times, and reading 1,400 files' times cost 25 ms a start).
+## `version`: a built-in pack's in an exported game, that build (build_stamp()) and its paths alone (it changes only
+## with Zenith, the files have no times there, and reading 1,400 files' times cost 25 ms a start).
 static func folder_stamp(files: Dictionary, version := "") -> String:
 	var names := files.keys()
 	names.sort()
@@ -121,26 +130,70 @@ static func folder_stamp(files: Dictionary, version := "") -> String:
 	return "%d:%s%s" % [names.size(), "\n".join(text).sha256_text(), "|" + version if version != "" else ""]
 
 
+## An exported Zenith: its version and the modified time of its .pck, which holds the built-in packs (two test builds can have one
+## version). No .pck beside `exe` (macOS keeps it elsewhere): the program's own.
+static func build_stamp(exe: String) -> String:
+	var pck := exe.get_basename() + ".pck"
+	return "%s %d" % [ProjectSettings.get_setting("application/config/version", ""), FileAccess.get_modified_time(pck if FileAccess.file_exists(pck) else exe)]
+
+
 ## The answer kept for pack `id` with this stamp against this install: the copies' paths (empty: a
 ## clean pack), or null when it has to be checked.
 static func known(id: String, stamp: String, install: String) -> Variant:
 	_read_answers()
-	var a: Variant = _answers.get(id)
-	if not a is Dictionary or str((a as Dictionary).get("stamp", "")) != stamp or str((a as Dictionary).get("install", "")) != install:
-		return null
-	var copies: Variant = (a as Dictionary).get("copies", [])
-	return (copies as Array).duplicate() if copies is Array else null
+	for key: String in [_answer_key(id, stamp, install), id]:
+		var a: Variant = _answers.get(key)
+		if not a is Dictionary or str((a as Dictionary).get("stamp", "")) != stamp or str((a as Dictionary).get("install", "")) != install:
+			continue
+		var copies: Variant = (a as Dictionary).get("copies")
+		if not copies is Array:
+			continue
+		if key != id and now() - int((a as Dictionary).get("used", 0)) >= DAY:
+			_keep(id, stamp, install, copies)  # (written once a day, so that it stays)
+		return (copies as Array).duplicate()
+	return null
 
 
 ## Keeps a pack's answer (main thread).
 static func remember(id: String, stamp: String, install: String, copies: Array) -> void:
+	_keep(id, stamp, install, copies)
+
+
+static func _answer_key(id: String, stamp: String, install: String) -> String:
+	return "%s|%s" % [id, (stamp + "|" + install).sha256_text().left(16)]
+
+
+static func now() -> int:
+	return int(Time.get_unix_time_from_system()) if test_now < 0 else test_now
+
+
+static func _keep(id: String, stamp: String, install: String, copies: Array) -> void:
+	_answers_read = false  # (what another Zenith running beside this one has added since is kept)
 	_read_answers()
-	_answers[id] = {"stamp": stamp, "install": install, "copies": copies}
+	var key := _answer_key(id, stamp, install)
+	_answers[key] = {"id": id, "stamp": stamp, "install": install, "copies": copies.duplicate(), "used": now()}
+	_drop_old(id, key)
 	DirAccess.make_dir_recursive_absolute(CACHE_DIR)
 	var f := FileAccess.open(CACHE_DIR.path_join(PACKS_FILE), FileAccess.WRITE)
 	if f != null:
 		f.store_string(JSON.stringify(_answers))
 		f.close()
+
+
+## Answers not used for KEEP_DAYS go, and of pack `id` all but `newest` (just kept) and the others used last, KEEP_ANSWERS together.
+static func _drop_old(id: String, newest: String) -> void:
+	var mine: Array = []
+	for key: String in _answers.keys():
+		var a: Variant = _answers[key]
+		if not a is Dictionary or not (a as Dictionary).has("used"):
+			continue  # (an older Zenith's)
+		if now() - int(a["used"]) > KEEP_DAYS * DAY:
+			_answers.erase(key)
+		elif key != newest and str((a as Dictionary).get("id", "")) == id:
+			mine.append(key)
+	mine.sort_custom(func(a: String, b: String) -> bool: return int(_answers[a]["used"]) > int(_answers[b]["used"]))
+	for key: String in mine.slice(KEEP_ANSWERS - 1):
+		_answers.erase(key)
 
 
 static func _read_answers() -> void:
@@ -178,6 +231,8 @@ static func find_copies(files: Dictionary, data: String) -> Array:
 	_load_index(data)
 	var sizes: Dictionary = _index["sizes"]
 	for rel: String in files:
+		if Workers.quitting:
+			break  # (model_packs.gd leave(): the answer isn't kept)
 		var file := str(files[rel])
 		var size := FileAccess.get_size(file)
 		if size < MIN_SIZE:

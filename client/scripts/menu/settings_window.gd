@@ -28,6 +28,9 @@ const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ControlsInfo := preload("res://scripts/menu/controls_info.gd")
 const Controls := preload("res://scripts/player/controls.gd")
+const OtherModSettings := preload("res://scripts/menu/other_mod_settings.gd")
+const ModOwners := preload("res://scripts/ui/factorio/mod_owners.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const NATIVE_CLASS := &"MenuCoreNative"
 
@@ -74,10 +77,19 @@ const MOD_SETTINGS := [
 	["f3d-character-corpses", "Character corpses", "bool", true],
 	["f3d-player", "Player to play as", "string", ""],
 	["f3d-act-as-player", "Act as the player for other mods", "bool", true],
+	["f3d-enforce-permissions", "Permission groups apply to Zenith", "bool", true],
+	["f3d-chat-as-player", "Chat as the player", "bool", true],
 ]
 
 const DEFAULT_PANE_SIZE := Vector2(780, 500)
 const GRAPHICS_PANE_SIZE := Vector2(1080, 880)
+const GRAPHICS_PAGES := {
+	"display": "Display",
+	"world": "World & models",
+	"effects": "Lighting & effects",
+	"performance": "Performance",
+	"look": "Look settings",
+}
 
 static var old_graphics_layout_override := -1
 ## Tests: 1 = the old single-column Sound, Controls, Interface, Other, Mod settings, Camera and Factorio
@@ -96,6 +108,14 @@ var highlight_label := ""
 var page_mode := false
 ## The launched server's RCON (rcon.gd) while in a game started from the menu, for Mod settings.
 var rcon = null
+## Callable(command) -> [known, answer], awaitable: the bridge's answer to a console command, for reading the mods'
+## settings in a game without RCON (front_end.gd).
+var ask_bridge := Callable()
+## Callable(text): the game's message line (front_end.gd), for a change refused after this page was closed.
+var tell := Callable()
+## `rcon` is another PC's (through its relay): it answers for that PC's player, not this client's.
+var rcon_shared := false
+var _other_mods: OtherModSettings = null
 ## Add-on host (addon_host.gd), used to surface the selected look's shader settings in Graphics.
 var addons = null
 ## Optional async look-swap hook wired by front_end.gd: `func(look_id: String) -> void`.
@@ -109,6 +129,8 @@ var _tab := 0
 var _capturing := ""  # "<action>/<slot>" waiting for a key
 var _preset: OptionButton  # Graphics > Preset, following the settings it covers
 var _scroll: ScrollContainer
+var _graphics_nav: HBoxContainer
+var _graphics_page := "display"
 var _graphics_expanded: Dictionary = {}
 var _graphics_cards: Dictionary = {}
 var _row_inline_notes := true
@@ -191,6 +213,25 @@ func _ready() -> void:
 		_tab_buttons.append(b)
 	tabs.visible = not page_mode
 
+	_graphics_nav = HBoxContainer.new()
+	_graphics_nav.name = "GraphicsNav"
+	_graphics_nav.add_theme_constant_override("separation", 0)
+	_graphics_nav.visible = false
+	box.add_child(_graphics_nav)
+	for page: String in GRAPHICS_PAGES:
+		var button := Button.new()
+		button.name = "graphics-page-" + page
+		button.text = GRAPHICS_PAGES[page]
+		button.theme_type_variation = "FTab"
+		button.add_theme_color_override("font_pressed_color", Kit.ORANGE)
+		button.add_theme_color_override("font_hover_pressed_color", Kit.ORANGE)
+		button.add_theme_font_override("font", Kit.font("bold"))
+		button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		button.custom_minimum_size.y = Kit.px(34)
+		button.toggle_mode = true
+		button.pressed.connect(_select_graphics_page.bind(page))
+		_graphics_nav.add_child(button)
+
 	_pane_frame = Kit.panel("FShallowFrame")
 	_pane_frame.custom_minimum_size = Kit.pxv(DEFAULT_PANE_SIZE.x, DEFAULT_PANE_SIZE.y)
 	box.add_child(_pane_frame)
@@ -217,7 +258,8 @@ func _ready() -> void:
 		(row[2] as Button).pressed.connect(func() -> void:
 			Sfx.play_ui("gui-green-confirm")
 			_capturing = ""
-			confirmed.emit())
+			if not _finish_typing():
+				confirmed.emit())
 	var wanted := start_tab.replace("_", " ").to_lower()
 	var start := 0
 	for i in TABS.size():
@@ -248,11 +290,11 @@ func _input(event: InputEvent) -> void:
 	if _capturing == "":
 		return
 	var key := event as InputEventKey
-	if key == null or not key.pressed or key.echo:
-		return
+	if key != null and key.pressed:
+		get_viewport().set_input_as_handled()
+	if not Controls.captures(event):
+		return  # a modifier held waits for the key it goes with, or for being let go
 	get_viewport().set_input_as_handled()
-	if key.physical_keycode in [KEY_SHIFT, KEY_CTRL, KEY_ALT, KEY_META]:
-		return  # a modifier on its own: wait for the key it goes with
 	var target := _capturing
 	_capturing = ""
 	if key.physical_keycode != KEY_ESCAPE:
@@ -281,15 +323,36 @@ func _unhandled_input(event: InputEvent) -> void:
 	var key := event as InputEventKey
 	if key != null and key.pressed and not key.echo and key.physical_keycode == KEY_ESCAPE:
 		get_viewport().set_input_as_handled()
+		if is_instance_valid(_dlss_starts):
+			return  # a few frames, then the choice is saved
 		if is_instance_valid(_dlss_prompt):
 			_dlss_prompt_answer("", false)  # Esc on DLSS's prompt is Cancel
+			return
+		if _other_mods != null and _other_mods.prompt_open():
+			_other_mods.answer(false)
 			return
 		_close()
 
 
 func _close() -> void:
 	_capturing = ""
-	closed.emit()
+	if not _finish_typing():
+		closed.emit()
+
+
+## A text box being typed in applies its text while the page still stands. True when that asked or refused
+## something (other_mod_settings.gd): the page stays for it.
+func _finish_typing() -> bool:
+	if not is_inside_tree() or not is_instance_valid(_pane):
+		return false
+	var typing := get_viewport().gui_get_focus_owner()
+	if _other_mods != null:
+		_other_mods.refused = false
+	if typing is LineEdit and _pane.is_ancestor_of(typing):
+		typing.release_focus()
+		if typing.get_parent() is SpinBox:
+			(typing.get_parent() as SpinBox).apply()  # (by itself only at the end of the frame)
+	return _other_mods != null and (_other_mods.refused or _other_mods.prompt_open())
 
 
 func current_tab() -> String:
@@ -307,6 +370,12 @@ func refresh_current_tab() -> void:
 
 
 func _open_tab(index: int) -> void:
+	if _finish_typing():
+		for i in _tab_buttons.size():
+			_tab_buttons[i].button_pressed = i == _tab
+		return
+	if index != _tab:
+		_capturing = ""  # a binding left waiting on another page would take the next key unseen
 	_tab = index
 	_row_inline_notes = true
 	_graphics_cards.clear()
@@ -326,6 +395,7 @@ func _open_tab(index: int) -> void:
 		_pane.remove_child(c)
 		c.queue_free()
 	if not _indexing:
+		_graphics_nav.visible = index == 0 and not use_old_graphics_layout()
 		_update_pane_size()
 	var old := use_old_settings_layout()
 	match TABS[index]:
@@ -367,10 +437,55 @@ func _open_tab(index: int) -> void:
 			else:
 				_factorio()
 	if not _indexing:
+		_add_page_reset()
 		_ensure_search_empty_label()
 		reset_size()
 		if search_enabled() and _search_query.strip_edges() != "":
 			_apply_search()
+
+
+## Pages without their own "Reset to defaults": Controls has one for its keys, Mod settings are the
+## server's, and Factorio's page holds paths, which a reset would lose.
+const NO_PAGE_RESET := ["Controls", "Mod settings", "Factorio"]
+
+
+## "Reset to defaults" under a page (--settings-reset=off: none, as before; not on the old layouts).
+func _add_page_reset() -> void:
+	var page: String = TABS[_tab]
+	var old_layout := use_old_graphics_layout() if page == "Graphics" else use_old_settings_layout()
+	if NO_PAGE_RESET.has(page) or old_layout or not Switches.on("--settings-reset"):
+		return
+	var b := MenuKit.button("Reset to defaults")
+	b.name = "ResetPage"
+	b.size_flags_horizontal = Control.SIZE_SHRINK_END
+	b.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		reset_page())
+	_pane.add_child(b)
+
+
+## The open page's settings back to their defaults (Factorio's where "Use the settings set in Factorio"
+## gives one): every control named <section>-<key> with a saved value. A control greyed for this run
+## stays, and so does the look (changing it swaps the world's models, done by its own list).
+func reset_page() -> void:
+	var pairs: Array = []
+	for n: Node in _pane.find_children("*", "Control", true, false):
+		var id := str(n.name)
+		var section := id.get_slice("-", 0)
+		var key := id.substr(section.length() + 1)
+		var known: bool = Settings.DEFAULTS.has(section) and (Settings.DEFAULTS[section] as Dictionary).has(key)
+		if not known and not UiSettings.OPTIONS.has(section + "/" + key):  # the map view's and minimap's switches
+			continue
+		if (n is BaseButton and (n as BaseButton).disabled) or (section == "graphics" and key == "look"):
+			continue
+		if Settings.has_value(section, key):
+			pairs.append([section, key])
+	if pairs.is_empty():
+		return
+	Settings.reset_values(pairs)
+	if pairs.any(func(p: Array) -> bool: return p[0] == "graphics"):
+		Settings.apply_window(get_tree().root)
+	_open_tab.call_deferred(_tab)
 
 
 func _on_viewport_resized() -> void:
@@ -443,11 +558,14 @@ func _update_pane_size() -> void:
 	var wide: bool = (not use_old_graphics_layout()) if tab_name == "Graphics" else (tab_name != "" and not use_old_settings_layout())
 	var want := GRAPHICS_PANE_SIZE if wide else DEFAULT_PANE_SIZE
 	var target := Kit.pxv(want.x, want.y)
+	var paged := tab_name == "Graphics" and wide
+	if paged:
+		target.y = Kit.px(468)
 	var vp := get_viewport()
 	if vp != null:
 		var avail := vp.get_visible_rect().size
 		if avail.x >= Kit.px(400) and avail.y >= Kit.px(300):
-			var chrome_h := Kit.px(116 if page_mode else 156)
+			var chrome_h := Kit.px((116 if page_mode else 156) + (42 if paged else 0))
 			var max_w := maxf(Kit.px(640), avail.x - Kit.px(36))
 			var max_h := maxf(Kit.px(360), avail.y - chrome_h - Kit.px(24))
 			target.x = minf(target.x, max_w)
@@ -457,6 +575,7 @@ func _update_pane_size() -> void:
 
 
 func _exit_tree() -> void:
+	_keep_running(false)
 	Settings.unlisten(_on_setting)
 	var vp := get_viewport()
 	if vp != null and vp.size_changed.is_connected(_on_viewport_resized):
@@ -473,21 +592,28 @@ func _exit_tree() -> void:
 ## The preset shows what the settings match as they change (Custom once one is set by hand).
 func _on_setting(section: String, key: String) -> void:
 	if section == "graphics" and key == "pack_tiles":
-		ModelPacks.set_tiles_on(ModelPacks.arg_on("--pack-tiles") and bool(Settings.get_value("graphics", "pack_tiles")))
+		Settings.apply_pack_tiles()
+	if section == "model_packs" or (section == "graphics" and key in ["pack_tiles", "look", "look_packs"]):
+		_show_pack_tiles.call_deferred()  # the look's packs are switched by another listener
 	if section == "graphics" and key == "pack_decoratives":
 		ModelPacks.set_decor_on(ModelPacks.arg_on("--pack-decoratives") and bool(Settings.get_value("graphics", "pack_decoratives")))
-	if section == "graphics" and key == "decor_models":
-		ModelPacks.set_decor_models_on(ModelPacks.arg_on("--decor-models") and bool(Settings.get_value("graphics", "decor_models")))
+	if section == "graphics" and key in ["decor_models", "look", "look_packs", "grass_3d"]:
+		var enabled := bool(Settings.get_value("graphics", "decor_models"))
+		ModelPacks.set_decor_models_on(Switches.on("--decor-models", enabled))
+		if is_instance_valid(_pane):
+			var box := _pane.find_child("graphics-decor_models", true, false) as CheckBox
+			if box != null:
+				box.set_pressed_no_signal(enabled)
 	if section == "interface" and key == "pack_icons":
 		ModelPacks.set_icons_on(ModelPacks.icons_wanted(bool(Settings.get_value("interface", "pack_icons"))))
 		return
 	if section == "interface" and key == "ui_skin":
-		var look_id := str(Settings.get_value("graphics", "look"))
+		var look_id := _graphics_look()
 		Kit.set_skin(UiSkins.resolve(str(Settings.get_value("interface", "ui_skin")), look_id, Looks.ui_skin_for(look_id)))
 		_open_tab.call_deferred(_tab)
 		return
 	if section == "camera":
-		_show_choice(section, key)  # F7 in the game while the window is open (owner's I19)
+		_show_choice(section, key)  # F6 in the game while the window is open (owner's I19)
 		return
 	if section != "graphics" or not is_instance_valid(_preset):
 		return
@@ -505,8 +631,26 @@ func _on_setting(section: String, key: String) -> void:
 
 ## What the Recommended button last chose (its text), kept across the tab being rebuilt.
 var _recommended := ""
+## front_end.gd's: the game runs under the menu that pauses it (true, awaited), or needn't any more (false).
+var run_game := Callable()
+var _kept_running := false
+
+
+func _keep_running(on: bool) -> void:
+	if on == _kept_running or not run_game.is_valid():
+		return
+	_kept_running = on
+	if on:
+		await run_game.call(true)
+	else:
+		run_game.call(false)
 const GEOMETRY_ITEMS := [["Full", "full"], ["Balanced", "balanced"], ["Light", "light"]]
 const GEOMETRY_NOTE := "Lighter far inserter arms, contact rims and belt items for laptops and older GPUs. Full is as before."
+const GRASS_ITEMS := [
+	["Off", "off"], ["30 tiles, still", "short"], ["40 tiles, with wind", "normal"],
+	["50 tiles, with wind", "far"], ["96 tiles, with wind", "extended"], ["160 tiles, with wind", "horizon"],
+]
+const GRASS_NOTE := "The 96 and 160 tile ranges keep detailed 3D grass nearby and use simpler clumps farther away. Requires Decoratives. Loaded terrain and Decorative distance limit how far grass appears."
 
 
 ## Recommended (Graphics): the preset for this PC's hardware, and in a game what it measured over
@@ -525,6 +669,7 @@ func _recommend(button: Button) -> void:
 	if Bridge.world_ready:
 		button.disabled = true
 		button.text = "Measuring..."
+		await _keep_running(true)
 		var frames: Array[float] = []
 		var started := Time.get_ticks_usec()
 		var tick := Bridge.server_tick
@@ -544,6 +689,7 @@ func _recommend(button: Button) -> void:
 				gpu.append(float(rs["gpu_ms"]))
 			last = now
 		RenderingServer.viewport_set_measure_render_time(vp, false)
+		_keep_running(false)
 		ups = (Bridge.server_tick - tick) / ((last - started) / 1e6)
 		frames.sort()
 		gpu.sort()
@@ -571,6 +717,30 @@ func _recommend(button: Button) -> void:
 
 
 const PRESET_ITEMS := [["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Ultra", "ultra"], ["Custom", "custom"]]
+
+
+func _select_graphics_page(page: String) -> void:
+	Sfx.play_ui("gui-tab")
+	if not _search_query.strip_edges().is_empty():
+		(_search_ui["close"] as Callable).call()
+	_show_graphics_page(page)
+	_scroll.scroll_vertical = 0
+
+
+# Keep the controls mounted so live changes, add-on visibility and open drawers
+# survive navigation. A search temporarily shows matches from every page.
+func _show_graphics_page(page: String) -> void:
+	if _tab != 0 or use_old_graphics_layout() or _indexing:
+		return
+	var have_look := _pane.has_node("GraphicsShaderColumns")
+	_graphics_page = "display" if page == "look" and not have_look else page
+	_graphics_nav.visible = true
+	for button: Button in _graphics_nav.get_children():
+		var id := str(button.name).trim_prefix("graphics-page-")
+		button.visible = id != "look" or have_look
+		button.set_pressed_no_signal(id == _graphics_page)
+	for group in _search_cols_boxes:
+		group.visible = group.get_meta(&"graphics_page", "") == _graphics_page
 
 
 func _graphics() -> void:
@@ -636,42 +806,28 @@ func _graphics() -> void:
 		"Tests hardware (and frame times in-game) to pick a preset aiming for steady 60 UPS/FPS.")
 
 	_look_dropdown(top_slots[2], true, reopen,
-		"Sets world lighting and color grading. Add-ons can add looks with custom cards below.")
+		"Factorio keeps the original ground art with depth shading. Zenith adds cinematic lighting and, while Model packs follow look is on, 3D decorative models (not with 3D grass off or short). It doesn't turn ground or paving textures on.")
 
-	# 3 equal columns of category cards.
-	var cols_box := HBoxContainer.new()
-	cols_box.name = "GraphicsColumns"
-	cols_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	cols_box.add_theme_constant_override("separation", Kit.px(10))
-	_pane.add_child(cols_box)
-	_search_cols_boxes.append(cols_box)
-	var cols: Array[VBoxContainer] = []
-	for i in 3:
-		var col := VBoxContainer.new()
-		col.name = "GraphicsCol%d" % i
-		col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		col.size_flags_stretch_ratio = 1.0
-		col.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
-		col.add_theme_constant_override("separation", Kit.px(10))
-		cols_box.add_child(col)
-		cols.append(col)
+	_graphics_display(reopen)
+	_graphics_world()
+	_graphics_effects()
+	_graphics_performance()
+	_add_shader_cards()
+	if not _indexing:
+		_show_graphics_page(_graphics_page)
 
+
+func _graphics_columns(prefix: String, page: String) -> Array[VBoxContainer]:
+	var cols := _card_columns(3, prefix)
+	cols[0].get_parent().set_meta(&"graphics_page", page)
+	return cols
+
+
+func _graphics_display(reopen: Callable) -> void:
+	var cols := _graphics_columns("Graphics", "display")
 	var pct := func(v: float) -> String: return "%d%%" % roundi(v * 100.0)
-	var lod_items := [["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Ultra", "ultra"]]
-	var manual_split := RenderDistance.is_manual_split()
-	var unified_text := func(v: float, lod_q: String) -> String:
-		var r := int(v)
-		var rd := RenderDistance.resolve(r, lod_q, false)
-		if bool(rd["dh_enabled"]):
-			return "%d chunks (%d full + LOD)" % [int(rd["total_radius"]), int(rd["real_radius"])]
-		var n := r * 2 + 1
-		return "%d chunks (%d × %d)" % [r, n, n]
-	var lod_note := "Controls how quickly distant 3D models, shadows, and merged chunks simplify."
-
-	# Column 0: Display + Performance
-	var c_display := _category_card(cols[0], "display", "Display")
+	var c_display := _category_card(cols[0], "display", "Window & monitor")
 	var dp: VBoxContainer = c_display["primary"]
-	var da: VBoxContainer = c_display["advanced"]
 	_card_dropdown(dp, "Full screen", "graphics", "window_mode", [["Windowed", "windowed"], ["Borderless full screen", "borderless"], ["Exclusive full screen", "fullscreen"]],
 		"Switches between windowed, borderless fullscreen, and exclusive fullscreen.", true).item_selected.connect(reopen)
 	var resolution := _card_dropdown(dp, "Resolution", "graphics", "resolution", _resolution_items(), _resolution_note(), true)
@@ -680,80 +836,76 @@ func _graphics() -> void:
 		if str(resolution.get_item_metadata(i)) == "":
 			Settings.restore_default_window_size()
 	resolution.item_selected.connect(on_resolution)
-	_card_check(dp, "Wait for VSync", "graphics", "vsync",
-		"Syncs frames with your monitor refresh rate to prevent tearing.", true)
-	_card_dropdown(dp, "FPS limit", "graphics", "fps_cap", [["Unlimited", 0], ["30", 30], ["60", 60], ["120", 120], ["144", 144], ["240", 240]],
-		"Caps the client frame rate.", true)
-	_card_slider(dp, "Game render scaling", "graphics", "render_scale", 0.33, 2.0, 0.01, pct, true, false,
-		"Scales the 3D world resolution while keeping menus and UI sharp.", Callable(), 100.0)
-	_ask_before_dlss(_card_dropdown(dp, "Upscaling", "graphics", "upscaler", UPSCALER_ITEMS, UPSCALER_NOTE, true))
-	_upscaling_quality(dp, true)
-	_dlss_consent_row(dp)
 	var screens: Array = [["Primary screen (%d)" % (DisplayServer.get_primary_screen() + 1), -1]]
 	for i in DisplayServer.get_screen_count():
 		var s := DisplayServer.screen_get_size(i)
 		screens.append(["Screen %d (%d × %d)" % [i + 1, s.x, s.y], i])
-	_card_dropdown(da, "Preferred screen", "graphics", "screen", screens,
+	_card_dropdown(dp, "Preferred screen", "graphics", "screen", screens,
 		"Chooses which monitor the game window opens and fullscreens on.", true).item_selected.connect(reopen)
-	_card_slider(da, "Upscaler sharpness", "graphics", "upscaler_sharpness", 0.0, 1.0, 0.05, pct, true, false,
-		UPSCALER_SHARPNESS_NOTE, Callable(), 100.0)
-	_grey_upscaler_rows()
-	_card_check(da, "Minimize on focus loss", "graphics", "minimize_on_focus_loss",
+	_card_check(dp, "Minimize on focus loss", "graphics", "minimize_on_focus_loss",
 		"Minimizes fullscreen windows when switching to another app.")
 	_finish_category_card(c_display)
 
-	var c_perf := _category_card(cols[0], "performance", "Performance")
-	var pp: VBoxContainer = c_perf["primary"]
-	var pa: VBoxContainer = c_perf["advanced"]
-	var lod_dd := _card_dropdown(pp, "Level of detail", "graphics", "lod_quality", lod_items, lod_note)
-	_card_dropdown(pp, "Geometry detail", "graphics", "geometry_detail", GEOMETRY_ITEMS, GEOMETRY_NOTE)
-	var on_lod_selected := func(idx: int) -> void:
-		# The unified Render distance's value reads "N chunks (R full + LOD)": it follows the Level of detail.
-		if manual_split or not is_instance_valid(_pane):
-			return
-		var rs := _pane.find_child("graphics-view_radius", true, false) as HSlider
-		var rl := _pane.find_child("graphics-view_radius-value", true, false) as Button
-		if rs != null and rl != null:
-			rl.text = unified_text.call(rs.value, str(lod_dd.get_item_metadata(idx)))
-	lod_dd.item_selected.connect(on_lod_selected)
-	_card_check(pp, "Hold the game at 60 UPS", "graphics", "hold_ups",
-		"Temporarily trims bridge updates and distances whenever UPS drops below 60.")
-	var item_format := func(v: float) -> String:
-		if int(v) <= 0:
-			return "Icons only"
-		return "All" if int(v) >= Settings.ITEM_MODELS_ALL else "%d" % int(v)
-	_card_slider(pp, "Items in 3D", "graphics", "item_models_max", 0, Settings.ITEM_MODELS_ALL, 500, item_format, false, false,
-		"Max belt items drawn as 3D models (nearest first); the rest show 2D icons.", Callable(), 1.0, true)
-	_card_check(pp, "Robot carried items in 3D", "graphics", "robot_items_3d",
-		"Draws carried items held by flying logistic and construction robots using 3D item LODs.")
-	_card_dropdown(pp, "Moving belt items", "graphics", "belt_updates",
-		[["Automatic", -1], ["1,000 items", 1000], ["2,000 items", 2000], ["4,000 items", 4000], ["6,000 items", 6000], ["12,000 items", 12000],
-		["24,000 items", 24000], ["Unlimited", 0]],
-		"Max moving belt items updated per tick; farther items stay static. Automatic scales with frame time.")
-	var lod_dist_fmt := func(v: float) -> String:
-		if int(v) <= 0:
-			return "Auto"
-		return "%d tiles" % int(v)
-	_card_slider(pa, "LOD falloff distance", "graphics", "lod_distance", 0, 160, 4, lod_dist_fmt, false, false,
-		"Custom distance where LODs start falling off; models, belts, items, merged chunks, and lights auto-adjust from it. 0 follows Level of detail.")
-	_card_check(pa, "Give the server the CPU first", "graphics", "server_first",
-		"Lowers client priority when hosting locally so Factorio ticks stay responsive.")
-	_card_check(pa, "Merge far buildings", "graphics", "merge_far",
-		"Combines distant chunks' static buildings into simplified meshes to cut draw calls.")
-	_card_check(pa, "Merged materials (may help when CPU-bound)", "graphics", "merged_materials",
-		"Combines model surfaces to reduce CPU draw calls at slight GPU cost. Needs restart.")
-	_card_check(pa, "Animate modded buildings", "graphics", "animate_mod_buildings",
-		"Animates Factorio sprite stand-ins for modded buildings without 3D models.")
-	_card_check(pa, "Chunk disk cache", "graphics", "chunk_disk_cache",
-		"Caches visited 16×16 chunk regions on disk so revisiting areas loads faster.")
-	_card_check(pa, "Render on a separate thread", "graphics", "render_thread",
-		"Godot's renderer on its own thread: smoother on busy bases. Off: the main thread draws, as before. Needs restart.")
-	if OS.get_name() == "Windows":
-		_card_dropdown(pa, "Renderer", "graphics", "renderer", RENDERER_ITEMS, _renderer_note())
-	_finish_category_card(c_perf)
+	var frames := _category_card(cols[0], "frames", "Frame rate")
+	var frames_rows: VBoxContainer = frames["primary"]
+	_card_check(frames_rows, "Wait for VSync", "graphics", "vsync",
+		"Syncs frames with your monitor refresh rate to prevent tearing.", true)
+	_card_dropdown(frames_rows, "FPS limit", "graphics", "fps_cap", [["Unlimited", 0], ["30", 30], ["60", 60], ["120", 120], ["144", 144], ["240", 240]],
+		"Caps the client frame rate.", true)
+	_finish_category_card(frames)
 
-	# Column 1: View & Distances + World & Atmosphere
-	var c_dist := _category_card(cols[1], "distances", "View & Distances")
+	var scaling := _category_card(cols[1], "scaling", "Image quality")
+	var scaling_rows: VBoxContainer = scaling["primary"]
+	_ask_before_dlss(_card_dropdown(scaling_rows, "Upscaling", "graphics", "upscaler", UPSCALER_ITEMS, UPSCALER_NOTE, true))
+	if Upscalers.wants_nvidia_files():
+		_card_note(scaling_rows, Upscalers.LAUNCHER_GETS_DLSS + ".").name = "LauncherGetsDlss"
+	_upscaling_quality(scaling_rows, true)
+	_card_slider(scaling_rows, "Game render scaling", "graphics", "render_scale", 0.33, 2.0, 0.01, pct, true, false,
+		"Scales the 3D world resolution while keeping menus and UI sharp.", Callable(), 100.0)
+	_card_slider(scaling_rows, "Upscaler sharpness", "graphics", "upscaler_sharpness", 0.0, 1.0, 0.05, pct, true, false,
+		UPSCALER_SHARPNESS_NOTE, Callable(), 100.0)
+	if not _indexing and Settings._addons_started and Settings.switch_msaa_for_look():
+		Settings.apply_antialiasing(get_tree().root)
+	var under_look := Settings.antialiasing_look_note()
+	var aa_note := "Smooths jagged edges. SMAA stays sharp; TAA softens motion; MSAA costs the most GPU."
+	if under_look != "":
+		aa_note = "MSAA is off under this look because its shader passes read depth. SMAA is used instead."
+	var aa := _card_dropdown(scaling_rows, "Anti-aliasing", "graphics", "antialiasing", [["Off", "off"], ["FXAA", "fxaa"], ["SMAA", "smaa"], ["TAA", "taa"], ["MSAA 2×", "msaa2"], ["MSAA 4×", "msaa4"], ["MSAA 8×", "msaa8"]],
+		aa_note, true)
+	_grey_msaa(aa)
+	_grey_aa_for_fsr2(aa)
+	_dlss_consent_row(scaling_rows)
+	_grey_upscaler_rows()
+	_finish_category_card(scaling)
+
+	var c_access := _category_card(cols[2], "accessibility", "Color & accessibility")
+	var ap: VBoxContainer = c_access["primary"]
+	_card_slider(ap, "Brightness", "graphics", "brightness", 0.5, 1.5, 0.05, pct, false, true,
+		"Adjusts overall image brightness.", Callable(), 100.0)
+	_card_slider(ap, "Contrast", "graphics", "contrast", 0.5, 1.5, 0.05, pct, false, true,
+		"Adjusts light-to-dark image contrast.", Callable(), 100.0)
+	_card_slider(ap, "Saturation", "graphics", "saturation", 0.0, 2.0, 0.05, pct, false, true,
+		"Adjusts color intensity (0% is grayscale).", Callable(), 100.0)
+	_card_dropdown(ap, "Color filter", "graphics", "color_filter", ColorFilter.FILTERS.map(func(f: Array) -> Array: return [f[1], f[0]]),
+		"Applies a colorblindness accessibility filter over the screen.")
+	_finish_category_card(c_access)
+
+
+func _graphics_distance_text(v: float, lod_q: String) -> String:
+	var r := int(v)
+	var rd := RenderDistance.resolve(r, lod_q, false)
+	if bool(rd["dh_enabled"]):
+		return "%d chunks (%d full + LOD)" % [int(rd["total_radius"]), int(rd["real_radius"])]
+	var n := r * 2 + 1
+	return "%d chunks (%d × %d)" % [r, n, n]
+
+
+func _graphics_world() -> void:
+	var cols := _graphics_columns("GraphicsWorld", "world")
+	var pct := func(v: float) -> String: return "%d%%" % roundi(v * 100.0)
+	var manual_split := RenderDistance.is_manual_split()
+
+	var c_dist := _category_card(cols[0], "distances", "View distance")
 	var vp_box: VBoxContainer = c_dist["primary"]
 	var va_box: VBoxContainer = c_dist["advanced"]
 	var view_format := func(v: float) -> String:
@@ -764,9 +916,8 @@ func _graphics() -> void:
 			return "Off"
 		return "%d chunks (%d tiles)" % [int(v), int(v) * 32]
 	var view_tiles := float(maxi(32, int(Settings.get_value("graphics", "view_radius")) * 32))
-	var dist_refs := {"entity": {}, "belt": {}}
-	var on_view_committed := func(v: float) -> void:
-		_sync_distance_caps(v, dist_refs["entity"] as Dictionary, dist_refs["belt"] as Dictionary)
+	_distance_rows = {}
+	var on_view_committed := func(v: float) -> void: _sync_distance_caps(v, _distance_rows)
 	if manual_split:
 		_card_slider(vp_box, "View distance (full)", "graphics", "view_radius", 2, Settings.VIEW_RADIUS_SLIDER_MAX, 1, view_format, false, false,
 			"Full 3D chunk radius around the camera. Click value to type up to %d (red past %d)." % [Settings.VIEW_RADIUS_MAX, Settings.VIEW_RADIUS_SLIDER_MAX],
@@ -776,16 +927,17 @@ func _graphics() -> void:
 			distant_horizon_tint, 1.0, false, Settings.RENDER_DISTANCE_MAX)
 	else:
 		var unified_fmt := func(v: float) -> String:
-			return unified_text.call(v, str(Settings.get_value("graphics", "lod_quality")))
+			return _graphics_distance_text(v, str(Settings.get_value("graphics", "lod_quality")))
 		_card_slider(vp_box, "Render distance", "graphics", "view_radius", 2, Settings.RENDER_DISTANCE_MAX, 1, unified_fmt, false, false,
 			"One distance across full 3D chunks and the distant horizon; Level of detail balances how many stay full 3D. Click value to type.",
 			distant_horizon_tint, 1.0, false, Settings.RENDER_DISTANCE_MAX, on_view_committed)
-	dist_refs["entity"] = _card_slider(vp_box, "Entity distance", "graphics", "entity_radius", 32, view_tiles, 16, func(v: float) -> String: return "%d tiles" % int(v),
+	_card_slider(vp_box, "Explored around you", "graphics", "reveal_radius", 2, 5, 1, _reveal_text, false, false, REVEAL_NOTE)
+	_distance_rows["entity_radius"] = _card_slider(vp_box, "Entity distance", "graphics", "entity_radius", 32, view_tiles, 16, func(v: float) -> String: return "%d tiles" % int(v),
 		false, false, "Radius around the character for active entities and animations, up to View distance (server may cap).")
 	var belt_auto: CheckBox
 	if BeltLaneLayer.is_view_radius():
 		belt_auto = _card_check(vp_box, "Automatic belt distance", "graphics", "belt_camera", "Follow the camera. Editing Belt item distance turns this off.")
-	dist_refs["belt"] = _card_slider(vp_box, "Belt item distance", "graphics", "belt_distance", 0, view_tiles, 32,
+	_distance_rows["belt_distance"] = _card_slider(vp_box, "Belt item distance", "graphics", "belt_distance", 0, view_tiles, 32,
 		func(v: float) -> String: return "Off" if int(v) == 0 else "%d tiles" % int(v), false, false,
 		"Drag or type a distance in tiles to set a fixed belt range. Distant items remain static.", Callable(), 1.0, false, -1.0,
 		func(_v):
@@ -810,94 +962,161 @@ func _graphics() -> void:
 	manual_cb.toggled.connect(on_manual_split)
 	_finish_category_card(c_dist)
 
-	var c_world := _category_card(cols[1], "world", "World & Atmosphere")
+	var c_world := _category_card(cols[1], "world", "Terrain & vegetation")
 	var wp: VBoxContainer = c_world["primary"]
-	var wa: VBoxContainer = c_world["advanced"]
-	_card_check(wp, "Clouds", "graphics", "clouds", "Draws overhead clouds, ground shadows, and atmospheric haze.")
-	_grey_for_look("graphics-clouds", "clouds", "use its Clouds slider below")
 	_card_check(wp, "Decoratives", "graphics", "decoratives", "Draws Factorio grass, flowers, and small rocks on the ground.")
-	_card_dropdown(wp, "3D grass", "graphics", "grass_3d", [["Off", "off"], ["30 tiles, still", "short"], ["40 tiles, with wind", "normal"],
-		["50 tiles, with wind", "far"]], "Raises nearby grass and plants into 3D meshes with optional wind sway. Needs Decoratives.")
-	_card_check(wp, "Cliffs as one wall", "graphics", "cliff_wall",
-		"Draws Nauvis's cliffs as one generated wall along each chain instead of the model pack's pieces (a pack with its own cliffs keeps them).")
-	_card_check(wp, "Show all smoke and particles", "graphics", "effects", "Shows smoke, dust, sparks, and explosion particle effects.")
-	_card_check(wp, "Machine smoke & drill dust", "graphics", "smoke_plumes", "New GPU smoke: rising machine smoke and steam, mining drill dust, muzzle smoke, and vehicle and train exhaust.|Off: Zenith's smoke as before.")
-	_card_slider(wp, "Smoke & dust amount", "graphics", "smoke_amount", 0.0, 2.0, 0.05, pct, false, false,
-		"Controls how dense and frequent base-game machine smoke and drill dust are.", Callable(), 100.0)
-	_card_slider(wp, "Smoke rise speed", "graphics", "smoke_rise_speed", 0.3, 2.0, 0.05, pct, false, false,
-		"Controls how fast base-game machine smoke drifts upward.", Callable(), 100.0)
-	_card_slider(wp, "Smoke draw distance", "graphics", "smoke_distance", 60, 320, 10, func(v: float) -> String: return "%d tiles" % int(v),
-		false, false, "How far out base-game machine smoke and drill dust are emitted and drawn.")
-	_card_check(wp, "Vehicle & train exhaust", "graphics", "vehicle_exhaust", "With Machine smoke on: exhaust smoke from cars, tanks, and locomotives, by the fuel they burn.")
-	_card_check(wp, "Bullet tracers", "graphics", "bullet_tracers",
-		"Draws a short streak from the muzzle to the hit for each bullet and shotgun shot, in the ammo's colour (Factorio draws none).")
-	_card_slider(wp, "Combat light strength", "graphics", "combat_light_strength", 0.0, 2.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
-		"How brightly muzzle flashes, explosions, flamethrowers and their fires light the area round them. 0% turns these lights off.", Callable(), 100.0)
-	_card_slider(wp, "Smog", "graphics", "smog", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
-		"Volumetric haze over polluted chunks. 0% disables the pass.", Callable(), 100.0)
-	_card_check(wp, "Floating smog particles", "graphics", "smog_particles", "Draws subtle drifting smog motes in polluted air when Smog is enabled.")
-	_card_slider(wp, "God rays", "graphics", "god_rays", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
-		"Volumetric sunlight shafts through clouds, trees, and smog. 0% disables the pass.", Callable(), 100.0)
-	_card_slider(wa, "Decorative density", "graphics", "decorative_density", 0.1, 1.0, 0.05, pct, false, false,
+	_card_dropdown(wp, "3D grass", "graphics", "grass_3d", GRASS_ITEMS, GRASS_NOTE)
+	_card_check(wp, "3D decorative models", "graphics", "decor_models",
+		"Uses 3D rocks, ferns, stumps and plants from enabled packs. On by default with Zenith. Your choice applies to all looks.")
+	_card_slider(wp, "Decorative density", "graphics", "decorative_density", 0.1, 1.0, 0.05, pct, false, false,
 		"Controls how densely ground decoratives are scattered.", Callable(), 100.0)
-	_card_slider(wa, "Decorative distance", "graphics", "decorative_distance", 64, 320, 16, func(v: float) -> String: return "%d tiles" % int(v),
-		false, false, "How far out ground decoratives are drawn before thinning and fading.")
-	_card_check(wa, "Step onto belts", "graphics", "belt_step",
-		"Visually raises your character onto belts when walking across them.")
-	_hide_base_smoke_for_fx_addon()
+	_distance_rows["decorative_distance"] = _card_slider(wp, "Decorative distance", "graphics", "decorative_distance", 64, Settings.distance_cap("decorative_distance", view_tiles / 32.0), 16, func(v: float) -> String: return "%d tiles" % int(v),
+		false, false, "How far out ground decoratives are drawn before thinning and fading, up to View distance.")
+	_card_check(wp, "Cliffs as one wall", "graphics", "cliff_wall",
+		"Draws Nauvis's cliffs as one generated wall along each chain instead of the cliff models (a model pack with its own cliffs keeps them). Off by default.")
 	_finish_category_card(c_world)
 
-	# Column 2: Lighting & Quality + Picture & Accessibility
-	var c_light := _category_card(cols[2], "lighting", "Lighting & Quality")
+	var packs := _category_card(cols[2], "packs", "Model pack visuals")
+	var packs_rows: VBoxContainer = packs["primary"]
+	_pack_tiles_note(_card_check(packs_rows, "Ground textures from model packs", "graphics", "pack_tiles",
+		"Uses Zenith's own ground, stone paths and concrete, or another pack's, in place of Factorio's. Until you choose, it is on only with a look that brings its own ground, like Cozy. Your choice applies to all looks."))
+	_card_check(packs_rows, "Decoratives from model packs", "graphics", "pack_decoratives",
+		"Uses decorative and 3D grass pictures from enabled model packs in place of Factorio's.")
+	_card_dropdown(packs_rows, "Packs' own shading", "graphics", "pack_shading", [["As each pack says", "pack"], ["Factorio's everywhere", "factorio"]],
+		"Uses each PBR model pack's lighting rules, or forces Factorio's lighting on all packs.")
+	_card_check(packs_rows, "Model packs follow look", "graphics", "look_packs",
+		"Switches linked model packs (like Cozy) with the look. Turn off to choose packs independently.")
+	_finish_category_card(packs)
+
+
+func _graphics_effects() -> void:
+	var cols := _graphics_columns("GraphicsEffects", "effects")
+	var pct := func(v: float) -> String: return "%d%%" % roundi(v * 100.0)
+
+	var c_light := _category_card(cols[0], "lighting", "Lighting & shadows")
 	var lp: VBoxContainer = c_light["primary"]
-	var la: VBoxContainer = c_light["advanced"]
-	if not _indexing and Settings._addons_started and Settings.switch_msaa_for_look():
-		Settings.apply_antialiasing(get_tree().root)
-	var under_look := Settings.antialiasing_look_note()
-	var aa_note := "Smooths jagged edges. SMAA stays sharp; TAA softens motion; MSAA costs the most GPU."
-	if under_look != "":
-		aa_note = "MSAA is off under this look because its shader passes read depth. SMAA is used instead."
-	var aa := _card_dropdown(lp, "Anti-aliasing", "graphics", "antialiasing", [["Off", "off"], ["FXAA", "fxaa"], ["SMAA", "smaa"], ["TAA", "taa"], ["MSAA 2×", "msaa2"], ["MSAA 4×", "msaa4"], ["MSAA 8×", "msaa8"]],
-		aa_note, true)
-	_grey_msaa(aa)
-	_grey_aa_for_fsr2(aa)
 	_card_dropdown(lp, "Shadows", "graphics", "shadows", [["Off", "off"], ["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Ultra", "ultra"]],
 		"Sets shadow sharpness, cascade count, and default shadow range.")
-	_card_check(lp, "Ambient occlusion", "graphics", "ssao",
-		"Adds soft contact shadows in tight corners when zoomed in. Off also skips Godot's depth pre-pass, a few ms of GPU a frame; a change takes full effect after a restart.")
-	_grey_for_look("graphics-ssao", "ssao", "use its Ambient occlusion toggle below")
-	_card_check(lp, "Contact shading", "graphics", "contact_shading",
-		"Draws a dark grounding rim around building bases, matching Factorio sprites.")
-	_card_check(lp, "Far lamp lighting", "graphics", "far_lights",
-		"Ties detailed 3D lamp and furnace/lab lights to Level of detail and draws a cheap 2D lightmap for distant lamps out to View distance. Off: fewer detailed lights with no far light pools.")
-	_card_dropdown(la, "Shadow distance", "graphics", "shadow_distance",
+	_card_dropdown(lp, "Shadow distance", "graphics", "shadow_distance",
 		[["Automatic", 0], ["60 tiles", 60], ["100 tiles", 100], ["150 tiles", 150], ["200 tiles", 200], ["300 tiles", 300], ["400 tiles", 400]],
 		"Max distance shadows reach from the camera. Automatic follows Shadows quality.")
-	_card_dropdown(la, "Packs' own shading", "graphics", "pack_shading", [["As each pack says", "pack"], ["Factorio's everywhere", "factorio"]],
-		"Uses each PBR model pack's lighting rules, or forces Factorio's lighting on all packs.")
-	_card_check(la, "Ground textures from model packs", "graphics", "pack_tiles",
-		"Uses ground tile pictures from enabled model packs in place of Factorio's.")
-	_card_check(la, "Decoratives from model packs", "graphics", "pack_decoratives",
-		"Uses decorative and 3D grass pictures from enabled model packs in place of Factorio's.")
-	_card_check(la, "3D decorative models", "graphics", "decor_models",
-		"Uses 3D models from model packs (including Placeholders) for grass, bushes, and tall plants instead of 2D sprites.")
-	_card_check(la, "Model packs follow look", "graphics", "look_packs",
-		"Automatically switches look-linked model packs (like Cozy) when you change Look.")
+	_card_check(lp, "Ambient occlusion", "graphics", "ssao",
+		"Adds soft contact shadows in tight corners when zoomed in. Off also skips Godot's depth pre-pass, a few ms of GPU a frame; a change takes full effect after a restart.")
+	_grey_for_look("graphics-ssao", "ssao", "use its Ambient occlusion toggle in Look settings")
+	_card_check(lp, "Contact shading", "graphics", "contact_shading",
+		"Adds contact shadows around buildings and soft shading beneath nearby belt items.")
+	_card_check(lp, "Far lamp lighting", "graphics", "far_lights",
+		"Ties detailed 3D lamp and furnace/lab lights to Level of detail and draws a cheap 2D lightmap for distant lamps out to View distance. Off: fewer detailed lights with no far light pools.")
 	_finish_category_card(c_light)
 
-	var c_access := _category_card(cols[2], "accessibility", "Picture & Accessibility")
-	var ap: VBoxContainer = c_access["primary"]
-	_card_slider(ap, "Brightness", "graphics", "brightness", 0.5, 1.5, 0.05, pct, false, true,
-		"Adjusts overall image brightness.", Callable(), 100.0)
-	_card_slider(ap, "Contrast", "graphics", "contrast", 0.5, 1.5, 0.05, pct, false, true,
-		"Adjusts light-to-dark image contrast.", Callable(), 100.0)
-	_card_slider(ap, "Saturation", "graphics", "saturation", 0.0, 2.0, 0.05, pct, false, true,
-		"Adjusts color intensity (0% is grayscale).", Callable(), 100.0)
-	_card_dropdown(ap, "Color filter", "graphics", "color_filter", ColorFilter.FILTERS.map(func(f: Array) -> Array: return [f[1], f[0]]),
-		"Applies a colorblindness accessibility filter over the screen.")
-	_finish_category_card(c_access)
+	var atmosphere := _category_card(cols[0], "atmosphere", "Atmosphere")
+	var atmosphere_rows: VBoxContainer = atmosphere["primary"]
+	_card_check(atmosphere_rows, "Clouds", "graphics", "clouds", "Draws overhead clouds, ground shadows, and atmospheric haze.")
+	_grey_for_look("graphics-clouds", "clouds", "use its Clouds slider in Look settings")
+	_card_slider(atmosphere_rows, "God rays", "graphics", "god_rays", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
+		"Volumetric sunlight shafts through clouds, trees, and smog. 0% disables the pass.", Callable(), 100.0)
+	_card_check(atmosphere_rows, "Passing asteroids", "graphics", "passing_asteroids",
+		"Zenith's own|Draws more asteroids passing a travelling space platform: further out to its sides, and see-through ones above and below it. Only pictures: they can't hit or be hit.")
+	_finish_category_card(atmosphere)
 
-	_add_shader_cards()
+	var smoke := _category_card(cols[1], "smoke", "Smoke & exhaust")
+	var smoke_rows: VBoxContainer = smoke["primary"]
+	_card_check(smoke_rows, "Show all smoke and particles", "graphics", "effects", "Shows smoke, dust, sparks, and explosion particle effects.")
+	_card_check(smoke_rows, "Machine smoke & drill dust", "graphics", "smoke_plumes", "New GPU smoke: rising machine smoke and steam, mining drill dust, muzzle smoke, and vehicle and train exhaust.|Off: Zenith's smoke as before.")
+	_card_slider(smoke_rows, "Smoke & dust amount", "graphics", "smoke_amount", 0.0, 2.0, 0.05, pct, false, false,
+		"Controls how dense and frequent base-game machine smoke and drill dust are.", Callable(), 100.0)
+	_card_slider(smoke_rows, "Smoke rise speed", "graphics", "smoke_rise_speed", 0.3, 2.0, 0.05, pct, false, false,
+		"Controls how fast base-game machine smoke drifts upward.", Callable(), 100.0)
+	_distance_rows["smoke_distance"] = _card_slider(smoke_rows, "Smoke draw distance", "graphics", "smoke_distance", 60, Settings.distance_cap("smoke_distance", float(Settings.get_value("graphics", "view_radius"))), 10, func(v: float) -> String: return "%d tiles" % int(v),
+		false, false, "How far out base-game machine smoke and drill dust are emitted and drawn, up to View distance.")
+	_card_check(smoke_rows, "Vehicle & train exhaust", "graphics", "vehicle_exhaust", "With Machine smoke on: exhaust smoke from cars, tanks, and locomotives, by the fuel they burn.")
+	_card_check(smoke_rows, "Footprints & step effects", "graphics", "step_marks", "Your character leaves footprints and kicks up dust on any ground, with grit and grass by its kind. With a weather add-on, steps splash in rain and puddles.|Off: one small puff of dust a step, as before.")
+	_finish_category_card(smoke)
+
+	var pollution := _category_card(cols[2], "pollution", "Pollution")
+	var pollution_rows: VBoxContainer = pollution["primary"]
+	_card_slider(pollution_rows, "Smog", "graphics", "smog", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
+		"Volumetric haze over polluted chunks. 0% disables the pass.", Callable(), 100.0)
+	_card_check(pollution_rows, "Floating smog particles", "graphics", "smog_particles", "Draws subtle drifting smog motes in polluted air when Smog is enabled.")
+	_finish_category_card(pollution)
+
+	var combat := _category_card(cols[2], "combat", "Combat effects")
+	var combat_rows: VBoxContainer = combat["primary"]
+	_card_check(combat_rows, "Show fullscreen flash", "graphics", "fullscreen_flash",
+		"From nuke detonation, lightning strikes, or player damage.")
+	_card_check(combat_rows, "Bullet tracers", "graphics", "bullet_tracers",
+		"Draws a short streak from the muzzle to the hit for each bullet and shotgun shot, in the ammo's colour (Factorio draws none).")
+	_card_slider(combat_rows, "Combat light strength", "graphics", "combat_light_strength", 0.0, 2.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
+		"How brightly muzzle flashes, explosions, flamethrowers and their fires light the area round them. 0% turns these lights off.", Callable(), 100.0)
+	_finish_category_card(combat)
+	_hide_base_smoke_for_fx_addon()
+
+
+func _graphics_performance() -> void:
+	var cols := _graphics_columns("GraphicsPerformance", "performance")
+	var lod_items := [["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Ultra", "ultra"]]
+	var manual_split := RenderDistance.is_manual_split()
+	var lod_note := "Controls how quickly distant 3D models, shadows, and merged chunks simplify."
+
+	var detail := _category_card(cols[0], "detail", "Model detail")
+	var detail_rows: VBoxContainer = detail["primary"]
+	var lod_dd := _card_dropdown(detail_rows, "Level of detail", "graphics", "lod_quality", lod_items, lod_note)
+	_card_dropdown(detail_rows, "Geometry detail", "graphics", "geometry_detail", GEOMETRY_ITEMS, GEOMETRY_NOTE)
+	var on_lod_selected := func(idx: int) -> void:
+		# The unified Render distance's value reads "N chunks (R full + LOD)": it follows the Level of detail.
+		if manual_split or not is_instance_valid(_pane):
+			return
+		var rs := _pane.find_child("graphics-view_radius", true, false) as HSlider
+		var rl := _pane.find_child("graphics-view_radius-value", true, false) as Button
+		if rs != null and rl != null:
+			rl.text = _graphics_distance_text(rs.value, str(lod_dd.get_item_metadata(idx)))
+	lod_dd.item_selected.connect(on_lod_selected)
+	var lod_dist_fmt := func(v: float) -> String:
+		if int(v) <= 0:
+			return "Auto"
+		return "%d tiles" % int(v)
+	_card_slider(detail_rows, "LOD falloff distance", "graphics", "lod_distance", 0, 160, 4, lod_dist_fmt, false, false,
+		"Custom distance where LODs start falling off; models, belts, items, merged chunks, and lights auto-adjust from it. 0 follows Level of detail.")
+	_card_check(detail_rows, "Merge far buildings", "graphics", "merge_far",
+		"Combines distant chunks' static buildings into simplified meshes to cut draw calls.")
+	_card_check(detail_rows, "Merge materials", "graphics", "merged_materials",
+		"Combines model surfaces to reduce CPU draw calls at slight GPU cost. Needs restart.")
+	_card_check(detail_rows, "Animate modded buildings", "graphics", "animate_mod_buildings",
+		"Animates Factorio sprite stand-ins for modded buildings without 3D models.")
+	_finish_category_card(detail)
+
+	var items := _category_card(cols[1], "items", "Belts & items")
+	var items_rows: VBoxContainer = items["primary"]
+	var item_format := func(v: float) -> String:
+		if int(v) <= 0:
+			return "Icons only"
+		return "All" if int(v) >= Settings.ITEM_MODELS_ALL else "%d" % int(v)
+	_card_slider(items_rows, "Items in 3D", "graphics", "item_models_max", 0, Settings.ITEM_MODELS_ALL, 500, item_format, false, false,
+		"Icons only shows every item as a flat icon. A number limits how many belt items are 3D only with the older belt engine (v1); the default one draws them as with All.", Callable(), 1.0, true)
+	_card_check(items_rows, "Robot carried items in 3D", "graphics", "robot_items_3d",
+		"Draws carried items held by flying logistic and construction robots using 3D item LODs.")
+	_card_dropdown(items_rows, "Moving belt items", "graphics", "belt_updates",
+		[["Automatic", -1], ["1,000 items", 1000], ["2,000 items", 2000], ["4,000 items", 4000], ["6,000 items", 6000], ["12,000 items", 12000],
+		["24,000 items", 24000], ["Unlimited", 0]],
+		"Has no effect by default: every item within Belt item distance moves. The limit only counts with the older way of sending belts (/f3d-bs full_area off).")
+	_card_check(items_rows, "Step onto belts", "graphics", "belt_step",
+		"Visually raises your character onto belts when walking across them.")
+	_finish_category_card(items)
+
+	var c_perf := _category_card(cols[2], "performance", "System & cache")
+	var pp: VBoxContainer = c_perf["primary"]
+	var pa: VBoxContainer = c_perf["advanced"]
+	_card_check(pp, "Hold the game at 60 UPS", "graphics", "hold_ups",
+		"Temporarily trims bridge updates and distances whenever UPS drops below 60.")
+	_card_check(pp, "Give the server the CPU first", "graphics", "server_first",
+		"Lowers client priority when hosting locally so Factorio ticks stay responsive.")
+	_card_check(pp, "Chunk disk cache", "graphics", "chunk_disk_cache",
+		"Caches visited 16×16 chunk regions on disk so revisiting areas loads faster.")
+	_card_check(pa, "Render on a separate thread", "graphics", "render_thread",
+		"Godot's renderer on its own thread: smoother on busy bases. Off: the main thread draws, as before. Needs restart.")
+	if OS.get_name() == "Windows":
+		_card_dropdown(pa, "Renderer", "graphics", "renderer", RENDERER_ITEMS, _renderer_note())
+	_finish_category_card(c_perf)
 
 
 func _graphics_legacy() -> void:
@@ -948,6 +1167,10 @@ func _graphics_legacy() -> void:
 	_slider(grid, "Game render scaling", "graphics", "render_scale", 0.33, 2.0, 0.01, func(v: float) -> String: return "%d%%" % roundi(v * 100.0), true, false,
 		"Scales the 3D world resolution while keeping menus and UI sharp.", Callable(), 100.0)
 	_ask_before_dlss(_dropdown(grid, "Upscaling", "graphics", "upscaler", UPSCALER_ITEMS, UPSCALER_NOTE, true))
+	if Upscalers.wants_nvidia_files():
+		var gets := Kit.label(Upscalers.LAUNCHER_GETS_DLSS + ".")
+		gets.name = "LauncherGetsDlss"
+		_row(grid, "", gets)
 	_upscaling_quality(grid, false)
 	_dlss_consent_row(grid)
 	_slider(grid, "Upscaler sharpness", "graphics", "upscaler_sharpness", 0.0, 1.0, 0.05, func(v: float) -> String: return "%d%%" % roundi(v * 100.0), true, false,
@@ -956,9 +1179,8 @@ func _graphics_legacy() -> void:
 	var lod_items := [["Low", "low"], ["Medium", "medium"], ["High", "high"], ["Ultra", "ultra"]]
 	var lod_note := "Controls how quickly distant 3D models, shadows, and merged chunks simplify."
 	var view_tiles := float(maxi(32, int(Settings.get_value("graphics", "view_radius")) * 32))
-	var dist_refs := {"entity": {}, "belt": {}}
-	var on_view_committed := func(v: float) -> void:
-		_sync_distance_caps(v, dist_refs["entity"] as Dictionary, dist_refs["belt"] as Dictionary)
+	_distance_rows = {}
+	var on_view_committed := func(v: float) -> void: _sync_distance_caps(v, _distance_rows)
 	var view_format := func(v: float) -> String:
 		var n := int(v) * 2 + 1
 		return "%d chunks around (%d × %d)" % [int(v), n, n]
@@ -978,12 +1200,13 @@ func _graphics_legacy() -> void:
 	_dropdown(grid, "Distant horizon LOD dropoff", "graphics", "distant_horizon_dropoff",
 		[["Near", "near"], ["Balanced", "balanced"], ["Far", "far"]],
 		"Controls how quickly distant horizon rings step down in detail with distance.")
-	dist_refs["entity"] = _slider(grid, "Entity distance", "graphics", "entity_radius", 32, view_tiles, 16, func(v: float) -> String: return "%d tiles" % int(v),
+	_slider(grid, "Explored around you", "graphics", "reveal_radius", 2, 5, 1, _reveal_text, false, false, REVEAL_NOTE)
+	_distance_rows["entity_radius"] = _slider(grid, "Entity distance", "graphics", "entity_radius", 32, view_tiles, 16, func(v: float) -> String: return "%d tiles" % int(v),
 		false, false, "Radius around the character for active entities and animations, up to View distance (server may cap).")
 	var belt_auto: CheckBox
 	if BeltLaneLayer.is_view_radius():
 		belt_auto = _check(grid, "Automatic belt distance", "graphics", "belt_camera", "Follow the camera. Editing Belt item distance turns this off.")
-	dist_refs["belt"] = _slider(grid, "Belt item distance", "graphics", "belt_distance", 0, view_tiles, 32,
+	_distance_rows["belt_distance"] = _slider(grid, "Belt item distance", "graphics", "belt_distance", 0, view_tiles, 32,
 		func(v: float) -> String: return "Off" if int(v) == 0 else "%d tiles" % int(v), false, false,
 		"Drag or type a distance in tiles to set a fixed belt range. Distant items remain static.", Callable(), 1.0, false, -1.0,
 		func(_v):
@@ -994,7 +1217,7 @@ func _graphics_legacy() -> void:
 	_dropdown(grid, "Moving belt items", "graphics", "belt_updates",
 		[["Automatic", -1], ["1,000 items", 1000], ["2,000 items", 2000], ["4,000 items", 4000], ["6,000 items", 6000], ["12,000 items", 12000],
 		["24,000 items", 24000], ["Unlimited", 0]],
-		"Max moving belt items updated per tick; farther items stay static. Automatic scales with frame time.")
+		"Has no effect by default: every item within Belt item distance moves. The limit only counts with the older way of sending belts (/f3d-bs full_area off).")
 	# Smooth belt items (belt_smooth) and item icons (item_icons) are no longer shown (owner: too
 	# many belt settings): both stay on (Hold 60 UPS has no step for belt_smooth; only an add-on's lighter updates ease it).
 	_check(grid, "Hold the game at 60 UPS", "graphics", "hold_ups",
@@ -1003,6 +1226,8 @@ func _graphics_legacy() -> void:
 		"Lowers client priority when hosting locally so Factorio ticks stay responsive.")
 	_check(grid, "Show all smoke and particles", "graphics", "effects",
 		"Shows smoke, dust, sparks, and explosion particle effects.")
+	_check(grid, "Show fullscreen flash", "graphics", "fullscreen_flash",
+		"From nuke detonation, lightning strikes, or player damage.")
 	_check(grid, "Bullet tracers", "graphics", "bullet_tracers",
 		"Draws a short streak from the muzzle to the hit for each bullet and shotgun shot, in the ammo's colour (Factorio draws none).")
 	_slider(grid, "Combat light strength", "graphics", "combat_light_strength", 0.0, 2.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
@@ -1014,7 +1239,7 @@ func _graphics_legacy() -> void:
 			return "Icons only"
 		return "All" if int(v) >= Settings.ITEM_MODELS_ALL else "%d" % int(v)
 	_slider(grid, "Items in 3D", "graphics", "item_models_max", 0, Settings.ITEM_MODELS_ALL, 500, legacy_item_fmt, false, false,
-		"Max belt items drawn as 3D models (nearest first); the rest show 2D icons.", Callable(), 1.0, true)
+		"Icons only shows every item as a flat icon. A number limits how many belt items are 3D only with the older belt engine (v1); the default one draws them as with All.", Callable(), 1.0, true)
 	_check(grid, "Robot carried items in 3D", "graphics", "robot_items_3d",
 		"Draws carried items held by flying logistic and construction robots using 3D item LODs.")
 	_check(grid, "Clouds", "graphics", "clouds", "Draws overhead clouds, ground shadows, and atmospheric haze.")
@@ -1022,10 +1247,9 @@ func _graphics_legacy() -> void:
 	_check(grid, "Decoratives", "graphics", "decoratives", "Draws Factorio grass, flowers, and small rocks on the ground.")
 	_slider(grid, "Decorative density", "graphics", "decorative_density", 0.1, 1.0, 0.05, func(v: float) -> String: return "%d%%" % roundi(v * 100.0), false, false,
 		"Controls how densely ground decoratives are scattered.", Callable(), 100.0)
-	_slider(grid, "Decorative distance", "graphics", "decorative_distance", 64, 320, 16, func(v: float) -> String: return "%d tiles" % int(v),
-		false, false, "How far out ground decoratives are drawn before thinning and fading.")
-	_dropdown(grid, "3D grass", "graphics", "grass_3d", [["Off", "off"], ["30 tiles, still", "short"], ["40 tiles, with wind", "normal"],
-		["50 tiles, with wind", "far"]], "Raises nearby grass and plants into 3D meshes with optional wind sway. Needs Decoratives.")
+	_distance_rows["decorative_distance"] = _slider(grid, "Decorative distance", "graphics", "decorative_distance", 64, Settings.distance_cap("decorative_distance", view_tiles / 32.0), 16, func(v: float) -> String: return "%d tiles" % int(v),
+		false, false, "How far out ground decoratives are drawn before thinning and fading, up to View distance.")
+	_dropdown(grid, "3D grass", "graphics", "grass_3d", GRASS_ITEMS, GRASS_NOTE)
 	_slider(grid, "Smog", "graphics", "smog", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
 		"Volumetric haze over polluted chunks. 0% disables the pass.", Callable(), 100.0)
 	_slider(grid, "God rays", "graphics", "god_rays", 0.0, 1.0, 0.05, func(v: float) -> String: return "Off" if v <= 0.0 else "%d%%" % roundi(v * 100.0), false, true,
@@ -1066,7 +1290,7 @@ func _graphics_legacy() -> void:
 	_check(grid, "Merge far buildings", "graphics", "merge_far",
 		"Combines distant chunks' static buildings into simplified meshes to cut draw calls.")
 	_check(grid, "Cliffs as one wall", "graphics", "cliff_wall",
-		"Draws Nauvis's cliffs as one generated wall along each chain instead of the model pack's pieces (a pack with its own cliffs keeps them).")
+		"Draws Nauvis's cliffs as one generated wall along each chain instead of the cliff models (a model pack with its own cliffs keeps them). Off by default.")
 	_check(grid, "Animate modded buildings", "graphics", "animate_mod_buildings",
 		"Animates Factorio sprite stand-ins for modded buildings without 3D models.")
 	_check(grid, "Merged materials (may help when CPU-bound)", "graphics", "merged_materials",
@@ -1076,8 +1300,8 @@ func _graphics_legacy() -> void:
 	_grey_for_look("graphics-ssao", "ssao", "use its Ambient occlusion toggle in the Add-ons menu")
 	_dropdown(grid, "Packs' own shading", "graphics", "pack_shading", [["As each pack says", "pack"], ["Factorio's everywhere", "factorio"]],
 		"Uses each PBR model pack's lighting rules, or forces Factorio's lighting on all packs.")
-	_check(grid, "Ground textures from model packs", "graphics", "pack_tiles",
-		"Zenith's own|Uses ground tile pictures from enabled model packs in place of Factorio's, by the packs' order in Model packs. Off: Factorio's own ground only.")
+	_pack_tiles_note(_check(grid, "Ground textures from model packs", "graphics", "pack_tiles",
+		"Zenith's own|Uses ground tile pictures from enabled model packs in place of Factorio's, by the packs' order in Model packs. Placeholders has Zenith's own for every planet. Off: Factorio's own ground only. Until you choose, it is on only with a look that brings its own ground, like Cozy."))
 	_check(grid, "Decoratives from model packs", "graphics", "pack_decoratives",
 		"Zenith's own|Uses decorative and 3D grass pictures from enabled model packs in place of Factorio's, by the packs' order in Model packs. Off: Factorio's own decoratives only.")
 	_check(grid, "3D decorative models", "graphics", "decor_models",
@@ -1085,9 +1309,11 @@ func _graphics_legacy() -> void:
 	_check(grid, "Model packs follow look", "graphics", "look_packs",
 		"Automatically switches look-linked model packs (like Cozy) when you change Look.")
 	_check(grid, "Contact shading", "graphics", "contact_shading",
-		"Draws a dark grounding rim around building bases, matching Factorio sprites.")
+		"Adds contact shadows around buildings and soft shading beneath nearby belt items.")
 	_check(grid, "Far lamp lighting", "graphics", "far_lights",
 		"Ties detailed 3D lamp and furnace/lab lights to Level of detail and draws a cheap 2D lightmap for distant lamps out to View distance. Off: fewer detailed lights with no far light pools.")
+	_check(grid, "Passing asteroids", "graphics", "passing_asteroids",
+		"Zenith's own|Draws more asteroids passing a travelling space platform: further out to its sides, and see-through ones above and below it. Only pictures: they can't hit or be hit.")
 	_check(grid, "Render on a separate thread", "graphics", "render_thread",
 		"Godot's renderer on its own thread: smoother on busy bases. Off: the main thread draws, as before. Needs restart.")
 	if OS.get_name() == "Windows":
@@ -1160,6 +1386,15 @@ func _volume_parts(entry: Array) -> Dictionary:
 		s.tooltip_text = wrap_tooltip(entry[2])
 	return {"on": on, "slider": s, "value": val_ed["box"]}
 
+## The help panel's note, with its key when it has one.
+static func _help_note() -> String:
+	var key := Controls.keys_text("toggle_help")
+	return (key + "; " if key != "" else "") + "the client's help panel, hidden while a window is open"
+
+
+const QUALITY_WHEEL_CHOICES := [["Alt + Mouse wheel", "alt"], ["Ctrl + Mouse wheel", "ctrl"]]
+const QUALITY_WHEEL_NOTE := "Factorio changes the held item's quality with Alt and the mouse wheel; Zenith did it with Ctrl."
+
 func _controls_legacy() -> void:
 	_note("Click a binding, then press the key (with Shift, Ctrl or Alt if you like). Right click clears it, Esc cancels. Bindings that clash are red.")
 	# Issue #14: the keys changed in Factorio's own controls are the defaults here.
@@ -1183,7 +1418,7 @@ func _controls_legacy() -> void:
 		Sfx.play_ui("gui-checkbox-click")
 		Settings.set_value("factorio", Controls.OLD_KEYS_SETTING, on)
 		_open_tab.call_deferred(_tab))
-	_row(top, "Zenith 0.2.2's keys", old, ("On for this run (--keys-defaults=old)|" if Controls.old_defaults_forced() else "|") + "The keys Zenith had before it followed Factorio 2.1's defaults: the arrow keys walk and pan the map, / opens the console, Keypad Enter gets in and out of vehicles, M opens the map (not Tab), Tab is Next weapon and C is Shoot selected. Of Factorio's controls only the keys you changed there are used, not its defaults. A binding changed on this page still wins.")
+	_row(top, "Zenith 0.2.2's keys", old, ("On for this run (--keys-defaults=old)|" if Controls.old_defaults_forced() else "|") + "The keys Zenith had before it followed Factorio 2.1's defaults: the arrow keys walk and pan the map, / opens the console, Keypad Enter gets in and out of vehicles, M opens the map (not Tab), Tab is Next weapon, C is Shoot selected, Alt+R is the rail layer (not G), Ctrl+= and Ctrl+- are the UI scale, F1 shows Zenith's help and F2 opens Factoriopedia. Of Factorio's controls only the keys you changed there are used, not its defaults. A binding changed on this page still wins.")
 	# Issue #26: Factorio's keys over the ones saved here, with what was copied and what wasn't.
 	var copy := MenuKit.button("Copy keys from Factorio")
 	copy.name = "CopyFactorioKeys"
@@ -1203,6 +1438,7 @@ func _controls_legacy() -> void:
 			if str(dm.get_item_metadata(i)) == forced_dm:
 				dm.selected = i
 				break
+	_dropdown(top, "Change quality with", "interface", "quality_wheel", QUALITY_WHEEL_CHOICES, "|" + QUALITY_WHEEL_NOTE)
 	var by_group := {}
 	for action in Settings.bindable_actions():
 		var group := ControlsInfo.group_of(action)
@@ -1213,7 +1449,7 @@ func _controls_legacy() -> void:
 	for action in Settings.bindable_actions():
 		named[ControlsInfo.name_of(action)] = true
 	for group in ControlsInfo.groups():  # Zenith's groups, then each add-on's (scripts/addons/)
-		var fixed: Array = ControlsInfo.FIXED.filter(func(f: Array) -> bool: return f[0] == group and not named.has(f[1]))
+		var fixed: Array = ControlsInfo.fixed_rows(group).filter(func(f: Array) -> bool: return f.size() > 3 or not named.has(f[1]))
 		if not by_group.has(group) and fixed.is_empty():
 			continue
 		_heading(group)
@@ -1390,16 +1626,19 @@ func _interface_legacy() -> void:
 		"Factorio's original UI by default, or follows Look / picks a skin.|Off ('Factorio (Classic)'): keeps Factorio's original UI unchanged. 'Follow look (Auto)' switches window frames, buttons, and menus to match Cozy, Cell Shaded, or Grim Industrial looks automatically.")
 	_check(grid, "Custom item icons from model packs", "interface", "pack_icons",
 		"Uses the UI item, fluid, recipe, signal, and tab icons carried by active model packs (such as Cozy).|Off: Factorio's own icons everywhere, whatever the packs carry.")
+	_check(grid, "Recommend add-ons for a world's mods", "interface", "addon_recommend",
+		"When a world has mods an installed add-on was made for and that add-on is off, a small window offers to switch it on.|Off: no window. Zenith never switches an add-on on by itself.")
 
 	_heading("Visualization")
 	grid = _grid()
 	_ui_check(grid, "Show minimap", "map/minimap", "M opens the map")
-	_check(grid, "Show mouse and keyboard control hints", "interface", "show_help", "F1; the client's help panel, hidden while a window is open")
+	_check(grid, "Show mouse and keyboard control hints", "interface", "show_help", _help_note())
 	_check(grid, "Show fluid pipeline visualization", "interface", "fluid_vis", "When holding a fluid-related entity, show all fluid pipelines in view (in Alt-mode).")
 	_check(grid, "Show fluid pipeline visualization when selected", "interface", "fluid_vis_selected", "When hovering over an entity, show that entity's fluid pipelines.")
 	_check(grid, "Show turret radius when blueprinting", "interface", "turret_radius", "A held blueprint shows its turrets' ranges. A held turret always shows its range and its neighbours', and a turret under the mouse its own.")
 	_check(grid, "Show rail block visualization", "interface", "rail_block_vis", "A held rail signal or train stop colours the rail blocks round it.")
 	_check(grid, "Show missing logistic network icon", "interface", "missing_network_icon", "Factorio's icon over logistic chests that are in no logistic network.")
+	_check(grid, "Show mods' drawings", "interface", "mod_drawings", "What mods paint in the world near you: range circles, labels, lines. Experimental: its cost is not measured yet.")
 	_slider(grid, "Train visualization length", "interface", "train_vis_length", 0, FactorioSettings.WAGONS_MAX, 1, func(v: float) -> String: return "%d" % roundi(v), false, false,
 		"Number of wagons to be visualized when building near rails.")
 
@@ -1409,15 +1648,22 @@ func _interface_legacy() -> void:
 	_check(grid, "Show inserter arrows in \"Alt-mode\"", "interface", "alt_inserter_arrows", "where each inserter picks up and drops")
 	_check(grid, "Show pump arrows in \"Alt-mode\"", "interface", "alt_pump_arrows", "the way each pump moves its fluid")
 	_check(grid, "Show machine arrows in \"Alt-mode\"", "interface", "alt_machine_arrows", "machines' fluid inputs and outputs, a recycler's output side")
+	_check(grid, "Show combinator settings in \"Alt-mode\"", "interface", "alt_combinators", "what constant combinators are set to send, as icons over them")
 
 	_check(grid, "Auto check for updates on open", "interface", "update_check",
-		"off by default: nothing is requested until you click \"Check for updates\" in the main menu. On: asks GitHub's public release page when the menu opens, at most once in 6 hours; sends nothing about you; --update-check=off")
+		"off by default: nothing is requested until you click \"Check for updates\" in the main menu. On: asks GitHub's public release page when the menu opens, at most once in 6 hours, and once in a world with a mod Zenith has models for, whether they are out; sends nothing about you; --update-check=off")
 
 	_heading("Interaction")
 	grid = _grid()
 	_check(grid, "Smart belt building", "interface", "smart_belt_building", "dragged belts jump obstacles with undergrounds")
 	_check(grid, "Lock belt building to straight line", "interface", "lock_belt_straight",
 		"dragged belts keep to the held belt's line, as in Factorio (R turns it); off, they follow the cursor round corners")
+	_check(grid, "Paste again along a drag", "interface", "paste_drag",
+		"hold the button and drag while pasting: more copies side by side, as with a held blueprint; off, one paste a click")
+	_check(grid, "Keep a new blueprint in the hand", "interface", "new_blueprint_in_hand",
+		"the blueprint made with Alt+B and a drag is in the hand, ready to place, as in Factorio; off, it only goes into the inventory")
+	_check(grid, "E confirms the open window", "interface", "e_confirms",
+		"E presses the green button of a blueprint's, map tag's, import or undo window, as in Factorio; off, E closes a blueprint, import or undo window without its button (changes are lost) and leaves a map tag open")
 	_check(grid, "Vehicle: opposite key brakes and holds", "interface", "vehicle_brake_hold",
 		"driving: S while going forward (W while reversing) brakes to a stop and stays stopped until let go|Not Factorio's way: there the opposite key brakes and then reverses. With this on, the key brakes the car, tank or locomotive to a stop and holds it there until you let go; pressing it again from a stop drives that way. Off by default; --vehicle-brake-hold=on|off sets it for one run.")
 	_check(grid, "Always keep player's main inventory sorted", "interface", "auto_sort_inventory",
@@ -1430,8 +1676,13 @@ func _interface_legacy() -> void:
 		"the wheel zooms about the point under the mouse: the map, the remote view and the view round the character, which comes back onto the character once it moves")
 	_check(grid, "Show undo/redo confirmation dialogs", "interface", "undo_confirm",
 		"Shows a confirmation dialog before undoing or redoing an action more than a minute old (Factorio's also shows a preview).")
+	_check(grid, "Pause the game while the menu is open", "interface", "pause_in_menu",
+		"only in a game you play alone")
+	_check(grid, "Freeze the picture while paused", "interface", "pause_still", "water, belts, smoke and grass stand still too")
 	_check(grid, "Pick ghost item if no items are available", "interface", "pick_ghost_cursor",
 		"When selecting a buildable item from the quickbar or when using the pipette tool, if you have no items of that type, a ghost will be placed in the cursor instead.")
+	_check(grid, "Pipette also picks tiles, water, ore and items on the ground", "interface", "pipette_terrain",
+		"Q over a laid floor tile takes its item, over water the offshore pump, over ore or oil the fastest mining drill you have (or have unlocked), over an item on the ground that item, as in Factorio. Off: only buildings and vehicles.")
 
 	_heading("UI scale")
 	grid = _grid()
@@ -1449,6 +1700,8 @@ func _interface_legacy() -> void:
 	_heading("Other")
 	grid = _grid()
 	_slider(grid, "Chat message delay", "interface", "message_delay", 1.0, 20.0, 0.5, func(v: float) -> String: return ("%d s" % roundi(v)) if is_equal_approx(v, roundf(v)) else "%.1f s" % v)
+	_check(grid, "Refusals at the pointer", "interface", "refusal_at_pointer",
+		"\"Out of reach\" and other refused actions as flying text at the pointer (the crosshair in first person), as Factorio; off: at the top of the screen")
 	_check(grid, "Enable recipe notifications", "interface", "recipe_notifications",
 		"the recipes a research unlocks are marked in the crafting panel and on their group's tab until the mouse goes over them")
 
@@ -1490,9 +1743,9 @@ func _other_legacy() -> void:
 	if interval > 0 and not [1, 2, 5, 10, 15, 20, 30, 60].has(interval):
 		intervals.append(["%d min" % interval, interval])
 		intervals.sort_custom(func(a: Array, b: Array) -> bool: return int(a[1]) < int(b[1]))
-	_dropdown(grid, "Autosave interval", "factorio", "autosave_interval", intervals, "servers started from the menu")
-	_slider(grid, "Autosave slots", "factorio", "autosave_slots", 1, 20, 1, func(v: float) -> String: return "%d" % int(v))
-	_check(grid, "Verbose logging", "factorio", "verbose_logging", "the server's factorio-current.log")
+	_dropdown(grid, "Autosave interval", "factorio", "autosave_interval", intervals, "servers started from the menu, from the next server start")
+	_slider(grid, "Autosave slots", "factorio", "autosave_slots", 1, 20, 1, func(v: float) -> String: return "%d" % int(v), false, false, "from the next server start")
+	_check(grid, "Verbose logging", "factorio", "verbose_logging", "the server's factorio-current.log, from the next server start")
 	_dropdown(grid, "Split CPU cores between Factorio and Zenith", "factorio", "core_split", [["Auto", "auto"], ["Off", "off"]],
 		"on a hybrid CPU (big and small cores) Factorio on the big cores, Zenith on every core|Servers started from the menu: on a CPU with big and small cores, Factorio's process is kept on the big cores so its game tick isn't put on a small core beside Zenith's load (a laptop went from 51 to 59 UPS). Zenith itself keeps every core. Off: wherever the operating system puts it. Applies from the next start; if the game stays under 55 UPS for 10 s with it on, Factorio gets every core back and a notice says so.")
 	_note("These go into the server-settings.json the menu writes in the server's data folder when it starts a server, and apply from the next start.")
@@ -1507,7 +1760,7 @@ func _other_legacy() -> void:
 		copy.text = "Copied"
 	copy.pressed.connect(on_copy)
 	_row(swap, "Start Zenith from Factorio", copy,
-		"for Factorio's launch options in Steam|Ctrl+F9 in Factorio starts Zenith only when Factorio was started through Zenith's launcher. Paste this in Steam: Factorio > Properties > Launch options, in place of what is there, and restart Factorio. It opens the bridge's UDP port too, and it is the same line on every PC: Zenith keeps the launcher in Windows' ProgramData folder (its Zenith folder) and updates it each time it starts.")
+		"for Factorio's launch options in Steam|Ctrl+F9 in Factorio starts Zenith only when Factorio was started through Zenith's launcher. Paste this in Steam: Factorio > Properties > Launch options, in place of what is there, and restart Factorio. It opens the bridge's UDP port too, and Zenith keeps the start script in your own user folder and updates it each time it starts. A line copied earlier keeps working.")
 
 
 func _mod_settings_legacy() -> void:
@@ -1516,26 +1769,380 @@ func _mod_settings_legacy() -> void:
 		_index_mod_settings_static(false)
 		return
 	if rcon == null or (not rcon.is_open() and not (load("res://scripts/menu/rcon.gd").rcon_safe() and rcon.has_method("can_reconnect") and rcon.can_reconnect())):
-		_note("The bridge mod's map settings can be changed here while you play a game started from this menu. In other games, type them in the server's console, for example /c settings.global[\"f3d-chunks-per-tick\"] = {value = 2}.")
+		_mod_settings_without_rcon()
 		return
 	var grid := _grid()
 	var status := Kit.label("Reading the server's settings…")
 	status.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	_pane.add_child(status)
 	_register_legacy_note(status)
-	var names: Array = MOD_SETTINGS.map(func(m: Array) -> String: return "\"%s\"" % m[0])
-	var reply: String = await rcon.run(get_tree(), "/sc local o = {} for _, n in pairs({%s}) do o[n] = settings.global[n].value end rcon.print(helpers.table_to_json(o))" % ", ".join(names))
-	if not is_inside_tree() or TABS[_tab] != "Mod settings" or not use_old_settings_layout():
-		return
-	var values = JSON.parse_string(reply.strip_edges())
+	var values = await _read_mod_settings(status)
 	if not values is Dictionary:
-		status.text = "The server didn't answer: " + reply.strip_edges()
 		return
-	status.text = "Changes are sent to the server at once (settings.global)."
 	for m in MOD_SETTINGS:
 		_row(grid, m[1], _mod_setting_control(m, values.get(m[0], m[3])), "default %s" % str(m[3]))
+	await _add_other_mods(status)
 	if search_enabled() and _search_query.strip_edges() != "":
 		_apply_search()
+
+
+const SAVE_MODE_NOTE := "for the next world you load|Play them as they are: one list of worlds, and saving in Zenith goes back into the same save. Zenith asks before it first overwrites it. Always play a copy: Factorio's saves are copied to Zenith's saves folder when you load them, and the originals are never written to. Your Zenith worlds, also those in the folder Zenith there, are always played themselves."
+const BACKUP_WHEN_NOTE := "when Zenith keeps a copy of a save it writes over|The first time: once, before Zenith first writes to a save; after that Save just saves. Every time: Zenith asks before each save, as it did."
+const COMBINE_NOTE := "the worlds in Zenith's own folder|Combine moves them into a folder \"Zenith\" inside Factorio's saves folder, so that Factorio lists them too. Nothing is overwritten or deleted."
+const ASK_AGAIN_NOTE := "worlds you ticked Don't ask again for|Zenith asks again before it overwrites a save, for every world."
+
+
+## Settings → Factorio: worlds played in place or as a copy (save_files.gd in_place).
+func _save_mode_box() -> Control:
+	var mode := MenuKit.dropdown([["Play them as they are", "in_place"], ["Always play a copy", "copy"]], str(Settings.get_value("factorio", "save_mode")))
+	mode.name = "factorio-save_mode"
+	mode.item_selected.connect(func(i: int) -> void:
+		Sfx.play_ui("gui-click")
+		Settings.set_value("factorio", "save_mode", mode.get_item_metadata(i)))
+	return mode
+
+
+func _backup_when_box() -> Control:
+	var when := MenuKit.dropdown([["The first time", "first"], ["Every time", "every"]], str(Settings.get_value("factorio", "backup_when")))
+	when.name = "factorio-backup_when"
+	when.item_selected.connect(func(i: int) -> void:
+		Sfx.play_ui("gui-click")
+		Settings.set_value("factorio", "backup_when", when.get_item_metadata(i)))
+	return when
+
+
+## Zenith's worlds into a folder among Factorio's (combine_window.gd).
+func _combine_button() -> Control:
+	var button := MenuKit.button("Combine")
+	button.name = "Combine"
+	button.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		get_tree().call_group("combine_saves", "ask"))
+	return button
+
+
+func _ask_again_button() -> Control:
+	var again := MenuKit.button("Ask again for all worlds")
+	again.name = "AskAgain"
+	again.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		var n: int = load("res://scripts/menu/save_files.gd").ask_again()
+		again.text = "Zenith asks again" if n > 0 else "No world was ticked"
+		again.disabled = true)
+	return again
+
+
+const WORLD_FACTS_NOTE := "for Zenith's launcher|How long each world was played, its planets, rockets, research and mods, written into a small file on this computer when you play it. Zenith's launcher shows them with your worlds. Nothing is sent anywhere. Worlds you haven't played since this was added have none."
+
+
+## Settings → Factorio: whether facts about the worlds are written down (world_facts.gd), and a button for those there are.
+func _world_facts_box() -> Control:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", Kit.px(8))
+	var on := MenuKit.checkbox("", bool(Settings.get_value("factorio", "world_facts")))
+	on.name = "factorio-world_facts"
+	on.toggled.connect(func(yes: bool) -> void:
+		Sfx.play_ui("gui-checkbox-click")
+		Settings.set_value("factorio", "world_facts", yes))
+	row.add_child(on)
+	var facts: Script = load("res://scripts/menu/world_facts.gd")
+	var there: int = facts.count()
+	var gone := MenuKit.button("Delete them (%d)" % there)
+	gone.name = "DeleteWorldFacts"
+	gone.disabled = there == 0
+	gone.tooltip_text = "What was written down about your worlds goes to the recycle bin. The worlds stay."
+	gone.pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		gone.disabled = true
+		var n: int = await facts.delete_all(get_tree())
+		if is_instance_valid(gone):
+			gone.text = "%d deleted" % n if n > 0 else "None deleted")
+	row.add_child(gone)
+	return row
+
+
+## The map settings' values from the server, for either layout; null when there are none, with the page
+## saying why. The bridge has a command for it (save_back.lua). One from before 0.3.4 doesn't: then reading
+## them is a Lua command, and Factorio doesn't run a save's first one: it warns that achievements go off and
+## waits for it again, sending nothing over RCON. Opening a page mustn't settle that for the player, so the
+## page asks; reading again then runs.
+func _read_mod_settings(status: Label) -> Variant:
+	var link = rcon
+	var agreed := _lua_agreed
+	_lua_agreed = false
+	var said := str(await link.run(get_tree(), "/f3d-setting")).strip_edges()
+	if not is_instance_valid(status) or not status.is_inside_tree():
+		return null
+	var own: Variant = _json_or_null(said)
+	if own is Dictionary:
+		status.text = "Changes are sent to the server at once (settings.global)."
+		return own
+	if link.get("last_ok") == false or not said.begins_with(UNKNOWN):  # (no answer in time isn't a missing command)
+		status.text = "The server didn't answer: " + (str(link.get("error")) if link.get("last_ok") == false else said)
+		return null
+	if str(link.get_meta(LUA, "")) == "held" and not agreed:
+		_ask_to_read(status)
+		return null
+	var names: Array = MOD_SETTINGS.map(func(m: Array) -> String: return "\"%s\"" % m[0])
+	var reply := str(await link.run(get_tree(), "/sc local o = {} for _, n in pairs({%s}) do local s = settings.global[n] if s then o[n] = s.value end end rcon.print(helpers.table_to_json(o))" % ", ".join(names))).strip_edges()
+	if not is_instance_valid(status) or not status.is_inside_tree():
+		return null  # another tab, or this one built again, meanwhile
+	if reply == "":
+		if not link.last_ok:
+			status.text = "The server didn't answer: " + str(link.error)
+			return null
+		link.set_meta(LUA, "held")
+		_ask_to_read(status)
+		return null
+	link.set_meta(LUA, "ran")
+	var values = JSON.parse_string(reply)
+	if not values is Dictionary:
+		status.text = "The server didn't answer: " + reply
+		return null
+	status.text = "Changes are sent to the server at once (settings.global)."
+	return values
+
+
+const UNKNOWN := "Unknown command"  # Factorio 2.1.28 over RCON (game_pause.gd)
+## On the RCON link: "ran", Lua has run in its save; "held", Factorio held the first one back and would run the next.
+const LUA := &"lua_in_save"
+const LUA_NOTE := "Factorio disables a save's achievements once one has run. No Lua has run in this save yet."
+const NO_ANSWER := "The server didn't answer; the setting wasn't changed."
+var _lua_agreed := false  # the player pressed Read the settings
+
+
+func _ask_to_read(status: Label) -> void:
+	status.visible = false
+	_note("Zenith reads these settings with a Lua command, and " + LUA_NOTE)
+	var read := MenuKit.button("Read the settings")
+	read.name = "ReadModSettings"
+	read.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	read.pressed.connect(func() -> void:
+		_lua_agreed = true
+		refresh_current_tab())
+	_pane.add_child(read)
+
+
+## The same question before a change; `yes` is called when the player agrees.
+func _ask_to_change(yes: Callable) -> void:
+	var o := MenuKit.overlay(0.35)
+	o.name = "LuaQuestion"
+	var parts := MenuKit.window("Change the setting?")
+	MenuKit.overlay_center(o).add_child(parts[0])
+	(parts[1] as VBoxContainer).add_child(MenuKit.paragraph("Zenith changes this setting with a Lua command, and " + LUA_NOTE, 420))
+	var row: Array = MenuKit.dialog_buttons("Cancel", "Change it")
+	(parts[1] as VBoxContainer).add_child(row[0])
+	(row[1] as Button).name = "No"
+	(row[2] as Button).name = "Yes"
+	(row[1] as Button).pressed.connect(func() -> void:
+		Sfx.play_ui("gui-back")
+		o.free.call_deferred())
+	(row[2] as Button).pressed.connect(func() -> void:
+		Sfx.play_ui("gui-click")
+		o.free.call_deferred()
+		yes.call())
+	add_child(o)
+
+
+## Under the bridge's own map settings: the other mods', then every mod's Per player and Startup ones. Nothing with a
+## bridge that has no list (it answers `/f3d-setting list` with its own settings) or --mod-settings=own.
+func _add_other_mods(status: Label) -> void:
+	if not OtherModSettings.enabled():
+		return
+	var link = rcon
+	var listed: Dictionary = await OtherModSettings.read(func(command: String) -> String: return str(await link.run(get_tree(), command)))
+	if listed.is_empty() or not is_instance_valid(status) or not status.is_inside_tree():
+		return
+	if rcon_shared:
+		await _own_player_rows(listed)
+		if not is_instance_valid(status) or not status.is_inside_tree():
+			return
+	_other_mod_rows(listed, true)
+
+
+## Over another PC's RCON the per-player settings are that PC's player's. This client's bridge session says who is played
+## here: someone else's are replaced by their own (or by none), which can only be read.
+func _own_player_rows(listed: Dictionary) -> void:
+	var mine: Dictionary = {}
+	if ask_bridge.is_valid():
+		mine = await OtherModSettings.read(_ask_bridge_text, 25)
+	if int(mine.get("player", 0)) != 0 and int(mine["player"]) == int(listed["player"]):
+		return
+	var rows: Array = (listed["rows"] as Array).filter(func(r: Dictionary) -> bool: return r["k"] != "player")
+	rows.append_array((mine.get("rows", []) as Array).filter(func(r: Dictionary) -> bool: return r["k"] == "player"))
+	listed["rows"] = rows
+	listed["player"] = int(mine.get("player", 0))
+	listed["name"] = str(mine.get("name", ""))
+	listed["read_player"] = true
+	OtherModSettings.last_rows = rows
+
+
+func _ask_bridge_text(command: String) -> String:
+	return str((await ask_bridge.call(command))[1])
+
+
+## In a game without RCON (Zenith beside Factorio, someone else's server) nothing can be written; the bridge still says what
+## every setting is.
+func _mod_settings_without_rcon() -> void:
+	if ask_bridge.is_valid() and OtherModSettings.enabled():
+		var status := Kit.label("Reading the game's settings…")
+		status.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+		_pane.add_child(status)
+		_register_legacy_note(status)
+		# 25 a page: an answer is one datagram.
+		var listed: Dictionary = await OtherModSettings.read(_ask_bridge_text, 25)
+		if not is_instance_valid(status) or not status.is_inside_tree():
+			return
+		status.visible = false
+		if not listed.is_empty():
+			_note("These are the running game's settings. Zenith can change them only in a game started from its menu: here, change them in Factorio (Ctrl+F9), Settings > Mod settings.")
+			_pane.get_child(_pane.get_child_count() - 1).set_meta(&"above_mod_tabs", true)
+			_other_mod_rows(listed, false)
+			if search_enabled() and _search_query.strip_edges() != "":
+				_apply_search()
+			return
+	_note("The bridge mod's map settings can be changed here while you play a game started from this menu. In other games, type them in the server's console, for example /c __factorio-3d-bridge__ settings.global[\"f3d-chunks-per-tick\"] = {value = 2}.")
+
+
+## [the list's kind, its heading's key in Factorio's [gui-mod-settings], the key for none, both in English]
+const OTHER_MOD_KINDS := [
+	["map", "map", "no-map-settings", "Map", ""],
+	["player", "per-player", "no-per-user-settings", "Per player", "There are no per-user settings."],
+	["startup", "startup", "no-startup-settings", "Startup", "There are no startup settings."],
+]
+
+
+static func _factorio_word(key: String, english: String) -> String:
+	var text := LocaleNames.lookup("gui-mod-settings", key)
+	return text if text != "" else english
+
+
+## The listed settings in either layout, a card (or heading) for each mod. `can_write`: the page has the server's RCON and
+## the bridge's own map settings above; else all are shown greyed.
+func _other_mod_rows(listed: Dictionary, can_write: bool) -> void:
+	_other_mods = OtherModSettings.new()
+	_other_mods.window = self
+	_other_mods.rcon = rcon
+	_other_mods.tell = tell
+	_other_mods.player = int(listed["player"])
+	var starts: Array[int] = []  # where each kind's part of the pane begins
+	for kind: Array in OTHER_MOD_KINDS:
+		starts.append(0 if kind[0] == "map" else _pane.get_child_count())
+		if kind[0] != "map":  # (the page's own first heading)
+			var who := str(listed.get("name", "")) if kind[0] == "player" else ""
+			_heading(_factorio_word(kind[1], kind[3]) + (": " + who if who != "" else ""))
+		if kind[0] == "player" and int(listed["player"]) == 0:
+			_note("Zenith plays for no player of this save here, so there are no values to show.")
+			continue
+		if kind[0] == "player" and listed.get("read_player", false):
+			_note("Zenith can't change yours over another PC's connection: change them in Factorio, Settings > Mod settings > Per player.")
+		var by_mod := {}
+		for row: Dictionary in listed["rows"]:
+			if row["k"] == kind[0] and not (can_write and _has_own_row(row)):
+				if not by_mod.has(row["m"]):
+					by_mod[row["m"]] = []
+				by_mod[row["m"]].append(row)
+		if by_mod.is_empty():
+			if kind[0] != "map":
+				_note(_factorio_word(kind[2], kind[4]))
+			continue
+		if kind[0] == "startup":
+			_note("Zenith only shows these. Change them in Factorio's main menu: Settings > Mod settings > Startup.")
+		_other_mod_groups(str(kind[0]), by_mod, can_write and kind[0] != "startup" and not (kind[0] == "player" and listed.get("read_player", false)))
+	if Switches.on("--mod-settings-tabs"):
+		_tab_mod_kinds(starts)
+
+
+## Factorio's Mod settings window has three tabs, in this order; the one open is kept over a rebuild.
+const MOD_TAB_ORDER := ["startup", "map", "player"]
+var _mod_tab := "map"
+
+
+## The page's three parts (`starts`: the pane's child each of OTHER_MOD_KINDS begins at) under Factorio's
+## tabs. What is marked &"above_mod_tabs" stays above them.
+func _tab_mod_kinds(starts: Array[int]) -> void:
+	var children := _pane.get_children()
+	var bar := HBoxContainer.new()
+	bar.name = "ModTabs"
+	bar.add_theme_constant_override("separation", 0)
+	_pane.add_child(bar)
+	var parts := {}
+	for i in OTHER_MOD_KINDS.size():
+		var part := VBoxContainer.new()
+		part.name = "ModPart_" + str(OTHER_MOD_KINDS[i][0])
+		part.set_meta(&"mod_kind", str(OTHER_MOD_KINDS[i][0]))
+		part.add_theme_constant_override("separation", Kit.px(10))
+		_pane.add_child(part)
+		parts[OTHER_MOD_KINDS[i][0]] = part
+		var to: int = starts[i + 1] if i + 1 < starts.size() else children.size()
+		for j in range(starts[i], to):
+			var n: Node = children[j]
+			if not n.has_meta(&"above_mod_tabs"):
+				_pane.remove_child(n)
+				part.add_child(n)
+	for kind: String in MOD_TAB_ORDER:
+		for entry: Array in OTHER_MOD_KINDS:
+			if entry[0] != kind:
+				continue
+			var b := Button.new()
+			b.name = "ModTab_" + kind
+			b.text = _factorio_word(entry[1], entry[3])
+			b.theme_type_variation = "FTab"
+			b.toggle_mode = true
+			b.focus_mode = Control.FOCUS_NONE
+			b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			b.custom_minimum_size.y = Kit.px(32)
+			b.add_theme_font_override("font", Kit.font("bold"))
+			b.pressed.connect(func() -> void:
+				Sfx.play_ui("gui-tab")
+				_mod_tab = kind
+				_show_mod_tab())
+			bar.add_child(b)
+	_show_mod_tab()
+
+
+## Only the open tab's part shows; a search shows every part's hits.
+func _show_mod_tab() -> void:
+	var bar := _pane.get_node_or_null(^"ModTabs") as Control
+	if bar == null:
+		return
+	var searching := _search_query.strip_edges() != ""
+	bar.visible = not searching
+	for b: Button in bar.get_children():
+		b.set_pressed_no_signal(str(b.name) == "ModTab_" + _mod_tab)
+	for part: Node in _pane.get_children():
+		if part.has_meta(&"mod_kind"):
+			(part as Control).visible = searching or str(part.get_meta(&"mod_kind")) == _mod_tab
+
+
+## Whether the page's fixed list (MOD_SETTINGS) has the setting already.
+static func _has_own_row(row: Dictionary) -> bool:
+	return OtherModSettings.is_own(row) and MOD_SETTINGS.any(func(m: Array) -> bool: return m[0] == row["n"])
+
+
+func _other_mod_groups(kind: String, by_mod: Dictionary, editable: bool) -> void:
+	var old := use_old_settings_layout()
+	var cols: Array[VBoxContainer] = []
+	if not old:
+		cols = _card_columns(3, "OtherMods" + kind.capitalize())
+	var i := 0
+	for mod: String in by_mod:
+		var grid: GridContainer = null
+		var card := {}
+		if old:
+			_heading(ModOwners.title_of(mod))
+			grid = _grid()
+		else:
+			card = _category_card(cols[i % 3], ("mods-%s-%s" % [kind, mod]).validate_node_name(), ModOwners.title_of(mod))
+		i += 1
+		for row: Dictionary in by_mod[mod]:
+			var control := _other_mods.control(row, editable)
+			if old:
+				_row(grid, OtherModSettings.title(row), control, OtherModSettings.note(row))
+			else:
+				_card_row(card["primary"], OtherModSettings.title(row), control, OtherModSettings.note(row))
+		if not old:
+			_finish_category_card(card)
 
 
 ## A MOD_SETTINGS entry's control (named mod-<name>), sending its changes to the server.
@@ -1572,17 +2179,56 @@ func _mod_setting_control(m: Array, current: Variant) -> Control:
 	control.name = "mod-" + name
 	return control
 
+static func _json_or_null(text: String) -> Variant:
+	var json := JSON.new()
+	return json.data if json.parse(text) == OK else null
+
+
+## Run as the bridge: Factorio lets only a mod itself (or the player who owns the setting) change its settings.
+## A bridge that doesn't know the command (before 0.3.4) takes a Lua command, which the player is asked about when none has run in
+## the save. No answer in time is no such bridge: then nothing more is sent.
 func _set_mod_setting(name: String, lua_value: String) -> void:
-	if rcon != null and rcon.is_open():
-		await rcon.run(get_tree(), "/sc settings.global[\"%s\"] = {value = %s}" % [name, lua_value])
+	var link = rcon
+	if link == null:
+		return
+	var said := str(await link.run(get_tree(), "/f3d-setting %s %s" % [name, lua_value])).strip_edges()
+	if not is_inside_tree():
+		return
+	if link.get("last_ok") == false:
+		_show_message("The setting wasn't changed", NO_ANSWER)
+	elif not said.begins_with(UNKNOWN):
+		if said != "":
+			_show_message("The setting wasn't changed", said)
+	elif str(link.get_meta(LUA, "")) == "ran":
+		_set_by_lua(link, name, lua_value, false)
+	else:
+		_ask_to_change(_set_by_lua.bind(link, name, lua_value, true))
+
+
+func _set_by_lua(link: Object, name: String, lua_value: String, agreed: bool) -> void:
+	const DONE := "changed"
+	var command := "/sc __factorio-3d-bridge__ settings.global[\"%s\"] = {value = %s} rcon.print('%s')" % [name, lua_value, DONE]
+	var reply := str(await link.run(get_tree(), command)).strip_edges()
+	if reply == "" and link.get("last_ok") != false:
+		link.set_meta(LUA, "held")  # Factorio doesn't run a save's first one
+		if not agreed:
+			if is_inside_tree():
+				_ask_to_change(_set_by_lua.bind(link, name, lua_value, true))
+			return
+		if is_inside_tree():
+			reply = str(await link.run(get_tree(), command)).strip_edges()
+	if reply != "":
+		link.set_meta(LUA, "ran")
+	if reply != DONE and is_inside_tree():
+		_show_message("The setting wasn't changed", reply if reply != "" else NO_ANSWER)
 
 
 func _camera_legacy() -> void:
 	var grid := _grid()
-	_dropdown(grid, "View when a game starts", "camera", "default_view", [["Angled view", "angled"], ["Factorio's view", "factorio"], ["First person", "first_person"]], "F6 and F5 switch in the game")
-	_dropdown(grid, "Projection", "camera", "orthographic", [["Perspective", false], ["Orthographic", true]], "for the angled view; Factorio's view (F6) is always orthographic; F7 switches")
-	_dropdown(grid, "Projection on the map", "camera", "map_orthographic", [["Perspective", false], ["Orthographic", true]], "the remote view, zoomed in from the map; F7 there switches it")
-	_dropdown(grid, "Projection in first person", "camera", "first_person_orthographic", [["Perspective", false], ["Orthographic", true]], "F7 in first person switches it")
+	_dropdown(grid, "View when a game starts", "camera", "default_view", [["Angled view", "angled"], ["Factorio's view", "factorio"], ["First person", "first_person"]], "from the next game; F6 and F5 switch in the game")
+	_dropdown(grid, "Projection", "camera", "orthographic", [["Perspective", false], ["Orthographic", true]], "for the angled view; F6 turns orthographic on or off in every view")
+	_dropdown(grid, "Projection on the map", "camera", "map_orthographic", [["Perspective", false], ["Orthographic", true]], "the remote view, zoomed in from the map; F6 switches it too")
+	_dropdown(grid, "Projection in first person", "camera", "first_person_orthographic", [["Perspective", false], ["Orthographic", true]], "F6 switches it too")
 	_slider(grid, "Furthest zoom", "camera", "max_zoom", 60.0, 400.0, 10.0, func(v: float) -> String: return "%d tiles" % int(v), false, false, "the default is 140; far out, more of the world must be drawn")
 	_check(grid, "Auto-swap map between 2D and 3D on zoom", "camera", "map_auto_swap", "zooming all the way in on the 2D map drops into 3D, and zooming out past the distance below goes back to 2D; off uses the 2D/3D button in the top bar")
 	_slider(grid, "Zoom out to the map at", "camera", "map_zoom_out", 80.0, 480.0, 10.0, func(v: float) -> String: return "%d tiles" % int(v), false, false, "the view zoomed in from the map goes back to the map when zoomed out this far; the default is 240")
@@ -1600,7 +2246,7 @@ func _factorio_legacy() -> void:
 	_row(grid, "Factorio (factorio.exe or its folder)", exe)
 	var in_use := Paths.factorio_exe()
 	var ok := in_use != "" and FileAccess.file_exists(in_use)
-	var status := Kit.label(("Using " + in_use) if ok else "Factorio not found: set the path above")
+	var status := Kit.label(("Using " + in_use) if ok else ("Factorio not found: set the path above" if Paths.proton_problem(in_use) == "" else "Only Factorio for Windows (Proton): Zenith needs the Linux one"))
 	status.add_theme_color_override("font_color", Kit.DISABLED_TEXT if ok else Kit.RED_TEXT)
 	_row(grid, "", status)
 	var graphics := Kit.label("")
@@ -1626,12 +2272,18 @@ func _factorio_legacy() -> void:
 	exe.focus_exited.connect(show)
 	var data := MenuKit.textbox(str(Settings.get_value("factorio", "server_data")), Paths.default_server_data_dir())
 	data.custom_minimum_size.x = Kit.px(420)
+	data.name = "factorio-server_data"
 	_on_text(data, "factorio", "server_data")
-	_row(grid, "Server data folder", data)
+	_row(grid, "Server data folder", data, "from the next server start")
 	var saves := MenuKit.textbox(str(Settings.get_value("factorio", "saves")), Paths.default_saves_dir())
 	saves.custom_minimum_size.x = Kit.px(420)
 	_on_text(saves, "factorio", "saves")
 	_row(grid, "Saves folder", saves)
+	_row(grid, "Factorio's saves", _save_mode_box(), SAVE_MODE_NOTE)
+	_row(grid, "Back up before saving", _backup_when_box(), BACKUP_WHEN_NOTE)
+	_row(grid, "Zenith's own worlds", _combine_button(), COMBINE_NOTE)
+	_row(grid, "Before overwriting a save", _ask_again_button(), ASK_AGAIN_NOTE)
+	_row(grid, "Facts about your worlds", _world_facts_box(), WORLD_FACTS_NOTE)
 	var port := SpinBox.new()
 	port.name = "factorio-port_base"
 	port.min_value = 1024
@@ -1639,7 +2291,7 @@ func _factorio_legacy() -> void:
 	port.value = int(Settings.get_value("factorio", "port_base"))
 	port.custom_minimum_size = Kit.pxv(160, 28)
 	port.value_changed.connect(func(v: float) -> void: Settings.set_value("factorio", "port_base", int(v)))
-	_row(grid, "First port for servers", port, "four free ports from here up")
+	_row(grid, "First port for servers", port, "four free ports from here up, from the next server start")
 	# Factorio's own settings (its config.ini) are the defaults in the other tabs (factorio_settings.gd).
 	var use := MenuKit.checkbox("", bool(Settings.get_value("factorio", "use_factorio_settings")))
 	use.name = "factorio-use_factorio_settings"
@@ -1748,7 +2400,8 @@ func _controls() -> void:
 		Sfx.play_ui("gui-checkbox-click")
 		Settings.set_value("factorio", Controls.OLD_KEYS_SETTING, on)
 		_open_tab.call_deferred(_tab))
-	_card_row(c_keys["advanced"], "Zenith 0.2.2's keys", old, ("On for this run (--keys-defaults=old). " if Controls.old_defaults_forced() else "") + "The keys Zenith had before it followed Factorio 2.1's defaults: the arrow keys walk and pan the map, / opens the console, Keypad Enter gets in and out of vehicles, M opens the map (not Tab), Tab is Next weapon and C is Shoot selected. Of Factorio's controls only the keys you changed there are used, not its defaults. A binding changed on this page still wins.")
+	_card_dropdown(kp, "Change quality with", "interface", "quality_wheel", QUALITY_WHEEL_CHOICES, QUALITY_WHEEL_NOTE)
+	_card_row(c_keys["advanced"], "Zenith 0.2.2's keys", old, ("On for this run (--keys-defaults=old). " if Controls.old_defaults_forced() else "") + "The keys Zenith had before it followed Factorio 2.1's defaults: the arrow keys walk and pan the map, / opens the console, Keypad Enter gets in and out of vehicles, M opens the map (not Tab), Tab is Next weapon, C is Shoot selected, Alt+R is the rail layer (not G), Ctrl+= and Ctrl+- are the UI scale, F1 shows Zenith's help and F2 opens Factoriopedia. Of Factorio's controls only the keys you changed there are used, not its defaults. A binding changed on this page still wins.")
 	_finish_category_card(c_keys)
 
 	var c_drive := _category_card(cols[1], "controls-driving", "Driving")
@@ -1791,7 +2444,7 @@ func _controls() -> void:
 	for action in Settings.bindable_actions():
 		named[ControlsInfo.name_of(action)] = true
 	for group in ControlsInfo.groups():  # Zenith's groups, then each add-on's (scripts/addons/)
-		var fixed: Array = ControlsInfo.FIXED.filter(func(f: Array) -> bool: return f[0] == group and not named.has(f[1]))
+		var fixed: Array = ControlsInfo.fixed_rows(group).filter(func(f: Array) -> bool: return f.size() > 3 or not named.has(f[1]))
 		if not by_group.has(group) and fixed.is_empty():
 			continue
 		var card := _category_card(_pane, "controls-group-" + _slug(group), group)
@@ -1823,6 +2476,8 @@ func _interface() -> void:
 		"Factorio's original UI by default, or follows Look / picks a skin.|Off ('Factorio (Classic)'): keeps Factorio's original UI unchanged. 'Follow look (Auto)' switches window frames, buttons, and menus to match Cozy, Cell Shaded, or Grim Industrial looks automatically.")
 	_card_check(la, "Custom item icons from model packs", "interface", "pack_icons",
 		"Uses the UI item, fluid, recipe, signal, and tab icons carried by active model packs (such as Cozy).|Off: Factorio's own icons everywhere, whatever the packs carry.")
+	_card_check(la, "Recommend add-ons for a world's mods", "interface", "addon_recommend",
+		"When a world has mods an installed add-on was made for and that add-on is off, a small window offers to switch it on.|Off: no window. Zenith never switches an add-on on by itself.")
 	_finish_category_card(c_look)
 
 	var c_tips := _category_card(cols[0], "interface-tooltips", "Tooltips")
@@ -1839,10 +2494,12 @@ func _interface() -> void:
 	var c_other := _category_card(cols[0], "interface-other", "Other")
 	var oa: VBoxContainer = c_other["advanced"] if old_more else c_other["primary"]
 	_card_slider(c_other["primary"], "Chat message delay", "interface", "message_delay", 1.0, 20.0, 0.5, func(v: float) -> String: return ("%d s" % roundi(v)) if is_equal_approx(v, roundf(v)) else "%.1f s" % v)
+	_card_check(c_other["primary"], "Refusals at the pointer", "interface", "refusal_at_pointer",
+		"\"Out of reach\" and other refused actions as flying text at the pointer (the crosshair in first person), as Factorio; off: at the top of the screen")
 	_card_check(c_other["primary"], "Enable recipe notifications", "interface", "recipe_notifications",
 		"the recipes a research unlocks are marked in the crafting panel and on their group's tab until the mouse goes over them")
 	_card_check(oa, "Auto check for updates on open", "interface", "update_check",
-		"off by default: nothing is requested until you click \"Check for updates\" in the main menu. On: asks GitHub's public release page when the menu opens, at most once in 6 hours; sends nothing about you; --update-check=off")
+		"off by default: nothing is requested until you click \"Check for updates\" in the main menu. On: asks GitHub's public release page when the menu opens, at most once in 6 hours, and once in a world with a mod Zenith has models for, whether they are out; sends nothing about you; --update-check=off")
 	_finish_category_card(c_other)
 
 	var c_map := _category_card(cols[0], "interface-map-view", "Map view")
@@ -1860,18 +2517,29 @@ func _interface() -> void:
 	_card_check(ip, "Smart belt building", "interface", "smart_belt_building", "dragged belts jump obstacles with undergrounds")
 	_card_check(ip, "Lock belt building to straight line", "interface", "lock_belt_straight",
 		"dragged belts keep to the held belt's line, as in Factorio (R turns it); off, they follow the cursor round corners")
+	_card_check(ip, "Paste again along a drag", "interface", "paste_drag",
+		"hold the button and drag while pasting: more copies side by side, as with a held blueprint; off, one paste a click")
+	_card_check(ip, "Keep a new blueprint in the hand", "interface", "new_blueprint_in_hand",
+		"the blueprint made with Alt+B and a drag is in the hand, ready to place, as in Factorio; off, it only goes into the inventory")
+	_card_check(ip, "E confirms the open window", "interface", "e_confirms",
+		"E presses the green button of a blueprint's, map tag's, import or undo window, as in Factorio; off, E closes a blueprint, import or undo window without its button (changes are lost) and leaves a map tag open")
 	_card_check(ip, "Always keep player's main inventory sorted", "interface", "auto_sort_inventory",
 		"sorts and merges stacks in the character's main inventory automatically")
 	_card_check(ip, "Always keep other inventories sorted", "interface", "auto_sort_containers",
 		"sorts and merges stacks in open chests, cargo wagons, vehicle trunks and trash slots")
 	_card_check(ip, "Pick ghost item if no items are available", "interface", "pick_ghost_cursor",
 		"When selecting a buildable item from the quickbar or when using the pipette tool, if you have no items of that type, a ghost will be placed in the cursor instead.")
+	_card_check(ip, "Pipette also picks tiles, water, ore and items on the ground", "interface", "pipette_terrain",
+		"Q over a laid floor tile takes its item, over water the offshore pump, over ore or oil the fastest mining drill you have (or have unlocked), over an item on the ground that item, as in Factorio. Off: only buildings and vehicles.")
 	_card_check(ia, "Quick pipette", "interface", "quick_pipette",
 		"a quickbar key on an empty slot pipettes the entity or item under the mouse into that slot")
 	_card_check(ia, "Zoom towards the cursor where possible", "interface", "zoom_to_cursor",
 		"the wheel zooms about the point under the mouse: the map, the remote view and the view round the character, which comes back onto the character once it moves")
 	_card_check(ia, "Show undo/redo confirmation dialogs", "interface", "undo_confirm",
 		"Shows a confirmation dialog before undoing or redoing an action more than a minute old (Factorio's also shows a preview).")
+	_card_check(ia, "Pause the game while the menu is open", "interface", "pause_in_menu",
+		"only in a game you play alone")
+	_card_check(ia, "Freeze the picture while paused", "interface", "pause_still", "water, belts, smoke and grass stand still too")
 	_card_check(ia, "Vehicle: opposite key brakes and holds", "interface", "vehicle_brake_hold",
 		"driving: S while going forward (W while reversing) brakes to a stop and stays stopped until let go|Not Factorio's way: there the opposite key brakes and then reverses. With this on, the key brakes the car, tank or locomotive to a stop and holds it there until you let go; pressing it again from a stop drives that way. Off by default; --vehicle-brake-hold=on|off sets it for one run.")
 	_finish_category_card(c_act)
@@ -1882,6 +2550,7 @@ func _interface() -> void:
 	_card_check(ap, "Show inserter arrows in \"Alt-mode\"", "interface", "alt_inserter_arrows", "where each inserter picks up and drops")
 	_card_check(ap, "Show pump arrows in \"Alt-mode\"", "interface", "alt_pump_arrows", "the way each pump moves its fluid")
 	_card_check(ap, "Show machine arrows in \"Alt-mode\"", "interface", "alt_machine_arrows", "machines' fluid inputs and outputs, a recycler's output side")
+	_card_check(ap, "Show combinator settings in \"Alt-mode\"", "interface", "alt_combinators", "what constant combinators are set to send, as icons over them")
 	_finish_category_card(c_alt)
 
 	# Column 2: Visualization, 3D client
@@ -1893,13 +2562,14 @@ func _interface() -> void:
 	_card_check(vp, "Show fluid pipeline visualization when selected", "interface", "fluid_vis_selected", "When hovering over an entity, show that entity's fluid pipelines.")
 	_card_check(vp, "Show turret radius when blueprinting", "interface", "turret_radius", "A held blueprint shows its turrets' ranges. A held turret always shows its range and its neighbours', and a turret under the mouse its own.")
 	_card_check(vp, "Show rail block visualization", "interface", "rail_block_vis", "A held rail signal or train stop colours the rail blocks round it.")
-	_card_check(va, "Show mouse and keyboard control hints", "interface", "show_help", "F1; the client's help panel, hidden while a window is open")
+	_card_check(va, "Show mouse and keyboard control hints", "interface", "show_help", _help_note())
 	_card_check(va, "Show missing logistic network icon", "interface", "missing_network_icon", "Factorio's icon over logistic chests that are in no logistic network.")
+	_card_check(va, "Show mods' drawings", "interface", "mod_drawings", "What mods paint in the world near you: range circles, labels, lines. Experimental: its cost is not measured yet.")
 	_card_slider(va, "Train visualization length", "interface", "train_vis_length", 0, FactorioSettings.WAGONS_MAX, 1, func(v: float) -> String: return "%d" % roundi(v), false, false,
 		"Number of wagons to be visualized when building near rails.")
 	_finish_category_card(c_vis)
 
-	var c_hud := _category_card(cols[2], "interface-client", "3D client")
+	var c_hud := _category_card(cols[0] if two_columns() else cols[2], "interface-client", "3D client")
 	var hp: VBoxContainer = c_hud["primary"]
 	var ha: VBoxContainer = c_hud["advanced"] if old_more else c_hud["primary"]
 	_card_check(hp, "Shortcut bar", "interface", "shortcut_bar", "right of the quickbar")
@@ -1935,9 +2605,10 @@ func _other() -> void:
 	if interval > 0 and not [1, 2, 5, 10, 15, 20, 30, 60].has(interval):
 		intervals.append(["%d min" % interval, interval])
 		intervals.sort_custom(func(a: Array, b: Array) -> bool: return int(a[1]) < int(b[1]))
-	_card_dropdown(sp, "Autosave interval", "factorio", "autosave_interval", intervals, "servers started from the menu")
-	_card_slider(sp, "Autosave slots", "factorio", "autosave_slots", 1, 20, 1, func(v: float) -> String: return "%d" % int(v))
-	_card_check(c_server["advanced"], "Verbose logging", "factorio", "verbose_logging", "the server's factorio-current.log")
+	_card_dropdown(sp, "Autosave interval", "factorio", "autosave_interval", intervals, "servers started from the menu, from the next server start")
+	_card_slider(sp, "Autosave slots", "factorio", "autosave_slots", 1, 20, 1, func(v: float) -> String: return "%d" % int(v), false, false,
+		"from the next server start")
+	_card_check(c_server["advanced"], "Verbose logging", "factorio", "verbose_logging", "the server's factorio-current.log, from the next server start")
 	_card_dropdown(sp, "Split CPU cores between Factorio and Zenith", "factorio", "core_split", [["Auto", "auto"], ["Off", "off"]],
 		"on a hybrid CPU (big and small cores) Factorio on the big cores, Zenith on every core|Servers started from the menu: on a CPU with big and small cores, Factorio's process is kept on the big cores so its game tick isn't put on a small core beside Zenith's load (a laptop went from 51 to 59 UPS). Zenith itself keeps every core. Off: wherever the operating system puts it. Applies from the next start; if the game stays under 55 UPS for 10 s with it on, Factorio gets every core back and a notice says so.")
 	_card_check(c_server["advanced"], "Core split notices", "factorio", "core_split_notice", "a notice when the split is undone or can't be set")
@@ -1956,7 +2627,7 @@ func _other() -> void:
 		copy.text = "Copied"
 	copy.pressed.connect(on_copy)
 	_card_row(wp, "Start Zenith from Factorio", copy,
-		"for Factorio's launch options in Steam|Ctrl+F9 in Factorio starts Zenith only when Factorio was started through Zenith's launcher. Paste this in Steam: Factorio > Properties > Launch options, in place of what is there, and restart Factorio. It opens the bridge's UDP port too, and it is the same line on every PC: Zenith keeps the launcher in Windows' ProgramData folder (its Zenith folder) and updates it each time it starts.")
+		"for Factorio's launch options in Steam|Ctrl+F9 in Factorio starts Zenith only when Factorio was started through Zenith's launcher. Paste this in Steam: Factorio > Properties > Launch options, in place of what is there, and restart Factorio. It opens the bridge's UDP port too, and Zenith keeps the start script in your own user folder and updates it each time it starts. A line copied earlier keeps working.")
 	_finish_category_card(c_swap)
 
 
@@ -1964,7 +2635,7 @@ func _other() -> void:
 const MOD_SETTING_CARDS := [
 	["mod-streaming", "Streaming", ["f3d-surface", "f3d-chunks-per-tick", "f3d-bytes-per-tick", "f3d-max-focus-radius"], []],
 	["mod-updates", "Updates", ["f3d-mover-interval", "f3d-detail-radius", "f3d-detail-interval"], ["f3d-mover-rescan", "f3d-spread-jobs", "f3d-binary-messages"]],
-	["mod-player", "Player", ["f3d-player", "f3d-starter-kit", "f3d-character-corpses"], ["f3d-act-as-player"]],
+	["mod-player", "Player", ["f3d-player", "f3d-starter-kit", "f3d-character-corpses"], ["f3d-act-as-player", "f3d-enforce-permissions", "f3d-chat-as-player"]],
 ]
 
 
@@ -1974,21 +2645,15 @@ func _mod_settings() -> void:
 		_index_mod_settings_static(true)
 		return
 	if rcon == null or (not rcon.is_open() and not (load("res://scripts/menu/rcon.gd").rcon_safe() and rcon.has_method("can_reconnect") and rcon.can_reconnect())):
-		_note("The bridge mod's map settings can be changed here while you play a game started from this menu. In other games, type them in the server's console, for example /c settings.global[\"f3d-chunks-per-tick\"] = {value = 2}.")
+		_mod_settings_without_rcon()
 		return
 	var status := Kit.label("Reading the server's settings…")
 	status.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	_pane.add_child(status)
 	_register_legacy_note(status)
-	var names: Array = MOD_SETTINGS.map(func(m: Array) -> String: return "\"%s\"" % m[0])
-	var reply: String = await rcon.run(get_tree(), "/sc local o = {} for _, n in pairs({%s}) do o[n] = settings.global[n].value end rcon.print(helpers.table_to_json(o))" % ", ".join(names))
-	if not is_inside_tree() or TABS[_tab] != "Mod settings" or use_old_settings_layout() or not is_instance_valid(status):
-		return
-	var values = JSON.parse_string(reply.strip_edges())
+	var values = await _read_mod_settings(status)
 	if not values is Dictionary:
-		status.text = "The server didn't answer: " + reply.strip_edges()
 		return
-	status.text = "Changes are sent to the server at once (settings.global)."
 	var by_name := {}
 	for m in MOD_SETTINGS:
 		by_name[m[0]] = m
@@ -2010,6 +2675,7 @@ func _mod_settings() -> void:
 		for m in rest:
 			_card_row(card["primary"], m[1], _mod_setting_control(m, values.get(m[0], m[3])), "default %s" % str(m[3]))
 		_finish_category_card(card)
+	await _add_other_mods(status)
 	if search_enabled() and _search_query.strip_edges() != "":
 		_apply_search()
 
@@ -2018,16 +2684,16 @@ func _camera() -> void:
 	var cols := _card_columns(3, "Camera")
 	var c_view := _category_card(cols[0], "camera-view", "View")
 	var vp: VBoxContainer = c_view["primary"]
-	_card_dropdown(vp, "View when a game starts", "camera", "default_view", [["Angled view", "angled"], ["Factorio's view", "factorio"], ["First person", "first_person"]], "F6 and F5 switch in the game")
+	_card_dropdown(vp, "View when a game starts", "camera", "default_view", [["Angled view", "angled"], ["Factorio's view", "factorio"], ["First person", "first_person"]], "from the next game; F6 and F5 switch in the game")
 	_card_slider(vp, "Furthest zoom", "camera", "max_zoom", 60.0, 400.0, 10.0, func(v: float) -> String: return "%d tiles" % int(v), false, false, "the default is 140; far out, more of the world must be drawn")
 	_card_slider(c_view["advanced"], "Add-ons' camera motion", "camera", "addon_motion", 0.0, 100.0, 5.0, func(v: float) -> String: return "%d%%" % int(v), false, true, "scales the bob, sway and shake add-ons put on the camera; 0% for none")
 	_finish_category_card(c_view)
 
-	var c_proj := _category_card(cols[1], "camera-projection", "Projection")
+	var c_proj := _category_card(cols[0] if two_columns() else cols[1], "camera-projection", "Projection")
 	var pp: VBoxContainer = c_proj["primary"]
-	_card_dropdown(pp, "Projection", "camera", "orthographic", [["Perspective", false], ["Orthographic", true]], "for the angled view; Factorio's view (F6) is always orthographic; F7 switches")
-	_card_dropdown(pp, "Projection on the map", "camera", "map_orthographic", [["Perspective", false], ["Orthographic", true]], "the remote view, zoomed in from the map; F7 there switches it")
-	_card_dropdown(pp, "Projection in first person", "camera", "first_person_orthographic", [["Perspective", false], ["Orthographic", true]], "F7 in first person switches it")
+	_card_dropdown(pp, "Projection", "camera", "orthographic", [["Perspective", false], ["Orthographic", true]], "for the angled view; F6 turns orthographic on or off in every view")
+	_card_dropdown(pp, "Projection on the map", "camera", "map_orthographic", [["Perspective", false], ["Orthographic", true]], "the remote view, zoomed in from the map; F6 switches it too")
+	_card_dropdown(pp, "Projection in first person", "camera", "first_person_orthographic", [["Perspective", false], ["Orthographic", true]], "F6 switches it too")
 	_finish_category_card(c_proj)
 
 	var c_mouse := _category_card(cols[2], "camera-mouse", "Mouse")
@@ -2055,7 +2721,7 @@ func _factorio() -> void:
 	_card_row(fp, "Factorio (factorio.exe or its folder)", exe)
 	var in_use := Paths.factorio_exe()
 	var ok := in_use != "" and FileAccess.file_exists(in_use)
-	var status := _card_note(fp, ("Using " + in_use) if ok else "Factorio not found: set the path above")
+	var status := _card_note(fp, ("Using " + in_use) if ok else ("Factorio not found: set the path above" if Paths.proton_problem(in_use) == "" else "Only Factorio for Windows (Proton): Zenith needs the Linux one"))
 	if not ok:
 		status.add_theme_color_override("font_color", Kit.RED_TEXT)
 	var graphics := _card_note(fp, "")
@@ -2102,13 +2768,19 @@ func _factorio() -> void:
 	var data := MenuKit.textbox(str(Settings.get_value("factorio", "server_data")), Paths.default_server_data_dir())
 	data.custom_minimum_size.x = Kit.px(200)
 	data.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	data.name = "factorio-server_data"
 	_on_text(data, "factorio", "server_data")
-	_card_row(vp, "Server data folder", data)
+	_card_row(vp, "Server data folder", data, "from the next server start")
 	var saves := MenuKit.textbox(str(Settings.get_value("factorio", "saves")), Paths.default_saves_dir())
 	saves.custom_minimum_size.x = Kit.px(200)
 	saves.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_on_text(saves, "factorio", "saves")
 	_card_row(vp, "Saves folder", saves)
+	_card_row(vp, "Factorio's saves", _save_mode_box(), SAVE_MODE_NOTE)
+	_card_row(vp, "Back up before saving", _backup_when_box(), BACKUP_WHEN_NOTE)
+	_card_row(vp, "Zenith's own worlds", _combine_button(), COMBINE_NOTE)
+	_card_row(vp, "Before overwriting a save", _ask_again_button(), ASK_AGAIN_NOTE)
+	_card_row(vp, "Facts about your worlds", _world_facts_box(), WORLD_FACTS_NOTE)
 	var port := SpinBox.new()
 	port.name = "factorio-port_base"
 	port.min_value = 1024
@@ -2116,15 +2788,25 @@ func _factorio() -> void:
 	port.value = int(Settings.get_value("factorio", "port_base"))
 	port.custom_minimum_size = Kit.pxv(160, 28)
 	port.value_changed.connect(func(v: float) -> void: Settings.set_value("factorio", "port_base", int(v)))
-	_card_row(vp, "First port for servers", port, "four free ports from here up")
+	_card_row(vp, "First port for servers", port, "four free ports from here up, from the next server start")
 	_card_note(vp, "The server keeps its config, logs, mods and RCON password in the data folder, apart from your normal game, so both can run at once. Leave a field empty for the default.")
 	_finish_category_card(c_servers)
 
 
 # --- card helpers for the other tabs ---------------------------------------------------------
 
+## Factorio's settings pages are two columns (--settings-two-columns=off: three, as before). Graphics
+## keeps its three.
+static func two_columns() -> bool:
+	return Switches.on("--settings-two-columns")
+
+
 ## `count` equal columns of category cards under the pane, named <prefix>Columns / <prefix>Col<i>.
+## Asked for three on a page of two columns, the second column is returned as the third too.
 func _card_columns(count: int, prefix: String) -> Array[VBoxContainer]:
+	var folded := count == 3 and not prefix.begins_with("Graphics") and two_columns()
+	if folded:
+		count = 2
 	var cols_box := HBoxContainer.new()
 	cols_box.name = prefix + "Columns"
 	cols_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -2141,6 +2823,8 @@ func _card_columns(count: int, prefix: String) -> Array[VBoxContainer]:
 		col.add_theme_constant_override("separation", Kit.px(10))
 		cols_box.add_child(col)
 		cols.append(col)
+	if folded:
+		cols.append(cols[1])
 	return cols
 
 
@@ -2158,6 +2842,52 @@ func _card_note(parent: VBoxContainer, text: String) -> Label:
 	else:
 		_search_standalone_notes.append(n)
 	return n
+
+
+## The line under "Ground textures from model packs" while the look decides it, and the box kept to what is in force:
+## a look's pack can come into use later (still being checked or unpacked), with no setting changing.
+func _pack_tiles_note(box: CheckBox) -> void:
+	var note := Kit.label("")
+	note.name = "PackTilesNote"
+	note.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
+	note.add_theme_font_size_override("font_size", Kit.px(12))
+	var line := box.get_meta(&"row_box", null) as Control
+	if line == null:
+		box.get_parent().add_child(note)
+	else:
+		var title := box.get_meta(&"row_title") as Control
+		var both := VBoxContainer.new()
+		both.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		both.add_theme_constant_override("separation", 0)
+		line.remove_child(title)
+		both.add_child(title)
+		note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		both.add_child(note)
+		line.add_child(both)
+		line.move_child(both, 0)
+	var timer := Timer.new()
+	timer.wait_time = 0.5
+	timer.autostart = true
+	timer.ignore_time_scale = true  # (a paused game's clock stands, menu_pause.gd)
+	timer.timeout.connect(_show_pack_tiles)
+	box.add_child(timer)
+	_show_pack_tiles(box, note)
+
+
+func _show_pack_tiles(box: CheckBox = null, note: Label = null) -> void:
+	if box == null:
+		if not is_instance_valid(_pane):
+			return
+		box = _pane.find_child("graphics-pack_tiles", true, false) as CheckBox
+		note = _pane.find_child("PackTilesNote", true, false) as Label
+		if box == null or note == null:
+			return
+	var on := bool(Settings.get_value("graphics", "pack_tiles"))
+	if box.button_pressed != on:
+		box.set_pressed_no_signal(on)
+	note.visible = on and not Settings.pack_tiles_chosen()
+	if note.visible:
+		note.text = "On because of the %s look" % Looks.display_name(_graphics_look())
 
 
 ## `_ui_check` in a card: a ui_settings.gd (map/...) switch.
@@ -2297,6 +3027,14 @@ func _check(grid: GridContainer, text: String, section: String, key: String, not
 	return c
 
 
+const REVEAL_NOTE := "How far around your character the map is explored as you walk. More brings the mist over unexplored ground in later. With several teams on a server it's always 5 × 5."
+
+
+static func _reveal_text(v: float) -> String:
+	var n := int(v) * 2 + 1
+	return "%d chunks (%d × %d)%s" % [int(v), n, n, ", as Factorio" if int(v) == 2 else ""]
+
+
 ## View distance's value in Factorio's warning colour: red past VIEW_RADIUS_SLIDER_MAX (10)
 ## when a custom higher value is typed; transparent (the theme's colour) up to it.
 static func view_distance_tint(v: float) -> Color:
@@ -2313,23 +3051,22 @@ static func distant_horizon_tint(v: float) -> Color:
 	return Color(0, 0, 0, 0)
 
 
-## Updates Entity distance and Belt item distance caps when View distance changes, clamping
-## any higher value down to View distance in tiles.
-static func _sync_distance_caps(vr: float, entity_ed: Dictionary, belt_ed: Dictionary) -> void:
-	var view_tiles := float(maxi(32, int(roundi(vr)) * 32))
-	var entries := [["entity_radius", entity_ed], ["belt_distance", belt_ed]]
-	for entry: Array in entries:
-		var key: String = entry[0]
-		var ed: Dictionary = entry[1]
-		if ed.is_empty():
+var _distance_rows := {}  # the rows of Settings.FOLLOWS_VIEW on this page
+
+
+## Their highest values when View distance changes, any higher value cut down to it.
+static func _sync_distance_caps(vr: float, rows: Dictionary) -> void:
+	for key: String in rows:
+		var ed: Dictionary = rows[key]
+		var cap := Settings.distance_cap(key, vr)
+		if ed.is_empty() or not is_instance_valid(ed["slider"]):
 			continue
+		(ed["set_max"] as Callable).call(cap, cap)
 		if key == "belt_distance" and BeltLaneLayer.is_view_radius() and bool(Settings.get_value("graphics", "belt_camera")):
-			(ed["set_max"] as Callable).call(view_tiles, view_tiles)
 			continue
-		var cur := float((ed["get_value"] as Callable).call())
-		(ed["set_max"] as Callable).call(view_tiles, view_tiles)
-		if cur > view_tiles:
-			Settings.set_value("graphics", key, int(view_tiles))
+		if float(Settings.get_value("graphics", key)) > cap:
+			Settings.set_value("graphics", key, int(cap))
+		(ed["set_value"] as Callable).call(float(Settings.get_value("graphics", key)))  # (saved higher than it showed until now)
 
 
 ## `live`: applied while dragging (saved on release); otherwise set on release. `tint`, if given,
@@ -2386,7 +3123,7 @@ func _dropdown(grid: GridContainer, text: String, section: String, key: String, 
 
 
 ## A dropdown (`_dropdown`, named section-key) shows the setting's value again, when it was changed
-## elsewhere (F7's projection).
+## elsewhere (F6's projection).
 func _show_choice(section: String, key: String) -> void:
 	if not is_instance_valid(_pane):
 		return
@@ -2488,8 +3225,13 @@ func _ask_before_dlss(o: OptionButton) -> void:
 		if Upscalers.needs_consent(value):
 			_ask_dlss_consent(value)
 			return
-		Settings.set_value("graphics", "upscaler", value)
-		Settings.apply_window(get_tree().root)
+		var choose := func() -> void:
+			Settings.set_value("graphics", "upscaler", value)
+			Settings.apply_window(get_tree().root)
+		if Upscalers.resolve(value) == "dlss":
+			_say_dlss_starts(choose)
+		else:
+			choose.call()
 	o.item_selected.connect(on_selected)
 	_grey_upscalers(o)
 
@@ -2501,6 +3243,7 @@ func _ask_dlss_consent(value: String) -> void:
 	layer.layer = 110  # over the menus and the game's UI
 	layer.name = "DlssConsentPrompt"
 	var o := MenuKit.overlay(0.35)
+	o.theme = MenuKit.theme()  # no theme passes through a CanvasLayer
 	layer.add_child(o)
 	var parts := MenuKit.window(DLSS_PROMPT_TITLE)
 	MenuKit.overlay_center(o).add_child(parts[0])
@@ -2521,13 +3264,46 @@ func _dlss_prompt_answer(value: String, yes: bool) -> void:
 	Sfx.play_ui("gui-click" if yes else "gui-back")
 	_close_dlss_prompt()
 	if yes:
-		Settings.set_dlss_consent(true)
-		Settings.set_value("graphics", "upscaler", value)
-		Settings.apply_window(get_tree().root)
-		_open_tab.call_deferred(_tab)  # the "NVIDIA updater: allowed" row shows
+		_say_dlss_starts(func() -> void:
+			Settings.set_dlss_consent(true)
+			Settings.set_value("graphics", "upscaler", value)
+			Settings.apply_window(get_tree().root)
+			_open_tab.call_deferred(_tab))  # the "NVIDIA updater: allowed" row shows
 	else:
 		_show_choice("graphics", "upscaler")
 		_grey_upscaler_rows()
+
+
+const DLSS_STARTS_TEXT := "Zenith gets DLSS ready. This can take up to a minute the first time."
+const DLSS_STARTS_FRAMES := 4  # drawn with the line before DLSS starts: the renderer's thread is up to two behind
+var _dlss_starts: CanvasLayer = null
+
+
+## The first time DLSS draws in a run the picture stands still while NVIDIA's runtime starts (DlssHost.started): a line
+## says so first, then `choose` saves and applies the choice, and the line goes once DLSS has drawn or can't.
+func _say_dlss_starts(choose: Callable) -> void:
+	if DlssHost.started or is_instance_valid(_dlss_starts):
+		choose.call()
+		return
+	var layer := CanvasLayer.new()
+	layer.layer = 110
+	layer.name = "DlssStarts"
+	var o := MenuKit.overlay(0.35)
+	o.theme = MenuKit.theme()
+	layer.add_child(o)
+	var parts := MenuKit.window(DLSS_PROMPT_TITLE)
+	MenuKit.overlay_center(o).add_child(parts[0])
+	(parts[1] as VBoxContainer).add_child(MenuKit.paragraph(DLSS_STARTS_TEXT, 460))
+	add_child(layer)
+	_dlss_starts = layer
+	for i in DLSS_STARTS_FRAMES:
+		await get_tree().process_frame
+	choose.call()
+	for i in DlssHost.GIVE_UP_FRAMES + 30:
+		await get_tree().process_frame
+		if not DlssHost.running(get_tree().root) or int(DlssHost.stats(get_tree().root).get("evaluated", 0)) > 0:
+			break
+	layer.queue_free()
 
 
 func _close_dlss_prompt() -> void:
@@ -3248,9 +4024,42 @@ func _card_dropdown(parent: VBoxContainer, text: String, section: String, key: S
 	return o
 
 
+func _graphics_look() -> String:
+	var id := Settings.requested_look()
+	return id if Looks.looks.has(id) else "factorio"
+
+
+func _look_options() -> OptionButton:
+	var choices := Looks.choices()
+	var selected := _graphics_look()
+	var official := 2 if Looks.looks.has(Settings.ZENITH_LOOK) else 1
+	if choices.size() <= official:
+		return MenuKit.dropdown(choices, selected)
+	var o := MenuKit.dropdown([], selected)
+	var popup := o.get_popup()
+	popup.add_theme_font_override("font_separator", Kit.font("bold"))
+	popup.add_theme_font_size_override("font_separator_size", Kit.px(12))
+	popup.add_theme_color_override("font_separator_color", Kit.ORANGE)
+	o.add_separator("Official")
+	for i in choices.size():
+		if i == official:
+			o.add_separator("Add-ons")
+		var index := o.item_count
+		o.add_item(choices[i][0], index)
+		o.set_item_metadata(index, choices[i][1])
+		if choices[i][1] == selected:
+			o.select(index)
+	return o
+
+
 func _look_dropdown(parent: Control, card: bool, reopen: Callable, note: String) -> OptionButton:
-	var o := MenuKit.dropdown(Looks.choices(), Settings.get_value("graphics", "look"))
+	var o := _look_options()
 	o.name = "graphics-look"
+	if Switches.value("--look") != "":
+		o.disabled = true
+		if Switches.value("--look") == "classic":
+			o.text = "Launch override"
+		note = "This launch sets the look with --look. Start without that option to choose a different look."
 	if card:
 		o.fit_to_longest_item = false
 		o.clip_text = true
@@ -3259,6 +4068,8 @@ func _look_dropdown(parent: Control, card: bool, reopen: Callable, note: String)
 		o.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		o.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	var on_selected := func(i: int) -> void:
+		if o.disabled or o.is_item_separator(i):
+			return
 		Sfx.play_ui("gui-click")
 		var val := str(o.get_item_metadata(i))
 		var cur := str(Settings.get_value("graphics", "look"))
@@ -3266,6 +4077,7 @@ func _look_dropdown(parent: Control, card: bool, reopen: Callable, note: String)
 		if on_look_selected.is_valid() and val != cur and look_swap_needed(cur, val):
 			on_look_selected.call(val)  # front_end.gd's staged swap: model packs follow the look
 		else:
+			Settings.remember_look(cur, val)
 			Settings.set_value("graphics", "look", val)
 			reopen.call(i)
 	o.item_selected.connect(on_selected)
@@ -3318,8 +4130,8 @@ func _refresh_look_overrides() -> void:
 	if not is_instance_valid(_pane):
 		return
 	var legacy := use_old_graphics_layout()
-	_grey_for_look("graphics-clouds", "clouds", "use its Clouds slider in the Add-ons menu" if legacy else "use its Clouds slider below")
-	_grey_for_look("graphics-ssao", "ssao", "use its Ambient occlusion toggle in the Add-ons menu" if legacy else "use its Ambient occlusion toggle below")
+	_grey_for_look("graphics-clouds", "clouds", "use its Clouds slider in the Add-ons menu" if legacy else "use its Clouds slider in Look settings")
+	_grey_for_look("graphics-ssao", "ssao", "use its Ambient occlusion toggle in the Add-ons menu" if legacy else "use its Ambient occlusion toggle in Look settings")
 	var aa := _pane.find_child("graphics-antialiasing", true, false) as OptionButton
 	if aa != null:
 		_grey_msaa(aa)
@@ -3360,7 +4172,7 @@ static func _slug(text: String) -> String:
 
 
 func _add_shader_cards() -> void:
-	var look_id := str(Settings.get_value("graphics", "look"))
+	var look_id := _graphics_look()
 	var spec: Dictionary = Looks.looks.get(look_id, {})
 	var owner_id := str(spec.get("owner", ""))
 	if owner_id == "":
@@ -3407,6 +4219,7 @@ func _add_shader_cards() -> void:
 	var group_pos := 0
 	for row_i in row_count:
 		var shader_cols := HBoxContainer.new()
+		shader_cols.set_meta(&"graphics_page", "look")
 		shader_cols.name = "GraphicsShaderColumns" if row_i == 0 else "GraphicsShaderColumns%d" % row_i
 		shader_cols.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		shader_cols.add_theme_constant_override("separation", Kit.px(10))
@@ -3556,6 +4369,8 @@ func _build_shader_card(col: VBoxContainer, owner_id: String, look_name: String,
 
 func _on_search_changed(new_text: String) -> void:
 	_search_query = new_text
+	if is_instance_valid(_scroll):
+		_scroll.scroll_vertical = 0
 	if search_enabled():
 		_apply_search()
 
@@ -3611,7 +4426,10 @@ func _fixed_binding_row(grid: GridContainer, f: Array, group: String, is_card: b
 	grid.add_child(l)
 	var key := Kit.label(key_text)
 	key.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
-	key.tooltip_text = "Not rebindable yet"
+	key.tooltip_text = wrap_tooltip(str(f[3])) if f.size() > 3 else "Not rebindable yet"
+	if f.size() > 3:
+		key.mouse_filter = Control.MOUSE_FILTER_PASS
+		l.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	grid.add_child(key)
 	var s1 := Control.new()
 	var s2 := Control.new()
@@ -3660,6 +4478,9 @@ func _register_search_row(title: String, section: String, control_name: String, 
 
 
 func _index_mod_settings_static(card_mode: bool) -> void:
+	for row: Dictionary in OtherModSettings.last_rows:  # as the page listed them last in this game
+		if not _has_own_row(row):
+			_register_search_row(OtherModSettings.title(row), ModOwners.title_of(str(row["m"])), ("mod-" + str(row["n"])).validate_node_name(), [], "", false, null, {}, null, OtherModSettings.note(row))
 	var by_name := {}
 	for m in MOD_SETTINGS:
 		by_name[m[0]] = m
@@ -3744,8 +4565,14 @@ func _apply_search() -> void:
 				n.visible = true
 		if _search_empty != null and is_instance_valid(_search_empty):
 			_search_empty.visible = false
+		_show_graphics_page(_graphics_page)
+		_show_mod_tab()
 		return
 
+	_show_mod_tab()
+	if _graphics_nav.visible:
+		for button: Button in _graphics_nav.get_children():
+			button.set_pressed_no_signal(false)
 	if not _in_pre_search:
 		_pre_search_expanded = _graphics_expanded.duplicate()
 		_in_pre_search = true
@@ -3864,12 +4691,21 @@ func _scroll_and_highlight(to: String, target_label: String) -> void:
 	if c == null or not is_instance_valid(c):
 		return
 	var p: Node = c.get_parent()
+	var changed_layout := false
 	while p != null and p != _pane:
+		if p.has_meta(&"mod_kind"):
+			_mod_tab = str(p.get_meta(&"mod_kind"))
+			_show_mod_tab()
+		if p.has_meta(&"graphics_page"):
+			_show_graphics_page(str(p.get_meta(&"graphics_page")))
+			changed_layout = true
 		if p is Control and p.has_meta("graphics_more_category") and not (p as Control).visible:
 			_set_graphics_category_expanded(str(p.get_meta("graphics_more_category")), true)
-			await get_tree().process_frame
-			break
+			changed_layout = true
 		p = p.get_parent()
+	if changed_layout:
+		await get_tree().process_frame
+		await get_tree().process_frame
 	if not is_inside_tree() or not is_instance_valid(c):
 		return
 	_scroll.ensure_control_visible(c)
@@ -3882,6 +4718,7 @@ func _scroll_and_highlight(to: String, target_label: String) -> void:
 		if is_instance_valid(hl):
 			hl.modulate = Color(1.45, 1.2, 0.55, 1.0)
 			var tw := create_tween()
+			tw.set_ignore_time_scale(true)
 			tw.tween_property(hl, "modulate", Color.WHITE, 1.4)
 
 

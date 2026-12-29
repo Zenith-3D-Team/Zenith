@@ -410,6 +410,13 @@ take()
 lod_res_before = int(lod_mod.counts.resumes)
 send({"t": "lod_sub", "si": 1, "res": 2, "act": "want", "c": [[-2, -2], [1, 1]]})
 tick(1)
+# This chunk has a shore: read first, a few lines a tick (far_shore.lua), and no slice before that is done.
+lod_shore_ticks = 1
+while g.storage.f3d.lod.shore is not None and g.storage.f3d.lod.shore.w is not None and lod_shore_ticks < 10:
+    check(int(g.storage.f3d.lod.job.step) < 0, "no slice of a fine chunk while its shore is being read")
+    tick(1)
+    lod_shore_ticks += 1
+check(1 < lod_shore_ticks < 6, f"the shore of a chunk in cells of 2 takes a few ticks of a small budget: {lod_shore_ticks}")
 # Budget 50 is call_pace pressure 2 (budget.pressure()): lod.tick runs one fine slice a tick, so the first tick
 # only sets the job up (step 0) and the first strip comes on the next tick.
 lod_step_t1 = int(g.storage.f3d.lod.job.step) if g.storage.f3d.lod.job is not None else -99

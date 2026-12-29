@@ -1,7 +1,7 @@
 # What Zenith is still missing: Factorio's QOL features and UI systems
 
-Branch `audit/factorio-qol-ui`, off `rel/0.3.1` (cacfb690b), 2026-11-27. The window-by-window look is
-covered by [UI-DIFFERENCES.md](UI-DIFFERENCES.md) and the feature table by [UI-PARITY.md](UI-PARITY.md).
+Branch `audit/factorio-qol-ui`, off `rel/0.3.1` (cacfb690b), 2026-11-27. The window-by-window look and
+the feature table are separate working notes (`UI-DIFFERENCES.md`, `UI-PARITY.md`, not published).
 This report checks the *behaviours*: the small conveniences and interface systems a Factorio player
 reaches for without thinking, as of Factorio 2.1.25.
 
@@ -153,12 +153,12 @@ These are small, used every session, and mostly client-only:
 7. **T1**: couple and uncouple.
 8. **H1**: the autosave indicator.
 
-Status: all eight are built on `qol/batch1` (see [PROGRESS.md](progress/archive-0.3.x.md#qol-batch1)), each behind a switch, tested headless; none is checked against Factorio 2.1 yet.
+Status: all eight are built on `qol/batch1` (working notes: `qol-batch1`), each behind a switch, tested headless; none is checked against Factorio 2.1 yet.
 
 ## A second batch
 
-The rest, but U3 (blocked: no blueprint-parameter API) and H6 (controller play, L), is built on `qol/batch2` (see
-[PROGRESS.md](../PROGRESS.md#qol-batch2)), each behind a switch, tested headless, none checked against Factorio 2.1 in
+The rest, but U3 (blocked: no blueprint-parameter API) and H6 (controller play, L), is built on `qol/batch2`
+(working notes: `qol-batch2`), each behind a switch, tested headless, none checked against Factorio 2.1 in
 a window yet: B3, B4, B5, B6, B7, I1, I2, I3, E2, E3, E4, E5, M3, M4, M5, M6, M8, T3, U1, U2, H2, H4, H5, and the
 Interface settings above (missing network icon, pick ghost item, zoom towards the cursor, undo confirmation, total
 raw and mod owners in tooltips, recipe notifications). T2 came with the train batch (TRAIN-GAPS S3, S4). H3 was

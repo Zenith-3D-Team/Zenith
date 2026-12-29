@@ -22,7 +22,7 @@ namespace {
 
 const uint8_t WIRE_MAGIC = 0xF3;
 const int KIND_JSON = 0, KIND_DG = 1, KIND_MV = 16, KIND_BS = 17, KIND_BFAR = 18, KIND_CHUNK = 19, KIND_ENTS = 20,
-		KIND_ST = 21, KIND_IH = 22, KIND_RB = 23;
+		KIND_ST = 21, KIND_IH = 22, KIND_RB = 23, KIND_PB = 24, KIND_MST = 25;
 const int RB_STRIDE = 11, ENT_STRIDE = 5, IH_STRIDE = 4, SX_STRIDE = 7, MV_STRIDE = 5, LANE_KEYS = 8;
 const int FLAG_RELIABLE = 1;
 const int BS_FIELD_COUNT = 8;
@@ -358,7 +358,7 @@ Dictionary read_bs(const Buf &b, int flags, int64_t start, int64_t end, int vers
 				block_wide(b, lg, flat);
 				int64_t at = 0, size = (int64_t)flat.size();
 				while (at < size) {
-					if (at + 3 > size || flat[at + 2] < 1 || at + 3 + flat[at + 2] > size) {
+					if (at + 3 > size || flat[at + 2] < 1 || flat[at + 2] > size - at - 3) {
 						return none;
 					}
 					at += 3 + flat[at + 2];
@@ -410,7 +410,7 @@ Dictionary read_bs(const Buf &b, int flags, int64_t start, int64_t end, int vers
 							int64_t lanes = flat[i + 2];
 							int64_t seq = flat[i + 3];
 							int64_t n = flat[i + 5];
-							if (lanes < 1 || seq < 0 || seq >= lanes || n < 0 || (int64_t)(flat.size() - i - 6) < n * 4) {
+							if (lanes < 1 || seq < 0 || seq >= lanes || n < 0 || n > (int64_t)(flat.size() - i - 6) / 4) {
 								return none;
 							}
 							i += 6 + (size_t)n * 4;
@@ -1337,6 +1337,100 @@ static int64_t utf8_char_count(const uint8_t *p, int64_t n, bool ascii) {
 	return count;
 }
 
+// `pb` (wire version 11, belt_playback.lua): k u32; e, on, part, parts u8; the counts of items, lanes and gone lanes u32;
+// items (uid u32, item id u16, stack u8); gone lanes' keys u48; lanes (key u48, count u8, then uid u32, place u16 an item);
+// the qualities as JSON text to the end. n, l and d as JSON has them, packed.
+Dictionary read_pb(const Buf &b, int64_t start, int64_t end) {
+	Dictionary msg, none;
+	if (start + 20 > end) {
+		return none;
+	}
+	const int64_t items = b.u32(start + 8), lanes = b.u32(start + 12), gone = b.u32(start + 16);
+	int64_t p = start + 20;
+	if (p + items * 7 + gone * 6 + lanes * 7 > end) {
+		return none;
+	}
+	auto u16 = [&](int64_t at) { return (int64_t)b.d[at] | (int64_t)b.d[at + 1] << 8; };
+	auto u48 = [&](int64_t at) { return (int64_t)b.u32(at) | u16(at + 4) << 32; };
+	PackedInt64Array n, l, d;
+	n.resize(items * 3);
+	int64_t *w = n.ptrw();
+	for (int64_t i = 0; i < items; i++, p += 7) {
+		*w++ = b.u32(p);
+		*w++ = u16(p + 4);
+		*w++ = b.d[p + 6];
+	}
+	d.resize(gone);
+	w = d.ptrw();
+	for (int64_t i = 0; i < gone; i++, p += 6) {
+		*w++ = u48(p);
+	}
+	int64_t q = p, total = 0;
+	for (int64_t i = 0; i < lanes; i++) {
+		if (q + 7 > end || q + 7 + 6 * (int64_t)b.d[q + 6] > end) {
+			return none;
+		}
+		total += 2 + 2 * (int64_t)b.d[q + 6];
+		q += 7 + 6 * (int64_t)b.d[q + 6];
+	}
+	l.resize(total);
+	w = l.ptrw();
+	for (int64_t i = 0; i < lanes; i++) {
+		const int count = b.d[p + 6];
+		*w++ = u48(p);
+		*w++ = count;
+		p += 7;
+		for (int j = 0; j < count; j++, p += 6) {
+			*w++ = b.u32(p);
+			*w++ = u16(p + 4);
+		}
+	}
+	msg["t"] = "pb";
+	msg["k"] = (int64_t)b.u32(start);
+	msg["e"] = (int64_t)b.d[start + 4];
+	msg["on"] = (int64_t)b.d[start + 5];
+	msg["part"] = (int64_t)b.d[start + 6];
+	msg["parts"] = (int64_t)b.d[start + 7];
+	msg["n"] = n;
+	msg["l"] = l;
+	msg["d"] = d;
+	if (p < end) {
+		JsonParser parser;
+		parser.p = b.d + p;
+		parser.len = end - p;
+		Variant qu;
+		if (!parser.parse_root(qu) || qu.get_type() != Variant::ARRAY) {
+			return none;
+		}
+		msg["qu"] = qu;
+	}
+	return msg;
+}
+
+// `mst`: k, r, a count (u32 each), then unit u32, status u8, second byte u8 a machine: [unit, status + 256 * second, ...].
+Dictionary read_mst(const Buf &b, int64_t start, int64_t end) {
+	Dictionary msg;
+	if (start + 12 > end) {
+		return msg;
+	}
+	const int64_t n = b.u32(start + 8);
+	if (end - start != 12 + 6 * n) {
+		return msg;
+	}
+	PackedInt64Array l;
+	l.resize(2 * n);
+	int64_t *w = l.ptrw();
+	for (int64_t p = start + 12; p < end; p += 6) {
+		*w++ = b.u32(p);
+		*w++ = b.d[p + 4] | (b.d[p + 5] << 8);
+	}
+	msg["t"] = "mst";
+	msg["k"] = (int64_t)b.u32(start);
+	msg["r"] = (int64_t)b.u32(start + 4);
+	msg["l"] = l;
+	return msg;
+}
+
 } // namespace
 
 Array WireDecodeNative::read(const PackedByteArray &packet, int max_version) {
@@ -1386,6 +1480,8 @@ Array WireDecodeNative::read(const PackedByteArray &packet, int max_version) {
 				}
 				switch (kind) {
 					case KIND_RB: return read_rb(b, flags, start, end);
+					case KIND_PB: return flags ? Dictionary() : read_pb(b, start, end);
+					case KIND_MST: return flags == FLAG_RELIABLE ? read_mst(b, start, end) : Dictionary();
 					case KIND_BS: return read_bs(b, flags, start, end, version);
 					case KIND_BFAR: return read_bfar(b, start, end);
 					case KIND_MV: return read_mv(b, flags, start, end);

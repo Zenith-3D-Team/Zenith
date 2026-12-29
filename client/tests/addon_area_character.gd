@@ -286,11 +286,11 @@ func _character_api(api, node: Node, host, fake, rig) -> void:
 	await get_tree().process_frame
 	check(in_f6 == "factorio" and api.camera.mode() == "angled", "1.7: Factorio's view, zoomed out of it angled again: %s %s" % [in_f6, api.camera.mode()])
 	var count := modes.got.size()
-	rig.toggle_projection()
+	rig.set_orthographic(true)
 	await get_tree().process_frame
-	rig.toggle_projection()
+	rig.set_orthographic(false)
 	await get_tree().process_frame
-	check(modes.got.size() == count and api.camera.mode() == "angled", "1.7: F7 changes no mode: %s" % [modes.got.slice(count)])
+	check(modes.got.size() == count and api.camera.mode() == "angled", "1.7: the projection changes no mode: %s" % [modes.got.slice(count)])
 	rig.cinematic(30.0, 40.0)
 	await get_tree().process_frame
 	check(api.camera.mode() == "ride" and modes.got.back() == ["ride", "angled"], "1.7: a ride's film is ride")
@@ -523,10 +523,10 @@ func _character_lift(api, host, fake, rig) -> void:
 	var input := PlayerInput.new()
 	input.avatar = me
 	var spots := [Vector2(19, 5), Vector2(21, 5), Vector2(10, 16.5)]
-	var reach0 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._bridge_reach(p)])
+	var reach0 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._in_reach(p, Vector2i(3, 3))])
 	api.character.set_lift(8.0)
 	draw.call()
-	var reach8 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._bridge_reach(p)])
+	var reach8 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._in_reach(p, Vector2i(3, 3))])
 	check(reach0 == reach8 and reach0[0] == [true, true] and reach0[1][0] == false, "lift: reach answers the same lifted 8: %s" % [reach8])
 	var aim_world := WorldMirror.new()
 	aim_world.pick_build_usec = 1 << 40
@@ -1374,13 +1374,13 @@ func _camera_modifiers(api, host, fake, rig) -> void:
 	input.avatar = me
 	var spots := [Vector2(19, 5), Vector2(21, 5), Vector2(10, 16.5)]
 	var pos0 := me.position
-	var reach0 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._bridge_reach(p)])
+	var reach0 := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._in_reach(p, Vector2i(3, 3))])
 	api.camera.set_modifier(Vector3(1.5, 0, 0), Vector3(0.3, 0.3, 0.7), 30.0)
 	for fp: bool in [false, true]:
 		if rig.first_person != fp:
 			rig.toggle_first_person()
 		draw.call()
-	var reach_mod := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._bridge_reach(p)])
+	var reach_mod := spots.map(func(p: Vector2) -> Array: return [input._in_reach(p, Vector2i.ONE), input._in_reach(p, Vector2i(3, 3))])
 	rig.toggle_first_person()
 	api.camera.clear_modifier()
 	draw.call()
@@ -1838,13 +1838,13 @@ func _char_extra(api, node: Node, host, fake, rig) -> void:
 				if absf(me.position.x - sx) < 0.08 and not out["goal_at"].has(spot):
 					out["goal_at"][spot] = me._stand_goal
 			# Reach from the game's place: a tile just inside the build distance east of where the game has the
-			# character is in reach, one a hair further isn't; the bridge's own reach the same way.
+			# character is in reach, one a hair further isn't; a building of three tiles a tile further, by its edge.
 			var edge := Vector2(me.position.x, me.position.z)
 			var r_in := edge + Vector2(input.build_reach() + 0.49, 0.0)
 			var r_out := edge + Vector2(input.build_reach() + 0.51, 0.0)
-			var b_in := edge + Vector2(input.build_reach() + PlayerInput.BRIDGE_REACH_SLACK - 0.01, 0.0)
-			var b_out := edge + Vector2(input.build_reach() + PlayerInput.BRIDGE_REACH_SLACK + 0.01, 0.0)
-			if not (input._in_reach(r_in, Vector2i.ONE) and not input._in_reach(r_out, Vector2i.ONE) and input._bridge_reach(b_in) and not input._bridge_reach(b_out)):
+			var b_in := edge + Vector2(input.build_reach() + 1.49, 0.0)
+			var b_out := edge + Vector2(input.build_reach() + 1.51, 0.0)
+			if not (input._in_reach(r_in, Vector2i.ONE) and not input._in_reach(r_out, Vector2i.ONE) and input._in_reach(b_in, Vector2i(3, 3)) and not input._in_reach(b_out, Vector2i(3, 3))):
 				out["reach_same"] = false
 		out["lookups"] = me.stand_lookups - looks0
 		# Standing: the drawn body settles; how many frames still look up, and none once settled.

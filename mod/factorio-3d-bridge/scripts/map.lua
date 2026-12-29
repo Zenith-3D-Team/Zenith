@@ -19,6 +19,9 @@ local perf = require("scripts.perf")
 local rate = require("scripts.rate")
 local map_search = require("scripts.map_search")
 local map_inval = require("scripts.map_inval")
+local teams = require("scripts.map_teams")
+local nests = require("scripts.nests")
+local platforms = require("scripts.platforms")
 
 local M = {}
 
@@ -58,7 +61,7 @@ end
 local CHUNK = 32
 local MAX_CHUNKS = 1024        -- per request; the nearest to its centre are kept
 local CHART_INTERVAL = 120
-local CHART_RADIUS = 96        -- tiles charted around a player-less character
+local CHART_RADIUS = 96        -- tiles the remote view sees round the character (what it charts: chart_reach)
 local RESOLUTIONS = { 2, 4, 8, 16, 32 } -- tiles per pixel
 
 -- Factorio's own chart colours (core/prototypes/utility-constants.lua, `chart`) for entities
@@ -104,7 +107,8 @@ local function rgb(color)
   return { math.floor(r * scale + 0.5), math.floor(g * scale + 0.5), math.floor(b * scale + 0.5) }
 end
 
--- side: "own" (the character's force), "neutral" or "enemy".
+-- side: "own" (the character's force), "neutral", "friend" (another team that is one) or "enemy". `e`: an
+-- entity, or anything with its name, type and prototype.
 local function style(e, side)
   local key = e.name .. "|" .. side
   local s = STYLE.styles[key]
@@ -117,7 +121,7 @@ local function style(e, side)
   if t == "entity-ghost" then
     colour = STYLE.GHOST
   elseif not map_inval.not_on_map(proto) then
-    if side == "own" then
+    if side == "own" or side == "friend" then
       colour = rgb(proto.friendly_map_color) or rgb(proto.map_color) or STYLE.FRIENDLY_BY_TYPE[t] or STYLE.DEFAULT_FRIENDLY
     elseif side == "enemy" then
       colour = rgb(proto.enemy_map_color) or rgb(proto.map_color) or STYLE.DEFAULT_ENEMY
@@ -140,28 +144,226 @@ local function tile_colour(name)
   return c
 end
 
--- storage.f3d.explored[surface index][cx][cy] = true: chunks the bridge's character has charted
--- around itself. Kept across clients, like the game's own chart.
-local function explore(c)
+-- Keep the legacy player table and separate other forces' headless exploration.
+-- A cached chunk must not be confirmed by another force's visit.
+-- Kept with the first client, for every client of the force: a team shares its chart, also with who joins later.
+local function explored_by(force, create, state)
+  local s = state or teams.first_state()
+  if force == game.forces.player then
+    if create and not s.explored then s.explored = {} end
+    return s.explored
+  end
+  if create then
+    s.explored_forces = s.explored_forces or {}
+    s.explored_forces[force.name] = s.explored_forces[force.name] or {}
+  end
+  return s.explored_forces and s.explored_forces[force.name]
+end
+
+local function forget_explored(si, cx, cy)
+  local function forget(t)
+    if cx == nil then
+      t[si] = nil
+    elseif t[si] and t[si][cx] then
+      t[si][cx][cy] = nil
+    end
+  end
   local s = storage.f3d
-  s.explored = s.explored or {}
-  local surface = c.surface
-  local seen = s.explored[surface.index] or {}
-  s.explored[surface.index] = seen
-  local p = c.position
-  local r = CHART_RADIUS / CHUNK
-  local cx0, cy0 = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
-  for cx = cx0 - r, cx0 + r do
-    for cy = cy0 - r, cy0 + r do
-      if surface.is_chunk_generated({ cx, cy }) then
-        seen[cx] = seen[cx] or {}
-        seen[cx][cy] = true
+  if s.explored then forget(s.explored) end
+  if s.explored_forces then
+    for _, t in pairs(s.explored_forces) do forget(t) end
+  end
+  local late = storage.f3d_explore_late
+  local on = late and late.c[si]
+  if on and cx == nil then
+    late.n, late.c[si] = late.n - table_size(on), nil
+  elseif on and on[cx .. "," .. cy] then
+    late.n, on[cx .. "," .. cy] = late.n - 1, nil
+  end
+end
+
+-- One explored table's chunks into a force's own.
+local function add_explored(old, into)
+  local all = explored_by(into, true)
+  for si, columns in pairs(old) do
+    all[si] = all[si] or {}
+    for cx, column in pairs(columns) do
+      all[si][cx] = all[si][cx] or {}
+      for cy in pairs(column) do
+        if not all[si][cx][cy] then
+          all[si][cx][cy] = true
+          teams.new_ground(into, si, cx, cy)
+        end
       end
     end
   end
 end
 
-local function charted(surface, force, cx, cy)
+-- (session.lua, on a configuration change) What other clients than the first explored was kept with each in older
+-- saves: into the shared tables.
+function M.share_explored()
+  local first = teams.first_state()
+  for _, state in pairs(storage.f3d_extra or {}) do
+    if state ~= first then
+      if state.explored then
+        add_explored(state.explored, game.forces.player)
+      end
+      for name, old in pairs(state.explored_forces or {}) do
+        if game.forces[name] then
+          add_explored(old, game.forces[name])
+        end
+      end
+      state.explored, state.explored_forces = nil, nil
+    end
+  end
+end
+
+-- Two forces are one now: what either explored is the one's that stays.
+local function merge_explored(event)
+  local s, from, into = teams.first_state(), event.source_name, event.destination
+  local old = from and s.explored_forces and s.explored_forces[from]
+  if not (old and into and into.valid) then
+    return
+  end
+  s.explored_forces[from] = nil
+  add_explored(old, into)
+end
+
+-- How many chunks round the character are charted: 2 (5 x 5), as Factorio charts round a player, or more when the
+-- client asks for it (hello `chr`). With another team always 2: what is charted is in sight for the force (once it has
+-- a player connected), so more would tell of the other team's things there.
+local function chart_reach()
+  local client = storage.f3d.client
+  return not teams.on() and client and client.chr or teams.NEAR
+end
+
+local function mark_explored(surface, force, cx, cy)
+  local explored = explored_by(force, true)
+  local seen = explored[surface.index] or {}
+  explored[surface.index] = seen
+  seen[cx] = seen[cx] or {}
+  if not seen[cx][cy] then
+    seen[cx][cy] = true
+    teams.new_ground(force, surface.index, cx, cy)
+  end
+end
+
+local function is_explored(state, force, si, cx, cy)
+  local explored = explored_by(force, false, state)
+  local seen = explored and explored[si]
+  return seen ~= nil and seen[cx] ~= nil and seen[cx][cy] == true
+end
+
+-- Chunks somebody came near before they were generated count as explored once they are, also when nobody is near any
+-- more (a fast vehicle): storage.f3d_explore_late = { n = how many were noted, c = {[surface index] = {["cx,cy"] =
+-- {[force name] = true}}} }. Begun afresh past LATE_MOST (at a map's edge some never come).
+local LATE_MOST = 4096
+
+local function explore_late(si, force, cx, cy)
+  local late = storage.f3d_explore_late
+  if not late or late.n >= LATE_MOST then
+    late = { n = 0, c = {} }
+    storage.f3d_explore_late = late
+  end
+  local on, k = late.c[si] or {}, cx .. "," .. cy
+  late.c[si] = on
+  if not on[k] then
+    on[k] = {}
+    late.n = late.n + 1
+  end
+  on[k][force.name] = true
+end
+
+-- A chunk was generated: explored for whoever was near it before.
+local function came_late(surface, cx, cy)
+  local late = storage.f3d_explore_late
+  local on, k = late and late.c[surface.index], cx .. "," .. cy
+  local names = on and on[k]
+  if not names then
+    return
+  end
+  on[k], late.n = nil, late.n - 1
+  for name in pairs(names) do
+    if game.forces[name] then
+      mark_explored(surface, game.forces[name], cx, cy)
+    end
+  end
+end
+
+-- The chunks `r` round a place that are generated; the others as soon as they are. True when all are.
+local function explore(surface, force, p, r)
+  local cx0, cy0 = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+  local all = true
+  for cx = cx0 - r, cx0 + r do
+    for cy = cy0 - r, cy0 + r do
+      if surface.is_chunk_generated({ cx, cy }) then
+        mark_explored(surface, force, cx, cy)
+        world.ground_known(surface.index, cx, cy)
+      else
+        all = false
+        if perf.on("chart_gate") then
+          explore_late(surface.index, force, cx, cy)
+        end
+      end
+    end
+  end
+  return all
+end
+
+-- The ground to be explored next, and one chunk round it, is generated ahead. (Factorio does this round a player's own
+-- character; chart_gate.) A chunk that was deleted too: to Factorio it is one that isn't generated (LuaSurface.delete_chunk
+-- names no exception, and its developers say such a chunk is generated again). What world.lua keeps as deleted (s.gone) is
+-- about ground that is only looked at.
+local function generate_ahead(surface, p, r)
+  local cx0, cy0 = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+  for cx = cx0 - r, cx0 + r do
+    for cy = cy0 - r, cy0 + r do
+      if not surface.is_chunk_generated({ cx, cy }) then
+        surface.request_to_generate_chunks(p, r)
+        return
+      end
+    end
+  end
+end
+
+-- The ground round the character onto the map, every CHART_INTERVAL and as it enters a chunk. Factorio does it itself
+-- round a character a player holds, but no further than teams.NEAR.
+local function chart_round(c)
+  local reach = chart_reach()
+  if c.player and reach <= teams.NEAR then
+    return
+  end
+  local p, r = c.position, reach * CHUNK
+  if perf.on("chart_gate") then
+    generate_ahead(c.surface, p, reach + 1)
+  end
+  pcall(c.force.chart, c.surface, { { p.x - r, p.y - r }, { p.x + r, p.y + r } })
+  if not c.player then
+    explore(c.surface, c.force, p, reach)
+    teams.look_round(c)
+    nests.round(c.surface_index, p, reach)
+  end
+end
+
+-- Whether somebody has asked for the chunk to be charted (a scenario, `chart_all`, a mod): Factorio does it in the next
+-- ticks, but on a server without a player only once one joins. So does freeplay's start of a new world, 200 tiles round
+-- the spawn, which takeover.lua asks for in its place; what the bridge asks for round its characters it explores anyway.
+-- Generated chunks only, as for what is explored.
+local function read_asked(force, surface, chunk)
+  return force.is_chunk_requested_for_charting(surface, chunk)
+end
+
+local function asked_for(surface, force, cx, cy)
+  if not perf.on("chart_gate") then
+    return false
+  end
+  local chunk = { cx, cy }
+  local ok, asked = pcall(read_asked, force, surface, chunk)
+  return ok and asked and surface.is_chunk_generated(chunk) or false
+end
+
+-- Whether the force's chart or the bridge's own list has the chunk.
+local function recorded(surface, force, cx, cy)
   if force.is_chunk_charted(surface, { cx, cy }) then
     return true
   end
@@ -171,8 +373,13 @@ local function charted(surface, force, cx, cy)
   if ok and platform and platform.valid and platform.force == force then
     return surface.is_chunk_generated({ cx, cy })
   end
-  local seen = storage.f3d.explored and storage.f3d.explored[surface.index]
-  return seen ~= nil and seen[cx] ~= nil and seen[cx][cy] == true
+  local si, first = surface.index, teams.first_state()
+  -- (Its own too: a second client's from an older save.)
+  return is_explored(first, force, si, cx, cy) or storage.f3d ~= first and is_explored(storage.f3d, force, si, cx, cy)
+end
+
+local function charted(surface, force, cx, cy)
+  return recorded(surface, force, cx, cy) or asked_for(surface, force, cx, cy)
 end
 
 M.chunk_charted = charted
@@ -194,6 +401,11 @@ function M.check_charted(c, position)
   end
   puppet.refuse_any("You can't build in an uncharted area")
   return false
+end
+
+-- Something reaching past where the character asks (a rail's pieces): said and refused on ground not explored yet.
+function M.check_known(c, position)
+  return not teams.unknown_at(puppet.surface(c), position) or M.check_charted(c, position)
 end
 
 -- Factorio's remote view opens what radars cover (and what is near a player's character). A
@@ -312,7 +524,35 @@ local function radar_touched(entity)
 end
 tracker.listeners[#tracker.listeners + 1] = radar_touched
 
--- The force's radars on the surface, as far as they are known (valid ones). Read only: it is
+-- How many chunks round itself a radar or a cargo landing pad (`radar_range`: 4 in 2.1) keeps revealed, by its
+-- prototype and quality: the same on every peer.
+local function reveal_of(r)
+  local okq, q = pcall(function() return r.quality.name end)
+  q = okq and q or "normal"
+  local key = r.name .. "/" .. q
+  local d = RADAR.reveal_of_proto[key]
+  if not d then
+    local proto = r.prototype
+    local ok, v = pcall(function() return proto.get_max_distance_of_nearby_sector_revealed(q) end)
+    if not (ok and v) then
+      ok, v = pcall(function() return proto.max_distance_of_nearby_sector_revealed end) -- 2.0
+    end
+    d = ok and tonumber(v) or (r.type == "radar" and 3 or 0)
+    RADAR.reveal_of_proto[key] = d
+  end
+  return d
+end
+
+-- Whether it sees now: a radar while it works, a landing pad always (it needs no power).
+function RADAR.sees(r)
+  if r.type ~= "radar" then
+    return true
+  end
+  local status = r.status
+  return status == defines.entity_status.working or status == defines.entity_status.low_power
+end
+
+-- The force's radars and the landing pads that see as they do, as far as they are known (valid ones). Read only: it is
 -- called where a module-local cache decides (radar_coverage), so it must not change storage; gone
 -- radars are dropped by prune_radars from M.tick.
 local function radars_of(surface, force)
@@ -323,18 +563,12 @@ local function radars_of(surface, force)
       out[#out + 1] = r
     end
   end
-  return out
-end
-
--- How many chunks round itself a radar keeps revealed: its prototype's, the same on every peer.
-local function reveal_of(r)
-  local d = RADAR.reveal_of_proto[r.name]
-  if not d then
-    local okd, v = pcall(function() return r.prototype.max_distance_of_nearby_sector_revealed end)
-    d = okd and tonumber(v) or 3
-    RADAR.reveal_of_proto[r.name] = d
+  for _, pad in pairs(reg and reg.pads or {}) do
+    if pad.valid and pad.force == force and reveal_of(pad) > 0 then
+      out[#out + 1] = pad
+    end
   end
-  return d
+  return out
 end
 
 -- Drops radars and landing pads no longer valid from a surface's lists (from M.tick).
@@ -354,6 +588,57 @@ local function prune_radars(reg)
       reg.vehicles[unit] = nil
     end
   end
+  for unit in pairs(reg.went or {}) do
+    -- (a surface listed by an older bridge and not looked at since has pads but no vehicles)
+    if not (reg.vehicles and reg.vehicles[unit] or reg.pads and reg.pads[unit]) then
+      reg.went[unit] = nil
+    end
+  end
+end
+
+-- What else explores by itself in Factorio, but not on a server without a player: a spidertron (three chunks round it)
+-- and a cargo landing pad (four), by their prototypes. From the lists above, every EXPLORER.EVERY ticks; one that stands
+-- still, its ground all there, only every EXPLORER.AGAIN. reg.went: unit number -> { cx, cy, tick }.
+local EXPLORER = { EVERY = 60, AGAIN = 600, reach = {} }
+
+local function read_reach(proto)
+  return proto.chunk_exploration_radius
+end
+
+local function explorer_reach(e)
+  if e.type == "cargo-landing-pad" then
+    return math.min(reveal_of(e), 14)
+  end
+  local r = EXPLORER.reach[e.name]
+  if not r then
+    local ok, v = pcall(read_reach, e.prototype)
+    r = ok and math.floor(math.min(tonumber(v) or 0, 14)) or 0
+    EXPLORER.reach[e.name] = r
+  end
+  return r
+end
+
+local function explorers_step(force)
+  if not perf.on("chart_gate") or game.tick % EXPLORER.EVERY ~= 0 then
+    return
+  end
+  for _, reg in pairs(storage.f3d_radars or {}) do
+    for _, list in ipairs({ reg.vehicles or {}, reg.pads or {} }) do
+      for unit, e in pairs(list) do
+        local r = e.valid and explorer_reach(e) or 0
+        if r > 0 and e.force == force then
+          local p, surface = e.position, e.surface
+          local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+          local went = reg.went and reg.went[unit]
+          if not (went and went[1] == cx and went[2] == cy and game.tick - went[3] < EXPLORER.AGAIN) then
+            generate_ahead(surface, p, r + 1)
+            reg.went = reg.went or {}
+            reg.went[unit] = explore(surface, force, p, r) and { cx, cy, game.tick } or nil
+          end
+        end
+      end
+    end
+  end
 end
 
 -- Starts (or keeps) the look for a surface's radars, which M.tick then carries on. Only from
@@ -362,6 +647,13 @@ function M.watch_radars(surface)
   if surface and surface.valid then
     radar_registry(surface)
   end
+end
+
+-- Whether the surface has been looked through for radars once: until then its list is short or empty, which would
+-- read as "no radar sees this" (the map greyed out and its 3D view refused for the first seconds on a planet).
+local function radars_known(surface)
+  local reg = storage.f3d_radars and storage.f3d_radars[surface.index]
+  return reg ~= nil and reg.done_tick ~= nil
 end
 
 -- Surfaces whose radars are still being looked for.
@@ -425,6 +717,9 @@ local function roboport_seen(surface, force, cx, cy)
   return seen
 end
 
+teams.init({ radars_of = radars_of, reveal_of = reveal_of, radar_sees = RADAR.sees, roboport_sees = roboport_sees,
+  roboport_seen = roboport_seen, charted = charted, recorded = recorded, explored = mark_explored })
+
 function M.covered(surface, force, position)
   local x = position.x or position[1]
   local y = position.y or position[2]
@@ -445,10 +740,8 @@ function M.covered(surface, force, position)
   if ok and visible then
     return true
   end
-  local working, low = defines.entity_status.working, defines.entity_status.low_power
   for _, r in pairs(radars_of(surface, force)) do
-    local status = r.status
-    if status == working or status == low then
+    if RADAR.sees(r) then
       local d = reveal_of(r)
       if math.abs(math.floor(r.position.x / CHUNK) - cx) <= d and math.abs(math.floor(r.position.y / CHUNK) - cy) <= d then
         return true
@@ -457,6 +750,30 @@ function M.covered(surface, force, position)
   end
   return roboport_sees(surface, force, cx, cy)
 end
+
+-- Whether the client's force has the chunk in view now, for what the planners and the copy tool take: what map_teams.lua
+-- says it sees (5 x 5 chunks round every Zenith character of the force, players, radars, landing pads, roboports, its own
+-- platforms, friends that share their chart), and what is kept charted round the client's own character, which the 3D view
+-- shows without fog. Read from storage and the game in this tick only: the same on every peer. Until M.radars_known a
+-- radar may be missing from it.
+function M.in_view(surface, cx, cy)
+  local c = puppet.get()
+  if c and c.valid and c.surface_index == surface.index then
+    local p, r = c.position, chart_reach()
+    if math.abs(math.floor(p.x / CHUNK) - cx) <= r and math.abs(math.floor(p.y / CHUNK) - cy) <= r then
+      return true
+    end
+  end
+  return teams.looks_at(surface, cx, cy)
+end
+
+-- What asking M.in_view costs once a tick, units: the state of every radar and landing pad there.
+function M.view_price(surface)
+  local reg = storage.f3d_radars and storage.f3d_radars[surface.index]
+  return reg and math.ceil((table_size(reg.list) + table_size(reg.pads or {})) / 8) or 0
+end
+
+M.radars_known = radars_known
 
 local COV_TICKS = 60
 local cov_sent = false
@@ -490,7 +807,7 @@ local OV = {
   TYPES = {
     "electric-pole", "ammo-turret", "electric-turret", "fluid-turret",
     "roboport", "train-stop", "rail-signal", "rail-chain-signal",
-    "assembling-machine", "furnace",
+    "assembling-machine", "furnace", "artillery-turret",
   },
   SET = {},
   -- Derived only from prototypes: name -> radius (or {logistic, construction}), false for none.
@@ -540,6 +857,17 @@ local function radius(proto, t)
       function(p) return p.get_construction_radius() end,
     })
     r = (l or c) and { l or 0, c or 0 } or false
+  elseif t == "artillery-turret" then
+    -- Aimed by hand (the remote), without the force's range research.
+    r = first_number(proto, {
+      function(p) return p.attack_parameters.range end,
+      function(p)
+        for _, gun in pairs(p.guns) do
+          return gun.attack_parameters.range
+        end
+      end,
+    })
+    r = r and r * (first_number(proto, { function(p) return p.manual_range_modifier end }) or 1)
   end
   OV.radii[proto.name] = r or false
   return OV.radii[proto.name]
@@ -553,8 +881,9 @@ end
 -- wire from a pole to x2, y2, "t" turret
 -- and range, "l" roboport and logistic and construction radius, "s" train stop, name and state (0,
 -- 1 disabled, 2 full), "g" rail signal and state (defines.signal_state; a chain signal's
--- defines.chain_signal_state after it), "c" machine and recipe, "b" worker robot.
--- Adds what stays put to `out`, and the signals and stops ({entity, x, y}) whose state is read when
+-- defines.chain_signal_state after it), "c" machine and recipe, "b" worker robot, "a" artillery turret and
+-- how far the remote can aim it.
+-- Adds what stays put to `out`, and the signals, stops and artillery ({entity, x, y}) whose state is read when
 -- it is sent to `signals`, for entities whose centre lies in the chunk's rows ya..yb (a chart is read in
 -- strips, and an entity across two strips is found in both).
 local function overlay(found, own, x0, y0, ya, yb, out, signals)
@@ -588,8 +917,9 @@ local function overlay(found, own, x0, y0, ya, yb, out, signals)
         if r then
           out[#out + 1] = { "l", x, y, rounded(r[1]), rounded(r[2]) }
         end
-      elseif t == "train-stop" or OV.SIGNAL_TYPES[t] then
-        -- (A stop's name and whether it is disabled or full change without an event, as a signal's state.)
+      elseif t == "train-stop" or OV.SIGNAL_TYPES[t] or t == "artillery-turret" then
+        -- (A stop's name and whether it is disabled or full change without an event, as a signal's state;
+        -- an artillery turret's range with the force's research.)
         signals[#signals + 1] = { e, x, y }
       elseif t == "assembling-machine" or t == "furnace" then
         local ok, recipe = pcall(e.get_recipe)
@@ -618,6 +948,28 @@ local function stop_state(e)
   return (okf and full) and 2 or 0
 end
 
+-- The row of one of overlay's `signals` as it is now, nil when its entity is gone.
+local function live_row(sig)
+  local e = sig[1]
+  if not e.valid then
+    return nil
+  end
+  if e.type == "train-stop" then
+    return { "s", sig[2], sig[3], e.backer_name or "", stop_state(e) }
+  elseif e.type == "artillery-turret" then
+    local r = radius(e.prototype, e.type)
+    return r and { "a", sig[2], sig[3], rounded(r * (1 + e.force.artillery_range_modifier)) } or nil
+  end
+  local ok, state = pcall(function() return e.signal_state end)
+  local row = { "g", sig[2], sig[3], ok and state or 0 }
+  if e.type == "rail-chain-signal" then
+    -- A chain signal's colour is its chain state (blue while some exits are free).
+    local okc, chain = pcall(function() return e.chain_signal_state end)
+    row[5] = okc and chain or 0
+  end
+  return row
+end
+
 -- The overlay as sent: what stays put, the signals' states and stops now, and the robots there now.
 local function live_overlay(surface, own, x0, y0, fixed_part, signals)
   local out = {}
@@ -628,19 +980,7 @@ local function live_overlay(surface, own, x0, y0, fixed_part, signals)
     if #out >= OV.MAX then
       break
     end
-    local e = sig[1]
-    if e.valid and e.type == "train-stop" then
-      out[#out + 1] = { "s", sig[2], sig[3], e.backer_name or "", stop_state(e) }
-    elseif e.valid then
-      local ok, state = pcall(function() return e.signal_state end)
-      local row = { "g", sig[2], sig[3], ok and state or 0 }
-      if e.type == "rail-chain-signal" then
-        -- A chain signal's colour is its chain state (blue while some exits are free).
-        local okc, chain = pcall(function() return e.chain_signal_state end)
-        row[5] = okc and chain or 0
-      end
-      out[#out + 1] = row
-    end
+    out[#out + 1] = live_row(sig)
   end
   if #out < OV.MAX then
     -- (From the movers' last search where it covers the chunk (M.robots_in, set by movers.lua): a
@@ -821,6 +1161,10 @@ end
 -- (count_entities_filtered over every chunk asked for, a thousand a request, 1 ms a tick at
 -- -62,-26: the perfbridge2 round). From storage, so every peer prices and slices the job alike.
 -- (A field for tests: 0 counts every time, as before.)
+-- `done_rv`: the chunk's change count when its chart was made, kept only while count and force stay the same.
+-- (-1 less it: only its overlay was.) It alone says that a chart is in the module-local caches (chart_cache, OC): what a job costs and what it writes
+-- here go by it, never by whether this peer has the chart. A peer that loaded since (a player who joins) reads the
+-- chunk again then, for the same price and without a word in storage.
 M.chart_trust = 1200
 
 local function prune_storage_charts(charts)
@@ -881,7 +1225,7 @@ local function remember_count(key, own, count, done_rv, cx, cy)
         end
       end
     end
-    local keep_rv = done_rv or (existing and existing[4]) or nil
+    local keep_rv = done_rv or (existing and existing[2] == count and existing[3] == own and existing[4]) or nil
     charts[key] = keep_rv and { game.tick, count, own, keep_rv } or { game.tick, count, own }
     return
   end
@@ -949,7 +1293,7 @@ local function has_done_meta(si, cx, cy, res, own, cur_rv, has_st)
       and (has_st or game.tick - c[1] < map_inval.keep_ttl(cx, cy))
 end
 
-local function has_any_done_meta(si, cx, cy, own, cur_rv, has_st)
+local function has_any_done_meta(si, cx, cy, own, count, cur_rv, has_st)
   local charts = storage.f3d_charts
   if not charts then
     return false
@@ -958,7 +1302,7 @@ local function has_any_done_meta(si, cx, cy, own, cur_rv, has_st)
   local now = game.tick
   for _, r in ipairs(RESOLUTIONS) do
     local c = charts[chart_key(si, cx, cy, r)]
-    if c and c[3] == own and c[4] ~= false and c[4] == cur_rv and (has_st or now - c[1] < ttl) then
+    if c and c[2] == count and c[3] == own and (c[4] == cur_rv or c[4] == -1 - cur_rv) and (has_st or now - c[1] < ttl) then
       return true
     end
   end
@@ -1140,6 +1484,7 @@ local function chunk_touched(entity)
   end
 end
 tracker.listeners[#tracker.listeners + 1] = chunk_touched
+tracker.listeners[#tracker.listeners + 1] = teams.touched
 
 -- {t = "chart", cx, cy, n, pal, px}: n x n pixels (32 / res), row by row from the north-west,
 -- each an index into pal ([[r, g, b], ...], 0-based). n = 0 for a chunk not charted yet.
@@ -1304,18 +1649,7 @@ local function live_parts_text(surface, own, cx, cy, fixed_count, ov_json_inner,
     if fixed_count + #live_rows >= OV.MAX then
       break
     end
-    local e = sig[1]
-    if e.valid and e.type == "train-stop" then
-      live_rows[#live_rows + 1] = { "s", sig[2], sig[3], e.backer_name or "", stop_state(e) }
-    elseif e.valid then
-      local ok, state = pcall(function() return e.signal_state end)
-      local row = { "g", sig[2], sig[3], ok and state or 0 }
-      if e.type == "rail-chain-signal" then
-        local okc, chain = pcall(function() return e.chain_signal_state end)
-        row[5] = okc and chain or 0
-      end
-      live_rows[#live_rows + 1] = row
-    end
+    live_rows[#live_rows + 1] = live_row(sig)
   end
   if fixed_count + #live_rows < OV.MAX then
     local robots = M.robots_in and M.robots_in(surface, own, x0, y0, x0 + CHUNK, y0 + CHUNK)
@@ -1385,31 +1719,122 @@ local function init_chart_scratch(id, surface, x0, y0, n, res)
   return sc
 end
 
-local function run_chart_strip(sc, surface, own, x0, y0, n, res, step, strips)
+-- Paints what stands in `box` with style `st`, over what is under its layer.
+local function paint(sc, st, x0, y0, n, res, box)
+  local i1 = math.max(0, math.floor((box.left_top.x - x0) / res))
+  local i2 = math.min(n - 1, math.floor((box.right_bottom.x - x0 - 0.001) / res))
+  local j1 = math.max(0, math.floor((box.left_top.y - y0) / res))
+  local j2 = math.min(n - 1, math.floor((box.right_bottom.y - y0 - 0.001) / res))
+  local ci, layer = nil, st[2]
+  for j = j1, j2 do
+    for i = i1, i2 do
+      local k = j * n + i + 1
+      if layer >= sc.layers[k] then
+        ci = ci or colour_index(sc, st[1])
+        sc.px[k], sc.layers[k] = ci, layer
+      end
+    end
+  end
+end
+
+-- (map_teams.lua) How another team's entity is drawn in a chunk with some: as a friend's or an enemy's, or not at
+-- all: its ghosts, and out of sight (`tm` 2) all that stands there now (paint_remembered draws what was seen).
+local function team_side(e, force_name, tm)
+  local side, other = teams.side(force_name)
+  if other and (tm == 2 or e.type == "entity-ghost" or e.type == "tile-ghost") then
+    return nil
+  end
+  return side
+end
+
+-- Other teams' buildings in a chunk out of sight, as the force last saw them.
+local function paint_remembered(sc, surface, cx, cy, n, res)
+  local entry = teams.memory(surface, cx, cy)
+  if not entry then
+    return
+  end
+  local x0, y0 = cx * CHUNK, cy * CHUNK
+  teams.each(entry, cx, cy, function(name, side, x, y, direction)
+    local proto = prototypes.entity[name]
+    local st = style({ name = name, type = proto.type, prototype = proto }, side)
+    if st then
+      local b = teams.box(name, direction)
+      paint(sc, st, x0, y0, n, res, { left_top = { x = x + b[1], y = y + b[2] }, right_bottom = { x = x + b[3], y = y + b[4] } })
+    end
+  end)
+end
+
+-- map_decon_tint: the map's colour of what is marked for deconstruction, its own times utility-constants'
+-- chart_deconstruct_tint (the player's install's, by data-final-fixes.lua). false: none to be had.
+local decon = {}
+
+local function decon_tint()
+  if decon.tint == nil then
+    local ok, c = pcall(function() return prototypes.mod_data["zenith-planets"].get("decon_tint") end)
+    decon.tint = ok and type(c) == "table" and { c.r or c[1] or 0, c.g or c[2] or 0, c.b or c[3] or 0 } or false
+    decon.styles = {}
+  end
+  return decon.tint
+end
+
+local function marked_style(st, tint)
+  local s = decon.styles[st]
+  if not s then
+    local c = st[1]
+    s = { { math.floor(c[1] * tint[1] + 0.5), math.floor(c[2] * tint[2] + 0.5), math.floor(c[3] * tint[3] + 0.5) }, st[2] }
+    decon.styles[st] = s
+  end
+  return s
+end
+
+-- Paints what is marked in the strip over itself, tinted: one search of the marked alone, not a question of each
+-- entity. Of another team's, only what that team's chunk shows anyway (`tm`).
+local function paint_marked(sc, surface, own, x0, y0, n, res, ya, yb, unseen, tm)
+  local tint = decon_tint()
+  if not tint then
+    return
+  end
+  local skip = {}
+  for _, t in pairs(registry.excluded_types()) do
+    skip[t] = true
+  end
+  for _, e in pairs(surface.find_entities_filtered({ area = { { x0, ya }, { x0 + CHUNK, yb } }, to_be_deconstructed = true })) do
+    local f = e.force.name
+    local side = f == own and "own" or (f == "neutral" and "neutral" or "enemy")
+    if side == "enemy" then
+      if unseen and unseen[e.unit_number] then
+        side = nil
+      elseif tm then
+        side = team_side(e, f, tm)
+      end
+    end
+    local st = side and not skip[e.type] and style(e, side)
+    if st then
+      paint(sc, marked_style(st, tint), x0, y0, n, res, e.bounding_box)
+    end
+  end
+end
+
+local function run_chart_strip(sc, surface, own, x0, y0, n, res, step, strips, tm)
   local h = CHUNK / strips
   local ya = y0 + (step - 1) * h
   local yb = ya + h
   local found = surface.find_entities_filtered({ area = { { x0, ya }, { x0 + CHUNK, yb } },
     type = registry.excluded_types(), invert = true })
+  local unseen = nests.near(surface.index, x0 / CHUNK, y0 / CHUNK) -- (nests.lua)
   for _, e in pairs(found) do
     local f = e.force.name
-    local st = style(e, f == own and "own" or (f == "neutral" and "neutral" or "enemy"))
-    if st then
-      local box = e.bounding_box
-      local i1 = math.max(0, math.floor((box.left_top.x - x0) / res))
-      local i2 = math.min(n - 1, math.floor((box.right_bottom.x - x0 - 0.001) / res))
-      local j1 = math.max(0, math.floor((box.left_top.y - y0) / res))
-      local j2 = math.min(n - 1, math.floor((box.right_bottom.y - y0 - 0.001) / res))
-      local ci, layer = nil, st[2]
-      for j = j1, j2 do
-        for i = i1, i2 do
-          local k = j * n + i + 1
-          if layer >= sc.layers[k] then
-            ci = ci or colour_index(sc, st[1])
-            sc.px[k], sc.layers[k] = ci, layer
-          end
-        end
+    local side = f == own and "own" or (f == "neutral" and "neutral" or "enemy")
+    if side == "enemy" then
+      if unseen and unseen[e.unit_number] then
+        side = nil
+      elseif tm then
+        side = team_side(e, f, tm)
       end
+    end
+    local st = side and style(e, side)
+    if st then
+      paint(sc, st, x0, y0, n, res, e.bounding_box)
     end
     if e.type == "resource" then
       local p = e.position
@@ -1417,6 +1842,9 @@ local function run_chart_strip(sc, surface, own, x0, y0, n, res, step, strips)
         add_resource_cell(sc.res_cells, e)
       end
     end
+  end
+  if perf.on("map_decon_tint") then
+    paint_marked(sc, surface, own, x0, y0, n, res, ya, yb, unseen, tm)
   end
   overlay(found, own, x0, y0, ya, yb, sc.ov, sc.signals)
 end
@@ -1447,6 +1875,14 @@ local function chart_step(surface, force, m)
       m.job = nil
       return
     end
+    -- (map_teams.lua) `tm`: the chunk has something of another team, 1 in sight, 2 out of sight. Its picture is
+    -- the force's own: made afresh, never from or for the caches. `dark`: out of sight, whatever is in it.
+    job.tm, job.dark = nil, nil
+    if teams.on() then
+      local seen, entry = teams.chunk(surface, cx, cy)
+      job.dark = not seen or nil
+      job.tm = (entry or teams.holds(surface, cx, cy)) and (seen and 1 or 2) or nil
+    end
     local trusted = trusted_count(key, own, surface.index, cx, cy)
     if trusted then
       job.count = trusted
@@ -1459,13 +1895,14 @@ local function chart_step(surface, force, m)
       map_inval.note_count("map_count_entities")
       remember_count(key, own, job.count, nil, cx, cy)
     end
-    -- (chart_same: the client's picture is still this one: fast-path directly to one overlay pass.)
-    job.st = perf.on("chart_same") and stamp_of(surface.index, cx, cy, job.count, res) or nil
+    -- (chart_same: the client's picture is still this one: fast-path directly to one overlay pass. The stamp counts
+    -- every change in the chunk, so it would tell of another team's out of sight: none there.)
+    job.st = not (job.dark or job.tm) and perf.on("chart_same") and stamp_of(surface.index, cx, cy, job.count, res) or nil
     local have = m.have and m.have[cx .. "," .. cy]
     job.same = job.st ~= nil and have == job.st or nil
-    if fg then
+    if fg and not job.tm then
       if job.same then
-        job.cached = has_any_done_meta(surface.index, cx, cy, own, cur_rv, true) or nil
+        job.cached = has_any_done_meta(surface.index, cx, cy, own, job.count, cur_rv, true) or nil
       else
         job.cached = has_done_meta(surface.index, cx, cy, res, own, cur_rv, job.st ~= nil) or nil
       end
@@ -1483,7 +1920,8 @@ local function chart_step(surface, force, m)
     local okey = ov_key(surface.index, cx, cy)
     local now = game.tick
     local hit
-    if fg then
+    -- (Under fg_cache_resume the caches are read only where storage says the chart is in them: M.chart_trust.)
+    if fg and job.cached then
       local oc = OC.map[okey]
       if oc and oc.count == job.count and oc.own == own and (not oc.rv or oc.rv == cur_rv)
           and (job.st or map_inval.is_chart_kept(oc, cx, cy, now)) then
@@ -1492,7 +1930,7 @@ local function chart_step(surface, force, m)
         map_inval.note_count("map_ov_hit")
       end
     end
-    if not hit then
+    if not hit and (job.cached or not fg) then
       for _, r in ipairs(RESOLUTIONS) do
         local c = chart_cache[chart_key(surface.index, cx, cy, r)]
         if c and c.count == job.count and c.own == own
@@ -1531,7 +1969,9 @@ local function chart_step(surface, force, m)
         local entry = { tick = game.tick, rv = cur_rv, count = job.count, own = own, ov = ov_part, signals = sig_part }
         put_overlay_cache(okey, entry, cx, cy)
         ov_json_inner = entry.ov_json_inner
-        remember_count(key, own, job.count, cur_rv, cx, cy)
+        if not job.cached then
+          remember_count(key, own, job.count, -1 - cur_rv, cx, cy) -- (its overlay only, no picture)
+        end
       end
     end
     m.job = nil
@@ -1552,7 +1992,7 @@ local function chart_step(surface, force, m)
   local sc = scratches[port]
   local now = game.tick
   if job.step == 0 then
-    local hit = chart_cache[key]
+    local hit = (job.cached or not fg) and not job.tm and chart_cache[key]
     if hit and hit.count == job.count and hit.own == own
         and (not fg or not hit.rv or hit.rv == cur_rv)
         and (job.st or map_inval.is_chart_kept(hit, cx, cy, now)) then
@@ -1574,7 +2014,7 @@ local function chart_step(surface, force, m)
   -- Without the job's scratch (the game was loaded part way or a peer joined mid-job), fg_cache_resume
   -- reconstructs `sc` module-locally without mutating `storage` so peers stay deterministic and no chunk is dropped.
   if fg and not (sc and sc.id == id) then
-    local hit = chart_cache[key]
+    local hit = job.cached and not job.tm and chart_cache[key]
     if hit and hit.count == job.count and hit.own == own
         and (not hit.rv or hit.rv == cur_rv)
         and (job.st or map_inval.is_chart_kept(hit, cx, cy, now)) then
@@ -1582,7 +2022,7 @@ local function chart_step(surface, force, m)
     else
       sc = init_chart_scratch(id, surface, x0, y0, n, res)
       for prev = 1, job.step - 1 do
-        run_chart_strip(sc, surface, own, x0, y0, n, res, prev, job.strips)
+        run_chart_strip(sc, surface, own, x0, y0, n, res, prev, job.strips, job.dark and 2 or job.tm)
       end
     end
     scratches[port] = sc
@@ -1590,7 +2030,10 @@ local function chart_step(surface, force, m)
   end
   -- A strip of rows.
   if sc and sc.id == id and not sc.cached then
-    run_chart_strip(sc, surface, own, x0, y0, n, res, job.step, job.strips)
+    run_chart_strip(sc, surface, own, x0, y0, n, res, job.step, job.strips, job.dark and 2 or job.tm)
+    if job.tm == 2 and job.step == job.strips then
+      paint_remembered(sc, surface, cx, cy, n, res)
+    end
   end
   if job.step < job.strips then
     job.step = job.step + 1
@@ -1608,13 +2051,17 @@ local function chart_step(surface, force, m)
       pal = sc.pal, px = sc.px, ov = sc.ov, signals = sc.signals,
       rc = pack_resources(sc.res_cells),
     }
-    put_chart_cache(key, hit, fg, cx, cy)
-    if fg then
+    if not job.tm then
+      put_chart_cache(key, hit, fg, cx, cy)
+    end
+    if fg and not job.tm then
       put_overlay_cache(ov_key(surface.index, cx, cy), {
         tick = hit.tick, rv = cur_rv, count = job.count, own = own,
         ov = hit.ov, signals = hit.signals, ov_json_inner = hit.ov_json_inner,
       }, cx, cy)
-      remember_count(key, own, job.count, cur_rv, cx, cy)
+      if not job.cached then
+        remember_count(key, own, job.count, cur_rv, cx, cy)
+      end
     end
   end
   -- (A stamp only when nothing changed in the chunk since the job began: the picture may predate it.)
@@ -1674,7 +2121,8 @@ local function surface_of(cmd, c)
   return surface or (c and c.surface) or world.surface()
 end
 
--- [[index, name, planet ("" on a platform), platform name ("" on a planet), platform index (0)]].
+-- [[index, name, planet ("" on a platform), platform name ("" on a planet), platform index (0)]]. As in Factorio's
+-- list, not the platforms being deleted (`plat` `dl`) nor hidden ones.
 -- Surfaces that are neither (a mod's, an editor's) come last with both "": Factorio's "Other".
 local function surface_list(force)
   local out, others = {}, {}
@@ -1684,7 +2132,9 @@ local function surface_list(force)
     platform = okp and platform or nil
     planet = okq and planet or nil
     if platform and platform.valid and platform.force == force then
-      out[#out + 1] = { surface.index, surface.name, "", platform.name, platform.index }
+      if platforms.listed(platform) then
+        out[#out + 1] = { surface.index, surface.name, "", platform.name, platform.index }
+      end
     elseif planet or surface.index == 1 then
       out[#out + 1] = { surface.index, surface.name, planet and planet.name or surface.name, "", 0 }
     elseif not platform then
@@ -1709,6 +2159,11 @@ local function send_surfaces(force, always)
     s.surfs_sig = sig
     transport.send_reliable({ t = "surfs", l = list })
   end
+end
+
+-- A platform was renamed, or is being deleted or not: at once, not at the next look.
+function M.surfaces_now(force)
+  send_surfaces(force, false)
 end
 
 function M.send_initial()
@@ -1747,6 +2202,11 @@ local function on_tiles_invalidated(event)
 end
 
 function M.on_chunk_charted(event)
+  teams.on_chunk_charted(event)
+  local p = event.position
+  if p and event.surface_index and storage.f3d.client then
+    world.ground_known(event.surface_index, p.x or p[1], p.y or p[2])
+  end
   map_inval.on_chunk_charted(event)
 end
 
@@ -1768,12 +2228,24 @@ function M.register()
   }) do
     hook_event(id, on_tiles_invalidated)
   end
+  world.hull_listeners[#world.hull_listeners + 1] = function(si, cx, cy)
+    if perf.on("fg_cache_resume") then
+      invalidate_chunk(si, cx, cy)
+    end
+  end
 
   hook_event(defines.events.on_chunk_generated, function(event)
+    local s, pos = event and event.surface, event and event.position
+    if s and s.valid and pos then
+      local cx, cy = pos.x or pos[1], pos.y or pos[2]
+      came_late(s, cx, cy)
+      if storage.f3d.client then
+        world.ground_known(s.index, cx, cy)
+      end
+    end
     if not perf.on("fg_cache_resume") then
       return
     end
-    local s, pos = event and event.surface, event and event.position
     if s and s.valid and pos then
       invalidate_chunk(s.index, pos.x or pos[1], pos.y or pos[2])
     end
@@ -1789,7 +2261,9 @@ function M.register()
       for _, pos in pairs(positions) do
         local cx, cy = pos.x or pos[1], pos.y or pos[2]
         if cx and cy then
+          forget_explored(si, cx, cy)
           map_inval.forget_chunk_charted(si, cx, cy)
+          teams.forget_chunk(si, cx, cy)
           if fg then
             invalidate_chunk(si, cx, cy)
           end
@@ -1832,13 +2306,19 @@ function M.register()
       end
     end)
   end
+  hook_event(defines.events.on_forces_merged, function(event)
+    merge_explored(event)
+    teams.on_forces_merged(event)
+  end)
   for _, ev_name in ipairs({ "on_surface_deleted", "on_surface_cleared" }) do
     local ok_ev, ev_id = pcall(function() return defines.events[ev_name] end)
     if ok_ev and ev_id then
       hook_event(ev_id, function(event)
         world.clear_skip_region_bump()
         if event and event.surface_index then
+          forget_explored(event.surface_index)
           map_inval.forget_surface_charted(event.surface_index)
+          teams.forget_surface(event.surface_index)
           map_inval.clear_rp_cell_cache(event.surface_index)
           if perf.on("fg_cache_resume") then
             invalidate_surface(event.surface_index)
@@ -1899,8 +2379,10 @@ function M.request(cmd)
     new_have = n > 0 and have or nil
   end
   -- `si`: another surface's map (the map view's surface switcher); else the character's.
+  local c = puppet.get()
   local si_in = tonumber(cmd.si)
-  local new_si = si_in and game.get_surface(math.floor(si_in)) and math.floor(si_in) or nil
+  local new_surface = (si_in and game.get_surface(math.floor(si_in))) or world.surface()
+  local new_si = new_surface and new_surface.index or nil
   local def_si = world.surface() and world.surface().index
   local keep_job = perf.on("fg_cache_resume") and m.job and not m.job.dirty and not m.job.same and m.res == res
     and (m.si or def_si) == (new_si or def_si)
@@ -1931,6 +2413,9 @@ function M.request(cmd)
   end
   m.have = new_have
   m.si = new_si
+  if teams.on() then
+    M.watch_radars(new_surface) -- (what the force sees there)
+  end
   m.tags_dirty = true
 end
 
@@ -1973,7 +2458,7 @@ function M.unghost(cmd)
     end
     local g = found[1]
     if g and g.valid then
-      tracker.removed(g)
+      tracker.everyone(tracker.removed, g)
       g.destroy()
       n = 1
       break
@@ -2161,10 +2646,8 @@ local function radar_coverage(surface, force, exact)
     return TR.coverage.list, TR.coverage.set
   end
   local list = {}
-  local working, low = defines.entity_status.working, defines.entity_status.low_power
   for _, r in pairs(radars_of(surface, force)) do
-    local status = r.status
-    if status == working or status == low then
+    if RADAR.sees(r) then
       list[#list + 1] = math.floor(r.position.x / CHUNK)
       list[#list + 1] = math.floor(r.position.y / CHUNK)
       list[#list + 1] = reveal_of(r)
@@ -2244,8 +2727,10 @@ function M.view_filter(exact)
   return view.fn
 end
 
--- The entities of a list the remote view sees (all of them outside it); `exact` as view_filter.
-function M.view_only(entities, exact)
+-- The entities of a list the client may be told of: those the remote view sees (all of them outside it), less other
+-- teams' ones out of sight (map_teams.lua); `exact` as view_filter.
+function M.view_only(entities, exact, reach)
+  entities = teams.only(entities, not exact, reach)
   local seen = M.view_filter(exact)
   if not seen then
     return entities
@@ -2387,10 +2872,11 @@ local function train_messages(surface, radars, acc)
       msg.v = acc.vehicles or {}
     end
     if i == 1 then
-      msg.cov = radars
       -- A space platform is seen whole (as `cov` says with `all`); it has no radars to list.
       if okp and platform then
-        msg.all = 1
+        msg.cov, msg.all = radars, 1
+      elseif radars_known(surface) then
+        msg.cov = radars
       end
     end
     msgs[i] = msg
@@ -2495,16 +2981,17 @@ function M.trains_job()
   return job and { id = job.id, si = job.si, i = job.i, n = job.trains and #job.trains or nil } or nil
 end
 
--- When the last ask was answered is kept in storage, the same on every peer.
+-- When the last ask was answered, and for which surface, is kept in storage, the same on every peer.
 function M.trains(cmd)
   local c = puppet.get()
   local surface = surface_of(cmd, c)
   M.watch_radars(surface)  -- from the command itself, not behind the limit below
   local s = storage.f3d
-  if game.tick - (s.mtr_ask or -TR.TRAIN_ASK_TICKS) < TR.TRAIN_ASK_TICKS then
+  if s.mtr_si == surface.index and game.tick - (s.mtr_ask or -TR.TRAIN_ASK_TICKS) < TR.TRAIN_ASK_TICKS then
     return
   end
   s.mtr_ask = game.tick
+  s.mtr_si = surface.index
   if perf.on("map_trains_slice") then
     local job = TR.jobs[s]
     -- (One that hasn't moved for TRAIN_STALE_TICKS, the map's step not running without a character, starts again.)
@@ -2610,7 +3097,7 @@ local function roboports_step(force)
       map_inval.clear_rp_cell_cache()
       return
     end
-    -- net.cells makes a table of every cell each time it is read: cached within the network slice under map_inval_034.
+    -- net.cells makes a table of every cell each time it is read: kept within the tick under map_inval_034.
     local cells = map_inval.get_net_cells(job, force, net)
     local count = math.max(0, math.min(#cells - job.cell + 1, budget.slice(25) * RP_CFG.CELLS_PER_UNIT))
     local price = 1 + math.ceil(count / RP_CFG.CELLS_PER_UNIT) + math.floor(#cells / (8 * RP_CFG.CELLS_PER_UNIT))
@@ -2782,15 +3269,17 @@ function M.tick()
   local s = storage.f3d
   local cp = c.position
   local tx, ty = math.floor(cp.x), math.floor(cp.y)
+  local entered = false  -- another chunk
   if s.map_px ~= nil and (s.map_px ~= tx or s.map_py ~= ty) then
     s.map_move_t = game.tick
+    entered = math.floor(s.map_px / CHUNK) ~= math.floor(tx / CHUNK) or math.floor(s.map_py / CHUNK) ~= math.floor(ty / CHUNK)
   end
   s.map_px, s.map_py = tx, ty
-  if game.tick % CHART_INTERVAL == 0 and not c.player then
-    local p = c.position
-    pcall(c.force.chart, c.surface, { { p.x - CHART_RADIUS, p.y - CHART_RADIUS }, { p.x + CHART_RADIUS, p.y + CHART_RADIUS } })
-    explore(c)
+  if entered or game.tick % CHART_INTERVAL == 0 then
+    chart_round(c)
   end
+  explorers_step(c.force)
+  teams.tick()
   if game.tick % SURFACES_INTERVAL == 0 then
     send_surfaces(c.force, false)
   end
@@ -2839,7 +3328,7 @@ function M.tick()
   if not m then
     return
   end
-  local surface = (m.si and game.get_surface(m.si)) or world.surface()
+  local surface = (m.si and game.get_surface(m.si)) or (c and c.valid and c.surface) or world.surface()
   if m.tags_dirty then
     m.tags_dirty = nil
     local ok, err = pcall(send_tags, surface)
@@ -2860,8 +3349,7 @@ function M.tick()
         m.queue, m.head = {}, 1
         return
       end
-      m.queue[m.head] = nil
-      m.head = m.head + 1
+      m.head = m.head + 1 -- (it stays in the list: `#` of one with its front taken out says 0)
       m.job = { cx = entry[1], cy = entry[2], step = -1, started = game.tick }
     end
     local price = job_price(m.job, m.res, surface.index, force.name)

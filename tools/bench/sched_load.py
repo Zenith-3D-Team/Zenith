@@ -190,7 +190,11 @@ def main():
     ap.add_argument("--no-rebuild", action="store_true", help="don't build the track anew before each case")
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "sched-load"))
     ap.add_argument("--ports", default="%d,%d,%d" % PORTS)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Schedule under several players", "sched_load", now=a.now, turn_wait=a.turn_wait)
     if a.home is None:
         d, m = T.STATIONS["D"], T.STATIONS["M"]
         a.home = ((d[0] + m[0]) / 2, (d[1] + m[1]) / 2)
@@ -204,6 +208,7 @@ def main():
     try:
         srv.start(wait_timeout=180.0)
         srv.rcon("/sc rcon.print(1)", timeout=30)
+        print("  ", srv.all_ground(), flush=True)  # ground nobody explored is sent too, as before the switch: figures stay comparable
 
         def build():
             for c in T.build_commands():
@@ -245,4 +250,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

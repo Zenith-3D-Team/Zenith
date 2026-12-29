@@ -104,7 +104,12 @@ class FakeDebugMenu extends RefCounted:
 
 class FakeUi extends RefCounted:
 	var debug_menu := FakeDebugMenu.new()
+	var win_screen := FakeDebugMenu.new()  # never open
 	var alt_mode := false
+	var writing := false  # a text waits for an icon, no text box has the focus
+
+	func typing() -> bool:
+		return writing
 
 	func set_alt_mode(on: bool) -> void:
 		alt_mode = on

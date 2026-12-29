@@ -1,6 +1,7 @@
 """Unit and smoke tests for tools/code_health.py."""
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import tempfile
@@ -209,6 +210,14 @@ local d -- trailing comment with , comma
         check("oversized function detector",
               len(fns) == 2 and ("client/scripts/a.gd", "giant") in names and ("mod/factorio-3d-bridge/scripts/b.lua", "huge") in names,
               f"got {fns}")
+
+    with tempfile.TemporaryDirectory(prefix="zenith-log-test-") as tmp:
+        art = pathlib.Path(tmp)
+        _write(art / "check-log.jsonl", "".join(json.dumps(dict(row, check="ui_test", result="passed")) + "\n" for row in (
+            {"seconds": 100}, {"seconds": 120}, {"seconds": 700, "gentle": True})))
+        told = json.dumps(code_health.collect_local_telemetry(REPO, art))
+        check("ui_test times leave out slowed runs",
+              '"ui_test_runs": 3' in told and '"ui_test_median_s": 110.0' in told and '"ui_test_max_s": 120.0' in told, told)
 
     # 4. Synthetic healthy vs debt-heavy repos
     with tempfile.TemporaryDirectory(prefix="zenith-health-synth-") as tmp:

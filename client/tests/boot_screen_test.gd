@@ -21,6 +21,8 @@ var _handoff_probe: Node = null
 var _handoff_dropped: Array[Node] = []
 var _handoff_temp := ""
 var _skip_probe: Node = null
+var _fit_probe: Node = null
+var _fit_frames := 0
 var _skip_dropped: Array[Node] = []
 var _skip_build_file := ""
 var _skip_stamp := ""
@@ -41,6 +43,9 @@ func _initialize() -> void:
 	_check_compile_mode_and_worker_cap()
 	_check_duration_and_eta()
 	_check_ui_and_rig()
+	_check_boot_prepass_environment()
+	_check_boot_prepass_lights()
+	_check_first_start_line()
 	_check_staged_state_machine()
 	_check_warm_shaders_modes()
 	_check_skip_flow()
@@ -64,6 +69,10 @@ func _initialize() -> void:
 
 
 func _process(_delta: float) -> bool:
+	if _fit_probe != null:
+		_fit_frames += 1
+		if _fit_frames >= 4:
+			_check_box_fits()
 	_frames += 1
 	if _phase == 0:
 		if current_scene != null and current_scene.scene_file_path == "res://scenes/main.tscn":
@@ -281,6 +290,90 @@ func _check_ui_and_rig() -> void:
 	_check("reduced pace" in probe._safety_label.text,
 		"safety label reflects unfocused reduced pace")
 	probe.free()
+
+
+## The boot's warm-up is drawn under Ambient occlusion, so each shader's depth pass with normals and roughness
+## (what the world draws first) is built during the boot screen, not in the first frames after a join.
+func _check_boot_prepass_environment() -> void:
+	const SettingsScript := preload("res://scripts/menu/settings.gd")
+	var was: Variant = SettingsScript.get_value("graphics", "ssao")
+	for want: bool in [true, false]:
+		SettingsScript.set_value("graphics", "ssao", want, false)
+		var probe := Boot.new()
+		probe._render_warm_script = load("res://scripts/world/render_warm.gd")
+		if probe.has_method(&"_setup_prepass_env"):
+			probe.call(&"_setup_prepass_env", SettingsScript)
+		var found := probe.find_children("*", "WorldEnvironment", false, false)
+		if want:
+			_check(found.size() == 1 and (found[0] as WorldEnvironment).environment.ssao_enabled,
+				"boot warm-up draws under Ambient occlusion when the setting is on (%d environments)" % found.size())
+		else:
+			_check(found.is_empty(), "boot warm-up adds no environment with Ambient occlusion off")
+		probe.free()
+	SettingsScript.set_value("graphics", "ssao", was, false)
+
+
+## The boot's warm-up is drawn with a lamp that casts a dual paraboloid shadow, as the character's light does at night.
+func _check_boot_prepass_lights() -> void:
+	const SettingsScript := preload("res://scripts/menu/settings.gd")
+	var probe := Boot.new()
+	probe._render_warm_script = load("res://scripts/world/render_warm.gd")
+	if probe.has_method(&"_setup_prepass_lights"):
+		probe.call(&"_setup_prepass_lights", SettingsScript)
+	var shadowed := 0
+	for light: OmniLight3D in probe.find_children("*", "OmniLight3D", false, false):
+		if light.shadow_enabled and light.omni_shadow_mode == OmniLight3D.SHADOW_DUAL_PARABOLOID:
+			shadowed += 1
+	_check(shadowed == 1, "boot warm-up draws a dual paraboloid lamp shadow (%d lights)" % shadowed)
+	probe.free()
+
+
+## The "takes longer" line: only while a start that compiles shaders is warming, and it fits 1280x720 at 1.5 times.
+func _check_first_start_line() -> void:
+	for state: int in Boot.State.values():
+		var warming := state == Boot.State.WARM_SHADERS or state == Boot.State.WARM_RENDER
+		_check(Boot.first_start_line_shown(true, state, false) == warming, "first-start line in state %d" % state)
+		_check(not Boot.first_start_line_shown(false, state, false), "no line without compiling (state %d)" % state)
+		_check(not Boot.first_start_line_shown(true, state, true), "no line after Skip (state %d)" % state)
+		_check(not Boot.first_start_line_shown(false, state, false, Boot.LONG_WARM_SEC - 0.1), "no line on a quick warm start (state %d)" % state)
+		_check(Boot.first_start_line_shown(false, state, false, Boot.LONG_WARM_SEC) == warming, "the line on a long warm start (state %d)" % state)
+		_check(not Boot.first_start_line_shown(false, state, true, 60.0), "no line on a long warm start after Skip (state %d)" % state)
+
+	_fit_probe = Boot.new()
+	root.add_child(_fit_probe)
+	_fit_probe.set_process(false)
+	for child in _fit_probe.get_children():
+		_fit_probe.remove_child(child)
+		child.queue_free()
+	_fit_probe._build_ui()
+	_fit_probe._state = Boot.State.WARM_SHADERS
+	_fit_probe._update_first_start_label()
+	_check(not _fit_probe._first_start_label.visible, "a warm start begins without the line")
+	_fit_probe._warm_state_msec = Time.get_ticks_msec() - int(Boot.LONG_WARM_SEC * 1000.0) - 1
+	_fit_probe._update_first_start_label()
+	_check(_fit_probe._first_start_label.visible, "a warm start that takes long says so")
+	_fit_probe._compiles = true
+	_fit_probe._state = Boot.State.WARM_SHADERS
+	_fit_probe._update_first_start_label()
+	_fit_probe._safety_label.visible = true
+	_fit_probe._safety_label.text = Boot.safe_text("Windows")  # (the longest it says)
+	_fit_probe._skip_warning.visible = true
+	_check(_fit_probe._first_start_label.visible and _fit_probe._first_start_label.text == Boot.FIRST_START_TEXT,
+		"the line shows while compiling")
+
+
+## A few frames after _check_first_start_line, when the containers are laid out.
+func _check_box_fits() -> void:
+	var panel := _fit_probe.find_child("BootPanel", true, false) as Control
+	var need := panel.size
+	var logo := _fit_probe.find_child("Logo", true, false) as Control
+	var label: Label = _fit_probe._first_start_label
+	_check(need.y > 400.0 and logo != null and label.get_line_count() <= 2, "box is laid out, the line takes at most two (%s)" % str(need))
+	_check(need.x <= 1280.0 / 1.5 and need.y <= 720.0 / 1.5,
+		"box with the line and the Skip warning fits 1280x720 at 1.5 times (%s)" % str(need))
+	root.remove_child(_fit_probe)
+	_fit_probe.free()
+	_fit_probe = null
 
 
 func _check_staged_state_machine() -> void:

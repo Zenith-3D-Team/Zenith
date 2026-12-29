@@ -1,16 +1,16 @@
 """Batch 006 — Power Grid generators for the Foundry pack.
 
 Builds 5 Factorio 2.1 HR-matched models in Z-up tile space (+X east, +Y north, +Z up):
-  - nuclear-reactor      (5x5, animated coolant pump gears, valve & green portholes)
+  - nuclear-reactor      (5x5, heat returns, corrugated hoses & green portholes)
   - accumulator          (2x2, 4 blue-grey steel cells, truss base, cables & HV arc)
-  - solar-panel          (3x3, 4 tilted 7-cell blue louvers & under-array drive)
+  - solar-panel          (3x3, four fixed banks of six blue modules)
   - medium-electric-pole (1x1, dark rust-brown leaning lattice & POLE_POINTS)
   - big-electric-pole    (2x2, blue-grey oxidized steel pylon & POLE_POINTS)
 """
 from math import atan2, cos, dist, pi, radians, sin, sqrt, tau
 
-from forge import Model, O, Z, add, basis, cross, dot, mul, rotate, sub, unit
-from mechanisms import check_gear_mesh, curved_pipe, gear_wheel
+from forge import Model, add, basis, cross, dot, mul, rotate, sub, unit
+from mechanisms import curved_pipe
 
 
 # ---------------------------------------------------------------------------
@@ -127,6 +127,8 @@ def _uv_sphere(part, mat, center, r, segs=24, rings=12, z_clip=None, scale=(1.0,
             row.append(((px, py, pz), unit((dx / sx, dy / sy, dz / sz))))
         lats.append(row)
     for k in range(rings):
+        # The reactor has a pale crown above its dark, weathered lower plates.
+        surface = mat(k / rings) if callable(mat) else mat
         row0, row1 = lats[k], lats[k + 1]
         v0, v1 = k / rings, (k + 1) / rings
         for s in range(segs):
@@ -138,17 +140,17 @@ def _uv_sphere(part, mat, center, r, segs=24, rings=12, z_clip=None, scale=(1.0,
             p01, n01 = row1[s]
             if k == 0:
                 if dist(p11, p01) > 1e-5 and dist(p00, p01) > 1e-5:
-                    part.face(mat, [p00, p11, p01],
+                    part.face(surface, [p00, p11, p01],
                               [(u0, v0), (u1, v1), (u0, v1)],
                               [n00, n11, n01])
             elif k == rings - 1:
                 if dist(p00, p10) > 1e-5 and dist(p00, p01) > 1e-5:
-                    part.face(mat, [p00, p10, p01],
+                    part.face(surface, [p00, p10, p01],
                               [(u0, v0), (u1, v0), (u0, v1)],
                               [n00, n10, n01])
             else:
                 if max(dist(p00, p10), dist(p01, p11)) > 1e-5 and dist(p00, p01) > 1e-5:
-                    part.face(mat, [p00, p10, p11, p01],
+                    part.face(surface, [p00, p10, p11, p01],
                               [(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
                               [n00, n10, n11, n01])
 
@@ -217,7 +219,7 @@ def _reactor_hatch_eye(p, glow, center, radius, az_deg, el_deg):
 
 def build_nuclear_reactor():
     """Factorio 2.1 HR nuclear reactor: riveted cream sphere, fat brown hoses, west eyes."""
-    m = Model("nuclear-reactor", seconds=2.0)
+    m = Model("nuclear-reactor", bake_ao=True)
     b = m.body
     glow = m.part("glow")
     c = (-0.06, -0.26, 1.32)
@@ -234,7 +236,9 @@ def build_nuclear_reactor():
         _reactor_heat_port(b, pos[0], pos[1], dxy[0], dxy[1])
 
     # Iconic low-seated riveted pale olive-cream containment sphere.
-    _uv_sphere(b, "rustic_enamel", c, r, segs=28, rings=14, z_clip=0.05)
+    def shell(t):
+        return "reactor_cream" if t >= .71 else "rustic_enamel" if t >= .50 else "rustic_olive"
+    _uv_sphere(b, shell, c, r, segs=28, rings=14, z_clip=0.05)
 
     # Raised horizontal steel seam bands & crown bolt ring (zero halo glow).
     for dz in (-0.56, 0.34, 1.16):
@@ -248,18 +252,18 @@ def build_nuclear_reactor():
         b.cyl("iron", (bx, by, c[2] + 1.18), (bx, by, c[2] + 1.23), 0.03, 6)
 
     # Low-profile bolted circular crown hatch cap matching Factorio's reactor.png.
-    hx, hy, hz = c[0] - 0.16, c[1] + 0.08, c[2] + r - 0.06
-    b.cyl("rustic_enamel", (hx, hy, hz), (hx, hy, hz + 0.12), 0.44, 16)
-    b.cyl("iron", (hx, hy, hz + 0.11), (hx, hy, hz + 0.15), 0.39, 16)
-    b.cyl("rustic_steel", (hx, hy, hz + 0.14), (hx, hy, hz + 0.18), 0.28, 14)
+    hx, hy, hz = c[0] - 0.25, c[1] + 0.08, c[2] + r - 0.06
+    b.cyl("rustic_enamel", (hx, hy, hz), (hx, hy, hz + 0.12), 0.30, 16)
+    b.cyl("iron", (hx, hy, hz + 0.11), (hx, hy, hz + 0.15), 0.26, 16)
+    b.cyl("rustic_steel", (hx, hy, hz + 0.14), (hx, hy, hz + 0.18), 0.18, 14)
     for k in range(10):
         a = k * tau / 10
-        b.cyl("rustic_steel", (hx + 0.35 * cos(a), hy + 0.35 * sin(a), hz + 0.12),
-              (hx + 0.35 * cos(a), hy + 0.35 * sin(a), hz + 0.17), 0.025, 6)
+        b.cyl("rustic_steel", (hx + 0.225 * cos(a), hy + 0.225 * sin(a), hz + 0.12),
+              (hx + 0.225 * cos(a), hy + 0.225 * sin(a), hz + 0.17), 0.025, 6)
 
     # Two west glowing green viewport hatches & clamped coolant column/pipes.
-    _reactor_hatch_eye(b, glow, c, r, 204, 16)
-    _reactor_hatch_eye(b, glow, c, r, 194, -26)
+    _reactor_hatch_eye(b, glow, c, r, 232, 28)
+    _reactor_hatch_eye(b, glow, c, r, 205, 5)
     col_x, col_y = c[0] - r * 0.90, c[1] - 0.34
     b.cyl("rustic_enamel", (col_x, col_y, 0.30), (col_x, col_y, 1.88), 0.25, 14)
     _uv_sphere(b, "rustic_enamel", (col_x, col_y, 1.88), 0.25, segs=12, rings=6)
@@ -278,17 +282,17 @@ def build_nuclear_reactor():
         (c[0] + 1.38, c[1] + 0.92, c[2] + r + 1.10),
         (c[0] + 2.08, c[1] + 1.02, 2.15),
         (c[0] + 1.72, c[1] + 0.85, 0.52),
-        steps=18,
+        steps=38,
     )
     h2 = _cubic_curve(
         h2_root,
         (c[0] + 1.94, c[1] - 0.32, c[2] + 1.34),
         (c[0] + 2.08, c[1] - 0.58, 1.22),
         (c[0] + 1.78, c[1] - 0.68, 0.50),
-        steps=16,
+        steps=36,
     )
-    _bellows_hose(b, "hose_brown", h1, 0.21, segs=12, amp=0.14)
-    _bellows_hose(b, "hose_brown", h2, 0.19, segs=12, amp=0.14)
+    _bellows_hose(b, "hose_brown", h1, 0.21, segs=10, amp=0.14)
+    _bellows_hose(b, "hose_brown", h2, 0.19, segs=10, amp=0.14)
     for collar, next_pt in ((h1_root, h1[1]), (h2_root, h2[1])):
         hd = unit(sub(next_pt, collar))
         hu, hv = basis(hd)
@@ -313,6 +317,7 @@ def build_nuclear_reactor():
     c2 = _sphere_curve([(266, 22, 0.03), (284, 16, 0.08), (302, 8, 0.08), (318, -2, 0.08), (332, -14, 0.03)])
     c3 = _sphere_curve([(242, -14, 0.03), (255, -20, 0.08), (268, -26, 0.08), (280, -32, 0.08), (290, -38, 0.03)])
     for crv, rad_c in ((c1, 0.075), (c2, 0.070), (c3, 0.068)):
+        crv = [_lerp(a,b,t/4) for a,b in zip(crv,crv[1:]) for t in range(4)] + [crv[-1]]
         _bellows_hose(b, "hose_crimson", crv, rad_c, segs=8, amp=0.14)
         for end_pt in (crv[0], crv[-1]):
             n_out = unit(sub(end_pt, c))
@@ -326,30 +331,43 @@ def build_nuclear_reactor():
         b.ring("charcoal", (tx, ty, z_ring - 0.03), (tx, ty, z_ring + 0.03), 0.59, 0.54, 16)
     b.cyl("rustic_steel", (tx, ty, 1.26), (tx, ty, 1.44), 0.12, 10)
 
-    # Front south machinery housing + meshed coolant pump gear pair (10T : 20T = -2 : +1).
-    b.box("charcoal", (0.0, -1.78, 0.34), (1.16, 0.68, 0.58), bevel=0.04)
-    mod, n1, n2 = 0.022, 10, 20
-    c_dist = 0.5 * mod * (n1 + n2)  # 0.33 tile
-    fly_pos = (-0.22, -2.14, 0.42)
-    pin_pos = (fly_pos[0] + c_dist, -2.14, 0.42)
-    check_gear_mesh(n1, n2, mod, c_dist, -2, 1, phase1=pi / n1)
-    pin_p = m.part("CoolantPinion", pivot=pin_pos, axis=(0, 1, 0),
-                   motion=lambda t: (O, -2 * tau * t))
-    gear_wheel(pin_p, pin_pos, (0, 1, 0), n1, mod, 0.09, 0.04, spokes=0,
-               rim_mat="rustic_steel", face_mat="iron", hub_mat="rustic_copper", phase=pi / n1)
-    fly_p = m.part("CoolantFlywheel", pivot=fly_pos, axis=(0, 1, 0),
-                   motion=lambda t: (O, 1 * tau * t))
-    gear_wheel(fly_p, fly_pos, (0, 1, 0), n2, mod, 0.08, 0.12, spokes=5,
-               rim_mat="rustic_steel", face_mat="iron", hub_mat="charcoal")
-
-    # Small side manifold valve handwheel on SE containment tank shoulder.
-    valve_pos = (tx + 0.52, ty + 0.12, 0.88)
-    valve_p = m.part("ManifoldWheel", pivot=valve_pos, axis=(1, 0, 0),
-                     motion=lambda t: (O, tau * t))
-    valve_p.ring("iron", add(valve_pos, (-0.02, 0, 0)), add(valve_pos, (0.03, 0, 0)), 0.14, 0.10, 10)
-    for k in range(3):
-        ang = k * tau / 3
-        valve_p.cyl("rustic_steel", valve_pos, add(valve_pos, (0.0, 0.12 * cos(ang), 0.12 * sin(ang))), 0.015, 6)
+    # Fixed coolant return between the expansion vessel and the steel foot tank.
+    b.box("charcoal", (0,-1.78,.34), (1.16,.68,.58), .04)
+    b.pipe("iron", [(-1.10,-1.79,.73),(-.63,-2.09,.64),(-.46,-2.16,.37),
+                    (-.16,-2.21,.32),(.23,-2.20,.32),(.59,-2.03,.45)], .098, 9)
+    b.pipe("thermal_copper", [(-.89,-1.89,.66),(-.63,-2.02,.66),(-.49,-2.04,.51),
+                              (-.36,-2.04,.17),(-.18,-1.92,.13),(0,-1.82,.11)], .072, 8)
+    b.pipe("thermal_copper", [(.09,-1.85,.74),(.16,-2.09,.68),(.22,-2.10,.47),
+                              (.40,-2.06,.40),(.57,-2.04,.41)], .066, 8)
+    # Lower access lens in the smaller expansion sphere.
+    n = unit((-.38,-.89,.21))
+    eye = add((c[0]-1.12,c[1]-1.26,.62),mul(n,.55))
+    b.cyl("rustic_enamel",eye,add(eye,mul(n,.15)),.261,14)
+    b.ring("iron",add(eye,mul(n,.145)),add(eye,mul(n,.20)),.22,.157,14)
+    glow.cyl("reactor_glow",add(eye,mul(n,.144)),add(eye,mul(n,.173)),.167,14)
+    # Straps follow the vessel's meridians, joining the riveted horizontal bands.
+    for az in (110,166,245,301):
+        pts = _sphere_curve([(az,el,.006) for el in range(-32,67,7)])
+        b.pipe("tarnish",pts,.019,5)
+    # Hot riser visible between the hose roots, clamped to the upper shell.
+    path = _sphere_curve([(256,55,.02),(268,49,.085),(280,39,.10),
+                          (293,27,.11),(310,23,.083),(321,29,.01)])
+    b.pipe("thermal_copper",path,.087,9)
+    for k in (0,2,4):
+        b.cyl("iron",path[k],_lerp(path[k],path[k+1],.19),.119,9)
+    _bellows_hose(b,"hose_crimson",_quad_curve((-1.07,-1.95,.53),(-1.03,-2.29,.32),
+                  (-.66,-2.35,.108),steps=10),.081,segs=7)
+    # The drain curls under the expansion vessel into the south return pipe.
+    b.cyl("iron",(-.74,-2.32,.142),(-.59,-2.35,.108),.102,9)
+    b.pipe("rustic_copper",[(-.66,-2.35,.108),(-.535,-2.35,.108),
+                           (-.432,-2.25,.115),(-.432,-2.16,.346)],.064,8)
+    b.cyl("iron",(-.432,-2.16,.208),(-.432,-2.16,.287),.084,8)
+    b.pipe("deck",[(col_x,-.59,1.66),(-1.99,-.82,1.51),(-1.99,-1.09,.88),
+                   (-1.78,-1.38,.71),(-1.47,-1.56,.69)],.102,8)
+    # Keeper bands at both hose feet.
+    for y_boot in (.85,-.68):
+        x,y = c[0]+1.75,c[1]+y_boot
+        b.cyl("patina",(x,y,.44),(x,y,.53),.302,12)
     return m
 
 
@@ -359,46 +377,62 @@ def build_nuclear_reactor():
 
 def build_accumulator():
     """Factorio 2.1 HR accumulator: 4 blue-grey steel cans, low truss tray & HV arc."""
-    m = Model("accumulator", seconds=1.6)
+    m = Model("accumulator", bake_ao=True)
     b = m.body
 
     # Low cast-iron crate tray with corner feet & diagonal south front truss bars.
     b.box("charcoal", (0.0, 0.0, 0.21), (1.82, 1.82, 0.34), bevel=0.025)
     b.box("iron", (0.0, -0.91, 0.36), (1.82, 0.06, 0.06), bevel=0.01)
+    b.box("iron", (0,-.919,.062),(1.82,.055,.066))
     for i in range(7):
-        x = -0.78 + i * 0.26
-        b.beam("rustic_steel", (x, -0.925, 0.06), (x + 0.20, -0.925, 0.34), 0.032, 0.024, up=(0, 1, 0))
+        x = -.855 + i*.245
+        b.beam("iron", (x,-.936,.06),(x,-.936,.34),.034,.024,up=(0,1,0))
+        b.beam("rustic_steel", (x, -0.935, 0.34), (x + 0.24, -0.935, 0.06), 0.032, 0.024, up=(0, 1, 0))
     for sx in (-1, 1):
         for sy in (-1, 1):
             b.box("black", (sx * 0.80, sy * 0.80, 0.03), (0.18, 0.18, 0.06))
 
-    # Four smooth brushed blue-grey steel capacitor cans (zero glowing rings).
-    zt = 1.12
+    # Four smooth brushed blue-grey steel capacitor cans (zero glowing rings). They stand by the hundreds: no face
+    # is built that another covers, and the client's simplifier needs the whole under about 4,600 triangles for a far stage.
+    zt = 1.15
     for sx in (-1, 1):
         for sy in (-1, 1):
             cx, cy = sx * 0.46, sy * 0.46
-            b.cyl("charcoal", (cx, cy, 0.22), (cx, cy, 0.32), 0.455, 22)
-            b.cyl("rustic_blue", (cx, cy, 0.30), (cx, cy, zt - 0.04), 0.445, 22)
-            b.cyl("rustic_blue", (cx, cy, zt - 0.04), (cx, cy, zt + 0.04), 0.445, 22, r2=0.37)
+            b.cyl("charcoal", (cx, cy, 0.22), (cx, cy, 0.32), 0.455, 22, r2=0.446, caps=False)
+            b.cyl("rustic_blue", (cx, cy, 0.30), (cx, cy, zt - 0.04), 0.445, 22, caps=False)
+            b.cyl("cap_steel", (cx, cy, zt - 0.04), (cx, cy, zt + 0.04), 0.445, 22, r2=0.37)
+            b.cyl("gunmetal", (cx,cy,zt-.04), (cx,cy,zt+.004), .450, 22, caps=False)
+            b.cyl("gunmetal", (cx,cy,zt+.004), (cx,cy,zt+.012), .450, 22, r2=.396, caps=False)
+            b.cyl("tarnish", (cx,cy,zt+.039), (cx,cy,zt+.056), .356, 22)
+            b.cyl("scale", (cx,cy,.365), (cx,cy,.402), .457, 22, caps=False)
+            b.cyl("scale", (cx,cy,.402), (cx,cy,.406), .457, 22, r2=.444, caps=False)
             # Stepped dark steel turret terminal cap + brass electrode post.
             tx, ty = cx * 0.85, cy
             b.cyl("iron", (tx, ty, zt + 0.02), (tx, ty, zt + 0.14), 0.165, 12)
             b.cyl("rustic_steel", (tx, ty, zt + 0.14), (tx, ty, zt + 0.20), 0.095, 10)
             b.cyl("rustic_brass", (tx, ty, zt + 0.20), (tx, ty, zt + 0.25), 0.045, 8)
             # Heavy muted yellow jumper loop arcing from cell cap into central bridge.
-            curved_pipe(b, "rustic_yellow", [
+            curved_pipe(b, "ochre", [
                 (tx, ty, zt + 0.22),
                 (tx - sx * 0.04, ty, zt + 0.44),
                 (sx * 0.13, ty * 0.78, zt + 0.40),
                 (sx * 0.11, ty * 0.78, zt + 0.15),
-            ], 0.042, n=8, bend_r=0.10, flanges=False)
+            ], 0.042, n=6, bend_r=0.10, flanges=False)
 
     # E-W steel cell straps & central raised riveted bus bridge with ceramic blocks.
     for sy in (-1, 1):
         b.box("iron", (0.0, sy * 0.46, zt + 0.04), (0.82, 0.15, 0.08), bevel=0.015)
     b.box("rustic_steel", (0.0, 0.04, zt + 0.12), (0.36, 1.10, 0.12), bevel=0.025)
     for sx in (-1, 1):
-        b.box("rustic_enamel", (sx * 0.075, 0.04, zt + 0.22), (0.09, 0.11, 0.09), bevel=0.01)
+        b.box("enamel", (sx * 0.075, 0.04, zt + 0.22), (0.09, 0.11, 0.09), bevel=0.01)
+
+        # Insulated taps along either side of the bus join the wire lugs on each can.
+        for sy in (-1,1):
+            b.box("enamel",(sx*.088,sy*.35,zt+.195),(.12,.112,.088))
+            b.cyl("gunmetal",(sx*.088,sy*.35,zt+.226),(sx*.088,sy*.35,zt+.263),.035,6)
+            b.pipe("rustic_red" if sx>0 else "rustic_blue",
+                   [(sx*.093,sy*.35,zt+.236),(sx*.185,sy*.29,zt+.245),
+                    (sx*.20,sy*.095,zt+.257),(sx*.09,sy*.03,zt+.237)],.022,6)
 
     # Corner braced steel insulator posts (rear taller than front per Factorio HR sprite).
     for sx in (-1, 1):
@@ -411,6 +445,9 @@ def build_accumulator():
         b.beam("rustic_steel", (sx * 0.18, 0.40, zt + 0.12), (x, 0.94, 1.28), 0.045, 0.038)
         b.cyl("rustic_steel", (x, 0.94, 1.26), (x, 0.94, 1.60), 0.028, 6)
         _insulator(b, x, 0.94, 1.60)
+        for y,top in ((-.94,1.38),(.94,1.60)):
+            b.cyl("enamel", (x,y,top+.107),(x,y,top+.145), .059,8)
+            b.cyl("gunmetal", (x,y,top+.203),(x,y,top+.267), .028,7)
         # Red (east) & blue (west) bus leads routed cleanly down beside the cans and along braces.
         wmat = "rustic_red" if sx > 0 else "rustic_blue"
         curved_pipe(b, wmat, [
@@ -419,27 +456,34 @@ def build_accumulator():
             (sx * 0.70, -0.92, 0.42),
             (x, -0.94, 0.98),
             (x, -0.94, 1.38),
-        ], 0.016, n=6, bend_r=0.09, flanges=False)
+        ], 0.016, n=5, bend_r=0.09, flanges=False)
         curved_pipe(b, wmat, [
             (sx * 0.10, 0.18, zt + 0.14),
             (sx * 0.20, 0.44, zt + 0.10),
             (x * 0.84, 0.86, 1.18),
             (x, 0.94, 1.60),
-        ], 0.016, n=6, bend_r=0.09, flanges=False)
+        ], 0.016, n=5, bend_r=0.09, flanges=False)
 
-    # Finer active Factorio charge arc bridge between the ceramic terminal blocks.
-    arc_piv = (0.0, 0.04, zt + 0.29)
-    arc_p = m.part("ChargeArc", pivot=arc_piv, axis=Z,
-                   motion=lambda t: ((0.0, 0.0, 0.02 * sin(2 * tau * t)), tau * t))
-    for phase in (0.0, pi):
-        px, py = cos(phase), sin(phase)
-        pts = [
-            (-0.18 * px, -0.18 * py, zt + 0.26),
-            (-0.08 * px + 0.04 * py, -0.08 * py - 0.04 * px, zt + 0.34),
-            (0.08 * px - 0.04 * py, 0.08 * py + 0.04 * px, zt + 0.34),
-            (0.18 * px, 0.18 * py, zt + 0.26),
-        ]
-        arc_p.pipe("arc", pts, 0.012, 6)
+    # State-gated flicker comes from the existing lit_charge/lit_discharge drivers.
+    # Corona is local to each binding post. Discharge bridges neighbouring posts.
+    charge = m.part("anim_lit_charge")
+    discharge = m.part("anim_lit_discharge")
+    for sx in (-1,1):
+        x = sx*.94
+        for sy,z in ((-1,1.64),(1,1.86)):
+            y = sy*.94
+            charge.pipe("arc",[(x,y,z),(x-.038*sx,y,z+.063),
+                        (x+.035*sx,y-.055*sy,z+.089),(x-.04*sx,y-.08*sy,z+.157),
+                        (x-.155*sx,y-.12*sy,z+.175)],.009,5)
+            charge.pipe("arc",[(x,y,z-.10),(x+.041*sx,y-.03*sy,z-.044),
+                        (x+.038*sx,y-.093*sy,z-.027),(x+.047*sx,y-.13*sy,z+.04)],.007,5)
+            pts = [(x*(1-k/10), y+sy*.039*sin(k*2.3), z+.13*sin(k*pi/20)
+                    +.042*sin(k*4.7)*sin(k*pi/20)) for k in range(11)]
+            pts[-1] = (0,y,z+.13)
+            discharge.pipe("arc",pts,.012,5)
+        discharge.pipe("arc",[(x,-.94,1.64),(x+.043*sx,-.66,1.61),(x,-.444,1.69),
+                       (x+.044*sx,-.21,1.648),(x+.031*sx,.09,1.76),
+                       (x+.046*sx,.27,1.725),(x-.028*sx,.63,1.864),(x,.94,1.86)],.009,5)
     return m
 
 
@@ -485,37 +529,44 @@ def _add_louver(part, mx, my, mz, tilt_deg, bank_deg, length=2.74, width=0.80):
     ex, ey, ez = _louver_face_rot(radians(tilt_deg), radians(bank_deg))
     org = (mx, my, mz)
 
-    # Main photovoltaic wafer slab & dark rear shell.
-    _obox(part, "rustic_solar", org, (0.0, 0.0, 0.01), (width - 0.08, length - 0.08, 0.036), ex, ey, ez)
-    _obox(part, "charcoal", org, (0.0, 0.0, -0.025), (width - 0.06, length - 0.06, 0.028), ex, ey, ez)
-    # Brushed steel side rails.
-    for sx in (-1, 1):
-        _obox(part, "rustic_steel", org, (sx * (width * 0.5 - 0.022), 0.0, 0.018),
-              (0.046, length, 0.056), ex, ey, ez)
-    # 8 cross bars: outer ends thicker steel rails, 6 inner mullions divide into 7 Factorio cells.
-    for k in range(8):
-        y = -length * 0.5 + 0.024 + k * (length - 0.048) / 7
-        mat = "rustic_steel" if k in (0, 7) else "collar"
-        thk = 0.046 if k in (0, 7) else 0.034
-        _obox(part, mat, org, (0.0, y, 0.022), (width, thk, 0.046), ex, ey, ez)
+    # Six glazed modules share a backsheet. Split each at its central bus
+    # to keep the darker inboard cells and the lighter outboard strip.
+    _obox(part, "charcoal", org, (0,0,-.019), (width-.035,length-.03,.045), ex,ey,ez)
+    step = (length-.048)/6
+    for i in range(6):
+        y = (i-2.5)*step
+        half = (width-.068)/2
+        for side, mat in ((-1,"rustic_solar"),(1,"solar_cell")):
+            _obox(part,mat,org,(side*half*.5,y,.014),(half,step-.032,.028),ex,ey,ez)
+        _obox(part,"rustic_blue",org,(0,y,.029),(.009,step-.032,.003),ex,ey,ez)
+    for sign in (-1,1):
+        _obox(part, "gunmetal", org, (sign*(width*.5-.017),0,.006),
+              (.034,length,.070),ex,ey,ez)
+    for k in range(7):
+        y = (k-3)*step
+        thk = .046 if k in (0,6) else .038
+        _obox(part,"gunmetal",org,(0,y,.016),(width-.054,thk,.049),ex,ey,ez)
+        # The outboard rail has a small copper keeper at each joint.
+        _obox(part,"scale",org,(width*.5-.012,y,.023),(.045,.068,.063),ex,ey,ez)
+        _obox(part,"steel",org,(width*.5-.012,y,.055),(.017,.028,.006),ex,ey,ez)
     # Longitudinal dark under-spine rail.
     _obox(part, "charcoal", org, (0.0, 0.0, -0.062), (0.072, length - 0.16, 0.076), ex, ey, ez)
 
 
 def build_solar_panel():
-    """Factorio 2.1 HR solar panel: 4 parallel tilted/banked 7-cell blue louvers."""
-    m = Model("solar-panel", seconds=2.0)
+    """Factorio 2.1 HR solar panel: four parallel banks of six blue modules."""
+    m = Model("solar-panel", bake_ao=True)
     b = m.body
-    tilt_deg, bank_deg = 14.7, 36.0
-    length, width = 2.74, 0.80
+    tilt_deg, bank_deg = 13.95, 34.4
+    length, width = 2.87, .854
     tr, br = radians(tilt_deg), radians(bank_deg)
-    xs = (-1.02, -0.34, 0.34, 1.02)
+    xs = (-1.104, -.368, .368, 1.104)
 
-    # Stationary under-array ground frame, torque tube, stanchions & south claw feet.
+    # Stationary under-array ground frame, crossmember, stanchions & south claw feet.
     b.cyl("iron", (-1.12, -0.56, 0.14), (1.12, -0.56, 0.14), 0.045, 8)
     for x in xs:
         def xfp(pt, cx=x):
-            return add((cx, -0.10, 0.58), _louver_pt(pt, tr, br))
+            return add((cx, -.055, .602), _louver_pt(pt, tr, br))
         for y in (-length * 0.5 + 0.16, length * 0.5 - 0.16):
             top = xfp((0.0, y, -0.08))
             b.box("charcoal", (top[0], top[1], top[2] * 0.5), (0.09, 0.09, max(0.05, top[2])))
@@ -525,19 +576,11 @@ def build_solar_panel():
         b.beam("iron", (foot[0], -1.32, 0.05), foot, 0.062, 0.052)
         b.beam("rustic_steel", (x, -0.56, 0.14), xfp((0.0, -0.45, -0.09)), 0.048, 0.048)
 
-    # Four subtle sun-tracking animated louvers returning smoothly to Factorio's exact pose at t=0.
-    tilt_axis = _louver_pt((0.0, 1.0, 0.0), tr, br)
-    for i, x in enumerate(xs):
-        piv = (x, -0.10, 0.58)
-        lp = m.part(f"Louver_{i}", pivot=piv, axis=tilt_axis,
-                    motion=lambda t: (O, radians(4.2) * sin(tau * t)))
-        _add_louver(lp, piv[0], piv[1], piv[2], tilt_deg, bank_deg, length, width)
-
-    # Animated worm-drive azimuth crank gear tucked cleanly inside the ground torque beam.
-    drive_p = m.part("TrackerGear", pivot=(0.88, -0.56, 0.14), axis=(1, 0, 0),
-                     motion=lambda t: (O, 2 * tau * t))
-    gear_wheel(drive_p, (0.88, -0.56, 0.14), (1, 0, 0), 12, 0.014, 0.05, 0.025,
-               spokes=0, rim_mat="rustic_steel", face_mat="iron", hub_mat="collar")
+        # Fixed braces land on the rear post and the underside of the spine.
+        rear = xfp((0,length*.5-.16,-.08))
+        b.beam("iron", (rear[0],rear[1],.16), xfp((0,.48,-.086)), .049,.052)
+        b.box("patina", (rear[0],rear[1],.062), (.167,.167,.048), .012)
+        _add_louver(b,x,-.055,.602,tilt_deg,bank_deg,length,width)
     return m
 
 
@@ -562,25 +605,26 @@ def _lattice_tower(p, base, top, z0, z1, levels, mat, leg=0.055, brace=0.050, cr
         lo, hi = pts[k], pts[k + 1]
         for i in range(4):
             j = (i + 1) % 4
+            finish = "conduit" if i == 2 else mat
             if cross_x or (k + i) % 2:
-                p.beam(mat, lo[i], hi[j], brace, brace)
+                p.beam(finish, lo[i], hi[j], brace, brace)
             if cross_x or not (k + i) % 2:
-                p.beam(mat, lo[j], hi[i], brace, brace)
-            p.beam(mat, hi[i], hi[j], brace, brace)
+                p.beam(finish, lo[j], hi[i], brace, brace)
+            p.beam(finish, hi[i], hi[j], brace, brace)
     return pts
 
 
 def build_medium_electric_pole():
     """Factorio 2.1 HR medium pole: dark weathered rust lattice & exact wire POLE_POINTS."""
-    m = Model("medium-electric-pole", seconds=1.6)
+    m = Model("medium-electric-pole", bake_ao=True)
     b = m.body
-    mat = "pole_rust"
+    mat = "conduit"
     P = {
-        "bx": -0.11, "by": 0.019, "br": 0.245,
-        "tx": 0.175, "ty": -0.128, "tr": 0.103, "turn": 38.0,
-        "z1": 4.25, "levels": 12, "leg": 0.06, "brace": 0.058, "core": 0.76,
-        "gx": 0.15, "gy": 0.045, "gw": 0.208, "gh": 0.95,
-        "hx": 0.215, "hz": 4.30, "hw": 0.42, "he": 0.508, "hd": 0.204, "hs": 0.208, "zc": 4.74,
+        "bx": -0.125, "by": -0.018, "br": 0.247,
+        "tx": 0.162, "ty": -0.128, "tr": 0.103, "turn": 38.0,
+        "z1": 4.25, "levels": 9, "leg": 0.068, "brace": 0.052, "core": 0.72,
+        "gx": 0.15, "gy": 0.045, "gw": 0.234, "gh": 0.95,
+        "hx": 0.215, "hz": 4.30, "hw": 0.45, "he": 0.508, "hd": 0.204, "hs": 0.208, "zc": 4.74,
         "wire_w": (0.234, 0.0, 4.947),
         "wire_r": (0.672, 0.0, 4.480),
         "wire_g": (-0.234, 0.0, 4.620),
@@ -592,7 +636,13 @@ def build_medium_electric_pole():
     z1 = P["z1"]
     for x, y in base:
         b.box("charcoal", (x, y, 0.03), (0.10, 0.10, 0.06))
-    _lattice_tower(b, base, top, 0.04, z1, P["levels"], mat, leg=P["leg"], brace=P["brace"])
+    bays = _lattice_tower(b, base, top, .04, z1, P["levels"], "pole_rust", leg=P["leg"], brace=P["brace"])
+    # The exposed forward angles show worn copper-coloured edges and rivets.
+    for i in (2,3):
+        b.beam("conduit", add(bays[0][i],(0,-.032,0)),
+               add(bays[-1][i],(0,-.032,0)),.038,.018,up=(0,-1,0))
+        for row in bays[1:]:
+            b.cyl("rustic_brass", add(row[i],(0,-.025,0)), add(row[i],(0,-.060,0)), .022,5)
 
     # Slim inner shadow core matches Factorio sprite's dark interior silhouette.
     cbase = [_lerp(q, bc, 1.0 - P["core"]) for q in base]
@@ -606,6 +656,11 @@ def build_medium_electric_pole():
     b.beam("charcoal", (gx + 0.02, gy, 0.08), (gx + gw * 0.92, gy, gh * 0.24), 0.12, 0.06)
     b.beam("charcoal", (gx + 0.02, gy, gh * 0.92), (gx + gw * 0.92, gy, gh * 0.24), 0.09, 0.06)
 
+    b.prism("pole_rust", [(gx-.02,gy-.032,.08),(gx+gw*.96,gy-.032,gh*.24),
+                         (gx-.02,gy-.032,gh*.96)], (0,.064,0))
+    b.beam("iron", (gx-.03,gy,.055), (gx+gw*.95,gy,.055),.095,.073)
+    b.prism("pole_rust", [(gx-.03,gy-.03,.061),(gx+gw*.92,gy-.03,.061),
+                         (gx+gw*.92,gy-.03,gh*.25)],(0,.06,0))
     # Diamond head frame, central cage & exact ceramic insulators at POLE_POINTS.
     hx, hz, zc = P["hx"], P["hz"], P["zc"]
     ring = [(hx - P["hw"], 0.0), (hx, -P["hd"]), (hx + P["he"], 0.0), (hx, P["hd"])]
@@ -629,18 +684,23 @@ def build_medium_electric_pole():
         b.cyl("iron", (rx_p, ry_p, hz), (rx_p, ry_p, rz_p - 0.15), 0.025, 6)
     _insulator_at(b, P["wire_r"])
 
-    # Wind-swaying draped under-head red/green/copper jumper cables + voltage vane.
-    sway_p = m.part("HeadJumpers", pivot=(hx, 0.0, hz), axis=(0, 1, 0),
-                    motion=lambda t: (O, radians(22.0) * sin(tau * t)))
-    curved_pipe(sway_p, "rustic_red", [(hx + 0.06, -0.05, hz), (hx + 0.34, -0.14, hz - 0.22), P["wire_r"]],
-                0.024, n=6, bend_r=0.10, flanges=False)
-    curved_pipe(sway_p, "rustic_green", [(hx - 0.06, -0.05, hz), (hx - 0.22, -0.14, hz - 0.18), P["wire_g"]],
-                0.024, n=6, bend_r=0.10, flanges=False)
-    curved_pipe(sway_p, "rustic_copper", [(hx, 0.02, hz + 0.12), (hx - 0.06, -0.12, hz - 0.10), (wx, wy, wz - 0.04)],
-                0.024, n=6, bend_r=0.08, flanges=False)
-    # Suspended head corona damper weight bar below crossarm for crisp mechanical visibility.
-    sway_p.cyl("rustic_steel", (hx - 0.18, -0.08, hz - 0.24), (hx + 0.18, -0.08, hz - 0.24), 0.025, 6)
-    sway_p.box("rustic_copper", (hx, -0.08, hz - 0.24), (0.10, 0.10, 0.12), bevel=0.01)
+    # Yellow feed into the centre block, with the red and green leads
+    # returning under opposite ends of the fixed diamond crossarm.
+    b.box("ochre",(hx,0,hz+.118),(.231,.187,.15),.03)
+    b.box("enamel",(hx,-.097,hz+.114),(.174,.019,.089))
+    for name, sign, color in (("wire_r",1,"red"),("wire_g",-1,"green")):
+        x,y,z = P[name]
+        b.pipe(color,[(hx+sign*.056,-.09,hz+.10),(hx+sign*.177,-.15,hz-.013),
+                      (x-sign*.065,-.099,hz-.10),(x,-.052,hz-.034),(x,y,z)],.018,6)
+    b.pipe("ochre",[(hx-.06,0,hz+.183),(hx-.08,-.072,zc-.09),
+                   (wx,-.065,zc-.036),(wx,wy,wz-.022)],.019,6)
+    for name in ("wire_w","wire_g","wire_r"):
+        x,y,z = P[name]
+        b.cyl("enamel",(x,y,z-.034),(x,y,z-.004),.063,8,r2=.058)
+        b.cyl("steel",(x,y,z+.056),(x,y,z+.095),.034,6)
+    for sign in (-1,1):
+        b.beam("rustic_copper",(hx+sign*.157,0,zc),(hx,sign*.16,zc),.033,.034)
+        b.beam("rustic_copper",(hx+sign*.157,0,zc),(hx,-sign*.16,zc),.033,.034)
     return m
 
 
@@ -650,9 +710,9 @@ def build_medium_electric_pole():
 
 def build_big_electric_pole():
     """Factorio 2.1 HR big pole: dark blue-grey oxidized steel pylon & exact POLE_POINTS."""
-    m = Model("big-electric-pole", seconds=1.6)
+    m = Model("big-electric-pole", bake_ao=True)
     b = m.body
-    mat, rail = "pylon_steel", "rustic_steel"
+    mat, rail = "pylon_steel", "gunmetal"
     P = {
         "zk": 1.57, "za": 2.99, "zb": 4.735, "zt": 5.47,
         "f_wf": 0.60, "f_wb": 0.585, "f_d": 0.6775,
@@ -661,8 +721,8 @@ def build_big_electric_pole():
         "b_wf": 0.1938, "b_wb": 0.19, "b_d": 0.285,
         "zx": 0.9925, "zl": 0.06, "foot_out": 0.135,
         "leg0": 0.145, "leg1": 0.125, "leg2": 0.10,
-        "brace0": 0.052, "brace1": 0.072, "brace_far": 0.052, "brace2": 0.058,
-        "ring": 0.064, "rail": 0.054,
+        "brace0": 0.044, "brace1": 0.059, "brace_far": 0.040, "brace2": 0.046,
+        "ring": 0.050, "rail": 0.047,
         "bays_lo": 2, "bays_hi": 3,
         "lv1": -0.165, "lv2": 0.0, "lv3": -0.0075, "lv4": 0.075,
         "cage_w": 0.16, "cage_d": 0.125,
@@ -696,10 +756,13 @@ def build_big_electric_pole():
 
     # Corner anchor plates & outward gusset struts.
     for x, y in corners(0.0):
-        b.box("charcoal", (x, y, 0.04), (0.22, 0.22, 0.08), bevel=0.015)
+        b.box("charcoal", (x, y, 0.04), (0.178, 0.178, 0.08), bevel=0.015)
         sx = 1.0 if x > 0 else -1.0
         b.beam("iron", (x + sx * P["foot_out"], y, 0.08), (x, y, 0.08 + P["foot_out"] * 1.6), 0.055, 0.045)
 
+        b.box("pole_rust",(x+sx*.099,y,.046),(.13,.098,.07))
+        b.cyl("rustic_steel",(x+sx*.06,y,.07),(x+sx*.06,y,.12),.025,6)
+        b.cyl("rustic_steel",(x-sx*.06,y,.07),(x-sx*.06,y,.12),.025,6)
     # Four tapered corner legs.
     for i in range(4):
         b.beam(mat, at(i, 0.04), at(i, zk), P["leg0"], P["leg0"], up=(1, 1, 0))
@@ -733,11 +796,18 @@ def build_big_electric_pole():
             pat = pattern[i]
             bw = P["brace_far"] if i == 2 else P["brace1"]
             if pat == 1 or (pat >= 2 and (k + pat + (i == 3)) % 2):
-                b.beam(mat, at(i, z0), at(j, z1), bw, bw)
+                b.beam("iron", at(i, z0), at(j, z1), bw, bw)
             if pat == 1 or (pat >= 2 and not (k + pat + (i == 3)) % 2):
                 b.beam(mat, at(j, z0), at(i, z1), bw, bw)
-            b.beam(mat, at(i, z1), at(j, z1), P["ring"], P["ring"])
+            b.beam("iron", at(i, z1), at(j, z1), P["ring"], P["ring"])
 
+    # Splice plates and rivets follow the taper at each change of section.
+    for z in (zk,za,zb):
+        for x,y in corners(z):
+            side = 1 if y>0 else -1
+            b.box("pole_rust",(x,y+side*.055,z),(.118,.041,.185))
+            for dz in (-.053,.053):
+                b.cyl("rustic_steel",(x,y+side*.07,z+dz),(x,y+side*.095,z+dz),.023,6)
     # Top crown cage + copper wire insulator.
     cw, cd = P["cage_w"], P["cage_d"]
     cage = [(cw, -cd), (-cw, -cd), (-cw, cd), (cw, cd)]
@@ -747,7 +817,7 @@ def build_big_electric_pole():
     for z_c, th in ((zb + (zt - zb) * 0.5, 0.052), (zt, 0.080)):
         for i in range(4):
             p_a, p_b = cage[i], cage[(i + 1) % 4]
-            b.beam(mat, (*p_a, z_c), (*p_b, z_c), th, th)
+            b.beam(rail, (*p_a, z_c), (*p_b, z_c), th, th)
     b.beam(mat, (-cw, 0.0, zt), (cw, 0.0, zt), 0.06, 0.06)
     wx, wy, wz = P["wire_w"]
     b.beam(mat, (wx, wy, zt), (wx, wy, wz - 0.15), 0.045, 0.045)
@@ -770,22 +840,30 @@ def build_big_electric_pole():
 
     for sx, kind in ((1, "wire_r"), (-1, "wire_g")):
         x, y, z = P[kind]
+        # A steel stud closes the gap between the painted arm and porcelain.
+        b.cyl("iron",(x,y,zb+.031),(x,y,z-.135),.039,8)
         _insulator_at(b, (sx * abs(x), y, z))
+        for h in (z-.052,z+.015):
+            b.cyl("enamel",(x,y,h),(x,y,h+.026),.068,8,r2=.053)
+        b.cyl("steel",(x,y,z+.065),(x,y,z+.108),.029,6)
     for sx in (-1, 1):
         _insulator(b, sx * (reach - 0.05), 0.0, za + 0.05)
-        b.beam(rail, (sx * (reach - 0.03), -d, za), (sx * (reach - 0.03), -d, zb), 0.024, 0.024)
+        b.pipe("charcoal", [(sx*(reach-.05),0,za+.20),(sx*(reach-.018),-.057,za+.53),
+                            (sx*(reach-.027),-.09,zb-.12),(sx*(reach-.03),-.08,zb)],.012,6)
+        for z in (za,zb):
+            for u in (.56,reach-.045):
+                for v in (-d,d):
+                    b.cyl("scale",(sx*u,v,z+.02),(sx*u,v,z+.064),.033,6)
 
-    # Draped red, green & copper upper jumper cables swaying subtly in wind.
-    sway_p = m.part("UpperJumpers", pivot=(0.0, 0.0, zb), axis=(0, 1, 0),
-                    motion=lambda t: (O, radians(20.0) * sin(tau * t)))
-    curved_pipe(sway_p, "rustic_red", [(0.20, -0.04, zb), (0.55, -0.14, zb - 0.28), (reach - 0.05, -0.04, zb)],
-                0.026, n=6, bend_r=0.14, flanges=False)
-    curved_pipe(sway_p, "rustic_green", [(-0.20, -0.04, zb), (-0.55, -0.14, zb - 0.28), (-reach + 0.05, -0.04, zb)],
-                0.026, n=6, bend_r=0.14, flanges=False)
-    curved_pipe(sway_p, "rustic_copper", [(0.0, -0.06, zt - 0.04), (0.04, -0.16, zb + 0.26), (0.0, -0.04, zb + 0.02)],
-                0.026, n=6, bend_r=0.12, flanges=False)
-    # Suspended mid-bay harmonic damper bar below upper arm.
-    sway_p.cyl("rustic_steel", (-0.42, -0.10, zb - 0.34), (0.42, -0.10, zb - 0.34), 0.024, 6)
+    # Both ends of every lead stay seated. The wire attachment points are
+    # fixed in the game, including when neighbouring spans change direction.
+    for kind,mat,sign in (("wire_r","red",1),("wire_g","green",-1)):
+        start = at(0 if sign>0 else 1, zb-.23)
+        end = P[kind]
+        b.pipe(mat,_quad_curve(start,(sign*.62,-.30,zb-.62),end,steps=9),.021,6)
+        b.cyl("iron",start,add(start,(0,-.082,0)),.052,8)
+    b.pipe("ochre",[(0,-.14,zb),(.049,-.13,zb+.24),(.062,-.12,zt-.11),
+                    (0,0,zt+.035),(wx,wy,wz-.03)],.021,6)
     return m
 
 

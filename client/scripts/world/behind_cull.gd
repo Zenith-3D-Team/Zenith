@@ -171,7 +171,7 @@ func _ready() -> void:
 ## SubViewports are watched as they come: one with a camera drawing this world (a train's view, the
 ## train overview's cards, an add-on's screenshot view) may look where the main camera doesn't.
 func _on_node_added(n: Node) -> void:
-	if n is SubViewport:
+	if n is SubViewport and not _views.any(func(w: WeakRef) -> bool: return w.get_ref() == n):  # (moved to another parent: once)
 		_views.append(weakref(n))
 
 

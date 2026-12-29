@@ -571,9 +571,9 @@ def add_radial_roots(mb, corpse=False, uv_static=None):
         shaft_t = smoothstep(1.55, 2.60, r_dist)
         tip_t = smoothstep(2.55, 3.08, r_dist)
         nv = organic_noise(v)
-        cuff_col = np.array([0.255, 0.088, 0.062])
-        horn_col = np.array([0.175, 0.118, 0.062])
-        tip_col = np.array([0.115, 0.062, 0.034])
+        cuff_col = np.array([0.330, 0.105, 0.028])
+        horn_col = np.array([0.260, 0.110, 0.020])
+        tip_col = np.array([0.070, 0.026, 0.008])
         col = cuff_col[None, :] * (1.0 - shaft_t[:, None]) + horn_col[None, :] * shaft_t[:, None]
         col = col * (1.0 - tip_t[:, None]) + tip_col[None, :] * tip_t[:, None]
         col *= (0.76 + 0.44 * nv[:, None])
@@ -623,8 +623,8 @@ def add_radial_roots(mb, corpse=False, uv_static=None):
         r_dist = np.hypot(v[:, 0] / (FOOT_RX / 2.86), v[:, 2] / (FOOT_RZ / 2.86))
         out_t = smoothstep(1.60, 2.45, r_dist)
         nv = organic_noise(v)
-        inner_col = np.array([0.240, 0.082, 0.058])
-        outer_col = np.array([0.215, 0.132, 0.062])
+        inner_col = np.array([0.330, 0.100, 0.030])
+        outer_col = np.array([0.150, 0.062, 0.012])
         col = inner_col[None, :] * (1.0 - out_t[:, None]) + outer_col[None, :] * out_t[:, None]
         col *= (0.76 + 0.44 * nv[:, None])
         if corpse:
@@ -634,6 +634,18 @@ def add_radial_roots(mb, corpse=False, uv_static=None):
 
 # ---------------------------------------------------------------------------------------------
 # Living spawner builder (biter-spawner.glb, also tinted for spitter-spawner)
+
+def raise_sac(groups, material="flesh_spawner_dome", base=0.45, k=1.75, wide=1.05):
+    """Stretch the sac (and the warts on it) upward above its foot."""
+    for i, (mat, v, *rest) in enumerate(groups):
+        if mat == material:
+            v = v.copy()
+            up = v[:, 1] > base
+            v[:, 1] = np.where(up, base + (v[:, 1] - base) * k, v[:, 1])
+            v[:, [0, 2]] *= np.where(up, wide, 1.0)[:, None]
+            groups[i] = (mat, v, *rest)
+    return groups
+
 
 def build_live_spawner():
     """Build watertight living biter-spawner with pulsing egg-sac dome (`UV.x=1, UV.y=1`)."""
@@ -668,8 +680,8 @@ def build_live_spawner():
                                    label=f"hive_collar_{wi}")
         nw = organic_noise(vw)
         ht = smoothstep(0.10, 0.78, vw[:, 1])
-        w_lo = np.array([0.140, 0.052, 0.040])
-        w_hi = np.array([0.260, 0.102, 0.078])
+        w_lo = np.array([0.190, 0.062, 0.020])
+        w_hi = np.array([0.400, 0.150, 0.050])
         w_col = (w_lo[None, :] * (1.0 - ht[:, None]) + w_hi[None, :] * ht[:, None]) * (0.76 + 0.42 * nw[:, None])
         mb.add("flesh_spawner", vw, fw, w_col, uv0=uv_static)
 
@@ -799,9 +811,9 @@ def build_live_spawner():
     # Mottled pale lavender-pink organic dome web with deeper warm fleshy red lower walls & creases
     nd = organic_noise(v_d)
     ht_d = smoothstep(0.25, 1.62, v_d[:, 1])
-    web_lo = np.array([0.215, 0.082, 0.075])   # rich dark fleshy rose lower skirt
-    web_hi = np.array([0.320, 0.220, 0.232])   # pale mottled pinkish-lavender upper crown (Factorio spawner!)
-    cup_col = np.array([0.105, 0.045, 0.038])  # dark fleshy socket crease
+    web_lo = np.array([0.340, 0.100, 0.035])   # rich dark fleshy rose lower skirt
+    web_hi = np.array([0.560, 0.300, 0.160])   # pale mottled pinkish-lavender upper crown (Factorio spawner!)
+    cup_col = np.array([0.075, 0.022, 0.010])  # dark fleshy socket crease
     d_rgb = web_lo[None, :] * (1.0 - ht_d[:, None]) + web_hi[None, :] * ht_d[:, None]
     d_rgb = d_rgb * (0.74 + 0.44 * nd[:, None]) + np.array([0.042, 0.022, 0.020])[None, :] * rim_v[:, None]
     d_rgb = d_rgb * (1.0 - 0.72 * cup_v[:, None]) + cup_col[None, :] * (0.72 * cup_v[:, None])
@@ -838,8 +850,8 @@ def build_live_spawner():
             out_h = (ve - center) @ n_ax
             crown_t = smoothstep(-0.08, rad_out * 0.82, out_h)
             ne = organic_noise(ve)
-            egg_rim = np.array([0.135, 0.068, 0.044])
-            egg_top = np.array([0.430, 0.300, 0.218])
+            egg_rim = np.array([0.090, 0.032, 0.010])
+            egg_top = np.array([0.520, 0.300, 0.170])
             e_rgb = (egg_rim[None, :] * (1.0 - crown_t[:, None]) + egg_top[None, :] * crown_t[:, None]) * (0.86 + 0.26 * ne[:, None])
             mb.add("flesh_spawner_dome", ve, fe, e_rgb, uv0=uv_dome, color_rgb=np.ones((len(ve), 3)))
         else:
@@ -864,7 +876,7 @@ def build_live_spawner():
             p_rgb = (1.0 - lip_t[:, None]) * np.array([0.070, 0.040, 0.028]) + lip_t[:, None] * np.array([0.335, 0.220, 0.155])
             mb.add("flesh_spawner_dome", vp, fp, p_rgb, uv0=uv_dome, color_rgb=np.ones((len(vp), 3)))
 
-    return mb.merged()
+    return raise_sac(mb.merged())
 
 
 # ---------------------------------------------------------------------------------------------

@@ -192,10 +192,14 @@ func _materials() -> void:
 	var src := ModelLibrary._factorio(CliffWall._base, true, true, false)
 	if src is ShaderMaterial and wall is ShaderMaterial:
 		var wall_dup := (src as ShaderMaterial).duplicate() as ShaderMaterial
-		wall_dup.set_shader_parameter("cliff_wall", true)
+		# What the wall sets for itself (CliffWall.material): these may differ from its source, nothing else.
+		for own: String in ["cliff_wall", "dust", "dust_color", "grime", "grime_color", "edge_wear", "edge_color", "grain"]:
+			check(wall.get_shader_parameter(own) != null, "cliff wall material sets its own %s" % own)
+			wall_dup.set_shader_parameter(own, wall.get_shader_parameter(own))
 		diff = _material_diff(wall as ShaderMaterial, wall_dup)
 		check(_uniform_count(wall_dup) > 10 and diff.is_empty(), "cliff wall material renders the same as duplicate()'s (%d uniforms; %s)" % [_uniform_count(wall_dup), diff])
 		check(wall.get_shader_parameter("cliff_wall") == true, "cliff wall material keeps its own flag")
+		check(src.get_shader_parameter("cliff_wall") != true, "and leaves the material it was copied from alone")
 	else:
 		check(false, "cliff wall material is a ShaderMaterial headless")
 

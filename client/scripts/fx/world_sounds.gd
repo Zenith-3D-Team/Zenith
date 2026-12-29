@@ -18,6 +18,7 @@ extends RefCounted
 ##   off from standing and on coming to rest, their brakes on a stop from speed, and no fuel (`vsnd`).
 ## `--build-sounds=old`: as before (the longest side's class, three classes, files at fixed volumes; trees'
 ## mined sound the swing's; remnants and stamps as builds; no robot, tile, fish or vehicle sounds).
+## (A programmable speaker's notes: speaker_sounds.gd.)
 ## Each choice is [what, sound, volume, bus]: what "u" a utility sound by name (its volume the table's),
 ## "f" a prototype's sound by prefix at `volume`; null for silence.
 
@@ -182,7 +183,8 @@ static func add_info(protos: ProtoDB, e: Array) -> Dictionary:
 
 ## What an `add` of `proto` plays: null for nothing (remnants, a death's ghost), else the choice.
 ## (Resources, trees, rocks, fish and items on the ground are the caller's to leave out, as before.)
-static func build_choice(proto: ProtoDB.EntityProto, ghost: bool, x: int, y: int, now: int) -> Variant:
+## `animated`: a space platform put it up, with the sound of its building animation.
+static func build_choice(proto: ProtoDB.EntityProto, ghost: bool, x: int, y: int, now: int, animated := false) -> Variant:
 	if proto.type in REMNANT_TYPES:
 		return null
 	if ghost and _death_ghost(proto.id, x, y, now):
@@ -196,6 +198,8 @@ static func build_choice(proto: ProtoDB.EntityProto, ghost: bool, x: int, y: int
 	var s: Variant = _own(proto.id, "bd")
 	if s != null:
 		return ["f", s[0], s[1], "UI" if proto.type == "tile-ghost" else "Effects"]
+	if animated:
+		return ["u", "build_animated_" + CLASSES[mini(c, 3)], 1.0, "Effects"]
 	return ["u", "build_" + CLASSES[c], 1.0, "Effects"]
 
 
@@ -266,13 +270,14 @@ static func brake_speed(proto_id: int) -> float:
 
 
 ## Plays a choice at `at` (positional), with an add-on `kind`. True when something was asked for.
-static func play(choice: Variant, at: Vector3, kind := "") -> bool:
+## By `by` (fx.gd's sfx), else the game's `instance`.
+static func play(choice: Variant, at: Vector3, kind := "", by: Node = null) -> bool:
 	if choice == null:
 		return false
 	played.append(choice)
 	if played.size() > 64:
 		played.pop_front()
-	var sfx = Sfx.instance
+	var sfx = by if by != null else Sfx.instance
 	if sfx == null or not is_instance_valid(sfx):
 		return false
 	if str(choice[0]) == "u":

@@ -19,7 +19,8 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import check  # noqa: E402
 
-TEST = check.godot_script("belt_caps_test", "belt_caps_test.gd")  # short, headless, prints a summary line
+# Short, headless, prints a summary line, and passes in a copy with no native library and no models.
+TEST = check.godot_script("looks_globals_test", "looks_globals_test.gd")
 
 
 def player_logs() -> pathlib.Path:

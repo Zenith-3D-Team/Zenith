@@ -508,6 +508,9 @@ def ashland_lichen_tree_flaming():
 # ring point carries the colour class the sprite shows there (dark rock, lit rock, the lava in
 # the seams and under the plates, the bone of the head's mandibles), so the materials sit where
 # Factorio paints them.
+#
+# These are the models before tools/model_art/demolisher.py's, kept for --demolisher-model=old: they
+# are written as demolisher-*-old.glb, never over the new ones.
 
 # The lava's emission is what the model had before space_skin.py gave it the sprite's colours: the
 # client now has it shine by those (creature_models.gd PAINT_GLOW; --creature-glow=old for this).
@@ -538,7 +541,7 @@ def _demolisher_part(name):
     return p
 
 
-@model("demolisher-head")
+@model("demolisher-head-old")
 def demolisher_head():
     """The demolisher's head: armour plates of black volcanic rock rising over a maw ringed with
     bone-white mandibles at the front (north, the way it crawls), lava in the seams. Factorio
@@ -546,14 +549,14 @@ def demolisher_head():
     return _demolisher_part("demolisher-head")
 
 
-@model("demolisher-segment")
+@model("demolisher-segment-old")
 def demolisher_segment():
     """A body segment: one wide arched rock plate, its front open on the glowing lava inside
     (the segment ahead overlaps it as they crawl)."""
     return _demolisher_part("demolisher-segment")
 
 
-@model("demolisher-tail")
+@model("demolisher-tail-old")
 def demolisher_tail():
     """The tail: a rounded lump of rock, lava glowing through its front and its cracks."""
     return _demolisher_part("demolisher-tail")

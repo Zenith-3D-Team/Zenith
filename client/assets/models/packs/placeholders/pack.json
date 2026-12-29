@@ -2,10 +2,12 @@
 	"name": "Placeholders",
 	"author": "Zenith contributors",
 	"licence": "GPL-3.0",
+	"homepage": "https://github.com/Zenith-3D-Team/Zenith",
 	"credit": "Zenith · GPL-3.0",
-	"description": "Zenith's own models: every Nauvis and Space Age entity, built by Zenith's model tools from Factorio's own sprites (their shapes, proportions and part colours). The last resort under every other pack: always on, so every entity keeps a model.",
+	"description": "Zenith's own models: every Nauvis and Space Age entity, built by Zenith's model tools from Factorio's own sprites (their shapes, proportions and part colours), with Nauvis's trees, rocks, cliffs, plants and grass, and optional ground textures for every planet and space platforms. The last resort under every other pack: always on, so every entity keeps a model.",
 	"icon": "assembling-machine-2",
 	"shading": "pbr",
+	"rocket_sink": 7.0,
 	"shading_models": {
 		"big-biter": "factorio",
 		"big-biter-attack": "factorio",
@@ -26,10 +28,15 @@
 		"big-wriggler-pentapod-corpse": "factorio",
 		"biter-spawner": "factorio",
 		"biter-spawner-corpse": "factorio",
-		"character-mech-armor": "factorio",
 		"gleba-spawner": "factorio",
 		"gleba-spawner-corpse": "factorio",
-		"gleba-spawner-small": "factorio"
+		"gleba-spawner-small": "factorio",
+		"big-stomper-pentapod-corpse": "factorio",
+		"big-strafer-pentapod-corpse": "factorio",
+		"medium-stomper-pentapod-corpse": "factorio",
+		"medium-strafer-pentapod-corpse": "factorio",
+		"small-stomper-pentapod-corpse": "factorio",
+		"small-strafer-pentapod-corpse": "factorio"
 	},
 	"animations": {
 		"assembling-machine-2": {
@@ -72,7 +79,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 3.0,
+					"period": 3.3,
 					"speed": 1.0
 				}
 			}
@@ -81,7 +88,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 6.0,
+					"period": 13.333333,
 					"speed": 1.0
 				}
 			}
@@ -95,29 +102,11 @@
 				}
 			}
 		},
-		"boiler*": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.4,
-					"speed": 1.0
-				}
-			}
-		},
-		"heat-exchanger": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.4,
-					"speed": 1.0
-				}
-			}
-		},
 		"steam-turbine": {
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 2.0,
+					"period": 2.1333333333333333,
 					"speed": 1.0
 				}
 			}
@@ -126,8 +115,8 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 1.2,
-					"speed": 1.0
+					"period": 1.066667,
+					"speed": 1
 				}
 			}
 		},
@@ -135,70 +124,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 4.0,
-					"speed": 1.0
-				}
-			}
-		},
-		"nuclear-reactor": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0
-				}
-			}
-		},
-		"accumulator": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 1.6,
-					"speed": 1.0
-				}
-			}
-		},
-		"solar-panel": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0
-				}
-			}
-		},
-		"medium-electric-pole": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 1.6,
-					"speed": 1.0
-				}
-			}
-		},
-		"big-electric-pole": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 1.6,
-					"speed": 1.0
-				}
-			}
-		},
-		"substation": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0
-				}
-			}
-		},
-		"beacon": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.4,
+					"period": 1.6666666666666667,
 					"speed": 1.0
 				}
 			}
@@ -207,17 +133,27 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 3.0,
-					"speed": 1.0
-				}
-			}
-		},
-		"storage-tank": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.4,
-					"speed": 1.0
+					"period": 1.066667,
+					"speed": 1,
+					"always": true
+				},
+				"door_n": {
+					"slide": [
+						0,
+						-0.45,
+						-0.55
+					],
+					"open": 1,
+					"time": 0.266667
+				},
+				"door_s": {
+					"slide": [
+						0,
+						-0.45,
+						0.55
+					],
+					"open": 1,
+					"time": 0.266667
 				}
 			}
 		},
@@ -225,52 +161,8 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 1.6,
+					"period": 2.133333,
 					"speed": 1.0
-				}
-			}
-		},
-		"arithmetic-combinator": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
-				}
-			}
-		},
-		"decider-combinator": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
-				}
-			}
-		},
-		"constant-combinator": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
-				}
-			}
-		},
-		"programmable-speaker": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
 				}
 			}
 		},
@@ -278,7 +170,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 1.6,
+					"period": 14.4,
 					"speed": 1.0
 				}
 			}
@@ -296,7 +188,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 2.0,
+					"period": 15.333333,
 					"speed": 1.0
 				}
 			}
@@ -305,7 +197,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 3.2,
+					"period": 6.4,
 					"speed": 1.0
 				}
 			}
@@ -314,7 +206,7 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 2.4,
+					"period": 1.422222,
 					"speed": 1.0
 				}
 			}
@@ -337,9 +229,34 @@
 				}
 			}
 		},
+		"thruster": {
+			"parts": {
+				"spin_fan": {
+					"mode": "spin",
+					"axis": [
+						0,
+						1,
+						0
+					],
+					"period": 0.53,
+					"speed": 1.0
+				},
+				"spin_rotor": {
+					"mode": "spin",
+					"axis": [
+						0,
+						1,
+						0
+					],
+					"period": 0.53,
+					"speed": -1.0
+				}
+			}
+		},
 		"space-platform-hub": {
 			"nodes": {
 				"HubUpperLid": "lid_hub_upper",
+				"HubFrontRim": "lid_hub_front",
 				"HubLowerLidNE": "lid_hub_lower_ne",
 				"HubLowerLidSW": "lid_hub_lower_sw"
 			},
@@ -358,6 +275,14 @@
 					"reach": 5.0,
 					"time": 0.35
 				},
+				"lid_hub_front": {
+					"mode": "hatch",
+					"axis": [0.707107, 0.0, 0.707107],
+					"angle": 1.32,
+					"types": ["cargo-pod"],
+					"reach": 5.0,
+					"time": 0.35
+				},
 				"lid_hub_lower_ne": {
 					"mode": "hatch",
 					"axis": [
@@ -365,7 +290,7 @@
 						0.0,
 						0.707107
 					],
-					"angle": 1.2,
+					"angle": 0.61,
 					"types": [
 						"cargo-pod"
 					],
@@ -379,7 +304,7 @@
 						0.0,
 						-0.707107
 					],
-					"angle": 1.2,
+					"angle": 0.61,
 					"types": [
 						"cargo-pod"
 					],
@@ -396,7 +321,7 @@
 				"hatch_bay": {
 					"mode": "hatch",
 					"slide": [
-						1.2,
+						1.15,
 						0.0,
 						0.0
 					],
@@ -430,20 +355,9 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 4.0,
+					"period": 8.533333333333333,
 					"speed": 1.0,
 					"always": true
-				}
-			}
-		},
-		"selector-combinator": {
-			"clip": "working",
-			"parts": {
-				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
 				}
 			}
 		},
@@ -451,12 +365,1691 @@
 			"clip": "working",
 			"parts": {
 				"baked": {
-					"period": 2.0,
-					"speed": 1.0,
-					"always": true,
-					"scatter": true
+					"period": 1.4666666666666666,
+					"speed": 1.0
 				}
 			}
 		}
+	},
+	"tiles": {
+		"grass-1": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.089
+		},
+		"grass-2": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.089
+		},
+		"grass-3": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.089
+		},
+		"grass-4": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.089
+		},
+		"dirt-1": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"dirt-2": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"dirt-3": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"dirt-4": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.111
+		},
+		"dirt-5": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"dirt-6": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.109
+		},
+		"dirt-7": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"dry-dirt": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.103
+		},
+		"sand-1": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.92,
+			"specular": 0.05,
+			"normal_strength": 0.87,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.063
+		},
+		"sand-2": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.92,
+			"specular": 0.05,
+			"normal_strength": 0.87,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.063
+		},
+		"sand-3": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.92,
+			"specular": 0.05,
+			"normal_strength": 0.87,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.079
+		},
+		"red-desert-0": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.089
+		},
+		"red-desert-1": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"red-desert-2": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"red-desert-3": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.098
+		},
+		"landfill": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.081
+		},
+		"nuclear-ground": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.87,
+			"specular": 0.05,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"relief_depth": 0.044
+		},
+		"stone-path": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.84,
+			"specular": 0.08,
+			"normal_strength": 1.15,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.043
+		},
+		"concrete": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.85,
+			"specular": 0.1,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"hazard-concrete-left": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.85,
+			"specular": 0.1,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"hazard-concrete-right": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.85,
+			"specular": 0.1,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"refined-concrete": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.76,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"refined-hazard-concrete-left": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.76,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"refined-hazard-concrete-right": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.76,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"frozen-stone-path": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.15,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.043
+		},
+		"frozen-concrete": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"frozen-hazard-concrete-left": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"frozen-hazard-concrete-right": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.0315,
+			"relief_anchor": 0.54
+		},
+		"frozen-refined-concrete": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"frozen-refined-hazard-concrete-left": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"frozen-refined-hazard-concrete-right": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.82,
+			"specular": 0.12,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"prefer_pbr": true,
+			"relief_depth": 0.027,
+			"relief_anchor": 0.54
+		},
+		"space-platform-foundation": {
+			"size": [
+				8,
+				8
+			],
+			"roughness": 0.71,
+			"specular": 0.22,
+			"normal_strength": 1.1,
+			"height_strength": 0.7,
+			"prefer_pbr": true,
+			"relief_depth": 0.035
+		},
+		"volcanic-ash-cracks": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.88,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.085
+		},
+		"volcanic-ash-dark": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.92,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.054
+		},
+		"volcanic-ash-light": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.92,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.053
+		},
+		"volcanic-ash-flats": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.94,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.037
+		},
+		"volcanic-ash-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.91,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.044
+		},
+		"volcanic-soil-light": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.91,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.042
+		},
+		"volcanic-soil-dark": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.92,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.039
+		},
+		"volcanic-cracks": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.81,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.097
+		},
+		"volcanic-cracks-hot": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.78,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.101
+		},
+		"volcanic-cracks-warm": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.8,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.096
+		},
+		"volcanic-jagged-ground": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.82,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.1
+		},
+		"volcanic-pumice-stones": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.91,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.08
+		},
+		"volcanic-folds-flat": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.81,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.068
+		},
+		"volcanic-folds": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.8,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.092
+		},
+		"volcanic-folds-warm": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.78,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.089
+		},
+		"volcanic-smooth-stone": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.72,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.054
+		},
+		"volcanic-smooth-stone-warm": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.71,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.06
+		},
+		"fulgoran-dust": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.92,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.042
+		},
+		"fulgoran-dunes": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.89,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.076
+		},
+		"fulgoran-sand": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.91,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.036
+		},
+		"fulgoran-rock": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.82,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.085
+		},
+		"fulgoran-paving": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.79,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.071
+		},
+		"fulgoran-walls": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.84,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.08
+		},
+		"fulgoran-conduit": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.78,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.074
+		},
+		"fulgoran-machinery": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.73,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.077
+		},
+		"artificial-jellynut-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.66,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.068
+		},
+		"overgrowth-jellynut-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.58,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.072
+		},
+		"natural-jellynut-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.56,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.074
+		},
+		"artificial-yumako-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.77,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.067
+		},
+		"overgrowth-yumako-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.72,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.075
+		},
+		"natural-yumako-soil": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.72,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.072
+		},
+		"lowland-olive-blubber": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.55,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.06
+		},
+		"lowland-olive-blubber-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.56,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.058
+		},
+		"lowland-olive-blubber-3": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.56,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.06
+		},
+		"lowland-brown-blubber": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.57,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.06
+		},
+		"lowland-pale-green": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.59,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.061
+		},
+		"lowland-cream-cauliflower": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.55,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.07
+		},
+		"lowland-cream-cauliflower-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.57,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.066
+		},
+		"lowland-dead-skin": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.65,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.059
+		},
+		"lowland-dead-skin-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.62,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.059
+		},
+		"lowland-cream-red": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.57,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.071
+		},
+		"lowland-red-infection": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.57,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.07
+		},
+		"lowland-red-vein": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.5,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.066
+		},
+		"lowland-red-vein-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.5,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.068
+		},
+		"lowland-red-vein-3": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.56,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.063
+		},
+		"lowland-red-vein-4": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.49,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.068
+		},
+		"lowland-red-vein-dead": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.61,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.061
+		},
+		"midland-cracked-lichen": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.81,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.067
+		},
+		"midland-cracked-lichen-dull": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.84,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.065
+		},
+		"midland-cracked-lichen-dark": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.84,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.061
+		},
+		"midland-turquoise-bark": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.77,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.067
+		},
+		"midland-turquoise-bark-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.77,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.07
+		},
+		"midland-yellow-crust": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.74,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.071
+		},
+		"midland-yellow-crust-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.74,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.069
+		},
+		"midland-yellow-crust-3": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.74,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.067
+		},
+		"midland-yellow-crust-4": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.74,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.071
+		},
+		"highland-dark-rock": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.86,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.084
+		},
+		"highland-dark-rock-2": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.85,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.083
+		},
+		"highland-yellow-rock": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.82,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.086
+		},
+		"pit-rock": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.88,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.09
+		},
+		"snow-flat": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.84,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.035
+		},
+		"snow-crests": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.81,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.058
+		},
+		"snow-lumpy": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.82,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.058
+		},
+		"snow-patchy": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.75,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.063
+		},
+		"dust-flat": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.91,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.041
+		},
+		"dust-crests": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.88,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.063
+		},
+		"dust-lumpy": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.86,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.066
+		},
+		"dust-patchy": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.86,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.076
+		},
+		"ice-rough": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.45,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.048
+		},
+		"ice-smooth": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.32,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.032
+		},
+		"ice-platform": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": true,
+			"roughness": 0.4,
+			"specular": 0.18,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.035
+		},
+		"foundation": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": false,
+			"roughness": 0.83,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.06
+		},
+		"frozen-foundation": {
+			"size": [
+				8,
+				8
+			],
+			"prefer_pbr": true,
+			"paving_edge": false,
+			"roughness": 0.72,
+			"specular": 0.07,
+			"normal_strength": 1.0,
+			"height_strength": 0.6,
+			"relief_depth": 0.057
+		}
+	},
+	"decoratives": {
+		"green-hairy-grass": {
+			"size": [
+				1.2,
+				0.9
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "meadow",
+			"grass_height": 0.42
+		},
+		"brown-hairy-grass": {
+			"size": [
+				1.76,
+				1.32
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "meadow",
+			"grass_height": 0.46
+		},
+		"green-small-grass": {
+			"size": [
+				1.56,
+				1.17
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "meadow",
+			"grass_height": 0.28
+		},
+		"green-bush-mini": {
+			"model_colour": [
+				0.1344,
+				0.1412,
+				0.0327
+			],
+			"size": [
+				1.0,
+				0.75
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "bush",
+			"model_triangles": 96
+		},
+		"green-asterisk": {
+			"model_colour": [
+				0.1128,
+				0.1125,
+				0.028
+			],
+			"size": [
+				1.76,
+				1.32
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "tuft",
+			"model_triangles": 114
+		},
+		"brown-asterisk": {
+			"model_colour": [
+				0.1814,
+				0.0851,
+				0.0257
+			],
+			"size": [
+				1.6,
+				1.2
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "tuft",
+			"model_triangles": 114
+		},
+		"green-carpet-grass": {
+			"size": [
+				4.0,
+				3.6
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "meadow",
+			"grass_height": 0.36
+		},
+		"brown-carpet-grass": {
+			"size": [
+				4.0,
+				3.6
+			],
+			"grass": true,
+			"ground": "factorio",
+			"grass_style": "meadow",
+			"grass_height": 0.33
+		},
+		"green-pita": {
+			"layer": "object",
+			"cast_shadow": true
+		},
+		"green-pita-mini": {
+			"model_colour": [
+				0.1221,
+				0.1502,
+				0.0722
+			],
+			"grass": true,
+			"model_triangles": 75
+		},
+		"red-pita": {
+			"layer": "object",
+			"cast_shadow": true
+		},
+		"green-asterisk-mini": {
+			"model_colour": [
+				0.1395,
+				0.1402,
+				0.034
+			],
+			"grass": true,
+			"model_triangles": 55
+		},
+		"brown-asterisk-mini": {
+			"model_colour": [
+				0.1982,
+				0.092,
+				0.0279
+			],
+			"grass": true,
+			"model_triangles": 55
+		},
+		"red-asterisk": {
+			"model_colour": [
+				0.214,
+				0.0695,
+				0.0288
+			],
+			"grass": true,
+			"model_triangles": 114
+		},
+		"garballo": {
+			"layer": "object",
+			"cast_shadow": true
+		},
+		"garballo-mini-dry": {
+			"layer": "object"
+		},
+		"green-croton": {
+			"model_colour": [
+				0.121,
+				0.1261,
+				0.0237
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"red-croton": {
+			"model_colour": [
+				0.181,
+				0.034,
+				0.016
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"green-desert-bush": {
+			"model_colour": [
+				0.1241,
+				0.1245,
+				0.0298
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"red-desert-bush": {
+			"model_colour": [
+				0.19,
+				0.0596,
+				0.0254
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"white-desert-bush": {
+			"model_colour": [
+				0.2254,
+				0.1818,
+				0.1088
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"brown-fluff": {
+			"model_colour": [
+				0.192,
+				0.0887,
+				0.0267
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"brown-fluff-dry": {
+			"model_colour": [
+				0.2167,
+				0.1298,
+				0.053
+			],
+			"grass": true,
+			"model_triangles": 120
+		},
+		"medium-rock": {
+			"grass": false,
+			"cast_shadow": true
+		},
+		"small-rock": {
+			"grass": false
+		},
+		"tiny-rock": {
+			"grass": false
+		},
+		"medium-sand-rock": {
+			"grass": false,
+			"cast_shadow": true
+		},
+		"small-sand-rock": {
+			"grass": false
+		},
+		"muddy-stump": {
+			"grass": false,
+			"cast_shadow": true
+		}
+	},
+	"own_paint": [
+		"artillery-turret"
+	],
+	"tones": {
+		"active-provider-chest": [1.44, 1.16, 1.91],
+		"assembling-machine-2": [1.65, 1.37, 1.28],
+		"assembling-machine-3": [1.72, 1.5, 1.1],
+		"big-rock": [0.37, 0.29, 0.2],
+		"big-sand-rock": [0.28, 0.24, 0.21],
+		"biolab": [1.72, 1.64, 1.6],
+		"buffer-chest": [1.13, 2.06, 1.42],
+		"cargo-bay*": [0.44, 0.47, 0.5],
+		"cargo-landing-pad": [1.42, 1.47, 1.52],
+		"cliff-entrance": [0.33, 0.33, 0.22],
+		"cliff-entrance-thin": [1.2, 1.2, 1.1],
+		"cliff-exit": [0.33, 0.33, 0.22],
+		"cliff-exit-thin": [1.2, 1.2, 1.1],
+		"cliff-inner": [0.33, 0.33, 0.22],
+		"cliff-inner-thin": [1.2, 1.2, 1.1],
+		"cliff-outer": [0.33, 0.33, 0.22],
+		"cliff-outer-thin": [1.2, 1.2, 1.1],
+		"cliff-sides": [0.33, 0.33, 0.22],
+		"cliff-sides-thin": [1.2, 1.2, 1.1],
+		"display-panel": [1.37, 1.41, 1.65],
+		"heat-exchanger": [1.71, 1.69, 1.49],
+		"huge-rock": [0.5, 0.39, 0.27],
+		"lab": [1.87, 1.78, 1.53],
+		"land-mine": [2.32, 2.32, 2.32],
+		"passive-provider-chest": [2.04, 1.2, 1.13],
+		"requester-chest": [1.18, 1.68, 1.9],
+		"selector-combinator": [0.76, 0.69, 0.77],
+		"storage-chest": [1.44, 1.47, 0.93]
 	}
 }

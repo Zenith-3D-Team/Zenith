@@ -34,6 +34,7 @@ extends RefCounted
 
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
@@ -107,6 +108,38 @@ const TEXTURED_DENSE_FLOORS := [0.3, 0.15, 0.07]
 const TEXTURED_DENSE_PIXELS := [64.0, 32.0, 16.0]
 const TEXTURED_PX_PER_TRI := 4.0
 const TEXTURED_MAX_PIXELS := 256.0
+## Zenith's own textured models whose many texture seams hold nearly every edge, so the ways above give them no level or
+## only ones far off the model's shape (assembling machine 2: first at 1860 of 6130 triangles, over a tile off):
+## simplified as if they had no seams, each face left then drawn with the texture of one it stands for
+## (ModelLodsMath.patched_levels), from these many pixels of the model's longest side on (as TEXTURED_PIXELS). The second
+## has to be in by a view 60 tiles high (18 pixels a tile): measured there on a GTX 1070, a bus base's frame takes
+## 0.73 ms less (p50 30.27 to 29.55, what 0.3.3's models give) than with 20 and no level for the gears (PART_MODELS).
+## Only models looked at with it: the asteroid collector's cover got a notch and the fusion reactor stray lamps.
+## model_library.gd marks them (SEAM_META). `--seam-levels=off`: such a model stays whole, as before.
+const SEAM_MODELS := ["assembling-machine-2", "assembling-machine-3"]
+const PATCHED_PIXELS := [36.0, 28.0]
+## A piece of such a model with at most this many triangles (a plain block: the links of the assemblers' bright
+## screw, the slats of their vent) stays whole in every level: a lighter one is a loose face or nothing at all.
+const PATCHED_BLOCK_TRIS := 12
+## So does a large plain one: at most this many triangles, at least so many tiles long (their pale tray).
+const PATCHED_TRAY_TRIS := 28
+const PATCHED_TRAY_LONG := 0.4
+## And a thin round rib (those round their cylinder): with fewer sides its flats sink into what it goes round.
+const PATCHED_RIB_TRIS := 36
+const PATCHED_RIB_THIN := 0.05
+const PATCHED_RIB_LONG := 0.3
+const SEAM_META := &"f3d_seam_levels"
+static var seam_levels := Switches.on("--seam-levels")
+## Zenith's own machines whose moving parts (gears, wheels) of at least PART_LEAST triangles get one lighter level the
+## patched way too, at the size their body gets its first (PATCHED_PIXELS of the body's longest side, as heavy as the
+## body: heavy_scale), so both change together. A second put their outline up to a third off; so not the EM plant's gear
+## either (16% off with one; its rotor has a level of its own).
+## Their bone data comes with each vertex, and vertices of different bones stay apart, so they move the same.
+## PART_META on a part's mesh: [the body's longest side, its heavy_scale]. `--gear-levels=off`: as before.
+const PART_MODELS := ["assembling-machine-2", "assembling-machine-3"]
+const PART_LEAST := 300
+const PART_META := &"f3d_part_levels"
+static var gear_levels := Switches.on("--gear-levels")
 static var textured_density_lod := not (Switches.has("--textured-lod=legacy"))
 ## Heavy models (assembler 13.9k triangles, beacon 9.9k, roboport 9.8k, medium pole 2.5k): each
 ## level's switch error is divided by sqrt(triangles / HEAVY_REF_TRIS), at most HEAVY_MAX_SCALE, so
@@ -143,6 +176,15 @@ const LEGACY_TREE_LOD_TIERS := [
 ]
 const TREE_MIN_CARDS := 8
 const TREE_SHADOW_WOOD_ERR := 0.55
+## How far a tree's trunk, branches and twigs may lie from the model's in its shadow stand-in
+## (ModelLodsMath.thin_wood), as a share of its longest side: 0.12 tiles on a 6-tile tree.
+## TREE_SHADOW_WOOD_ERR is the simplifier's own error in tiles instead, which counts turned normals
+## too: it let the old trees' second step through, but nothing for the Nauvis trees' many thin
+## branches, whose shadows then drew every bark triangle.
+const TREE_SHADOW_TUBE_ERR := 0.02
+## The first of TREE_LOD_TIERS whose bark is thinned the same way, by that tier's own error (a pixel on
+## High): the tree is under about 130 pixels tall there. Nearer tiers keep the bark as it was.
+const TREE_THIN_TIER := 2
 static var tree_lods := Switches.on("--tree-lod")
 ## The custom channel formats in a surface's format, which add_surface_from_arrays needs again.
 const CUSTOM_FORMATS := 0xFFF << Mesh.ARRAY_FORMAT_CUSTOM_BASE
@@ -154,6 +196,55 @@ const ROWS_META := &"f3d_rows"
 const ROW_EDITED_META := &"f3d_row_edited"
 ## The leaf cards' shader (model_library.gd): a tree's crown, which casts its own stand-in (crown_arrays).
 const LeafShader := preload("res://shaders/factorio_material_leaf.gdshader")
+const ThrusterPlumeShader := preload("res://shaders/thruster_plume.gdshader")
+## A pack supplies a complete solid crown alongside the cutout cards on this surface.
+## Keep the cards through the last view level. FarChunks then batches the solid part.
+const CANOPY_PREFIX := "leafcard-canopy-"
+const FAR_CANOPY_META := &"f3d_far_canopies"
+## With no solid core in view, retain more small cutouts as each tier drops cards.
+const CANOPY_CARDS := [[2, 1.25], [3, 1.42], [4, 1.56], [5, 1.70]]
+
+
+## A leaf surface's per-tree tints (shaders/factorio_material.gdshaderinc `leaf_tints`), from its
+## materials (a merged surface's rows): the far bake and the Distant horizon colour crowns by them.
+static func leaf_tints_of(mats: Array) -> PackedVector3Array:
+	var out := PackedVector3Array()
+	for m: Variant in mats:
+		var sm := m as ShaderMaterial
+		if sm == null:
+			continue
+		var count: Variant = sm.get_shader_parameter("leaf_tint_count")
+		var n := 0 if count == null else clampi(int(count), 0, 16)
+		if n <= 0:
+			continue
+		var raw: Variant = sm.get_shader_parameter("leaf_tints")
+		if raw is PackedVector3Array:
+			return (raw as PackedVector3Array).slice(0, n)
+		if raw is Array:
+			for k in mini(n, (raw as Array).size()):
+				if (raw as Array)[k] is Vector3:
+					out.append((raw as Array)[k])
+		return out
+	return out
+
+
+## Split once before upload. The GPU surface, fade copies and view LODs all
+## receive only leaves. FarChunks can still bake the original opaque crown.
+static func separate_canopy(mesh: ArrayMesh, arrays: Array) -> Array:
+	if not arrays[Mesh.ARRAY_INDEX] is PackedInt32Array:
+		return arrays
+	var nat := ModelLodsMath._nat()
+	if nat == null:
+		return arrays
+	var parsed: Dictionary = nat.parse_tree_cards(arrays, arrays[Mesh.ARRAY_INDEX])
+	var cards: PackedInt32Array = parsed["tris"]
+	var solids: PackedInt32Array = parsed["non_card"]
+	if cards.is_empty() or solids.is_empty():
+		return arrays
+	var far: Dictionary = mesh.get_meta(FAR_CANOPY_META, {})
+	far[mesh.get_surface_count()] = ModelLodsMath.compact(arrays, solids)
+	mesh.set_meta(FAR_CANOPY_META, far)
+	return ModelLodsMath.compact(arrays, cards)
 
 
 ## A surface's arrays, from the CPU copy when the mesh has one: a deep copy, safe to change (the
@@ -230,30 +321,46 @@ class Job:
 	## A model with its own textures: its surfaces simplified with their UVs (see the header).
 	var textured := false
 	var density_lod := true
+	## Takes patched_levels rather than levels (SEAM_META).
+	var patched := false
+	## A moving part's body: its longest side (PART_META; 0: not such a part).
+	var body_long := 0.0
 	## A tree's crown (its surfaces in the leaf cards' shader, by index in `surfaces`; their own
 	## leaf_core flag): cast by the stand-in's second surface, which drops what pollution took
 	## (crown_arrays, shadow_stand_in_leaf.gdshader). Welded in with the wood, a bare tree cast its
 	## whole crown's shadow.
 	var crown: Dictionary = {}
+	var exhaust: Dictionary = {}  # animated light never casts a solid shadow
 	var crown_vertices := PackedVector3Array()
 	var crown_uvs := PackedVector2Array()
 	var hull_vertices := PackedVector3Array()
 	var hull_uvs := PackedVector2Array()
 	## A tree with leaf cards: its view levels drop whole cards instead of welding them (tree_levels).
 	var tree_cards := false
+	var authored_canopy := false
 	## True once run() finished (poll uses this to dispatch run_levels even when surface_lods are all empty).
 	var proxy_done := false
+	## True when stopped early because Workers.quitting was set (poll skips publishing partial data).
+	var aborted := false
 
 	func run() -> void:
+		if Workers.quitting:
+			aborted = true
+			return
 		if not proxy:
 			for s in surfaces:
+				if Workers.quitting:
+					aborted = true
+					return
 				surface_lods.append(ModelLodsMath.surface_lods(s[0], s[1], s[2], s[3]))
 			return
 		var wood: Array = []
 		var crown_input: Array = []
 		for i in surfaces.size():
+			if exhaust.has(i):
+				continue
 			if crown.has(i):
-				if Job.impostor or Job.hull_lod:
+				if Job.impostor or (Job.hull_lod and not authored_canopy):
 					crown_input.append([surfaces[i][4], bool(crown[i])])
 				if not Job.impostor:
 					crown_arrays(surfaces[i][4], bool(crown[i]), crown_vertices, crown_uvs)
@@ -269,6 +376,9 @@ class Job:
 		if wood.is_empty():
 			proxy_done = true
 			return
+		if Workers.quitting:
+			aborted = true
+			return
 		var welded := ModelLodsMath.weld(wood)
 		vertices = welded[0]
 		indices = welded[1]
@@ -277,6 +387,9 @@ class Job:
 			sign = ModelLodsMath.winding(s[0], s[1], s[2])
 			break
 		normals = ModelLodsMath.smooth_normals(vertices, indices, sign)
+		if Workers.quitting:
+			aborted = true
+			return
 		var simplified := ModelLodsMath.simplify(vertices, normals, indices)
 		indices = simplified[0]
 		var raw_lods: Dictionary = simplified[1]
@@ -288,6 +401,10 @@ class Job:
 				if err <= TREE_SHADOW_WOOD_ERR and err > best_err and wood_parts.kept_by(raw_lods[sz], err):
 					best_err = err
 					indices = raw_lods[sz]
+			var tall := wood_parts.whole.get_longest_axis_size()
+			var thin := ModelLodsMath.thin_wood(vertices, welded[1], tall * TREE_SHADOW_TUBE_ERR)
+			if thin.size() < indices.size():
+				indices = thin
 		elif Job.proxy_lod1 and not raw_lods.is_empty():
 			var best_sz := INF
 			for sz in raw_lods:
@@ -313,25 +430,42 @@ class Job:
 		if textured and density_lod and Job.heavy and total_tris >= HEAVY_EXTRA_TRIS:
 			min_floor = HEAVY_EXTRA_FLOOR
 		for i in surfaces.size():
+			if Workers.quitting:
+				aborted = true
+				return
 			var s: Array = surfaces[i]
-			if tree_cards and crown.has(i) and not bool(crown[i]):
+			if exhaust.has(i) or (tree_cards and crown.has(i) and not bool(crown[i])):
 				surface_lods.append({})
 				continue
 			var use_uv := textured and s.size() > 4 and not (Job.impostor and crown.has(i))
 			var uv: Variant = (s[4] as Array)[Mesh.ARRAY_TEX_UV] if use_uv else null
 			var min_tris := 100 if (Job.impostor and tree_cards and crown.has(i)) else MIN_TRIANGLES
 			surface_lods.append(ModelLodsMath.surface_lods(s[0], s[1], s[2], s[3], uv, min_floor, min_tris))
+		if Workers.quitting:
+			aborted = true
+			return
 		proxy_done = true
 
 	## The second step (poll queues it once the stand-in is shown, so shadows don't wait for it):
 	## the model's levels, which take longer than the rest (the coplanar checks).
 	func run_levels() -> void:
+		if Workers.quitting:
+			aborted = true
+			return
 		if tree_cards:
-			levels = ModelLodsMath.tree_levels(surfaces, surface_lods, crown)
-			if Job.hull_lod and not levels.is_empty() and hull_vertices.size() >= 3:
+			levels = ModelLodsMath.tree_levels(surfaces, surface_lods, crown, authored_canopy)
+			if not Workers.quitting and Job.hull_lod and not authored_canopy and not levels.is_empty() and hull_vertices.size() >= 3:
 				hull_level = ModelLodsMath.tree_hull_level(surfaces, surface_lods, crown, hull_vertices, hull_uvs)
 		else:
-			levels = ModelLodsMath.levels(surfaces, surface_lods, textured, density_lod)
+			if textured and (body_long > 0.0 or patched and density_lod):
+				levels = ModelLodsMath.patched_levels(surfaces, body_long)
+			if not Workers.quitting and levels.is_empty():
+				levels = ModelLodsMath.levels(surfaces, surface_lods, textured, density_lod)
+		if Workers.quitting:
+			aborted = true
+			levels = []
+			hull_level = []
+			return
 		levels_done = true
 
 	## How much of a leaf card's square its shadow covers: the round spray leaf_cut casts
@@ -410,6 +544,18 @@ class ModelLodsMath:
 		for l in mini(im.get_surface_lod_count(0), MAX_LODS):
 			lods[im.get_surface_lod_size(0, l)] = im.get_surface_lod_indices(0, l)
 		return [im.get_surface_arrays(0)[Mesh.ARRAY_INDEX], lods]
+
+	## A tree's welded wood with its trunk, branches and twigs thinned to fewer sides and rings, no
+	## point of them more than `error` tiles off and none dropped (ModelLodNative.simplify_tubes);
+	## wood of any other shape stays as it is.
+	static func thin_wood(verts: PackedVector3Array, idx: PackedInt32Array, error: float) -> PackedInt32Array:
+		return _nat().simplify_tubes(verts, idx, error)
+
+	## thin_wood for one surface, as indices into its own vertices.
+	static func thin_surface(s: Array, error: float) -> PackedInt32Array:
+		var welded := weld([[s[0], s[1], s[2]]], s[3])
+		var thin := thin_wood(welded[0], welded[1], error)
+		return _nat().remap_simplified_vertices(welded[0], s[1], welded[2], thin, winding(s[0], s[1], s[2]))
 
 	## LODs of one surface in its own vertices: {LOD size: indices}, empty when it is too small.
 	## Only those that keep the surface's shape (Parts.kept_by) are kept. `rows`: a merged surface's
@@ -509,6 +655,8 @@ class ModelLodsMath:
 			# merge angles (still keeping UV islands and material rows strictly apart via
 			# ARRAY_TEX_UV) and only adopt one that passes the coplanar overlap check cleanly.
 			for angle: float in [75.0, 95.0, 120.0, 180.0]:
+				if Workers.quitting:
+					return {}
 				var cand := _textured_im_lods(arrays, angle, remap, parts, least)
 				var cand_sz := _best_clean_size(surf, cand, idx.size(), first_floor, own_limit)
 				if cand_sz < best_sz:
@@ -560,6 +708,8 @@ class ModelLodsMath:
 		var previous_count := full_count
 		var last_error := 0.0
 		for error: float in sizes:
+			if Workers.quitting:
+				return []
 			if out.size() >= (tex_floors.size() if textured else MAX_LEVELS):
 				break
 			if last_error > 0.0 and error < last_error * LEVEL_STEP:
@@ -601,6 +751,179 @@ class ModelLodsMath:
 			previous = chosen
 			previous_count = _count(chosen)
 			last_error = error
+		return out
+
+	## Levels for a dense textured model whose seams let levels() make none: its largest surface welded and
+	## simplified without its UVs, each face left taking whole vertices (UVs, colour, material row) of one source
+	## face at one of its corners, the one facing most its way, so it shows a real piece of the texture and never
+	## smears one over a seam. Plain pieces (stays_whole) and the other surfaces stay whole. Same shape, coplanar and size rules as levels().
+	## `body_long`: a moving part's one level, at the size of a body this long (PART_META), of any triangle count.
+	static func patched_levels(surfaces: Array, body_long := 0.0) -> Array:
+		var most := -1
+		var most_count := 0
+		var total := 0
+		for i in surfaces.size():
+			var n := _indices_of(surfaces[i]).size()
+			total += n
+			if n > most_count:
+				most_count = n
+				most = i
+		if most < 0 or (body_long <= 0.0 and total / 3 < TEXTURED_DENSE_TRIS) or (surfaces[most][4] as Array)[Mesh.ARRAY_TEX_UV] == null:
+			return []
+		var s: Array = surfaces[most]
+		var idx := _indices_of(s)
+		var welded := weld([[s[0], s[1], idx]], _bone_rows(s) if body_long > 0.0 else s[3])
+		var verts: PackedVector3Array = welded[0]
+		var remap: PackedInt32Array = welded[2]
+		var facing := winding(s[0], s[1], idx)
+		var simplified: Dictionary = simplify(verts, smooth_normals(verts, welded[1], facing), welded[1])[1]
+		var parts := Parts.new(verts, welded[1])
+		var part_faces := {}  # piece -> its faces
+		for f in range(0, idx.size() - 2, 3):
+			var part := parts.part_of[remap[idx[f]]]
+			part_faces[part] = int(part_faces.get(part, 0)) + 1
+		var plain := {}  # piece -> true: stays whole
+		for part: int in part_faces:
+			if stays_whole(part_faces[part], parts.boxes[part]):
+				plain[part] = true
+		var blocks := PackedInt32Array()  # the plain pieces' faces, as welded vertices
+		for f in range(0, idx.size() - 2, 3):
+			if plain.has(parts.part_of[remap[idx[f]]]):
+				for k in 3:
+					blocks.append(remap[idx[f + k]])
+		var faces_at := {}  # welded vertex -> the source faces (their first index) at it
+		for f in range(0, idx.size() - 2, 3):
+			for k in 3:
+				var at := remap[idx[f + k]]
+				var here: PackedInt32Array = faces_at.get(at, PackedInt32Array())
+				here.append(f)
+				faces_at[at] = here  # (a packed array is a copy once it is cast or typed)
+		var limit := float(fights([s], [idx])[0]) * (1.0 + COPLANAR_SHARE) + COPLANAR_SLACK + _surface_area([s], [idx]) * TEXTURED_COPLANAR_AREA
+		var longest := body_long if body_long > 0.0 else parts.whole.get_longest_axis_size()
+		var sizes: Array = simplified.keys()
+		sizes.sort()
+		var out: Array = []
+		var previous := total
+		var last_error := 0.0
+		for error: float in sizes:
+			if Workers.quitting:
+				return []
+			if out.size() >= (1 if body_long > 0.0 else PATCHED_PIXELS.size()):
+				break
+			var lod := PackedInt32Array()
+			var lighter: PackedInt32Array = simplified[error]
+			for t in range(0, lighter.size() - 2, 3):
+				if not plain.has(parts.part_of[lighter[t]]):
+					lod.append_array(lighter.slice(t, t + 3))
+			lod.append_array(blocks)
+			var count := total - most_count + lod.size()
+			if last_error > 0.0 and error < last_error * LEVEL_STEP or count > previous * (1.0 - LEVEL_SAVING):
+				continue
+			if count < total * float(TEXTURED_DENSE_FLOORS[out.size()]):
+				break
+			if not parts.kept_by(lod, error):
+				continue
+			var arrays := _patched(s, verts, remap, lod, faces_at, idx)
+			if (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size() != lod.size():
+				continue
+			if float(fights([[arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_NORMAL], arrays[Mesh.ARRAY_INDEX], arrays[Mesh.ARRAY_CUSTOM2]]],
+					[arrays[Mesh.ARRAY_INDEX]])[0]) > limit:
+				continue
+			var per_surface: Array = []
+			for i in surfaces.size():
+				per_surface.append(arrays if i == most else compact(surfaces[i][4], _indices_of(surfaces[i])))
+			out.append([error, per_surface, longest / float(PATCHED_PIXELS[out.size()])])
+			previous = count
+			last_error = error
+		return out
+
+	## A number per vertex, the same for those with the same material row and bones (CUSTOM3), for weld().
+	static func _bone_rows(s: Array) -> Variant:
+		var bones: Variant = (s[4] as Array)[Mesh.ARRAY_CUSTOM3]
+		var count := (s[0] as PackedVector3Array).size()
+		if not (bones is PackedFloat32Array) or bones.is_empty():
+			return s[3]
+		var each: int = bones.size() / count
+		var row_each: int = s[3].size() / count if s[3] is PackedFloat32Array else 0
+		var known := {}
+		var out := PackedFloat32Array()
+		out.resize(count)
+		for v in count:
+			var key: Array = Array(bones.slice(v * each, (v + 1) * each))
+			key.append(s[3][v * row_each] if row_each > 0 else 0.0)
+			if not known.has(key):
+				known[key] = known.size()
+			out[v] = float(known[key])
+		return out
+
+	## Whether a separate piece of `faces` triangles in `box` is too plain to be made lighter (patched_levels).
+	static func stays_whole(faces: int, box: AABB) -> bool:
+		var longest := box.get_longest_axis_size()
+		return faces <= PATCHED_BLOCK_TRIS or faces <= PATCHED_TRAY_TRIS and longest >= PATCHED_TRAY_LONG \
+			or faces <= PATCHED_RIB_TRIS and longest >= PATCHED_RIB_LONG and box.get_shortest_axis_size() <= PATCHED_RIB_THIN
+
+	## `lod` (faces of welded vertices) as a surface's arrays: each corner at its welded place with everything else of
+	## a corner of the source face picked for it (patched_levels).
+	static func _patched(s: Array, verts: PackedVector3Array, remap: PackedInt32Array, lod: PackedInt32Array, faces_at: Dictionary, idx: PackedInt32Array) -> Array:
+		var src: PackedVector3Array = s[0]
+		var from := PackedInt32Array()  # new vertex -> the source vertex it copies
+		var places := PackedVector3Array()
+		var made := {}  # (welded, source vertex) -> new vertex
+		var indices := PackedInt32Array()
+		for t in range(0, lod.size() - 2, 3):
+			var normal := (verts[lod[t + 1]] - verts[lod[t]]).cross(verts[lod[t + 2]] - verts[lod[t]])
+			var size := maxf(normal.length(), 1e-9)
+			normal /= size
+			var best := -1
+			var best_score := -INF
+			var shift := 0
+			for k in 3:
+				for f: int in faces_at.get(lod[t + k], PackedInt32Array()):
+					var a := src[idx[f]]
+					var cross := (src[idx[f + 1]] - a).cross(src[idx[f + 2]] - a)
+					# The turn of its corners that puts most of them where the new face's are: all three is the face
+					# itself, left as it was.
+					var same := 0
+					var turn := 0
+					for j in 3:
+						var hits := 0
+						for c in 3:
+							hits += int(remap[idx[f + (c + j) % 3]] == lod[t + c])
+						if hits > same:
+							same = hits
+							turn = j
+					# (Facing, shared corners, and a face not much smaller than the new one: a panel, not its bolt or lamp.)
+					var score := cross.normalized().dot(normal) + 0.5 * (same - 1) + minf(cross.length() / size, 1.0)
+					if score > best_score:
+						best_score = score
+						best = f
+						shift = turn
+			if best < 0:
+				continue
+			for k in 3:
+				var source := idx[best + (k + shift) % 3]
+				var key := Vector2i(lod[t + k], source)
+				if not made.has(key):
+					made[key] = places.size()
+					places.append(verts[lod[t + k]])
+					from.append(source)
+				indices.append(made[key])
+		var whole: Array = s[4]
+		var out: Array = []
+		out.resize(Mesh.ARRAY_MAX)
+		for slot in Mesh.ARRAY_MAX:
+			if whole[slot] == null or slot == Mesh.ARRAY_VERTEX or slot == Mesh.ARRAY_INDEX:
+				continue
+			var values: Variant = whole[slot]
+			var each: int = values.size() / src.size()  # (tangents and the custom slots: several numbers a vertex)
+			var taken: Variant = values.duplicate()
+			taken.resize(from.size() * each)
+			for v in from.size():
+				for e in each:
+					taken[v * each + e] = values[from[v] * each + e]
+			out[slot] = taken
+		out[Mesh.ARRAY_VERTEX] = places
+		out[Mesh.ARRAY_INDEX] = indices
 		return out
 
 	## A textured surface's coarsest LOD within `error` whose faces overlap no more among themselves
@@ -670,7 +993,7 @@ class ModelLodsMath:
 	## Card-level view LODs for trees (ModelLods.TREE_LOD_TIERS): keep every Nth whole card
 	## sorted round horizontal layers of the crown and scale surviving cards about their own
 	## centres so lighting stays steady while triangle count drops across distance bands.
-	static func tree_levels(surfaces: Array, per_surface: Array, crown: Dictionary) -> Array:
+	static func tree_levels(surfaces: Array, per_surface: Array, crown: Dictionary, authored_canopy := false) -> Array:
 		var lo := Vector3(INF, INF, INF)
 		var hi := -lo
 		for s: Array in surfaces:
@@ -695,9 +1018,13 @@ class ModelLodsMath:
 		var prev_cards := base_cards
 		var out: Array = []
 		var tiers: Array = TREE_LOD_TIERS if Job.impostor else LEGACY_TREE_LOD_TIERS
-		for tier: Array in tiers:
-			var step := int(tier[0])
-			var scale := float(tier[1])
+		for k in tiers.size():
+			if Workers.quitting:
+				return []
+			var tier: Array = tiers[k]
+			var sampling: Array = CANOPY_CARDS[k] if authored_canopy else tier
+			var step := int(sampling[0])
+			var scale := float(sampling[1])
 			var error := longest / float(tier[2])
 			var pixel := longest / float(tier[3])
 			var part_err := longest * float(tier[4])
@@ -726,6 +1053,10 @@ class ModelLodsMath:
 					var full := _indices_of(s)
 					var slods: Dictionary = per_surface[i] if i < per_surface.size() else {}
 					var chosen := full if slods.is_empty() else _coarsest_within(slods, full, part_err)
+					if Job.impostor and k >= TREE_THIN_TIER and not crown.has(i):
+						var thin := thin_surface(s, error)
+						if thin.size() < chosen.size():
+							chosen = thin
 					arrays.append(compact(s[4] as Array, chosen))
 			out.append([error, arrays, pixel])
 			prev_cards = kept_total
@@ -788,6 +1119,10 @@ class ModelLodsMath:
 				arrays.append(compact(s[4] as Array, chosen))
 		return [error, arrays, pixel]
 
+	## How far the hull crowns' lighting leans up from their flat faces, which look mostly sideways and so catch
+	## less sun than the close leaf cards (--tree-far-light=old: not at all).
+	static var hull_tilt := 0.0 if Switches.has("--tree-far-light=old") else 0.3
+
 	static func _build_hull_crown_surface(src_arr: Array, hull_verts: PackedVector3Array, hull_uvs: PackedVector2Array) -> Array:
 		var n := hull_verts.size()
 		var src_verts: PackedVector3Array = src_arr[Mesh.ARRAY_VERTEX]
@@ -808,6 +1143,7 @@ class ModelLodsMath:
 			var p2 := hull_verts[t + 2]
 			var nrm := (p2 - p0).cross(p1 - p0)
 			nrm = nrm.normalized() if nrm.length_squared() > 1e-12 else Vector3.UP
+			nrm = nrm.lerp(Vector3.UP, hull_tilt).normalized()
 			norms[t] = nrm
 			norms[t + 1] = nrm
 			norms[t + 2] = nrm
@@ -964,16 +1300,30 @@ static func switch_error(level: Array) -> float:
 ## How much sooner (smaller on screen) a heavy model switches to its levels: sqrt(triangles /
 ## HEAVY_REF_TRIS), 1 to HEAVY_MAX_SCALE. Moving parts' meshes count as they are.
 static func heavy_scale(mesh: Mesh) -> float:
+	return clampf(sqrt(float(_triangles(mesh as ArrayMesh)) / HEAVY_REF_TRIS), 1.0, HEAVY_MAX_SCALE)
+
+
+static func _triangles(mesh: ArrayMesh) -> int:
 	var tris := 0
-	var am := mesh as ArrayMesh
-	if am == null:
-		return 1.0
-	for i in am.get_surface_count():
-		var n: int = am.surface_get_array_index_len(i)
+	if mesh == null:
+		return 0
+	for i in mesh.get_surface_count():
+		var n: int = mesh.surface_get_array_index_len(i)
 		if n <= 0:
-			n = am.surface_get_array_len(i)
+			n = mesh.surface_get_array_len(i)
 		tris += n / 3
-	return clampf(sqrt(float(tris) / HEAVY_REF_TRIS), 1.0, HEAVY_MAX_SCALE)
+	return tris
+
+
+## Marks one of Zenith's own machines and its moving parts (AnimPart) for lighter levels.
+static func mark_own(file: String, mesh: Mesh, parts: Array) -> void:
+	if file in SEAM_MODELS:
+		mesh.set_meta(SEAM_META, true)
+	for part in parts:
+		if part == null or not (part.mesh is ArrayMesh):
+			continue
+		if file in PART_MODELS and part.kind == "baked" and _triangles(part.mesh) >= PART_LEAST:
+			part.mesh.set_meta(PART_META, [mesh.get_aabb().get_longest_axis_size(), heavy_scale(mesh)])
 
 
 ## Whether a model brings textures of its own (a modeller's, FUE5's): a surface's material, or a row
@@ -1066,6 +1416,9 @@ static func proxy_for(mesh: Mesh) -> ArrayMesh:
 
 ## --no-part-levels: a modeller's baked moving parts drawn whole everywhere, as before (for comparing).
 static var part_levels := not (Switches.has("--no-part-levels"))
+## Turrets' heads too (a gun turret's is half of it), which turn: they cast their own shadow, of the level drawn, not a
+## stand-in's at rest (part_rests). --turret-head-levels=off: whole everywhere, as before 0.3.4.
+static var turret_levels := Switches.on("--turret-head-levels")
 static var _part_textured := {}  # part mesh -> whether it gets levels
 
 
@@ -1075,13 +1428,19 @@ static var _part_textured := {}  # part mesh -> whether it gets levels
 ## vertices, so the bone data in them (CUSTOM3) still plays the animation, and its materials (the
 ## part's shader parameters) are shared. Its shadow is a stand-in at rest, as a body's (chunk_view.gd).
 static func part_has_levels(part) -> bool:
-	if not part_levels or part == null or part.kind != "baked" or not (part.mesh is ArrayMesh):
+	if not part_levels or part == null or not (part.mesh is ArrayMesh) \
+			or not (part.kind == "baked" or (turret_levels and part.kind == "turret_head")):
 		return false
 	var known: Variant = _part_textured.get(part.mesh)
 	if known == null:
 		known = textured(part.mesh) and (part.mesh as ArrayMesh).has_meta(ARRAYS_META)
 		_part_textured[part.mesh] = known
 	return bool(known)
+
+
+## Whether such a part's shadow is its stand-in's, at rest.
+static func part_rests(part) -> bool:
+	return part_has_levels(part) and part.kind == "baked"
 
 
 ## View LODs only, no shadow stand-in, for a mesh whose shadow must stay its own: creatures, whose
@@ -1198,6 +1557,8 @@ static func _job_for(mesh: ArrayMesh) -> Job:
 	job.view_lods = view_lods
 	job.textured = textured(mesh)
 	job.density_lod = textured_density_lod
+	job.patched = seam_levels and mesh.has_meta(SEAM_META)
+	job.body_long = float(mesh.get_meta(PART_META)[0]) if gear_levels and mesh.has_meta(PART_META) else 0.0
 	var triangles := 0
 	for i in mesh.get_surface_count():
 		var sm := mesh.surface_get_material(i) as ShaderMaterial
@@ -1213,7 +1574,11 @@ static func _job_for(mesh: ArrayMesh) -> Job:
 			if not tree_lods:
 				job.view_lods = false
 		if sm != null and sm.shader == LeafShader:
+			if sm.resource_name.begins_with(CANOPY_PREFIX):
+				job.authored_canopy = true
 			job.crown[job.surfaces.size()] = sm.get_shader_parameter("leaf_core") == true
+		elif sm != null and sm.shader == ThrusterPlumeShader:
+			job.exhaust[job.surfaces.size()] = true
 		if mesh.surface_get_primitive_type(i) != Mesh.PRIMITIVE_TRIANGLES:
 			return null
 		var arrays := arrays_of(mesh, i)
@@ -1258,6 +1623,8 @@ static func poll() -> bool:
 		finished += 1
 		var tf := Time.get_ticks_usec()
 		var job: Job = entry[1]
+		if job.aborted:
+			continue
 		var proxy: ArrayMesh = entry[2]
 		var kind := ""
 		if proxy != null and (job.indices.size() >= 3 or job.crown_vertices.size() >= 3):
@@ -1288,7 +1655,7 @@ static func poll() -> bool:
 		elif job.levels_done:
 			_make_levels(entry[3] as ArrayMesh, job.levels, job.hull_level)
 			kind += "+levels"
-		elif (job.tree_cards and job.view_lods) or job.surface_lods.any(func(l: Dictionary) -> bool: return not l.is_empty()):
+		elif (job.tree_cards and job.view_lods) or ((job.patched or job.body_long > 0.0) and job.textured and job.view_lods) or job.surface_lods.any(func(l: Dictionary) -> bool: return not l.is_empty()):
 			_queue.append([job, null, entry[3]])
 			kind += "+queued"
 		var ms := (Time.get_ticks_usec() - tf) / 1000.0
@@ -1322,7 +1689,7 @@ static func _make_levels(mesh: ArrayMesh, made: Array, hull_level := []) -> void
 		else:
 			use_levels.append(hull_level)
 	var out: Array = []
-	var scale := heavy_scale(mesh)
+	var scale := float(mesh.get_meta(PART_META)[1]) if gear_levels and mesh.has_meta(PART_META) else heavy_scale(mesh)
 	var box := mesh.get_aabb()
 	# A moving part's bounds over its whole motion (anim.gd setup_part, a baked part's bones).
 	if mesh.custom_aabb.has_volume():
@@ -1412,13 +1779,41 @@ static func busy() -> bool:
 	return not _queue.is_empty() or not _running.is_empty() or not _make_pending.is_empty()
 
 
-## Waits for the jobs on worker threads (a world leaving the tree, or the game quitting). What they
-## made is still shown by the next poll(), and waiting jobs stay queued for the next world.
+## Waits for the jobs on worker threads (tests). What they made is still shown by the next poll(),
+## and waiting jobs stay queued.
 static func finish_all() -> void:
 	for entry in _running:
 		if int(entry[0]) >= 0:
-			JobPool.task_finish(entry[0], "lods")
+			JobPool.let_go(entry[0])
 			entry[0] = -1
+
+
+## A world or the menu backdrop is leaving the tree (world.gd _exit_tree): never stall the main
+## thread waiting for worker jobs. While the game goes on they finish in the background on their own
+## RefCounted inputs, and the next world's poll() shows them (a job cancelled as it runs is dropped by the
+## pool: its entry here would hold one of the JOBS places for good). On quit what waits is dropped.
+static func leave() -> void:
+	if not Workers.quitting:
+		return
+	_queue.clear()
+	_make_pending.clear()
+	for i in range(_running.size() - 1, -1, -1):
+		var entry: Array = _running[i]
+		var id := int(entry[0])
+		if id >= 0 and JobPool.cancel(id):
+			_running.remove_at(i)
+
+
+## Program quit (main.gd _exit_tree, after JobPool.quit): drops waiting work and waits for any
+## tasks still on WorkerThreadPool (--job-pool=off / --render-safe-jobs=off).
+static func wait_running() -> void:
+	_queue.clear()
+	_make_pending.clear()
+	for entry: Array in _running:
+		if int(entry[0]) >= 0:
+			JobPool.let_go(entry[0])
+			entry[0] = -1
+	_running.clear()
 
 
 ## Drops cached proxies, view LOD copies, levels, and queued/pending LOD work for `mesh`.

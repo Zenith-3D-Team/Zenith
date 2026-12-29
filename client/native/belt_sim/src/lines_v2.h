@@ -23,6 +23,8 @@
 // functions of time kept outside the undo log, put in through the rewind window and replayed by the walk. A port
 // with no junction record (Engine::set_junctions) stays "observed" as in M1.
 
+#include <mutex>
+#include <memory>
 #include <atomic>
 #include <climits>
 #include <cstdint>
@@ -62,6 +64,8 @@ enum SideMode : uint8_t {
 	MODE_RULE = 0,     // predicted by the measured rule
 	MODE_UNSURE = 1,   // predicted by a rule known to miss sometimes (output priority without a filter): a mark only
 	MODE_OBSERVED = 2, // never predicted: items cross only by a fate
+	MODE_UG_IN = 3,    // (--belt-v2-ug-join) a side join onto an underground entrance's visible half: predicted (join_side)
+	MODE_UG_OUT = 4,   // the same onto an exit's
 };
 
 // Why an item changed line (the ledgers' columns).
@@ -177,6 +181,8 @@ inline bool is_auth_uid(uint64_t uid) { return uid > 0 && !provisional(uid); }
 // EV_TAKE_RULE's mode: TAKE_HAND an inserter's pick by the hand (--belt-v2-predict-takes; item_kind, uids, stack used).
 constexpr uint8_t TAKE_GLOBAL = 0;
 constexpr uint8_t TAKE_HAND = 1;
+// A pick known to within more ticks than this is not taken on its tick at all: the lane's next read has it.
+constexpr int64_t HAND_WITHIN_MAX = 2;
 constexpr uint8_t TAKE_LOCAL = 2;
 
 // SnapItem::flags bits: SNAP_OBSERVED marks an item directly observed on this piece/line (not a carry-over from line_all).
@@ -305,6 +311,18 @@ struct Line {
 	int32_t count() const { return int32_t(items.size()) - head; }
 };
 
+// A splitter filter with a quality rule (--split-filters, hello `sf`): the junction's `filter` is then the item id (0:
+// any item) in the low 20 bits and above them a mask of the qualities it matches, bit i the welcome's `sfq`[i]. A plain
+// filter is the item id alone (mask 0), whatever the item's quality, as before.
+constexpr int32_t FILTER_ID_MASK = 0xFFFFF;
+constexpr int FILTER_QUALITY_SHIFT = 20;
+
+// Items' qualities above normal (`qu`), by id; written as packets are read, read at crossings (the worker's too).
+struct QualityBook {
+	std::mutex mx;
+	std::unordered_map<uint64_t, uint8_t> of;
+};
+
 // One lane side of one splitter (M2-PLAN 2.1): halves 0 (lines 1-2 in, 5-6 out) and 1 (3-4 in, 7-8 out).
 struct SplitSide {
 	int64_t unit = 0;
@@ -385,7 +403,7 @@ struct Event {
 	uint64_t uid = 0;
 	int32_t item_kind = 0;
 	int32_t stack = 1;
-	int32_t amount = 0;             // EV_SHIFT / EV_STOP / PUT_RETURN age
+	int32_t amount = 0;             // EV_SHIFT / EV_STOP / PUT_RETURN age; TAKE_HAND: it may have been that many ticks earlier
 	int64_t spoil_tick = 0;         // EV_PUT / EV_NAMED
 	std::vector<uint64_t> uids;     // EV_FRONT gone: uids; present: uid, place in line pairs flattened as uid list
 	std::vector<int64_t> snap_pieces; // EV_REBUILD: pre-patch piece-key domain
@@ -415,6 +433,8 @@ struct Stats {
 	// tick the drawing's tables are right up to (rewound_ticks is a sum over every rewind of an update, far deeper)
 	int64_t rewind_low = INT64_MAX;
 	int64_t late_refused = 0;
+	int64_t hand_takes_unsure = 0; // (--belt-v2-take-side) of those to none: the hand's own lane has the kind just beside the belt
+	int64_t hand_takes_part = 0;   // (--belt-v2-take-part) stacks a hand took a part of
 	int64_t hand_takes = 0, hand_takes_none = 0; // (--belt-v2-predict-takes) inserters' picks resolved to an item / to none
 	int64_t named_same = 0, named_moved = 0; // EV_NAMED: ours where the game's was, moved to its place
 	// (M2)
@@ -458,6 +478,28 @@ public:
 	std::vector<Line> lines;
 	std::vector<int32_t> order; // lines in stepping order (a line after the lines it hands over into, joins, splits into)
 	std::vector<SplitSide> sides; // (M2) splitter sides (set_junctions)
+	std::shared_ptr<QualityBook> quality_book = std::make_shared<QualityBook>();
+	static uint8_t normal_quality; // index of "normal" in the welcome's `sfq`
+	// Whether a splitter side's filter (nonzero) takes this item.
+	bool filter_takes(int32_t filter, int32_t kind, uint64_t uid) const {
+		const int32_t mask = filter >> FILTER_QUALITY_SHIFT;
+		if (mask == 0) {
+			return kind == filter;
+		}
+		const int32_t id = filter & FILTER_ID_MASK;
+		if (id != 0 && kind != id) {
+			return false;
+		}
+		uint8_t q = normal_quality;
+		{
+			std::lock_guard<std::mutex> lk(quality_book->mx);
+			const auto it = quality_book->of.find(uid);
+			if (it != quality_book->of.end()) {
+				q = it->second;
+			}
+		}
+		return q < 32 && ((mask >> q) & 1) != 0;
+	}
 	std::vector<SideJoin> joins;  // (M2) side-loads (set_junctions)
 	std::unordered_map<int32_t, SpoilProto> spoil_protos; // (M5) item kind -> spoil transformation metadata
 	Stats stats;
@@ -513,6 +555,12 @@ public:
 	// EV_RENAME / EV_TAKE, future rename/take queue on their tick, and PUT_RULE retries order before and are cancelled or
 	// renamed by them; false: legacy deferred puts and immediate apply_now (before)
 	static bool sched_order;
+	// (--belt-v2-take-order=old|game, default old) game: a take by the rule (EV_TAKE_RULE: a hand's, take_rule()) picks its
+	// item after the tick's belt walk, as the game does (docs/belt-v2/G4.md 3.1, "post-step": an item that rolled onto the
+	// belt this tick can be the one taken); old: from the belt as it stood the tick before
+	static bool take_after_walk;
+	bool take_sure = true; // (--belt-v2-take-side) a hand's take goes to the other lane only when its own surely has none
+	bool take_part = true; // (--belt-v2-take-part) a hand with room for a part of a stack leaves the rest on the belt; false: the whole stack goes
 	// (round 14, --belt-v2-scoped-order) a scoped replay's ticks walk only its group's lines (in stepping order, and by id
 	// for filling loaders) instead of every line checked against the mask; false: every line (before)
 	static bool scoped_order;
@@ -548,6 +596,10 @@ public:
 	// (--belt-v2-join-speed) a side item joining a faster main lane lands by the main lane's step (measured, G8)
 	static bool join_speed;
 	static bool tier_join_free;
+	// (--belt-v2-side-back) a read of a side belt that still has an item we let onto the main lane moves it back
+	static bool side_back;
+	// (--belt-v2-side-step) onto a belt of another speed a side item's leftover step is scaled by the two speeds
+	static bool side_step;
 	static bool hold_end_all;
 	static bool hold_since;
 	static bool hold_keep_any; // (--belt-v2-hold-keep-any) whatever the front's id
@@ -657,6 +709,7 @@ public:
 	// Takes back a queued event (kind, piece, mode and tick alike) through the rewind window: back to before its tick,
 	// dropped, stepped forward again. False when none such or it is further back than the window holds.
 	bool remove_event(const Event &e);
+	void takes_read(int64_t key, int64_t r, std::vector<Event> &out) const;
 	// (--belt-v2-scoped-replay) add_event / remove_event replaying only the lines joined to line `li` (next lines,
 	// feeders, splitter and side-load partners: a group no item leaves), the rest of the engine left as it is; the
 	// whole engine when that can't be shown to give the same (see scoped_*). li < 0 or scoped replay off: as plain.
@@ -768,7 +821,20 @@ public:
 		std::vector<std::pair<uint64_t, uint64_t>> relabels;
 		std::vector<std::pair<int32_t, int32_t>> relabel_lines; // (scoped replay) each relabel's two lines (-1 none)
 		std::vector<std::pair<uint64_t, int32_t>> idx_writes; // (round 14, --belt-v2-uid-absent) entries set in the tick
+		// The most each large list held since give_back() (entries): what its memory is measured against.
+		size_t peak_saves = 0, peak_isaves = 0, peak_bpool = 0, peak_ipool = 0, peak_ssaves = 0;
+		void note_peaks() {
+			peak_saves = std::max(peak_saves, saves.size());
+			peak_isaves = std::max(peak_isaves, isaves.size());
+			peak_bpool = std::max(peak_bpool, bpool.size());
+			peak_ipool = std::max(peak_ipool, ipool.size());
+			peak_ssaves = std::max(peak_ssaves, ssaves.size());
+		}
+		void squeeze_pools(); // (a scoped rewind took records out) the pools without the parts no record names
+		void give_back();     // (cleared, its slot goes to a new tick) memory far beyond the last use is freed
+		int64_t bytes() const; // held, used or not
 		void clear() {
+			note_peaks();
 			tick = -1;
 			saves.clear();
 			isaves.clear();
@@ -804,6 +870,7 @@ public:
 		}
 		return true;
 	}
+	int64_t undo_bytes() const; // the memory the rewind window's records hold, used or not
 	// Tick t's undo record, null when the ring does not hold t.
 	const TickUndo *undo_at(int64_t t) const;
 	// Line li as it stood at the end of tick t (tick() - held() <= t <= tick()): its items front first, their places
@@ -930,6 +997,11 @@ private:
 	void recompute_min_spoil();
 	std::vector<uint64_t> take_more_;  // (--belt-v2-predict-takes) a take rule's second and later items, by event
 	std::vector<int32_t> take_more_i_; // their events' indices in the tick
+	struct TakePart {
+		uint64_t uid;
+		int32_t event, n;
+	};
+	std::vector<TakePart> take_part_; // (--belt-v2-take-part) stacks a hand took n items off, by event
 	std::vector<const Event *> fronts_; // per line: the front observation for the tick being stepped
 	std::unordered_map<int64_t, int32_t> pidx_; // piece key -> index (stitch())
 	mutable FlatMap64<uint64_t> uid_owner_; // strict single-owner map for all authoritative UIDs (uid > 0 && !provisional)
@@ -995,6 +1067,7 @@ private:
 	void cancel_put_retry(uint64_t uid, int64_t now);
 	void rename_put_retry(uint64_t from, uint64_t to, int64_t now);
 	void resolve_takes(int64_t t, std::vector<uint64_t> &out);
+	void take_from_stack(uint64_t uid, int32_t n);
 	bool remove_uid(Line &L, uint64_t uid);
 	void insert_at(Line &L, int32_t d, const Item &it);
 	// (M2 P2) Items [a, b) (absolute indices) replaced by `its` at `places` (ascending, between the neighbours' places);

@@ -69,6 +69,10 @@ def main() -> int:
     f = lint("void a() { try { } catch (...) { } }\nvoid b() { throw 1; }\n")
     verify(has(f, "try") and has(f, "throw"), "try / throw found")
 
+    # The build's time (zig's Clang: -Werror=date-time).
+    f = lint('const char *a() { return __DATE__ " " __TIME__; }\n')
+    verify(has(f, "__DATE__"), "__DATE__ found")
+
     # Headers MSVC brings in by itself.
     f = lint("#include <vector>\nvoid a(std::vector<int> &v) { std::sort(v.begin(), v.end()); "
              "std::memcpy(v.data(), v.data(), 0); auto m = std::numeric_limits<int>::max(); uint32_t u = 0; }\n")
@@ -87,6 +91,26 @@ def main() -> int:
     f = lint('#include "Mine.h"\n#include "sub\\\\x.h"\n', extra={"mine.h": "#pragma once\n"})
     verify(has(f, "case differs") or has(f, "no such file"), "#include with the wrong case found")
     verify(has(f, "use /"), "#include with a backslash found")
+
+    # A Dictionary moved into (dict_set.h).
+    f = lint('#include "mine.h"\nvoid S::a(const Variant &v, Dictionary &r_out) {\n\tturns_ = Dictionary();\n'
+             "\tr_out = v;\n\tDictionary d;\n\tif (x) {\n\t\td = made();\n\t}\n\tDictionary two[2];\n\ttwo[0] = v;\n"
+             "\ta.target = list[0];\n\tif (y) d = v;\n}\n",
+             extra={"mine.h": "#pragma once\nstruct A { Dictionary target; };\nclass S { Dictionary turns_; };\n"})
+    verify(len(f) == 6
+           and all("is moved into" in x for x in f), f"a Dictionary moved into found, member, output, local, array ({f})")
+    f = lint("Dictionary made();\nvoid a(const Dictionary &p, const Variant &v) {\n\tDictionary d = made();\n\tconst Dictionary e = v;\n"
+             "\td = e;\n\td = p;\n\td[1] = v;\n\td[\"k\"] = Dictionary();\n\tset_dict(d, v);\n\tif (d == e) { }\n}\n"
+             "void b() {\n\tVariant d;\n\td = made();\n\tArray l;\n\tl = list();\n}\n")
+    verify(not any("is moved into" in x for x in f), f"starting one, copying a named one, its values and other types pass ({f})")
+    f = lint("#include <algorithm>\n#include <vector>\nvoid a() {\n\tstd::vector<Dictionary> v;\n\tstd::sort(v.begin(), v.end(), less);\n"
+             "\tstd::vector<Variant> w;\n\tstd::sort(w.begin(), w.end(), less);\n}\n")
+    verify(len(f) == 1 and "`v`" in f[0], f"a sort of Dictionaries found, of Variants not ({f})")
+
+    f = lint("#include <algorithm>\n#include <vector>\nvoid a() {\n\tstruct Rec {\n\t\tint n = 0;\n\t\tDictionary rec;\n\t};\n\tstd::vector<Rec> v;\n"
+             "\tstd::sort(v.begin(), v.end(), less);\n\tstruct Plain {\n\t\tVariant rec;\n\t};\n\tstd::vector<Plain> w;\n"
+             "\tstd::sort(w.begin(), w.end(), less);\n}\n")
+    verify(len(f) == 1 and "`v`" in f[0], f"a sort of structs with a Dictionary found, with a Variant not ({f})")
 
     # The repo's own native sources (what CI builds) are clean.
     found = []

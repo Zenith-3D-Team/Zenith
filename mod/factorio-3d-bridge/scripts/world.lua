@@ -10,7 +10,11 @@ local alt_mode = require("scripts.alt_mode")
 local photo = require("scripts.photo")
 local perf = require("scripts.perf")
 local corpses = require("scripts.corpses")
+local remains = require("scripts.remains")
 local world_chunk = require("scripts.world_chunk")
+local tree_looks = require("scripts.tree_looks")
+local teams = require("scripts.map_teams")
+local nests = require("scripts.nests")
 local profile = require("scripts.profile")
 
 local M = {}
@@ -92,6 +96,7 @@ local function entity_affects_lod(entity)
 end
 
 local CHUNK = 32
+local SEEN, DARK = 1, 2 -- a snapshot job's `team` (map_teams.lua): its chunk in sight or not; nil with one force
 M.REGION = 16
 local ENTITIES_PER_MESSAGE = 120
 local BIN_ENTITIES_PER_MESSAGE = 400
@@ -157,18 +162,41 @@ local function key(cx, cy)
   return cx .. "," .. cy
 end
 
+-- Surfaces by index, so that M.surface (some 25 calls a tick) is not handed a new LuaSurface each time: the
+-- collector's work follows the objects made and dropped. A deleted surface is no longer valid and is asked
+-- again. Module-local: every peer works out the same answers.
+local surfaces = {}
+local function surface_at(index)
+  local surface = surfaces[index]
+  if not (surface and surface.valid) then
+    surface = game.get_surface(index)
+    surfaces[index] = surface
+  end
+  return surface
+end
+
 -- The surface the client's world shows: the one the remote view looks at (`view`), else the
 -- character's.
 function M.surface()
   local s = storage.f3d
   if s.view_si then
-    local viewed = game.get_surface(s.view_si)
+    local viewed = surface_at(s.view_si)
     if viewed and viewed.valid then
       return viewed
     end
   end
   if s.puppet and s.puppet.valid then
-    return s.puppet.surface
+    local index = s.puppet.surface_index
+    return index and surface_at(index) or s.puppet.surface
+  end
+  -- No character for a while: given back for the few ticks a save takes (save_back.lua), or dead until it
+  -- respawns (puppet.on_died). Still the surface the client shows, or away from Nauvis the belts were dropped
+  -- and Nauvis's chunks sent.
+  if (s.handed or s.death) and s.surface_index then
+    local shown = surface_at(s.surface_index)
+    if shown and shown.valid then
+      return shown
+    end
   end
   return game.get_surface(settings.global["f3d-surface"].value) or game.get_surface(1)
 end
@@ -195,7 +223,305 @@ local function next_rev(old)
   return math.max(old + 1, t)
 end
 
+local get_first_state = nil
+local get_in_each_client = nil
+
+function M.set_session(first_state_fn, in_each_client_fn)
+  get_first_state = first_state_fn
+  get_in_each_client = in_each_client_fn
+end
+
+local function shared_revs_on()
+  return storage ~= nil and perf.on("shared_revs") == true
+end
+
+local function merge_revs_into(dst, src)
+  if type(src) ~= "table" then
+    return
+  end
+  for si, tbl in pairs(src) do
+    if type(tbl) == "table" then
+      local dt = dst[si]
+      if not dt then
+        dt = {}
+        dst[si] = dt
+      end
+      for k, rev in pairs(tbl) do
+        if type(rev) == "number" and rev > (dt[k] or 0) then
+          dt[k] = rev
+        end
+      end
+    end
+  end
+end
+
+local function merge_floor_into(dst, src)
+  if type(src) ~= "table" then
+    return
+  end
+  for si, rev in pairs(src) do
+    if type(rev) == "number" and rev > (dst[si] or 0) then
+      dst[si] = rev
+    end
+  end
+end
+
+local function merge_dec_sig_into(dst, src)
+  if type(src) ~= "table" then
+    return
+  end
+  for si, tbl in pairs(src) do
+    if type(tbl) == "table" then
+      local dt = dst[si]
+      if not dt then
+        dt = {}
+        dst[si] = dt
+      end
+      for k, sig in pairs(tbl) do
+        if type(sig) == "table" and type(sig.dn) == "number" and type(sig.dh) == "number" then
+          local srv = type(sig.rv) == "number" and sig.rv or 0
+          local prev = dt[k]
+          local prv = prev and (type(prev.rv) == "number" and prev.rv or 0) or -1
+          if srv > prv then
+            dt[k] = { dn = sig.dn, dh = sig.dh, rv = srv }
+          end
+        end
+      end
+    end
+  end
+end
+
+local function sorted_extra_ports()
+  local ports = {}
+  if storage and storage.f3d_extra then
+    for port in pairs(storage.f3d_extra) do
+      ports[#ports + 1] = port
+    end
+    table.sort(ports, function(a, b)
+      if type(a) == type(b) then
+        return a < b
+      end
+      return tostring(a) < tostring(b)
+    end)
+  end
+  return ports
+end
+
+-- Seed shared `storage.f3d_revs` (and `storage.f3d_revs_floor` / `storage.f3d_dec_sig`) from
+-- existing per-client state (taking max so existing saves never regress when migrating or
+-- toggling `/f3d-perf shared_revs on`).
+function M.seed_shared_revs(src_revs, src_floor)
+  if not storage then
+    return
+  end
+  storage.f3d_revs = storage.f3d_revs or {}
+  local dst = storage.f3d_revs
+  if src_revs ~= nil or src_floor ~= nil then
+    if type(src_revs) == "table" then
+      merge_revs_into(dst, src_revs)
+    end
+    if type(src_floor) == "table" then
+      storage.f3d_revs_floor = storage.f3d_revs_floor or {}
+      merge_floor_into(storage.f3d_revs_floor, src_floor)
+    end
+    return
+  end
+  local fs = get_first_state and get_first_state() or storage.f3d
+  if fs then
+    if fs.revs then
+      merge_revs_into(dst, fs.revs)
+    end
+    if fs.revs_floor then
+      storage.f3d_revs_floor = storage.f3d_revs_floor or {}
+      merge_floor_into(storage.f3d_revs_floor, fs.revs_floor)
+    end
+    if fs.dec_sig then
+      storage.f3d_dec_sig = storage.f3d_dec_sig or {}
+      merge_dec_sig_into(storage.f3d_dec_sig, fs.dec_sig)
+    end
+  end
+  if storage.f3d_extra then
+    local ports = sorted_extra_ports()
+    for i = 1, #ports do
+      local st = storage.f3d_extra[ports[i]]
+      if type(st) == "table" then
+        if st.revs then
+          merge_revs_into(dst, st.revs)
+        end
+        if st.revs_floor then
+          storage.f3d_revs_floor = storage.f3d_revs_floor or {}
+          merge_floor_into(storage.f3d_revs_floor, st.revs_floor)
+        end
+        if st.dec_sig then
+          storage.f3d_dec_sig = storage.f3d_dec_sig or {}
+          merge_dec_sig_into(storage.f3d_dec_sig, st.dec_sig)
+        end
+      end
+    end
+  end
+end
+
+-- Merge shared `storage.f3d_revs` / `storage.f3d_revs_floor` / `storage.f3d_dec_sig` back into
+-- every client state (`max(existing, shared)`) when `/f3d-perf shared_revs` transitions on -> off
+-- (including `/f3d-perf launch reset`), so revisions never regress after toggling off.
+function M.sync_shared_to_clients()
+  if not storage then
+    return
+  end
+  storage.f3d_rev_dedup = nil
+  local shared_revs = storage.f3d_revs
+  local shared_floor = storage.f3d_revs_floor
+  local shared_dec = storage.f3d_dec_sig
+  if type(shared_revs) ~= "table" and type(shared_floor) ~= "table" and type(shared_dec) ~= "table" then
+    return
+  end
+  local function apply_to(st)
+    if type(st) ~= "table" then
+      return
+    end
+    if type(shared_revs) == "table" and next(shared_revs) ~= nil then
+      st.revs = st.revs or {}
+      merge_revs_into(st.revs, shared_revs)
+    end
+    if type(shared_floor) == "table" and next(shared_floor) ~= nil then
+      st.revs_floor = st.revs_floor or {}
+      merge_floor_into(st.revs_floor, shared_floor)
+    end
+    if type(shared_dec) == "table" and next(shared_dec) ~= nil then
+      st.dec_sig = st.dec_sig or {}
+      merge_dec_sig_into(st.dec_sig, shared_dec)
+    end
+  end
+  local fs = get_first_state and get_first_state() or storage.f3d
+  apply_to(fs)
+  if storage.f3d_extra then
+    local ports = sorted_extra_ports()
+    for i = 1, #ports do
+      apply_to(storage.f3d_extra[ports[i]])
+    end
+  end
+end
+
+local DEC_HASH_MOD = 2147483647  -- 2^31 - 1; stays exact within 53-bit Lua doubles under * 31
+
+local function compute_dec_sig(found, x0, y0)
+  if type(found) ~= "table" then
+    return 0, 0
+  end
+  local entries = {}
+  local n = 0
+  for _, d in pairs(found) do
+    local dec = d and d.decorative
+    local pos = d and d.position
+    if dec and pos then
+      local id = registry.decorative_id(dec.name)
+      local lx = math.floor(pos.x) - x0
+      local ly = math.floor(pos.y) - y0
+      if id > 0 and lx >= 0 and lx < CHUNK and ly >= 0 and ly < CHUNK then
+        local amt = math.floor(tonumber(d.amount) or 0) % 256
+        n = n + 1
+        entries[n] = (((lx * 32 + ly) * 65536 + (id % 65536)) * 256) + amt
+        if n >= MAX_DECORATIVES then
+          break
+        end
+      end
+    end
+  end
+  if n == 0 then
+    return 0, 0
+  end
+  table.sort(entries)
+  local h = 17
+  for i = 1, n do
+    h = (h * 31 + (entries[i] % DEC_HASH_MOD)) % DEC_HASH_MOD
+  end
+  return n, h
+end
+
+local function get_dec_sig(si, k)
+  if not storage then
+    return nil
+  end
+  local root = shared_revs_on() and storage.f3d_dec_sig or (storage.f3d and storage.f3d.dec_sig)
+  local t = root and root[si]
+  return t and t[k] or nil
+end
+
+local function set_dec_sig(si, k, dn, dh, rv)
+  if not storage then
+    return
+  end
+  local root
+  if shared_revs_on() then
+    storage.f3d_dec_sig = storage.f3d_dec_sig or {}
+    root = storage.f3d_dec_sig
+  else
+    local s = storage.f3d
+    if not s then
+      return
+    end
+    s.dec_sig = s.dec_sig or {}
+    root = s.dec_sig
+  end
+  local t = root[si]
+  if not t then
+    t = {}
+    root[si] = t
+  end
+  t[k] = { dn = dn, dh = dh, rv = rv or 0 }
+end
+
+-- Deduplicates `force_shared` bumps from per-client loops (`watched_cliff`, `watch_wires`,
+-- `refresh_cliffs`, `refresh_turrets`, etc.) per `(game.tick, tag, si, k)` in `storage` so
+-- overlapping clients bump shared `storage.f3d_revs` once per tick while remaining identical on
+-- every MP peer.
+local function rev_dedup_take(tag, si, k)
+  if not storage then
+    return true
+  end
+  local tick = game and game.tick or 0
+  local d = storage.f3d_rev_dedup
+  if not d or d.t ~= tick then
+    d = { t = tick, seen = {} }
+    storage.f3d_rev_dedup = d
+  end
+  local dk = tag .. ":" .. si .. ":" .. k
+  if d.seen[dk] then
+    return false
+  end
+  d.seen[dk] = true
+  return true
+end
+
+local function should_mutate_shared_rev(force_shared, st_override)
+  if force_shared or not (get_in_each_client and get_in_each_client()) then
+    return true
+  end
+  local fs = get_first_state and get_first_state() or nil
+  local cur = st_override or storage.f3d
+  return fs == nil or cur == fs
+end
+
+local function surface_rev_floor(si, st_override)
+  if shared_revs_on() then
+    local fl = storage.f3d_revs_floor
+    return fl and fl[si] or 0
+  end
+  local s = st_override or storage.f3d
+  local fl = s and s.revs_floor
+  return fl and fl[si] or 0
+end
+
 local function rev_table(si)
+  if shared_revs_on() then
+    storage.f3d_revs = storage.f3d_revs or {}
+    local t = storage.f3d_revs[si]
+    if not t then
+      t = {}
+      storage.f3d_revs[si] = t
+    end
+    return t
+  end
   local s = storage.f3d
   s.revs = s.revs or {}
   local t = s.revs[si]
@@ -218,8 +544,16 @@ local function lod_rev_table(si)
 end
 
 function M.rev(si, k)
-  local t = storage.f3d.revs and storage.f3d.revs[si]
-  return t and t[k] or 0
+  local v
+  if shared_revs_on() then
+    local t = storage.f3d_revs and storage.f3d_revs[si]
+    v = t and t[k] or 0
+  else
+    local t = storage.f3d.revs and storage.f3d.revs[si]
+    v = t and t[k] or 0
+  end
+  local fl = surface_rev_floor(si)
+  return v > fl and v or fl
 end
 
 function M.region_rev(si, rx, ry)
@@ -277,9 +611,90 @@ function M.bump_region(si, rx, ry)
   return true
 end
 
+local MAX_EXTRA_ENQUEUE = 64
+local enqueue
+local extra_enq_tick = -1
+local extra_enq_used = {}
+
+local function get_extra_enq_budget()
+  local tk = (game and game.tick) or -1
+  if tk ~= extra_enq_tick then
+    extra_enq_tick = tk
+    extra_enq_used = {}
+  end
+  return extra_enq_used
+end
+
+local function enqueue_for_state(st, si, k, budget_state, client_key)
+  if type(st) ~= "table" or st.surface_index ~= si or not (st.subs and st.subs[k]) then
+    return
+  end
+  if st.snap and st.snap.k == k then
+    st.snap.touched = true
+    return
+  end
+  if st.queued and st.queued[k] then
+    return
+  end
+  local used = budget_state[client_key] or 0
+  if used >= MAX_EXTRA_ENQUEUE then
+    return
+  end
+  budget_state[client_key] = used + 1
+  local prev = storage.f3d
+  storage.f3d = st
+  local ok, err = pcall(enqueue, k)
+  storage.f3d = prev
+  if not ok then
+    error(err, 0)
+  end
+end
+
+local function enqueue_subscribed_chunk(si, k, budget_state)
+  if not (perf.on("rev_extra_events") and storage) then
+    return
+  end
+  local fs = get_first_state and get_first_state() or storage.f3d
+  enqueue_for_state(fs, si, k, budget_state, 0)
+  if storage.f3d_extra then
+    local ports = sorted_extra_ports()
+    for i = 1, #ports do
+      local port = ports[i]
+      enqueue_for_state(storage.f3d_extra[port], si, k, budget_state, port)
+    end
+  end
+end
+
+-- (map_teams.lua) What `state`'s force remembers of a chunk changed: its far view of the region is out of date.
+function M.region_remembered(state, si, cx, cy)
+  state.lod_revs = state.lod_revs or {}
+  local rt = state.lod_revs[si] or {}
+  state.lod_revs[si] = rt
+  local rk = key(math.floor(cx / M.REGION), math.floor(cy / M.REGION))
+  rt[rk] = next_rev(rt[rk])
+end
+
+-- Whether a change would tell of other teams: of a thing of theirs, or of who knows what, somewhere out of sight. The
+-- region's count (`lodr`) leaves it out; it goes up once the force has looked there (region_remembered). Trees, ore and
+-- nests are live everywhere (`open`, the ground, too), so theirs count.
+-- (Ground nobody of the force has explored has no part in the far view yet: chart_gate.)
+local function out_of_sight(si, position, entity, open)
+  local surface = game.get_surface(si)
+  if surface and surface.valid and teams.unknown_at(surface, position) then
+    return true
+  end
+  if open or not teams.on() then
+    return false
+  end
+  if entity and entity.valid and entity_affects_lod(entity) then
+    return teams.hides(entity)
+  end
+  return surface ~= nil and surface.valid and teams.dark(surface, position)
+end
+
 -- Raises the counts of the chunk at `position` and of neighbours within 2 tiles (a belt's or pipe's
 -- look follows the ones next to it, which may be across the edge).
-function M.bump(si, position, entity)
+function M.bump(si, position, entity, open, force_shared, unsynced)
   local o34 = map034()
   local x, y = position.x or position[1], position.y or position[2]
   local cx, cy = math.floor(x / CHUNK), math.floor(y / CHUNK)
@@ -290,8 +705,12 @@ function M.bump(si, position, entity)
     note_count("world_gui_noop_skip")
     return
   end
-  local bump_lod = not (o34 and entity and not entity_affects_lod(entity))
-  local t = rev_table(si)
+  local bump_lod = not (o34 and entity and not entity_affects_lod(entity)) and not out_of_sight(si, position, entity, open)
+  local use_shared = shared_revs_on()
+  local mutate_rev = (not use_shared) or should_mutate_shared_rev(force_shared)
+  local dedup_tag = (use_shared and type(force_shared) == "string") and force_shared or nil
+  local t = mutate_rev and rev_table(si) or nil
+  local fl = t and surface_rev_floor(si) or 0
   local rt = bump_lod and lod_rev_table(si) or nil
   local lx, ly = x - cx * CHUNK, y - cy * CHUNK
   local x0 = lx < 2 and -1 or 0
@@ -299,11 +718,13 @@ function M.bump(si, position, entity)
   local y0 = ly < 2 and -1 or 0
   local y1 = ly > CHUNK - 2 and 1 or 0
   local counted = storage.f3d.counted
+  local sent = (unsynced and storage.f3d.sent) or nil
   local count_bo = storage.f3d.count_bo
   local subs = storage.f3d.subs
   local on_surf = si == storage.f3d.surface_index
-  if counted and not on_surf then
+  if not on_surf then
     counted = nil
+    sent = nil
   end
   local multi = x0 ~= 0 or x1 ~= 0 or y0 ~= 0 or y1 ~= 0
   local seen_regions = (bump_lod and (not o34 or multi)) and {} or nil
@@ -311,13 +732,20 @@ function M.bump(si, position, entity)
     M.counts.lod_bump_skips = M.counts.lod_bump_skips + 1
     note_count("world_lod_bump_skip")
   end
+  local extra_enq_budget = (unsynced and perf.on("rev_extra_events")) and get_extra_enq_budget() or nil
   for dy = y0, y1 do
     for dx = x0, x1 do
       local ncx, ncy = cx + dx, cy + dy
       local k = key(ncx, ncy)
-      t[k] = next_rev(t[k])
-      M.counts.revs_bumps = M.counts.revs_bumps + 1
-      note_count("world_revs_bump")
+      if t and (not dedup_tag or rev_dedup_take(dedup_tag, si, k)) then
+        local cur = t[k] or 0
+        if fl > cur then
+          cur = fl
+        end
+        t[k] = next_rev(cur)
+        M.counts.revs_bumps = M.counts.revs_bumps + 1
+        note_count("world_revs_bump")
+      end
       if bump_lod then
         local rk = key(math.floor(ncx / M.REGION), math.floor(ncy / M.REGION))
         if not seen_regions or not seen_regions[rk] then
@@ -332,6 +760,9 @@ function M.bump(si, position, entity)
       if counted then
         counted[k] = nil -- an event changed it: the client was told, so count_check starts again from here
       end
+      if sent then
+        sent[k] = nil -- rev-only bump: client has not seen a delta, so never recertify via `kept`
+      end
       if on_surf and count_bo then
         count_bo[k] = nil
       end
@@ -340,7 +771,245 @@ function M.bump(si, position, entity)
         storage.f3d.count_iv = nil
         storage.f3d.count_next = nil
       end
+      if extra_enq_budget then
+        enqueue_subscribed_chunk(si, k, extra_enq_budget)
+      end
     end
+  end
+end
+
+local MAX_BUMP_CHUNKS = 4096
+
+-- Bumps a single chunk's revision without touching `lod_revs` (for `on_chunk_deleted`, where
+-- `lod.lua` already bumps region revisions once per region, and for silent decorative drift).
+function M.bump_chunk_rev(si, cx, cy, force_shared)
+  if not (si and cx and cy) then
+    return
+  end
+  local k = key(cx, cy)
+  local use_shared = shared_revs_on()
+  local mutate_rev = (not use_shared) or should_mutate_shared_rev(force_shared)
+  local dedup_tag = (use_shared and type(force_shared) == "string") and force_shared or nil
+  if mutate_rev and (not dedup_tag or rev_dedup_take(dedup_tag, si, k)) then
+    local t = rev_table(si)
+    local cur = t[k] or 0
+    local fl = surface_rev_floor(si)
+    if fl > cur then
+      cur = fl
+    end
+    t[k] = next_rev(cur)
+    M.counts.revs_bumps = M.counts.revs_bumps + 1
+    note_count("world_revs_bump")
+  end
+  local s = storage.f3d
+  if s and si == s.surface_index then
+    if s.counted then
+      s.counted[k] = nil
+    end
+    if s.sent then
+      s.sent[k] = nil
+    end
+    if s.count_bo then
+      s.count_bo[k] = nil
+    end
+    if not map034() and s.subs and s.subs[k] then
+      s.count_qstreak = nil
+      s.count_iv = nil
+      s.count_next = nil
+    end
+    if s.snap and s.snap.cx == cx and s.snap.cy == cy then
+      s.snap.touched = true
+    end
+  end
+end
+
+-- Invalidates every chunk revision on surface `si` (`on_surface_cleared`, `on_surface_deleted`,
+-- `on_surface_imported`): raises a per-surface floor above every prior revision (including 0) and
+-- drops stale per-chunk entries for `si`.
+function M.invalidate_surface_revs(si, s_override)
+  if not (si and storage) then
+    return
+  end
+  local st = s_override or storage.f3d
+  local use_shared = shared_revs_on()
+  if (not use_shared) or should_mutate_shared_rev(false, st) then
+    local revs_root, floor_root
+    if use_shared then
+      storage.f3d_revs = storage.f3d_revs or {}
+      storage.f3d_revs_floor = storage.f3d_revs_floor or {}
+      revs_root = storage.f3d_revs
+      floor_root = storage.f3d_revs_floor
+    else
+      if not st then
+        return
+      end
+      st.revs = st.revs or {}
+      st.revs_floor = st.revs_floor or {}
+      revs_root = st.revs
+      floor_root = st.revs_floor
+    end
+    local max_r = floor_root[si] or 0
+    local old_t = revs_root[si]
+    if type(old_t) == "table" then
+      for _, v in pairs(old_t) do
+        if type(v) == "number" and v > max_r then
+          max_r = v
+        end
+      end
+    end
+    floor_root[si] = next_rev(max_r)
+    revs_root[si] = nil
+    if use_shared and storage.f3d_dec_sig then
+      storage.f3d_dec_sig[si] = nil
+    elseif not use_shared and st and st.dec_sig then
+      st.dec_sig[si] = nil
+    end
+    M.counts.revs_bumps = M.counts.revs_bumps + 1
+    note_count("world_revs_bump")
+  end
+  if st and st.surface_index == si then
+    if st.counted then
+      st.counted = {}
+    end
+    if st.sent then
+      st.sent = {}
+    end
+    st.count_bo, st.count_qstreak, st.count_iv, st.count_next = nil, nil, nil, nil
+    if st.snap then
+      st.snap.touched = true
+    end
+  end
+end
+
+local function bump_chunk_list(si, chunks)
+  local o34 = map034()
+  local mutate_rev = (not shared_revs_on()) or should_mutate_shared_rev(false)
+  local t = mutate_rev and rev_table(si) or nil
+  local fl = t and surface_rev_floor(si) or 0
+  local rt = lod_rev_table(si)
+  local seen_regions = {}
+  local s = storage.f3d
+  local on_surf = s ~= nil and si == s.surface_index
+  local counted = on_surf and s.counted or nil
+  local sent = on_surf and s.sent or nil
+  local count_bo = on_surf and s.count_bo or nil
+  local subs = on_surf and s.subs or nil
+  local snap = on_surf and s.snap or nil
+  local extra_enq_budget = perf.on("rev_extra_events") and get_extra_enq_budget() or nil
+  for i = 1, #chunks do
+    local cx, cy = chunks[i][1], chunks[i][2]
+    local k = key(cx, cy)
+    if t then
+      local cur = t[k] or 0
+      if fl > cur then
+        cur = fl
+      end
+      t[k] = next_rev(cur)
+      M.counts.revs_bumps = M.counts.revs_bumps + 1
+      note_count("world_revs_bump")
+    end
+    local rk = key(math.floor(cx / M.REGION), math.floor(cy / M.REGION))
+    if not seen_regions[rk] then
+      seen_regions[rk] = true
+      rt[rk] = next_rev(rt[rk])
+      M.counts.lod_bumps = M.counts.lod_bumps + 1
+      note_count("world_lod_bump")
+    end
+    if counted then
+      counted[k] = nil
+    end
+    if sent then
+      sent[k] = nil
+    end
+    if count_bo then
+      count_bo[k] = nil
+    end
+    if not o34 and subs and subs[k] then
+      s.count_qstreak = nil
+      s.count_iv = nil
+      s.count_next = nil
+    end
+    if snap and snap.cx == cx and snap.cy == cy then
+      snap.touched = true
+    end
+    if extra_enq_budget then
+      enqueue_subscribed_chunk(si, k, extra_enq_budget)
+    end
+  end
+end
+
+-- Bumps every chunk overlapping `area` (BoundingBox) plus a 2-tile neighbor margin (`on_area_cloned`).
+function M.bump_area(si, area)
+  if not (si and type(area) == "table") then
+    return
+  end
+  local lt = area.left_top or area[1]
+  local rb = area.right_bottom or area[2]
+  local x1 = tonumber(lt and (lt.x or lt[1]))
+  local y1 = tonumber(lt and (lt.y or lt[2]))
+  local x2 = tonumber(rb and (rb.x or rb[1]))
+  local y2 = tonumber(rb and (rb.y or rb[2]))
+  if not (x1 and y1 and x2 and y2) then
+    return
+  end
+  if x1 > x2 then x1, x2 = x2, x1 end
+  if y1 > y2 then y1, y2 = y2, y1 end
+  local cx1 = math.floor((x1 - 2) / CHUNK)
+  local cy1 = math.floor((y1 - 2) / CHUNK)
+  local cx2 = math.floor((x2 + 2) / CHUNK)
+  local cy2 = math.floor((y2 + 2) / CHUNK)
+  if (cx2 - cx1 + 1) * (cy2 - cy1 + 1) > MAX_BUMP_CHUNKS then
+    M.invalidate_surface_revs(si)
+    return
+  end
+  local chunks = {}
+  for cy = cy1, cy2 do
+    for cx = cx1, cx2 do
+      chunks[#chunks + 1] = { cx, cy }
+    end
+  end
+  bump_chunk_list(si, chunks)
+end
+
+-- Bumps every unique chunk touched by `on_brush_cloned` destination tiles plus a 2-tile margin.
+function M.bump_brush(si, source_positions, source_offset, destination_offset)
+  if not (si and type(source_positions) == "table") then
+    return
+  end
+  local sx = type(source_offset) == "table" and tonumber(source_offset.x or source_offset[1]) or 0
+  local sy = type(source_offset) == "table" and tonumber(source_offset.y or source_offset[2]) or 0
+  local dx = type(destination_offset) == "table" and tonumber(destination_offset.x or destination_offset[1]) or 0
+  local dy = type(destination_offset) == "table" and tonumber(destination_offset.y or destination_offset[2]) or 0
+  local ox, oy = dx - sx, dy - sy
+  local seen, chunks = {}, {}
+  for _, p in pairs(source_positions) do
+    if type(p) == "table" then
+      local px = tonumber(p.x or p[1])
+      local py = tonumber(p.y or p[2])
+      if px and py then
+        local tx, ty = px + ox, py + oy
+        local cx1 = math.floor((tx - 2) / CHUNK)
+        local cx2 = math.floor((tx + 2) / CHUNK)
+        local cy1 = math.floor((ty - 2) / CHUNK)
+        local cy2 = math.floor((ty + 2) / CHUNK)
+        for cy = cy1, cy2 do
+          for cx = cx1, cx2 do
+            local k = key(cx, cy)
+            if not seen[k] then
+              seen[k] = true
+              chunks[#chunks + 1] = { cx, cy }
+              if #chunks > MAX_BUMP_CHUNKS then
+                M.invalidate_surface_revs(si)
+                return
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if #chunks > 0 then
+    bump_chunk_list(si, chunks)
   end
 end
 
@@ -349,13 +1018,60 @@ function M.is_subscribed(surface, position)
   if not s.client or surface.index ~= s.surface_index then
     return false
   end
-  return s.subs[key(math.floor(position.x / CHUNK), math.floor(position.y / CHUNK))] ~= nil
+  local cx, cy = math.floor(position.x / CHUNK), math.floor(position.y / CHUNK)
+  local k = key(cx, cy)
+  -- (One waiting to be explored, s.unc, comes whole then, with all that happened in it.)
+  return s.subs[k] ~= nil and not (s.unc and s.unc[k]) and not teams.unknown(surface, cx, cy)
+end
+
+-- What the client isn't told of other teams (map_teams.lua). s.tv: the subscribed chunks whose copy at the client
+-- lacks something out of sight ("cx,cy" -> true): sent again once they are in sight (teams_step).
+function M.withhold(surface, position)
+  if M.is_subscribed(surface, position) then
+    local s = storage.f3d
+    s.tv = s.tv or {}
+    s.tv[key(math.floor(position.x / CHUNK), math.floor(position.y / CHUNK))] = true
+  end
+end
+
+-- Something about a chunk changed that no event told of and only its records show (tree_watch.lua): its count alone goes
+-- up, not its region's. Returns it.
+function M.bump_chunk(si, k)
+  local t = rev_table(si)
+  t[k] = next_rev(math.max(t[k] or 0, surface_rev_floor(si))) -- (below the floor M.rev would not move)
+  return t[k]
+end
+
+-- Whether the client must not hear of this (valid) entity, or of its having stood at `at` on `surface`.
+function M.hidden(entity, surface, at)
+  if at then
+    if not (teams.other(entity) and teams.dark(surface, at)) then
+      return false
+    end
+  elseif not teams.hides(entity) then
+    return false
+  end
+  surface, at = surface or entity.surface, at or entity.position
+  if teams.dark(surface, at) then
+    M.withhold(surface, at)
+  end
+  return true
+end
+
+-- Whether a place is out of sight, for what is nobody's but would tell of another team there (remnants).
+function M.dark(surface, position)
+  if not teams.dark(surface, position) then
+    return false
+  end
+  M.withhold(surface, position)
+  return true
 end
 
 local concat = table.concat
 M.wire_signature = world_chunk.wire_signature
 M.record = world_chunk.record
 M.record_text = world_chunk.record_text
+teams.init({ shape = world_chunk.shape, remembered = M.region_remembered })
 
 -- A chunk's place in the client's order, nearest the character first. A list subscription (`c`)
 -- gives each chunk its place in `s.rank`; a square one (`w`) orders by squared distance from its
@@ -520,7 +1236,7 @@ end
 -- first, and the ground under the character came last.
 -- (While a requeue job runs, s.rq: a chunk queued meanwhile goes into its buckets too, or, once they are
 -- being read out, into the new queue by its rank if its bucket was read out already.)
-local function enqueue(k)
+enqueue = function(k)
   local s = storage.f3d
   if s.queued[k] then
     return
@@ -583,7 +1299,15 @@ local function take_have(s, have)
           and tonumber(h[5]) and n < MAX_SUBSCRIPTIONS then
         local k = key(M.chunk_in(h[2]), M.chunk_in(h[3]))
         if s.queued[k] then
-          s.have[k] = { si = math.floor(tonumber(h[1])), rv = math.floor(tonumber(h[4])), n = math.floor(tonumber(h[5])) }
+          local h_si = math.floor(tonumber(h[1]))
+          local entry = { si = h_si, rv = math.floor(tonumber(h[4])), n = math.floor(tonumber(h[5])) }
+          if perf.on("rev_extra_events") and s.client and s.client.dc then
+            local dsig = get_dec_sig(h_si, k)
+            if dsig then
+              entry.dn, entry.dh = dsig.dn, dsig.dh
+            end
+          end
+          s.have[k] = entry
         end
         n = n + 1
       end
@@ -603,13 +1327,17 @@ local KEPT_PER_TICK = 16  -- counted a tick at most
 -- A chunk the client no longer wants.
 local function drop_sub(s, k)
   local c = s.subs[k]
-  if c and s.client and s.client.lv and not s.queued[k] and not (s.snap and s.snap.k == k) then
+  local sent = s.sent and s.sent[k]
+  if c and s.client and s.client.lv and not s.queued[k] and not (s.snap and s.snap.k == k)
+      and not (s.tv and s.tv[k]) and not (s.unc and s.unc[k])
+      and sent and sent.si == s.surface_index then
     -- Sent and not to be sent again: the client's copy is as the bridge last told it.
     s.kept = s.kept or {}
     if qlen(s.kept) < MAX_KEPT then
-      s.kept[#s.kept + 1] = { k, c[1], c[2], s.surface_index, M.rev(s.surface_index, k) }
+      s.kept[#s.kept + 1] = { k, c[1], c[2], s.surface_index, M.rev(s.surface_index, k), s.hull and s.hull[k] }
     end
   end
+  tree_looks.dropping(s, k)
   s.subs[k] = nil
   -- The client forgets a chunk's far belt lanes with it (belt_items.lua): sent again if it comes back.
   if s.far then
@@ -640,6 +1368,13 @@ local function drop_sub(s, k)
       s.far.cur = nil
     end
   end
+  if s.looks then
+    s.looks[k] = nil
+  end
+  remains.dropping(s, k)
+  if s.gone then
+    s.gone[k] = nil
+  end
   if s.have then
     s.have[k] = nil
   end
@@ -649,8 +1384,17 @@ local function drop_sub(s, k)
   if s.sent then
     s.sent[k] = nil
   end
+  if s.hull then
+    s.hull[k] = nil
+  end
   if s.count_bo then
     s.count_bo[k] = nil
+  end
+  if s.tv then
+    s.tv[k] = nil
+  end
+  if s.unc then
+    s.unc[k] = nil
   end
 end
 
@@ -1170,11 +1914,15 @@ end
 function M.resend(list)
   local s = storage.f3d
   local n = 0
+  -- The client lists the chunks it knows it lacks something of; a lost `crp` it knows nothing of. So every chunk's remains
+  -- are told again: the listed ones' now, the others' at their turn in the slow look (or as they come back).
+  remains.unsure()
   for _, c in pairs(list) do
     local cx, cy = type(c) == "table" and M.chunk_in(c[1]), type(c) == "table" and M.chunk_in(c[2])
     if cx and cy and n < MAX_SUBSCRIPTIONS then
       local k = key(cx, cy)
       if s.subs[k] then
+        remains.lost(k)
         enqueue(k)
       end
       n = n + 1
@@ -1182,10 +1930,25 @@ function M.resend(list)
   end
 end
 
+-- A chunk the client has is sent again whole (blasts.lua, once what changed it is over).
+function M.resend_chunk(surface, cx, cy)
+  local s = storage.f3d
+  if not s.client or surface.index ~= s.surface_index then
+    return
+  end
+  local k = key(cx, cy)
+  if s.subs[k] then
+    enqueue(k)
+  end
+end
+
 -- Every subscribed chunk queued again, in order: put in and ordered once (enqueue's sorted insert
 -- of each was quadratic, 0.1 s for a 101x101 square).
 function M.resend_all()
   local s = storage.f3d
+  for k in pairs(s.crp or {}) do
+    remains.lost(k)
+  end
   s.rq = nil
   s.queue, s.queued = {}, {}
   local in_order = not s.sub_o and s.order
@@ -1215,10 +1978,14 @@ function M.clear()
   local s = storage.f3d
   s.subs, s.queue, s.queued, s.dec_dirty, s.rank, s.have = {}, {}, {}, {}, {}, {}
   s.order, s.counted, s.sent = {}, {}, {}
+  s.hull, s.hull_at = nil, nil
   s.sub_o, s.sub_r, s.sub_rows, s.sub_n, s.sub_f = nil, nil, nil, nil, nil
   s.refresh_cursor, s.snap, s.count_cursor, s.kept, s.rq = nil, nil, nil, nil, nil
   s.count_bo, s.count_iv, s.count_next, s.count_qstreak = nil, nil, nil, nil
+  s.tv, s.tv_at, s.unc, s.unc_at = nil, nil, nil, nil
   s.dec_held, s.dec_sent, s.dec_queue, s.dec_queued, s.dec_next_tick = nil, nil, nil, nil, nil
+  s.looks, s.look_far, s.look_near, s.look_turn, s.gone = nil, nil, nil, nil, nil
+  remains.forget(s)
   alt_mode.contents_forget() -- the chests' Alt-mode icons are sent again with the new world
 end
 
@@ -1243,6 +2010,34 @@ local function read_tiles(surface, x0, y0)
   rle[#rle + 1] = last
   rle[#rle + 1] = count
   return rle
+end
+
+-- One number for a chunk's tiles as read_tiles has them, and one for its decoratives, to tell later whether a script
+-- changed them unseen (look_unseen). s.looks[k] = {t, d}: the client's.
+local function tiles_sum(rle)
+  local h = 7
+  for i = 1, #rle do
+    h = (h * 31 + rle[i]) % 2147483647
+  end
+  return h
+end
+
+local function decoratives_sum(flat, n)
+  local h = 7
+  for i = 1, n do
+    h = (h * 31 + flat[i]) % 2147483647
+  end
+  return h
+end
+
+local function note_look(s, k, field, sum)
+  s.looks = s.looks or {}
+  local l = s.looks[k]
+  if not l then
+    l = {}
+    s.looks[k] = l
+  end
+  l[field] = sum
 end
 
 -- The chunk's decoratives for a client that asked for them (`dc` in its hello), always sent (an
@@ -1275,9 +2070,27 @@ local function dec_near(s, cx, cy)
   return dx * dx + dy * dy <= reach * reach
 end
 
+-- The chunk's decoratives as `dec` has them: [id, x, y, amount, ...] and how many numbers.
+local function read_decoratives(surface, x0, y0)
+  local ok, found = pcall(surface.find_decoratives_filtered, { area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } } })
+  local flat, m = {}, 0
+  for _, d in pairs(ok and found or {}) do
+    local id = registry.decorative_id(d.decorative.name)
+    local lx, ly = d.position.x - x0, d.position.y - y0
+    if id > 0 and lx >= 0 and lx < CHUNK and ly >= 0 and ly < CHUNK then
+      flat[m + 1], flat[m + 2], flat[m + 3], flat[m + 4] = id, lx, ly, d.amount
+      m = m + 4
+      if m >= MAX_DECORATIVES * 4 then
+        break
+      end
+    end
+  end
+  return flat, m, found, ok
+end
+
 local function send_decoratives(surface, cx, cy)
   local s = storage.f3d
-  if not (s.client and s.client.dc) then
+  if not (s.client and s.client.dc) or teams.unknown(surface, cx, cy) then
     return
   end
   local k = key(cx, cy)
@@ -1297,18 +2110,20 @@ local function send_decoratives(surface, cx, cy)
     s.dec_sent[k] = true
   end
   local x0, y0 = cx * CHUNK, cy * CHUNK
-  local ok, found = pcall(surface.find_decoratives_filtered, { area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } } })
-  local flat, m = {}, 0
-  for _, d in pairs(ok and found or {}) do
-    local id = registry.decorative_id(d.decorative.name)
-    local lx, ly = d.position.x - x0, d.position.y - y0
-    if id > 0 and lx >= 0 and lx < CHUNK and ly >= 0 and ly < CHUNK then
-      flat[m + 1], flat[m + 2], flat[m + 3], flat[m + 4] = id, lx, ly, d.amount
-      m = m + 4
-      if m >= MAX_DECORATIVES * 4 then
-        break
-      end
+  local flat, m, found, ok = read_decoratives(surface, x0, y0)
+  if perf.on("rev_extra_events") and ok and type(found) == "table" then
+    local dn, dh = compute_dec_sig(found, x0, y0)
+    local si = surface.index
+    local prev = get_dec_sig(si, k)
+    local cur_rv = M.rev(si, k)
+    if prev and prev.rv == cur_rv and (prev.dn ~= dn or prev.dh ~= dh) then
+      M.bump_chunk_rev(si, cx, cy, "dec_send")
+      cur_rv = M.rev(si, k)
     end
+    set_dec_sig(si, k, dn, dh, cur_rv)
+  end
+  if perf.on("blast_ground") then
+    note_look(s, k, "d", decoratives_sum(flat, m))
   end
   local per = DECORATIVES_PER_MESSAGE * 4
   local parts = math.max(1, math.ceil(m / per))
@@ -1511,6 +2326,32 @@ local RECORD_PRICE = 2
 local TILES_PRICE = 100
 local DECORATIVE_PRICE = 100
 
+-- A platform loses foundation without any event: a tile an asteroid broke, and every tile that was only joined to
+-- the hub through it. So the empty tiles of a platform's chunks are counted too (/f3d-perf plat_damage). s.hull:
+-- "cx,cy" -> how many the client's copy of the chunk has.
+local EMPTY_TILE = "empty-space"
+local EMPTY_UNIT = 4096 -- what one of them adds to the chunk's `n`: more than the entities in any chunk
+
+local function empty_tiles(surface, x0, y0)
+  if not (surface.platform and perf.on("plat_damage") and prototypes.tile[EMPTY_TILE]) then
+    return nil
+  end
+  budget.spend(1, "chunks")
+  return surface.count_tiles_filtered({ area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, name = EMPTY_TILE })
+end
+
+-- The `n` of a chunk with `count` entities and `empty` empty tiles (nil off a platform).
+local function chunk_n(count, empty)
+  return count + EMPTY_UNIT * (empty or 0)
+end
+
+local function set_hull(s, k, empty)
+  if empty or s.hull then
+    s.hull = s.hull or {}
+    s.hull[k] = empty
+  end
+end
+
 local function strips_for(count)
   local per = budget.slice(50)
   local strips = 1
@@ -1537,7 +2378,7 @@ end
 -- as chunk_text writes them). Made whole before any is sent; throws when string.pack refuses a number.
 local function snapshot_frames(job, parts, per)
   local records = job.records
-  local out = { string.pack("<i4i4I4I4I4I4", job.cx, job.cy, parts, job.si, job.rev, job.count) }
+  local out = { string.pack("<i4i4I4I4I4I4", job.cx, job.cy, parts, job.si, job.rev, job.n) }
   transport.pack_block(out, job.tiles)
   local frames = { concat(out) }
   local head = string.pack("<i4i4", job.cx, job.cy)
@@ -1595,7 +2436,7 @@ local function send_snapshot(job)
     -- (chunk_text: the tiles and records are text already, made in the job's slices.)
     local at = ',"cx":' .. job.cx .. ',"cy":' .. job.cy
     transport.send_reliable_text("chunk", at .. ',"tiles":[' .. job.tiles .. '],"parts":' .. parts .. ',"rs":' .. job.si
-      .. ',"rv":' .. job.rev .. ',"n":' .. job.count, ckey)
+      .. (job.quiet and "" or ',"rv":' .. job.rev .. ',"n":' .. job.n), ckey)
     for part = 1, parts do
       transport.send_reliable_text("ents", at .. ',"part":' .. part .. ',"parts":' .. parts .. ',"e":['
         .. concat(records, ",", (part - 1) * ENTITIES_PER_MESSAGE + 1, math.min(part * ENTITIES_PER_MESSAGE, #records)) .. "]", ckey)
@@ -1603,7 +2444,7 @@ local function send_snapshot(job)
     return
   end
   transport.send_reliable({ t = "chunk", cx = job.cx, cy = job.cy, tiles = job.tiles, parts = parts,
-    rs = job.si, rv = job.rev, n = job.count }, ckey)
+    rs = job.si, rv = not job.quiet and job.rev or nil, n = not job.quiet and job.n or nil }, ckey)
   for part = 1, parts do
     local slice = {}
     for i = (part - 1) * ENTITIES_PER_MESSAGE + 1, math.min(part * ENTITIES_PER_MESSAGE, #records) do
@@ -1619,20 +2460,164 @@ local function counted(s)
   return s.counted
 end
 
+-- Whether a chunk's snapshot leaves an entity out (map_teams.lua): another team's ghost, and in a chunk out of sight
+-- all that is another team's, and remnants, which would tell of a building destroyed there.
+local function left_out(job, e)
+  local t, out = e.type, nil
+  if t == "corpse" then
+    out = job.team == DARK
+  elseif t == corpses.TYPE then
+    out = job.team == DARK and corpses.of_other(e)
+  else
+    out = teams.other(e) and (job.team == DARK or t == "entity-ghost" or t == "tile-ghost")
+  end
+  job.held = job.held or (out and job.team == DARK) or nil
+  return out
+end
+
+-- Other teams' buildings in a chunk out of sight, as the force last saw them: records without a unit number.
+local function add_remembered(surface, job)
+  local entry = teams.memory(surface, job.cx, job.cy)
+  if not entry then
+    return
+  end
+  local records, text = job.records, job.text and not job.bin
+  teams.each(entry, job.cx, job.cy, function(name, _, x, y, direction, shape)
+    if math.floor(x / CHUNK) == job.cx and math.floor(y / CHUNK) == job.cy then
+      local rec = { 0, registry.entity_id(name), M.fixed(x), M.fixed(y), direction, shape }
+      records[#records + 1] = text and M.record_text(rec) or rec
+    end
+  end)
+  job.held = true
+end
+
+-- The tiles at whole positions as they are now, as `tiles`: flat [x, y, tile id, ...], split so a big landfill job doesn't
+-- make one huge packet, and a list to a chunk: sent with its chunk named, it waits for a snapshot of that chunk still in the
+-- outbox, which holds the tiles as they were.
+local function tell_tiles(surface, positions)
+  local lists, order = {}, {}
+  for _, p in ipairs(positions) do
+    local tile = surface.get_tile(p.x, p.y)
+    if tile.valid then
+      local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+      local k = key(cx, cy)
+      local at = lists[k]
+      if not at or #at.l >= 1500 then
+        at = { cx = cx, cy = cy, l = {} }
+        lists[k] = at
+        order[#order + 1] = at
+      end
+      local list = at.l
+      local n = #list
+      list[n + 1], list[n + 2], list[n + 3] = p.x, p.y, registry.tile_id(tile.name)
+    end
+  end
+  for _, at in ipairs(order) do
+    transport.send_reliable_priority({ t = "tiles", l = at.l }, at.cx, at.cy)
+  end
+end
+
+-- A chunk with nothing to show yet: not generated, or not explored.
+local function send_none(job)
+  local cx, cy = job.cx, job.cy
+  if job.text then
+    transport.send_reliable_text("chunk", ',"cx":' .. cx .. ',"cy":' .. cy .. ',"none":true', cx .. "," .. cy)
+  else
+    transport.send_reliable({ t = "chunk", cx = cx, cy = cy, none = true }, cx .. "," .. cy)
+  end
+end
+
+-- Has a chunk generated: on a platform one beside its foundation or near a character (further out is only empty space).
+local function ask_ground(surface, cx, cy)
+  local wanted = not (perf.on("chart_gate") and surface.platform) or teams.stands_by(surface.index, cx, cy)
+  for y = cy - 1, wanted and cy - 2 or cy + 1 do
+    for x = cx - 1, cx + 1 do
+      wanted = wanted or surface.is_chunk_generated({ x, y }) and surface.count_tiles_filtered({
+        area = { { x * CHUNK, y * CHUNK }, { (x + 1) * CHUNK, (y + 1) * CHUNK } }, name = EMPTY_TILE }) < CHUNK * CHUNK
+    end
+  end
+  if wanted then
+    surface.request_to_generate_chunks({ cx * CHUNK + 16, cy * CHUNK + 16 }, 0)
+  end
+end
+
+-- Foundation was laid (or lost) on a platform: the chunks asked for beside it that aren't there yet.
+local function ground_beside(surface, positions)
+  local s, seen = storage.f3d, {}
+  for _, p in pairs(positions) do
+    local cx, cy = math.floor(p.x / CHUNK), math.floor(p.y / CHUNK)
+    if not seen[key(cx, cy)] then
+      seen[key(cx, cy)] = true
+      for y = cy - 1, cy + 1 do
+        for x = cx - 1, cx + 1 do
+          if s.subs[key(x, y)] and not surface.is_chunk_generated({ x, y }) then
+            ask_ground(surface, x, y)
+          end
+        end
+      end
+    end
+  end
+end
+
+-- Called with the key of a chunk that is explored, whether the client has it or not, each time that is looked at.
+M.ground_listeners = {}
+
+local function ground_seen(k)
+  for _, f in ipairs(M.ground_listeners) do
+    f(k)
+  end
+end
+
+-- A chunk that waited in s.unc is explored now.
+local function learnt(s, k)
+  s.unc[k] = nil
+  s.planets_empty, s.gi_dirty = nil, true -- (planets.lua, ground_items.lua: looked at again with it)
+  s.ground_new = game.tick
+  for _, f in ipairs(M.sight_listeners) do
+    f(k, true)
+  end
+end
+
 -- One slice of the job in s.snap; clears it when the chunk is sent.
 local function snapshot_step(surface, s)
   local job = s.snap
   local cx, cy = job.cx, job.cy
   local x0, y0 = cx * CHUNK, cy * CHUNK
+  local team = teams.on() and (teams.sees(surface, cx, cy) and SEEN or DARK) or nil
+  if job.step >= 0 and team ~= job.team then
+    job.step = -1 -- it came into sight or went out of it part way: read again
+  end
   if job.step < 0 then
     local ckey = cx .. "," .. cy
-    if not surface.is_chunk_generated({ cx, cy }) then
-      if job.text then
-        transport.send_reliable_text("chunk", ',"cx":' .. cx .. ',"cy":' .. cy .. ',"none":true', ckey)
-      else
-        transport.send_reliable({ t = "chunk", cx = cx, cy = cy, none = true }, ckey)
+    if teams.unknown(surface, cx, cy) then
+      -- (Sent once it is explored: ground_known.)
+      send_none(job)
+      s.unc = s.unc or {}
+      s.unc[job.k] = true
+      for _, of in ipairs({ "have", "sent", "tv", "counted", "hull" }) do
+        if s[of] then
+          s[of][job.k] = nil
+        end
       end
-      surface.request_to_generate_chunks({ cx * CHUNK + 16, cy * CHUNK + 16 }, 0)
+      s.snap = nil
+      return
+    end
+    if s.unc and s.unc[job.k] then
+      learnt(s, job.k)
+    end
+    ground_seen(job.k)
+    if not surface.is_chunk_generated({ cx, cy }) then
+      send_none(job)
+      local was = s.sent and s.sent[job.k]
+      if was and was.si == surface.index then
+        -- (The client had it, so it was deleted, and the refresh came by before the slow look did.)
+        s.sent[job.k] = nil
+        s.gone = s.gone or {}
+        s.gone[job.k] = true
+      end
+      if not (s.gone and s.gone[job.k]) then
+        ask_ground(surface, cx, cy)
+      end
       s.snap = nil
       return
     end
@@ -1640,36 +2625,81 @@ local function snapshot_step(surface, s)
       area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
     })
     note_count("world_snap_count")
+    teams.saw(surface, cx, cy)
+    -- (Before the tiles are read: one lost in between makes the count differ, and the chunk is sent again.)
+    job.empty = empty_tiles(surface, x0, y0)
+    job.n = chunk_n(job.count, job.empty)
     job.si = surface.index
     job.rev = M.rev(surface.index, job.k)
+    job.team, job.held, job.quiet = team, nil, nil
+    if team then
+      -- (map_teams.lua) The counts tell of every change in the chunk: none where some are not the client's to know.
+      teams.chunk(surface, cx, cy)
+      job.quiet = team == DARK or teams.ghosts(surface, cx, cy) or nil
+      job.bin = not job.quiet and job.bin or nil
+    end
+    if team ~= DARK and s.tv then
+      s.tv[job.k] = nil
+    end
     -- The client still has this chunk as it is now: nothing to read or send.
     local h = s.have and s.have[job.k]
     if h then
       s.have[job.k] = nil
-      if h.si == job.si and h.rv == job.rev and h.n == job.count then
-        counted(s)[job.k] = job.count
-        s.sent = s.sent or {}
-        s.sent[job.k] = { si = job.si, rv = job.rev, n = job.count }
-        if job.text then
-          transport.send_reliable_text("chunk", ',"cx":' .. cx .. ',"cy":' .. cy .. ',"rs":' .. job.si .. ',"same":' .. job.rev, ckey)
-        else
-          transport.send_reliable({ t = "chunk", cx = cx, cy = cy, rs = job.si, same = job.rev }, ckey)
+      if not job.quiet and h.si == job.si and h.rv == job.rev and h.n == job.n then
+        local dec_same = true
+        if perf.on("rev_extra_events") and s.client and s.client.dc and h.dn ~= nil then
+          local ok_d, found_d = pcall(surface.find_decoratives_filtered,
+            { area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } } })
+          if ok_d and type(found_d) == "table" then
+            budget.spend(math.max(1, math.ceil(#found_d / 32)), "chunks")
+            local dn, dh = compute_dec_sig(found_d, x0, y0)
+            if dn ~= h.dn or dh ~= h.dh then
+              dec_same = false
+              local was_touched = job.touched
+              M.bump_chunk_rev(job.si, cx, cy, "dec_drift")
+              job.touched = was_touched
+              job.rev = M.rev(job.si, job.k)
+            end
+          end
         end
-        -- (dec_distance: the client's copy may have been made while the chunk was too far for its decoratives.)
-        if s.client and s.client.dd and s.client.dc and not (s.dec_sent and s.dec_sent[job.k]) then
-          queue_decoratives(s, job.k, cx, cy)
+        if dec_same then
+          counted(s)[job.k] = job.count
+          set_hull(s, job.k, job.empty)
+          s.sent = s.sent or {}
+          s.sent[job.k] = { si = job.si, rv = job.rev, n = job.n }
+          if job.text then
+            transport.send_reliable_text("chunk", ',"cx":' .. cx .. ',"cy":' .. cy .. ',"rs":' .. job.si .. ',"same":' .. job.rev, ckey)
+          else
+            transport.send_reliable({ t = "chunk", cx = cx, cy = cy, rs = job.si, same = job.rev }, ckey)
+          end
+          -- (dec_distance: the client's copy may have been made while the chunk was too far for its decoratives.)
+          if s.client and s.client.dd and s.client.dc and not (s.dec_sent and s.dec_sent[job.k]) then
+            queue_decoratives(s, job.k, cx, cy)
+          end
+          remains.ask(job.k)
+          tree_looks.ask(s, job.k)
+          s.snap = nil
+          return
         end
-        s.snap = nil
-        return
       end
     end
     job.strips = strips_for(job.count)
-    job.records = {}
+    job.records, job.trees = {}, nil
     job.step = 0
     return
   end
   if job.step == 0 then
+    if not surface.is_chunk_generated({ cx, cy }) then
+      job.step = -1 -- (deleted since the first slice: reading its tiles would fail)
+      s.gone = s.gone or {}
+      s.gone[job.k] = true
+      return
+    end
     job.tiles = read_tiles(surface, x0, y0)
+    job.late = nil -- (begun again: what changed before is in these)
+    if perf.on("blast_ground") then
+      note_look(s, job.k, "t", tiles_sum(job.tiles))
+    end
     if job.text and not job.bin then
       job.tiles = concat(job.tiles, ",")
     end
@@ -1695,40 +2725,60 @@ local function snapshot_step(surface, s)
     end
     -- An entity overlapping several chunks (or strips) belongs to the one containing its centre.
     local records, text = job.records, job.text and not job.bin
+    local unseen = nests.near(job.si, cx, cy) -- (nests.lua: sent like something just built once the force sees them)
     for _, e in pairs(found) do
       local p = e.position
-      if p.x >= x0 and p.x < x0 + CHUNK and p.y >= ya and p.y < yb then
-        if text then
-          records[#records + 1] = M.record_text(M.record(e))
-        else
-          records[#records + 1] = M.record(e)
-        end
+      if p.x >= x0 and p.x < x0 + CHUNK and p.y >= ya and p.y < yb and not (team and left_out(job, e))
+          and not (unseen and unseen[e.unit_number]) then
+        local rec = M.record(e)
+        tree_looks.note(job, rec)
+        records[#records + 1] = text and M.record_text(rec) or rec
       end
     end
     job.step = job.step + 1
     return
   end
   s.snap = nil
+  if team == DARK then
+    add_remembered(surface, job)
+    if job.held then
+      s.tv = s.tv or {}
+      s.tv[job.k] = true
+    end
+  end
+  tree_looks.sending(s, job, M.rev, M.bump_chunk)
   send_snapshot(job)
+  if job.late then
+    -- (Row by row, the same on every peer; each once, as it is now.)
+    local late = {}
+    for i = 0, CHUNK * CHUNK - 1 do
+      if job.late[i] then
+        late[#late + 1] = { x = x0 + i % CHUNK, y = y0 + math.floor(i / CHUNK) }
+      end
+    end
+    tell_tiles(surface, late)
+  end
   counted(s)[job.k] = not job.touched and job.count or nil
+  set_hull(s, job.k, job.empty)
   s.sent = s.sent or {}
-  s.sent[job.k] = not job.touched and { si = job.si, rv = job.rev, n = job.count } or nil
+  s.sent[job.k] = not (job.touched or job.quiet) and { si = job.si, rv = job.rev, n = job.n } or nil
   queue_decoratives(s, job.k, cx, cy)
+  remains.ask(job.k)
   if job.touched then
     enqueue(job.k)
   end
 end
 
 -- Something was built, mined or changed at the entity: if its chunk is being read, it is read again.
-function M.touched(entity)
+function M.touched(entity, force_shared, unsynced)
   if entity and entity.valid then
-    M.bump(entity.surface.index, entity.position, entity)
+    M.bump(entity.surface.index, entity.position, entity, nil, force_shared, unsynced)
   end
   local s = storage.f3d
   local job = s and s.snap
   if job and entity and entity.valid and entity.surface.index == s.surface_index then
     local p = entity.position
-    if math.floor(p.x / CHUNK) == job.cx and math.floor(p.y / CHUNK) == job.cy then
+    if math.floor(p.x / CHUNK) == job.cx and math.floor(p.y / CHUNK) == job.cy and not M.hidden(entity) then
       job.touched = true
     end
   end
@@ -1758,6 +2808,36 @@ function M.queue_length()
 end
 budget.register_queue("chunks", M.queue_length)
 
+-- Called for every client with the surface index and a platform's chunk that changed unseen (map.lua and lod.lua keep
+-- pictures of it, and each client may have one half made).
+M.hull_listeners = {}
+
+-- Runs fn(...) for every client; session.lua puts its own in (it requires this module).
+M.everyone = function(fn, ...)
+  fn(...)
+end
+
+-- A chunk changed with no event, found by one client's look. For each client (M.everyone), wherever it looks: its counts
+-- of the chunk and the far view go up, and the chunk goes again to one that has it with another number of entities or
+-- empty tiles (either nil: not counted). Its own look would not find it any more: bump forgets its count.
+local function changed_unseen(surface, k, cx, cy, count, empty)
+  local s = storage.f3d
+  local stale = false
+  if s.client and s.surface_index == surface.index and s.subs[k] then
+    local n, hull = s.counted and s.counted[k], s.hull and s.hull[k]
+    stale = (count and n and n ~= count) or (empty and hull and hull ~= empty)
+  end
+  M.bump(surface.index, { x = cx * CHUNK + 16, y = cy * CHUNK + 16 })
+  if surface.platform then
+    for _, f in ipairs(M.hull_listeners) do
+      f(surface.index, cx, cy)
+    end
+  end
+  if stale and not (s.snap and s.snap.k == k) and teams.sees(surface, cx, cy) then
+    enqueue(k)
+  end
+end
+
 local function next_refresh(surface)
   local s = storage.f3d
   if s.refresh_cursor and not s.subs[s.refresh_cursor] then
@@ -1765,7 +2845,12 @@ local function next_refresh(surface)
   end
   s.refresh_cursor = next(s.subs, s.refresh_cursor) or next(s.subs, nil)
   local k = s.refresh_cursor
-  if not k or s.queued[k] or (s.snap and s.snap.k == k) then
+  if not k or s.queued[k] or (s.snap and s.snap.k == k) or (s.unc and s.unc[k]) then
+    return
+  end
+  -- (A chunk without counts, one out of sight with another team about, has no `sent`: always sent on its turn.)
+  if not teams.sees(surface, s.subs[k][1], s.subs[k][2]) then
+    enqueue(k)
     return
   end
   local sent = s.sent and s.sent[k]
@@ -1777,13 +2862,100 @@ local function next_refresh(surface)
     })
     note_count("world_refresh_count")
     budget.spend(2, "chunks")
-    if count == sent.n then
+    local empty = empty_tiles(surface, x0, y0)
+    if chunk_n(count, empty) == sent.n then
       counted(s)[k] = count
       return
     end
-    M.bump(surface.index, { x = x0 + 16, y = y0 + 16 })
+    M.everyone(changed_unseen, surface, k, c[1], c[2], count, empty)
   end
   enqueue(k)
+end
+
+-- (blast_ground) Tiles, plants and remains changed with no event, count or blast to tell of it (a script's set_tiles or
+-- destroy_decoratives, a corpse whose time was up): between two turns of next_refresh one of the NEAR_LOOKS chunks
+-- nearest the client and one of all have what they hold compared with what the client was sent, tiles and plants on ticks of
+-- their own. A chunk changed since it was sent (its count) is next_refresh's.
+local NEAR_LOOKS = 25
+
+-- What the ground's change means for the far cells of the chunks beside it: { tiles, chunks }, given by lod.lua.
+M.shores = nil
+
+local function look_unseen(surface, s, field, near)
+  local k
+  if near then
+    local n = math.min(#(s.order or {}), NEAR_LOOKS)
+    if n == 0 then
+      return
+    end
+    if field == "t" then
+      s.look_near = (s.look_near or 0) % n + 1
+    end
+    k = s.order[math.min(s.look_near or 1, n)]
+  else
+    if field == "t" then
+      if s.look_far and not s.subs[s.look_far] then
+        s.look_far = nil
+      end
+      s.look_far = next(s.subs, s.look_far) or next(s.subs)
+    end
+    k = s.look_far
+  end
+  local c = k and s.subs[k]
+  if c and field == "d" and not (s.unc and s.unc[k]) then
+    remains.ask(k) -- (whatever the switch: remains go without any event)
+  end
+  if not perf.on("blast_ground") then
+    return
+  end
+  local sent = s.sent and s.sent[k]
+  local looks = s.looks and s.looks[k]
+  if not (c and sent) or s.queued[k] or (s.snap and s.snap.k == k) or sent.si ~= surface.index
+      or M.rev(surface.index, k) ~= sent.rv or not teams.sees(surface, c[1], c[2]) then
+    return
+  end
+  if not surface.is_chunk_generated({ c[1], c[2] }) then
+    -- Deleted since it was sent: its tiles can't be read. The client is told there is none, and it isn't asked for anew
+    -- (s.gone, until Factorio makes it again): a mod that trims its surface would get it back at once.
+    s.gone = s.gone or {}
+    s.gone[k] = true
+    enqueue(k)
+    return
+  end
+  local hull = s.hull and s.hull[k]
+  if near and field == "t" and hull and hull < CHUNK * CHUNK and surface.platform and perf.on("plat_damage") then
+    return -- (a deck: hull_check counts what it lost or got, for a hundredth of the price; one tile for another shows in the
+    -- far round alone)
+  end
+  local price = field == "t" and TILES_PRICE or DECORATIVE_PRICE
+  if not budget.can(price, "looks", 0.5) then
+    return -- (its turn comes round again)
+  end
+  local x0, y0 = c[1] * CHUNK, c[2] * CHUNK
+  if field == "t" then
+    budget.spend(price, "looks")
+    local sum = tiles_sum(read_tiles(surface, x0, y0))
+    if not (looks and looks.t) then
+      note_look(s, k, "t", sum) -- (answered `same`: from here on)
+    elseif looks.t ~= sum then
+      M.bump(surface.index, { x = x0 + 16, y = y0 + 16 }, nil, true, "look_unseen")
+      M.shores.chunks(surface, { { c[1], c[2] } })
+      enqueue(k)
+    end
+    return
+  end
+  if s.client.dc and s.dec_dirty and s.dec_dirty[k] == nil and not (s.dec_queued and s.dec_queued[k])
+      and dec_near(s, c[1], c[2]) then
+    budget.spend(price, "looks")
+    local flat, m = read_decoratives(surface, x0, y0)
+    local sum = decoratives_sum(flat, m)
+    if not (looks and looks.d) then
+      note_look(s, k, "d", sum) -- (answered `same`, as above)
+    elseif sum ~= looks.d then
+      M.bump(surface.index, { x = x0 + 16, y = y0 + 16 }, nil, true, "look_unseen")
+      queue_decoratives(s, k, c[1], c[2])
+    end
+  end
 end
 
 -- Entities made or removed by a script without an event (`destroy()` without raise_destroy,
@@ -1818,8 +2990,11 @@ local function count_check(surface, s)
   s.count_cursor = i
   local k = order[i]
   local c = s.subs[k]
-  if not c or s.queued[k] or (s.snap and s.snap.k == k) then
+  if not c or s.queued[k] or (s.snap and s.snap.k == k) or (s.unc and s.unc[k]) then
     return
+  end
+  if not teams.sees(surface, c[1], c[2]) then
+    return -- (sent again when it comes into sight; a count would tell of another team's changes)
   end
   local bo_on = perf.on("count_backoff")
   local tick = game.tick
@@ -1830,6 +3005,7 @@ local function count_check(surface, s)
     end
   end
   local x0, y0 = c[1] * CHUNK, c[2] * CHUNK
+  local tp = profile.active and profile.accum_start("world.count_check") or nil
   local count = surface.count_entities_filtered({
     area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
   })
@@ -1841,7 +3017,7 @@ local function count_check(surface, s)
   if before == nil then
     seen[k] = count
   elseif before ~= count then
-    M.bump(surface.index, { x = x0 + 16, y = y0 + 16 }) -- the client's kept copy is out of date too
+    M.everyone(changed_unseen, surface, k, c[1], c[2], count) -- the clients' kept copies are out of date too
     enqueue(k)
   elseif bo_on then
     if n <= COUNT_PER_CHUNK_LIMIT then
@@ -1858,6 +3034,42 @@ local function count_check(surface, s)
       s.count_next = tick + wait
     end
   end
+  if tp then
+    profile.accum_stop("world.count_check", tp)
+  end
+end
+
+-- Foundation a platform lost (or got) unseen: one chunk with any foundation each time count_check may run, with no
+-- longer waits on a quiet deck (a hole has to show within seconds, and a platform has few chunks). The chunk is
+-- sent again.
+local HULL_LOOKS = 16 -- chunks looked at to find one
+
+local function hull_check(surface, s)
+  local hull = s.hull
+  if not hull or not surface.platform then
+    return
+  end
+  for _ = 1, HULL_LOOKS do
+    if s.hull_at ~= nil and hull[s.hull_at] == nil then
+      s.hull_at = nil
+    end
+    local k = next(hull, s.hull_at) or next(hull)
+    s.hull_at = k
+    if k == nil then
+      return
+    end
+    local c = s.subs[k]
+    if c and hull[k] < CHUNK * CHUNK and not s.queued[k] and not (s.snap and s.snap.k == k)
+        and teams.sees(surface, c[1], c[2]) then
+      local x0, y0 = c[1] * CHUNK, c[2] * CHUNK
+      local empty = empty_tiles(surface, x0, y0)
+      note_count("world_hull_count")
+      if empty and empty ~= hull[k] then
+        M.everyone(changed_unseen, surface, k, c[1], c[2], nil, empty)
+      end
+      return
+    end
+  end
 end
 
 -- The chunks the client dropped, told as kept (see MAX_KEPT): KEPT_PER_TICK counted a tick, under the
@@ -1867,6 +3079,7 @@ local function kept_step(surface, s)
   if not q or qlen(q) == 0 then
     return
   end
+  local tp = profile.active and profile.accum_start("world.kept_chunks") or nil
   local out = {}
   local seen = counted(s)
   local taken = 0
@@ -1878,7 +3091,8 @@ local function kept_step(surface, s)
     taken = taken + 1
     local k = e[1]
     -- Asked for again meanwhile (its snapshot or `same` tells it), another surface, or changed since.
-    if not s.subs[k] and e[4] == surface.index and M.rev(surface.index, k) == e[5] then
+    if not s.subs[k] and e[4] == surface.index and M.rev(surface.index, k) == e[5]
+        and teams.sees(surface, e[2], e[3]) then
       local x0, y0 = e[2] * CHUNK, e[3] * CHUNK
       local n = surface.count_entities_filtered({
         area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } }, type = registry.excluded_types(), invert = true,
@@ -1887,21 +3101,207 @@ local function kept_step(surface, s)
       budget.spend(2, "chunks")
       -- Counted since its last event, and not as many now: something changed unseen, not told.
       local before = seen[k]
-      if before == nil or before == n then
-        out[#out + 1] = e[2]
-        out[#out + 1] = e[3]
-        out[#out + 1] = e[5]
-        out[#out + 1] = n
+      local empty = empty_tiles(surface, x0, y0)
+      if (before == nil or before == n) and empty == e[6] then
+        local dec_ok = true
+        if perf.on("rev_extra_events") and s.client and s.client.dc then
+          local dsig = get_dec_sig(surface.index, k)
+          if dsig ~= nil then
+            local ok_d, found_d = pcall(surface.find_decoratives_filtered,
+              { area = { { x0, y0 }, { x0 + CHUNK, y0 + CHUNK } } })
+            if ok_d and type(found_d) == "table" then
+              budget.spend(math.max(1, math.ceil(#found_d / 32)), "chunks")
+              local dn, dh = compute_dec_sig(found_d, x0, y0)
+              if dn ~= dsig.dn or dh ~= dsig.dh then
+                dec_ok = false
+                M.bump_chunk_rev(surface.index, e[2], e[3], "dec_kept")
+              elseif (dsig.rv or 0) < e[5] then
+                set_dec_sig(surface.index, k, dsig.dn, dsig.dh, e[5])
+              end
+            end
+          end
+        end
+        if dec_ok then
+          out[#out + 1] = e[2]
+          out[#out + 1] = e[3]
+          out[#out + 1] = e[5]
+          out[#out + 1] = chunk_n(n, empty)
+        end
       end
     end
   end
   if #out > 0 then
     transport.send_reliable({ t = "kept", rs = surface.index, l = out })
   end
+  if tp then
+    profile.accum_stop("world.kept_chunks", tp)
+  end
+end
+
+-- Called with the key of a chunk that came into sight and is sent again (belt_items.lua: its far icons too), and true
+-- when it was explored just now (learnt).
+M.sight_listeners = {}
+
+-- Chunks that came into sight and lack something at the client (s.tv) are sent again: all looked at once in
+-- TEAM_ROUND ticks, at most TEAM_CHECKS a tick.
+local TEAM_CHECKS, TEAM_ROUND = 8, 15
+
+-- The client's force is another one now, or forces were merged: other things are hidden from it, and other places in
+-- sight. Every chunk it has is sent again, and its far view asks again for every region.
+local function teams_changed(s)
+  for k in pairs(s.subs or {}) do
+    enqueue(k)
+  end
+  for _, rt in pairs(s.lod_revs or {}) do
+    for rk, rev in pairs(rt) do
+      rt[rk] = next_rev(rev)
+    end
+  end
+end
+
+-- A chunk whose copy at the client lacks something is in sight now.
+local function in_sight(k)
+  enqueue(k) -- (its snapshot takes it off the list)
+  for _, f in ipairs(M.sight_listeners) do
+    f(k)
+  end
+end
+
+-- Whether a character went into another chunk since this was last asked (s.tv_near: where they were; in the save, as
+-- what follows from it is).
+local function walked(s)
+  local near, n = teams.stands()
+  local was = s.tv_near
+  local same = was ~= nil and #was == n
+  for i = 1, same and n or 0 do
+    same = same and was[i] == near[i]
+  end
+  if not same then
+    s.tv_near = {}
+    for i = 1, n do
+      s.tv_near[i] = near[i]
+    end
+  end
+  return not same
+end
+
+-- The chunks asked for that the client's force has not explored (s.unc; map_teams.lua `unknown`), sent as soon as it has:
+-- what Factorio charts and what the bridge's character explores at once (map.lua), what a character comes near in the
+-- same tick, the rest (a radar or roboport of a server without players) in turn, GROUND_CHECKS a tick.
+local GROUND_CHECKS = 4
+
+function M.ground_known(si, cx, cy)
+  local s = storage.f3d
+  teams.look_again(si, cx, cy)
+  if si ~= s.surface_index then
+    return
+  end
+  local surface = game.get_surface(si)
+  if not (surface and surface.valid) or teams.unknown(surface, cx, cy) then
+    return
+  end
+  local k = key(cx, cy)
+  ground_seen(k)
+  if not (s.unc and s.unc[k]) then
+    return
+  end
+  learnt(s, k)
+  if s.subs[k] then
+    enqueue(k)
+  end
+end
+
+local function ground_step(surface, s, moved)
+  local unc = s.unc
+  if not unc or next(unc) == nil then
+    return
+  end
+  local si, near_by = surface.index, teams.NEAR
+  if moved then
+    local near, n = teams.stands()
+    for i = 1, n, 4 do
+      if near[i + 1] == si then
+        for cy = near[i + 3] - near_by, near[i + 3] + near_by do
+          for cx = near[i + 2] - near_by, near[i + 2] + near_by do
+            if unc[key(cx, cy)] then
+              M.ground_known(si, cx, cy)
+            end
+          end
+        end
+      end
+    end
+  end
+  if s.unc_at ~= nil and unc[s.unc_at] == nil then
+    s.unc_at = nil
+  end
+  for _ = 1, GROUND_CHECKS do
+    local k = next(unc, s.unc_at) or next(unc)
+    if k == nil then
+      break
+    end
+    local c = s.subs[k]
+    s.unc_at = nil -- (only one still in the list can be gone on from)
+    if not c then
+      unc[k] = nil
+    elseif teams.unknown(surface, c[1], c[2]) then
+      s.unc_at = k
+    else
+      M.ground_known(si, c[1], c[2])
+    end
+  end
+end
+
+-- (s.tv_who: the client's force as this last saw it, nil with one team.)
+local function teams_step(surface, s)
+  local who = teams.who() or nil
+  if s.tv_who ~= who then
+    if s.tv_who ~= nil then
+      teams_changed(s)
+    end
+    s.tv_who = who
+  end
+  local tv = s.tv
+  local waits = tv ~= nil and next(tv) ~= nil
+  local moved = (waits or s.unc ~= nil and next(s.unc) ~= nil) and walked(s)
+  ground_step(surface, s, moved)
+  if not waits then
+    return
+  end
+  -- What a character sees from the chunk it just came to, at once.
+  if moved then
+    local si = surface.index
+    for k in pairs(tv) do
+      local c = s.subs[k]
+      if c and teams.stands_by(si, c[1], c[2]) then
+        in_sight(k)
+      end
+    end
+  end
+  -- The rest (a radar, a roboport, a friend's sight) in turn.
+  if s.tv_at ~= nil and tv[s.tv_at] == nil then
+    s.tv_at = nil
+  end
+  local n, tick = table_size(tv), game.tick
+  for _ = 1, math.min(TEAM_CHECKS, math.floor((tick + 1) * n / TEAM_ROUND) - math.floor(tick * n / TEAM_ROUND)) do
+    local k = next(tv, s.tv_at) or next(tv)
+    s.tv_at = k
+    local c = s.subs[k]
+    if c and teams.sees(surface, c[1], c[2]) then
+      in_sight(k)
+    end
+  end
+end
+
+-- Whether the client may be told what lies on a chunk's ground now: its force sees it, and has explored it.
+local function sees_ground(surface, cx, cy)
+  return teams.sees(surface, cx, cy) and not teams.unknown(surface, cx, cy)
 end
 
 function M.tick()
   sync_perf_if_needed()
+  if storage.f3d_rev_dedup and storage.f3d_rev_dedup.t ~= (game and game.tick or 0) then
+    storage.f3d_rev_dedup = nil
+  end
   if skip_region_tick and skip_region_tick ~= (game and game.tick or 0) then
     M.clear_skip_region_bump()
   end
@@ -1912,6 +3312,13 @@ function M.tick()
   local surface = M.surface()
   if game.tick % REFRESH_INTERVAL == 0 then
     next_refresh(surface)
+  end
+  -- (On a tick of its own for each client, rate.lua: a look is a third of a small budget, eight in one tick were 20 ms.)
+  if s.client and rate.due("look", REFRESH_INTERVAL / 5) then
+    s.look_turn = (s.look_turn or 0) % 5 + 1
+    if s.look_turn <= 4 then -- near tiles, near plants, far tiles, far plants, a rest
+      look_unseen(surface, s, s.look_turn % 2 == 1 and "t" or "d", s.look_turn <= 2)
+    end
   end
   local pace = perf.on("call_pace")
   local rl = pace and math.max(rate.level(), budget.pressure()) or 0
@@ -1924,8 +3331,10 @@ function M.tick()
     if run then
       count_check(surface, s)
     end
+    hull_check(surface, s)
   end
   kept_step(surface, s)
+  teams_step(surface, s)
   local dec_int = (pace and rl > 0) and (DECORATIVE_INTERVAL * rate.factor("mv")) or DECORATIVE_INTERVAL
   if map034() then
     if s.dec_dirty and next(s.dec_dirty) then
@@ -1988,8 +3397,20 @@ function M.tick()
         break
       end
       budget.spend(price, "chunks")
-      local checking = s.snap.step < 0
+      local step = s.snap.step
+      local checking = step < 0
+      local sec, tp
+      if profile.active then
+        sec = step < 0 and "world.snap_count"
+          or step == 0 and "world.snap_tiles"
+          or step <= (s.snap.strips or 0) and "world.snap_strip"
+          or "world.snap_frame"
+        tp = profile.accum_start(sec)
+      end
       snapshot_step(surface, s)
+      if tp then
+        profile.accum_stop(sec, tp)
+      end
       if checking and s.snap then
         starts = starts - 1 -- it has to be read
       end
@@ -2023,52 +3444,86 @@ function M.tick()
       end
     end
   end
+  remains.tick(surface, sees_ground)
 end
 
 function M.on_chunk_generated(surface, position)
   M.bump(surface.index, { x = position.x * CHUNK + 16, y = position.y * CHUNK + 16 })
   local s = storage.f3d
-  if s.client and surface.index == s.surface_index then
+  if not s.client then
+    return
+  end
+  local unknown = teams.unknown(surface, position.x, position.y)
+  if not unknown then
+    teams.saw(surface, position.x, position.y) -- (its character may be gone before the chunk is read)
+  end
+  if surface.index == s.surface_index then
     local k = key(position.x, position.y)
-    if s.subs[k] then
+    if s.gone then
+      s.gone[k] = nil
+    end
+    if s.subs[k] and unknown then
+      s.unc = s.unc or {}
+      s.unc[k] = true
+    elseif s.subs[k] then
       enqueue(k)
     end
   end
 end
 
--- Send the current tile at each changed position that the client can see.
+-- Send the current tile at each changed position that the client can see. A position may carry `old`, the name of
+-- the tile that was there: on a platform a chunk with a change that doesn't is sent again (s.hull).
+-- How often M.tiles_changed ran: tiles.lua sees by it whether an event told of a tile. Compared within one call only.
+M.tile_calls = 0
+
 function M.tiles_changed(surface, positions)
+  M.tile_calls = M.tile_calls + 1
   local seen = {}
   for _, p in pairs(positions) do
     local x, y = math.floor(p.x), math.floor(p.y)
     local k = math.floor(x / 2) .. "," .. math.floor(y / 2)
     if not seen[k] then
       seen[k] = true
-      M.bump(surface.index, { x = x, y = y })
+      M.bump(surface.index, { x = x, y = y }, nil, true, "sight")
     end
   end
   local s = storage.f3d
   if not s.client or surface.index ~= s.surface_index then
     return
   end
-  -- Flat [x, y, tile id, ...], split so a big landfill job doesn't make one huge packet.
-  local list = {}
+  if surface.platform and perf.on("chart_gate") then
+    ground_beside(surface, positions)
+  end
+  -- One whose chunk is being read, its tiles already, waits for that snapshot (job.late; snapshot_step sends them after it):
+  -- sent now it would be undone by it. (Reading the chunk again instead never ended while it was being paved.)
+  local job = s.snap
+  local now = {}
   for _, p in pairs(positions) do
     if M.is_subscribed(surface, p) then
       M.decoratives_changed(surface, p)
       local x, y = math.floor(p.x), math.floor(p.y)
-      list[#list + 1] = x
-      list[#list + 1] = y
-      list[#list + 1] = registry.tile_id(surface.get_tile(x, y).name)
-      if #list >= 1500 then
-        transport.send_reliable_priority({ t = "tiles", l = list })
-        list = {}
+      local k = key(math.floor(x / CHUNK), math.floor(y / CHUNK))
+      -- (How many more empty tiles the chunk has by it; nil: not told what was there.)
+      local more = p.old and (surface.get_tile(x, y).name == EMPTY_TILE and 1 or 0) - (p.old == EMPTY_TILE and 1 or 0)
+      local late = job and job.step > 0 and job.k == k
+      if late then
+        job.late = job.late or {}
+        job.late[(y - job.cy * CHUNK) * CHUNK + x - job.cx * CHUNK] = true
+      else
+        now[#now + 1] = { x = x, y = y }
+      end
+      if late and more and job.empty then
+        job.empty = job.empty + more
+      elseif s.hull and s.hull[k] then
+        if more then
+          s.hull[k] = s.hull[k] + more
+        else
+          enqueue(k)
+        end
       end
     end
   end
-  if #list > 0 then
-    transport.send_reliable_priority({ t = "tiles", l = list })
-  end
+  tell_tiles(surface, now)
 end
 
 corpses.bind(M)

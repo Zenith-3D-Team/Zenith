@@ -1,7 +1,7 @@
 extends RefCounted
 ## One building drawn with another pack's model (the in-game model chooser, model_chooser.gd: the
 ## Model button in a building's window). Nothing goes to the game. A choice is kept per save (the
-## bridge's welcome `sid`, Bridge.save_id) and building (its unit number) in
+## bridge's welcome `wid`, Bridge.save_id) and building (its unit number) in
 ## user://building_models.cfg, put on the building's record as it arrives (world.gd _add: extra
 ## ModelLibrary.PACK_KEY, the pack's id), and forgotten when the game says the building is gone
 ## (`del`: mined or destroyed), so one built again is drawn as every other of its kind. A pack gone
@@ -9,6 +9,7 @@ extends RefCounted
 ## comes back. A choice saved with the bundled pack's old id (Default) is read as Zenith's.
 
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 const PATH := "user://building_models.cfg"
 
@@ -43,7 +44,7 @@ static func choose(sid: String, unit: int, pack: String) -> void:
 	else:
 		_packs[unit] = pack
 		_cfg.set_value(_section, str(unit), pack)
-	_cfg.save(PATH)
+	_keep_file()
 
 
 ## The building is gone from the game: its choice goes with it.
@@ -69,11 +70,16 @@ static func reload() -> void:
 	_packs = {}
 
 
+## Written a moment later, once for many buildings (a blueprint being built), on a worker thread.
+static func _keep_file() -> void:
+	var cfg := _cfg
+	SafeFile.soon(PATH, func() -> String: return SafeFile.cfg_text(cfg), "the models you chose for buildings")
+
+
 static func _use(sid: String) -> void:
 	var section := sid if sid != "" else "unnamed"
 	if _cfg == null:
-		_cfg = ConfigFile.new()
-		_cfg.load(PATH)  # none yet: empty
+		_cfg = SafeFile.read_cfg(PATH, "the models you chose for buildings", true)  # none yet: empty
 		_section = ""
 	if section == _section:
 		return

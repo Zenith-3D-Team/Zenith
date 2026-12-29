@@ -139,6 +139,17 @@ def check_all_machine_hovers():
     hpj = ask(pj)
     check(hpj.get("cs") == 1000 and hpj.get("io", {}).get("o") == [["fluid", "crude-oil", 20000]],
           f"pumpjack reports yield-scaled crude oil rate: {hpj}")
+    # mr (the production panel's /s figure, machine_info.lua) follows the pumpjack's speed and productivity bonuses.
+    def pumpjack_mr():
+        msg = lua.table_from({})
+        g.package.loaded["scripts.machine_info"].fill(msg, pj, "drill", None, False)
+        return msg.mr
+
+    pjd = F.entity_data(pj)
+    check(pumpjack_mr() == 2000, f"pumpjack mr is the base yield rate: {pumpjack_mr()}")
+    pjd.speed_bonus, pjd.productivity_bonus = 0.5, 0.2
+    check(pumpjack_mr() == 3600, f"pumpjack mr counts speed x1.5 and productivity x1.2: {pumpjack_mr()}")
+    pjd.speed_bonus, pjd.productivity_bonus = 0, 0
 
     # Lab with active research.
     lab = spawn("lab", 30.5, -8.5, force="player")
@@ -177,17 +188,33 @@ def check_all_machine_hovers():
     check(hse.get("pw") == {"out": 600000, "max": 900000} and hse.get("st") == "working",
           f"steam engine reports power output and max: {hse}")
 
-    # Nuclear reactor (`temp`, `bn`, fuel/burnt).
+    # The game gives a gate no status: no `reason`, and `maxhp` says the bridge looked (the card then has no state line).
+    gate = spawn("gate", 52.5, -8.5, force="player")
+    gate.health, gate.max_health = 350, 350
+    hg = ask(gate)
+    check("reason" not in hg and hg.get("maxhp") == 350, f"a gate has no reason: {hg}")
+    gate.destroy()
+
+    # Nuclear reactor (`temp`, `tc`, `bn`, fuel/burnt).
     reactor = spawn("nuclear-reactor", 45.5, -8.5, force="player")
-    F.entity_data(reactor).temperature = 672
+    F.entity_data(reactor).temperature = 671.69
     reactor.get_fuel_inventory().insert(lua.table_from({"name": "uranium-fuel-cell", "count": 2}))
     reactor.get_burnt_result_inventory().insert(lua.table_from({"name": "depleted-uranium-fuel-cell", "count": 1}))
     reactor.burner.currently_burning = lua.table_from({"name": "uranium-fuel-cell"})
     reactor.burner.remaining_burning_fuel = 4000000000
     hnr = ask(reactor)
-    check(hnr.get("temp") == [672, 1000] and hnr.get("bn") == 500 and "pw" not in hnr
+    check(hnr.get("temp") == [672, 1000] and hnr.get("tc") == 67169 and hnr.get("bn") == 500 and "pw" not in hnr
           and len(hnr.get("inv", [])) == 2,
           f"reactor reports temperature, burner fuel and fuel/burnt inventories without electric pw: {hnr}")
+
+    # A mod's heat machine whose heat buffer has a least working temperature (none in the base game and Space Age has).
+    g.prototypes.entity["heating-tower"].heat_buffer_prototype.min_working_temperature = 500
+    tower = spawn("heating-tower", 45.5, -14.5, force="player")
+    F.entity_data(tower).temperature = 212.6
+    hht = ask(tower)
+    check(hht.get("temp") == [213, 1000, 500], f"a heat machine with a least temperature is answered with it: {hht}")
+    g.prototypes.entity["heating-tower"].heat_buffer_prototype.min_working_temperature = None
+    tower.destroy()
 
     # Solar panel & Accumulator (`pw`).
     solar = spawn("solar-panel", 50.5, -8.5, force="player")

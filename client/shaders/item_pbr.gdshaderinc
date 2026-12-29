@@ -10,6 +10,8 @@ uniform float pbr_roughness = 1.0;
 uniform float pbr_metallic = 0.0;
 uniform bool use_orm = false;
 uniform sampler2D orm_picture : hint_default_white, filter_linear_mipmap, repeat_enable;
+uniform bool orm_nearest = false;
+uniform sampler2D orm_tex_nearest : hint_default_white, filter_nearest_mipmap, repeat_enable;
 uniform bool use_normal = false;
 uniform bool use_tangent = false;
 uniform sampler2D normal_picture : hint_normal, filter_linear_mipmap, repeat_enable;
@@ -33,7 +35,7 @@ bool item_pbr_on() {
 vec2 item_pbr_surface(vec2 uv) {
 	vec2 rm = vec2(pbr_roughness, pbr_metallic * f3d_look_pbr_metal);
 	if (use_orm) {
-		vec3 orm = texture(orm_picture, uv).rgb;
+		vec3 orm = orm_nearest ? texture(orm_tex_nearest, uv).rgb : texture(orm_picture, uv).rgb;
 		rm *= vec2(orm.g, orm.b);
 	}
 	rm.x = max(rm.x, f3d_look_roughness_min_pbr);
@@ -144,6 +146,39 @@ vec3 item_own_emission(vec2 uv) {
 		e *= texture(emission_picture, uv).rgb;
 	}
 	return e;
+}
+
+// A flask's own liquid or glass surface (item_models.gd dressed): its picture is never faded toward the whole model's
+// mean far off, which would tint the clear glass with the liquid.
+uniform bool flask_part = false;
+
+// A flask painted as glass (item_models.gd _flask_parts, --item-glass=lit): its outer glass drawn opaque. It shows the
+// liquid's colour up to its height `glass_y.x`, the empty neck above, a lighter lip from `glass_y.y`; a rim as glass
+// has where it is seen edge on, and a soft patch of the sun and a tall reflection beside the sharp glint its smooth
+// surface gives.
+uniform bool glass_lit = false;
+uniform vec3 glass_held = vec3(0.0);
+uniform vec3 glass_neck = vec3(0.3);
+uniform vec2 glass_y = vec2(0.0);
+
+vec3 item_glass(float y, vec3 n_view, vec3 view, mat4 inv_view) {
+	vec3 light = vec3(0.70, 0.74, 0.78);
+	float soft = max(fwidth(y), 1e-4);
+	float empty = smoothstep(-soft, soft, y - glass_y.x);
+	vec3 col = mix(glass_held, glass_neck, empty);
+	vec3 nw = normalize((inv_view * vec4(n_view, 0.0)).xyz);
+	vec3 vw = normalize((inv_view * vec4(view, 0.0)).xyz);
+	vec3 h = f3d_pbr_sun.xyz + vw;
+	float patch_sun = smoothstep(0.86, 0.95, dot(nw, h) * inversesqrt(max(dot(h, h), 1e-6))) * 0.30;
+	float edge = 1.0 - clamp(dot(n_view, view), 0.0, 1.0);
+	float rim = smoothstep(0.72, 1.0, edge) * 0.70;
+	col *= 1.0 - 0.30 * smoothstep(0.40, 0.72, edge);  // the thicker glass inside the rim
+	// The tall pale reflection down the front of Factorio's flasks, left of the middle.
+	float side = (nw.x * vw.z - nw.z * vw.x) * inversesqrt(max(dot(vw.xz, vw.xz), 1e-4));
+	float shine = (1.0 - smoothstep(0.05, 0.16, abs(side + 0.20))) * (1.0 - smoothstep(0.80, 0.95, abs(nw.y))) * (1.0 - empty) * 0.42;
+	float lip = smoothstep(-soft, soft, y - glass_y.y);
+	float mouth = smoothstep(0.90, 0.98, nw.y) * lip;  // the flat inside the lip: the open neck, dark
+	return mix(mix(col, light, max(max(patch_sun, shine), max(rim, lip * 0.9))), glass_neck * 0.25, mouth);
 }
 
 // Whether the pixel at `frag` is left out at alpha `a`.

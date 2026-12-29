@@ -27,6 +27,24 @@ class StubWorld extends Node3D:
 		return was
 
 
+class StubFog extends Node3D:
+	var exploration_revision := -1
+
+	func hiding() -> bool:
+		return true
+
+	func seen(point: Vector2) -> bool:
+		return point.x >= 0.0
+
+
+class StubNat extends RefCounted:
+	var result: Array = []
+
+	func mv_ingest(_a: Variant, _b: Variant, _c: Variant, _d: Variant, _e: Variant, _f: Variant, _g: Variant, _h: Variant,
+			_i: Variant, _j: Variant, _k: Variant, _l: Variant, _m: Variant, _n: Variant, _o: Variant, _p: Variant) -> Array:
+		return result
+
+
 var rng := RandomNumberGenerator.new()
 var fails := 0
 var checks := 0
@@ -46,6 +64,7 @@ func _initialize() -> void:
 	_ingest_parity()
 	_reorder_parity()
 	_layers_parity()
+	_fog_parity()
 	print("movers_ingest_native_test: %d checks, %d failures" % [checks, fails])
 	quit(1 if fails > 0 else 0)
 
@@ -324,6 +343,35 @@ func _same_layers(a: Node, b: Node, what: String) -> void:
 		var sb := _state_of(b._movers[unit])
 		if sa != sb:
 			_fail("%s: unit %d state %s vs %s" % [what, unit, str(sa).substr(0, 200), str(sb).substr(0, 200)])
+
+
+## _ingest_native takes mv_ingest's fog list as either library gives it: float32 from an older one, float64 now
+## (which keeps a unit number above 16,777,216).
+func _fog_parity() -> void:
+	var world := StubWorld.new()
+	root.add_child(world)
+	var l := _layer("Fog", true, false, ProtoDB.new(), world)
+	var fog := StubFog.new()
+	root.add_child(fog)
+	l.fog = fog
+	l._fogging = true
+	for unit: int in [3000, 16777217]:
+		var wide := unit > 16777216
+		var m := Movers.Mover.new()
+		m.unit = unit
+		m.slot = l.records.alloc()
+		l._movers[unit] = m
+		var stub := StubNat.new()
+		var list: Variant = PackedFloat32Array([unit, -1.0, 0.0])
+		if wide:
+			list = PackedFloat64Array([unit, -1.0, 0.0])
+		stub.result = [PackedInt32Array(), PackedInt32Array(), list.slice(0, 0), list]
+		l._mv_nat = stub
+		l._ingest_native([], false)
+		checks += 1
+		if not m.fogged:
+			_fail("fog: unit %d not hidden from a %s list" % [unit, "float64" if wide else "float32"])
+		l._movers.erase(unit)
 
 
 func _rb_list(units: int, round_no: int, as_packed: bool) -> Variant:

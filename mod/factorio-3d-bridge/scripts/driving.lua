@@ -10,40 +10,62 @@ local perf = require("scripts.perf")
 local M = {}
 
 local HOLD_TICKS = 30      -- a drive command lasts this long unless the client repeats it
-local ENTER_DISTANCE = 5   -- from the character's centre to the vehicle's
+local ENTER_DISTANCE = 5   -- with /f3d-perf enter_reach off: from the character's centre to the vehicle's
+local EDGE = 0.1           -- a search takes what overlaps the area, not what only touches it
 -- The numbers the client sends, by their defines.riding names.
 local ACCELERATION = { [0] = "nothing", [1] = "accelerating", [2] = "braking", [3] = "reversing" }
 -- Below this speed (tiles a tick) a vehicle braking under "hold" counts as stopped.
 local STOP_SPEED = 0.002
 local DIRECTION = { [-1] = "left", [0] = "straight", [1] = "right" }
 
-local function distance(a, b)
-  local dx, dy = a.x - b.x, a.y - b.y
-  return math.sqrt(dx * dx + dy * dy)
+-- Wagons take one character along, as in Factorio, and nobody drives from one: no WASD there (M.tick).
+local WAGONS = { ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
+  ["infinity-cargo-wagon"] = true }
+
+-- How far `p` is from a vehicle's collision box, turned as the vehicle is.
+local function vehicle_distance(p, v)
+  local o = v.orientation * 2 * math.pi
+  local dx, dy = p.x - v.position.x, p.y - v.position.y
+  local across, down = dx * math.cos(o) + dy * math.sin(o), -dx * math.sin(o) + dy * math.cos(o)
+  local b = v.prototype.collision_box
+  return puppet.box_distance({ x = across, y = down }, b.left_top.x, b.left_top.y, b.right_bottom.x, b.right_bottom.y)
 end
 
--- Wagons have no seat: Enter never gets into them, even when one is nearer than the locomotive.
-local SEATLESS = { ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true }
+local function foreign(c, v)
+  return v.force ~= c.force and v.force.name ~= "neutral"
+end
 
+-- The nearest vehicle within the character's `enter_vehicle_distance`, which Factorio measures to the vehicle's
+-- collision box (measured in 2.1.28 beside a car, a tank, a locomotive and a wagon). One of its own or nobody's; second:
+-- whether another force's is in reach.
+-- (`/f3d-perf enter_reach off`, as before: within 5 tiles from centre to centre, and no wagons.)
 local function nearest_vehicle(c)
-  local types = {}
-  for _, t in pairs(registry.vehicle_types()) do
-    if not SEATLESS[t] then
-      types[#types + 1] = t
-    end
-  end
+  local types = registry.vehicle_types()
   if #types == 0 then
     return nil
   end
-  local p, r = c.position, ENTER_DISTANCE
+  local to_box, r = perf.on("enter_reach"), ENTER_DISTANCE
+  if to_box then
+    local ok, reach = pcall(function() return c.prototype.enter_vehicle_distance end)
+    r = ok and reach or 3
+  end
+  local p, a = c.position, r + EDGE
   local best, best_d = nil, r
-  for _, v in pairs(c.surface.find_entities_filtered({ area = { { p.x - r, p.y - r }, { p.x + r, p.y + r } }, type = types })) do
-    local d = distance(p, v.position)
-    if d <= best_d then
+  local theirs = false
+  for _, v in pairs(c.surface.find_entities_filtered({ area = { { p.x - a, p.y - a }, { p.x + a, p.y + a } }, type = types })) do
+    local d, at = math.huge, v.position
+    if to_box then
+      d = vehicle_distance(p, v)
+    elseif not WAGONS[v.type] then
+      d = puppet.box_distance(p, at.x, at.y, at.x, at.y)
+    end
+    if d < r and foreign(c, v) then
+      theirs = true
+    elseif d < best_d then
       best, best_d = v, d
     end
   end
-  return best
+  return best, theirs
 end
 
 -- get_driver gives the character, or the player when a player sits in it (single-player).
@@ -83,6 +105,15 @@ local function is_back_mover(v)
   return false
 end
 
+-- The vehicles with a second seat (LuaEntity.set_passenger); the rest have a driver's alone.
+local TWO_SEATS = { car = true, ["spider-vehicle"] = true }
+
+-- Whether the script may put someone in: `allow_passengers` counts drivers too.
+local function takes_people(v)
+  local ok, allowed = pcall(function() return v.prototype.allow_passengers end)
+  return not ok or allowed ~= false
+end
+
 local function stop_riding(c)
   c.riding_state = {
     acceleration = defines.riding.acceleration.nothing,
@@ -103,7 +134,7 @@ end
 -- Commands
 
 -- Gets out of the vehicle the character is in, or into the nearest one: the driver's seat, or a
--- car's passenger seat if someone is driving.
+-- car's or spidertron's passenger seat if someone is driving.
 -- Whether the tile under the character blocks it (water for a boat's driver: Factorio finds a player
 -- a free spot when they get out, but not a script's character, which stayed standing in the water
 -- and could be run over by its own boat).
@@ -130,8 +161,12 @@ function M.enter()
   local v = puppet.vehicle(c)
   if v then
     s.drive = nil
-    stop_riding(c)
-    local driver = not (v.type == "car" and not is_driver(v, c))
+    if s.riding then
+      stop_riding(c)
+      s.riding = nil
+    end
+    -- The seat it is in, whoever put it there: emptying the other one would throw someone else out.
+    local driver = is_driver(v, c) or not TWO_SEATS[v.type]
     if driver then
       v.set_driver(nil)
     else
@@ -155,19 +190,46 @@ function M.enter()
     s.me_now = true
     return
   end
-  v = nearest_vehicle(c)
+  local theirs
+  v, theirs = nearest_vehicle(c)
+  if theirs and not v then
+    return puppet.refuse_any("That vehicle belongs to someone else")
+  end
+  -- The game's own Enter picks the vehicle and the seat as Factorio does. (Whether it keeps a script out of another
+  -- force's isn't known, so one it chose over the nearest is left again. With enter_reach off it isn't asked: its reach
+  -- is another.)
+  local at = { x = c.position.x, y = c.position.y }
+  local asked = perf.on("enter_reach") and pcall(function() c.driving = true end)
+  local got = puppet.vehicle(c)
+  if got and foreign(c, got) then
+    if is_driver(got, c) or not TWO_SEATS[got.type] then
+      got.set_driver(nil)
+    else
+      got.set_passenger(nil)
+    end
+    c.teleport(at)
+    if not v then
+      return puppet.refuse_any("That vehicle belongs to someone else")
+    end
+    got, asked = nil, false -- (it took theirs because it is nearer: its own is entered by name below)
+  end
+  if got then
+    s.me_now = true
+    return
+  end
   if not v then
     return puppet.refuse_any("No vehicle nearby")
   end
-  if v.force ~= c.force and v.force.name ~= "neutral" then
-    return puppet.refuse_any("That vehicle belongs to someone else")
-  end
-  if not v.get_driver() then
+  -- It gave no seat. The second one beside a driver is asked for by name; an empty driver's seat only from a game
+  -- that doesn't have `driving`: where the game says no, the script doesn't go in all the same.
+  if v.get_driver() then
+    if not (TWO_SEATS[v.type] and not v.get_passenger()) then
+      return puppet.refuse_any("That vehicle is full")
+    elseif takes_people(v) then
+      v.set_passenger(c)
+    end
+  elseif not asked and takes_people(v) then
     v.set_driver(c)
-  elseif v.type == "car" and not v.get_passenger() then
-    v.set_passenger(c)
-  else
-    return puppet.refuse_any("That vehicle is full")
   end
   if puppet.vehicle(c) ~= v then
     puppet.refuse_any("Can't get in")
@@ -221,6 +283,36 @@ local function stop_remote_drive(notify)
   if notify then
     transport.send_now({ t = "rd", u = 0 })
   end
+end
+
+-- The world is about to be saved for Factorio alone (save_back.lua): this client's remote drive ends, so that its hidden
+-- driver isn't in the file, where nothing would ever take it out of the locomotive's seat.
+function M.end_remote_drive()
+  local s = storage.f3d
+  if s and s.remote_drive then
+    stop_remote_drive(true)
+    s.drive = nil
+    s.rd_ended = game.tick
+  end
+end
+
+-- A `drive` with `rd` 1 that was still on its way when a save ended the drive: seating the hidden driver again would put it
+-- into the file after all, or leave it in the seat unknown to the client, which has stopped driving. Answered `rd` 0 while the
+-- save is under way, and LATE_TICKS longer unless it starts a drive: a start has neither a direction nor `h` (factorio_ui.gd).
+local LATE_TICKS = 120
+local function ended_by_save(s, cmd)
+  if storage.f3d_saving then
+    s.rd_ended = game.tick
+  elseif not s.rd_ended then
+    return false
+  elseif game.tick - s.rd_ended > LATE_TICKS
+      or ((tonumber(cmd.a) or 0) == 0 and (tonumber(cmd.s) or 0) == 0 and cmd.h == nil and cmd.hd == nil) then
+    s.rd_ended = nil
+    return false
+  end
+  s.drive = nil
+  transport.send_now({ t = "rd", u = 0 })
+  return true
 end
 
 local function ensure_remote_driver(loco, rd)
@@ -352,6 +444,9 @@ function M.drive(cmd)
     s.drive = nil
     return
   elseif rd == 1 then
+    if ended_by_save(s, cmd) then
+      return
+    end
     local c = puppet.get()
     if not c then
       return
@@ -512,7 +607,8 @@ function M.tick()
       end
     end
   end
-  if not (v and drive) then
+  -- (A passenger's keys drive nothing, as in Factorio.)
+  if not (v and drive) or WAGONS[v.type] or (actor == c and not is_driver(v, c)) then
     if s.riding then
       stop_riding(c)
       s.riding = nil

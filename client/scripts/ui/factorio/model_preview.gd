@@ -46,6 +46,8 @@ extends SubViewportContainer
 ## (preview_anim.gd, through posed_pieces as a model's arm).
 
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const OwnWorld := preload("res://scripts/world/own_world.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const InserterArms := preload("res://scripts/world/inserter_arms.gd")
@@ -101,7 +103,7 @@ const FILL := 0.9
 const TURN_SAMPLES := 16
 ## How far east of the hills' field and of the focus the preview's world stands (tiles): past the
 ## pollution texture's reach (pollution.gd, 64 chunks round the focus) with room for the model.
-const APART := 1200.0
+const APART := 4000.0  # beyond the lamps' map too (lamp_lights.gd: 1,800 tiles from the focus at the most)
 ## The camera's height over the model, in degrees (about Factorio's), and how far a drag may tilt it.
 const TILT := 40.0
 const TILT_MIN := 5.0
@@ -222,7 +224,7 @@ static func _get_floor_shader() -> Shader:
 func _init() -> void:
 	stretch = true
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
-	viewport.own_world_3d = true
+	OwnWorld.give(viewport)
 	viewport.msaa_3d = Viewport.MSAA_4X
 	viewport.use_taa = false
 	viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
@@ -574,6 +576,7 @@ func _process(delta: float) -> void:
 	# fast belt's surface stepped unsmeared and strobed as it ran.
 	if ModelLibrary.polled_frame < Engine.get_process_frames() - 1:
 		BeltBlur.frame(delta)
+	delta = RealTime.delta(delta)  # (the preview goes on under a paused menu; the shaders' clock doesn't)
 	if shown_mesh != null and not is_picture():
 		_pin_seeds()
 	if shown_mesh == null:
@@ -729,6 +732,7 @@ func _drive_burner(delta: float) -> void:
 		return
 	if _smoke == null:
 		_smoke = SpriteFx.new()
+		_smoke.in_scene = false  # the preview's own light, not the game's night
 		_smoke.name = "Smoke"
 		_world.add_child(_smoke)
 	var vent := (_spin.transform * _holder.transform) * BurnerFx.VENT
@@ -902,19 +906,12 @@ func part_node(mesh: Mesh, xf: Transform3D, part: ModelLibrary.AnimPart) -> Geom
 		mi.transform = xf
 		return mi
 	AnimLayer.setup_part(part)
-	var mm := MultiMesh.new()
-	mm.transform_format = MultiMesh.TRANSFORM_3D
-	mm.use_custom_data = true
-	mm.mesh = mesh
-	mm.instance_count = 1
-	# A new instance's transform is zeros (Godot's buffer starts empty): left so, the part was drawn
-	# collapsed to a point and vanished (Vasillo's burner drill's whole vibrating body, a belt's base
-	# and rollers). The world sets every instance's; so does this. The meta lets the tests see it, as
-	# the dummy renderer keeps no instance data to read back.
-	mm.set_instance_transform(0, Transform3D.IDENTITY)
-	mm.set_instance_custom_data(0, PART_AT_REST)
 	var mmi := MultiMeshInstance3D.new()
-	mmi.multimesh = mm
+	# Left at a new instance's transform (zeros) the part was drawn collapsed to a point and vanished
+	# (Vasillo's burner drill's whole vibrating body, a belt's base and rollers): timed_mesh sets it, as
+	# the world does. The meta lets the tests see it, as the dummy renderer keeps no instance data to
+	# read back.
+	mmi.multimesh = AnimLayer.timed_mesh(mesh, PART_AT_REST)
 	mmi.transform = xf
 	mmi.set_meta("instance_xf", Transform3D.IDENTITY)
 	mmi.set_meta("rest_box", baked_rest_box(part))
@@ -987,7 +984,7 @@ func model_box() -> AABB:
 		var b: AABB
 		var mi := c as MeshInstance3D
 		if mi != null and mi.mesh != null:
-			b = mi.transform * mi.mesh.get_aabb()
+			b = mi.transform * ModelLibrary.body_box(mi.mesh)
 		elif c is MultiMeshInstance3D and c.has_meta("rest_box"):
 			b = (c as Node3D).transform * (c.get_meta("rest_box") as AABB)
 		else:
@@ -1080,6 +1077,8 @@ func box_in_view(angle: float) -> bool:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_ENTER_TREE:
 		place_apart()
+		if _rendered_size != Vector2i.ZERO and not _needs_live_render():
+			_wake_render(1)  # moved to another parent at rest: its container has switched the viewport on again
 	elif what == NOTIFICATION_RESIZED:
 		_frame.call_deferred()
 		if not _needs_live_render() and is_visible_in_tree():

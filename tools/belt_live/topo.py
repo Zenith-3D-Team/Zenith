@@ -108,3 +108,34 @@ class Topo:
                     d[uid] = (s.id, o + pos)
             res.append(d)
         return res
+
+
+class V2Topo(Topo):
+    """Topo subclass that properly joins underground-belt surface (#1/#2) to underground (#3/#4)."""
+
+    def __init__(self, rec):
+        backs = {tuple(m[9]) for m in rec.lanes if m[2] == "underground-belt" and m[3] == "output" and m[5] <= 2}
+        # entrances with no exit: nothing goes under the ground there, their items stop at the visible half's front
+        self._alone = {m[0] for m in rec.lanes if m[2] == "underground-belt" and m[3] == "input" and m[5] == 3
+                       and not any((m[7][0] + dx, m[7][1] + dy) in backs for dx in (-1, 0, 1) for dy in (-1, 0, 1))}
+        super().__init__(rec)
+
+    def _joins(self, a: list, b: list) -> bool:
+        if a[2] == "underground-belt" and a[3] == "output" and a[5] in (3, 4):
+            return False
+        if b[2] == "underground-belt" and b[3] == "output" and b[5] in (3, 4):
+            return False
+        if a[0] == b[0]:
+            return (
+                a[2] == "underground-belt"
+                and a[3] == "input"
+                and b[2] == "underground-belt"
+                and b[3] == "input"
+                and (a[5] + 2 == b[5])
+                and a[0] not in self._alone
+            )
+        if a[2] == "splitter" and a[5] <= 4:
+            return False
+        if b[2] == "splitter" and b[5] > 4:
+            return False
+        return True

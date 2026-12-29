@@ -5,6 +5,7 @@ run's pace read from a made-up capture, status and settings file; the join on th
 lock, the pinned camera's ground, the lane map, record.py's --sample."""
 
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -204,6 +205,44 @@ def main():
         ok &= check(lock.held and lk.read_text() == "me" and bvc.time.time() - t < 2, "the lock waits for the file, polled")
         lock.release()
         ok &= check(not lk.exists() and lock.held_s >= 0, "the lock released")
+        # A lock file just being deleted is denied, not there or gone; a folder that can't be written stays denied.
+        denials = []
+
+        def denied(path, mode="r", *more, **kw):
+            if mode == "x" and len(denials) < denied.times:
+                denials.append(path)
+                raise PermissionError(13, "Permission denied", str(path))
+            return open(path, mode, *more, **kw)
+        denied.times = 3
+        bvc.open = denied
+        try:
+            lock.acquire()
+            ok &= check(lock.held and len(denials) == 3, "a lock file being deleted: tried again")
+            lock.release()
+            denied.times, lock.DENIED_S = 1000, 0.2
+            try:
+                lock.acquire()
+                ok &= check(False, "a folder that can't be written: an error")
+            except PermissionError:
+                ok &= check(not lock.held, "a folder that can't be written: an error")
+        finally:
+            del bvc.open
+
+    # Belt V2 leaves the draw dump empty: both tools stop before anything starts.
+    with tempfile.TemporaryDirectory() as td:
+        gd = pathlib.Path(td) / "client/scripts/world/belt_v2_adapter.gd"
+        v1, v2 = "--belt-engine=v1", "--belt-engine=v2"
+        ok &= check(bvc.engine_of(td, []) == "v1", "a checkout from before Belt V2: v1")
+        gd.parent.mkdir(parents=True)
+        gd.write_text("static var engine_v2 := false\n", encoding="utf-8")
+        ok &= check(bvc.engine_of(td, []) == "v1" and bvc.engine_of(td, [v2]) == "v2", "a checkout with v1 as the default")
+        ok &= check(bvc.engine_of(bvc.ROOT, []) == "v2" and bvc.engine_of(bvc.ROOT, [v1]) == "v1" and bvc.engine_of(bvc.ROOT, [v1, v2]) == "v2",
+                    "this checkout: Belt V2, the last --belt-engine wins")
+        for tool in ("belt_view_check", "belt_walk_check"):
+            keep = pathlib.Path(td) / tool
+            r = subprocess.run([sys.executable, str(bvc.ROOT / "tools" / (tool + ".py")), "--keep", str(keep)], capture_output=True, text=True, timeout=60)
+            ok &= check(r.returncode == 2 and "tools/belt_truth.py" in r.stdout and len(r.stdout.splitlines()) == 1 and not keep.exists(),
+                        "%s stops at the start on Belt V2 (%s)" % (tool, (r.stdout + r.stderr).strip()[-200:]))
 
     # The pinned camera and the ground its screenshots show.
     cam = bvc.camera_arg("top", 64)

@@ -17,6 +17,7 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const MapGen := preload("res://scripts/menu/map_gen.gd")
 const Saves := preload("res://scripts/menu/saves.gd")
+const SaveFiles := preload("res://scripts/menu/save_files.gd")
 const Paths := preload("res://scripts/menu/paths.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 
@@ -57,7 +58,8 @@ func _ready() -> void:
 	box.add_child(top)
 	top.add_child(Kit.label("Name"))
 	var n := 1
-	while FileAccess.file_exists(Paths.saves_dir().path_join("world-%d.zip" % n)):
+	while FileAccess.file_exists(Paths.saves_dir().path_join("world-%d.zip" % n)) \
+			or (SaveFiles.in_place() and SaveFiles.name_there("world-%d" % n)):
 		n += 1
 	_name_edit = MenuKit.textbox("world-%d" % n)
 	_name_edit.name = "Name"

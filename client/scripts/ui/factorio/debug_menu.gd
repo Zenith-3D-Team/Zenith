@@ -39,6 +39,7 @@ extends Control
 ## Esc cancels a running benchmark, then closes the report, then the menu.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const GamePause := preload("res://scripts/net/game_pause.gd")
@@ -58,6 +59,7 @@ const FxDemo := preload("res://scripts/fx/fx_demo.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
+const PassingAsteroids := preload("res://scripts/world/passing_asteroids.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const PerfWarning := preload("res://scripts/ui/factorio/perf_warning.gd")
 const BeltItems := preload("res://scripts/world/belt_items.gd")
@@ -341,6 +343,7 @@ func _open_tab(index: int) -> void:
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	if _paused_here and not _resuming and not (Bridge.connected and GamePause.can_resume(main)):
 		# The game ended, or the server Zenith started stopped: nothing to resume, and the
 		# connection's timeout says what happened.
@@ -1975,6 +1978,8 @@ const LIVE := [
 	["shadow_normal_bias", "Shadow normal bias", 0.0, 8.0, 0.05, "The sun shadow's normal bias."],
 	["ambient_energy", "Ambient energy", 0.0, 4.0, 0.02, "The ambient light's strength (the time of day sets it each frame until you move this)."],
 	["space_ambient", "Space ambient", 0.0, 2.0, 0.01, "On a space platform: the share of the planet's ambient the sky gives (default 0.65; 1.25 is brighter; applies in space only)."],
+	["passing_amount", "Passing asteroids", 0.0, 3.0, 0.05, "Past a travelling platform: how many of the picture-only asteroids there are (1: as made)."],
+	["passing_opacity", "Passing opacity", 0.0, 1.0, 0.01, "Past a travelling platform: how solid the picture-only asteroids above and below it are (default 0.4)."],
 	["ground_rough", "Ground roughness", -0.5, 0.5, 0.01, "Added to every ground tile's own roughness (terrain_textures.gd SURFACES; 0: as drawn)."],
 ]
 const LIVE_TOGGLES := [
@@ -2024,6 +2029,10 @@ func _live_read(key: String) -> float:
 		return float(v) if v != null else float(CONTACT_FALLBACK[u])
 	if key == "space_ambient":
 		return PlanetSky.space_ambient
+	if key == "passing_amount":
+		return PassingAsteroids.amount
+	if key == "passing_opacity":
+		return PassingAsteroids.opacity
 	if key == "ground_rough":
 		var g = Visuals.terrain_material().get_shader_parameter("surface_roughness_add")
 		return float(g) if g != null else 0.0
@@ -2050,6 +2059,10 @@ func _live_put(key: String, v: float) -> void:
 		_contact_put(key, v)
 	elif key == "space_ambient":
 		PlanetSky.space_ambient = v
+	elif key == "passing_amount":
+		PassingAsteroids.amount = v
+	elif key == "passing_opacity":
+		PassingAsteroids.opacity = v
 	elif key == "ground_rough":
 		Visuals.set_terrain_param(&"surface_roughness_add", v)
 	elif key == "shadow_blur":

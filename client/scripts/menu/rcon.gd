@@ -17,15 +17,15 @@ const EXEC := 2
 const AUTH_RESPONSE := 2
 const TIMEOUT_MSEC := 10000
 const MAX_PACKET_BYTES := 16 * 1024 * 1024
-## What a relay's RCON pipe is asked for with, and answers when the server's RCON took it; or
-## RELAY_REFUSED and a length-prefixed reason (docs/PROTOCOL.md, "Over the network").
-const RELAY_RCON := "ZRC1"
-const RELAY_REFUSED := "ZRL!"
+const RelayDoor := preload("res://scripts/net/relay_door.gd")
+const NetAddress := preload("res://scripts/net/net_address.gd")
 
 signal _queue_advanced
 
 var error := ""
 var last_ok := false
+## The relay's own password (relay_door.gd), before the server's.
+var relay_password := ""
 var _tcp := StreamPeerTCP.new()
 var _buffer := PackedByteArray()
 var _next_id := 10
@@ -112,6 +112,10 @@ func _ensure_open_unlocked(tree: SceneTree) -> bool:
 func _open_unlocked(tree: SceneTree, port: int, password: String, host := "127.0.0.1", relay := false) -> bool:
 	close()
 	var where := "%s:%d" % [host, port] if relay else "port %d" % port
+	# RCON's password crosses the line as it is, and with it everything can be done: never on the internet, whatever was agreed.
+	if relay and not NetAddress.kind(host) in ["pc", "private"]:
+		error = "RCON is only for a home network or a VPN: %s is neither" % host
+		return false
 	if _tcp.connect_to_host(host, port) != OK:
 		error = "Can't connect to RCON on %s" % where
 		return false
@@ -246,7 +250,8 @@ func close() -> void:
 
 ## Asks the relay for the server's RCON and waits for its answer: true once the pipe is open.
 func _through_relay(tree: SceneTree, where: String) -> bool:
-	_tcp.put_data(RELAY_RCON.to_ascii_buffer())
+	var door := RelayDoor.new(RelayDoor.RCON, relay_password)
+	_tcp.put_data(door.first())
 	var started := Time.get_ticks_msec()
 	while Time.get_ticks_msec() - started < TIMEOUT_MSEC:
 		_tcp.poll()
@@ -257,32 +262,19 @@ func _through_relay(tree: SceneTree, where: String) -> bool:
 			var got: Array = _tcp.get_partial_data(available)
 			if int(got[0]) == OK:
 				_buffer.append_array(got[1])
-		var nat := _native()
-		if nat != null:
-			var res: Dictionary = nat.call("rcon_parse_relay_header", _buffer)
-			var st: String = str(res.get("state", ""))
-			if st == "ok":
-				_buffer = _buffer.slice(int(res.get("consumed", 4)))
+		var said := door.read(_buffer)
+		_buffer = _buffer.slice(int(said[1]))
+		match str(said[0]):
+			"prove":
+				_tcp.put_data(said[2])
+			"in":
 				return true
-			if st == "refused":
-				error = "The relay at %s: %s" % [where, str(res.get("reason", ""))]
+			"refused":
+				error = "The relay at %s: %s" % [where, str(said[2])]
 				return false
-			if st == "not_relay":
+			"not":
 				error = "%s isn't a Zenith relay" % where
 				return false
-		elif _buffer.size() >= 4:
-			var said := _buffer.slice(0, 4).get_string_from_ascii()
-			if said == RELAY_RCON:
-				_buffer = _buffer.slice(4)
-				return true
-			if said != RELAY_REFUSED:
-				error = "%s isn't a Zenith relay" % where
-				return false
-			if _buffer.size() >= 8:
-				var size := (_buffer[4] << 24) | (_buffer[5] << 16) | (_buffer[6] << 8) | _buffer[7]
-				if _buffer.size() >= 8 + size:
-					error = "The relay at %s: %s" % [where, _buffer.slice(8, 8 + size).get_string_from_utf8()]
-					return false
 		await tree.process_frame
 	error = "The relay at %s doesn't answer for RCON" % where
 	return false

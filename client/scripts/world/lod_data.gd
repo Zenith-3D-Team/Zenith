@@ -10,10 +10,19 @@ const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const ModelLods := preload("res://scripts/world/model_lods.gd")
+const MaterialRows := preload("res://scripts/world/material_rows.gd")
 
 const CHUNK := 32
+## The leaf pictures' mean brightness (far_bake_native.cpp LEAF_MEAN).
+const LEAF_MEAN := 0.85
+## A cone face's mean vertex colour factor (lod_mesher_native.cpp Mesher::trees: tip 1.08, base corners 0.76).
+const CONE_MEAN := (1.08 + 0.76 + 0.76) / 3.0
+## The far ground's pictures at the share of their brightness the near ground has (shaders/picture_gain.gdshaderinc).
+const PICTURE_GAIN := 0.8
 
 const CAT_NONE := 0
 const CAT_BUILDING := 1
@@ -358,6 +367,18 @@ class LodChunk extends RefCounted:
 		chunk.flags = arr[2]
 		return chunk
 
+	## This chunk's tiles again with its narrow strips of land and its rivers kept (DistantHorizonNative.bake_tiles).
+	func keep_shores(around: Array, protos_db: Object) -> void:
+		var nat := _dh_native()
+		if nat == null or protos_db == null or not nat.has_method(&"bake_tiles"):
+			return
+		var kinds_v: Variant = protos_db.get("tile_is_water")
+		if not kinds_v is PackedByteArray:
+			return
+		var kept: PackedInt32Array = nat.call(&"bake_tiles", res, around, kinds_v)
+		if kept.size() == tiles.size():
+			tiles = kept
+
 	static func _tile_beats(a: int, b: int) -> bool:
 		if b <= 0 and a > 0:
 			return true
@@ -474,6 +495,11 @@ class LodPalette extends RefCounted:
 	var ent_prio := PackedByteArray()
 	## 1 for Factorio's cliffs (type "cliff"), whose blocks are seated in their terrace (lod_mesher.gd KIND_CLIFF).
 	var ent_seat := PackedByteArray()
+	## Three an id: width and depth in tiles, and about the area one adds to its cells' density, for the
+	## buildings drawn one by one (lod_mesher.gd apart).
+	var ent_foot := PackedFloat32Array()
+	## Tree models not made yet, so their cones have no leaf colour: distant_horizon.gd asks for them.
+	var trees_waiting := PackedStringArray()
 
 	static func build(protos_db: Object, model_bakes := {}) -> LodPalette:
 		return from_snapshot(snapshot(protos_db, model_bakes))
@@ -482,9 +508,9 @@ class LodPalette extends RefCounted:
 	## model library's cache, the terrain textures' pictures, the packs), gathered on the main thread so
 	## from_snapshot() can run on a worker (distant_horizon.gd's palette refresh). Cheap: lookups only;
 	## the pictures' and meshes' sampling and the hash are left to from_snapshot().
-	static func snapshot(protos_db: Object, model_bakes := {}, cached := false) -> Dictionary:
+	static func snapshot(protos_db: Object, model_bakes := {}, cached := false, pre_sample_meshes := false) -> Dictionary:
 		if cached:
-			return _snapshot_cached(protos_db, model_bakes)
+			return _snapshot_cached(protos_db, model_bakes, pre_sample_meshes)
 		var tile_names: PackedStringArray = protos_db.tile_names if protos_db != null else PackedStringArray()
 		var tile_is_water: PackedByteArray = protos_db.tile_is_water if protos_db != null else PackedByteArray()
 		var tile_colors_src: PackedColorArray = protos_db.tile_colors if protos_db != null else PackedColorArray()
@@ -496,7 +522,7 @@ class LodPalette extends RefCounted:
 		for tid in range(1, tile_count):
 			var tname := str(tile_names[tid]) if tid < tile_names.size() else ""
 			var kind := int(looks[tid].x)
-			var rough: float = looks[tid].y
+			var rough: float = TerrainTextures.sky_shown(tname) if kind == 1 else float(looks[tid].y)
 			var img: Image = null
 			var mc := Color.MAGENTA
 			if kind != 3:
@@ -513,17 +539,18 @@ class LodPalette extends RefCounted:
 				if eid > max_eid:
 					max_eid = eid
 		sorted_eids.sort()
-		var ents: Array = []  # [eid, proto or null, classify, bake, loaded mesh, tree look]
+		var ents: Array = []  # [eid, proto or null, classify, bake, loaded mesh, tree look, tree leaves]
+		var waiting: Array = []
 		for eid in sorted_eids:
 			var p: ProtoDB.EntityProto = ent_dict[eid]
 			if p == null:
-				ents.append([eid, null, Vector3i.ZERO, null, null, {}])
+				ents.append([eid, null, Vector3i.ZERO, null, null, {}, []])
 				continue
 			var cls := LodChunk._classify_entity(p.name, p.type)
 			ents.append([eid, p, cls, _find_bake(p, model_bakes), _loaded_mesh_of(p),
-				NatureLooks.tree(p.name) if cls.x == CAT_TREE else {}])
+				NatureLooks.tree(p.name) if cls.x == CAT_TREE else {}, _tree_leaves(p.name, cls.x, waiting)])
 		return {"tile_names": tile_names, "tile_count": tile_count, "tile_colors_src_n": tile_colors_src.size(),
-			"tiles": tiles, "max_eid": max_eid, "ents": ents, "hash_head": _hash_head()}
+			"tiles": tiles, "max_eid": max_eid, "ents": ents, "hash_head": _hash_head(), "trees_waiting": waiting}
 
 	## Which tile and entity ids look different in `b` than in `a`: [tile ids, entity ids, all], `all`
 	## when the prototypes or their classes changed (every section is drawn again then).
@@ -568,8 +595,21 @@ class LodPalette extends RefCounted:
 	static var _snap_tiles: Array = []
 	static var _snap_ents_key := ""
 	static var _snap_ents: Array = []
+	static var _mesh_sample_cache := {}
 
-	static func _snapshot_cached(protos_db: Object, model_bakes: Dictionary) -> Dictionary:
+	static func _cached_mesh_sample(mesh: Mesh) -> Array:
+		if mesh == null:
+			return []
+		var mid := mesh.get_instance_id()
+		if _mesh_sample_cache.has(mid):
+			return _mesh_sample_cache[mid]
+		if _mesh_sample_cache.size() >= 4096:
+			_mesh_sample_cache.clear()
+		var sampled := _sample_mesh(mesh)
+		_mesh_sample_cache[mid] = sampled
+		return sampled
+
+	static func _snapshot_cached(protos_db: Object, model_bakes: Dictionary, pre_sample_meshes := false) -> Dictionary:
 		var tile_names: PackedStringArray = protos_db.tile_names if protos_db != null else PackedStringArray()
 		var tile_colors_src: PackedColorArray = protos_db.tile_colors if protos_db != null else PackedColorArray()
 		var ent_dict: Dictionary = protos_db.entities if protos_db != null else {}
@@ -591,7 +631,10 @@ class LodPalette extends RefCounted:
 				img = _terrain_image(str(tile_names[tid]) if tid < tile_names.size() else "")
 				if img == null:
 					mc = protos_db.tile_color(tid) if protos_db != null else Color.MAGENTA
-			tiles[tid] = [kind, look.y, img, mc]
+			var rough := look.y
+			if kind == 1:  # how much sky the water shows: lod_mesher_native.cpp hands it to the shader
+				rough = TerrainTextures.sky_shown(str(tile_names[tid]) if tid < tile_names.size() else "")
+			tiles[tid] = [kind, rough, img, mc]
 		var ekey := "%d|%d|%s" % [db_id, ent_dict.size(), head]
 		if ekey != _snap_ents_key:
 			var sorted_eids: Array[int] = []
@@ -610,13 +653,14 @@ class LodPalette extends RefCounted:
 					NatureLooks.tree(p.name) if cls.x == CAT_TREE else {}])
 			_snap_ents_key = ekey
 		var ents: Array = []
+		var waiting: Array = []
 		var max_eid := 0
 		for e: Array in _snap_ents:
 			var eid := int(e[0])
 			max_eid = maxi(max_eid, eid)
 			var p: ProtoDB.EntityProto = e[1]
 			if p == null:
-				ents.append([eid, null, Vector3i.ZERO, null, null, {}])
+				ents.append([eid, null, Vector3i.ZERO, null, null, {}, []])
 				continue
 			var mname: String = e[3]
 			var mesh_v: Variant = ModelLibrary._cache.get(p.name)
@@ -628,9 +672,66 @@ class LodPalette extends RefCounted:
 				if bake == null and mesh_v != null:
 					bake = model_bakes.get(mesh_v)
 			var loaded: Mesh = mesh_v if (mesh_v is Mesh and p.type != "tree" and p.type != "plant") else null
-			ents.append([eid, p, e[2], bake, loaded, e[4]])
+			var mesh_slot: Variant = loaded
+			if pre_sample_meshes:
+				if loaded == null or bake != null or not _curated_entity_look(p, (e[2] as Vector3i).x).is_empty():
+					mesh_slot = null
+				else:
+					mesh_slot = _cached_mesh_sample(loaded)
+			ents.append([eid, p, e[2], bake, mesh_slot, e[4], _tree_leaves(p.name, (e[2] as Vector3i).x, waiting)])
 		return {"tile_names": tile_names, "tile_count": tile_count, "tile_colors_src_n": tile_colors_src.size(),
-			"tiles": tiles, "max_eid": max_eid, "ents": ents, "hash_head": head}
+			"tiles": tiles, "max_eid": max_eid, "ents": ents, "hash_head": head, "trees_waiting": waiting}
+
+	## The model a tree species' cone takes its colour from: its first variant when it has variants.
+	static func _tree_model(name: String) -> String:
+		var variants: Array = ModelLibrary.variants_of(name) if ModelLibrary.model_variants and ModelPacks.is_ready() else []
+		return name if variants.is_empty() else str(variants[0])
+
+	## A tree species' leaf cards for its cone's colour: [[each leaf surface's vertex colours], their
+	## mean tint]. [] for no leaves (a dead tree), for --tree-far-light=old, and for a model not made
+	## yet, whose name goes to `waiting`.
+	static func _tree_leaves(name: String, cat: int, waiting: Array) -> Array:
+		if cat != CAT_TREE or Looks.tree_far_light_old:
+			return []
+		var model := _tree_model(name)
+		if not ModelLibrary._cache.has(model):
+			waiting.append(model)
+			return []
+		var mesh := ModelLibrary._cache[model] as Mesh
+		if mesh == null or not mesh.has_meta(ModelLods.ARRAYS_META):
+			return []
+		var kept: Array = mesh.get_meta(ModelLods.ARRAYS_META)
+		var colours: Array = []
+		var tints := PackedVector3Array()
+		for i in mini(mesh.get_surface_count(), kept.size()):
+			var material := mesh.surface_get_material(i)
+			var sm := material as ShaderMaterial
+			if sm == null or sm.shader != ModelLods.LeafShader or not kept[i][Mesh.ARRAY_COLOR] is PackedColorArray:
+				continue
+			colours.append(kept[i][Mesh.ARRAY_COLOR])
+			if tints.is_empty():
+				var rows := MaterialRows.rows(material)
+				tints = ModelLods.leaf_tints_of(rows if not rows.is_empty() else [material])
+		if colours.is_empty():
+			return []
+		var tint := Vector3.ZERO if not tints.is_empty() else Vector3.ONE
+		for t in tints:
+			tint += t / float(tints.size())
+		return [colours, tint]
+
+	## The colour a tree's close leaf cards have on average (vertex colour, 0.65 of its occlusion, the
+	## leaf pictures' mean, the tree's tint), linear; alpha 0 for none.
+	static func _leaf_colour(leaves: Array) -> Color:
+		var sum := Vector3.ZERO
+		var n := 0
+		for colours: PackedColorArray in (leaves[0] if not leaves.is_empty() else []):
+			for c: Color in colours:
+				sum += Vector3(c.r, c.g, c.b) * lerpf(1.0, c.a, 0.65)
+			n += colours.size()
+		if n == 0:
+			return Color(0, 0, 0, 0)
+		sum *= (leaves[1] as Vector3) * (LEAF_MEAN / float(n))
+		return Color(sum.x, sum.y, sum.z, 1.0)
 
 	## build()'s work from snapshot(): touches nothing shared, so it may run on a worker thread.
 	static func from_snapshot(snap: Dictionary) -> LodPalette:
@@ -657,7 +758,7 @@ class LodPalette extends RefCounted:
 			else:
 				var tex_col := _image_average_linear(rec[2])
 				if tex_col.a >= 0.0:
-					var gain := 0.95 if kind == 1 else 0.80
+					var gain := TerrainTextures.water_gain() if kind == 1 else PICTURE_GAIN
 					pal.tile_colors[tid] = Color(tex_col.r * gain, tex_col.g * gain, tex_col.b * gain, 1.0)
 				else:
 					var mc: Color = rec[3]
@@ -678,6 +779,7 @@ class LodPalette extends RefCounted:
 		pal.ent_glow.resize(ent_count)
 		pal.ent_prio.resize(ent_count)
 		pal.ent_seat.resize(ent_count)
+		pal.ent_foot.resize(ent_count * 3)
 		pal.ent_top_colors[0] = Color.BLACK
 		pal.ent_side_colors[0] = Color.BLACK
 		pal.ent_heights[0] = 0.0
@@ -702,6 +804,12 @@ class LodPalette extends RefCounted:
 			pal.ent_prio[eid] = prio
 			pal.ent_glow[eid] = glow
 			pal.ent_seat[eid] = 1 if p.type == "cliff" else 0
+			var box: Vector2 = p.box_max - p.box_min
+			var foot := Vector2(maxf(float(p.tile_size.x), roundf(box.x)), maxf(float(p.tile_size.y), roundf(box.y)))
+			pal.ent_foot[eid * 3] = foot.x
+			pal.ent_foot[eid * 3 + 1] = foot.y
+			# The bridge counts with the collision box, which the client isn't told: about half a tile less a side.
+			pal.ent_foot[eid * 3 + 2] = maxf(foot.x - 0.5, 0.5) * maxf(foot.y - 0.5, 0.5)
 
 			var base_h := Visuals.height_for(p)
 			if cat == CAT_POLE:
@@ -710,7 +818,8 @@ class LodPalette extends RefCounted:
 					_apply_curated(pal, eid, cat, base_h, pole_cur)
 					continue
 
-			var baked := _sample_bake(e[3])
+			# (The shelf behind Nauvis' thin cliffs lies in the ground, or as a code far below it: no colour of theirs.)
+			var baked := _sample_bake(e[3], GroundHeight.CLIFF_SHELF_FROM if p.type == "cliff" else -INF)
 			if not baked.is_empty():
 				pal.ent_top_colors[eid] = baked[0]
 				pal.ent_side_colors[eid] = baked[1]
@@ -724,7 +833,7 @@ class LodPalette extends RefCounted:
 				_apply_curated(pal, eid, cat, base_h, curated)
 				continue
 
-			var loaded := _sample_mesh(e[4])
+			var loaded: Array = (e[4] as Array) if (e[4] is Array) else _sample_mesh(e[4])
 			if not loaded.is_empty():
 				pal.ent_top_colors[eid] = loaded[0]
 				pal.ent_side_colors[eid] = loaded[1]
@@ -762,6 +871,17 @@ class LodPalette extends RefCounted:
 				pal.ent_side_colors[eid] = Color(base.r * 0.78, base.g * 0.78, base.b * 0.78, 1.0)
 				pal.ent_metal[eid] = 0.35
 				pal.ent_rough[eid] = 0.65
+
+		# A tree with leaves: its cone is their colour, whichever of the above gave the rest (the far
+		# bake mixes its bark in, the leaf picture's mean is a muddy brown).
+		for e: Array in snap["ents"]:
+			var leaf := _leaf_colour(e[6])
+			if leaf.a <= 0.0:
+				continue
+			var eid := int(e[0])
+			pal.ent_top_colors[eid] = Color(leaf.r / CONE_MEAN, leaf.g / CONE_MEAN, leaf.b / CONE_MEAN, 1.0)
+			pal.ent_side_colors[eid] = Color(leaf.r * 0.65, leaf.g * 0.65, leaf.b * 0.65, 1.0)
+		pal.trees_waiting = PackedStringArray(snap["trees_waiting"])
 
 		pal.proto_hash = _hash_finish(str(snap["hash_head"]), tile_names, ent_pairs, (snap["ents"] as Array).size())
 		return pal
@@ -923,7 +1043,8 @@ class LodPalette extends RefCounted:
 			return model_bakes[mesh]
 		return null
 
-	static func _sample_bake(bake: Variant) -> Array:
+	## `from`: what lies lower doesn't count.
+	static func _sample_bake(bake: Variant, from := -INF) -> Array:
 		if bake == null or not (bake is Object):
 			return []
 		var b: Object = bake
@@ -940,12 +1061,18 @@ class LodPalette extends RefCounted:
 		var max_y := -INF
 		if has_solid:
 			for v in v_solid:
+				if v.y < from:
+					continue
 				min_y = minf(min_y, v.y)
 				max_y = maxf(max_y, v.y)
 		if has_crown:
 			for v in v_crown:
+				if v.y < from:
+					continue
 				min_y = minf(min_y, v.y)
 				max_y = maxf(max_y, v.y)
+		if min_y > max_y:
+			return []
 		var mid_y := (min_y + max_y) * 0.5
 		var height := maxf(max_y - min_y, 0.05)
 
@@ -959,6 +1086,8 @@ class LodPalette extends RefCounted:
 
 		if has_solid:
 			for i in v_solid.size():
+				if v_solid[i].y < from:
+					continue
 				var c := c_solid[i]
 				var lin := Vector3(c.r * c.r, c.g * c.g, c.b * c.b)
 				if v_solid[i].y >= mid_y:
@@ -982,6 +1111,8 @@ class LodPalette extends RefCounted:
 					tsum += t
 				leaf_tint = tsum / float(lts.size())
 			for i in v_crown.size():
+				if v_crown[i].y < from:
+					continue
 				var c := c_crown[i]
 				var lin := Vector3(c.r * c.r * leaf_tint.x, c.g * c.g * leaf_tint.y, c.b * c.b * leaf_tint.z)
 				if v_crown[i].y >= mid_y:

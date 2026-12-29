@@ -4,6 +4,8 @@ chooser's groups, a logistic chest's request settings), and with --machine-galle
 machine whose window tools/ui_reference compares.
 """
 
+import mock_space
+
 # name, type, width, height (selection box), colour: merged into mock_server.ENTITY_PROTOS.
 ENTITY_PROTOS = [
     ("steel-chest", "container", 1, 1, (150, 150, 160)),
@@ -46,6 +48,17 @@ FLUID_RECIPES = {
                                 [["fluid", "heavy-oil", 25], ["fluid", "light-oil", 45], ["fluid", "petroleum-gas", 55]]),
     "lubricant": ([["fluid", "heavy-oil", 10]], [["fluid", "lubricant", 10]]),
     "tungsten-plate": ([["item", "tungsten-ore", 4], ["fluid", "sulfuric-acid", 10]], [["item", "tungsten-plate", 1]]),
+}
+# Recipes with results by chance: ingredients, products (their average amounts), the chances beside them (products.lua detail:
+# [chance, lowest, highest, chance of one more?]), seconds. The numbers are the prototypes' (space-age recipe.lua: scrap gives at
+# most one of twelve things; the recycler gives half of what an item was made of: one plate or none from a gear wheel).
+SCRAP = [("iron-gear-wheel", 0.2), ("solid-fuel", 0.07), ("concrete", 0.06), ("ice", 0.05), ("steel-plate", 0.04), ("battery", 0.04),
+         ("stone", 0.04), ("advanced-circuit", 0.03), ("copper-cable", 0.03), ("processing-unit", 0.02),
+         ("low-density-structure", 0.01), ("holmium-ore", 0.01)]
+CHANCE_RECIPES = {
+    "scrap-recycling": ([["item", "scrap", 1]], [["item", name, chance] for name, chance in SCRAP],
+                        [[chance, 1, 1] for _, chance in SCRAP], 0.2),
+    "iron-gear-wheel-recycling": ([["item", "iron-gear-wheel", 1]], [["item", "iron-plate", 0.5]], [[1, 0, 1, 0.5]], 0.03125),
 }
 # Item groups of the recipe chooser: recipe -> [group, group order, subgroup key, order].
 GROUPS = {
@@ -116,7 +129,7 @@ GALLERY = [
     ("cryogenic-plant", -28.5, 55.5, {"status": "no_recipe", "inv": {"input": {}, "output": {}, "modules": {}}, "mods": 8}),
     ("biochamber", -23.5, 55.5, {"status": "no_recipe", "inv": {"input": {}, "output": {}, "modules": {}, "fuel": {}}, "mods": 4,
                                  "bn": 0}),
-    ("recycler", -19.5, 55.5, {"status": "no_ingredients", "inv": {"input": {}, "output": {}, "modules": {}}, "mods": 4,
+    ("recycler", -19.5, 55.5, {"recipe": "scrap-recycling", "status": "no_ingredients", "inv": {"input": {}, "output": {}, "modules": {}}, "mods": 4,
                                "out_slots": 12}),
     ("crusher", -16.5, 55.5, {"status": "no_recipe", "inv": {"input": {}, "output": {}, "modules": {}}, "mods": 2}),
     ("biolab", -40.5, 63.5, {"status": "no_research_in_progress", "inv": {"input": {}, "modules": {}}, "mods": 4,
@@ -176,6 +189,9 @@ def slot_count(m, role, default, entity_type=""):
 
 
 def recipe_details(name, machine_recipes):
+    if name in CHANCE_RECIPES:
+        i, o, od, e = CHANCE_RECIPES[name]
+        return {"i": i, "o": o, "e": e, "od": od}
     if name in FLUID_RECIPES:
         i, o = FLUID_RECIPES[name]
         return {"i": i, "o": o, "e": 5}
@@ -236,14 +252,19 @@ def fill(msg, entity, m, kind, machine_recipes, smelting, with_lists):
                 names.add(sec["g"])
         msg["lgs"] = sorted(names)
     if kind == "silo":
-        m.setdefault("sec", [])
+        m.setdefault("sec", [SILO_OWN()])
         weights = {"space-platform-starter-pack": 1000000}
         rocket = m["inv"].get("rocket", {})
         msg["rw"] = [sum(weights.get(k, 10000) * v for k, v in rocket.items()), 1000000]
     if "sec" in m:
-        msg["lc"] = {"tu": m.get("tu", 0), "sec": m["sec"]}
+        msg["lc"] = {"tu": m.get("tu", 0), "sec": mock_space.counted(m["sec"])}
         if m.get("lg", {}).get("mode") == "requester":
             msg["lc"]["rb"] = m.get("rb", 0)
+
+
+def SILO_OWN():
+    """The section a silo has from the start, for what the platforms ask: never manual."""
+    return {"i": 1, "g": "", "on": 1, "m": 1, "man": 0, "f": []}
 
 
 def command(game, t, msg):
@@ -254,7 +275,7 @@ def command(game, t, msg):
         return False
     m = game.machine(entity)
     if m is not None and entity.type == "rocket-silo":
-        m.setdefault("sec", [])
+        m.setdefault("sec", [SILO_OWN()])
     with_requests = ("logistic-container", "rocket-silo", "roboport", "spider-vehicle") if t == "set_section" else (
         "logistic-container", "rocket-silo", "cargo-landing-pad", "roboport", "spider-vehicle")
     if m is None or "sec" not in m or entity.type not in with_requests:
@@ -268,6 +289,7 @@ def command(game, t, msg):
             if msg.get(k) in (0, 1):
                 m[k] = msg[k]
         return True
+    msg = mock_space.as_list(m["sec"], msg)
     i = int(msg.get("i", 0))
     if msg.get("del") == 1:
         if 1 <= i <= len(m["sec"]):

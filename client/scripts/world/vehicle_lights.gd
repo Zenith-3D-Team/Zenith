@@ -23,6 +23,7 @@ extends RefCounted
 
 const Avatar := preload("res://scripts/player/avatar.gd")
 const Switches := preload("res://scripts/switches.gd")
+const LampColor := preload("res://scripts/world/lamp_color.gd")
 
 static var enabled := Switches.on("--vehicle-lights")
 static var glare_enabled := Switches.on("--headlight-glare")
@@ -114,7 +115,7 @@ static func build(type: String) -> Node3D:
 	if not ring.is_empty():
 		var omni := OmniLight3D.new()
 		omni.name = "Round"
-		omni.light_color = Color(1.0, 0.86, 0.68)
+		omni.light_color = LampColor.of(Color(1.0, 0.86, 0.68))
 		# The character's round light (size 25, intensity 0.4) is the lantern's 11 tiles and 1.8.
 		omni.omni_range = 11.0 * float(ring[0]) / 25.0
 		omni.position = Vector3(0.0, Avatar.LANTERN_HEIGHT, 0.0)
@@ -184,8 +185,8 @@ static func lamp_points(meshes: Array[MeshInstance3D]) -> Array[Vector3]:
 	return out
 
 
-static func glare_material(tint: Color) -> ShaderMaterial:
-	var key := tint.to_html(false)
+static func glare_material(tint: Color, white := 0.35) -> ShaderMaterial:
+	var key := "%s %.2f" % [tint.to_html(false), white]
 	if _glare_mats.has(key):
 		return _glare_mats[key]
 	if _glare_shader == null:
@@ -193,7 +194,7 @@ static func glare_material(tint: Color) -> ShaderMaterial:
 		_glare_shader.code = GLARE_SHADER
 	var mat := ShaderMaterial.new()
 	mat.shader = _glare_shader
-	mat.set_shader_parameter("tint", Vector3(tint.r, tint.g, tint.b).lerp(Vector3.ONE, 0.35))
+	mat.set_shader_parameter("tint", Vector3(tint.r, tint.g, tint.b).lerp(Vector3.ONE, white))
 	_glare_mats[key] = mat
 	return mat
 

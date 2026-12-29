@@ -31,6 +31,10 @@
 -- pipelines round it read the tick after (storage.f3d.al_pspots), what they find kept in storage.f3d.al_pipe,
 -- and `al` goes at once when that changes. Every listed entity is read again as `al` is made, so a pipeline a
 -- pump has split goes then. `pipe_alerts` (perf.lua) off: none.
+--
+-- Programmable speakers with "Show alert" (`custom`): speakers.lua reads them; an entry says besides the entity its
+-- message, its icon ([type, name, quality?], "" none) and whether it shows on the map. `al` goes at once for a new one.
+-- Mods' custom alerts (mod_alerts.lua) stand in the same kind, for a real player and a client that says `calerts`.
 
 local transport = require("scripts.transport")
 local world = require("scripts.world")
@@ -44,6 +48,10 @@ local fluids_power = require("scripts.fluids_power")
 local pipelines = require("scripts.pipelines")
 local profile = require("scripts.profile")
 local budget = require("scripts.budget")
+local speakers = require("scripts.speakers")
+local barrier = require("scripts.barrier")
+local map = require("scripts.map")
+local mod_alerts = require("scripts.mod_alerts")
 
 local M = {}
 
@@ -64,7 +72,7 @@ local ENTITIES_PER_TICK = 40 -- and entities checked (a ghost counts 4)
 local PASS_INTERVAL = 600
 -- How long an event alert stays after its last event (ticks); Factorio's own timings aren't in
 -- the API, these are close to what the game shows.
-local LIFETIME = { destroyed = 30 * 60, attack = 5 * 60, fire = 5 * 60 }
+local LIFETIME = { destroyed = 30 * 60, attack = 5 * 60, fire = 5 * 60, expansion = 30 * 60 }
 
 -- Machines whose status says no power, no fuel, output full or nothing to mine.
 local PASS_TYPES = { "ammo-turret", "entity-ghost", "assembling-machine", "furnace", "mining-drill", "lab", "inserter",
@@ -188,7 +196,24 @@ local function state()
   local s = storage.f3d
   s.al = s.al or { destroyed = {}, attack = {}, fire = {}, hurt = {} }
   s.al.hurt = s.al.hurt or {}
+  s.al.expansion = s.al.expansion or {}  -- (a save from before it)
   return s.al
+end
+
+-- What a machine without fuel lacks, by prototype name: "no_fuel", or its burner's usage when that isn't fuel
+-- ("nutrients" a biochamber's, "food" a captive spawner's: Factorio draws the usage's own icon).
+local fuel_words = {}
+local function burner_usage_name(e)
+  return e.prototype.burner_prototype.burner_usage.name
+end
+local function fuel_word(name, e)
+  local word = fuel_words[name]
+  if not word then
+    local ok, usage = pcall(burner_usage_name, e)
+    word = ok and usage ~= "fuel" and usage or "no_fuel"
+    fuel_words[name] = word
+  end
+  return word
 end
 
 -- [x, y, surface index, name (a ghost's: what it will build), unit, subject?]
@@ -197,9 +222,9 @@ local function entry(e, extra, unit)
   local u = unit or e.unit_number
   local px, py = obs_cache.pos_xy(e, u)
   local name = etype == "entity-ghost" and e.ghost_name or e.name
-  local rec = { world.fixed(px), world.fixed(py), e.surface.index, name, u or 0 }
+  local rec = { world.fixed(px), world.fixed(py), e.surface_index, name, u or 0 }
   if extra then
-    rec[6] = extra
+    rec[6] = extra == "no_fuel" and fuel_word(name, e) or extra
   end
   subjects[rec] = e
   return rec
@@ -264,8 +289,15 @@ local function remember(list, key, value)
   end
 end
 
+-- By index: a damage or death event asks this several times over, and each `.force` is one more object for the
+-- collector (in a fight some 90 a tick).
+local function own_index()
+  local c = puppet.get()
+  return c and c.force_index or game.forces.player.index
+end
+
 local function ours(e)
-  return e.valid and e.force and e.force.name == force().name
+  return e.valid and e.force_index == own_index()
 end
 
 function M.on_damaged(event)
@@ -274,19 +306,28 @@ function M.on_damaged(event)
     return
   end
   local al = state()
-  local by = event.force
-  if ours(e) and by and by.name ~= e.force.name then
-    local rec = al.attack[key_of(e)] or {}
-    rec.t = game.tick
-    rec.e = entry(e)
-    remember(al.attack, key_of(e), rec)
-    if e.unit_number then
-      remember(al.hurt, e.unit_number, e)
+  -- One record per entity and tick: the next `al` is built from on_tick, after every hit of this one.
+  local key = key_of(e)
+  local rec = al.attack[key]
+  if not (rec and rec.t == game.tick) then
+    local by = event.force
+    if ours(e) and by and by.index ~= e.force_index then
+      rec = rec or {}
+      rec.t = game.tick
+      rec.e = entry(e)
+      remember(al.attack, key, rec)
+      if e.unit_number then
+        remember(al.hurt, e.unit_number, e)
+      end
     end
   end
   local cause = event.cause
-  if cause and cause.valid and cause.type:find("turret") and ours(cause) then
-    remember(al.fire, key_of(cause), { t = game.tick, e = entry(cause) })
+  if cause and cause.valid and cause.type:find("turret") then
+    local shot = key_of(cause)
+    local fired = al.fire[shot]
+    if not (fired and fired.t == game.tick) and ours(cause) then
+      remember(al.fire, shot, { t = game.tick, e = entry(cause) })
+    end
   end
 end
 
@@ -302,6 +343,28 @@ function M.on_died(event)
   if e.unit_number then
     al.hurt[e.unit_number] = nil
   end
+end
+
+-- Factorio's "Enemy expansion base detected" (expansion_base_built): LuaPlayer.get_alerts needs a player, so the
+-- game's own event stands in, for a base on a chunk the force has charted. One entry a chunk: a base is many
+-- buildings. `expansion_alerts` (perf.lua) off: none.
+function M.on_base_built(event)
+  local e = event.entity
+  if not (storage.f3d.client and e and e.valid and perf.on("expansion_alerts")) then
+    return
+  end
+  local own = force()
+  if e.force_index == own.index then
+    return
+  end
+  local p = e.position
+  local cx, cy = math.floor(p.x / 32), math.floor(p.y / 32)
+  if not map.chunk_charted(e.surface, own, cx, cy) then
+    return
+  end
+  local al = state()
+  remember(al.expansion, e.surface.index .. ":" .. cx .. "," .. cy, { t = game.tick, e = entry(e) })
+  storage.f3d.al_dirty = true
 end
 
 ---------------------------------------------------------------------------------------------
@@ -365,6 +428,19 @@ local function networks_at(e)
 end
 
 -- A ghost inside a construction area: missing the item to build it, or no robot free to.
+-- Whether a network holds the item in any quality (a bare name counts normal quality alone).
+local function any_quality(net, item)
+  if net.get_item_count(item) > 0 then
+    return true
+  end
+  for quality in pairs(prototypes.quality) do
+    if quality ~= "normal" and net.get_item_count({ name = item, quality = quality }) > 0 then
+      return true
+    end
+  end
+  return false
+end
+
 local function check_ghost(g, found)
   local nets = networks_at(g)
   if #nets == 0 then
@@ -374,7 +450,7 @@ local function check_ghost(g, found)
   local item = items[1] and (items[1].name or items[1])
   local have, free = false, false
   for _, net in pairs(nets) do
-    if item and net.get_item_count(item) > 0 then
+    if item and net.get_item_count({ name = item, quality = g.quality.name }) > 0 then
       have = true
     end
     if net.available_construction_robots > 0 then
@@ -435,7 +511,7 @@ local next_pass = 0
 -- alerts_quiet (perf.lua): most chunks of a surface hold none of the force's machines (0.36 ms on 97% of
 -- the owner's ticks went on them). A chunk the pass found none in is looked in again only every
 -- EMPTY_EVERY'th pass, or once something is built, mined or changed there (tracker.listeners); a pass
--- passing over one counts it as EMPTY_COST of a chunk. And the pass steps once a tick, not once per
+-- passing over one counts it as EMPTY_COST of a chunk. And the pass steps once a tick for a force, not once per
 -- client (its results only feed `al`, so module-local is fine), waiting PASS_INTERVAL after a pass
 -- finishes so a big base doesn't run passes back-to-back. empty: si -> { cx * 65536 + cy -> true }.
 local EMPTY_EVERY = 10
@@ -443,6 +519,12 @@ local EMPTY_COST = 0.25
 local empty = {}
 local passes = 0
 local stepped_at = -1
+
+-- All of these, `scans` and the train scan are of one force: that of the client whose turn it is (take_desk). Another
+-- force's wait here, by its name. They were one for all clients, so on a server with two teams the second was shown
+-- the first one's warnings.
+local desks = {}
+local desk_name
 
 local function chunk_key(cx, cy)
   return cx * 65536 + cy
@@ -551,7 +633,7 @@ end
 -- fluids_power's read: the force's warned machines in the focus square, replacing the last.
 fluids_power.listeners[#fluids_power.listeners + 1] = function(si, f, r, unplugged, warn)
   local s = storage.f3d
-  local fname = force().name
+  local findex = own_index()
   local old = s.al_near
   local new = { si = si, x0 = world.fixed(f.x - r), y0 = world.fixed(f.y - r), x1 = world.fixed(f.x + r),
     y1 = world.fixed(f.y + r) }
@@ -560,7 +642,7 @@ fluids_power.listeners[#fluids_power.listeners + 1] = function(si, f, r, unplugg
     local set = {}
     local list = kind == "unplugged" and unplugged or (near_on(kind) and warn and warn[kind]) or {}
     for _, e in ipairs(list) do
-      if obs_cache.valid(e) and e.unit_number and e.force and e.force.name == fname then
+      if obs_cache.valid(e) and e.unit_number and e.force_index == findex then
         set[e.unit_number] = e
       end
     end
@@ -588,9 +670,14 @@ tracker.listeners[#tracker.listeners + 1] = function(entity)
     return
   end
   local p = entity.position
-  local es = empty[entity.surface.index]
-  if es then
-    es[chunk_key(math.floor(p.x / 32), math.floor(p.y / 32))] = nil
+  local si, k = entity.surface.index, chunk_key(math.floor(p.x / 32), math.floor(p.y / 32))
+  if empty[si] then
+    empty[si][k] = nil
+  end
+  for _, d in pairs(desks) do
+    if d.empty[si] then
+      d.empty[si][k] = nil
+    end
   end
   local near = storage.f3d.al_near
   if near and near.si == entity.surface.index and perf.on("pipe_alerts")
@@ -809,25 +896,25 @@ local function look_at_pipe_spots()
   end
 end
 
-local function add_pipeline_entry(out, segs, e, rec)
+local function add_pipeline_entry(out, segs, e, rec, make)
   if e and e.valid and pipelines.overextended(e) then
     local seg = pipelines.segment(e)
     if seg and not segs[seg] then
       segs[seg] = true
-      out[#out + 1] = rec or entry(e, "pipeline_overextended")
+      out[#out + 1] = rec or (make or entry)(e, "pipeline_overextended")
     end
   end
 end
 
 -- The overextended pipelines: the pass's and the spots' entities still overextended, one a segment.
-local function pipeline_list()
+local function pipeline_list(make)
   if not perf.on("pipe_alerts") then
     return {}
   end
   local out, segs = {}, {}
   local s = storage.f3d
   for _, e in pairs(s.al_pipe or {}) do
-    add_pipeline_entry(out, segs, e)
+    add_pipeline_entry(out, segs, e, nil, make)
   end
   for _, rec in ipairs(scans.pipeline or {}) do
     add_pipeline_entry(out, segs, subjects[rec], rec)
@@ -1000,30 +1087,115 @@ local function repair_item_names()
   return repair_items
 end
 
--- Damaged buildings in a construction area with no repair packs anywhere in its networks.
-local function scan_repair()
-  local al = state()
-  local out = {}
-  local packs = repair_item_names()
-  for unit, e in pairs(al.hurt) do
-    if not e.valid or e.get_health_ratio() == nil or e.get_health_ratio() >= 1 then
-      al.hurt[unit] = nil
-    else
-      local nets = networks_at(e)
-      local have = #nets == 0
-      for _, net in pairs(nets) do
-        for _, p in ipairs(packs) do
-          if net.get_item_count(p) > 0 then
-            have = true
-          end
+-- Whether a network is roboports' and not a personal roboport's, from one of its cells: a network's cells are all one or
+-- the other. `net.cells` makes an object for every roboport (a base's network: hundreds, 0.4 ms a building asked).
+local function roboports_network(net, pos)
+  local cell = net.find_cell_closest_to(pos)
+  return not (cell and cell.valid and cell.mobile)
+end
+
+-- Whether any network of the force could leave a damaged building without a repair pack: one that holds none and
+-- isn't only personal roboports. With none, the scan has nothing to list, and it
+-- needn't ask for each building's networks (60 ms in one tick at a wall under attack, 500 walls hurt).
+local function lacking_network(packs)
+  for _, nets in pairs(force().logistic_networks or {}) do
+    for _, net in pairs(nets) do
+      local lacks = true
+      for _, p in ipairs(packs) do
+        if any_quality(net, p) then
+          lacks = false
+          break
         end
       end
-      if not have then
-        out[#out + 1] = entry(e)
+      if lacks and roboports_network(net, { x = 0, y = 0 }) then
+        return true
       end
     end
   end
-  scans.no_repair = out
+  return false
+end
+
+-- Damaged buildings in a construction area with no repair packs anywhere in its networks. One building's networks
+-- cost some 0.1 ms to ask, and a wall under attack has hundreds hurt: a pass over them is spread over ticks, at most
+-- REPAIR_ASKS asked a tick (500 walls within a second), and its list shown when it ends. A pass that asks for none
+-- (every network has a pack) or for no more than a tick's worth ends the tick it starts. It is kept in storage: it
+-- forgets repaired entities there, on the same ticks for every peer.
+local REPAIR_ASKS = 10
+local ASK_COST = 10  -- in looks at an entity's health, what a tick's budget counts
+
+local function start_repair()
+  local al = state()
+  al.repair = al.repair or {}
+  if al.repair[desk_name] then
+    return
+  end
+  local list = {}
+  for unit in pairs(al.hurt) do
+    list[#list + 1] = unit
+  end
+  al.repair[desk_name] = { list = list, i = 1, out = {},
+    lacking = #list > 0 and lacking_network(repair_item_names()) }
+end
+
+local function step_repair(budget)
+  local al = state()
+  local job = al.repair and al.repair[desk_name]
+  if not job or job.t == game.tick then
+    return
+  end
+  job.t = game.tick
+  local packs = repair_item_names()
+  local own = own_index()
+  local list, i = job.list, job.i
+  while i <= #list and budget > 0 do
+    local unit = list[i]
+    i = i + 1
+    budget = budget - 1
+    local e = al.hurt[unit]  -- (nil: died since the pass began)
+    if e then
+      local ratio = e.valid and e.get_health_ratio()
+      if not ratio or ratio >= 1 then
+        al.hurt[unit] = nil
+      elseif job.lacking or e.force_index ~= own then
+        budget = budget - (ASK_COST - 1)
+        -- (The search gives the networks whose construction area holds it; a personal roboport's don't count.)
+        local pos = e.position
+        local any, have = false, false
+        for _, net in pairs(find_nets(e.surface, pos, e.force)) do
+          if roboports_network(net, pos) then
+            any = true
+            for _, p in ipairs(packs) do
+              if any_quality(net, p) then
+                have = true
+                break
+              end
+            end
+          end
+          if have then
+            break
+          end
+        end
+        if any and not have then
+          job.out[#job.out + 1] = entry(e)
+        end
+      end
+    end
+  end
+  job.i = i
+  if i > #list then
+    scans.no_repair = job.out
+    al.repair[desk_name] = nil
+  end
+end
+
+-- The whole pass at once (M.current: /c and live_check).
+local function scan_repair_now()
+  local al = state()
+  if al.repair then
+    al.repair[desk_name] = nil
+  end
+  start_repair()
+  step_repair(math.huge)
 end
 
 local function loco_out_of_fuel(loco)
@@ -1127,7 +1299,36 @@ local function step_train_scan(t)
   end
 end
 
+-- Three of Factorio's alerts nothing else tells a mod of (no status, no event): unclaimed cargo, a platform that
+-- can't place a tile, fluids mixed. LuaPlayer.get_alerts has them for a player, so only where the character is a
+-- player's (puppet.owner). `owner_alerts` (perf.lua) off: none.
+local OWNER_KINDS = { unclaimed = "unclaimed_cargo", platform_tiles = "platform_tile_building_blocked",
+  fluid_mixing = "fluid_mixing" }
+
+local function scan_owner()
+  local owner = perf.on("owner_alerts") and puppet.owner()
+  for kind, alert_name in pairs(OWNER_KINDS) do
+    local out = {}
+    local id = owner and defines.alert_type[alert_name]
+    for si, by_type in pairs(id and owner.get_alerts({ type = id }) or {}) do
+      for _, list in pairs(by_type) do
+        for _, alert in pairs(list) do
+          local target = alert.target
+          if target and target.valid then
+            out[#out + 1] = entry(target)
+          elseif alert.position then
+            out[#out + 1] = { world.fixed(alert.position.x), world.fixed(alert.position.y), si,
+              alert.prototype and alert.prototype.name or "", 0 }
+          end
+        end
+      end
+    end
+    scans[kind] = out
+  end
+end
+
 local function scan_platforms()
+  scan_owner()
   local path, storage_full = {}, {}
   local ok, platforms = pcall(force_platforms, force())
   for _, p in pairs(ok and platforms or {}) do
@@ -1298,15 +1499,15 @@ local function scan_logistics_now()
   scan_logistics(true)
 end
 
-local SCANS = { scan_repair, scan_trains, scan_platforms, scan_logistics_tick }
-local SCANS_NOW = { scan_repair, scan_trains_all, scan_platforms, scan_logistics_now }
+local SCANS = { start_repair, scan_trains, scan_platforms, scan_logistics_tick }
+local SCANS_NOW = { scan_repair_now, scan_trains_all, scan_platforms, scan_logistics_now }
 
 ---------------------------------------------------------------------------------------------
 
 -- The order of Factorio's alert bar, then the machine warnings.
-local ORDER = { "destroyed", "attack", "fire", "no_ammo", "no_material", "no_robots", "no_repair", "no_storage",
+local ORDER = { "destroyed", "attack", "fire", "no_ammo", "custom", "no_material", "no_robots", "no_repair", "no_storage",
   "train_fuel", "train_path", "train_dest_full", "platform_path", "platform_storage", "collector", "no_roboport_storage", "launch",
-  "pipeline", "unplugged", "no_fuel", "output_full", "depleted", "no_network" }
+  "pipeline", "expansion", "unclaimed", "platform_tiles", "fluid_mixing", "unplugged", "no_fuel", "output_full", "depleted", "no_network" }
 
 local function from_events(al, kind)
   local list = {}
@@ -1318,6 +1519,34 @@ local function from_events(al, kind)
     end
   end
   return list
+end
+
+-- The programmable speakers' alerts: [x, y, surface index, name, unit, message, icon, on the map 0/1].
+local function custom_list()
+  local out = {}
+  for _, unit in ipairs(speakers.units()) do
+    out[#out + 1] = speakers.alert_entry(unit)
+  end
+  for _, rec in ipairs(mod_alerts.list()) do
+    out[#out + 1] = rec
+  end
+  return out
+end
+
+-- Of a speaker alerts' list as picked, what fits beside the other kinds in one datagram: messages are long (200 bytes,
+-- and up to six for a character that isn't ASCII).
+local CUSTOM_BYTES = 9000
+
+local function custom_shown(shown)
+  local out, bytes = {}, 0
+  for i, rec in ipairs(shown) do
+    bytes = bytes + 120 + 3 * #mod_alerts.text(rec[6])
+    if i > 1 and bytes > CUSTOM_BYTES then
+      break
+    end
+    out[i] = rec
+  end
+  return out
 end
 
 -- A near kind's machines: the pass's outside the focus square, the last read's inside it.
@@ -1367,6 +1596,8 @@ local function message_sorted()
     local list
     if LIFETIME[kind] then
       list = from_events(al, kind)
+    elseif kind == "custom" then
+      list = custom_list()
     elseif kind == "pipeline" then
       list = pipeline_list()
     elseif NEAR[kind] then
@@ -1383,6 +1614,9 @@ local function message_sorted()
       local shown = {}
       for i = 1, math.min(#list, PER_KIND) do
         shown[i] = list[i]
+      end
+      if kind == "custom" then
+        shown = custom_shown(shown)
       end
       l[#l + 1] = { kind, #list, shown }
     end
@@ -1574,6 +1808,9 @@ local function message_topk()
     local count, shown
     if LIFETIME[kind] then
       count, shown = pick(from_events(al, kind), si, fx, fy, false, nil)
+    elseif kind == "custom" then
+      count, shown = pick(custom_list(), si, fx, fy, false, nil)
+      shown = custom_shown(shown)
     elseif kind == "pipeline" then
       local tp = profile.start()
       count, shown = pick(pipeline_list(), si, fx, fy, false, nil)
@@ -1627,9 +1864,250 @@ local function message()
   return message_sorted()
 end
 
+-- Takes out what the client's force has (desks), once a tick for each client: with one force a name compared.
+local function take_desk()
+  local name = force().name
+  if name == desk_name then
+    return
+  end
+  if desk_name then
+    desks[desk_name] = { scans = scans, pass = pass, next_pass = next_pass, empty = empty, passes = passes,
+      stepped_at = stepped_at, train_scan = train_scan, train_scan_at = train_scan_at }
+  end
+  local d = desks[name] or { scans = {}, next_pass = 0, empty = {}, passes = 0, stepped_at = -1, train_scan_at = -1 }
+  scans, pass, next_pass, empty, passes = d.scans, d.pass, d.next_pass, d.empty, d.passes
+  stepped_at, train_scan, train_scan_at = d.stepped_at, d.train_scan, d.train_scan_at
+  desk_name = name
+end
+
+---------------------------------------------------------------------------------------------
+-- The Alert overview (`alov`): what Factorio's window of that name shows (FFF-400), every kind on every surface, the
+-- alerts of a kind that stand near one another as one line. `al` lists only the 40 of a kind nearest the player, so the
+-- client asks (`alov`, once a second) while its window is open; nothing is gathered while it is closed.
+-- Near one another is Zenith's choice, Factorio's isn't published: in the same chunk or in chunks that touch.
+-- The job is module-local, as the scans, so a peer that has just joined has none: it may look at storage, never write
+-- to it, not even to drop what has expired (`al` does that, on the same ticks for all). OVERVIEW_A_TICK entries a tick.
+
+local OVERVIEW_A_TICK = 300
+local OVERVIEW_LINES = 12   -- lines of a kind on a surface, the biggest; what the others hold is counted in `m`
+local OVERVIEW_ALL = 160    -- and lines in all, and bytes by a high estimate: the message is one datagram
+local OVERVIEW_BYTES = 45000
+local OVERVIEW_NAMES = 6    -- prototypes listed for a line's tooltip
+-- Never in Factorio's bar (the client's STATUS_ONLY and HIDDEN_BY_DEFAULT): icons over the entities.
+local OVERVIEW_NOT = { unplugged = true, no_fuel = true, output_full = true, depleted = true, no_network = true, train_dest_full = true }
+local overviews = setmetatable({}, { __mode = "k" })  -- client state -> its job
+
+local function root(g)
+  while g.into do
+    g = g.into
+  end
+  return g
+end
+
+local function overview_add(job, kind, rec)
+  local cx, cy = math.floor(rec[1] / 8192), math.floor(rec[2] / 8192)
+  local where = rec[3]
+  if kind == "custom" then
+    local icon = rec[7]
+    where = where .. "|" .. (type(icon) == "table" and table.concat(icon, "|") or "") .. "|" .. mod_alerts.text(rec[6])
+  end
+  local cells = job.cells[where]
+  if not cells then
+    cells = {}
+    job.cells[where] = cells
+  end
+  local key = chunk_key(cx, cy)
+  local g = cells[key]
+  if not g then
+    g = { si = rec[3], n = 0, rec = rec, names = {}, order = {} }
+    for dx = -1, 1 do
+      for dy = -1, 1 do
+        local o = cells[chunk_key(cx + dx, cy + dy)]
+        if o then
+          local a, b = root(o), root(g)
+          if a ~= b then
+            if a.n < b.n then
+              a, b = b, a
+            end
+            b.into, a.n = a, a.n + b.n
+            for _, name in ipairs(b.order) do
+              if not a.names[name] then
+                a.names[name] = 0
+                a.order[#a.order + 1] = name
+              end
+              a.names[name] = a.names[name] + b.names[name]
+            end
+          end
+        end
+      end
+    end
+    cells[key] = g
+    job.groups[#job.groups + 1] = g
+  end
+  g = root(g)
+  g.n = g.n + 1
+  local name = rec[4]
+  if not g.names[name] then
+    g.names[name] = 0
+    g.order[#g.order + 1] = name
+  end
+  g.names[name] = g.names[name] + 1
+end
+
+-- An entry as `entry` makes it, without the tick's shared answers (obs_cache.lua): filled on some peers only, those
+-- could answer another module otherwise there than here.
+local function plain_entry(e, extra)
+  local p = e.position
+  return { world.fixed(p.x), world.fixed(p.y), e.surface.index, e.name, e.unit_number or 0, extra }
+end
+
+-- The events' alerts still shown, looked at only (from_events takes the expired ones out of storage).
+local function events_now(kind)
+  local out, al = {}, storage.f3d.al
+  for _, rec in pairs(al and al[kind] or {}) do
+    if game.tick - rec.t <= LIFETIME[kind] then
+      out[#out + 1] = rec.e
+    end
+  end
+  return out
+end
+
+-- A kind's lists: the scan's as it is (its entries inside the square read once a second left out), and the rest. The
+-- speakers' is their units, their entries made as each is come to (`make`).
+local function overview_lists(kind)
+  if LIFETIME[kind] then
+    return nil, nil, events_now(kind)
+  elseif kind == "custom" then
+    return speakers.units(), nil, mod_alerts.list(), speakers.alert_entry
+  elseif kind == "pipeline" then
+    return nil, nil, pipeline_list(plain_entry)
+  elseif NEAR[kind] and storage.f3d.al_near and near_on(kind) then
+    local more = {}
+    for _, e in pairs(storage.f3d.al_near[NEAR[kind]] or {}) do
+      if e.valid then
+        more[#more + 1] = plain_entry(e, NEAR_EXTRA[kind])
+      end
+    end
+    return scans[kind], storage.f3d.al_near, more
+  end
+  return scans[kind], nil, nil
+end
+
+-- The kind's lines: the biggest groups of each surface.
+local function overview_finish(job, kind)
+  local by = {}
+  for _, g in ipairs(job.groups) do
+    if not g.into then
+      by[#by + 1] = g
+    end
+  end
+  table.sort(by, function(a, b)
+    if a.n ~= b.n then
+      return a.n > b.n
+    end
+    local x, y = a.rec, b.rec
+    if x[1] ~= y[1] then
+      return x[1] < y[1]
+    end
+    return x[2] < y[2]
+  end)
+  local lines = {}
+  for _, g in ipairs(by) do
+    lines[g.si] = (lines[g.si] or 0) + 1
+    local size = 90 + 50 * math.min(#g.order, OVERVIEW_NAMES) + (kind == "custom" and 3 * #mod_alerts.text(g.rec[6]) or 0)
+    if lines[g.si] > OVERVIEW_LINES or #job.l >= OVERVIEW_ALL or job.bytes + size > OVERVIEW_BYTES then
+      job.more = job.more + g.n
+    else
+      job.bytes = job.bytes + size
+      table.sort(g.order, function(a, b)
+        if g.names[a] ~= g.names[b] then
+          return g.names[a] > g.names[b]
+        end
+        return a < b
+      end)
+      local names = {}
+      for i = 1, math.min(#g.order, OVERVIEW_NAMES) do
+        names[i] = { g.order[i], g.names[g.order[i]] }
+      end
+      local rec = g.rec
+      local line = { kind, g.si, g.n, rec[1], rec[2], g.n == 1 and rec[5] or 0, names }
+      if kind == "custom" then
+        line[8], line[9] = rec[6], rec[7]
+      end
+      job.l[#job.l + 1] = line
+    end
+  end
+end
+
+function M.step_overview()
+  local job = overviews[storage.f3d]
+  if not job then
+    return
+  end
+  local left = OVERVIEW_A_TICK
+  while left > 0 do
+    local kind = ORDER[job.i]
+    if not kind then
+      overviews[storage.f3d] = nil
+      transport.send_now({ t = "alov", l = job.l, m = job.more })
+      return
+    end
+    if OVERVIEW_NOT[kind] then
+      job.i = job.i + 1
+    else
+      if not job.started then
+        job.started, job.at, job.cells, job.groups = true, 1, {}, {}
+        job.list, job.near, job.extra, job.make = overview_lists(kind)
+      end
+      local list = job.list
+      if not list or job.at > #list then
+        if list == nil and job.extra == nil then
+          job.started, job.i = nil, job.i + 1
+          overview_finish(job, kind)
+          left = left - math.ceil(#job.groups / 4)
+        else
+          job.list, job.near, job.extra, job.make, job.at = job.extra, nil, nil, nil, 1
+        end
+      else
+        while left > 0 and job.at <= #list do
+          local rec = list[job.at]
+          job.at, left = job.at + 1, left - 1
+          if job.make then
+            rec = job.make(rec)
+          end
+          if rec and not (job.near and inside_near(job.near, rec[3], rec[1], rec[2])) then
+            overview_add(job, kind, rec)
+          end
+        end
+      end
+    end
+  end
+end
+
+-- The client's window is open: gathered from the next tick on, unless it still is.
+function M.overview()
+  if not overviews[storage.f3d] then
+    overviews[storage.f3d] = { i = 1, l = {}, more = 0, bytes = 0 }
+  end
+end
+
+local SPEAKERS_WAIT = 600   -- ticks the speakers are left alone after a fault
+
+-- (Through the barrier, so a fault is told to the client and stays in /f3d-status; these say whether they came through.)
+local function speakers_step()
+  speakers.tick(force())
+  return true
+end
+
+local function overview_step()
+  M.step_overview()
+  return true
+end
+
 function M.tick()
   local t = game.tick
-  -- (alerts_quiet: one step a tick for every client: its results are the same for all.)
+  take_desk()
+  -- (alerts_quiet: one step a tick for every client of the force: its results are the same for all of them.)
   if not (perf.on("alerts_quiet") and stepped_at == t) then
     stepped_at = t
     local tp = profile.start()
@@ -1652,6 +2130,25 @@ function M.tick()
       log("[factorio-3d-bridge] alert scan " .. i .. ": " .. tostring(err))
     end
   end
+  local s = storage.f3d
+  if not s.spks_wait or t >= s.spks_wait then
+    s.spks_wait = nil
+    local ts = profile.start()
+    local good = barrier.call("speakers", speakers_step)
+    profile.stop("alerts.speakers", ts)
+    if not good then
+      speakers.stop()
+      s.spks_wait = t + SPEAKERS_WAIT
+    end
+  end
+  if not barrier.call("alert_overview", overview_step) then
+    overviews[s] = nil
+  end
+  ok, err = pcall(step_repair, REPAIR_ASKS * ASK_COST)
+  if not ok then
+    state().repair = nil
+    log("[factorio-3d-bridge] alert repair scan: " .. tostring(err))
+  end
   ok, err = pcall(look_at_spots)
   if not ok then
     storage.f3d.al_spots = nil
@@ -1664,7 +2161,6 @@ function M.tick()
   end
   -- Its own phase: the bridge's periodic jobs all fell on the same tick once a second (budget.lua);
   -- sooner when the warned machines round the focus changed.
-  local s = storage.f3d
   local send_every = (perf.on("budget_account") and rate.level() >= 2) and (SEND_INTERVAL * rate.factor("al")) or SEND_INTERVAL
   if (t + 29) % send_every == 0 or (s.al_dirty and t - (s.al_sent_at or -CHANGE_GAP) >= CHANGE_GAP) then
     s.al_dirty = nil
@@ -1676,13 +2172,18 @@ function M.tick()
   end
 end
 
+-- The client lost messages for good: what speakers play is said again.
+M.again = speakers.again
+
 -- What `al` says from the scans as they are now (tests: alerts_topk's picks and their cache).
 function M.message_now()
+  take_desk()
   return message()
 end
 
 -- What the next `al` would say (live_check, /c).
 function M.current()
+  take_desk()
   train_scan = nil
   for _, scan in ipairs(SCANS_NOW) do
     scan()
@@ -1695,6 +2196,9 @@ function M.current()
 end
 
 function M.reset()
+  speakers.reset()
+  overviews[storage.f3d or 0] = nil
+  desks, desk_name = {}, nil
   scans = {}
   inv_cache = {}
   inv_cache_n = 0
@@ -1711,6 +2215,7 @@ function M.reset()
   if s then
     s.al_near, s.al_spots, s.al_dirty, s.al_sent_at = nil, nil, nil, nil
     s.al_pipe, s.al_pspots = nil, nil
+    s.spks_wait = nil
   end
 end
 
@@ -1732,6 +2237,7 @@ end
 
 -- For measuring a pass's cost (/c): one step, and whether the pass just finished.
 function M.tick_pass()
+  take_desk()
   step_pass(true)
 end
 

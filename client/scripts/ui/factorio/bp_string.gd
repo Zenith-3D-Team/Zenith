@@ -9,6 +9,10 @@ extends RefCounted
 ## game.
 
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
+
+## The game's qualities' levels by name, from `quals` (planner_model.gd).
+static var quality_levels := {}
 
 ## The JSON key of each kind -> the item that holds it.
 const ITEMS := {
@@ -23,7 +27,9 @@ static func decode(text: String) -> Dictionary:
 
 
 static func encode(record: Dictionary) -> String:
-	return UiCore.get_instance().bp_encode(record)
+	# (not the native bp_encode: it leaves a vertical tab in the text as Godot writes it, which is no JSON)
+	var json := SafeFile.valid_json(JSON.stringify(_plain(record)))
+	return "0" + Marshalls.raw_to_base64(json.to_utf8_buffer().compress(FileAccess.COMPRESSION_DEFLATE))
 
 
 static func _plain(v: Variant) -> Variant:
@@ -136,4 +142,8 @@ static func version_of(record: Dictionary) -> int:
 ## "Upgrade items and entities in the blueprint" does: each entity mapped from -> to changes its
 ## name, and module requests of mapped items too. Returns how many changed.
 static func upgrade(record: Dictionary, planner: Dictionary) -> int:
-	return UiCore.get_instance().bp_upgrade(record, planner)
+	var p := planner
+	if not quality_levels.is_empty():
+		p = planner.duplicate()
+		p["zenith_quality_levels"] = quality_levels  # for the rules' ">" and "<" with a mod's qualities
+	return UiCore.get_instance().bp_upgrade(record, p)

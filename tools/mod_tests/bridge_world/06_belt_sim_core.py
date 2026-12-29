@@ -1,39 +1,5 @@
 # Bridge test slice 06_belt_sim_core.py (lines 9377-10834 of original test_bridge.py)
 # --- belts for a client that simulates them (`bs` in its hello, belt_sim.lua) ----------------------
-def bs_of(msgs):
-    """{lm: {key: [11 numbers]}, sl: {key: (tick, [[uid, item, pos, stack], ...])}, pc: {key: [tick, n,
-    front, back]}, dl, of, qu, heads: [(k, fx, fy, fr)]} over the bs messages in msgs."""
-    out = {"lm": {}, "sl": {}, "pc": {}, "pu": {}, "ew": {}, "sh": {}, "dl": [], "of": [], "qu": [], "sx": [], "heads": []}
-    for m in of_type(msgs, "bs"):
-        out["heads"].append((m["k"], m["fx"], m["fy"], m["fr"]))
-        lm = m.get("lm", [])
-        for i in range(0, len(lm), 12):
-            out["lm"][lm[i]] = lm[i + 1:i + 12]
-        sl, i = m.get("sl", []), 0
-        while i < len(sl):
-            n = sl[i + 2]
-            out["sl"][sl[i]] = (sl[i + 1], [sl[i + 3 + 4 * j:i + 7 + 4 * j] for j in range(n)])
-            i += 3 + 4 * n
-        pc = m.get("pc", [])
-        for i in range(0, len(pc), 5):
-            out["pc"][pc[i]] = pc[i + 1:i + 5]
-        ew = m.get("ew", [])
-        for i in range(0, len(ew), 4):
-            out["ew"][ew[i]] = ew[i + 1:i + 4]
-        pu = m.get("pu", [])
-        for i in range(0, len(pu), 3):
-            out["pu"][pu[i]] = pu[i + 1:i + 3]
-        sh = m.get("sh", [])
-        for i in range(0, len(sh), 2):
-            out["sh"][sh[i]] = sh[i + 1]
-        out["dl"] += m.get("dl", [])
-        out["of"] += m.get("of", [])
-        out["qu"] += m.get("qu", [])
-        sx = m.get("sx", [])
-        out["sx"] += [sx[i:i + 7] for i in range(0, len(sx), 7)]
-    return out
-
-
 bs_mod = lua.eval('package.loaded["scripts.belt_sim"]')
 bs_mod.option_command("ins_driven off")
 bs_mod.option_command("det_split off")
@@ -127,7 +93,9 @@ F.move_on_belt(sb1, 1, 8101, 0.375)
 tick(6)
 flowed = bs_of(take())
 check(u1 * 8 + 1 not in flowed["sl"], f"bs: a watched lane that only flowed on isn't sent: {sorted(flowed['sl'])}")
-# Drift checks: every unwatched lane's count, front and back about every pc_every updates.
+# Drift checks: every unwatched lane's count, front and back about every pc_every updates. (quiet_pc off: a lane at
+# rest has them further and further apart, and these look for one in a window.)
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "quiet_pc off"}))
 bs_mod.pc_every = 1
 tick(12)
 drift = bs_of(take())
@@ -175,14 +143,21 @@ bs_mod.pc_every = 1
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "quiet_pc off"}))
 
 
+def dq_stand(standing):
+    for i_ in (1, 2):
+        rec_ = g.storage.f3d.bs.lanes[uw * 8 + i_]
+        if rec_ is not None:
+            rec_[7] = 100 if standing else 0
+
+
 def dq_run(opt, standing):
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "drift_quiet " + opt}))
+    dq_stand(standing)  # (before the wait too: else the last run's lanes still ask in its last ticks)
+    tick(12)
+    take()  # (what was asked for before it)
     seen_ = 0
     for _ in range(24):
-        for i_ in (1, 2):
-            rec_ = g.storage.f3d.bs.lanes[uw * 8 + i_]
-            if rec_ is not None:
-                rec_[7] = 100 if standing else 0
+        dq_stand(standing)
         tick(6)
         got_ = bs_of(take())["pc"]
         seen_ += (uw * 8 + 1 in got_) + (uw * 8 + 2 in got_)
@@ -472,7 +447,7 @@ skipped1 = bs_mod.counts.actors_skipped or 0
 check(skipped1 - skipped0 >= 2, f"bs actor_backoff: a standing hand is checked less often: {skipped0} -> {skipped1}")
 F.put_on_belt(sb2, 2, "iron-plate", 0.75, 8109)
 F.set_hand(s_drop, bx + 1, by - 0.5, None)
-tick(12)
+tick(18)  # (the last check may have been just before the put: one update left out, the next checks, then the sending)
 late = bs_of(take())
 check(8109 in [it[0] for it in late["sl"].get(u2 * 8 + 2, (None, []))[1]],
       f"bs actor_backoff: what a standing inserter put on its quiet belt is sent within two updates: {late['sl'].get(u2 * 8 + 2)}")
@@ -793,6 +768,10 @@ def bs_spacing(level, ticks):
 
 bs_mod.pc_every = 1  # (a drift check every update, so a quiet world still sends one)
 own = {level: bs_spacing(level, 150) for level in (1, 2, 3)}
+check(own[1] == own[2] == own[3] == ({6}, {6}),
+      f"bs view_pace (1 by default): updates stay 6 ticks apart at every rate level, belts lose last: {own}")
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "view_pace 3"}))  # (as before)
+own = {level: bs_spacing(level, 150) for level in (1, 2, 3)}
 check(own[1] == ({6}, {6}) and own[2] == ({12}, {12}) and own[3] == ({18}, {18}),
       f"bs own_rate (call_pace on), period_max 6: updates every 6/12/18 ticks at rate 1/2/3, p saying so: {own}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max 0"}))
@@ -800,6 +779,7 @@ own = {level: bs_spacing(level, 150) for level in (2, 3)}
 check(own[2] == ({12}, {12}) and own[3] == ({24}, {24}),
       f"bs period_max 0 (call_pace on): every 12 ticks at rate 2 and every 24 at 3: {own}")
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "period_max default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "view_pace default"}))
 tick(4)  # (the two spacings above are 560 ticks: the checks below keep their tick phase, 6 apart)
 g.storage.f3d_perf = lua.table_from({"call_pace": False})
 own_legacy = {level: bs_spacing(level, 150) for level in (1, 2, 3)}
@@ -1418,7 +1398,7 @@ qx, qy = -47.5, -47.5
 q_belts = [spawn("transport-belt", qx + k, qy, force="player", direction=4) for k in range(6)]
 for k in range(5):
     F.link_belts(q_belts[k], q_belts[k + 1])
-q_ins = [spawn("inserter", qx + k, qy + 1, force="player") for k in (1, 3)]
+q_ins = [spawn("inserter", qx + k, qy + 1, force="player", direction=d) for k, d in ((1, 0), (3, 8))]  # (one takes from the row, one puts on it)
 q_ins[0].pickup_target = q_belts[1]
 q_ins[1].drop_target = q_belts[3]
 q_split = spawn("splitter", qx + 2, qy - 4, force="player", direction=4)

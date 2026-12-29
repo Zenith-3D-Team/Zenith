@@ -48,29 +48,51 @@ inline float smoothstep_(float e0, float e1, float x) {
 	return t * t * (3.0f - 2.0f * t);
 }
 
-inline double smoothstepd_(double e0, double e1, double x) {
-	const double denom = e1 - e0;
-	if (std::fabs(denom) < 1e-12) {
-		return x >= e1 ? 1.0 : 0.0;
-	}
-	const double t = clampd_((x - e0) / denom, 0.0, 1.0);
-	return t * t * (3.0 - 2.0 * t);
-}
-
-inline double lerpd_(double a, double b, double t) {
+inline float lerpf_(float a, float b, float t) {
 	return a + (b - a) * t;
 }
 
-inline double fractd_(double x) {
+inline float fractf_(float x) {
 	return x - std::floor(x);
 }
 
-inline double fposmodd_(double x, double m) {
-	double r = std::fmod(x, m);
-	if (r < 0.0) {
-		r += m;
-	}
-	return r;
+// noise.gdshaderinc's hash12, vnoise and fbm3, every step rounded to 32 bits as on the graphics card: the hash
+// magnifies rounding, so the same sum in 64 bits is another noise and its puddles lie elsewhere.
+inline float noise_hash12(float x, float y) {
+	x -= 4096.0f * std::floor(x / 4096.0f);
+	y -= 4096.0f * std::floor(y / 4096.0f);
+	float a = fractf_(x * 0.1031f);
+	float b = fractf_(y * 0.1031f);
+	float c = a;
+	const float d = a * (b + 33.33f) + b * (c + 33.33f) + c * (a + 33.33f);
+	a += d;
+	b += d;
+	c += d;
+	return fractf_((a + b) * c);
+}
+
+inline float noise_value(float x, float y) {
+	const float ix = std::floor(x);
+	const float iy = std::floor(y);
+	const float fx = x - ix;
+	const float fy = y - iy;
+	const float ux = fx * fx * (3.0f - 2.0f * fx);
+	const float uy = fy * fy * (3.0f - 2.0f * fy);
+	const float a = noise_hash12(ix, iy);
+	const float b = noise_hash12(ix + 1.0f, iy);
+	const float c = noise_hash12(ix, iy + 1.0f);
+	const float d = noise_hash12(ix + 1.0f, iy + 1.0f);
+	return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+inline float noise_fbm3(float x, float y) {
+	float v = 0.5f * noise_value(x, y);
+	float qx = (0.8f * x - 0.6f * y) * 2.03f;
+	float qy = (0.6f * x + 0.8f * y) * 2.03f;
+	v += 0.3f * noise_value(qx, qy);
+	x = (0.8f * qx - 0.6f * qy) * 2.01f;
+	y = (0.6f * qx + 0.8f * qy) * 2.01f;
+	return v + 0.2f * noise_value(x, y);
 }
 
 struct LocalRng {
@@ -376,8 +398,8 @@ void WeatherNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("hash12", "x", "y"), &WeatherNative::hash12);
 	ClassDB::bind_method(D_METHOD("vnoise", "x", "y"), &WeatherNative::vnoise);
 	ClassDB::bind_method(D_METHOD("fbm3", "x", "y"), &WeatherNative::fbm3);
-	ClassDB::bind_method(D_METHOD("puddle_depth_at", "x", "z", "puddle_amt", "puddle_scale", "hill_nrm_y"),
-			&WeatherNative::puddle_depth_at, DEFVAL(1.0));
+	ClassDB::bind_method(D_METHOD("puddle_depth_at", "x", "z", "puddle_amt", "puddle_scale", "hill_nrm_y", "is_floor"),
+			&WeatherNative::puddle_depth_at, DEFVAL(1.0), DEFVAL(0.0));
 	ClassDB::bind_method(D_METHOD("puddle_depth_batch", "xz", "puddle_amt", "puddle_scale", "hill_nrm_y"),
 			&WeatherNative::puddle_depth_batch, DEFVAL(PackedFloat32Array()));
 
@@ -743,60 +765,34 @@ Ref<AudioStreamWAV> WeatherNative::make_wind_layer_wav(int p_kind, double p_seco
 // --- FBM puddle depth & MultiMesh buffer packing ---
 
 double WeatherNative::hash12(double p_x, double p_y) const {
-	const double px = fposmodd_((double)(float)p_x, 4096.0);
-	const double py = fposmodd_((double)(float)p_y, 4096.0);
-	Vector3 p3((float)fractd_(px * 0.1031), (float)fractd_(py * 0.1031), (float)fractd_(px * 0.1031));
-	const double d = (double)p3.x * ((double)p3.y + 33.33) + (double)p3.y * ((double)p3.z + 33.33) + (double)p3.z * ((double)p3.x + 33.33);
-	p3 += Vector3((float)d, (float)d, (float)d);
-	return fractd_(((double)p3.x + (double)p3.y) * (double)p3.z);
+	return noise_hash12((float)p_x, (float)p_y);
 }
 
 double WeatherNative::vnoise(double p_x, double p_y) const {
-	const Vector2 x((float)p_x, (float)p_y);
-	const Vector2 i(std::floor(x.x), std::floor(x.y));
-	const Vector2 f(x.x - i.x, x.y - i.y);
-	const double ux = (double)f.x * (double)f.x * (3.0 - 2.0 * (double)f.x);
-	const double uy = (double)f.y * (double)f.y * (3.0 - 2.0 * (double)f.y);
-	const double a = hash12((double)i.x, (double)i.y);
-	const double b = hash12((double)i.x + 1.0, (double)i.y);
-	const double c = hash12((double)i.x, (double)i.y + 1.0);
-	const double d = hash12((double)i.x + 1.0, (double)i.y + 1.0);
-	const double k1 = b - a;
-	const double k2 = c - a;
-	const double k4 = a - b - c + d;
-	return a + k1 * ux + k2 * uy + k4 * ux * uy;
+	return noise_value((float)p_x, (float)p_y);
 }
 
 double WeatherNative::fbm3(double p_x, double p_y) const {
-	Vector2 q((float)p_x, (float)p_y);
-	double v = 0.5 * vnoise((double)q.x, (double)q.y);
-	q = Vector2((float)(0.8 * (double)q.x - 0.6 * (double)q.y), (float)(0.6 * (double)q.x + 0.8 * (double)q.y)) * 2.03f;
-	v += 0.3 * vnoise((double)q.x, (double)q.y);
-	q = Vector2((float)(0.8 * (double)q.x - 0.6 * (double)q.y), (float)(0.6 * (double)q.x + 0.8 * (double)q.y)) * 2.01f;
-	v += 0.2 * vnoise((double)q.x, (double)q.y);
-	return v;
+	return noise_fbm3((float)p_x, (float)p_y);
 }
 
 double WeatherNative::puddle_depth_at(double p_x, double p_z, double p_puddle_amt, double p_puddle_scale,
-		double p_hill_nrm_y) const {
-	const double amt = clampd_(p_puddle_amt, 0.0, 1.0);
-	if (amt <= 0.001) {
+		double p_hill_nrm_y, double p_is_floor) const {
+	const float amt = clampf_((float)p_puddle_amt, 0.0f, 1.0f);
+	if (amt <= 0.001f) {
 		return 0.0;
 	}
-	const double flat_mask = smoothstepd_(0.92, 0.985, p_hill_nrm_y);
-	if (flat_mask <= 0.001) {
+	const float flat_mask = smoothstep_(0.92f, 0.985f, (float)p_hill_nrm_y);
+	if (flat_mask <= 0.001f) {
 		return 0.0;
 	}
-	const double sc = std::max(p_puddle_scale, 0.02);
-	const Vector2 wxz((float)p_x, (float)p_z);
-	const Vector2 p_base = wxz * (float)sc + Vector2(3.7f, 11.3f);
-	const Vector2 p_det = wxz * (float)sc * 2.9f + Vector2(17.1f, -9.4f);
-	const double base = fbm3((double)p_base.x, (double)p_base.y);
-	const double detail = (vnoise((double)p_det.x, (double)p_det.y) - 0.5) * 0.14;
-	const double n = base + detail + 0.05;
-	const double thresh = lerpd_(0.73, 0.51, amt);
-	const double cov = smoothstepd_(thresh, thresh + 0.045, n);
-	return cov * flat_mask * smoothstepd_(0.0, 0.08, amt);
+	const float sc = std::max((float)p_puddle_scale, 0.02f);
+	const float x = (float)p_x * sc;
+	const float z = (float)p_z * sc;
+	const float detail = (noise_value(x * 2.9f + 17.1f, z * 2.9f - 9.4f) - 0.5f) * 0.14f;
+	const float n = noise_fbm3(x + 3.7f, z + 11.3f) + detail + clampf_((float)p_is_floor, 0.0f, 1.0f) * 0.05f;
+	const float thresh = lerpf_(0.73f, 0.51f, amt);
+	return smoothstep_(thresh, thresh + 0.045f, n) * flat_mask * smoothstep_(0.0f, 0.08f, amt);
 }
 
 PackedFloat32Array WeatherNative::puddle_depth_batch(const PackedVector2Array &p_xz, double p_puddle_amt,

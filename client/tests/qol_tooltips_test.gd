@@ -15,6 +15,7 @@ const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const AlertIcons := preload("res://scripts/ui/factorio/alert_icons.gd")
 const Alerts := preload("res://scripts/ui/factorio/alerts.gd")
 const EntityInfo := preload("res://scripts/ui/factorio/entity_info.gd")
+const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const TooltipKeys := preload("res://scripts/ui/tooltip_keys.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
@@ -35,6 +36,12 @@ class RawModel:
 		return {"too_complex": false, "expanded": true, "time": 1.5, "items": {"iron-plate": 3.0, "copper-plate": 1.5}}
 
 	func short_ingredients(_r: Dictionary) -> Dictionary:
+		return {}
+
+	func conditions_of(_name: String) -> Array:
+		return []
+
+	func craft_props(_by_hand: bool) -> Dictionary:
 		return {}
 
 
@@ -64,6 +71,7 @@ func _run() -> void:
 	_settings()
 	_total_raw()
 	_network_icon()
+	_signal_kinds()
 	await _ghost_lines()
 	await _activate_tooltip()
 	print("QOL TOOLTIPS FAILS: %d" % fails)
@@ -98,6 +106,18 @@ func _total_raw() -> void:
 	check(not (texts.call() as Array).has("Total raw:") and (texts.call() as Array).has("Ingredients:"),
 		"... and none with it off, the rest as it was: %s" % [texts.call()])
 	Settings.set_value("interface", "show_total_raw", true, false)
+
+
+## `hinfo` `sg`: the signals' types and qualities reach hover_info with the summary; an older bridge's has none.
+func _signal_kinds() -> void:
+	var model := UiModel.new()
+	model.handle({"t": "hinfo", "q": 0, "u": 5, "cb": {"k": "d", "c": {"s1": "iron-plate", "cmp": ">", "c": 5, "sg": {"s1": ["item", "rare"]}},
+		"o": "water", "sg": {"o": ["fluid"]}}})
+	var cb: Dictionary = model.hover_info.get("cb", {})
+	check(cb.get("sg") == {"o": ["fluid"]} and (cb.get("c", {}) as Dictionary).get("sg") == {"s1": ["item", "rare"]},
+		"a hovered combinator's signals come with their types and qualities: %s" % [cb])
+	model.handle({"t": "hinfo", "q": 0, "u": 5, "cb": {"k": "a", "out": "water"}})
+	check(model.hover_info.get("cb") == {"k": "a", "out": "water"}, "and an older bridge's without: %s" % [model.hover_info])
 
 
 func _network_icon() -> void:

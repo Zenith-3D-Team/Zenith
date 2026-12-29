@@ -6,7 +6,8 @@ With no arguments it checks every .glb in the three packs (packs.py: ours, then 
 is ours, or FUE5's when only FUE5 has it; fue5/<name> (or placeholders/, wube3dp/) names that
 pack's. Plain Python (reads the glTF binary directly), no Blender needed. For each model:
 
-- the name is a known prototype (docs/ASSET-INVENTORY.md) or a variant listed in specs.py;
+- the name is a known prototype (docs/ASSET-INVENTORY.md), a variant listed in specs.py, or one more shape
+  of a model that is (`fulgurite-2`), which keeps to that model's limits;
 - the footprint (x by z extents) fits the selection box and fills enough of it. For entities
   that aren't square this also catches a model turned 90 degrees;
 - the origin is on the ground (lowest point at y = 0) and at the footprint centre;
@@ -14,7 +15,7 @@ pack's. Plain Python (reads the glTF binary directly), no Blender needed. For ea
   (a square model built facing the wrong way can't be caught here: look at a preview);
 - the triangle count is within budget.
 
-A model in a folder called `items` is an item (items on belts, MODELLERS.md): its name must be an
+A model in a folder called `items` is an item (items on belts, MODEL-PACK-STANDARD.md 9.8): its name must be an
 item the Placeholders pack has a model for, and it must fit in a tile, sit on the ground, be centred
 and stay within specs.ITEM_BUDGET. Numbered ore rocks (`iron-ore-1`, specs.ORE_VARIANTS) are known.
 
@@ -40,6 +41,7 @@ ITEMS = os.path.join(REPO, "client", "assets", "models", "packs", "placeholders"
 DECORATIVES_JSON = os.path.join(REPO, "client", "data", "decoratives.json")
 DECOR_SIZE = 4.5
 DECOR_BUDGET = 250
+DECOR_BEDDED = 0.03  # a loose stone may sit this deep in the ground (nature/nauvis_geology.py), so no gap shows
 
 
 def known_items():
@@ -64,6 +66,16 @@ def is_decorative(path):
 def is_ore_variant(name):
     m = re.fullmatch(r"(.+)-(\d+)", name)
     return bool(m) and m.group(1) in specs.ORE_VARIANTS
+
+
+def spec_of(name, known):
+    """specs.py's entry for `name`; for one more shape of a kind (`fulgurite-2`, picked by its place on the map) its
+    kind's. None without one: also a numbered prototype of its own, and ore rocks, which are only parts of a tile."""
+    spec = specs.SPECS.get(name)
+    if spec is None and name not in known and not is_ore_variant(name):
+        shape = re.fullmatch(r"(.+)-\d+", name)
+        spec = specs.SPECS.get(shape.group(1)) if shape else None
+    return spec
 
 
 def known_prototypes():
@@ -128,8 +140,8 @@ def is_rotated(node):
     return abs(abs(q[3]) - 1) > 1e-4
 
 
-def measure(doc):
-    """World-space bounds (min, max), triangle count, and rotated root node names."""
+def measure(doc, *, thruster=False):
+    """Physical bounds, total triangles (including FX), and rotated root node names."""
     lo, hi = [math.inf] * 3, [-math.inf] * 3
     tris = 0
     scene = doc["scenes"][doc.get("scene", 0)]
@@ -146,10 +158,20 @@ def measure(doc):
                     count = doc["accessors"][prim["indices"]]["count"] if "indices" in prim else pos["count"]
                     tris += count // 3
                 a, b = pos["min"], pos["max"]
+                # Only the animated gas has a separate envelope. Solid bell geometry
+                # and opaque meshes with the same node name still count as machinery.
+                plume = False
+                if thruster and node.get("name") == "anim_glow_orbital" and "material" in prim:
+                    mat = doc["materials"][prim["material"]]
+                    plume = mat.get("alphaMode") == "BLEND" and any(mat.get("emissiveFactor", []))
                 for cx in (a[0], b[0]):
                     for cy in (a[1], b[1]):
                         for cz in (a[2], b[2]):
                             p = [sum(m[r][k] * v for k, v in enumerate((cx, cy, cz, 1))) for r in range(3)]
+                            if plume:
+                                if not (abs(p[0]) <= 2 and -2 <= p[1] <= 4.5 and 4 <= p[2] <= 17.5):
+                                    raise ValueError("orbital plume outside the nozzle exhaust envelope")
+                                continue
                             for i in range(3):
                                 lo[i] = min(lo[i], p[i])
                                 hi[i] = max(hi[i], p[i])
@@ -187,7 +209,7 @@ def check_decorative(name, lo, hi, tris, rotated, decors):
     if name not in decors and base not in decors:
         problems.append("unknown decorative (not in client/data/decoratives.json)")
     w, d = hi[0] - lo[0], hi[2] - lo[2]
-    if abs(lo[1]) > specs.GROUND_TOLERANCE:
+    if lo[1] > specs.GROUND_TOLERANCE or lo[1] < -DECOR_BEDDED:
         problems.append("lowest point at y=%.3f, not on the ground" % lo[1])
     if rotated:
         problems.append("rotated root node(s) %s: model the rotation into the mesh" % ", ".join(rotated))
@@ -221,12 +243,12 @@ def check(path, known, items=None, decors=None):
         problems = check_decorative(name, lo, hi, tris, rotated, known_decoratives() if decors is None else decors)
         return "decoratives/" + name, problems, [], "%5.2f x %5.2f x %4.2f  %6d tris" % (
             hi[0] - lo[0], hi[2] - lo[2], hi[1] - lo[1], tris)
-    spec = specs.SPECS.get(name)
+    spec = spec_of(name, known)
     if spec is None and name not in known and not is_ore_variant(name):
         problems.append("unknown name (not a prototype in ASSET-INVENTORY.md or a variant in specs.py)")
     try:
         doc = read_glb(path)
-        lo, hi, tris, rotated = measure(doc)
+        lo, hi, tris, rotated = measure(doc, thruster=name == "thruster")
     except Exception as e:  # a broken file is a failure, not a crash
         return name, ["unreadable: %s" % e], [], None
     if lo[0] == math.inf:

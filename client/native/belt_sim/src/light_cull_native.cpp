@@ -502,9 +502,36 @@ int LightCullNative::pack_lightmap_splats(const PackedVector2Array &p_extra_pos,
 	return (int)kept_n;
 }
 
+int LightCullNative::add_machine_lamps(const PackedInt64Array &p_units, const PackedVector3Array &p_spots,
+		const PackedInt32Array &p_rows, const PackedInt32Array &p_table, int p_codes, const Dictionary &p_states) {
+	const int64_t n = std::min(p_units.size(), std::min(p_spots.size(), p_rows.size()));
+	const int64_t *units = p_units.ptr();
+	const Vector3 *spots = p_spots.ptr();
+	const int32_t *rows = p_rows.ptr();
+	const int32_t *table = p_table.ptr();
+	for (int64_t i = 0; i < n && p_codes > 0; i++) {
+		const int64_t v = p_states.get(units[i], -1);
+		const int code = (int)(v & 255);
+		if (v < 0 || code == 255) {
+			continue; // never heard of, or without a status
+		}
+		const int64_t at = (int64_t)rows[i] + std::min(code, p_codes - 1);
+		if (at < 0 || at >= p_table.size() || table[at] < 0) {
+			continue;
+		}
+		machine_pos_.push_back(spots[i]);
+		machine_color_.push_back(table[at]);
+	}
+	return (int)machine_pos_.size();
+}
+
 int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, const PackedInt32Array &p_state,
 		const PackedColorArray &p_state_colors_lin, const PackedColorArray &p_state_colors_srgb,
 		const PackedFloat64Array &p_params, const PackedFloat32Array &p_frustum) {
+	std::vector<Vector3> all_pos;
+	std::vector<int32_t> all_state;
+	all_pos.swap(machine_pos_);
+	all_state.swap(machine_color_);
 	if (p_params.size() < 17) {
 		bulb_aabb_ = AABB();
 		spots_.resize(0);
@@ -536,6 +563,15 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 	if (p_params.size() >= 18) {
 		n = std::min(n, std::max(0, (int)P[17]));
 	}
+	const Vector3 *pos_ptr = p_pos.ptr();
+	const int32_t *st_ptr = p_state.ptr();
+	if (!all_pos.empty()) {
+		all_pos.insert(all_pos.begin(), pos_ptr, pos_ptr + n);
+		all_state.insert(all_state.begin(), st_ptr, st_ptr + n);
+		n = (int)all_pos.size();
+		pos_ptr = all_pos.data();
+		st_ptr = all_state.data();
+	}
 	const int col_lin_n = (int)p_state_colors_lin.size();
 	const int col_srgb_n = (int)p_state_colors_srgb.size();
 	if (n <= 0 || max_glows <= 0 || col_lin_n <= 0) {
@@ -547,8 +583,6 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 		return 0;
 	}
 
-	const Vector3 *pos_ptr = p_pos.ptr();
-	const int32_t *st_ptr = p_state.ptr();
 	const int planes = (int)(p_frustum.size() / 4);
 	const bool use_planes = !legacy_lights && !full_detail && planes > 0;
 	const float *fptr = use_planes ? p_frustum.ptr() : nullptr;
@@ -629,7 +663,8 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 		const Vector3 &wpos = pos_ptr[it.idx];
 		const int st = std::clamp(st_ptr[it.idx], 0, col_lin_n - 1);
 		const Color &lin = clin[st];
-		const Color tint(lin.r * glow_share, lin.g * glow_share, lin.b * glow_share, 1.0f);
+		// (The colour's alpha isn't a colour: how the light blinks, for signal_glow.gdshader.)
+		const Color tint(lin.r * glow_share, lin.g * glow_share, lin.b * glow_share, lin.a);
 		spots_w[i] = wpos;
 		tints_w[i] = tint;
 		rw_w[i] = 0.0f;
@@ -638,7 +673,7 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 		o[0] = 1.0f; o[1] = 0.0f; o[2] = 0.0f; o[3] = wpos.x;
 		o[4] = 0.0f; o[5] = 1.0f; o[6] = 0.0f; o[7] = wpos.y;
 		o[8] = 0.0f; o[9] = 0.0f; o[10] = 1.0f; o[11] = wpos.z;
-		o[12] = tint.r; o[13] = tint.g; o[14] = tint.b; o[15] = 1.0f;
+		o[12] = tint.r; o[13] = tint.g; o[14] = tint.b; o[15] = tint.a;
 
 		min_x = std::min(min_x, wpos.x);
 		min_y = std::min(min_y, wpos.y);
@@ -663,11 +698,21 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 	}
 
 	if (omni_lights_enabled && max_lights > 0 && col_srgb_n > 0) {
+		// The nearest lights that may be real ones, and one more to tell whether there are too many. A glow only (its
+		// srgb alpha 0: a train stop's, a machine's) takes no real light's place.
+		const Color *csrgb = p_state_colors_srgb.ptr();
+		std::vector<int> real;
+		for (int i = 0; i < lit && (int)real.size() <= max_lights; i++) {
+			if (csrgb[std::clamp(st_ptr[ordered[(size_t)i].idx], 0, col_srgb_n - 1)].a >= 0.5f) {
+				real.push_back(i);
+			}
+		}
+		const int slots = std::min((int)real.size(), max_lights);
 		double in_view_cut = detail_distance;
-		if (!legacy_lights && !full_detail && lit > max_lights) {
-			const int last_idx = std::min(lit, max_lights) - 1;
-			if (ordered[(size_t)last_idx].bucket == 0 && ordered[(size_t)max_lights].bucket == 0) {
-				in_view_cut = std::min(detail_distance, std::max(std::sqrt((double)ordered[(size_t)last_idx].d2), 16.0));
+		if (!legacy_lights && !full_detail && (int)real.size() > max_lights) {
+			const CandItem &last = ordered[(size_t)real[(size_t)max_lights - 1]];
+			if (last.bucket == 0 && ordered[(size_t)real[(size_t)max_lights]].bucket == 0) {
+				in_view_cut = std::min(detail_distance, std::max(std::sqrt((double)last.d2), 16.0));
 			}
 		}
 		const int max_bucket = tight_cull ? 0 : 1;
@@ -675,14 +720,11 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 		Vector3 *lp_w = light_pos_.ptrw();
 		Color *lc_w = light_col_.ptrw();
 		float *le_w = light_energy_.ptrw();
-		const Color *csrgb = p_state_colors_srgb.ptr();
 
-		const int slots = std::min(lit, max_lights);
-		for (int i = 0; i < slots; i++) {
-			if (night <= 0.01) {
-				continue;
-			}
+		for (int slot = 0; slot < slots && night > 0.01; slot++) {
+			const int i = real[(size_t)slot];
 			const CandItem &it = ordered[(size_t)i];
+			const int st = std::clamp(st_ptr[it.idx], 0, col_srgb_n - 1);
 			if (!(full_detail || it.bucket <= max_bucket)) {
 				continue;
 			}
@@ -697,11 +739,10 @@ int LightCullNative::cull_and_pack_signals(const PackedVector3Array &p_pos, cons
 				continue;
 			}
 			rw_w[i] = rw;
-			const int st = std::clamp(st_ptr[it.idx], 0, col_srgb_n - 1);
-			lv_w[i] = 1;
-			lp_w[i] = pos_ptr[it.idx] + Vector3(0.0f, 0.18f, 0.0f);
-			lc_w[i] = csrgb[st];
-			le_w[i] = light_energy * light_share * rw;
+			lv_w[slot] = 1;
+			lp_w[slot] = pos_ptr[it.idx] + Vector3(0.0f, 0.18f, 0.0f);
+			lc_w[slot] = csrgb[st];
+			le_w[slot] = light_energy * light_share * rw;
 		}
 	}
 
@@ -838,7 +879,8 @@ int LightCullNative::step_working_glow(const PackedByteArray &p_on, const Packed
 		const float atz = pos_ptr[i].y + (float)rz;
 
 		const double seed = (double)sd_ptr[i];
-		const double flicker = 1.0 - (double)fl_ptr[i] * (0.5 + 0.5 * std::sin(clock * 13.0 + seed * 40.0) * std::sin(clock * 7.3 + seed * 17.0));
+		// Below 0: a steady light (the centrifuge's); 0 without a card pulses as a lab does.
+		const double flicker = 1.0 - std::max((double)fl_ptr[i], 0.0) * (0.5 + 0.5 * std::sin(clock * 13.0 + seed * 40.0) * std::sin(clock * 7.3 + seed * 17.0));
 
 		const int sidx = sidx_ptr[i];
 		if (sidx >= 0 && sidx < (int)num_sheets) {
@@ -862,7 +904,7 @@ int LightCullNative::step_working_glow(const PackedByteArray &p_on, const Packed
 		}
 
 		double energy = (double)en_ptr[i] * (double)level;
-		if (sidx < 0) {
+		if (sidx < 0 && fl_ptr[i] >= 0.0f) {
 			energy *= 0.6 + 0.4 * std::sin((clock / lab_loop + seed) * TAU_VAL);
 		} else {
 			energy *= flicker;
@@ -1148,12 +1190,20 @@ void LightCullNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("smooth_fade", "lo", "hi", "d"), &LightCullNative::smooth_fade);
 	ClassDB::bind_method(D_METHOD("glow_tint", "c", "glow_color"), &LightCullNative::glow_tint);
 
+	ClassDB::bind_method(D_METHOD("look_lut_ratio", "day", "table", "film"), &LightCullNative::look_lut_ratio, DEFVAL(PackedFloat64Array()));
+	ClassDB::bind_method(D_METHOD("look_lut_gain", "ratio"), &LightCullNative::look_lut_gain);
+	ClassDB::bind_method(D_METHOD("look_lut_build", "day", "a", "b", "t", "gain", "saturation", "contrast", "size", "film"), &LightCullNative::look_lut_build, DEFVAL(PackedFloat64Array()));
+	ClassDB::bind_method(D_METHOD("pack_lamp_ground", "pos", "colors", "flags", "intensity", "dim_intensity", "radius",
+			"extra_pos", "extra_col", "extra_energy", "extra_rng", "left", "noon", "origin", "step", "map_size"), &LightCullNative::pack_lamp_ground);
+
 	ClassDB::bind_method(D_METHOD("cull_lamps", "pos", "focus", "detail_dist", "near2", "margin",
 			"light_height", "max_bulbs", "use_frustum", "frustum"), &LightCullNative::cull_lamps);
 	ClassDB::bind_method(D_METHOD("pack_lamps", "pos", "colors", "flags", "heights", "params"), &LightCullNative::pack_lamps);
 	ClassDB::bind_method(D_METHOD("pack_lightmap_splats", "extra_pos", "extra_col", "extra_energy", "extra_rng",
 			"origin", "step", "map_size", "lightmap_gain"), &LightCullNative::pack_lightmap_splats);
 
+	ClassDB::bind_method(D_METHOD("add_machine_lamps", "units", "spots", "rows", "table", "codes", "states"),
+			&LightCullNative::add_machine_lamps);
 	ClassDB::bind_method(D_METHOD("cull_and_pack_signals", "pos", "state", "state_colors_lin", "state_colors_srgb",
 			"params", "frustum"), &LightCullNative::cull_and_pack_signals);
 

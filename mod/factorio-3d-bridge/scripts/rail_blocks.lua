@@ -6,6 +6,7 @@
 local puppet = require("scripts.puppet")
 local transport = require("scripts.transport")
 local budget = require("scripts.budget")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -149,7 +150,7 @@ local function find_rails(surface, s, c, wanted, missing_count)
     for _, e in pairs(list) do
       if e.valid and type_set[e.type] then
         local u = e.unit_number
-        if u and wanted[u] and not by_unit[u] then
+        if u and wanted[u] and not by_unit[u] and not teams.hides(e, true) then
           by_unit[u] = e
           missing_count = missing_count - 1
           if missing_count <= 0 then
@@ -162,7 +163,7 @@ local function find_rails(surface, s, c, wanted, missing_count)
 
   for u in pairs(wanted) do
     local e = try_call(game.get_entity_by_unit_number, u)
-    if e and e.valid and e.surface == surface and type_set[e.type] then
+    if e and e.valid and e.surface == surface and type_set[e.type] and not teams.hides(e, true) then
       by_unit[u] = e
       missing_count = missing_count - 1
     end

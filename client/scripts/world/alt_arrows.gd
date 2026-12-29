@@ -29,6 +29,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const DropLane := preload("res://scripts/player/drop_lane.gd")
+const MirroredModels := preload("res://scripts/world/mirrored_models.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
 ## [sprite under core/graphics, size in tiles] for the three kinds: Factorio's utility sprites
@@ -55,6 +56,12 @@ static var splitter_arrows_on := Switches.value("--alt-splitter").to_lower() != 
 const SPLITTERS := ["splitter", "lane-splitter"]
 ## The arrow's size on a splitter's half (indication_arrow is a tile at scale 0.5).
 const SPLITTER_ARROW := 0.5
+
+## Combinators with an input and an output show Factorio's indication arrow at each end in Alt-mode, whatever the
+## settings (its changelog: "Combinators input and output arrows in alt mode"): into the back, out of the front.
+## --combinator-arrows=off: none.
+static var combinator_arrows_on := Switches.on("--combinator-arrows")
+const COMBINATORS := ["arithmetic-combinator", "decider-combinator", "selector-combinator"]
 
 ## --alt-arrows-opt=off: rebuild all MultiMeshes with fresh buffers and string key on every view shift.
 static var opt_enabled := Switches.on("--alt-arrows-opt")
@@ -140,6 +147,8 @@ func _disconnect_world() -> void:
 			_wired_world.entities_changed.disconnect(_on_chunk_dirty)
 		if _wired_world.alt_changed.is_connected(_on_chunk_dirty):
 			_wired_world.alt_changed.disconnect(_on_chunk_dirty)
+		if _wired_world.world_reset.is_connected(_on_reset):
+			_wired_world.world_reset.disconnect(_on_reset)
 	_wired_world = null
 
 
@@ -151,10 +160,15 @@ func _sync_world() -> void:
 	if world != null:
 		world.entities_changed.connect(_on_chunk_dirty)
 		world.alt_changed.connect(_on_chunk_dirty)
+		world.world_reset.connect(_on_reset)
 
 
 func _on_chunk_dirty(c: Vector2i) -> void:
 	_dirty[c] = true
+
+
+func _on_reset() -> void:
+	_all_dirty = true
 
 
 func _process(delta: float) -> void:
@@ -181,10 +195,9 @@ func _process(delta: float) -> void:
 
 
 static func _fog_key(fog_node: Node) -> Array:
-	if fog_node == null or not fog_node.has_method("hiding") or not bool(fog_node.hiding()):
-		return [false]
-	return [true, fog_node.get("_origin"), fog_node.get("_drawn"), fog_node.get("_roboports_drawn"),
-		fog_node.get("_character"), fog_node.get("_character_radius")]
+	if AltOverlay._exploring(fog_node):
+		return [true, int(fog_node.exploration_revision)]
+	return AltOverlay._fog_state_key(fog_node)
 
 
 ## Works out the dirty chunks' arrows and, if the chunks in view or any arrows changed, fills the
@@ -321,7 +334,7 @@ func _refill(camera: Camera3D, changed: bool) -> void:
 	_has_cam_snap = true
 	var planes := camera.get_frustum()
 	var lift := GroundHeight.lift_range()
-	var has_fog := fog != null and fog.has_method("hiding") and bool(fog.hiding())
+	var has_fog := bool(fog_key[0])
 	_shown_chunks.clear()
 	for c: Vector2i in _chunk_arrows:
 		if AltOverlay._chunk_in_view_lift(c, planes, lift) and (not has_fog or bool(fog.seen(Vector2(c) * 32.0 + Vector2(16, 16)))):
@@ -567,12 +580,19 @@ func chunk_arrows(cv) -> Array:
 					out[INDICATION].append(transform(a[1], a[2], SPLITTER_ARROW if t == "splitter" else SPLITTER_ARROW * 0.6))
 					any = true
 			continue
+		if combinator_arrows_on and COMBINATORS.has(t):
+			for a in combinator_arrows(r.pos, r.dir, proto.size().y):
+				out[INDICATION].append(transform(a[1], a[2]))
+			any = true
+			continue
 		var wanted := (inserters and t == "inserter") or (pumps and PUMPS.has(t)) \
 			or (machines and (CRAFTERS.has(t) or MACHINES.has(t)))
 		if not wanted:
 			continue
 		var x: Dictionary = (model.eprops.get(pid, {}) as Dictionary).get("x", {})
 		var fc = r.extra.get("fc")
+		if r.extra.has("mi") and t != "inserter":
+			x = MirroredModels.props(x)  # flipped: its pipes and its drop on the other side
 		var arrows := arrows_for(t, x, r.pos, r.dir, int(r.extra.get("fa", 0)), fc if fc is Array else [])
 		if t == "inserter":
 			DropLane.apply_alt(arrows, world, x, r.pos, r.dir, r.extra.has("mi"))  # B6: on the lane a tie goes to
@@ -662,6 +682,12 @@ static func splitter_arrows(type: String, pos: Vector2, dir: int, inp: String, o
 		var at := pos + left * (half if side == "left" else -half) + fwd * float(pair[1])
 		out.append([INDICATION, at, fwd])
 	return out
+
+
+## [[INDICATION, at, way], ...]: a combinator's input at its back and its output at its front, `long` tiles apart.
+static func combinator_arrows(pos: Vector2, dir: int, long: float) -> Array:
+	var way := _turn(Vector2(0, -1), dir)
+	return [[INDICATION, pos - way * long * 0.5, way], [INDICATION, pos + way * long * 0.5, way]]
 
 
 ## Lying flat at `at`, the sprite's top (north) turned to point along `way` (`scale` times its size).

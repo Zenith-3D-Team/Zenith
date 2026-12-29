@@ -7,7 +7,7 @@ extends RefCounted
 ## changes the game only through a Factorio mod of its own that everyone in that game has (api.game).
 ##
 ##   camera    take the camera and hand it back (addon_camera.gd)
-##   keys      the add-on's own controls, in Settings â†’ Controls (addon_keys.gd)
+##   keys      the add-on's own controls, in Settings → Controls (addon_keys.gd)
 ##   world     what the client knows of the game, read-only (addon_world.gd)
 ##   events    a train leaving, a rocket launching, a fight starting... as signals (addon_events.gd)
 ##   view      hide the interface, save frames, hold the time of day; (1.6) full detail and

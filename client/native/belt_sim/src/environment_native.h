@@ -7,6 +7,7 @@
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/basis.hpp>
 #include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -14,6 +15,7 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/rect2i.hpp>
@@ -103,6 +105,17 @@ class EnvironmentNative : public RefCounted {
 	StringName sn_drawn_;
 	StringName sn_hide_flags_;
 
+	// FluidsPower: a tank window's level on its way from one reading to the next (fp_pack_tank_windows).
+	struct TankLevel {
+		float from = 0.0f;
+		float to = 0.0f;
+		float start = 0.0f; // on the shader's clock `odd` (f3d_anim_time: x even, y odd epochs)
+		bool odd = false;
+		bool known = false; // read at least once
+		Color col;
+	};
+	std::unordered_map<int64_t, TankLevel> tank_levels_;
+
 	void _init_keys();
 
 public:
@@ -113,10 +126,11 @@ public:
 	Dictionary fp_compute_pipe_cavity(const Array &p_glass_verts, bool p_horizontal, const AABB &p_aabb) const;
 	PackedFloat32Array fp_pack_no_power_icons(const PackedVector2Array &p_pos, const PackedFloat32Array &p_tops,
 			double p_icon_size) const;
-	Array fp_pack_tank_windows(const PackedVector2Array &p_pos, const PackedFloat32Array &p_tops,
-			const PackedFloat32Array &p_faces, const PackedFloat32Array &p_ghs,
-			const PackedFloat32Array &p_amounts, const PackedFloat32Array &p_caps,
-			const PackedColorArray &p_fluid_cols, double p_win_w, double p_win_h, double p_win_mid) const;
+	Array fp_build_tank_window_mesh(double p_frame, double p_proud, double p_behind) const;
+	PackedFloat32Array fp_measure_tank_wall(const Array &p_surfaces, const Basis &p_turn) const;
+	Array fp_pack_tank_windows(const PackedInt64Array &p_units, const PackedVector2Array &p_pos,
+			const PackedFloat32Array &p_shapes, const PackedFloat32Array &p_fills,
+			const PackedColorArray &p_cols, const Vector2 &p_clock, double p_glide);
 	bool fp_fl_windows_changed(const PackedInt32Array &p_units, const Dictionary &p_before,
 			const Dictionary &p_after) const;
 
@@ -161,6 +175,12 @@ public:
 	PackedFloat32Array rkt_pack_asteroid_chunks(const PackedVector2Array &p_pos, const PackedVector2Array &p_vel,
 			const PackedVector2Array &p_off, const PackedFloat32Array &p_phase, const PackedByteArray &p_held,
 			double p_dt, double p_t, double p_scale, double p_height, double p_settle, int p_mm_cap) const;
+
+	// Passing asteroids (passing_asteroids.gd)
+	Array rkt_pack_passing(const PackedVector3Array &p_pos, const PackedFloat32Array &p_size,
+			const PackedFloat32Array &p_phase, const PackedInt32Array &p_slot, const PackedInt32Array &p_caps,
+			const PackedFloat64Array &p_params, const Vector3 &p_camera) const;
+	Rect2i rkt_deck_rect(const PackedInt32Array &p_ids, const PackedByteArray &p_kinds, int p_size) const;
 
 	// RocketVfx
 	void rvfx_reset();

@@ -13,6 +13,7 @@ extends Node
 ## (APPDATA pointed elsewhere, --settings-file=), never the player's.
 
 const Settings := preload("res://scripts/menu/settings.gd")
+const MenuPause := preload("res://scripts/menu/menu_pause.gd")
 const SettingsWindow := preload("res://scripts/menu/settings_window.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
@@ -304,6 +305,12 @@ func _walk() -> void:
 	await _row("Interface", "interface", "alt_inserter_arrows", true, func() -> bool: return bool(Settings.get_value("interface", "alt_inserter_arrows")), true)
 	await _row("Interface", "interface", "smart_belt_building", false, func() -> bool: return bool(Settings.get_value("interface", "smart_belt_building")), false)
 	await _row("Interface", "interface", "lock_belt_straight", false, func() -> bool: return bool(Settings.get_value("interface", "lock_belt_straight")), false)
+	await _row("Interface", "interface", "paste_drag", true, func() -> bool: return bool(Settings.get_value("interface", "paste_drag")), true)
+	await _row("Interface", "interface", "new_blueprint_in_hand", false, func() -> bool: return bool(Settings.get_value("interface", "new_blueprint_in_hand")), false)
+	await _row("Interface", "interface", "e_confirms", false, func() -> bool: return bool(Settings.get_value("interface", "e_confirms")), false)
+	await _row("Interface", "interface", "pause_in_menu", false, func() -> bool: return MenuPause.on(), false)
+	await _row("Interface", "interface", "pipette_terrain", false, func() -> bool: return bool(Settings.get_value("interface", "pipette_terrain")), false)
+	await _row("Controls", "interface", "quality_wheel", "ctrl", func() -> String: return Settings.quality_wheel(), "ctrl")
 	await _row("Interface", "interface", "ui_scale", "1.5", func() -> float: return Settings.chosen_ui_scale(), 1.5, true, 30)
 	await _row("Interface", "interface", "tooltip_delay", 1.5, func() -> float: return float(ProjectSettings.get_setting("gui/timers/tooltip_delay_sec")), 1.5)
 	await _row("Interface", "interface", "entity_info", false, func() -> bool: return bool(ui.entity_info.get_meta("enabled", true)), false)

@@ -6,6 +6,7 @@
 -- Resolves `obs_cache` lazily to avoid a circular require with `tracker` -> `obs_cache` -> `tracker`.
 
 local perf = require("scripts.perf")
+local loaded = require("scripts.loaded")
 
 local M = {}
 
@@ -559,12 +560,7 @@ function M.register_geom_listener(fn)
 end
 
 local function resolve_obs_cache()
-  local oc = package.loaded["scripts.obs_cache"]
-  if oc then
-    return oc
-  end
-  local ok, mod = pcall(require, "scripts.obs_cache")
-  return ok and mod or nil
+  return loaded.get("obs_cache")  -- (it requires tracker.lua, which requires this file)
 end
 
 do

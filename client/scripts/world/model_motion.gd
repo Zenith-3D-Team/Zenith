@@ -30,6 +30,8 @@ const WALKER := {"bob_idle": [0, 1], "bob_walk": [0, 1], "bob_rate": [0, 16],
 const ARM := {"close_scale": [0, 2], "grip_scale": [0, 2]}
 const MODES := ["default", "still", "spin", "cycle", "hatch", "baked"]
 const WAVES := ["out", "swing", "spin"]
+## What runs a clip on a vehicle (vehicle_clips.gd).
+const DRIVES := ["distance", "clock"]
 
 
 static func _numbers(raw: Variant, ranges: Dictionary) -> Dictionary:
@@ -68,6 +70,8 @@ static func _part(raw: Dictionary) -> Dictionary:
 		spec["mode"] = "still"
 	if raw.get("wave") in WAVES:
 		spec["wave"] = raw["wave"]
+	if raw.get("drive") in DRIVES:
+		spec["drive"] = raw["drive"]
 	for key in ["scatter", "always", "flicker", "upright"]:
 		if raw.get(key) is bool:
 			spec[key] = raw[key]

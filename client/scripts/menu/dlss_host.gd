@@ -1,6 +1,6 @@
 extends Node
 ## NVIDIA DLSS Super Resolution ("NVIDIA DLSS", dlss) drawing a window's 3D through Zenith's engine hook with Zenith's
-## own Streamline build and the player's own nvngx_dlss.dll (client/native/upscalers/src/dlss_upscaler.*, FSR 4 plan
+## own sl.interposer.dll and NVIDIA's own three files the player adds (client/native/upscalers/src/dlss_upscaler.*, FSR 4 plan
 ## step 7, tools/dlss/README.md). Settings.apply_window_scales asks for it (use / stop); everything else about
 ## Upscaling (the menu, greyed reasons, FSR 2.2 fallback) is upscalers.gd's. One host per window, a child of it, so
 ## DLSS's resources are freed with the scene tree at exit, before the renderer goes; the last host shuts Streamline down.
@@ -30,12 +30,16 @@ const SCALING_3D_MODE_CUSTOM := 6
 const GIVE_UP_FRAMES := 120
 ## Nodes told when DLSS's fitted render scale changes (_show_used_scale(); Settings' window).
 const SCALE_WATCHERS := "dlss_scale_watchers"
-## The files DLSS needs in the nvidia folder (vendor/nvidia): Zenith's Streamline build with its manifest, and
-## NVIDIA's own DLSS the player puts there.
+## The files DLSS needs in the nvidia folder (vendor/nvidia): Zenith's own build of Streamline's open part with its
+## manifest, and the three files of NVIDIA's own the player puts there.
 const FILES := ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "nvngx_dlss.dll"]
+const PLAYER_FILES := ["sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll"]  # NVIDIA's own, the ones the player adds
 
 ## Set once DLSS failed this run (attach, Streamline or evaluate): Settings draws with FSR 2.2 until restart.
 static var broken := false
+## Set once DLSS has drawn a frame this run: its first one waits for NVIDIA's runtime and driver (seconds, up to half a minute
+## on the first start of a copy); a later switch back to it in the same run doesn't.
+static var started := false
 static var broken_why := ""
 
 ## The hosts by their window's instance id (a host joins its window's children deferred: the window may be busy).
@@ -77,17 +81,32 @@ static func built() -> bool:
 
 ## Whether every file DLSS needs is in nvidia_dir() (not yet whether they load).
 static func files_there() -> bool:
+	return own_files_there() and missing_player_files().is_empty()
+
+
+## NVIDIA's files that aren't in the nvidia folder yet, by name (all three without a folder).
+static func missing_player_files() -> PackedStringArray:
+	var dir := nvidia_dir()
+	var missing := PackedStringArray()
+	for f: String in PLAYER_FILES:
+		if dir == "" or not FileAccess.file_exists(dir.path_join(f)):
+			missing.append(f)
+	return missing
+
+
+## Whether Zenith's own part of them (its Streamline interposer, in the release's Windows download) is there.
+static func own_files_there() -> bool:
 	var dir := nvidia_dir()
 	if OS.get_name() != "Windows" or dir == "":
 		return false
 	for f: String in FILES:
-		if not FileAccess.file_exists(dir.path_join(f)):
+		if not PLAYER_FILES.has(f) and not FileAccess.file_exists(dir.path_join(f)):
 			return false
 	return true
 
 
-## Whether DLSS's runtime loads from nvidia_dir(): the player's OK given, the files there, our Streamline matching its
-## manifest, NVIDIA's nvngx_dlss.dll signed by NVIDIA, sl.interposer.dll loading (no slInit yet). Without the OK it
+## Whether DLSS's runtime loads from nvidia_dir(): the player's OK given, the files there, our interposer matching its
+## manifest, NVIDIA's three signed by NVIDIA and of the right release, sl.interposer.dll loading (no slInit yet). Without the OK it
 ## is false and nothing is loaded.
 static func runtime_loads() -> bool:
 	if not built() or not files_there() or not Upscalers.dlss_consent():
@@ -342,6 +361,7 @@ func _process(_delta: float) -> void:
 	var raw: Variant = upscaler.call("stats")
 	var s: Dictionary = raw if raw is Dictionary else {}
 	var evaluated := int(s.get("evaluated", 0))
+	started = started or evaluated > 0
 	var active_frames := int(s.get("frames", 0)) - int(s.get("skipped_tiny", 0))
 	if bool(s.get("gave_up", false)) or (evaluated == 0 and _frames >= GIVE_UP_FRAMES and active_frames > 0):
 		_fallback("NVIDIA DLSS stopped (%s)" % str(s.get("problem", "nothing drawn")), s)

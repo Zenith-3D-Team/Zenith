@@ -52,15 +52,6 @@ inline double gd_move_toward(double from, double to, double delta) {
 	return from + (d > 0.0 ? delta : -delta);
 }
 
-inline Vector3 gd_vec3_move_toward(const Vector3 &from, const Vector3 &to, real_t delta) {
-	Vector3 d = to - from;
-	real_t len = d.length();
-	if (len <= delta || len < static_cast<real_t>(1e-6)) {
-		return to;
-	}
-	return from + d / len * delta;
-}
-
 inline double gd_clamp(double v, double lo, double hi) {
 	return v < lo ? lo : (v > hi ? hi : v);
 }
@@ -116,12 +107,6 @@ inline std::string to_std_string(const String &s) {
 	return std::string(cs.get_data(), static_cast<size_t>(cs.length()));
 }
 
-const Vector3 COLLECTOR_HEAD_REST(0.02f, 1.15f, -1.5f);
-constexpr double COLLECTOR_LINK_PITCH = 0.45;
-constexpr double COLLECTOR_LINK_STRETCH = 1.6;
-constexpr int COLLECTOR_LINKS = 24;
-constexpr double COLLECTOR_CLAW_OPEN = 0.75;
-
 const double TANK_CIRCLES[3][3] = {
 	{ -1.06, 0.34, 0.28 },
 	{ 0.82, 0.22, 0.16 },
@@ -135,28 +120,6 @@ constexpr double SPIDER_STEP_SPEED = 9.0;
 constexpr double SPIDER_STEP_MIN_TIME = 0.12;
 constexpr double SPIDER_STEP_TIDY = 0.25;
 constexpr double SPIDER_STEP_LEAD = 0.35;
-
-inline Basis basis_facing(const Vector3 &dir) {
-	if (dir.length() < static_cast<real_t>(0.001)) {
-		return Basis();
-	}
-	Vector3 d = dir.normalized();
-	Vector3 up = std::abs(d.y) < static_cast<real_t>(0.99) ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(0.0f, 0.0f, 1.0f);
-	return Basis::looking_at(d, up);
-}
-
-inline Vector3 bezier_point(const Vector3 &p0, const Vector3 &p1, const Vector3 &p2, const Vector3 &p3, double t) {
-	real_t tf = static_cast<real_t>(t);
-	real_t u = static_cast<real_t>(1.0) - tf;
-	return p0 * (u * u * u) + p1 * (static_cast<real_t>(3.0) * u * u * tf) + p2 * (static_cast<real_t>(3.0) * u * tf * tf) + p3 * (tf * tf * tf);
-}
-
-inline Vector3 bezier_tangent(const Vector3 &p0, const Vector3 &p1, const Vector3 &p2, const Vector3 &p3, double t) {
-	real_t tf = static_cast<real_t>(t);
-	real_t u = static_cast<real_t>(1.0) - tf;
-	Vector3 d = (p1 - p0) * (static_cast<real_t>(3.0) * u * u) + (p2 - p1) * (static_cast<real_t>(6.0) * u * tf) + (p3 - p2) * (static_cast<real_t>(3.0) * tf * tf);
-	return d.length() > static_cast<real_t>(0.0001) ? d : (p3 - p0);
-}
 
 inline Basis spider_frame(const Vector3 &d) {
 	Vector3 z = d.normalized();
@@ -258,7 +221,289 @@ void AnimNative::anim_reset() {
 	anim_int_map_.clear();
 	anim_str_map_.clear();
 	wounds_.clear();
+	speeds_.clear();
 	native_sweep_idx_ = 0;
+	tick_chunks_.clear();
+}
+
+static inline uint64_t pack_anim_chunk_key(int32_t cx, int32_t cy) {
+	return (uint64_t(uint32_t(cx)) << 32) | uint64_t(uint32_t(cy));
+}
+
+static inline bool is_anim_ticked_kind(int32_t kind) {
+	return !(kind < AnimNative::KIND_WORM || kind == AnimNative::KIND_STILL || kind == AnimNative::KIND_TIMED
+			|| kind == AnimNative::KIND_LIT || kind == AnimNative::KIND_SWITCH);
+}
+
+void AnimNative::ensure_tick_sns() {
+	if (!tick_sn_ready_) {
+		sn_look_ = StringName("look");
+		sn_kind_ = StringName("kind");
+		sn_silo_door_ = StringName("silo_door");
+		sn_anim_tick_groups_ = StringName("anim_tick_groups");
+		sn_anim_groups_ = StringName("anim_groups");
+		tick_sn_ready_ = true;
+	}
+}
+
+void AnimNative::anim_tick_clear_chunks() {
+	tick_chunks_.clear();
+}
+
+void AnimNative::anim_tick_erase_chunk(int32_t p_cx, int32_t p_cy) {
+	tick_chunks_.erase(pack_anim_chunk_key(p_cx, p_cy));
+}
+
+PackedInt32Array AnimNative::anim_tick_set_chunk(int32_t p_cx, int32_t p_cy, const Array &p_groups) {
+	ensure_tick_sns();
+	const uint64_t key = pack_anim_chunk_key(p_cx, p_cy);
+	PackedInt32Array assigned_slots;
+	const int64_t n = p_groups.size();
+	if (n == 0) {
+		tick_chunks_.erase(key);
+		return assigned_slots;
+	}
+	const auto old_it = tick_chunks_.find(key);
+	const bool has_old = (old_it != tick_chunks_.end() && !old_it->second.groups.empty());
+	std::unordered_map<uint64_t, size_t> old_index;
+	if (has_old && old_it->second.groups.size() > 32) {
+		const auto &og = old_it->second.groups;
+		old_index.reserve(og.size());
+		for (size_t oi = 0; oi < og.size(); oi++) {
+			old_index[og[oi].obj_id] = oi;
+		}
+	}
+	assigned_slots.resize(n);
+	int32_t *sw = assigned_slots.ptrw();
+	TickChunkReg reg;
+	reg.cx = p_cx;
+	reg.cy = p_cy;
+	reg.groups.reserve(static_cast<size_t>(n));
+	for (int64_t i = 0; i < n; i++) {
+		sw[i] = -1;
+		Object *go = p_groups[i];
+		if (go == nullptr) {
+			continue;
+		}
+		const int32_t kind = static_cast<int32_t>(variant_to_int64(go->get(sn_kind_), 0));
+		if (!is_anim_ticked_kind(kind)) {
+			continue;
+		}
+		TickGroupSlot slot;
+		slot.obj_id = static_cast<uint64_t>(go->get_instance_id());
+		slot.kind = kind;
+		slot.silo_door = static_cast<bool>(go->get(sn_silo_door_));
+		slot.look_gated = (kind == KIND_HATCH || kind == KIND_ROBOPORT);
+		const double gd_look = static_cast<double>(go->get(sn_look_));
+		slot.look_timer = gd_look;
+		slot.last_gd_look = gd_look;
+		if (slot.look_gated && has_old) {
+			const auto &og = old_it->second.groups;
+			const TickGroupSlot *prev = nullptr;
+			if (!old_index.empty()) {
+				const auto fi = old_index.find(slot.obj_id);
+				if (fi != old_index.end()) {
+					prev = &og[fi->second];
+				}
+			} else {
+				for (const TickGroupSlot &cand : og) {
+					if (cand.obj_id == slot.obj_id) {
+						prev = &cand;
+						break;
+					}
+				}
+			}
+			if (prev != nullptr && prev->look_gated && prev->kind == kind) {
+				const bool gd_changed = (gd_look != prev->last_gd_look) ||
+						(std::isnan(gd_look) != std::isnan(prev->last_gd_look));
+				if (!gd_changed) {
+					slot.look_timer = prev->look_timer;
+					slot.last_gd_look = prev->last_gd_look;
+				}
+			}
+		}
+		const int32_t slot_idx = static_cast<int32_t>(reg.groups.size());
+		reg.groups.push_back(slot);
+		if (slot.look_gated) {
+			sw[i] = slot_idx;
+		}
+	}
+	if (reg.groups.empty()) {
+		tick_chunks_.erase(key);
+		assigned_slots.resize(0);
+		return assigned_slots;
+	}
+	tick_chunks_[key] = std::move(reg);
+	return assigned_slots;
+}
+
+void AnimNative::anim_tick_set_group_look(int32_t p_cx, int32_t p_cy, int32_t p_slot, double p_look) {
+	auto it = tick_chunks_.find(pack_anim_chunk_key(p_cx, p_cy));
+	if (it == tick_chunks_.end()) {
+		return;
+	}
+	if (p_slot >= 0 && static_cast<size_t>(p_slot) < it->second.groups.size()) {
+		TickGroupSlot &slot = it->second.groups[static_cast<size_t>(p_slot)];
+		slot.look_timer = p_look;
+		slot.last_gd_look = p_look;
+	}
+}
+
+Array AnimNative::anim_tick_select_registered(const Vector2 &p_focus, double p_radius, double p_turret_radius,
+		double p_delta, bool p_check_behind, const Dictionary &p_bc_hidden,
+		const Dictionary &p_bc_to_hide, const Dictionary &p_bc_to_show) {
+	Array out_groups;
+	PackedInt32Array out_kinds;
+	PackedInt32Array out_slots;
+
+	if (!tick_chunks_.empty()) {
+		const int32_t lo_x = static_cast<int32_t>(std::floor((double(p_focus.x) - p_turret_radius) / 32.0));
+		const int32_t lo_y = static_cast<int32_t>(std::floor((double(p_focus.y) - p_turret_radius) / 32.0));
+		const int32_t hi_x = static_cast<int32_t>(std::floor((double(p_focus.x) + p_turret_radius) / 32.0));
+		const int32_t hi_y = static_cast<int32_t>(std::floor((double(p_focus.y) + p_turret_radius) / 32.0));
+		const int64_t grid_cells = static_cast<int64_t>(hi_x - lo_x + 1) * static_cast<int64_t>(hi_y - lo_y + 1);
+		std::vector<TickChunkReg *> matched;
+		if (static_cast<int64_t>(tick_chunks_.size()) <= grid_cells) {
+			matched.reserve(tick_chunks_.size());
+			for (auto &kv : tick_chunks_) {
+				TickChunkReg &r = kv.second;
+				if (r.cx >= lo_x && r.cx <= hi_x && r.cy >= lo_y && r.cy <= hi_y) {
+					matched.push_back(&r);
+				}
+			}
+			if (matched.size() > 1) {
+				std::sort(matched.begin(), matched.end(), [](const TickChunkReg *a, const TickChunkReg *b) {
+					if (a->cy != b->cy) {
+						return a->cy < b->cy;
+					}
+					return a->cx < b->cx;
+				});
+			}
+		} else {
+			matched.reserve(static_cast<size_t>(std::min<int64_t>(grid_cells, 128)));
+			for (int32_t cy = lo_y; cy <= hi_y; cy++) {
+				for (int32_t cx = lo_x; cx <= hi_x; cx++) {
+					auto it = tick_chunks_.find(pack_anim_chunk_key(cx, cy));
+					if (it != tick_chunks_.end()) {
+						matched.push_back(&it->second);
+					}
+				}
+			}
+		}
+
+		for (TickChunkReg *reg : matched) {
+			if (p_check_behind) {
+				const Vector2i c(reg->cx, reg->cy);
+				if (p_bc_hidden.has(c) || p_bc_to_hide.has(c) || p_bc_to_show.has(c)) {
+					continue;
+				}
+			}
+			const Vector2 rpos(static_cast<real_t>(reg->cx * 32), static_cast<real_t>(reg->cy * 32));
+			const Vector2 rend(rpos.x + 32.0f, rpos.y + 32.0f);
+			const double dist = static_cast<double>(p_focus.clamp(rpos, rend).distance_to(p_focus));
+			if (dist > p_turret_radius) {
+				continue;
+			}
+			const bool near = (dist <= p_radius);
+			const size_t ng = reg->groups.size();
+			for (size_t gi = 0; gi < ng; gi++) {
+				TickGroupSlot &g = reg->groups[gi];
+				if (!near && g.kind != KIND_TURRET && !g.silo_door) {
+					continue;
+				}
+				if (g.look_gated) {
+					const double next_look = g.look_timer - p_delta;
+					if (next_look > 0.0) {
+						g.look_timer = next_look;
+						continue;
+					}
+					g.look_timer = next_look;
+				}
+				Object *go = ObjectDB::get_instance(ObjectID(g.obj_id));
+				if (go == nullptr) {
+					continue;
+				}
+				out_groups.append(Variant(go));
+				out_kinds.push_back(g.kind);
+				out_slots.push_back(g.look_gated ? static_cast<int32_t>(gi) : -1);
+			}
+		}
+	}
+
+	Array res;
+	res.resize(3);
+	res[0] = out_groups;
+	res[1] = out_kinds;
+	res[2] = out_slots;
+	return res;
+}
+
+Array AnimNative::anim_tick_scan_grid(const Dictionary &p_world_chunks, const Vector2 &p_focus, double p_radius,
+		double p_turret_radius, bool p_use_tick_groups, bool p_check_behind,
+		const Dictionary &p_bc_hidden, const Dictionary &p_bc_to_hide, const Dictionary &p_bc_to_show) {
+	ensure_tick_sns();
+	Array out_groups;
+	PackedInt32Array out_kinds;
+
+	if (!p_world_chunks.is_empty()) {
+		const int32_t lo_x = static_cast<int32_t>(std::floor((double(p_focus.x) - p_turret_radius) / 32.0));
+		const int32_t lo_y = static_cast<int32_t>(std::floor((double(p_focus.y) - p_turret_radius) / 32.0));
+		const int32_t hi_x = static_cast<int32_t>(std::floor((double(p_focus.x) + p_turret_radius) / 32.0));
+		const int32_t hi_y = static_cast<int32_t>(std::floor((double(p_focus.y) + p_turret_radius) / 32.0));
+		const StringName &prop = p_use_tick_groups ? sn_anim_tick_groups_ : sn_anim_groups_;
+		for (int32_t cy = lo_y; cy <= hi_y; cy++) {
+			for (int32_t cx = lo_x; cx <= hi_x; cx++) {
+				const Vector2i c(cx, cy);
+				if (p_check_behind && (p_bc_hidden.has(c) || p_bc_to_hide.has(c) || p_bc_to_show.has(c))) {
+					continue;
+				}
+				if (!p_world_chunks.has(c)) {
+					continue;
+				}
+				Object *cv = p_world_chunks[c];
+				if (cv == nullptr) {
+					continue;
+				}
+				const Variant tv = cv->get(prop);
+				if (tv.get_type() != Variant::ARRAY) {
+					continue;
+				}
+				const Array ticked = tv;
+				const int64_t nt = ticked.size();
+				if (nt == 0) {
+					continue;
+				}
+				const Vector2 rpos(static_cast<real_t>(cx * 32), static_cast<real_t>(cy * 32));
+				const Vector2 rend(rpos.x + 32.0f, rpos.y + 32.0f);
+				const double dist = static_cast<double>(p_focus.clamp(rpos, rend).distance_to(p_focus));
+				if (dist > p_turret_radius) {
+					continue;
+				}
+				const bool near = (dist <= p_radius);
+				for (int64_t gi = 0; gi < nt; gi++) {
+					Object *go = ticked[gi];
+					if (go == nullptr) {
+						continue;
+					}
+					const int32_t kind = static_cast<int32_t>(variant_to_int64(go->get(sn_kind_), 0));
+					if (!is_anim_ticked_kind(kind)) {
+						continue;
+					}
+					if (!near && kind != KIND_TURRET && !static_cast<bool>(go->get(sn_silo_door_))) {
+						continue;
+					}
+					out_groups.append(Variant(go));
+					out_kinds.push_back(kind);
+				}
+			}
+		}
+	}
+
+	Array res;
+	res.resize(2);
+	res[0] = out_groups;
+	res[1] = out_kinds;
+	return res;
 }
 
 int AnimNative::anim_state_count() const {
@@ -281,31 +526,51 @@ void AnimNative::anim_clear_wounds() {
 	wounds_.clear();
 }
 
+// How fast a machine's parts move while it works, in sixteenths of its models' own speed. Taken up by the next write of its
+// instances; its always-moving parts and a splitter's rollers keep their speed.
+void AnimNative::anim_set_speed(int64_t p_unit, int p_sixteenths) {
+	if (p_sixteenths <= 0 || p_sixteenths == SPEED_ONE) {
+		speeds_.erase(p_unit);
+	} else {
+		speeds_[p_unit] = std::min(p_sixteenths, 255);
+	}
+}
+
+// The goal, SPIN_UP and SPIN_DOWN as factorio_material.gdshaderinc's anim_loops() has them.
 double AnimNative::motion_speed_at(const MotionState &m, double t) {
-	double goal = m.on ? 1.0 : 0.0;
+	double goal = m.on ? m.factor / 16.0 : 0.0;
 	double tau = m.on ? SPIN_UP : SPIN_DOWN;
 	return goal + (m.speed - goal) * std::exp(-(t - m.at) / tau);
 }
 
 double AnimNative::motion_dist_at(const MotionState &m, double t) {
-	double goal = m.on ? 1.0 : 0.0;
+	double goal = m.on ? m.factor / 16.0 : 0.0;
 	double tau = m.on ? SPIN_UP : SPIN_DOWN;
 	return m.dist + goal * (t - m.at) + (m.speed - goal) * tau * (1.0 - std::exp(-(t - m.at) / tau));
 }
 
+double AnimNative::motion_glow_goal(const MotionState &m) {
+	if (!m.glowing) {
+		return 0.0;
+	}
+	return m.step > 0 ? std::pow(static_cast<double>(m.step) / HEAT_STEPS, HEAT_GAMMA) : 1.0;
+}
+
 double AnimNative::motion_glow_at(const MotionState &m, double t) {
-	double goal = m.glowing ? 1.0 : 0.0;
+	double goal = motion_glow_goal(m);
 	double tau = m.glowing ? GLOW_UP : GLOW_DOWN;
 	return goal + (m.glow - goal) * std::exp(-(t - m.at) / tau);
 }
 
-void AnimNative::motion_change(MotionState &m, double t, bool on_now, bool glowing_now) {
+void AnimNative::motion_change(MotionState &m, double t, bool on_now, bool glowing_now, int factor, int step_now) {
 	m.dist = motion_dist_at(m, t);
 	m.speed = motion_speed_at(m, t);
 	m.glow = motion_glow_at(m, t);
 	m.at = t;
 	m.on = on_now;
 	m.glowing = glowing_now;
+	m.factor = factor;
+	m.step = step_now;
 }
 
 bool AnimNative::motion_at_rest(const MotionState &m) {
@@ -378,7 +643,7 @@ Color AnimNative::write_anim_instance(int32_t slot, int kind, int64_t unit, uint
 	const Dictionary *wptr = &working;
 	if (stateful_src == STATE_ARM) {
 		wptr = &arm_working;
-	} else if (stateful_src == STATE_HEAT) {
+	} else if (stateful_src == STATE_HEAT || stateful_src == STATE_POWER) { // anim.gd keeps both in it
 		wptr = &heat_working;
 	}
 	const Dictionary &wdict = *wptr;
@@ -387,6 +652,21 @@ Color AnimNative::write_anim_instance(int32_t slot, int kind, int64_t unit, uint
 
 	Color custom;
 	if (kind == KIND_GLOW || kind == KIND_TIMED) {
+		// A heat pipe's glow is its temperature's; so is a heat exchanger's, while its parts follow its working state
+		// (heat_working holds only units whose glow is their heat).
+		bool lit = state_val == 1;
+		int step = 0;
+		if (stateful_src == STATE_HEAT || stateful_src == STATE_REPORTED) {
+			int64_t heat_val = stateful_src == STATE_HEAT ? state_val
+					: (heat_working.has(unit_var) ? variant_to_int64(heat_working[unit_var], 0) : -1);
+			if (heat_val >= HEAT_GUESS_BASE) {
+				step = std::min(static_cast<int>(heat_val - HEAT_GUESS_BASE), HEAT_STEPS);
+				lit = lit && step > 0;
+			} else if (heat_val >= HEAT_STEP_BASE) {
+				step = std::min(static_cast<int>(heat_val - HEAT_STEP_BASE), HEAT_STEPS);
+				lit = step > 0;
+			}
+		}
 		MotionState *mp = &st.motion;
 		if (roller) {
 			if (!st.has_rollers) {
@@ -396,38 +676,54 @@ Color AnimNative::write_anim_instance(int32_t slot, int kind, int64_t unit, uint
 			mp = &st.rollers;
 		}
 		MotionState &m = *mp;
+		int factor = SPEED_ONE;
+		if (!always && !roller && !m.always && !speeds_.empty()) {
+			auto sit = speeds_.find(unit);
+			if (sit != speeds_.end()) {
+				factor = sit->second;
+			}
+		}
 		if (!m.started) {
+			m.factor = factor;
 			m.started = true;
 			m.always = always;
 			m.stateful = (stateful_src != 0);
 			m.at = time;
 			m.on = (always || state_val == 1) && state_val != SWITCHED_OFF;
-			m.glowing = !m.stateful || state_val == 1;
-			m.glow = m.glowing ? 1.0 : 0.0;
+			m.glowing = !m.stateful || lit;
+			m.step = m.glowing && m.stateful ? step : 0;
+			m.glow = motion_glow_goal(m);
 		} else {
 			m.always = m.always || always;
 			bool on_now = (m.always || state_val == 1) && state_val != SWITCHED_OFF;
-			bool glowing_now = !m.stateful || state_val == 1;
-			if (on_now != m.on || glowing_now != m.glowing) {
-				motion_change(m, time, on_now, glowing_now);
+			bool glowing_now = !m.stateful || lit;
+			int step_now = glowing_now && m.stateful ? step : 0;
+			if (on_now != m.on || glowing_now != m.glowing || factor != m.factor || step_now != m.step) {
+				motion_change(m, time, on_now, glowing_now, factor, step_now);
 				if (m.always) {
 					m.speed = on_now ? 1.0 : 0.0;
 				}
 			}
 		}
 		if (m.at < start) {
-			motion_change(m, start, m.on, m.glowing);
+			motion_change(m, start, m.on, m.glowing, m.factor, m.step);
 		}
 		double loops = 0.0;
 		if (has_part && !motion_at_rest(m)) {
 			double sc = scatter ? static_cast<double>(st.key_hash & 0xffu) / 256.0 : 0.0;
 			loops = gd_fposmod(part_rate * m.dist + part_phase + sc, 1.0);
 		}
-		int flags = (m.on ? 1 : 0) + parity + (m.glowing ? 4 : 0) + (state_val == SWITCHED_OFF ? 8 : 0);
+		int flags = (m.on ? 1 : 0) + parity + (m.glowing ? 4 : 0) + (state_val == SWITCHED_OFF ? 8 : 0) + HEAT_STEP_FLAG * (m.step % HEAT_STEPS);
+		// From flag 16 up: the factor (none: 1.0x, its speed then as it is), with it that speed over 16.
+		double speed = std::min(m.speed, 0.999);
+		if (m.factor != SPEED_ONE || m.speed > 1.001) {
+			flags += 16 * m.factor;
+			speed = std::min(m.speed / 16.0, 0.999);
+		}
 		custom = Color(
 				static_cast<float>(m.at - start),
 				static_cast<float>(loops),
-				static_cast<float>(-(1.0 + static_cast<double>(flags) + std::min(m.speed, 0.999))),
+				static_cast<float>(-(1.0 + static_cast<double>(flags) + speed)),
 				static_cast<float>(m.glow));
 	} else if (kind == KIND_LIT) {
 		bool shown = false;
@@ -505,6 +801,210 @@ Color AnimNative::write_anim_instance(int32_t slot, int kind, int64_t unit, uint
 	}
 	writes_acc++;
 	return custom;
+}
+
+// What an `ht` changes in the glow of the units whose temperature came. p_kinds: unit -> [minimum_glow_temperature,
+// max_temperature, 1 when it goes by its work without an entry here (a heat exchanger)], or a zero Vector3 for units
+// whose glow isn't their heat; p_before: what they had. A unit that isn't heard keeps what it had, so the edge of the
+// bridge's radius and a lost message darken nothing. p_whole (--heat-glow=onoff): lit or dark at the minimum alone, and
+// dark when no longer heard. Returns [now, changed units, units not in p_kinds yet].
+Array AnimNative::anim_heat_levels(const Dictionary &p_temps, const Dictionary &p_kinds, const Dictionary &p_before, bool p_whole) const {
+	Dictionary now = p_whole ? Dictionary() : p_before.duplicate();
+	PackedInt64Array changed;
+	PackedInt64Array unknown;
+	const Array units = p_temps.keys();
+	for (int64_t i = 0; i < units.size(); i++) {
+		const int64_t id = variant_to_int64(units[i], 0);
+		const Variant unit(id);
+		if (!p_kinds.has(unit)) {
+			unknown.push_back(id);
+			continue;
+		}
+		const Vector3 kind = p_kinds[unit];
+		const double lo = kind.x;
+		const double hi = kind.y;
+		if (hi <= lo) {
+			continue;
+		}
+		const double t = variant_to_double(p_temps[units[i]], 0.0);
+		const int64_t was = p_before.has(unit) ? variant_to_int64(p_before[unit], 0) : 0;
+		if (p_whole) {
+			if (t >= lo) {
+				now[unit] = 1;
+				if (was != 1) {
+					changed.push_back(id);
+				}
+			}
+			continue;
+		}
+		const double exact = std::min(std::max((t - lo) / (hi - lo), 0.0), 1.0) * HEAT_STEPS;
+		int step = static_cast<int>(std::lround(exact));
+		const bool heard = was >= HEAT_STEP_BASE && was < HEAT_GUESS_BASE;
+		const int step_was = heard ? static_cast<int>(was - HEAT_STEP_BASE) : 0;
+		if ((heard || was == 0) && std::abs(exact - step_was) <= 0.5 + HEAT_HOLD * HEAT_STEPS / (hi - lo)) {
+			step = step_was;
+		}
+		const int64_t value = step > 0 || kind.z > 0.5 ? HEAT_STEP_BASE + step : 0; // (a dark heat pipe needs no entry)
+		if (value == was) {
+			continue;
+		}
+		if (value > 0) {
+			now[unit] = value;
+		} else {
+			now.erase(unit);
+		}
+		changed.push_back(id);
+	}
+	if (p_whole) {
+		const Array before = p_before.keys();
+		for (int64_t i = 0; i < before.size(); i++) {
+			if (!now.has(before[i])) {
+				changed.push_back(variant_to_int64(before[i], 0));
+			}
+		}
+	}
+	Array out;
+	out.push_back(now);
+	out.push_back(changed);
+	out.push_back(unknown);
+	return out;
+}
+
+// One of Factorio's glow pictures (RGBA8) added to a canvas (RGBA8) with its corner at x, y: its colours times its
+// alpha, as two layers of light lie over each other (glow_layers.gd).
+PackedByteArray AnimNative::glow_lay(PackedByteArray p_canvas, int p_width, int p_height, const PackedByteArray &p_picture, int p_picture_width,
+		int p_picture_height, int p_x, int p_y) const {
+	if (p_canvas.size() < static_cast<int64_t>(p_width) * p_height * 4 ||
+			p_picture.size() < static_cast<int64_t>(p_picture_width) * p_picture_height * 4) {
+		return p_canvas;
+	}
+	uint8_t *to = p_canvas.ptrw();
+	const uint8_t *from = p_picture.ptr();
+	for (int y = std::max(0, -p_y); y < p_picture_height && y + p_y < p_height; y++) {
+		for (int x = std::max(0, -p_x); x < p_picture_width && x + p_x < p_width; x++) {
+			const uint8_t *src = from + (static_cast<int64_t>(y) * p_picture_width + x) * 4;
+			uint8_t *dst = to + (static_cast<int64_t>(y + p_y) * p_width + x + p_x) * 4;
+			for (int k = 0; k < 3; k++) {
+				dst[k] = static_cast<uint8_t>(std::min(255, dst[k] + (src[k] * src[3] + 127) / 255));
+			}
+			dst[3] = 255;
+		}
+	}
+	return p_canvas;
+}
+
+// Which of a chunk's machines need something done to their glow (glow_layers.gd): [their indices, every machine's state
+// now]. A state: -1 out of reach or gone, else 1 while it works, plus twice the heat's share in 32nds. `p_was`: the
+// states as last acted on, -2 for one never seen; a machine in reach stays so for GLOW_SLACK tiles more. `p_ranges`:
+// where its heat's glow begins and is whole, nothing between them for one without; `p_guess`: the temperature taken for a
+// working one that was never heard.
+Array AnimNative::glow_machine_changes(const PackedInt64Array &p_units, const PackedVector2Array &p_at, const PackedVector2Array &p_ranges,
+		const PackedInt32Array &p_was, const Dictionary &p_entities, const Dictionary &p_working, const Dictionary &p_temps,
+		const Vector2 &p_focus, double p_radius, double p_guess) const {
+	constexpr double GLOW_SLACK = 8.0; // working_glow.gd's fires have the same
+	constexpr double SHARES = 32.0;
+	PackedInt32Array changed;
+	PackedInt32Array now;
+	const int64_t n = std::min(std::min(p_units.size(), p_at.size()), std::min(p_ranges.size(), p_was.size()));
+	now.resize(n);
+	int32_t *w = now.ptrw();
+	for (int64_t i = 0; i < n; i++) {
+		const int32_t was = p_was[i];
+		const double reach = p_radius + (was >= 0 ? GLOW_SLACK : 0.0);
+		const double dx = static_cast<double>(p_at[i].x) - p_focus.x;
+		const double dy = static_cast<double>(p_at[i].y) - p_focus.y;
+		int32_t state = -1;
+		const Variant unit(p_units[i]);
+		if (dx * dx + dy * dy <= reach * reach && p_entities.has(unit)) {
+			const bool works = p_working.has(unit) && variant_to_int64(p_working[unit], 0) == 1;
+			state = works ? 1 : 0;
+			const double lo = p_ranges[i].x;
+			const double hi = p_ranges[i].y;
+			if (hi > lo) {
+				const bool heard = p_temps.has(unit);
+				if (heard || works) {
+					const double t = heard ? variant_to_double(p_temps[unit], 0.0) : p_guess;
+					state += 2 * static_cast<int32_t>(std::lround(std::min(std::max((t - lo) / (hi - lo), 0.0), 1.0) * SHARES));
+				}
+			}
+		}
+		w[i] = state;
+		if (state != was) {
+			changed.push_back(static_cast<int32_t>(i));
+		}
+	}
+	Array out;
+	out.push_back(changed);
+	out.push_back(now);
+	return out;
+}
+
+// A chunk's ore glow for a MultiMesh (transforms and custom data, 16 floats an instance; glow_layers.gd).
+// p_ores: [x, y in 1/256 tile, amount, ...]; p_counts: the ore's stage_counts, richest first; p_covers: [left, top,
+// right, bottom in tiles, ...] of what is built in the chunk. Custom: the picture's column (its variation, by where the
+// ore lies) and row (its stage), its own share of 0 to 1, and how high over the ground its light reaches: its rocks'
+// height, on a covered tile less than a belt's.
+PackedFloat32Array AnimNative::glow_ore_buffer(const PackedInt32Array &p_ores, const PackedInt32Array &p_counts, const PackedFloat32Array &p_covers,
+		int p_chunk_x, int p_chunk_y, int p_variations) const {
+	constexpr int SIDE = 32;
+	constexpr float LIE = 0.2f; // the middle of glow_layers.gd ORE_BOX over the ground
+	constexpr float ROCKS_RICH = 0.36f; // the richest tile's rocks: 0.17 at their size of 1.9, and a tenth
+	constexpr float ROCKS_POOR = 0.2f;
+	constexpr float COVERED = 0.15f; // belts are 0.19 high at least
+	bool covered[SIDE * SIDE] = {};
+	const float *box = p_covers.ptr();
+	for (int64_t i = 0; i + 3 < p_covers.size(); i += 4) {
+		const float left = box[i] - static_cast<float>(p_chunk_x * SIDE);
+		const float top = box[i + 1] - static_cast<float>(p_chunk_y * SIDE);
+		const float right = box[i + 2] - static_cast<float>(p_chunk_x * SIDE);
+		const float bottom = box[i + 3] - static_cast<float>(p_chunk_y * SIDE);
+		for (int y = std::max(0, static_cast<int>(std::floor(top))); y < SIDE && y + 0.5f < bottom; y++) {
+			for (int x = std::max(0, static_cast<int>(std::floor(left))); x < SIDE && x + 0.5f < right; x++) {
+				covered[y * SIDE + x] = covered[y * SIDE + x] || (x + 0.5f > left && y + 0.5f > top);
+			}
+		}
+	}
+	const int stages = std::max(1, static_cast<int>(p_counts.size()));
+	const int64_t n = p_ores.size() / 3;
+	PackedFloat32Array out;
+	out.resize(n * 16);
+	float *w = out.ptrw();
+	const int32_t *ore = p_ores.ptr();
+	for (int64_t i = 0; i < n; i++, ore += 3, w += 16) {
+		int row = 0;
+		while (row < stages - 1 && ore[2] < p_counts[row]) {
+			row++;
+		}
+		uint32_t h = static_cast<uint32_t>(ore[0]) * 73856093u ^ static_cast<uint32_t>(ore[1]) * 19349663u;
+		h ^= h >> 13;
+		h *= 0x5bd1e995u;
+		h ^= h >> 15;
+		const float x = static_cast<float>(ore[0]) / 256.0f;
+		const float z = static_cast<float>(ore[1]) / 256.0f;
+		const int tx = static_cast<int>(std::floor(x)) - p_chunk_x * SIDE;
+		const int ty = static_cast<int>(std::floor(z)) - p_chunk_y * SIDE;
+		const bool under = tx >= 0 && ty >= 0 && tx < SIDE && ty < SIDE && covered[ty * SIDE + tx];
+		const float poor = stages > 1 ? static_cast<float>(row) / static_cast<float>(stages - 1) : 0.0f;
+		const float values[16] = { 1.0f, 0.0f, 0.0f, x, 0.0f, 1.0f, 0.0f, LIE, 0.0f, 0.0f, 1.0f, z,
+			static_cast<float>(h % static_cast<uint32_t>(std::max(p_variations, 1))), static_cast<float>(row),
+			static_cast<float>((h >> 8) & 0xffu) / 255.0f, under ? COVERED : ROCKS_RICH + (ROCKS_POOR - ROCKS_RICH) * poor };
+		std::copy(values, values + 16, w);
+	}
+	return out;
+}
+
+// The least and the greatest z less y of a model's points: where they stand on Factorio's screen, whose camera looks
+// from 45 degrees up (glow_layers.gd).
+Vector2 AnimNative::anim_screen_span(const PackedVector3Array &p_points) const {
+	float lo = INFINITY;
+	float hi = -INFINITY;
+	const Vector3 *p = p_points.ptr();
+	for (int64_t i = 0; i < p_points.size(); i++) {
+		const float y = p[i].z - p[i].y;
+		lo = std::min(lo, y);
+		hi = std::max(hi, y);
+	}
+	return Vector2(lo, hi);
 }
 
 Array AnimNative::anim_place_group(int p_kind, const Array &p_keys, const PackedInt64Array &p_units,
@@ -679,6 +1179,7 @@ PackedColorArray AnimNative::anim_step_worms(const Array &p_keys, const PackedIn
 	constexpr double WORM_END_ATTACK = 1.0 / 0.016 / 60.0;
 	constexpr double WORM_HOLD = 6.0;
 	constexpr double WORM_TURN = 8.0;
+	constexpr int WORM_RAISED = 12; // docs/PROTOCOL.md, "Machine status and speed"
 
 	int n = static_cast<int>(p_keys.size());
 	if (p_drawn.size() != n) {
@@ -722,10 +1223,15 @@ PackedColorArray AnimNative::anim_step_worms(const Array &p_keys, const PackedIn
 			has_aim = true;
 		}
 		st.idle_timer = std::max(st.idle_timer - p_delta, 0.0);
+		int status = 255;
+		if (!worm_states_.is_empty()) {
+			const int64_t told = worm_states_.get(unit, 255);
+			status = static_cast<int>(told & 255);
+		}
 		double goal = 0.0;
 		if (has_aim) {
 			goal = 2.0;
-		} else if (d <= p_range2 || st.idle_timer > 0.0) {
+		} else if (status != 255 ? status == WORM_RAISED : d <= p_range2 || st.idle_timer > 0.0) {
 			goal = 1.0;
 		}
 		if (p_worm_override >= 0.0) {
@@ -1661,281 +2167,6 @@ PackedInt64Array AnimNative::turret_all_units() const {
 }
 
 // =================================================================================================
-// collectors.gd
-// =================================================================================================
-
-int AnimNative::collector_part_slot(int part_type, int link_index) {
-	if (part_type == COL_PART_HEAD) {
-		return 0;
-	}
-	if (part_type == COL_PART_CLAW_L) {
-		return 1;
-	}
-	if (part_type == COL_PART_CLAW_R) {
-		return 2;
-	}
-	if (part_type == COL_PART_LINK && link_index >= 0 && link_index < COLLECTOR_LINKS) {
-		return 3 + link_index;
-	}
-	return -1;
-}
-
-void AnimNative::compute_collector_pose(const Transform3D &base, const Vector3 &head_world,
-		Vector3 &out_head, double &out_len, Vector3 &out_c1, Vector3 &out_c2,
-		Vector3 &out_tangent, Vector3 &out_world_tangent) {
-	Transform3D inv = base.affine_inverse();
-	out_head = inv.xform(head_world);
-	Vector3 span = out_head - COLLECTOR_HEAD_REST;
-	out_len = static_cast<double>(span.length());
-	Vector3 fwd(0.0f, 0.0f, -1.0f);
-	out_tangent = fwd;
-	out_c2 = out_head;
-	if (out_len > 0.05) {
-		out_c2 = out_head - span.normalized() * static_cast<real_t>(out_len * 0.25);
-		out_tangent = (out_head - out_c2).normalized();
-		if (out_tangent.length() < 0.5f) {
-			out_tangent = span.normalized();
-		}
-	}
-	out_c1 = COLLECTOR_HEAD_REST + fwd * static_cast<real_t>(out_len * 0.35);
-	out_world_tangent = base.basis.xform(out_tangent).normalized();
-}
-
-Transform3D AnimNative::eval_collector_part(const Vector3 &head, double length, const Vector3 &c1,
-		const Vector3 &c2, const Vector3 &tangent, double open, int part_type, int link_index,
-		const Transform3D &pivot, const Transform3D &pivot_inv) {
-	if (part_type == COL_PART_HEAD) {
-		if (length < 0.01) {
-			return Transform3D();
-		}
-		return Transform3D(basis_facing(tangent), head) * pivot_inv;
-	}
-	if (part_type == COL_PART_CLAW_L || part_type == COL_PART_CLAW_R) {
-		double side = (part_type == COL_PART_CLAW_L) ? 1.0 : -1.0;
-		Vector3 offset = pivot.origin - COLLECTOR_HEAD_REST;
-		Transform3D turn(Basis(Vector3(0.0f, 1.0f, 0.0f), static_cast<real_t>(side * open * COLLECTOR_CLAW_OPEN)), offset);
-		if (length < 0.01 && open == 0.0) {
-			return Transform3D();
-		}
-		return Transform3D(basis_facing(tangent), head) * turn * pivot_inv;
-	}
-	if (part_type == COL_PART_LINK) {
-		double pitch = COLLECTOR_LINK_PITCH;
-		if (length > COLLECTOR_LINKS * COLLECTOR_LINK_PITCH) {
-			pitch = length / static_cast<double>(COLLECTOR_LINKS);
-		}
-		int shown = std::min(COLLECTOR_LINKS, static_cast<int>(std::ceil(length / pitch)));
-		if (link_index < 0 || link_index >= shown || length < 0.3) {
-			return Transform3D();
-		}
-		double t = gd_clamp(1.0 - (static_cast<double>(link_index) + 0.5) * pitch / length, 0.0, 1.0);
-		Vector3 at = bezier_point(COLLECTOR_HEAD_REST, c1, c2, head, t);
-		Vector3 dir = bezier_tangent(COLLECTOR_HEAD_REST, c1, c2, head, t);
-		double stretch = gd_clamp(pitch / COLLECTOR_LINK_PITCH, 1.0, COLLECTOR_LINK_STRETCH);
-		Basis basis = basis_facing(dir) * Basis::from_scale(Vector3(1.0f, 1.0f, static_cast<real_t>(stretch)));
-		return Transform3D(basis, at) * pivot_inv;
-	}
-	return Transform3D();
-}
-
-int AnimNative::collector_add_arm() {
-	int id = -1;
-	if (!free_collector_arms_.empty()) {
-		id = free_collector_arms_.back();
-		free_collector_arms_.pop_back();
-		collector_arms_[static_cast<size_t>(id)] = CollectorArmCache();
-	} else {
-		id = static_cast<int>(collector_arms_.size());
-		collector_arms_.emplace_back();
-	}
-	collector_arms_[static_cast<size_t>(id)].used = true;
-	return id;
-}
-
-void AnimNative::collector_remove_arm(int p_arm_id) {
-	if (p_arm_id < 0 || p_arm_id >= static_cast<int>(collector_arms_.size())) {
-		return;
-	}
-	if (!collector_arms_[static_cast<size_t>(p_arm_id)].used) {
-		return;
-	}
-	collector_arms_[static_cast<size_t>(p_arm_id)] = CollectorArmCache();
-	free_collector_arms_.push_back(p_arm_id);
-}
-
-void AnimNative::collector_clear_arms() {
-	collector_arms_.clear();
-	free_collector_arms_.clear();
-}
-
-Vector3 AnimNative::collector_arm_update_pose(int p_arm_id, const Transform3D &p_base,
-		const Vector3 &p_head_world, double p_open, bool p_cache_on) {
-	if (p_arm_id < 0 || p_arm_id >= static_cast<int>(collector_arms_.size()) || !collector_arms_[static_cast<size_t>(p_arm_id)].used) {
-		Vector3 ph, pc1, pc2, pt, wt;
-		double plen = 0.0;
-		compute_collector_pose(p_base, p_head_world, ph, plen, pc1, pc2, pt, wt);
-		return wt;
-	}
-	CollectorArmCache &c = collector_arms_[static_cast<size_t>(p_arm_id)];
-	if (!p_cache_on || c.key_head != p_head_world || c.key_open != p_open || c.key_base != p_base) {
-		c.key_head = p_head_world;
-		c.key_open = p_open;
-		c.key_base = p_base;
-		std::memset(c.part_valid, 0, sizeof(c.part_valid));
-		compute_collector_pose(p_base, p_head_world, c.p_head, c.p_len, c.p_c1, c.p_c2, c.p_tangent, c.world_tangent);
-	}
-	return c.world_tangent;
-}
-
-Transform3D AnimNative::collector_arm_part_xform(int p_arm_id, const Transform3D &p_base,
-		const Vector3 &p_head_world, double p_open, int p_part_type, int p_link_index,
-		const Transform3D &p_pivot, const Transform3D &p_pivot_inv, bool p_cache_on) {
-	if (!p_cache_on || p_arm_id < 0 || p_arm_id >= static_cast<int>(collector_arms_.size()) || !collector_arms_[static_cast<size_t>(p_arm_id)].used) {
-		Vector3 ph, pc1, pc2, pt, wt;
-		double plen = 0.0;
-		compute_collector_pose(p_base, p_head_world, ph, plen, pc1, pc2, pt, wt);
-		return eval_collector_part(ph, plen, pc1, pc2, pt, p_open, p_part_type, p_link_index, p_pivot, p_pivot_inv);
-	}
-	CollectorArmCache &c = collector_arms_[static_cast<size_t>(p_arm_id)];
-	if (c.key_head != p_head_world || c.key_open != p_open || c.key_base != p_base) {
-		c.key_head = p_head_world;
-		c.key_open = p_open;
-		c.key_base = p_base;
-		std::memset(c.part_valid, 0, sizeof(c.part_valid));
-		compute_collector_pose(p_base, p_head_world, c.p_head, c.p_len, c.p_c1, c.p_c2, c.p_tangent, c.world_tangent);
-	}
-	int slot = collector_part_slot(p_part_type, p_link_index);
-	if (slot >= 0 && c.part_valid[slot] != 0) {
-		return c.part_cache[slot];
-	}
-	Transform3D xf = eval_collector_part(c.p_head, c.p_len, c.p_c1, c.p_c2, c.p_tangent, p_open,
-			p_part_type, p_link_index, p_pivot, p_pivot_inv);
-	if (slot >= 0) {
-		c.part_cache[slot] = xf;
-		c.part_valid[slot] = 1;
-	}
-	return xf;
-}
-
-PackedVector3Array AnimNative::collector_pack_group(const PackedInt32Array &p_arm_ids, const Array &p_bases,
-		const PackedVector3Array &p_heads, const PackedFloat64Array &p_opens, Array p_drawn,
-		const Ref<MultiMesh> &p_mm, int p_part_type, int p_link_index, const Transform3D &p_pivot,
-		const Transform3D &p_pivot_inv, bool p_cache_on) {
-	int n = static_cast<int>(p_arm_ids.size());
-	PackedVector3Array tangents;
-	tangents.resize(n);
-	if (p_drawn.size() != n) {
-		Transform3D zero_xf(Basis::from_scale(Vector3(0.0f, 0.0f, 0.0f)), Vector3(0.0f, 0.0f, 0.0f));
-		p_drawn.resize(n);
-		for (int i = 0; i < n; i++) {
-			p_drawn[i] = zero_xf;
-		}
-	}
-	MultiMesh *mm = p_mm.is_valid() ? p_mm.ptr() : nullptr;
-	const int32_t *aid_ptr = p_arm_ids.ptr();
-	const Vector3 *head_ptr = p_heads.ptr();
-	const double *open_ptr = p_opens.ptr();
-	Vector3 *tan_ptr = tangents.ptrw();
-
-	for (int i = 0; i < n; i++) {
-		Transform3D base = p_bases[i];
-		Transform3D local_xf = collector_arm_part_xform(aid_ptr[i], base, head_ptr[i], open_ptr[i],
-				p_part_type, p_link_index, p_pivot, p_pivot_inv, p_cache_on);
-		int aid = aid_ptr[i];
-		if (aid >= 0 && aid < static_cast<int>(collector_arms_.size()) && collector_arms_[static_cast<size_t>(aid)].used) {
-			tan_ptr[i] = collector_arms_[static_cast<size_t>(aid)].world_tangent;
-		} else {
-			tan_ptr[i] = base.basis.xform(Vector3(0.0f, 0.0f, -1.0f)).normalized();
-		}
-		Transform3D world_xf = base * local_xf;
-		Transform3D prev = p_drawn[i];
-		if (prev != world_xf) {
-			p_drawn[i] = world_xf;
-			if (mm != nullptr) {
-				mm->set_instance_transform(i, world_xf);
-			}
-		}
-	}
-	return tangents;
-}
-
-void AnimNative::collector_flush_extra(const Ref<MultiMesh> &p_mm, const Array &p_xforms, const Array &p_customs,
-		Array p_last_xforms, Array p_last_customs, bool p_cache_on) {
-	if (!p_mm.is_valid()) {
-		return;
-	}
-	int n = static_cast<int>(p_xforms.size());
-	MultiMesh *mm = p_mm.ptr();
-	if (!p_cache_on && n > 0) {
-		collector_buf_.resize(static_cast<int64_t>(n) * 16);
-		float *ptr = collector_buf_.ptrw();
-		for (int i = 0; i < n; i++) {
-			Transform3D xf = p_xforms[i];
-			Color c = p_customs[i];
-			write_buf_xform(ptr + i * 16, xf);
-			write_buf_custom(ptr + i * 16 + 12, c);
-		}
-		mm->set_buffer(collector_buf_);
-	} else {
-		int last_x_n = static_cast<int>(p_last_xforms.size());
-		int last_c_n = static_cast<int>(p_last_customs.size());
-		for (int i = 0; i < n; i++) {
-			Transform3D xf = p_xforms[i];
-			if (i >= last_x_n || static_cast<Transform3D>(p_last_xforms[i]) != xf) {
-				mm->set_instance_transform(i, xf);
-			}
-			Color c = p_customs[i];
-			if (i >= last_c_n || static_cast<Color>(p_last_customs[i]) != c) {
-				mm->set_instance_custom_data(i, c);
-			}
-		}
-	}
-	p_last_xforms.resize(n);
-	p_last_customs.resize(n);
-	for (int i = 0; i < n; i++) {
-		p_last_xforms[i] = p_xforms[i];
-		p_last_customs[i] = p_customs[i];
-	}
-}
-
-Array AnimNative::collector_step_arm_motion(int p_state, const Vector3 &p_head, const Vector3 &p_goal,
-		const Vector3 &p_rest, double p_open, double p_speed, double p_delta,
-		bool p_has_fixed, bool p_moving, bool p_folded_known, double p_head_radius) {
-	// state: 0=IDLE, 1=REACH, 2=BACK
-	int state = p_state;
-	Vector3 head = p_head;
-	bool grabbed = false;
-	bool cleared_carry = false;
-	double step = p_speed * p_delta;
-
-	if (p_moving || (p_folded_known && state == 2)) {
-		if (state == 1) {
-			double fast = step * (p_has_fixed ? 2.0 : 1.0);
-			head = gd_vec3_move_toward(head, p_goal, static_cast<real_t>(fast));
-			double dist = static_cast<double>(head.distance_to(p_goal));
-			if (dist <= p_head_radius * 0.5 || (!p_has_fixed && dist <= p_head_radius)) {
-				grabbed = true;
-			}
-		} else if (state == 2) {
-			head = gd_vec3_move_toward(head, p_rest, static_cast<real_t>(step));
-			if (head.distance_to(p_rest) < 0.01f) {
-				state = 0;
-				cleared_carry = true;
-			}
-		}
-	}
-	double open = gd_move_toward(p_open, state == 1 ? 1.0 : 0.0, p_delta * (state == 1 ? 3.0 : 6.0));
-	Array out;
-	out.resize(5);
-	out[0] = state;
-	out[1] = head;
-	out[2] = open;
-	out[3] = grabbed;
-	out[4] = cleared_carry;
-	return out;
-}
-
-// =================================================================================================
 // vehicle_anim.gd: tank tracks & spidertron IK
 // =================================================================================================
 
@@ -2096,6 +2327,36 @@ void AnimNative::vehicle_step_parts(const Array &p_parts, double p_delta, double
 			const Transform3D inverse = row[INVERSE];
 			const Vector3 axis = row[AXIS];
 			node->set_transform(p_chassis * pivot * Transform3D(Basis(axis, amount), Vector3()) * inverse);
+		}
+	}
+}
+
+// A vehicle's glTF clips (vehicle_clips.gd row), each a MultiMesh of one. Its custom data is the shader's
+// timed instance at rest (anim_baked: flags and speed 0) with the loops gone in g, so the clip stands
+// exactly there until the next step. A step of nothing (a parked car, a still clip) uploads nothing.
+void AnimNative::vehicle_step_clips(const Array &p_clips, double p_delta, double p_distance, const Transform3D &p_chassis) const {
+	enum { NODE_ID, MULTIMESH, RATE, LOOPS, BY_DISTANCE, FIELDS };
+	for (int64_t i = 0; i < p_clips.size(); ++i) {
+		Array row = p_clips[i];
+		if (row.size() != FIELDS) {
+			continue;
+		}
+		Node3D *node = Object::cast_to<Node3D>(ObjectDB::get_instance(ObjectID(static_cast<int64_t>(row[NODE_ID]))));
+		if (!node) {
+			continue;
+		}
+		if (node->get_transform() != p_chassis) {
+			node->set_transform(p_chassis);
+		}
+		const double step = static_cast<double>(row[RATE]) * (static_cast<bool>(row[BY_DISTANCE]) ? p_distance : p_delta);
+		if (step == 0.0) {
+			continue;
+		}
+		const double loops = gd_fposmod(static_cast<double>(row[LOOPS]) + step, 1.0);
+		row[LOOPS] = loops;
+		const Ref<MultiMesh> mm = row[MULTIMESH];
+		if (mm.is_valid() && mm->get_instance_count() > 0) {
+			mm->set_instance_custom_data(0, Color(0.0f, static_cast<float>(loops), -1.0f, 1.0f));
 		}
 	}
 }
@@ -2328,11 +2589,18 @@ void AnimNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("anim_state_count"), &AnimNative::anim_state_count);
 	ClassDB::bind_method(D_METHOD("anim_ensure_key", "key"), &AnimNative::anim_ensure_key);
 	ClassDB::bind_method(D_METHOD("anim_set_wound", "unit", "packed"), &AnimNative::anim_set_wound);
+	ClassDB::bind_method(D_METHOD("anim_set_speed", "unit", "sixteenths"), &AnimNative::anim_set_speed);
+	ClassDB::bind_method(D_METHOD("anim_worm_states", "states"), &AnimNative::anim_worm_states);
 	ClassDB::bind_method(D_METHOD("anim_clear_wounds"), &AnimNative::anim_clear_wounds);
 	ClassDB::bind_method(D_METHOD("anim_dist_at", "key", "time"), &AnimNative::anim_dist_at);
 	ClassDB::bind_method(D_METHOD("anim_get_linear", "key", "part_kind", "time", "rate", "phase", "apply", "open"), &AnimNative::anim_get_linear);
 	ClassDB::bind_method(D_METHOD("anim_set_linear", "key", "part_kind", "at", "amount", "open"), &AnimNative::anim_set_linear);
 	ClassDB::bind_method(D_METHOD("anim_set_strike", "key", "time"), &AnimNative::anim_set_strike);
+	ClassDB::bind_method(D_METHOD("glow_lay", "canvas", "width", "height", "picture", "picture_width", "picture_height", "x", "y"), &AnimNative::glow_lay);
+	ClassDB::bind_method(D_METHOD("glow_machine_changes", "units", "at", "ranges", "was", "entities", "working", "temps", "focus", "radius", "guess"), &AnimNative::glow_machine_changes);
+	ClassDB::bind_method(D_METHOD("glow_ore_buffer", "ores", "counts", "covers", "chunk_x", "chunk_y", "variations"), &AnimNative::glow_ore_buffer);
+	ClassDB::bind_method(D_METHOD("anim_screen_span", "points"), &AnimNative::anim_screen_span);
+	ClassDB::bind_method(D_METHOD("anim_heat_levels", "temps", "kinds", "before", "whole"), &AnimNative::anim_heat_levels);
 	ClassDB::bind_method(D_METHOD("anim_place_group", "kind", "keys", "units", "stateful", "hint_sg", "bases",
 			"customs", "working", "arm_working", "heat_working", "world_entities", "gd_wounds",
 			"has_part", "part_kind", "part_rate", "part_phase", "always", "roller", "scatter",
@@ -2358,6 +2626,15 @@ void AnimNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("anim_sweep_some", "entities", "state_keys", "states", "wounds",
 			"wound_groups", "sweep_at", "sweep_stage", "sweep_wounds", "sweep_wound_groups", "usec"), &AnimNative::anim_sweep_some);
 	ClassDB::bind_method(D_METHOD("anim_cleanup_all", "entities", "state_keys", "states", "wounds", "wound_groups"), &AnimNative::anim_cleanup_all);
+	ClassDB::bind_method(D_METHOD("anim_tick_clear_chunks"), &AnimNative::anim_tick_clear_chunks);
+	ClassDB::bind_method(D_METHOD("anim_tick_erase_chunk", "cx", "cy"), &AnimNative::anim_tick_erase_chunk);
+	ClassDB::bind_method(D_METHOD("anim_tick_set_chunk", "cx", "cy", "groups"), &AnimNative::anim_tick_set_chunk);
+	ClassDB::bind_method(D_METHOD("anim_tick_set_group_look", "cx", "cy", "slot", "look"), &AnimNative::anim_tick_set_group_look);
+	ClassDB::bind_method(D_METHOD("anim_tick_chunk_count"), &AnimNative::anim_tick_chunk_count);
+	ClassDB::bind_method(D_METHOD("anim_tick_select_registered", "focus", "radius", "turret_radius", "delta",
+			"check_behind", "bc_hidden", "bc_to_hide", "bc_to_show"), &AnimNative::anim_tick_select_registered);
+	ClassDB::bind_method(D_METHOD("anim_tick_scan_grid", "world_chunks", "focus", "radius", "turret_radius",
+			"use_tick_groups", "check_behind", "bc_hidden", "bc_to_hide", "bc_to_show"), &AnimNative::anim_tick_scan_grid);
 
 	// turrets.gd
 	ClassDB::bind_method(D_METHOD("turret_clear"), &AnimNative::turret_clear);
@@ -2386,25 +2663,12 @@ void AnimNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("turret_set_shots", "unit", "shots"), &AnimNative::turret_set_shots);
 	ClassDB::bind_method(D_METHOD("turret_all_units"), &AnimNative::turret_all_units);
 
-	// collectors.gd
-	ClassDB::bind_method(D_METHOD("collector_add_arm"), &AnimNative::collector_add_arm);
-	ClassDB::bind_method(D_METHOD("collector_remove_arm", "arm_id"), &AnimNative::collector_remove_arm);
-	ClassDB::bind_method(D_METHOD("collector_clear_arms"), &AnimNative::collector_clear_arms);
-	ClassDB::bind_method(D_METHOD("collector_arm_update_pose", "arm_id", "base", "head_world", "open", "cache_on"), &AnimNative::collector_arm_update_pose);
-	ClassDB::bind_method(D_METHOD("collector_arm_part_xform", "arm_id", "base", "head_world", "open",
-			"part_type", "link_index", "pivot", "pivot_inv", "cache_on"), &AnimNative::collector_arm_part_xform);
-	ClassDB::bind_method(D_METHOD("collector_pack_group", "arm_ids", "bases", "heads", "opens",
-			"drawn", "mm", "part_type", "link_index", "pivot", "pivot_inv", "cache_on"), &AnimNative::collector_pack_group);
-	ClassDB::bind_method(D_METHOD("collector_flush_extra", "mm", "xforms", "customs",
-			"last_xforms", "last_customs", "cache_on"), &AnimNative::collector_flush_extra);
-	ClassDB::bind_method(D_METHOD("collector_step_arm_motion", "state", "head", "goal", "rest",
-			"open", "speed", "delta", "has_fixed", "moving", "folded_known", "head_radius"), &AnimNative::collector_step_arm_motion);
-
 	// vehicle_anim.gd
 	ClassDB::bind_method(D_METHOD("track_perimeter"), &AnimNative::track_perimeter);
 	ClassDB::bind_method(D_METHOD("track_sample", "s"), &AnimNative::track_sample);
 	ClassDB::bind_method(D_METHOD("track_pack_mm", "mm", "track_x", "travel", "count"), &AnimNative::track_pack_mm);
 	ClassDB::bind_method(D_METHOD("vehicle_step_parts", "parts", "delta", "fan_turns", "chassis"), &AnimNative::vehicle_step_parts);
+	ClassDB::bind_method(D_METHOD("vehicle_step_clips", "clips", "delta", "distance", "chassis"), &AnimNative::vehicle_step_clips);
 	ClassDB::bind_method(D_METHOD("vehicle_step_chassis", "forward_accel", "lat_accel", "delta",
 			"stiffness", "damping", "pitch_gain", "roll_gain", "max_pitch", "max_roll",
 			"heave", "pivot_y", "pitch", "pitch_vel", "roll", "roll_vel"), &AnimNative::vehicle_step_chassis);

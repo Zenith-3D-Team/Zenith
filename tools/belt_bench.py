@@ -62,7 +62,11 @@ def main():
     parser.add_argument("--hello-extra", default="", help='JSON merged into the hello, e.g. {"ss": 1} for the drill schedule (belt_sim_sched.lua)')
     parser.add_argument("--json", default="")
     parser.add_argument("--label", default="")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(parser)
     args = parser.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Belt cost on a server", "belt_bench", now=args.now, turn_wait=args.turn_wait)
     password = pathlib.Path(args.password_file).read_text().strip()
 
     def cmd(c):
@@ -281,4 +285,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

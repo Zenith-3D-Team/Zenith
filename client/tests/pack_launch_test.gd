@@ -11,6 +11,7 @@ const TestEnv := preload("res://tests/test_env.gd")
 const AT := Vector2(16.5, 16.5)
 const PAD := "rocket-silo"
 const CARGO := "rocket-silo-rocket"
+const BUILTIN_SINK := 7.0
 const SETTINGS := {
 	"door_time": 3.0, "rise_time": 2.0, "blink_time": 1.0,
 	"elevator_return_time": 0.75, "clamp_engage_time": 0.6, "clamp_release_time": 0.4,
@@ -69,9 +70,12 @@ func _check(ok: bool, what: String) -> void:
 		failures += 1
 
 
-func _configure(values: Dictionary) -> void:
+func _configure(values: Dictionary, mesh_sink := -1.0) -> void:
 	var f := FileAccess.open(folder.path_join("pack.json"), FileAccess.WRITE)
-	f.store_string(JSON.stringify({"name": "Launch fixture", "animations": {PAD: {"launch": values}}}))
+	var manifest := {"name": "Launch fixture", "animations": {PAD: {"launch": values}}}
+	if mesh_sink >= 0:
+		manifest["rocket_sink"] = mesh_sink
+	f.store_string(JSON.stringify(manifest))
 	f.close()
 	Packs.configure("", [], [], folder, true)
 	Packs.wait()
@@ -99,6 +103,29 @@ func _load_models() -> void:
 			var seconds := 3.0 if Packs.pack_animations else Rockets.DOOR_TIME
 			_check(is_equal_approx(part.rate, 1.0 / seconds), "door timing matches active launch")
 	_check(doors == 2, "both door parts found")
+
+
+func _launch_during_rise() -> void:
+	_step(Rockets.SILO_OPENING, 0.25)
+	_step(Rockets.SILO_RISING, 1.0)
+	var waiting_y := movers.rocket.position.y
+	var flight := layer._start_launch(AT, "nauvis", 77)
+	var rocket: Node3D = flight.node
+	_check(not movers.rocket.visible, "waiting vehicle hidden in the launch frame")
+	_check(is_equal_approx(rocket.position.y, waiting_y), "launch inherits partial elevator position")
+	layer._on_launch(77, AT, "nauvis")
+	_step(Rockets.SILO_UP, 0.1)
+	_check(layer._launches.size() == 1 and rocket.position.y > waiting_y and rocket.position.y < -12.0,
+		"repeated event preserves a continuous lift")
+	# The elevator starts 0.15 tiles above the shaft floor to avoid z-fighting.
+	var lift := inverse_lerp(-20.0, -12.0, rocket.position.y)
+	var cradle_y := layer._vfx.get_shaft(77).elevator.position.y
+	_check(is_equal_approx(lerpf(-19.85, -12.0, lift), cradle_y), "vehicle and cradle finish rising together")
+	_step(Rockets.SILO_UP, 1.9)
+	_check(is_equal_approx(rocket.position.y, -12.0), "partial rise completes on time for ignition")
+	layer.reset()
+	movers.rocket.visible = true
+	movers.rocket.position = Vector3(AT.x, 0.0, AT.y)
 
 
 func _rise() -> void:
@@ -147,6 +174,13 @@ func _launch() -> void:
 	if layer._vfx != null:
 		_check(layer._vfx.smoke_count() == 0 and layer._vfx.spark_count() > 0, "zero smoke preserves sparks")
 		_check(launch.plume.root.visible, "normal plume is active")
+		_check(is_equal_approx(launch.plume.core_mat.get_shader_parameter("launch_time"), launch.t)
+			and is_equal_approx(launch.plume.mantle_mat.get_shader_parameter("launch_time"), launch.t),
+			"plume and engine share the launch clock")
+		_check(launch.plume.throat.scale.x < 0.85, "combustion glow stays inside the central bell")
+		for jet: Dictionary in launch.plume.side_plumes:
+			_check(is_equal_approx(jet.core_mat.get_shader_parameter("launch_time"),
+				jet.mantle_mat.get_shader_parameter("launch_time")), "side jet shells are synchronized")
 	_step(Rockets.SILO_UP, 4.0)
 	_check(layer.in_shaft(AT), "door held while engine bells are below clearance")
 	_step(Rockets.SILO_UP, 0.5)
@@ -169,13 +203,17 @@ func _launch() -> void:
 	layer._process(1.0 / 60.0)
 	_check(is_equal_approx(vehicle.position.y, 13.0), "ridden height follows the simulation minus sink")
 	_check(is_equal_approx(ride.rig.target.position.y, 18.0), "ridden camera tracks the same origin")
+	layer._on_launch(77, AT, "nauvis")
+	_check(layer._launches.size() == 1 and layer._launches[0].node == vehicle,
+		"late launch event reuses the ridden rocket even above door clearance")
 	ride.queue_free()
 
 
 func _reload() -> void:
-	_configure({"sink": 14, "clamp_count": 0, "plume_scale": 0, "climb_scale": -4})
+	_configure({"sink": 14, "clamp_count": 0, "plume_scale": 0, "climb_scale": -4}, 11.0)
 	layer._process(1.0 / 60.0)
-	_check(layer._applied == Rockets.launch_profile() and layer._applied.sink == 14.0, "live revision applied")
+	_check(layer._applied == Rockets.launch_profile() and layer._applied.sink == 14.0,
+		"explicit launch depth overrides mesh placement on a live revision")
 	if not layer._launches.is_empty():
 		_check(is_equal_approx(layer._launches[0].node.position.y, 11.0), "live flight uses new origin")
 	_check(is_equal_approx(Visuals.flying_height(CARGO), -14.0), "reload updates initial mover pose")
@@ -184,24 +222,28 @@ func _reload() -> void:
 		_check(layer._vfx.get_shaft(77).clamp_arms.is_empty(), "reload replaces arms with none")
 		if not layer._launches.is_empty():
 			_check(not layer._launches[0].plume.root.visible, "pack can disable a live plume")
+
+
+func _switch_to_builtin() -> void:
 	Packs.set_choices({PAD: "builtin:placeholders"})
 	Library.choices_changed([PAD])
 	layer._process(1.0 / 60.0)
 	var profile := Rockets.launch_profile()
-	_check(profile.overrides.is_empty() and is_equal_approx(Visuals.flying_height(CARGO), -Visuals.ROCKET_SINK),
-		"switching to placeholders drops pack sink and overrides")
+	_check(profile.overrides.is_empty() and profile.sink == BUILTIN_SINK and profile.launch[0] == BUILTIN_SINK
+		and is_equal_approx(Visuals.flying_height(CARGO), -BUILTIN_SINK),
+		"switching to placeholders restores the vehicle's own seat and drops motion overrides")
 	var depth := Rockets.RISE_DEPTH_3D if Library.rocket_vfx_enhanced else Rockets.RISE_DEPTH
 	_check(profile.depth == depth and profile.rise_time == Rockets.RISE_TIME, "renderer defaults restored")
 	if layer._vfx != null:
 		var shaft := layer._vfx.get_shaft(77)
-		_check(shaft.clamp_arms.size() == 3 and is_equal_approx(shaft.shaft.mesh.get_aabb().position.y, -26.0),
+		_check(shaft.clamp_arms.size() == 3 and is_equal_approx(shaft.shaft.mesh.get_aabb().position.y, -BUILTIN_SINK - depth),
 			"stock arms and shaft restored")
 		# Emulate the older library's five-argument entry point.
 		var vfx := layer._vfx
 		var supported := vfx._rig_supported
 		vfx._rig_supported = false
 		vfx.update_shaft(shaft, 0.0, 0.0, 0.0, 0.0, 0.0, Color.WHITE, 0.0, 1.0, 1.0)
-		_check(is_equal_approx(shaft.elevator.position.y, -15.5)
+		_check(is_equal_approx(shaft.elevator.position.y, -BUILTIN_SINK)
 			and is_equal_approx(shaft.clamp_arms[0].rotation.x, 0.42), "five-argument stock rig")
 		vfx._rig_supported = supported
 
@@ -218,7 +260,7 @@ func _individual_sites() -> void:
 	movers.rocket.add_child(original)
 	_step(Rockets.SILO_UP, 0.1)
 	var selected := layer.profile_at(AT)
-	_check(selected.sink == 14 and layer._site_profile(78).sink == Visuals.ROCKET_SINK,
+	_check(selected.sink == 14 and layer._site_profile(78).sink == BUILTIN_SINK,
 		"per-building profile and default coexist")
 	_check(is_equal_approx(movers.rocket.position.y, -14.0), "held custom model uses its own origin")
 	if layer._vfx != null:
@@ -238,7 +280,7 @@ func _individual_sites() -> void:
 		and layer._held_models[80].proxy.mesh == mesh, "late mesh replaces the held model")
 	site.entities[77].extra.clear()
 	_step(Rockets.SILO_UP, 0.1)
-	_check(original.visible and layer._held_models.is_empty() and is_equal_approx(movers.rocket.position.y, -15.5),
+	_check(original.visible and layer._held_models.is_empty() and is_equal_approx(movers.rocket.position.y, -BUILTIN_SINK),
 		"removing the override restores the original mover")
 	site.entities[77].extra[Library.PACK_KEY] = "arg"
 	layer._on_launch(77, AT, "nauvis")
@@ -248,7 +290,7 @@ func _individual_sites() -> void:
 		and is_equal_approx(launch.node.position.y, -14.0), "launch uses the same override as the held rocket")
 	site.entities[77].extra.clear()
 	_step(Rockets.SILO_UP, 0.1)
-	_check(launch.profile == Rockets.launch_profile() and is_equal_approx(launch.node.position.y, -15.5),
+	_check(launch.profile == Rockets.launch_profile() and is_equal_approx(launch.node.position.y, -BUILTIN_SINK),
 		"changing a single building updates the active flight")
 	site.entities[77].extra[Library.PACK_KEY] = "arg"
 	_step(Rockets.SILO_UP, 0.1)
@@ -258,6 +300,11 @@ func _individual_sites() -> void:
 
 func _run() -> void:
 	TestEnv.isolate("pack-launch-test")
+	_check(Packs._parse_info('{"rocket_sink":0}').get("rocket_sink", -1) == 0,
+		"a zero depth places the rocket at deck level")
+	for invalid: Variant in [-1, 65, "7", true]:
+		_check(not Packs._parse_info(JSON.stringify({"rocket_sink": invalid})).has("rocket_sink"),
+			"invalid geometry depth ignored " + str(invalid))
 	folder = ProjectSettings.globalize_path("user://launch-fixture")
 	DirAccess.make_dir_recursive_absolute(folder)
 	for name: String in [PAD, CARGO]:
@@ -281,9 +328,12 @@ func _run() -> void:
 	await _load_models()
 	if Packs.pack_animations:
 		_check(is_equal_approx(Rockets.ignition_at(0.95), 0.5), "ridden ignition uses pack settings")
+		if layer._vfx != null:
+			_launch_during_rise()
 		_rise()
 		_launch()
 		_reload()
+		_switch_to_builtin()
 		await _individual_sites()
 	else:
 		_check(Rockets.launch_profile().overrides.is_empty(), "disabled profiles have no launch data")
@@ -291,6 +341,12 @@ func _run() -> void:
 		_check(is_equal_approx(movers.rocket.position.y, -Visuals.ROCKET_SINK), "disabled mover uses default sink")
 		if layer._vfx != null:
 			_check(layer._vfx.get_shaft(77).clamp_arms.size() == 3, "disabled profiles retain stock clamps")
+		_switch_to_builtin()
+		_check(is_equal_approx(movers.rocket.position.y, -BUILTIN_SINK), "motion disabled keeps the builtin mesh seated")
+		movers.world.entities[77] = {"extra": {Library.PACK_KEY: "arg"}}
+		_step(Rockets.SILO_UP, 0.1)
+		_check(layer.profile_at(AT).overrides.is_empty() and layer.profile_at(AT).sink == Visuals.ROCKET_SINK,
+			"an individual legacy pack retains its original geometry with motion disabled")
 	layer.reset()
 	layer.queue_free()
 	movers.queue_free()

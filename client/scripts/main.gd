@@ -22,12 +22,16 @@ extends Node3D
 ## --full-shot=<file.png or folder>[@seconds][,<width>x<height>] takes one the way add-ons do
 ## (api.view.screenshot: full detail, settled, the game held), after that many seconds (default 10).
 ## --plat-board=<platform index>@<seconds> sends plat_board then (0: down to the planet), to try
-## a surface change without clicking. --ride=<platform index>@<seconds> rides the rocket of the
+## a surface change without clicking (up only with cheat mode or the map editor on; for others the
+## server's /f3d-platform board <index> does it). --ride=<platform index>@<seconds> rides the rocket of the
 ## nearest silo up to that platform, and --land=<seconds> goes down from the hub, without clicking
 ## (scripts/world/ride.gd).
 ## Sound options (--volume, --sfx-volume, --music-volume, --mute, --sfx-log...): fx_settings.gd.
 ## Settings (user://settings.cfg) and the menu's own options: scripts/menu/settings.gd, front_end.gd.
 
+const Programs := preload("res://scripts/menu/programs.gd")
+const Workers := preload("res://scripts/world/workers.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
@@ -39,6 +43,7 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const ShaderWarmup := preload("res://scripts/world/shader_warmup.gd")
 const RenderWarm := preload("res://scripts/world/render_warm.gd")
 const MoverLayer := preload("res://scripts/world/movers.gd")
+const WagonArms := preload("res://scripts/world/wagon_arms.gd")
 const RemoteFog := preload("res://scripts/world/remote_fog.gd")
 const Pollution := preload("res://scripts/world/pollution.gd")
 const GodRays := preload("res://scripts/world/god_rays.gd")
@@ -52,11 +57,16 @@ const FullDetail := preload("res://scripts/world/full_detail.gd")
 const BeltItemLayer := preload("res://scripts/world/belt_items.gd")
 const BeltLaneLayer := preload("res://scripts/world/belt_lanes.gd")
 const GroundItemLayer := preload("res://scripts/world/ground_items.gd")
+const SceneLight := preload("res://scripts/fx/scene_light.gd")
 const DecorativeLayer := preload("res://scripts/world/decoratives.gd")
 const InserterArmLayer := preload("res://scripts/world/inserter_arms.gd")
 const IePicks := preload("res://scripts/world/ie_picks.gd")
 const LampLayer := preload("res://scripts/world/lamp_lights.gd")
 const SignalLayer := preload("res://scripts/world/signal_lights.gd")
+const CombinatorDisplays := preload("res://scripts/world/combinator_displays.gd")
+const MineArming := preload("res://scripts/world/mine_arming.gd")
+const BeaconLights := preload("res://scripts/world/beacon_lights.gd")
+const PlatformEdge := preload("res://scripts/world/platform_edge.gd")
 const FluidsPowerLayer := preload("res://scripts/world/fluids_power.gd")
 const WireLayer := preload("res://scripts/world/wires.gd")
 const GhostLayer := preload("res://scripts/world/ghosts.gd")
@@ -69,6 +79,7 @@ const ModFiles := preload("res://scripts/world/mod_files.gd")
 const SpriteStandins := preload("res://scripts/world/sprite_standins.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
 const CameraRig := preload("res://scripts/player/camera_rig.gd")
+const ScreenFlash := preload("res://scripts/fx/screen_flash.gd")
 const PlayerInput := preload("res://scripts/player/player_input.gd")
 const Hud := preload("res://scripts/ui/hud.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
@@ -88,16 +99,18 @@ const FrontEnd := preload("res://scripts/menu/front_end.gd")
 const AutosaveIndicator := preload("res://scripts/ui/factorio/autosave_indicator.gd")
 const BackdropRecorder := preload("res://scripts/menu/backdrop_recorder.gd")
 const RocketLayer := preload("res://scripts/world/rockets.gd")
+const PassingAsteroids := preload("res://scripts/world/passing_asteroids.gd")
 const CollectorLayer := preload("res://scripts/world/collectors.gd")
 const Ride := preload("res://scripts/world/ride.gd")
 const GameSwap := preload("res://scripts/menu/game_swap.gd")
 const TerritoryLayer := preload("res://scripts/world/territories.gd")
 const DemolisherLayer := preload("res://scripts/world/demolishers.gd")
-const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const QualityMarks := preload("res://scripts/world/quality_marks.gd")
 const NightVisionOverlay := preload("res://scripts/ui/night_vision_overlay.gd")
 const AltArrows := preload("res://scripts/world/alt_arrows.gd")
 const StopLabels := preload("res://scripts/world/stop_labels.gd")
+const ModDrawings := preload("res://scripts/world/mod_drawings.gd")
+const DisplayPanels := preload("res://scripts/world/display_panels.gd")
 const SunShadows := preload("res://scripts/world/sun_shadows.gd")
 const AddonHost := preload("res://scripts/addons/addon_host.gd")
 const RunProfile := preload("res://scripts/debug/run_profile.gd")
@@ -116,8 +129,9 @@ const DIRECT_OPTIONS := ["--factorio-port=", "--factorio-host=", "--port=", "--o
 const PlatformPanel := preload("res://scripts/ui/factorio/platform_panel.gd")
 const PlayerTags := preload("res://scripts/world/player_tags.gd")
 const PlanetSky := preload("res://scripts/world/sky.gd")
-const PlanetSpin := preload("res://scripts/world/planet_spin.gd")
+const SpaceSky := preload("res://scripts/world/space_sky.gd")
 const Looks := preload("res://scripts/world/looks.gd")
+const LookLuts := preload("res://scripts/world/look_luts.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiSkins := preload("res://scripts/ui/factorio/ui_skins.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
@@ -126,11 +140,11 @@ const VrSession := preload("res://scripts/vr/vr_session.gd")
 const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 const StallCrumb := preload("res://scripts/debug/stall_crumb.gd")
 const ItemModels := preload("res://scripts/world/item_models.gd")
-const SPACE_SKY := preload("res://shaders/space_sky.gdshader")
 const Wire := preload("res://scripts/util/wire.gd")
 const BridgeBsLaunch := preload("res://scripts/net/bridge_bs_launch.gd")
 const ServerFirst := preload("res://scripts/net/server_first.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 static var _hot: RefCounted = null
 
@@ -141,33 +155,16 @@ static func _hot_native() -> RefCounted:
 		if ClassDB.class_exists(&"WorldBridgeHotNative"):
 			_hot = ClassDB.instantiate(&"WorldBridgeHotNative")
 	return _hot
-## Roughly each planet's colour from orbit, for the space backdrop.
-const PLANET_COLORS := {
-	"nauvis": Color(0.26, 0.42, 0.52), "vulcanus": Color(0.62, 0.32, 0.16), "gleba": Color(0.42, 0.5, 0.28),
-	"fulgora": Color(0.5, 0.38, 0.42), "aquilo": Color(0.62, 0.76, 0.86),
-}
-## The planets' clouds from space (space_sky.gdshader's layered look; `--planet-clouds=old` the look
-## before: luminance as alpha, no flow, relief or shadow). Factorio's own cloud maps give the shapes
-## and colours; these set how each planet's read: cover [alpha where cloud starts, where full,
-## opacity, edge breakup], tint [r, g, b, saturation], style [shadow on the ground, flow distance,
-## relief, limb thinning]. Nauvis white swirls, Vulcanus grey-brown ash, Fulgora a dark streaked
-## storm, Gleba a soft haze, Aquilo thin icy streams over the ice.
-static var planet_clouds_old := Switches.has("--planet-clouds=old")
 ## True once `scenes/boot.tscn` (`boot.gd`) already ran `ShaderRefresh` and staged warm-up.
 static var booted_from_screen := false
+## The boot screen compiled shaders this run (front_end.gd holds the first join's loading screen for them).
+static var boot_compiled := false
 ## True when `boot.gd` lowered process priority for safe cold shader compilation; `Main._ready()` restores it.
 static var boot_priority_lowered := false
 static var boot_priority_was := ""
-const PLANET_CLOUDS := {
-	"nauvis": {"cover": Vector4(0.6, 1.0, 0.88, 0.55), "tint": Vector4(1.12, 1.12, 1.15, 1.0), "style": Vector4(0.4, 0.006, 0.9, 0.45)},
-	"vulcanus": {"cover": Vector4(0.42, 0.9, 0.78, 0.6), "tint": Vector4(0.88, 0.85, 0.82, 0.3), "style": Vector4(0.35, 0.008, 1.0, 0.4)},
-	"fulgora": {"cover": Vector4(0.3, 0.95, 0.82, 0.7), "tint": Vector4(1.3, 1.25, 1.35, 0.7), "style": Vector4(0.45, 0.01, 1.1, 0.4)},
-	"gleba": {"cover": Vector4(0.35, 1.0, 0.55, 0.3), "tint": Vector4(1.05, 1.08, 0.95, 1.0), "style": Vector4(0.2, 0.005, 0.6, 0.6)},
-	"aquilo": {"cover": Vector4(0.78, 0.95, 0.65, 0.45), "tint": Vector4(2.3, 2.55, 2.75, 0.3), "style": Vector4(0.25, 0.007, 0.5, 0.5)},
-}
-const PLANET_CLOUDS_OTHER := {"cover": Vector4(0.45, 1.0, 0.85, 0.5), "tint": Vector4(1.0, 1.0, 1.0, 1.0), "style": Vector4(0.3, 0.006, 0.8, 0.5)}
 
 var world: WorldMirror
+var wagon_arms: WagonArms  # pumps' arms to fluid wagons
 var movers: MoverLayer
 var remote_fog: RemoteFog
 var pollution: Pollution  # dying trees, green lakes and smog where the chunks are polluted (I15)
@@ -182,6 +179,11 @@ var arms: InserterArmLayer
 var ie_picks: IePicks
 var lamps: LampLayer
 var signal_lights: SignalLayer
+var combinator_displays: CombinatorDisplays
+var mine_arming: MineArming
+var beacon_lights: BeaconLights
+## Cracks in a platform's foundation, items drifting away from it (Space Age).
+var platform_edge: PlatformEdge
 var working_glow: WorkingGlow
 var fluids_power: FluidsPowerLayer
 var wires: WireLayer
@@ -214,6 +216,8 @@ var player_tags: PlayerTags
 var _night_vision := 0.0
 ## Rockets leaving, cargo pods landing, asteroid chunks (Space Age).
 var rockets: RocketLayer
+## Asteroids drawn past a travelling platform, pictures only.
+var passing_asteroids: PassingAsteroids
 ## Asteroid collectors' arms catching chunks.
 var collectors: CollectorLayer
 var demolishers: DemolisherLayer
@@ -249,21 +253,21 @@ var _daytime := 0.15
 var _darkness := 0.0
 var _sky_daytime := 0.15
 var _sky_darkness := 0.0
+var _always_day := false  # the surface's sun never sets (`sky` `ad`; `planet` `always` from an older bridge)
 ## On a space platform: space instead of the planet's sky.
 var _space := false
 var _space_platform := 0  # platform index the 3D view shows (boarded or remote view), 0 on a planet
 var _viewing_away := false  # the remote view shows another surface than the character's (gates don't open for it)
-var _space_material: ShaderMaterial
+## The sky behind a platform, with the planets of its route (space_sky.gd).
+var space_sky := _new_space_sky()
+var _space_material: ShaderMaterial:
+	get:
+		return space_sky.material
 var _planet_sky: PlanetSky
 var _planet_sky_res: Sky
-var _space_sky: Sky
-var _sky_planet := ""     # the planet drawn in space
-var _sky_u := 0.0         # where along its way, drawn (planet_offset)
-var _sky_goal := 0.0      # ... and as `plat` last said, when, and how fast it has been going a second
-var _sky_goal_msec := 0
-var _sky_rate := 0.0
-## How far round each planet in the sky has turned (one turn per its day, from `plat` `days`).
-var planet_spin := PlanetSpin.new()
+var _sky_planet: String:  # the planet drawn in space
+	get:
+		return space_sky.planet
 ## The solar system (`smap`) was asked for, to tell another mod's planets from other places.
 var _asked_space_map := false
 
@@ -274,6 +278,7 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_CLOSE_REQUEST:
 		QuitTrace.note("window close request in the game scene")
 		Settings.flush_save()
+		SafeFile.finish()
 	if what == NOTIFICATION_WM_CLOSE_REQUEST and hud != null and is_instance_valid(hud):
 		hud.ui.model.flush_pedia_cache(true)
 		hud.ui.map_cache.flush_disk(true)
@@ -281,23 +286,32 @@ func _notification(what: int) -> void:
 		Settings.refresh_factorio_keys()
 
 
-## Quitting while a model pack's zip is still being unpacked (model_packs.gd) waits for it: Godot
-## crashes on its way out with a task still on a worker.
+## What must be on disk is written first; then every job of ours is dropped or, running, given the word to stop
+## (Workers.quitting) and waited for: Godot crashes on its way out with a task still on a worker.
 func _exit_tree() -> void:
-	StallWatchdog.mark("main _exit_tree")
+	Workers.quit_began()
+	Workers.step("the game's last saves")
 	Settings.flush_save()
+	SafeFile.finish()
 	if hud != null and is_instance_valid(hud):
 		hud.ui.model.flush_pedia_cache(true)
 		hud.ui.map_cache.flush_disk(true)
 	if distant_horizon != null and is_instance_valid(distant_horizon):
 		distant_horizon.finish_all()
-	ModelLibrary.ModelPacks.wait()
+	Workers.saved = true
+	Workers.step("leaving model packs")
+	ModelLibrary.ModelPacks.leave()
+	Workers.step("waiting for item models")
 	ItemModels.wait_all()
+	Workers.step("waiting for picture cache")
 	ModelLibrary.wait_prune()
+	Workers.step("waiting for the game's own job threads (%d jobs)" % JobPool.pending())
 	JobPool.quit()  # Zenith's job threads: queued jobs dropped, running ones finished, joined
 	# Their workers too: a task still running when Godot stops the renderer (on its own thread) can hang the quit.
+	Workers.step("waiting for belt models, cliffs, model levels")
 	BeltLods.wait_running()
 	CliffWall.wait_running()
+	ModelLods.wait_running()
 	StallWatchdog.stop()
 
 
@@ -347,9 +361,9 @@ func _ready() -> void:
 	# Packs' own shading (Settings, --pack-shading) in the shader's global now: the menu's model preview
 	# draws with it before any game makes the Looks node (project.godot's 1.0 till then).
 	Looks.apply_pack_shading()
-	ModelLibrary.ModelPacks.set_tiles_on(ModelLibrary.ModelPacks.arg_on("--pack-tiles") and bool(Settings.get_value("graphics", "pack_tiles")))
+	Settings.apply_pack_tiles()
 	ModelLibrary.ModelPacks.set_decor_on(ModelLibrary.ModelPacks.arg_on("--pack-decoratives") and bool(Settings.get_value("graphics", "pack_decoratives")))
-	ModelLibrary.ModelPacks.set_decor_models_on(ModelLibrary.ModelPacks.arg_on("--decor-models") and bool(Settings.get_value("graphics", "decor_models")))
+	ModelLibrary.ModelPacks.set_decor_models_on(Switches.on("--decor-models", bool(Settings.get_value("graphics", "decor_models"))))
 	ModelLibrary.ModelPacks.set_icons_on(ModelLibrary.ModelPacks.icons_wanted(bool(Settings.get_value("interface", "pack_icons"))))
 	StallWatchdog.mark("main _ready: model packs")
 	ModelLibrary.configure_from_command_line()
@@ -416,11 +430,12 @@ func _ready() -> void:
 	addons = AddonHost.new()
 	addons.main = self
 	add_child(addons)
+	# The look's default for 3D decoratives is known once its add-on registers.
+	ModelLibrary.ModelPacks.set_decor_models_on(Switches.on("--decor-models", bool(Settings.get_value("graphics", "decor_models"))))
 	if ModelLibrary.ModelPacks.is_ready():
 		_sync_look_packs(_boot_look_id())
 	else:
 		_look_pack_sync_pending = true
-		_pending_look_pack_id = _boot_look_id()
 	_apply_ui_skin(_boot_look_id())
 	StallWatchdog.mark("main _ready: after add-ons")
 	# What this run draws with, once: packs, add-ons, look (the stutter probe's `setup` too).
@@ -432,6 +447,8 @@ func _ready() -> void:
 		Visuals.set_terrain_param(&"shore_bank_old", true)
 	if Switches.value("--shore-corners") == "old":
 		Visuals.set_terrain_param(&"shore_corners_old", true)
+	if Switches.value("--ground-edges") == "old":
+		Visuals.set_terrain_param(&"soft_edges", false)
 	_forward_while_joining()
 	var direct := false
 	for option in DIRECT_OPTIONS:
@@ -439,6 +456,7 @@ func _ready() -> void:
 			direct = true
 	if direct:
 		start_game()
+		StallWatchdog.mark("main _ready: connecting")
 		# --factorio-host=<another PC>: through the relay there (bridge.gd); else this PC's bridge.
 		Bridge.connect_to(Bridge.factorio_host, Bridge.factorio_port, Bridge.listen_port)
 		front_end.open_direct("%s:%d" % [Bridge.factorio_host, Bridge.factorio_port])
@@ -478,14 +496,14 @@ func _ready() -> void:
 
 
 func _board_later(index: int, delay: float) -> void:
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	Bridge.send({"t": "plat_board", "i": index})
 
 
 ## Opens the silo nearest the character and rides its rocket to platform `index`, as the Ride
 ## button does.
 func _ride_later(index: int, delay: float) -> void:
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	if world == null:
 		return
 	var best: WorldMirror.Rec = null
@@ -498,13 +516,13 @@ func _ride_later(index: int, delay: float) -> void:
 		print("--ride: no rocket silo in the world")
 		return
 	Bridge.send({"t": "open", "u": best.unit, "p": best.proto_id, "x": best.fixed.x, "y": best.fixed.y})
-	await get_tree().create_timer(0.5).timeout
+	await get_tree().create_timer(0.5, true, false, true).timeout
 	Bridge.send({"t": "ride", "u": best.unit, "to": index})
 	Bridge.send({"t": "close"})
 
 
 func _land_later(delay: float) -> void:
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	Bridge.send({"t": "land"})
 
 
@@ -513,7 +531,10 @@ func _run_command(command: String) -> String:
 	var rcon = _rcon()
 	if rcon == null:
 		return "Commands need RCON: start the server from this client's menu, or give the RCON password when connecting to a server on another PC whose relay carries it"
-	return await rcon.run(get_tree(), command)
+	var reply: String = await rcon.run(get_tree(), command)
+	if reply == "" and not rcon.last_ok:
+		return "No answer from the server over RCON (%s)" % rcon.error
+	return reply
 
 
 func _has_rcon() -> bool:
@@ -588,6 +609,8 @@ func start_game() -> void:
 		return
 	_game = Node3D.new()
 	_game.name = "Game"
+	StallWatchdog.mark("start_game: begin")
+	_game.child_entered_tree.connect(_mark_game_part)
 	Settings.in_menu = false  # the menu's 60 FPS cap off in the game
 	Engine.max_fps = Settings.fps_limit()
 	add_child(_game)
@@ -605,6 +628,11 @@ func start_game() -> void:
 	movers.protos = world.protos
 	movers.world = world
 	_game.add_child(movers)
+	wagon_arms = WagonArms.new()
+	wagon_arms.name = "WagonArms"
+	wagon_arms.world = world
+	wagon_arms.movers = movers
+	_game.add_child(wagon_arms)
 
 	PerfLog.clear()  # the performance warning's log (perf_log.gd) starts afresh with each game
 	ups_governor = UpsGovernor.new()
@@ -774,6 +802,24 @@ func start_game() -> void:
 	fluids_power.world = world
 	_game.add_child(fluids_power)
 	lamps.power = fluids_power
+	combinator_displays = CombinatorDisplays.new()
+	combinator_displays.name = "CombinatorDisplays"
+	combinator_displays.world = world
+	_game.add_child(combinator_displays)
+	mine_arming = MineArming.new()
+	mine_arming.name = "MineArming"
+	mine_arming.world = world
+	_game.add_child(mine_arming)
+	beacon_lights = BeaconLights.new()
+	beacon_lights.name = "BeaconLights"
+	beacon_lights.world = world
+	beacon_lights.fog = remote_fog
+	_game.add_child(beacon_lights)
+	platform_edge = PlatformEdge.new()
+	platform_edge.name = "PlatformEdge"
+	platform_edge.protos = world.protos
+	platform_edge.world = world
+	_game.add_child(platform_edge)
 
 	wires = WireLayer.new()
 	wires.name = "Wires"
@@ -828,9 +874,12 @@ func start_game() -> void:
 	hud = Hud.new()
 	hud.name = "Hud"
 	_game.add_child(hud)
+	hud.pointer = rig.pointer_position
 	hud.screen.protos = world.protos
 	hud.ui.run_command = _run_command
 	hud.ui.has_rcon = _has_rcon
+	if front_end != null:
+		hud.ui.save_world = front_end.save_from_console
 	var autosave := AutosaveIndicator.new()  # H1: while the server autosaves (its log)
 	autosave.log_path = _server_log
 	autosave.log_spec = _server_log_spec
@@ -839,8 +888,12 @@ func start_game() -> void:
 	hud.ui.debug_menu.main = self  # its benchmarks and tests drive the world, camera and probes
 	if DebugOverlay.spike_arg_ms() > 0.0 or DebugOverlay.spike_all_arg() != "":
 		hud.ui.debug_menu.start_spike_log.call_deferred()  # after the game's nodes are in, so its marks name them
+	hud.ui.model.growth_heard.connect(func() -> void: world.looks.heard_growth(hud.ui.model.plant_growth))
+	hud.ui.model.frozen_heard.connect(func() -> void: world.looks.heard_frozen(hud.ui.model.frozen))
+	hud.ui.model.frozen_changed.connect(func(moved: Array) -> void: world.looks.heard_frozen(hud.ui.model.frozen, moved))
 	remote_fog.model = hud.ui.model  # roboports reveal under the remote view's fog too (H13)
 	hud.ui.model.map_changed.connect(_on_map_pollution_changed)
+	hud.ui.model.map_changed.connect(remote_fog.chart_changed)
 	arms.eprops = hud.ui.model.eprops  # inserters' pickup/drop vectors and hand speeds, for the swing model
 	belt_items.eprops = hud.ui.model.eprops  # (G4a) inserter pickup/drop geometry and stack capacity for hsw
 	movers.eprops = hud.ui.model.eprops  # worker robot speeds and low-energy multipliers, for `rb`
@@ -860,6 +913,10 @@ func start_game() -> void:
 	demolishers.protos = world.protos
 	_game.add_child(demolishers)
 	_game.add_child(rockets)
+	passing_asteroids = PassingAsteroids.new()
+	passing_asteroids.name = "PassingAsteroids"
+	passing_asteroids.world = world
+	_game.add_child(passing_asteroids)
 	collectors = CollectorLayer.new()
 	collectors.name = "Collectors"
 	collectors.model = hud.ui.model
@@ -888,6 +945,19 @@ func start_game() -> void:
 	stop_labels.alt_mode = hud.ui.alt_mode
 	hud.ui.alt_mode_changed.connect(func(on: bool) -> void: stop_labels.alt_mode = on)
 	_game.add_child(stop_labels)
+	var mod_drawings := ModDrawings.new()
+	mod_drawings.name = "ModDrawings"
+	mod_drawings.movers = movers
+	mod_drawings.avatar = avatar
+	mod_drawings.alt_mode = hud.ui.alt_mode
+	hud.ui.alt_mode_changed.connect(func(on: bool) -> void: mod_drawings.alt_mode = on)
+	_game.add_child(mod_drawings)
+	var display_panels := DisplayPanels.new()
+	display_panels.name = "DisplayPanels"
+	display_panels.world = world
+	display_panels.alt_mode = hud.ui.alt_mode
+	hud.ui.alt_mode_changed.connect(func(on: bool) -> void: display_panels.alt_mode = on)
+	_game.add_child(display_panels)
 
 	platform_panel = PlatformPanel.new()
 	platform_panel.name = "PlatformPanel"
@@ -896,7 +966,9 @@ func start_game() -> void:
 	hud.ui.platform_panel = platform_panel  # under the minimap, top right (factorio_ui.gd layout)
 	# Mech armour changes how the character is drawn (avatar.set_armor).
 	var armor_changed := func() -> void:
-		avatar.set_armor(str(hud.ui.model.stack_at("armor", 1).get("item", "")))
+		var item := str(hud.ui.model.stack_at("armor", 1).get("item", ""))
+		if item != avatar.armor:
+			avatar.set_armor(item)
 	hud.ui.model.inventory_changed.connect(armor_changed)
 	var color_changed := func() -> void:
 		var color: Color = hud.ui.model.char_color
@@ -909,10 +981,15 @@ func start_game() -> void:
 	# Other players' characters wear their armour's look too (`pl` says what each wears).
 	var looks_changed := func() -> void:
 		var looks := {}
+		var mech_paint := {}
 		for p: Dictionary in hud.ui.model.players:
 			if int(p["unit"]) != 0 and str(p.get("armor", "")) != "":
-				looks[int(p["unit"])] = Avatar.look_for(str(p["armor"]))
-		movers.creatures.set_looks(looks)
+				var unit := int(p["unit"])
+				looks[unit] = Avatar.look_for(str(p["armor"]))
+				if looks[unit] == Avatar.MECH_MODEL:
+					var paint: Color = p["color"]
+					mech_paint[unit] = paint.srgb_to_linear()
+		movers.creatures.set_looks(looks, mech_paint)
 	hud.ui.model.players_changed.connect(looks_changed)
 	# Lightning rods and collectors glow where a strike lands (anim.gd).
 	hud.ui.model.lightning_struck.connect(world.animator.strike)
@@ -922,7 +999,7 @@ func start_game() -> void:
 			_planet_sky.strike_flash(at.distance_to(Vector2(avatar.position.x, avatar.position.z)))
 	hud.ui.model.lightning_struck.connect(sky_flash)
 	# Another mod's planet goes in a platform's sky once the solar system says it is one.
-	hud.ui.model.space_map_changed.connect(func() -> void: _show_planet_for(_sky_platform()))
+	hud.ui.model.space_map_changed.connect(func() -> void: space_sky.show_for(_sky_platform()))
 
 	player_tags = PlayerTags.new()
 	player_tags.name = "PlayerTags"
@@ -950,6 +1027,7 @@ func start_game() -> void:
 	else:
 		hud.ui.model.inventory_changed.connect(predicted.inventory_heard)
 	_game.add_child(input)
+	display_panels.player = input  # its hovered panel shows its whole text
 	fluids_power.input = input
 	fluids_power.model = hud.ui.model
 	input.pipeline_vis.fluids_power = fluids_power
@@ -964,11 +1042,14 @@ func start_game() -> void:
 	fx.avatar = avatar
 	fx.rig = rig
 	_game.add_child(fx)
+	combat.stickers.weapons = fx.weapons
 	turrets = TurretLayer.new()
 	turrets.name = "Turrets"
 	turrets.movers = movers
 	turrets.fx = fx
 	rockets.fx = fx
+	fx.event_sounds.model = hud.ui.model
+	fx.event_sounds.fluids = fluids_power
 	turrets.world = world
 	_game.add_child(turrets)
 	world.animator.turrets = turrets
@@ -985,13 +1066,27 @@ func start_game() -> void:
 	ride.ui = hud.ui
 	ride.input = input
 	_game.add_child(ride)
+	StallWatchdog.mark("start_game: settings")
 	_apply_game_settings()
+	StallWatchdog.mark("start_game: add-ons")
 	addons.game_started()
+	_game.child_entered_tree.disconnect(_mark_game_part)
+	var hold := clampf(Switches.value("--start-hold").to_float(), 0.0, 120.0)
+	if hold > 0.0:  # a test's: the main thread stands still here, as on a PC whose first game frame takes that long
+		StallWatchdog.mark("start_game: --start-hold")
+		OS.delay_msec(int(hold * 1000.0))
+	StallWatchdog.mark("start_game: done")
+
+
+## The stall watchdog's crumb while the game is put together: the part being made ready, until the next one comes in.
+func _mark_game_part(part: Node) -> void:
+	StallWatchdog.mark("start_game: %s" % part.name)
 
 
 ## Frees the game's nodes and disconnects (the menu takes over).
 func end_game() -> void:
 	Settings.flush_save()
+	SafeFile.finish()
 	Bridge.disconnect_from()
 	_welcome_sid = ""
 	_welcome_gf = ""
@@ -1002,6 +1097,7 @@ func end_game() -> void:
 		hud.ui.model.flush_pedia_cache(true)
 		hud.ui.map_cache.flush_disk(true)
 	addons.game_ended()  # while the game's nodes are still there
+	SafeFile.finish()  # what they saved
 	WeatherState.clear()
 	backdrop_recorder.cancel()
 	backdrop_recorder.world = null
@@ -1029,6 +1125,10 @@ func end_game() -> void:
 	ie_picks = null
 	lamps = null
 	signal_lights = null
+	combinator_displays = null
+	mine_arming = null
+	beacon_lights = null
+	platform_edge = null
 	working_glow = null
 	fluids_power = null
 	wires = null
@@ -1041,6 +1141,7 @@ func end_game() -> void:
 	platform_panel = null
 	player_tags = null
 	rockets = null
+	passing_asteroids = null
 	collectors = null
 	demolishers = null
 	ride = null
@@ -1054,15 +1155,14 @@ func end_game() -> void:
 	_sun = null
 	sun_shadows = null
 	looks = null
+	LookLuts.set_sent(null)
 	# The space sky belonged to the freed environment.
-	_space_material = null
+	space_sky = _new_space_sky()
 	_space = false
 	Settings.set_camera_orthographic(false, get_tree().root)
 	_space_platform = 0
 	_planet_sky = null
 	_planet_sky_res = null
-	_space_sky = null
-	planet_spin = PlanetSpin.new()
 
 
 ## Input to the game on or off (off while a menu covers it): walking, mining, keys.
@@ -1071,7 +1171,7 @@ func set_game_input(on: bool) -> void:
 		return
 	input.set_process(on)
 	input.set_process_unhandled_input(on)
-	hud.ui.set_process_unhandled_input(on)
+	hud.ui.set_game_keys(on)
 	if not on:
 		Bridge.send({"t": "walk", "d": -1})
 		Bridge.send({"t": "shoot", "m": -1, "x": 0, "y": 0})
@@ -1083,7 +1183,10 @@ func loaded_chunks() -> int:
 
 ## What the join's loading screen still waits for (world.gd join_left): 0 when ready to play.
 func join_left() -> int:
-	return world.join_left() if world != null else 0
+	var left := world.join_left() if world != null else 0
+	if Avatar.char_model_async and avatar != null and avatar.has_pending_model():
+		left += 1
+	return left
 
 
 ## The join's loading screen is up (front_end.gd) or gone.
@@ -1114,19 +1217,21 @@ func _unhandled_key_input(event: InputEvent) -> void:
 ## Interface settings only the main menu reads: a change in a game applies nothing (the Esc menu's
 ## "Use this view as the menu backdrop" set interface/backdrop, which applied every setting again over
 ## every chunk, the look and the models' quality included, while the join still streamed).
-const MENU_ONLY_SETTINGS := ["backdrop"]
+const MENU_ONLY_SETTINGS := ["backdrop", "backdrop_turn", "backdrop_sounds"]
 ## UI-only [interface] settings applied by their own UI/world listeners without full _apply_game_settings().
 const UI_ONLY_INTERFACE_SETTINGS := [
-	"alt_mode", "alt_inserter_arrows", "alt_pump_arrows", "alt_machine_arrows",
+	"alt_mode", "alt_inserter_arrows", "alt_pump_arrows", "alt_machine_arrows", "alt_combinators",
 	"entity_info", "alerts", "shortcut_bar", "research_progress", "show_fps_ups",
 	"perf_warning", "night_vision_indicator", "night_vision_edge",
 	"auto_sort_inventory", "auto_sort_containers",
 	"ui_scale", "ui_skin", "pack_icons", "tooltip_delay", "message_delay",
-	"mod_clicks", "mod_click_mode", "smart_belt_building", "lock_belt_straight",
-	"vehicle_brake_hold", "vehicle_driving_mode", "quick_pipette", "undo_confirm",
-	"pick_ghost_cursor", "fluid_vis", "fluid_vis_selected", "turret_radius",
+	"mod_clicks", "mod_click_mode", "smart_belt_building", "lock_belt_straight", "paste_drag",
+	"new_blueprint_in_hand", "e_confirms",
+	"vehicle_brake_hold", "vehicle_driving_mode", "quality_wheel", "quick_pipette", "undo_confirm",
+	"pick_ghost_cursor", "pipette_terrain", "fluid_vis", "fluid_vis_selected", "turret_radius",
+	"pause_in_menu", "pause_still",
 	"rail_block_vis", "train_vis_length", "zoom_to_cursor", "recipe_notifications",
-	"mod_owners", "show_total_raw", "missing_network_icon", "hidden_shortcuts",
+	"mod_owners", "show_total_raw", "missing_network_icon", "hidden_shortcuts", "shortcut_order",
 	"update_check", "update_checked_at", "update_seen", "update_seen_url", "update_skip",
 ]
 var _apply_game_settings_calls := 0
@@ -1134,16 +1239,12 @@ var _apply_game_settings_calls := 0
 var _syncing_look_packs := false
 var defer_look_pack_sync := false
 var _look_pack_sync_pending := false
-var _pending_look_pack_id := ""
 
 
 func _boot_look_id() -> String:
-	for a: String in Switches.args():
-		if a.begins_with("--look="):
-			var v := a.get_slice("=", 1)
-			if v != "":
-				return v
-	return str(Settings.get_value("graphics", "look"))
+	# A missing shader add-on falls back to Factorio. Match the packs and skin
+	# to that effective look without changing the player's saved choice.
+	return RunProfile.look_to_draw(Switches.args(), str(Settings.get_value("graphics", "look")))
 
 
 func _sync_look_packs(look_id := "") -> void:
@@ -1231,17 +1332,18 @@ func _on_setting_changed(section: String, key: String) -> void:
 	if section == "graphics" and key == "pack_shading":
 		Looks.apply_pack_shading()
 	if section == "graphics" and key == "look":
+		var look_id := _boot_look_id()
 		if _game == null:
-			_sync_look_packs(str(Settings.get_value("graphics", "look")))
-		_apply_ui_skin(str(Settings.get_value("graphics", "look")))
+			_sync_look_packs(look_id)
+		_apply_ui_skin(look_id)
 	if section == "graphics" and key == "look_packs" and bool(Settings.get_value("graphics", "look_packs")):
 		_sync_look_packs()
 	if section == "graphics" and key == "pack_tiles":
-		ModelLibrary.ModelPacks.set_tiles_on(ModelLibrary.ModelPacks.arg_on("--pack-tiles") and bool(Settings.get_value("graphics", "pack_tiles")))
+		Settings.apply_pack_tiles()
 	if section == "graphics" and key == "pack_decoratives":
 		ModelLibrary.ModelPacks.set_decor_on(ModelLibrary.ModelPacks.arg_on("--pack-decoratives") and bool(Settings.get_value("graphics", "pack_decoratives")))
-	if section == "graphics" and key == "decor_models":
-		ModelLibrary.ModelPacks.set_decor_models_on(ModelLibrary.ModelPacks.arg_on("--decor-models") and bool(Settings.get_value("graphics", "decor_models")))
+	if section == "graphics" and key in ["decor_models", "look", "look_packs", "grass_3d"]:
+		ModelLibrary.ModelPacks.set_decor_models_on(Switches.on("--decor-models", bool(Settings.get_value("graphics", "decor_models"))))
 	if section == "interface" and key == "pack_icons":
 		ModelLibrary.ModelPacks.set_icons_on(ModelLibrary.ModelPacks.icons_wanted(bool(Settings.get_value("interface", "pack_icons"))))
 	if section == "interface" and key == "ui_skin":
@@ -1339,6 +1441,7 @@ func _apply_game_settings() -> void:
 	if CliffWall.set_on(bool(Settings.get_value("graphics", "cliff_wall"))):
 		world.cliff_wall_changed()
 	WeaponFx.set_tracers(bool(Settings.get_value("graphics", "bullet_tracers")))
+	ScreenFlash.on = bool(Settings.get_value("graphics", "fullscreen_flash"))
 	WeaponFx.CombatLights.set_strength(float(Settings.get_value("graphics", "combat_light_strength")))
 	lamps.apply_lod_quality(lod_q, lod_dist)
 	lamps.set_far_lights_enabled(bool(Settings.get_value("graphics", "far_lights")))
@@ -1361,6 +1464,8 @@ func _apply_game_settings() -> void:
 	decoratives.set_grass(str(Settings.get_value("graphics", "grass_3d")))
 	Bridge.decoratives = decoratives.enabled
 	Bridge.decorative_distance = int(decoratives.distance)
+	Bridge.reveal_radius = clampi(int(Settings.get_value("graphics", "reveal_radius")), 2, 5)
+	remote_fog.reveal_radius = Bridge.reveal_radius
 	Bridge.mod_windows = bool(Settings.get_value("interface", "mod_windows"))
 	Bridge.factorio_player = Paths.factorio_player_name()  # L13: who plays this character from Factorio
 	InserterArmLayer.read_flags(Switches.args())
@@ -1383,6 +1488,15 @@ func _apply_game_settings() -> void:
 	rig.apply_settings()
 	_apply_render_distance()
 	Probing.add("gs_rest", tp)
+
+
+## How far the ground on screen reaches from the focus, in tiles (the UPS governor's floor for the belts' distances);
+## 0 without a view. In first person the ground goes on to the horizon: 96, as `focus.vr` counts it.
+static func _view_reach(view: Rect2, focus: Vector2, first_person: bool) -> float:
+	if view.size.x <= 0.0:
+		return 0.0
+	var reach := maxf(maxf(focus.x - view.position.x, view.end.x - focus.x), maxf(focus.y - view.position.y, view.end.y - focus.y))
+	return minf(reach, 96.0) if first_person else reach
 
 
 ## Applies the Render distance: separate View distance (full) + Distant horizon (default), or, with Manual horizon
@@ -1473,7 +1587,7 @@ static var screenshots := 0
 func _depth_cost(start: float, half: float, cycles: int) -> void:
 	var vp := get_viewport().get_viewport_rid()
 	RenderingServer.viewport_set_measure_render_time(vp, true)
-	await get_tree().create_timer(start).timeout
+	await get_tree().create_timer(start, true, false, true).timeout
 	var sums := {false: [], true: []}
 	for c in cycles * 2:
 		var on := c % 2 == 1
@@ -1497,12 +1611,12 @@ func _depth_cost(start: float, half: float, cycles: int) -> void:
 
 
 func _depth_on_later(delay: float) -> void:
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	Visuals.set_terrain_param(&"brick_depth", true)
 
 
 func _save_screenshot_later(path: String, delay: float) -> void:
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	# A still picture shows nothing moving: belts drawn without their motion smear.
 	BeltBlur.sharp_frames(4)
 	# --clean-shot: just the world, for model screenshots (the character stands on the model).
@@ -1530,7 +1644,7 @@ func _full_shot_later(spec: String) -> void:
 	if spec.contains("@"):
 		delay = float(spec.get_slice("@", 1))
 		spec = spec.get_slice("@", 0)
-	await get_tree().create_timer(delay).timeout
+	await get_tree().create_timer(delay, true, false, true).timeout
 	if addons != null:
 		print("full-shot: %s" % addons.screenshot(spec if spec != "" else null, options))
 
@@ -1555,6 +1669,35 @@ func _forward_while_joining() -> void:
 ## once the bridge's list of mods has been looked for here: their buildings without a copy are drawn as
 ## stand-ins (or not at all).
 var _mods_told := ""
+
+
+## The bridge mod and Zenith are released together. An older mod passes over the commands it doesn't know without
+## a word (PROTOCOL.md "Versions"), so say once which of the two to update. Nothing for a version that isn't x.y.z
+## (the mock server's). `--version-note=off`: not said.
+var _version_told := ""
+
+
+func _tell_bridge_version(say: Callable) -> void:
+	var waited := 0
+	while not Bridge.world_ready and waited < 3600:  # behind the loading screen nobody would read it
+		await get_tree().process_frame
+		waited += 1
+	var mod: String = Bridge.mod_version
+	var ours := str(ProjectSettings.get_setting("application/config/version", ""))
+	if mod == _version_told or Switches.value("--version-note") == "off":
+		return
+	for v: String in [mod, ours]:
+		var p := v.split(".")
+		if p.size() != 3 or not (p[0].is_valid_int() and p[1].is_valid_int() and p[2].is_valid_int()):
+			return
+	var order := preload("res://scripts/addons/addon_loader.gd").compare_versions(mod, ours)
+	if order == 0:
+		return
+	_version_told = mod
+	if order < 0:
+		say.call("The Zenith Bridge mod in this game (%s) is older than this Zenith (%s): update the mod, or some things will do nothing." % [mod, ours])
+	else:
+		say.call("The Zenith Bridge mod in this game (%s) is newer than this Zenith (%s): update Zenith, or some things will not be shown." % [mod, ours])
 
 
 func _tell_missing_mods() -> void:
@@ -1656,13 +1799,13 @@ func _set_priority_windows() -> void:
 	while true:
 		if not is_inside_tree():
 			if pid >= 0 and OS.is_process_running(pid):
-				OS.kill(pid)
+				Programs.stop(pid)
 			_priority_job = {}
 			return
-		await get_tree().create_timer(0.25).timeout
+		await get_tree().create_timer(0.25, true, false, true).timeout
 		if not is_inside_tree():
 			if pid >= 0 and OS.is_process_running(pid):
-				OS.kill(pid)
+				Programs.stop(pid)
 			_priority_job = {}
 			return
 		var running := OS.is_process_running(pid)
@@ -1675,7 +1818,7 @@ func _set_priority_windows() -> void:
 		if not running:
 			break
 		if Time.get_ticks_msec() - started > PRIORITY_ANSWER_MSEC:
-			OS.kill(pid)
+			Programs.stop(pid)
 			out = "error no answer in %d s" % (PRIORITY_ANSWER_MSEC / 1000)
 			break
 	_priority_job = {}
@@ -1695,6 +1838,24 @@ func _set_priority_windows() -> void:
 		_set_priority_windows()
 
 
+## A welcome from another world than the last one (`same_save` false): what was held back, shown or
+## remembered for that world goes. The same world (a reconnect, a resync) keeps it all.
+static func forget_last_world(same_save: bool, ui, governor) -> void:
+	if same_save:
+		return
+	if ui != null:
+		if ui.alerts != null:
+			ui.alerts.new_world()
+		if ui.map_view != null:
+			ui.map_view.new_world()
+		if ui.mod_gui != null:
+			ui.mod_gui.new_world()
+	if governor != null:
+		governor.reset("another world")
+	Bridge.work_budget = {}  # (the last world's load report: not busy until this one says so)
+	Bridge.work_budget_msec = 0
+
+
 func _on_welcome(msg: Dictionary) -> void:
 	_bridge_bs.on_welcome()
 	_bridge_perf.on_welcome()
@@ -1703,6 +1864,7 @@ func _on_welcome(msg: Dictionary) -> void:
 	_apply_priority()
 	if not Bridge.server_on_this_pc():
 		_tell_missing_mods()
+	_tell_bridge_version(hud.show_message)
 	# Started by Ctrl+F9 in Factorio (server/factorio-with-zenith.ps1): come to the front over it.
 	if Switches.has("--from-factorio") and not _came_from_factorio:
 		_came_from_factorio = true
@@ -1718,7 +1880,11 @@ func _on_welcome(msg: Dictionary) -> void:
 		same_save = false
 	_welcome_sid = sid
 	_welcome_gf = gf
-	hud.ui.model.set_pedia_fingerprint(gf)
+	hud.ui.model.new_welcome(msg, same_save)
+	hud.ui.model.clip_in.on_welcome()
+	# (A resync's welcome can come while the remote view looks at another surface, which it keeps.)
+	if not same_save or int(msg.get("si", 0)) != hud.ui.model.viewed_si:
+		hud.ui.model.viewed_si = 0
 	if distant_horizon != null:
 		distant_horizon.finish_all()
 	if not same_save:
@@ -1726,11 +1892,13 @@ func _on_welcome(msg: Dictionary) -> void:
 		world.reset()
 	else:
 		world.reset(false, int(msg.get("si", -1)), true)
+	hud.ui.model.forget_frozen()
 	world.surface_index = int(msg.get("si", -1))
 	if distant_horizon != null:
 		distant_horizon.configure(sid, maxi(1, int(msg.get("si", 1))), null)
 	world.replay_dec = decoratives.handle
 	movers.reset()
+	wagon_arms.reset()
 	if hud != null:
 		hud.ui.model.robot_cargo.clear()
 		hud.ui.model.robot_cargo_rev += 1
@@ -1743,9 +1911,13 @@ func _on_welcome(msg: Dictionary) -> void:
 	signal_lights.reset()
 	working_glow.reset()
 	fluids_power.reset()
+	combinator_displays.reset()
+	mine_arming.reset()
+	beacon_lights.reset()
+	platform_edge.reset()
 	wires.reset()
 	ghosts.reset()
-	remote_fog.reset()
+	remote_fog.reset(msg)
 	if same_save:
 		pollution.set_surface(world.surface_index, true)
 	else:
@@ -1755,9 +1927,13 @@ func _on_welcome(msg: Dictionary) -> void:
 	fx.reset()
 	turrets.reset()
 	rockets.reset()
+	passing_asteroids.reset()
 	collectors.reset()
 	quality_marks.reset()
 	hud.reset()
+	forget_last_world(same_save, hud.ui, ups_governor)
+	if input != null:
+		input.welcomed(same_save, Bridge.world_rewound)
 	avatar.unit = int(msg.get("u", 0))
 	_viewing_away = false
 	avatar.heard_me = false  # the character's state is known again from its first `me` (api.character)
@@ -1766,6 +1942,8 @@ func _on_welcome(msg: Dictionary) -> void:
 	rig.global_position = avatar.global_position
 	world.set_focus(avatar.ground_position())
 	hud.ui.model.set_character_surface(int(msg.get("si", 0)))
+	hud.ui.model.forget_mod_shortcuts()
+	hud.ui.model.goal_changed.emit({})
 	if not same_save:
 		hud.ui.map_cache.configure_disk(sid, int(msg.get("si", 0)), gf)
 	platform_panel.reset()
@@ -1788,11 +1966,13 @@ func _on_welcome(msg: Dictionary) -> void:
 ## The character is on another surface now (a space platform or back): drop the world, keep
 ## the prototypes, inventory and the rest of the UI, and let the world subscribe around it again.
 func _on_surface(msg: Dictionary) -> void:
-	world.reset(true, int(msg.get("si", -1)))
+	world.reset(true, int(msg.get("si", -1)), false, false)
+	hud.ui.model.forget_frozen()
 	world.surface_index = int(msg.get("si", -1))
 	if distant_horizon != null:
 		distant_horizon.reset_surface(maxi(1, int(msg.get("si", 1))), world.protos if Bridge.world_ready else null, FarChunks._bakes)
 	movers.reset()
+	wagon_arms.reset()
 	if hud != null:
 		hud.ui.model.robot_cargo.clear()
 		hud.ui.model.robot_cargo_rev += 1
@@ -1804,15 +1984,20 @@ func _on_surface(msg: Dictionary) -> void:
 	signal_lights.reset()
 	working_glow.reset()
 	fluids_power.reset()
+	combinator_displays.reset()
+	mine_arming.reset()
+	beacon_lights.reset()
+	platform_edge.reset()
 	wires.reset()
 	ghosts.reset()
-	remote_fog.reset()
+	remote_fog.reset(msg)
 	pollution.set_surface(world.surface_index, true)
 	predicted.reset()
 	combat.reset()
 	fx.reset()
 	turrets.reset(true)  # the bridge still sends the game's beams (`pj`)
 	rockets.reset()
+	passing_asteroids.reset()
 	rockets.surface = str(msg.get("surface", ""))
 	collectors.reset()
 	quality_marks.reset()
@@ -1824,14 +2009,19 @@ func _on_surface(msg: Dictionary) -> void:
 	var was_viewing := _viewing_away
 	avatar.visible = not viewing
 	_viewing_away = viewing
+	hud.ui.model.viewed_si = int(msg.get("si", 0)) if viewing else 0
+	if not viewing:
+		hud.ui.model.set_character_surface(int(msg.get("si", 0)))
+	# The player left this view while it came: the map, the camera and the message stay with where they are.
+	var late: bool = hud.ui.surface_late(world.surface_index)
 	if viewing:
-		hud.ui.model.set_map_surface(int(msg.get("si", 0)))
+		if not late:
+			hud.ui.model.set_map_surface(int(msg.get("si", 0)))
 		world.set_focus(at)
 	else:
-		hud.ui.model.set_character_surface(int(msg.get("si", 0)))
 		avatar.snap_to(at)
 		# Riding a pod the camera follows the ride (ride.gd), which fades over the change.
-		if not ride.riding():
+		if not ride.riding() and not late:
 			rig.global_position = avatar.global_position
 		world.set_focus(avatar.ground_position())
 	var pf := int(msg.get("pf", 0))
@@ -1842,10 +2032,12 @@ func _on_surface(msg: Dictionary) -> void:
 	fx.set_planet(str(msg.get("planet", "nauvis")), pf > 0)
 	_set_space(pf > 0)
 	if hud != null and hud.ui != null and hud.ui.has_method("on_surface_arrived"):
+		if not viewing and not late and not ride.riding() and hud.ui.has_method("view_lost"):
+			hud.ui.view_lost(world.surface_index)
 		hud.ui.on_surface_arrived(world.surface_index)
 	if not _space and hud.ui.model.shown_surface() == world.surface_index:
 		pollution.sync_map_pollution(hud.ui.model.map_pollution)
-	if not (was_viewing and not viewing and hud.ui.map_open()):
+	if not late and not (was_viewing and not viewing and hud.ui.map_open()):
 		hud.show_message("Now on %s" % (str(msg.get("surface", "?")) if pf > 0 else LocaleNames.space_location(str(msg.get("planet", msg.get("surface", "?"))))))
 
 
@@ -1855,14 +2047,6 @@ func _on_map_pollution_changed(chunk: Vector2i) -> void:
 	var m = hud.ui.model
 	if m != null and m.shown_surface() == world.surface_index:
 		pollution.ingest_chart_pollution(chunk, float(m.map_pollution.get(chunk, 0)))
-
-
-const FX_MSG_TYPES := {
-	"mv": true, "add": true, "upd": true, "del": true, "mnd": true,
-	"died": true, "afx": true, "atk": true, "shot": true, "pj": true,
-	"gf": true, "lt": true, "guns": true, "eprops": true, "tiles": true,
-	"vsnd": true, "welcome": true, "steps": true, "sky": true, "ui_sfx": true,
-}
 
 
 const MAIN_ROUTE_MASK := 0x7f
@@ -1880,11 +2064,16 @@ const MAIN_FLAG_HAS_S := 1 << 16
 func _on_message(msg: Dictionary) -> void:
 	if _game == null:
 		return
+	if avatar != null and avatar.vehicle != 0 and str(msg.get("t", "")) == "dead":
+		avatar.left_by_death()
+		movers.driven = 0
 	var code: int = _hot_native().classify_main_message(msg, world.surface_index)
 	if (code & MAIN_FLAG_FX) != 0:
 		fx.handle(msg)  # first: it looks up entities and movers before they are removed
 	match code & MAIN_ROUTE_MASK:
 		1:  # me
+			if msg.has("csi"):
+				hud.ui.model.character_moved(int(msg["csi"]))
 			avatar.update_from(ride.handle_me(msg))
 			movers.puppet_unit = avatar.unit
 			movers.driven = avatar.vehicle
@@ -1978,6 +2167,7 @@ func _on_message(msg: Dictionary) -> void:
 			movers.creatures.prewarm()
 		22:  # guns
 			hud.set_guns(int(msg.get("sel", 1)), Wire.array(msg.get("l")), int(msg.get("v", 0)))
+			avatar.set_guns(int(msg.get("sel", 1)), Wire.array(msg.get("l")), int(msg.get("v", 0)))
 		23:  # fl, pw, ht
 			if Bridge.world_ready:
 				fluids_power.handle(msg)
@@ -2017,27 +2207,40 @@ func _on_message(msg: Dictionary) -> void:
 		32:  # plat
 			platform_panel.handle(msg)
 			if (code & MAIN_FLAG_HAS_K) != 0:
-				planet_spin.heard(float(msg["k"]), Wire.array(msg.get("days")))
-			_show_planet_for(_sky_platform())
+				space_sky.spin.heard(float(msg["k"]), Wire.array(msg.get("days")))
+			space_sky.show_for(_sky_platform())
 		33:  # sky
 			_sky_daytime = int(msg.get("d", 0)) / 1000.0
 			_sky_darkness = int(msg.get("n", 0)) / 1000.0
+			_always_day = int(msg.get("ad", 0)) == 1
 		34:  # inv
 			hud.set_inventory(Wire.array(msg.get("l")))
 		35:  # recipes
-			hud.set_recipes(Wire.array(msg.get("l")))
+			hud.ui.model.handle(msg)  # (puts a long list's parts together)
 		36:  # gui
 			hud.screen.handle(msg)
 		37:  # msg
 			if (code & MAIN_FLAG_HAS_TECH) != 0:
 				hud.ui.model.handle({"t": "rdone", "l": [[str(msg["tech"]), 0]], "k": msg.get("k", 0)})
 			else:
-				hud.show_message(str(msg.get("text", "")))
-				if (code & MAIN_FLAG_HAS_S) != 0 and str(msg.get("s", "")) != "":
-					ActionSounds.refuse_sound(str(msg["s"]), (code & MAIN_FLAG_HAS_RF) != 0, str(msg.get("text", "")))
+				var said := str(msg.get("text", ""))
+				var refused: Array = Wire.array(msg.get("pm"))  # what the player's permission group doesn't allow
+				if not refused.is_empty():
+					said = LocaleNames.refused_actions(said, refused)
+					if "remote_view_surface" in refused:
+						hud.ui.view_refused()
+				# (`said` stays the bridge's English: heard_message knows it by that)
+				var shown: String = said if not refused.is_empty() else LocaleNames.said(msg)
+				var refusal: bool = (code & MAIN_FLAG_HAS_S) != 0 and str(msg.get("s", "")) != ""  # a refusal has a sound
+				if refusal:
+					hud.show_refusal(shown)
+					ActionSounds.refuse_sound(str(msg["s"]), (code & MAIN_FLAG_HAS_RF) != 0, said)
+				else:
+					hud.show_message(shown)
 				if input != null:
-					input.heard_message(str(msg.get("text", "")))  # issue #24: "Out of reach" stops the swing
+					input.heard_message(said, "begin_mining" in refused)  # issue #24: "Out of reach" stops the swing
 		38:  # eprops
+			movers.planes.sent_again()
 			hud.ui.model.handle(msg)
 			world.fluid_ports_from(hud.ui.model.eprops)  # machines' connections, for pipe covers (pipe_covers.gd)
 		39:  # del
@@ -2055,6 +2258,16 @@ func _on_message(msg: Dictionary) -> void:
 				# (--belt-v2-edge-flow) the runs of the lanes leading out of the square (belt_v2_adapter.gd route_ef)
 				if Bridge.world_ready:
 					belt_items.v2_ef(msg)
+			elif msg.get("t") == "sk":
+				combat.stickers.handle(msg)
+			elif msg.get("t") == "vc":
+				movers.handle_colors(msg)
+			elif msg.get("t") == "crp":
+				movers.creatures.handle_remains(msg, world.protos)  # stumps and corpses from before
+			elif msg.get("t") == "gl":
+				hud.screen.handle_list(msg)
+			elif msg.get("t") == "ptd" or msg.get("t") == "pej":
+				platform_edge.handle(msg)
 			elif not hud.ui.model.handle(msg):  # UI data (scripts/ui/factorio/ui_model.gd)
 				world.handle(msg)
 
@@ -2089,9 +2302,8 @@ func _process(delta: float) -> void:
 	if (_look_pack_sync_pending or ModelLibrary._pending_apply_packs) and ModelLibrary.ModelPacks.is_ready():
 		if _look_pack_sync_pending:
 			_look_pack_sync_pending = false
-			var lid := _pending_look_pack_id
-			_pending_look_pack_id = ""
-			_sync_look_packs(lid)
+			# The player may have changed looks while the packs were loading.
+			_sync_look_packs()
 		if ModelLibrary._pending_apply_packs:
 			ModelLibrary._pending_apply_packs = false
 			ModelLibrary.apply_packs()
@@ -2122,6 +2334,8 @@ func _process(delta: float) -> void:
 	belt_lanes.loaded_square = belt_items.call(&"loaded_square") if belt_items.has_method(&"loaded_square") else belt_items.covered()
 	var map_is_open: bool = hud != null and (bool(hud.ui.map_open()) or (hud.ui.space_map != null and bool(hud.ui.space_map.is_open())))
 	var first_person: bool = rig != null and bool(rig.first_person)
+	if ups_governor != null and ups_governor.set_view_reach(_view_reach(vr_rect, char_focus, first_person)):
+		_apply_belt_distances()
 	if belt_lanes.step_view_radius(delta, get_viewport().get_camera_3d(), char_focus, world.view_radius, first_person, map_is_open):
 		_apply_belt_distances()
 	# An add-on's camera, first person, the remote view: the models go to what that camera sees.
@@ -2129,13 +2343,17 @@ func _process(delta: float) -> void:
 	if movers != null and movers.robot_items != null:
 		movers.robot_items.view_led = belt_items.view_led
 		movers.robot_items.char_focus = char_focus
-	# Factorio's remote view: dark fog where no radar sees, and nothing drawn there.
+	# Remote coverage and normal exploration have separate masks.
 	world.set_remote_view(hud.ui.remote)
+	remote_fog.await_chart(Bridge)
 	remote_fog.update(hud.ui.remote, char_focus, _space)
+	if not map_is_open:
+		remote_fog.refresh_frontier(world.animator.character_at, delta)
 	var tm := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: main_* parts in world.gd's prof)
 	_update_sky(delta)
 	tm = _main_prof("main_sky", tm)
-	_update_planet(delta)
+	space_sky.advance(delta, _space, _sun)
+	passing_asteroids.update(_sky_platform() if _space else {}, delta, Bridge.silent_msec() > PassingAsteroids.SILENT_MSEC)
 	tm = _main_prof("main_planet", tm)
 	_sync_sky_view()
 	tm = _main_prof("sky_view", tm)
@@ -2146,6 +2364,8 @@ func _process(delta: float) -> void:
 	atmo["ambient_color"] = _env.ambient_light_color if _env != null else Color(0.75, 0.78, 0.82)
 	atmo["space"] = _space
 	atmo["scene_light"] = looks.scene_now
+	if not _space and _planet_sky.state.has("table_gain"):
+		atmo["day_left"] = SceneLight.left
 	tm = _main_prof("main_sky", tm)
 	pollution.update(char_focus, _sky_darkness, delta, atmo)
 	tm = _main_prof("main_pollution", tm)
@@ -2174,16 +2394,18 @@ func _process(delta: float) -> void:
 			dh_hide_ok = not world.remote_view and not ModelLods.full_detail \
 				and (world.behind_cull == null or not world.behind_cull.other_view_open()) \
 				and not (dh_vp != null and dh_vp.use_xr)
+		remote_fog.set_horizon(_env.background_color)
+		distant_horizon.exploration_map = remote_fog.exploring()
 		distant_horizon.update(dh_cam, _env.background_color, dh_night, _space,
 			Vector3.INF if cam_lod else Vector3(char_focus.x, 0.0, char_focus.y), dh_hide_ok)
 	tm = _main_prof("main_dh", tm)
-	_status_timer += delta
+	_status_timer += RealTime.delta(delta)  # (goes on under a paused menu)
 	if _status_timer >= 0.5:
 		_update_status(_status_timer)
 		_status_timer = 0.0
 	tm = _main_prof("main_status", tm)
 	# Headless runs have no HUD to look at, so the status goes to stdout instead.
-	_log_timer += delta
+	_log_timer += RealTime.delta(delta)
 	if _headless and _log_timer >= 5.0:
 		_log_timer = 0.0
 		print(hud.status.text.replace("\n", " | "))
@@ -2274,7 +2496,7 @@ func _update_status(elapsed: float) -> void:
 	if Bridge.bind_error != OK:
 		hud.status.text = "Can't open UDP port %d. Is another client already running?" % Bridge.listen_port
 	elif not Bridge.connected and Bridge.via_relay:
-		hud.status.text = "Waiting for Factorio through the relay at %s:%d (%s)\nOn that PC: the server with --enable-lua-udp and the factorio-3d-bridge mod, and python3 server/relay.py (see docs/RUNNING.md, \"Server on another PC\")" % [Bridge.factorio_host, Bridge.factorio_port, Bridge.relay_status()]
+		hud.status.text = "Waiting for Factorio through the relay at %s:%d (%s)\nOn that PC: the server with --enable-lua-udp and the factorio-3d-bridge mod, and python3 server/relay.py --lan (see docs/RUNNING.md, \"Server on another PC\"; its password: --relay-password-file=<file>)" % [Bridge.factorio_host, Bridge.factorio_port, Bridge.relay_status()]
 	elif not Bridge.connected:
 		hud.status.text = "Waiting for Factorio on %s:%d\nStart it with --enable-lua-udp %d and the factorio-3d-bridge mod (see docs/RUNNING.md)" % [Bridge.factorio_host, Bridge.factorio_port, Bridge.factorio_port]
 	elif not Bridge.world_ready:
@@ -2298,6 +2520,7 @@ func _build_environment() -> void:
 	_planet_sky = PlanetSky.new()
 	_planet_sky.name = "Sky"
 	_game.add_child(_planet_sky)
+	StallWatchdog.mark("start_game: sky resource")
 	_planet_sky_res = Sky.new()
 	_planet_sky_res.sky_material = _planet_sky.sky_material
 	# Reflections only need a rough picture of the sky, refreshed a little each frame.
@@ -2310,7 +2533,9 @@ func _build_environment() -> void:
 	env.ambient_light_color = Color(0.75, 0.78, 0.82)
 	env.ambient_light_energy = 0.6
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	StallWatchdog.mark("start_game: SSAO")
 	Settings.apply_ssao(env)
+	StallWatchdog.mark("start_game: environment")
 	_env = env
 	var world_env := WorldEnvironment.new()
 	world_env.environment = env
@@ -2338,6 +2563,7 @@ func _build_environment() -> void:
 	sun_shadows = SunShadows.new()
 	sun_shadows.name = "SunShadows"
 	sun_shadows.sun = sun
+	sun_shadows.start_with(str(Settings.get_value("graphics", "shadows")))
 	_game.add_child(sun_shadows)
 	looks = Looks.new()
 	looks.shadows = sun_shadows
@@ -2349,20 +2575,6 @@ func _build_environment() -> void:
 		looks.look_releasing.connect(ao_zoom.release)
 		looks.look_changed.connect(ao_zoom.reset)
 	looks.attach(env, sun)
-
-
-## The planet straight below a stopped platform (space_sky.gdshader's planet_radius, radians: its
-## edge 38 degrees under the horizon, so it fills the view's lower part), and how much
-## of a route it takes to fall away or come near.
-const PLANET_RADIUS := 0.9
-const PLANET_FADE := 0.12
-## At the far end of that part: how many times further off it is, how far from straight below
-## (radians) its far edge stands ahead of the platform, and it stands behind (platforms fly north).
-const PLANET_FAR := 40.0
-const PLANET_EDGE_AHEAD := 1.17
-const PLANET_TILT_BEHIND := 0.5
-## How fast the planet drawn catches up with where the platform is (per second).
-const PLANET_EASE := 3.0
 
 
 ## The platform whose sky the 3D view draws: the one shown on screen (whether the character is
@@ -2377,208 +2589,16 @@ func _sky_platform() -> Dictionary:
 func _set_space(on: bool) -> void:
 	_space = on
 	if on:
-		if _space_material == null:
-			_space_material = ShaderMaterial.new()
-			_space_material.shader = SPACE_SKY
-			_space_sky = Sky.new()
-			_space_sky.sky_material = _space_material
-			_space_sky.radiance_size = Looks.LIGHT_ENV_RADIANCE
-			# The turning planet changes it every frame: its reflections are made over several.
-			_space_sky.process_mode = Sky.PROCESS_MODE_INCREMENTAL
-		_env.sky = _space_sky
-		_sky_planet = "\n"  # none yet: the first update places it without gliding
-		_show_planet_for(_sky_platform())
+		_env.sky = space_sky.sky
+		space_sky.start(_sky_platform())
 	else:
 		_env.sky = _planet_sky_res
 
 
-## The planet in the platform's sky: the one it is stopped at; while travelling, the one it left
-## falling away over the first part of the route and the next one growing over the last (#15),
-## nothing in between. `plat` comes once a second: the planet drawn glides between them (H9).
-func _show_planet_for(rec: Dictionary) -> void:
-	var shown := planet_offset(rec)
-	var location: String = shown[0]
-	var u: float = shown[1]
-	var now := Time.get_ticks_msec()
-	if location != _sky_planet:
-		_sky_planet = location
-		_sky_u = u
-		_sky_rate = 0.0
-	elif rec.get("to") == null or str(rec.get("to")) == "":
-		_sky_rate = 0.0
-	elif now > _sky_goal_msec + 50:
-		_sky_rate = lerpf(_sky_rate, (u - _sky_goal) * 1000.0 / (now - _sky_goal_msec), 0.5)
-	_sky_goal = u
-	_sky_goal_msec = now
-	_show_planet(location)
-	_pose_planet()
-
-
-## Each frame in space: the planet moves on at the pace it has been going, easing into each update,
-## and turns as its day goes (planet_spin.gd), lit from the deck's sun.
-func _update_planet(delta: float) -> void:
-	planet_spin.advance(delta)
-	if not _space or _space_material == null or _sky_planet == "":
-		return
-	if _planet_tasks.has(_sky_planet) and JobPool.task_done(int(_planet_tasks[_sky_planet]), "world"):
-		_show_planet(_sky_planet)
-	var want := _sky_goal + _sky_rate * minf((Time.get_ticks_msec() - _sky_goal_msec) / 1000.0, 2.0)
-	if _sky_goal <= 0.0:
-		want = minf(want, 0.0)  # it may stop there: only an update takes it past
-	_sky_u = lerpf(_sky_u, want, 1.0 - exp(-delta * PLANET_EASE))
-	_pose_planet()
-	_space_material.set_shader_parameter("planet_spin", planet_spin.turns(_sky_planet))
-	_space_material.set_shader_parameter("planet_cloud_spin", planet_spin.cloud_turns(_sky_planet))
-	_space_material.set_shader_parameter("planet_cloud_flow_t", planet_spin.cloud_flow())
-	if _sun != null:
-		_space_material.set_shader_parameter("planet_sun", _sun.global_transform.basis.z.normalized())
-
-
-func _pose_planet() -> void:
-	if _space_material == null:
-		return
-	var pose := planet_pose(_sky_u)
-	_space_material.set_shader_parameter("planet_radius", pose[0])
-	_space_material.set_shader_parameter("planet_dir", pose[1])
-	_space_material.set_shader_parameter("planet_alpha", pose[2])
-
-
-## [location, offset] of the planet in a platform's sky: the offset is 0 at the planet, towards -1 on
-## the way to it and +1 on the way from it, where it goes out of sight.
-static func planet_offset(rec: Dictionary) -> Array:
-	var shown := planet_in_sky(rec)
-	if rec.get("to") == null or str(rec.get("to")) == "":
-		return [shown[0], 0.0]
-	var leaving := clampf(float(rec.get("d", 0)) / 1000.0, 0.0, 1.0) < 0.5
-	return [shown[0], (1.0 - float(shown[1])) * (1.0 if leaving else -1.0)]
-
-
-## [radius (radians), direction, alpha] of a planet at that offset. It shrinks as a thing does going
-## away, evenly on a log scale. Ahead of the platform its far edge moves steadily, so it comes down
-## the view as it grows instead of leaving at the bottom and coming back; behind, it sinks away.
-static func planet_pose(u: float) -> Array:
-	return _hot_native().planet_pose_calc(u)
-
-
-## [location, size 0-1] of the planet a platform's `plat` record puts in its sky ("" for none).
-## `d` is how far along the route in thousandths (`len` is the route's length in km, F4: reading
-## d / len kept every route in its first 12%, so the planet left never went away).
-static func planet_in_sky(rec: Dictionary) -> Array:
-	if rec.get("to") == null or str(rec.get("to")) == "":
-		return [str(rec.get("loc", "")) if rec.get("loc") != null else "", 1.0]
-	var t := clampf(float(rec.get("d", 0)) / 1000.0, 0.0, 1.0)
-	var near := PlatformPanel.planet_nearness(t, PLANET_FADE)
-	if near <= 0.0:
-		return ["", 0.0]
-	return [str(rec.get("from", "")) if t < 0.5 else str(rec.get("to", "")), near]
-
-
-
-func _show_planet(location: String) -> void:
-	if _space_material == null:
-		return
-	# The real planet: Factorio's star map picture of it, where the install has one (owner's #15).
-	var tex := planet_picture(location)
-	# Another mod's planet has no colour here: it shows as its picture, if it is a planet at all
-	# (platforms also stop at places that aren't, such as the solar system's edge).
-	var shown := PLANET_COLORS.has(location) or (tex != null and _is_planet(location))
-	_space_material.set_shader_parameter("planet_on", 1.0 if shown else 0.0)
-	if PLANET_COLORS.has(location):
-		var c: Color = PLANET_COLORS[location]
-		_space_material.set_shader_parameter("planet_color", Vector3(c.r, c.g, c.b))
-	_space_material.set_shader_parameter("planet_tex_on", 1.0 if tex != null else 0.0)
-	if tex != null:
-		_space_material.set_shader_parameter("planet_tex", tex)
-	# Its whole surface on a sphere once the maps are loaded (on a worker: 2048 x 1024 each).
-	var maps := planet_maps_soon(location)
-	_space_material.set_shader_parameter("planet_map_on", 1.0 if maps.has("map") else 0.0)
-	_space_material.set_shader_parameter("planet_clouds_on", 1.0 if maps.has("clouds") else 0.0)
-	_space_material.set_shader_parameter("planet_emission_on", 1.0 if maps.has("emission") else 0.0)
-	_space_material.set_shader_parameter("planet_cloud_look", 0.0 if planet_clouds_old else 1.0)
-	_space_material.set_shader_parameter("planet_cloud_flow_on", 1.0 if maps.has("cloud_flow") else 0.0)
-	_space_material.set_shader_parameter("planet_cloud_normal_on", 1.0 if maps.has("cloud_normal") else 0.0)
-	var look: Dictionary = PLANET_CLOUDS.get(location, PLANET_CLOUDS_OTHER)
-	for key in ["cover", "tint", "style"]:
-		_space_material.set_shader_parameter("planet_cloud_" + key, look[key])
-	for key in maps:
-		_space_material.set_shader_parameter("planet_" + str(key), maps[key])
-
-
-static var _planet_maps := {}  # location -> {"map", "clouds"?, "emission"?: Texture2D}, {} without
-static var _planet_images := {}  # location -> {key: Image}, from the worker
-static var _planet_tasks := {}  # location -> WorkerThreadPool task id
-static var _planet_lock := Mutex.new()
-
-
-## Factorio's maps of a planet's surface (space-age/graphics/space/<planet>.png, its clouds and
-## emission), as textures, once loaded: {} until then (asked again with the next `plat`) and for
-## places without them. They are read and mipmapped on a worker thread.
-static func planet_maps_soon(location: String) -> Dictionary:
-	if location == "":
-		return {}
-	if _planet_maps.has(location):
-		return _planet_maps[location]
-	if _planet_tasks.has(location):
-		var task: int = _planet_tasks[location]
-		if not JobPool.task_done(task, "world"):
-			return {}
-		JobPool.task_finish(task, "world")
-		_planet_tasks.erase(location)
-		_planet_lock.lock()
-		var images: Dictionary = _planet_images.get(location, {})
-		_planet_images.erase(location)
-		_planet_lock.unlock()
-		var out := {}
-		for key in images:
-			out[key] = ImageTexture.create_from_image(images[key])
-		_planet_maps[location] = out
-		return out
-	var dir := ItemIcons.find_data_dir()
-	var base := dir.path_join("space-age/graphics/space/%s" % location) if dir != "" else ""
-	if base == "" or not FileAccess.file_exists(base + ".png"):
-		_planet_maps[location] = {}
-		return {}
-	_planet_tasks[location] = JobPool.task(_load_planet_maps.bind(location, base), JobPool.FAR, "planet maps", null, "world")
-	return {}
-
-
-static func _load_planet_maps(location: String, base: String) -> void:
-	var images := {}
-	var pairs := [["map", ""], ["clouds", "-cloud"], ["emission", "-emission"]]
-	if not planet_clouds_old:
-		# The layered clouds' flow and relief (Factorio's own, beside the cloud map).
-		pairs.append_array([["cloud_flow", "-cloud-flow"], ["cloud_normal", "-cloud-normal"]])
-	for pair in pairs:
-		var path: String = base + str(pair[1]) + ".png"
-		if not FileAccess.file_exists(path):
-			continue
-		var image := Image.load_from_file(path)
-		if image == null or image.is_empty():
-			continue
-		if not planet_clouds_old:
-			# Some cloud maps are grey and alpha, some colour and alpha: all RGBA, so the shader
-			# reads colour and alpha alike; the flow needs only its two channels.
-			if pair[0] == "clouds" and image.get_format() != Image.FORMAT_RGBA8:
-				image.convert(Image.FORMAT_RGBA8)
-			elif pair[0] == "cloud_flow" and image.get_format() != Image.FORMAT_RG8:
-				image.convert(Image.FORMAT_RG8)
-		image.generate_mipmaps()
-		images[pair[0]] = image
-	_planet_lock.lock()
-	_planet_images[location] = images
-	_planet_lock.unlock()
-
-
-## Factorio's picture of a planet (its star map sprite), else its icon from the bridge's graphics
-## list (another mod's planet), or null.
-static func planet_picture(location: String) -> Texture2D:
-	if location == "":
-		return null
-	for path in ["space-age/graphics/icons/starmap-planet-%s.png", "base/graphics/icons/starmap-planet-%s.png"]:
-		var t := GuiAssets.data_sprite(path % location)
-		if t != null:
-			return t
-	return ItemIcons.texture_for_kind("space-location", location)
+func _new_space_sky() -> SpaceSky:
+	var out := SpaceSky.new()
+	out.is_planet = _is_planet
+	return out
 
 
 ## Whether the solar system (`smap`) lists `location` as a planet. Until it has come it is asked
@@ -2604,7 +2624,7 @@ func _on_world_chunk_drawn(c: Vector2i) -> void:
 		distant_horizon.set_chunk_loaded(c, true, false, DistantHorizon.MASK_GRACE_FRAMES)
 	if distant_horizon.enabled and distant_horizon.radius_chunks > 0 and Bridge.world_ready:
 		if cv.tile_ids.size() == WorldMirror.CHUNK * WorldMirror.CHUNK:
-			distant_horizon.bake_world_chunk(c.x, c.y, world.chunk_rev(c), cv.tile_ids, cv.entities, world.protos)
+			distant_horizon.bake_world_chunk(c.x, c.y, world.chunk_rev(c), cv.tile_ids, cv.entities, world.protos, world.far_around(c))
 
 
 func _on_world_chunk_unloaded(c: Vector2i) -> void:
@@ -2615,7 +2635,7 @@ func _on_world_chunk_unloaded(c: Vector2i) -> void:
 		return
 	var cv = world.chunks.get(c) if world != null else null
 	if cv != null and cv.tile_ids.size() == WorldMirror.CHUNK * WorldMirror.CHUNK and Bridge.world_ready:
-		distant_horizon.prepare_unload_takeover(c, world.chunk_rev(c), cv.tile_ids, cv.entities, world.protos)
+		distant_horizon.prepare_unload_takeover(c, world.chunk_rev(c), cv.tile_ids, cv.entities, world.protos, world.far_around(c))
 	else:
 		distant_horizon.prepare_unload_takeover(c)
 
@@ -2645,6 +2665,10 @@ func _update_sky(delta: float) -> void:
 	_planet_sky.twilight = looks.twilight()
 	_planet_sky.sky_twilight = looks.sky_twilight()
 	_planet_sky.noon_yaw = looks.noon_yaw(PlanetSky.YAW_NOON)
+	# (The planet's own table only with the planet's own sky: --sky= shows another.)
+	LookLuts.set_sent(null if _planet_sky.is_forced() else hud.ui.model.planet.get("lut"))
+	var table_day := PlanetSky.table_daytime(_daytime, _darkness, not has_forced and (_always_day or (_darkness < 0.01 and bool(hud.ui.model.planet.get("always_day", false)))))
+	_planet_sky.table_light = looks.table_light(_planet_sky.planet, table_day, _space)
 	var ts := Time.get_ticks_usec() if Probing.on else 0  # (--stutter-probe: sky_* parts of main_sky)
 	var tq := Time.get_ticks_usec()
 	WeatherState.advance(delta, _space)
@@ -2663,6 +2687,7 @@ func _update_sky(delta: float) -> void:
 	looks.night_vision = _night_vision
 	ts = _main_prof("sky_nv", ts)
 	looks.apply(_daytime, night, _planet_sky.planet, _space, _planet_sky.state)
+	SceneLight.update(_planet_sky._p, _planet_sky.state, night, _space, looks.lamp_day_put)
 	ts = _main_prof("sky_looks", ts)
 	Probing.add("skx_looks", tq)
 	tq = Time.get_ticks_usec()
@@ -2672,7 +2697,9 @@ func _update_sky(delta: float) -> void:
 	movers.set_night(VehicleLights.screen_night(night, wx_now))
 	ts = _main_prof("sky_night", ts)
 	lamps.darkness = _darkness
+	working_glow.darkness = _darkness
 	lamps.focus = rig.focus_point()
+	lamps.day_source = looks
 	signal_lights.darkness = _darkness
 	signal_lights.focus = lamps.focus
 	Probing.add("skx_rest", tq)
@@ -2710,12 +2737,6 @@ func _sync_sky_view() -> void:
 		size = shot_size
 	if cam == null:
 		return
-	var ortho := cam.projection == Camera3D.PROJECTION_ORTHOGONAL
-	var view_tan: Vector2 = _hot_native().compute_ortho_view_tan(cam.fov, size, cam.keep_aspect == Camera3D.KEEP_WIDTH)
 	for m: ShaderMaterial in [_planet_sky.sky_material, _space_material]:
-		if m == null:
-			continue
-		m.set_shader_parameter("view_ortho", 1.0 if ortho else 0.0)
-		if ortho:
-			m.set_shader_parameter("view_basis", cam.global_transform.basis.orthonormalized())
-			m.set_shader_parameter("view_tan", view_tan)
+		if m != null:
+			SpaceSky.see_through(m, cam, size)

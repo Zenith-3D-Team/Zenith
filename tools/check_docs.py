@@ -7,6 +7,9 @@ Checks:
   3. Bundled add-on consistency in README.md vs tools/release/package.py BUNDLED.
   4. Obsolete github.com/unjustodin/Zenith URLs in active docs (historical archives/release-notes exempt).
   5. Documented CLI flags in AGENTS.md / README.md vs actual script parsers.
+  6. Every row of a Markdown table has as many cells as the table's head: GitHub drops the cells past them, and a bare
+     `|` starts a cell inside a code span too (write `\\|`).
+  7. Every field the client's hello sends and the bridge's hello handler reads has its row in PROTOCOL.md's one table.
 """
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ CORE_DOC_GLOBS = (
 )
 
 OLD_REPO_URL_RE = re.compile(r"https?://github\.com/unjustodin/Zenith(?:/|\b)", re.IGNORECASE)
+TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 CUSTOM_ID_RE = re.compile(r"\s*\{#([A-Za-z0-9_.-]+)\}\s*$")
@@ -79,6 +83,54 @@ def _collect_anchors(path: pathlib.Path) -> set[str]:
                 seen_counts[slug] = cnt + 1
                 anchors.add(slug if cnt == 0 else f"{slug}-{cnt}")
     return anchors
+
+
+def table_cells(row: str) -> int:
+    """How many cells GitHub makes of a table's row: it cuts at every bar not written `\\|`, in code spans too."""
+    row = row.strip()
+    bars = len(re.findall(r"(?<!\\)\|", row))
+    return bars + 1 - row.startswith("|") - (len(row) > 1 and row.endswith("|") and not row.endswith("\\|"))
+
+
+def table_faults(lines: list[tuple[int, str]]) -> list[tuple[int, int, int]]:
+    """(line number, its cells, the head's cells) of each table row that hasn't as many as its table's head."""
+    out: list[tuple[int, int, int]] = []
+    i = 0
+    while i + 1 < len(lines):
+        head, rule = lines[i][1], lines[i + 1][1]
+        if "|" not in head or "|" not in rule or not TABLE_RULE_RE.match(rule):
+            i += 1
+            continue
+        width = table_cells(head)
+        if table_cells(rule) != width:
+            out.append((lines[i + 1][0], table_cells(rule), width))
+        i += 2
+        while i < len(lines) and "|" in lines[i][1] and lines[i][1].strip():
+            if table_cells(lines[i][1]) != width:
+                out.append((lines[i][0], table_cells(lines[i][1]), width))
+            i += 1
+    return out
+
+
+def hello_fields(repo: pathlib.Path) -> tuple[set[str], set[str], set[str]]:
+    """The fields of `hello` the client sends (bridge.gd), those the bridge's handler reads (session.lua), and those with
+    a row in PROTOCOL.md's table under "The fields of `hello`"."""
+    def text(rel: str) -> str:
+        p = repo / rel
+        return p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
+
+    client = re.search(r"^func _send_hello\(.*?(?=^func )", text("client/scripts/net/bridge.gd"), re.S | re.M)
+    says = set()
+    if client:
+        says = set(re.findall(r'hello\["(\w+)"\]\s*=', client.group(0)))
+        for literal in re.findall(r"var hello := \{(.*?)\}", client.group(0), re.S):
+            says |= set(re.findall(r'"(\w+)":', literal))
+    bridge = re.search(r"^(?:function handlers\.hello|handlers\.hello\s*=).*?(?=^end\b)",
+                       text("mod/factorio-3d-bridge/scripts/session.lua"), re.S | re.M)
+    reads = set(re.findall(r"\bmsg\.(\w+)", bridge.group(0))) if bridge else set()
+    table = re.search(r"^### The fields of `hello`$(.*?)(?=^##)", text("docs/PROTOCOL.md").replace("\r", ""), re.S | re.M)
+    rows = set(re.findall(r"^\| `(\w+)` \|", table.group(1), re.M)) if table else set()
+    return says - {"t"}, reads - {"t"}, rows
 
 
 def _iter_active_docs(repo: pathlib.Path) -> list[pathlib.Path]:
@@ -129,6 +181,10 @@ def _read_bundled_addons(repo: pathlib.Path) -> list[str]:
     return []
 
 
+# Add-ons whose name isn't their repository's.
+SHOWN_AS = {"cozy-shaders": "cozy look"}
+
+
 def check_docs(repo: pathlib.Path | None = None) -> dict[str, Any]:
     root = pathlib.Path(repo).resolve() if repo is not None else REPO
     issues: list[dict[str, Any]] = []
@@ -174,6 +230,21 @@ def check_docs(repo: pathlib.Path | None = None) -> dict[str, Any]:
                     if frag not in anchor_cache[resolved]:
                         add_issue("broken_anchor", doc, ln, f"Missing anchor '#{frag}' in '{file_part}'")
 
+        for ln, cells, width in table_faults(_strip_fences_lines(text)):
+            add_issue("table_cells", doc, ln, f"The row has {cells} cells, its table {width}: write a bar inside a cell as \\|")
+
+    # One table of all hello fields
+    if (root / "docs" / "PROTOCOL.md").is_file():
+        says, reads, rows = hello_fields(root)
+        for field in sorted((says | reads) - rows):
+            add_issue("hello_field", root / "docs" / "PROTOCOL.md", 0,
+                      f"hello's `{field}` ({'the client sends it' if field in says else 'the bridge reads it'}) has no row under 'The fields of `hello`'")
+        if (root / "client/scripts/net/bridge.gd").is_file() and not says:
+            add_issue("hello_field", root / "client/scripts/net/bridge.gd", 0, "hello's fields can't be read here (check_docs.py hello_fields)")
+        if (root / "mod/factorio-3d-bridge/scripts/session.lua").is_file() and not reads:
+            add_issue("hello_field", root / "mod/factorio-3d-bridge/scripts/session.lua", 0,
+                      "the hello handler's fields can't be read here (check_docs.py hello_fields)")
+
     # 2. Wire version consistency
     wire_ver = _read_wire_version(root)
     if wire_ver is not None:
@@ -200,13 +271,13 @@ def check_docs(repo: pathlib.Path | None = None) -> dict[str, Any]:
         for idx, line in enumerate(rtext.splitlines(), 1):
             if re.search(r"\bfive\s+(?:bundled\s+)?add-?ons\b", line, re.IGNORECASE):
                 add_issue("bundled_addons_drift", readme, idx, f"README claims five add-ons while BUNDLED has {len(bundled)}")
-        # Check every bundled display name (e.g. Zenith-Cozy-Shaders -> cozy shaders) appears in README.
+        # Check every bundled display name (e.g. Zenith-Immersive-Weather -> immersive weather) appears in README.
         rlower = rtext.lower().replace("-", " ")
         for repo_name in bundled:
             display = repo_name.lower()
             if display.startswith("zenith-"):
                 display = display[len("zenith-"):]
-            display_sp = display.replace("-", " ")
+            display_sp = SHOWN_AS.get(display, display.replace("-", " "))
             if display_sp not in rlower:
                 add_issue("bundled_addons_drift", readme, 1, f"Bundled add-on '{repo_name}' not mentioned in README.md")
 

@@ -1,0 +1,381 @@
+{
+ "of": "e6e91088c",
+ "cases": {
+  "steel at rate level 3": {
+   "cost": {
+    "mean": 119.1,
+    "p99": 223.6,
+    "worst": 294.7,
+    "slow": 0,
+    "median": 123.8
+   },
+   "bytes": 715824,
+   "belts": {
+    "breaks": 0,
+    "extra": 32,
+    "holes": 340,
+    "items": 644511,
+    "kinds": 90869,
+    "lanes": 220584,
+    "lanes_v2": 220584,
+    "longest": 292,
+    "longest_at": "save lane 11699689 from tick 23037172",
+    "missing": 3322,
+    "ms": 6368,
+    "off": 1033084,
+    "sliced": 0,
+    "ticks": 202,
+    "updates": 70,
+    "widest": 3,
+    "widest_at": "save lane 7135489 tick 23037180",
+    "wrong_kind": 0
+   }
+  },
+  "steel, bus": {
+   "why": "extra 21 -> 32: what main itself measures since e8a1ade2f; the other numbers are still those of e6e91088c",
+   "cost": {
+    "mean": 141.44,
+    "p99": 278.5,
+    "worst": 463.9,
+    "slow": 1,
+    "median": 143.6
+   },
+   "bytes": 838322,
+   "belts": {
+    "breaks": 0,
+    "ef": 38,
+    "extra": 32,
+    "holes": 291,
+    "items": 644511,
+    "kinds": 90936,
+    "lanes": 220584,
+    "lanes_v2": 220584,
+    "longest": 292,
+    "longest_at": "save lane 11699689 from tick 23037172",
+    "missing": 3988,
+    "ms": 5477,
+    "off": 1013329,
+    "sliced": 0,
+    "ticks": 202,
+    "updates": 70,
+    "widest": 3,
+    "widest_at": "save lane 11699617 tick 23037122",
+    "wrong_kind": 0
+   }
+  },
+  "steel, bus, recorded": {
+   "belts": {
+    "breaks": 0,
+    "ef": 1087,
+    "extra": 35,
+    "holes": 233,
+    "items": 574680,
+    "kinds": 0,
+    "lanes": 196552,
+    "lanes_v2": 196552,
+    "longest": 152,
+    "longest_at": "save lane 67769 from tick 23036834",
+    "missing": 3091,
+    "ms": 11090,
+    "off": 632040,
+    "sliced": 2,
+    "ticks": 180,
+    "updates": 372,
+    "widest": 3,
+    "widest_at": "save lane 7131410 tick 23036746",
+    "wrong_kind": 0
+   }
+  },
+  "walking, recorded": {
+   "belts": {
+    "breaks": 0,
+    "extra": 4,
+    "holes": 2022,
+    "items": 401171,
+    "kinds": 0,
+    "lanes": 133864,
+    "lanes_v2": 133864,
+    "longest": 200,
+    "longest_at": "save lane 7134447 from tick 23036502",
+    "missing": 10486,
+    "ms": 20389,
+    "off": 736661,
+    "sliced": 2,
+    "ticks": 100,
+    "updates": 340,
+    "widest": 4,
+    "widest_at": "save lane 1086172 tick 23036640",
+    "wrong_kind": 0
+   }
+  },
+  "backed-up splitters": {
+   "cost": {
+    "mean": 115.97,
+    "p99": 330,
+    "worst": 350.6,
+    "slow": 2,
+    "median": 114.9
+   },
+   "bytes": 462679,
+   "belts": {
+    "breaks": 0,
+    "ef": 123,
+    "extra": 16,
+    "holes": 900,
+    "items": 390166,
+    "kinds": 50942,
+    "lanes": 124644,
+    "lanes_v2": 124644,
+    "longest": 262,
+    "longest_at": "save lane 11698778 from tick 23036734",
+    "missing": 4268,
+    "ms": 3283,
+    "off": 382926,
+    "sliced": 0,
+    "ticks": 141,
+    "updates": 50,
+    "widest": 3,
+    "widest_at": "save lane 11661505 tick 23036742",
+    "wrong_kind": 0
+   }
+  },
+  "side-loads": {
+   "cost": {
+    "mean": 33.09,
+    "p99": 90,
+    "worst": 98.6,
+    "slow": 24,
+    "median": 24.1
+   },
+   "bytes": 107510,
+   "belts": {
+    "breaks": 0,
+    "ef": 10,
+    "extra": 2,
+    "holes": 1166,
+    "items": 78892,
+    "kinds": 9843,
+    "lanes": 30316,
+    "lanes_v2": 30316,
+    "longest": 272,
+    "longest_at": "S lane 9258 from tick 4818",
+    "missing": 4062,
+    "ms": 1015,
+    "off": 73014,
+    "sliced": 0,
+    "ticks": 143,
+    "updates": 50,
+    "widest": 3,
+    "widest_at": "S lane 9258 tick 4826",
+    "wrong_kind": 0
+   }
+  },
+  "undergrounds": {
+   "cost": {
+    "mean": 29.77,
+    "p99": 95.5,
+    "worst": 100.7,
+    "slow": 34,
+    "median": 21.2
+   },
+   "bytes": 89027,
+   "belts": {
+    "breaks": 0,
+    "ef": 20,
+    "extra": 8,
+    "holes": 288,
+    "items": 86606,
+    "kinds": 12326,
+    "lanes": 35250,
+    "lanes_v2": 35250,
+    "longest": 52,
+    "longest_at": "U lane 9787 from tick 6588",
+    "missing": 1028,
+    "ms": 955,
+    "off": 39694,
+    "sliced": 0,
+    "ticks": 141,
+    "updates": 50,
+    "widest": 2,
+    "widest_at": "U lane 9473 tick 6408",
+    "wrong_kind": 0
+   }
+  },
+  "lines": {
+   "cost": {
+    "mean": 21.78,
+    "p99": 54.5,
+    "worst": 90.2,
+    "slow": 3,
+    "median": 17.6
+   },
+   "bytes": 47321,
+   "belts": {
+    "breaks": 0,
+    "extra": 0,
+    "holes": 0,
+    "items": 40623,
+    "kinds": 5698,
+    "lanes": 15904,
+    "lanes_v2": 15904,
+    "longest": 0,
+    "longest_at": "",
+    "missing": 0,
+    "ms": 511,
+    "off": 0,
+    "sliced": 0,
+    "ticks": 142,
+    "updates": 50,
+    "widest": 0,
+    "widest_at": "",
+    "wrong_kind": 0
+   }
+  },
+  "mixed": {
+   "cost": {
+    "mean": 29.84,
+    "p99": 94.7,
+    "worst": 101.5,
+    "slow": 37,
+    "median": 21.7
+   },
+   "bytes": 98219,
+   "belts": {
+    "breaks": 0,
+    "ef": 71,
+    "extra": 1081,
+    "holes": 162,
+    "items": 53656,
+    "kinds": 7979,
+    "lanes": 27456,
+    "lanes_v2": 27456,
+    "longest": 22,
+    "longest_at": "M lane 14674 from tick 9730",
+    "missing": 1697,
+    "ms": 662,
+    "off": 20098,
+    "sliced": 0,
+    "ticks": 143,
+    "updates": 50,
+    "widest": 3,
+    "widest_at": "M lane 14682 tick 9662",
+    "wrong_kind": 0
+   }
+  },
+  "drills": {
+   "cost": {
+    "mean": 26.25,
+    "p99": 83,
+    "worst": 94.1,
+    "slow": 38,
+    "median": 18.2
+   },
+   "bytes": 73227,
+   "belts": {
+    "breaks": 0,
+    "ef": 60,
+    "extra": 91,
+    "holes": 269,
+    "items": 23942,
+    "kinds": 3242,
+    "lanes": 18048,
+    "lanes_v2": 18048,
+    "longest": 28,
+    "longest_at": "D lane 12273 from tick 8140",
+    "missing": 2849,
+    "ms": 467,
+    "off": 16105,
+    "sliced": 0,
+    "ticks": 141,
+    "updates": 50,
+    "widest": 3,
+    "widest_at": "D lane 12201 tick 8142",
+    "wrong_kind": 0
+   }
+  },
+  "hands and priorities": {
+   "cost": {
+    "mean": 53.08,
+    "p99": 130.8,
+    "worst": 144.6,
+    "slow": 0,
+    "median": 50
+   },
+   "bytes": 441275,
+   "belts": {
+    "breaks": 0,
+    "ef": 76,
+    "extra": 6343,
+    "holes": 100,
+    "items": 194027,
+    "kinds": 26319,
+    "lanes": 105704,
+    "lanes_v2": 105704,
+    "longest": 216,
+    "longest_at": "K lane 577 from tick 5226",
+    "missing": 3466,
+    "ms": 1888,
+    "off": 59603,
+    "sliced": 0,
+    "ticks": 292,
+    "updates": 100,
+    "widest": 3,
+    "widest_at": "K lane 386 tick 5050",
+    "wrong_kind": 0
+   }
+  },
+  "hands and priorities at rate level 3": {
+   "cost": {
+    "mean": 46.36,
+    "p99": 112.1,
+    "worst": 171.7,
+    "slow": 9,
+    "median": 45.8
+   },
+   "bytes": 7040476,
+   "belts": {
+    "breaks": 0,
+    "extra": 125811,
+    "holes": 3301,
+    "items": 3650031,
+    "kinds": 498946,
+    "lanes": 2001860,
+    "lanes_v2": 2001860,
+    "longest": 360,
+    "longest_at": "K lane 577 from tick 5034",
+    "missing": 66725,
+    "ms": 42361,
+    "off": 937905,
+    "sliced": 0,
+    "ticks": 5530,
+    "updates": 1900,
+    "widest": 5,
+    "widest_at": "K lane 161 tick 4934",
+    "wrong_kind": 0
+   }
+  },
+  "hands and priorities, recorded": {
+   "belts": {
+    "breaks": 0,
+    "ef": 1527,
+    "extra": 890,
+    "holes": 67,
+    "items": 200605,
+    "kinds": 0,
+    "lanes": 109323,
+    "lanes_v2": 109323,
+    "longest": 76,
+    "longest_at": "K lane 1740 from tick 4926",
+    "missing": 1438,
+    "ms": 2510,
+    "off": 13592,
+    "sliced": 0,
+    "ticks": 302,
+    "updates": 582,
+    "widest": 3,
+    "widest_at": "K lane 153 tick 5002",
+    "wrong_kind": 0
+   }
+  }
+ }
+}

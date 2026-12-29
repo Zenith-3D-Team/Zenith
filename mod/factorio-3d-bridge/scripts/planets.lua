@@ -5,9 +5,9 @@
 --   seg      Vulcanus' demolishers: each segmented unit's segments in order (2.x keeps them out of
 --            the entity list as one LuaSegmentedUnit)
 --   lt       Fulgora's lightning strikes near the focus, and whether a lightning rod caught them
---   pg, sp   Gleba: plants' growth, spawners (egg rafts) and how many units they have out
+--   pg, sp   Gleba: plants' growth; spawners (egg rafts) and how many units they have out (/f3d-perf life_sp)
 --   legs     the feet of spider units (pentapods) and spidertrons
---   fz       Aquilo: which machines near the focus are frozen
+--   fz       Aquilo: which machines near the focus are frozen (frozen_cells.lua)
 --   rk, cp   rocket launches and cargo pods in flight; pst a platform arriving or leaving
 --   terr     Vulcanus' demolisher territories, each as its chunks, so the client draws their red
 --            borders; on arrival, once a minute (territories grow as the planet is explored) and
@@ -29,6 +29,10 @@ local rate = require("scripts.rate")
 local perf = require("scripts.perf")
 local movers = require("scripts.movers")
 local budget = require("scripts.budget")
+local event_sounds = require("scripts.event_sounds")
+local teams = require("scripts.map_teams")
+local conditions = require("scripts.surface_conditions")
+local frozen_cells = require("scripts.frozen_cells")
 
 local M = {}
 
@@ -59,6 +63,10 @@ local terr_jobs = setmetatable({}, { __mode = "k" })
 -- sends the territories again at once, so its cleared territory's border goes (I16). Only decides
 -- when they are sent.
 local seg_count = nil
+-- Whether the surface each client is shown has territories, and how long after new ground was explored (s.ground_new, world.lua) they
+-- are sent again.
+local has_territories = setmetatable({}, { __mode = "k" }) -- client's state -> true
+local GROUND_WAIT = 120
 
 local function near(p, f, r)
   return math.abs(p.x - f.x) <= r and math.abs(p.y - f.y) <= r
@@ -91,26 +99,29 @@ local function heating_radii()
   return heaters
 end
 
--- Names of entities that freeze without heat (prototype heating_energy > 0).
-local freezers
-local function freezing_names()
-  if not freezers then
-    freezers = {}
-    for name, proto in pairs(prototypes.entity) do
-      local ok, e = pcall(function() return proto.heating_energy end)
-      if ok and type(e) == "number" and e > 0 then
-        freezers[#freezers + 1] = name
-      end
-    end
-  end
-  return freezers
-end
-
 local function thousandths(v)
   return math.floor((tonumber(v) or 0) * 1000 + 0.5)
 end
 
--- {name, props, day, always, mb, sol, dusk, evening, morning, dawn, heat, nb}; see PROTOCOL.md.
+-- The colour table of a surface's day and night (the data stage's list in zenith-planets): its planet's, or the
+-- game's own where the planet has none or there is no planet. nil on a platform and without the list.
+-- From prototypes alone, so the same on every peer.
+local function color_table(surface)
+  if platforms.of_surface(surface) then
+    return nil
+  end
+  local ok, luts, own = pcall(function()
+    local list = prototypes.mod_data["zenith-planets"]
+    return list.get("luts"), list.get("lut")
+  end)
+  if not ok then
+    return nil
+  end
+  local name = platforms.planet_of(surface)
+  return name and type(luts) == "table" and luts[name] or own
+end
+
+-- {name, props, day, always, mb, sol, dusk, evening, morning, dawn, heat, nb, lut, ic}; see PROTOCOL.md.
 function M.planet_message(surface)
   local name = platforms.planet_of(surface) or (platforms.of_surface(surface) and "space") or surface.name
   local props = {}
@@ -120,7 +131,8 @@ function M.planet_message(surface)
       props[prop] = v
     end
   end
-  local msg = { t = "planet", name = name, props = props, heat = heating_radii(), nb = space.blocked(surface) }
+  local msg = { t = "planet", name = name, props = props, heat = heating_radii(), nb = space.blocked(surface),
+    lut = color_table(surface), ic = conditions.ignored(surface) and 1 or nil }
   pcall(function()
     msg.day = surface.ticks_per_day
     msg.always = surface.always_day and 1 or 0
@@ -140,7 +152,9 @@ end
 -- Streams near the focus
 
 -- storage.f3d.planets_sent: message type -> true when the last one listed something (so an empty
--- one clears it); per client, like everything in storage.f3d.
+-- one clears it), or how many more empty ones to send; per client, like everything in storage.f3d.
+-- An `fz` lost with the last thaw would leave machines frozen in the client for good: its empty one goes thrice.
+local EMPTY_SENDS = { fz = 3 }
 
 local function send_list(t, list)
   local sent_last = storage.f3d.planets_sent or {}
@@ -148,7 +162,12 @@ local function send_list(t, list)
   if #list > 0 or sent_last[t] then
     transport.send_now({ t = t, l = list })
   end
-  sent_last[t] = #list > 0
+  if #list > 0 then
+    sent_last[t] = true
+  elseif sent_last[t] then
+    local left = (sent_last[t] == true and (EMPTY_SENDS[t] or 1) or sent_last[t]) - 1
+    sent_last[t] = left > 0 and left or false
+  end
 end
 
 -- Whether stream `t` (running every `interval` ticks while busy) looks this tick. Kept in
@@ -170,34 +189,35 @@ end
 -- prototype has it (the data stage's zenith-planets list: Fulgora), elsewhere (another planet, a space
 -- platform) only every LIGHTNING_QUIET ticks, for a script's execute_lightning; one found makes it busy
 -- as anywhere. On Nauvis the look was a 3.4 ms search of the focus square every 12 ticks for nothing.
--- Without the list (a data stage that failed) every surface is looked at as before. The set comes from
--- prototypes alone (module-local is fine); `cache.set` false: no list.
+-- Without the list (a data stage that failed) every surface is looked at as before.
 local LIGHTNING_QUIET = 300
-local lightning_cache = {}
-local function lightning_on(surface)
-  local set = lightning_cache.set
-  if set == nil then
-    set = false
-    local ok, list = pcall(function() return prototypes.mod_data["zenith-planets"].get("lightning") end)
-    if ok and type(list) == "table" then
-      set = {}
-      for _, name in pairs(list) do
-        set[name] = true
-      end
-    end
-    lightning_cache.set = set
-  end
-  if not set then
-    return true
-  end
-  local name = platforms.planet_of(surface)
-  return name ~= nil and set[name] == true
-end
+local lightning_on = conditions.lightning_on
 
 local function found(t, n)
   if n > 0 then
     storage.f3d.planets_busy[t] = game.tick + BUSY_FOR
   end
+end
+
+-- A demolisher's parts beyond explored ground are drawn where the last one on it is (`flat`: four values a part, `at`:
+-- their places). False with none on it.
+local function on_explored(surface, flat, at)
+  local first, last
+  for i = 1, #at do
+    if not teams.unknown_at(surface, at[i], true) then
+      first, last = first or i, i
+    elseif last then
+      for j = 2, 4 do
+        flat[(i - 1) * 4 + j] = flat[(last - 1) * 4 + j]
+      end
+    end
+  end
+  for i = 1, (first or 1) - 1 do
+    for j = 2, 4 do
+      flat[(i - 1) * 4 + j] = flat[(first - 1) * 4 + j]
+    end
+  end
+  return first ~= nil
 end
 
 -- [[unit, prototype id, [segment prototype id, x, y, orientation, ...]], ...] for segmented units
@@ -211,18 +231,19 @@ local function segments(surface, f)
   end
   seg_count = n
   for _, u in pairs(ok and units or {}) do
-    local flat, close = {}, false
+    local flat, close, at = {}, false, {}
     for _, seg in ipairs(u.segments) do
       local p = seg.position
       if p then
         close = close or near(p, f, f.r)
+        at[#at + 1] = p
         flat[#flat + 1] = registry.entity_id(seg.prototype.name)
         flat[#flat + 1] = world.fixed(p.x)
         flat[#flat + 1] = world.fixed(p.y)
         flat[#flat + 1] = thousandths(seg.orientation or 0) % 1000
       end
     end
-    if close then
+    if close and on_explored(surface, flat, at) then
       out[#out + 1] = { u.unit_number, registry.entity_id(u.prototype.name), flat }
     end
   end
@@ -283,9 +304,10 @@ local function lightning(surface, f)
       local caught
       if attractors then
         local best = math.huge
-        for _, a in pairs(surface.find_entities_filtered({
+        -- (Another team's rod out of sight is not given away: the bolt goes where it was heading.)
+        for _, a in pairs(teams.only(surface.find_entities_filtered({
           area = { { x - shape[3], y - shape[4] }, { x + shape[3], y + shape[4] } }, type = "lightning-attractor",
-        })) do
+        }))) do
           local ap = a.position
           local d = (ap.x - x) ^ 2 + (ap.y - y) ^ 2
           if d < best then
@@ -296,7 +318,9 @@ local function lightning(surface, f)
       if caught then
         x, y = caught.x, caught.y
       end
-      out[#out + 1] = { world.fixed(x), world.fixed(y), caught and 1 or 0 }
+      if not teams.unknown_at(surface, { x = x, y = y }) then
+        out[#out + 1] = { world.fixed(x), world.fixed(y), caught and 1 or 0 }
+      end
     end
   end
   return out, #bolts
@@ -306,7 +330,7 @@ local EMPTY_TTL = 300
 local EMPTY_MOVE = 16
 
 local function empty_cached(key, f, radius)
-  if not perf.on("event_gate") then
+  if not perf.gate_waits() then
     return false
   end
   local empty = storage.f3d.planets_empty
@@ -321,7 +345,7 @@ local function empty_cached(key, f, radius)
 end
 
 local function set_empty(key, f, radius, count)
-  if not perf.on("event_gate") then
+  if not perf.gate_waits() then
     return
   end
   local empty = storage.f3d.planets_empty
@@ -346,7 +370,8 @@ local function plants(surface, f, r)
     return flat
   end
   local now = game.tick
-  for _, e in pairs(surface.find_entities_filtered({ area = area(f, r), type = "plant", limit = MAX_LIST })) do
+  local found = surface.find_entities_filtered({ area = area(f, r), type = "plant", limit = MAX_LIST })
+  for _, e in pairs(teams.only(found)) do -- (the exact view: whether there are any goes into storage)
     local ok, grown, ticks = pcall(function() return e.tick_grown, e.prototype.growth_ticks end)
     if ok and grown and ticks and ticks > 0 then
       local p = e.position
@@ -360,10 +385,10 @@ local function plants(surface, f, r)
   return flat
 end
 
--- [unit, units out, ...] for spawners (biter nests, Gleba's egg rafts) near the focus.
+-- [unit, units out, ...] for spawners (biter nests, Gleba's egg rafts) near the focus; none without life_sp.
 local function spawners(surface, f)
   local flat = {}
-  if not registry.has_type("unit-spawner") then
+  if not perf.on("life_sp") or not registry.has_type("unit-spawner") then
     return flat
   end
   if empty_cached("sp", f, f.r) then
@@ -371,7 +396,7 @@ local function spawners(surface, f)
   end
   for _, e in pairs(surface.find_entities_filtered({ area = area(f, f.r), type = "unit-spawner", limit = MAX_LIST })) do
     local ok, units = pcall(function() return e.units end)
-    if e.unit_number then
+    if e.unit_number and not teams.hides(e) then
       flat[#flat + 1] = e.unit_number
       flat[#flat + 1] = ok and #units or 0
     end
@@ -428,7 +453,7 @@ local function legs(surface, f)
     spiders = surface.find_entities_filtered({ area = area(f, f.r), type = types, limit = MAX_LIST })
   end
   n = n or #spiders
-  for _, e in pairs(spiders) do
+  for _, e in pairs(teams.only(spiders, true)) do
     local n = e.unit_number
     if n and e.type == "spider-vehicle" then
       local ok, list = pcall(function() return e.get_spider_legs() end)
@@ -461,28 +486,6 @@ local function legs(surface, f)
   return out, n
 end
 
--- Units of machines near the focus that are frozen (Aquilo).
-local function frozen(surface, f)
-  local out = {}
-  if perf.on("event_gate") then
-    local ok, req = pcall(function() return surface.planet and surface.planet.prototype.entities_require_heating end)
-    if ok and req == false then
-      return out
-    end
-  end
-  local names = freezing_names()
-  if #names == 0 then
-    return out
-  end
-  for _, e in pairs(surface.find_entities_filtered({ area = area(f, f.r), name = names, limit = MAX_LIST })) do
-    local ok, cold = pcall(function() return e.frozen end)
-    if ok and cold and e.unit_number then
-      out[#out + 1] = e.unit_number
-    end
-  end
-  return out
-end
-
 local destination_names
 local function destination_name(t)
   if not destination_names then
@@ -506,7 +509,7 @@ local function cargo_pods(surface, f)
     pods = surface.find_entities_filtered({ area = area(f, f.r), type = "cargo-pod", limit = MAX_LIST })
   end
   n = n or #pods
-  for _, e in pairs(pods) do
+  for _, e in pairs(teams.only(pods, true)) do
     local ok, state, dest = pcall(function() return e.cargo_pod_state, e.cargo_pod_destination end)
     if ok and e.unit_number then
       local to = dest and dest.surface
@@ -552,7 +555,7 @@ end
 function M.on_rocket_launch_ordered(event)
   movers.wake()
   local silo = event.rocket_silo
-  if client() and silo and silo.valid then
+  if client() and silo and silo.valid and not teams.hides(silo, true) then
     local p = silo.position
     transport.send_now({ t = "rk", u = silo.unit_number or 0, x = world.fixed(p.x), y = world.fixed(p.y), s = silo.surface.name })
   end
@@ -560,7 +563,7 @@ end
 
 function M.on_platform_state(event)
   local p = event.platform
-  if client() and p and p.valid then
+  if client() and p and p.valid and not (p.force and teams.foreign(p.force)) then
     local loc = p.space_location
     transport.send_now({ t = "pst", i = p.index, st = platforms.state_name(p.state), old = platforms.state_name(event.old_state), loc = loc and loc.name or "" })
   end
@@ -580,11 +583,16 @@ function M.register()
   -- An agricultural tower's plants appear and go without the usual build and mine events.
   script.on_event(defines.events.on_tower_planted_seed, function(event)
     tracker.added(event.plant)
+    event_sounds.tower(event, "pl")
     if storage.f3d and storage.f3d.planets_empty then
       storage.f3d.planets_empty.pg = nil
     end
   end)
-  script.on_event(defines.events.on_tower_pre_mined_plant, function(event) tracker.removed(event.plant) end)
+  script.on_event(defines.events.on_tower_pre_mined_plant, function(event)
+    event_sounds.tower(event, "hv")
+    tracker.removed(event.plant)
+  end)
+  event_sounds.register()
 end
 
 ---------------------------------------------------------------------------------------------
@@ -659,11 +667,12 @@ end
 local step_territories
 
 function M.tick()
+  event_sounds.tick()
   local s = storage.f3d
   local f = s.focus
   local t = game.tick
   local surface = world.surface()
-  local gate = perf.on("event_gate")
+  local gate = perf.gate_waits()
   local seg_due
   if gate then
     seg_due = due("seg", SEG_INTERVAL)
@@ -699,11 +708,19 @@ function M.tick()
     terr_jobs[s] = nil
     territories_due = true
   end
+  if s.ground_new and t - s.ground_new >= GROUND_WAIT then
+    s.ground_new = nil
+    territories_due = territories_due or has_territories[s] == true
+  end
   if territories_due or (t % TERRITORY_INTERVAL == 0 and not terr_jobs[s]) then
     territories_due = false
     M.send_territories()
   elseif spread and terr_jobs[s] then
     step_territories(s, surface)
+  end
+  local cells = s.client and s.client.fzc -- (told of what is frozen cell by cell, on ticks of its own)
+  if cells then
+    frozen_cells.tick(surface, f)
   end
   if not spread then
     s.planets_life = nil
@@ -715,9 +732,11 @@ function M.tick()
         n = n + #pg
         send_list("pg", pg)
       end
-      local sp, fz = spawners(surface, f), frozen(surface, f)
+      local sp, fz = spawners(surface, f), cells and {} or frozen_cells.all(surface, f)
       send_list("sp", sp)
-      send_list("fz", fz)
+      if not cells then
+        send_list("fz", fz)
+      end
       rate.read("life", n + #sp + #fz)
     end
   else
@@ -741,9 +760,11 @@ function M.tick()
         send_list("sp", sp)
         job.step = 3
       else
-        local fz = frozen(surface, f)
+        local fz = cells and {} or frozen_cells.all(surface, f)
         local total = job.n + #fz
-        send_list("fz", fz)
+        if not cells then
+          send_list("fz", fz)
+        end
         rate.read("life", total)
         s.planets_life = nil
       end
@@ -756,6 +777,15 @@ end
 local function held(territory)
   local ok, units = pcall(function() return territory.get_segmented_units() end)
   return not ok or units == nil or #units > 0
+end
+
+local function any_explored(surface, chunks)
+  for _, c in pairs(chunks) do
+    if not teams.unexplored(surface, c.x, c.y) then
+      return true
+    end
+  end
+  return false
 end
 
 local function finish_territories(job)
@@ -791,7 +821,7 @@ step_territories = function(s, surface)
       local territory = job.list[job.ti]
       local okc, chunks = pcall(function() return territory.get_chunks() end)
       if okc and chunks and #chunks > 0 and not held(territory) then
-        job.cleared = job.cleared + 1
+        job.cleared = job.cleared + (any_explored(surface, chunks) and 1 or 0)
         job.ti = job.ti + 1
       elseif okc and chunks and #chunks > 0 then
         job.chunks = chunks
@@ -806,17 +836,22 @@ step_territories = function(s, surface)
       local flat = job.flat
       for ci = job.ci, last do
         local c = chunks[ci]
-        flat[#flat + 1] = c.x
-        flat[#flat + 1] = c.y
+        if not teams.unexplored(surface, c.x, c.y) then
+          flat[#flat + 1] = c.x
+          flat[#flat + 1] = c.y
+        end
       end
       job.ci = last + 1
       if job.ci > #chunks then
-        if job.count > 0 and job.count + #chunks > TERRITORY_PART then
+        local n = #flat / 2
+        if job.count > 0 and job.count + n > TERRITORY_PART then
           job.parts[#job.parts + 1] = job.current
           job.current, job.count = {}, 0
         end
-        job.current[#job.current + 1] = flat
-        job.count = job.count + #chunks
+        if n > 0 then
+          job.current[#job.current + 1] = flat
+        end
+        job.count = job.count + n
         job.chunks, job.ci, job.flat = nil, 1, nil
         job.ti = job.ti + 1
       end
@@ -830,9 +865,10 @@ step_territories = function(s, surface)
 end
 
 -- `terr` {part, parts, si, l: [[x1, y1, x2, y2, ...], ...]}: every demolisher territory on the
--- world's surface (`si`) that a demolisher still holds, as its chunks (LuaSurface.get_territories,
+-- world's surface (`si`) that a demolisher still holds, as its explored chunks (LuaSurface.get_territories,
 -- 2.1); `c`: how many cleared ones were left out. Immediate and sent again each minute, so a lost
--- part is made good, and at once when a demolisher dies; an empty `l` clears them.
+-- part is made good, at once when a demolisher dies and a little after new ground is explored
+-- (GROUND_WAIT); an empty `l` clears them.
 function M.send_territories()
   local surface = world.surface()
   if not (surface and surface.valid) then
@@ -841,6 +877,9 @@ function M.send_territories()
   local s = storage.f3d
   local ok, territories = pcall(function() return surface.get_territories() end)
   local list = ok and type(territories) == "table" and territories or {}
+  if s then
+    has_territories[s] = #list > 0 or nil
+  end
   if not (s and perf.on("spread_bursts")) then
     if s then
       terr_jobs[s] = nil
@@ -849,19 +888,24 @@ function M.send_territories()
     for _, territory in pairs(list) do
       local okc, chunks = pcall(function() return territory.get_chunks() end)
       if okc and chunks and #chunks > 0 and not held(territory) then
-        cleared = cleared + 1
+        cleared = cleared + (any_explored(surface, chunks) and 1 or 0)
       elseif okc and chunks and #chunks > 0 then
         local flat = {}
         for _, c in pairs(chunks) do
-          flat[#flat + 1] = c.x
-          flat[#flat + 1] = c.y
+          if not teams.unexplored(surface, c.x, c.y) then
+            flat[#flat + 1] = c.x
+            flat[#flat + 1] = c.y
+          end
         end
-        if count > 0 and count + #chunks > TERRITORY_PART then
+        local n = #flat / 2
+        if count > 0 and count + n > TERRITORY_PART then
           parts[#parts + 1] = current
           current, count = {}, 0
         end
-        current[#current + 1] = flat
-        count = count + #chunks
+        if n > 0 then
+          current[#current + 1] = flat
+        end
+        count = count + n
       end
     end
     parts[#parts + 1] = current
@@ -900,9 +944,10 @@ end
 
 -- After a handshake: the planet again, and every stream sends once even if empty.
 function M.send_initial()
-  storage.f3d.planets_sent = { seg = true, legs = true, cp = true, pg = true, sp = true, fz = true }
+  storage.f3d.planets_sent = { seg = true, legs = true, cp = true, pg = true, sp = perf.on("life_sp"), fz = true }
   storage.f3d.planets_life = nil
   storage.f3d.planets_empty = nil
+  frozen_cells.reset()
   terr_jobs[storage.f3d] = nil
   M.send_planet()
   territories_due = true  -- next tick: after the handshake's welcome

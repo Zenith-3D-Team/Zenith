@@ -44,13 +44,17 @@ Prints frame, main-thread and render-wait p50 / p90 / p99 / max, the render thre
   `[te-timers]` lines (`--te-timers` is passed). `--mock`: against `tools/mock_server.py --busy` instead of a
   Factorio server (nothing of the player's started). `--headless`: no window (main-thread numbers only; every
   renderer cost is missing).
-- It stops the client it starts and every factorio.exe started from the server root's folders (as
-  belt_view_check's stop_server does: use a server root no other live run uses); `--lock <file>` waits for other
+- It stops the client and the factorio.exe it started itself (tools/own_server.py's note in the server root's
+  data folder, also a leftover of an earlier walk_bench run there), never another; `--lock <file>` waits for other
   live runs holding it.
+- Verdict (summary.json `status`): INVALID (exit 1) when the run isn't well formed or the game held under 59.5 UPS;
+  FAIL (exit 3, figures still valid) when the 99th-percentile frame is over 16.67 ms; else PASS (exit 0). Diagnostic,
+  mock and headless runs are held to neither limit.
 """
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import pathlib
@@ -101,6 +105,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--client-arg", action="append", default=[], help="another client argument (after --)")
     ap.add_argument("--engine-arg", action="append", default=[], help="another engine argument (before --)")
     ap.add_argument("--client-setting", action="append", default=[], help="another [graphics] line, key=value")
+    import frame_cap
+    frame_cap.add_argument(ap, "frames")
     ap.add_argument("--lock", default="")
     ap.add_argument("--out", default="", help="run folder (default art-src/bench/walk/<time>)")
     ap.add_argument("--dry-run", action="store_true", help="print the client's command and settings, run nothing")
@@ -110,6 +116,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--headless", action="store_true", help="no window (Godot's --headless): main-thread numbers only")
     ap.add_argument("--diagnostic", action="store_true", help="explicit short/diagnostic run (relaxed duration check; never qualifies production targets)")
     test_profile.add_arguments(ap)
+    ap.add_argument("--without-addon", action="append", default=[], metavar="ID",
+                    help="leave this add-on out of the run (e.g. immersive-weather); again for another one")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
+    ap.add_argument("--keep-going", action="store_true", help="run on after a SCRIPT ERROR (the default ends the run there)")
     a = ap.parse_args(argv)
     a.port_list = [int(p) for p in a.ports.split(",")]
     if len(a.port_list) != 3:
@@ -138,14 +149,27 @@ def write_settings(path: pathlib.Path, a) -> None:
     text = path.read_text()
     if "[meta]" not in text:
         text += "\n[meta]\n\n"
-    path.write_text(text.rstrip("\n") + "\n" + "".join(line + "\n" for line in META_LINES))
+    text = text.rstrip("\n") + "\n" + "".join(line + "\n" for line in META_LINES)
+    if a.without_addon:  # (off here too: a copy in the player's add-on folder, or an exported build's own)
+        text = text.replace("[meta]", "[addons]\n\n" + "".join("%s=false\n" % x for x in a.without_addon) + "\n[meta]", 1)
+    path.write_text(text)
     import cfg_check
     cfg_check.require_valid(path)
 
 
 def settings_lines(a) -> list[str]:
     """The run's own settings file's [graphics] lines past the belt ones: the view's, then --client-setting."""
-    return list(VIEW_SETTINGS[a.view]) + list(a.client_setting)
+    lines = list(VIEW_SETTINGS[a.view]) + list(a.client_setting)
+    cap = cap_choice(a)
+    if not cap.auto:  # (asked for: over the view's)
+        lines = [x for x in lines if x.split("=")[0] != "fps_cap"] + ["fps_cap=%d" % cap.cap]
+    return lines
+
+
+def cap_choice(a):
+    """--fps-cap (tools/frame_cap.py \"frames\"); the view's and --client-setting's V-Sync stay."""
+    import frame_cap
+    return frame_cap.choose("frames", getattr(a, "fps_cap", "auto"), given=list(VIEW_SETTINGS[a.view]) + list(a.client_setting))
 
 
 def camera_value(a) -> str | None:
@@ -182,6 +206,9 @@ def client_command(a, exe: str, out: pathlib.Path, cfg: pathlib.Path, profile_ar
 # --- the summary ------------------------------------------------------------------------------------------
 
 # Expected nominal route durations (seconds) from stutter_probe.gd ROUTES for incomplete-run detection.
+UPS_HELD = 59.5       # under it the run is INVALID
+P99_LIMIT_MS = 16.67  # over it a valid run is a FAIL (the release limit)
+EXIT_OVER_LIMIT = 3
 EXPECTED_ROUTE_SECONDS = {
     "busy": 60.0,
     "bus": 63.0,
@@ -200,6 +227,7 @@ EXPECTED_ROUTE_SECONDS = {
     "turn": 26.0,
     "laps": 52.0,
     "fly": 39.9,
+    "outback": 32.0,
 }
 
 NONNEGATIVE_PHASE_KEYS = (
@@ -422,13 +450,8 @@ def worst_parts(row: list, most: int = 8) -> dict:
     return {k: round(v, 2) for k, v in top}
 
 
-def summarize(probe: dict) -> dict:
-    """The walk's summary from the probe's output (its `frames`, the walk; screenshot frames are apart)."""
-    raw_frames = probe.get("frames", []) if isinstance(probe, dict) else []
-    frames = [r for r in raw_frames if isinstance(r, list) and r and _is_finite_number(r[0]) and float(r[0]) > 0.0]
-    rows = [frame_parts(r) for r in frames]
-    lags = [r["rt_lag"] for r in rows if r["rt_lag"] is not None]
-    # The stalls: frames of 100-300 ms, placed by the sum of the frame times before them.
+def _stalls_summary(rows: list[dict]) -> tuple[float, dict]:
+    """Total seconds and 100-300 ms / >300 ms stall counts + median gap between stalls."""
     t = 0.0
     stall_at = []
     over = 0
@@ -439,22 +462,399 @@ def summarize(probe: dict) -> dict:
             over += 1
         t += r["frame"] / 1000.0
     gaps = [b - a for a, b in zip(stall_at, stall_at[1:])]
+    stalls = {
+        "100_300": len(stall_at),
+        "over_300": over,
+        "share": round(len(stall_at) / len(rows), 4) if rows else 0.0,
+        "gap_p50_s": round(pct(gaps, 0.5), 2) if gaps else None,
+    }
+    return t, stalls
+
+
+# The probe's server tick (Bridge.server_tick) is the tick of the message handled last, not the game's own clock: a
+# message handled out of turn steps it back while the game runs on. Sound walks stepped back by up to 47 ticks and
+# were past the old high within 0.3 s; a save loaded again, or a client drowning in messages, goes past these limits.
+MAX_TICK_DIP = 60  # ticks
+MAX_TICK_DIP_S = 1.0
+GAME_UPS = 60.0
+
+
+def tick_dip_fault(samples: list[tuple[float, int]]) -> str | None:
+    """Why `samples` (seconds, server tick) step back too far or for too long to be trusted, or None."""
+    high = samples[0][1] if samples else 0
+    below_since: float | None = None
+    for at, tick in samples:
+        if tick >= high:
+            high, below_since = tick, None
+            continue
+        if below_since is None:
+            below_since = at
+        if high - tick > MAX_TICK_DIP:
+            return f"server_tick went {high} -> {tick}, more than {MAX_TICK_DIP} ticks back"
+        if at - below_since > MAX_TICK_DIP_S:
+            return f"server_tick stayed below {high} for over {MAX_TICK_DIP_S:g} s"
+    return None
+
+
+def caught_up_ups(samples: list[tuple[float, int]]) -> tuple[float, float] | None:
+    """(UPS, seconds) between the points where the counter stood furthest ahead in the walk's first half and in its
+    last second, or None for a walk under 3 s. A walk that starts with messages waiting catches up on them, which
+    reads as extra UPS from end to end and can hide a slow game."""
+    if not samples or samples[-1][0] - samples[0][0] < 3.0:
+        return None
+    first, last = samples[0][0], samples[-1][0]
+
+    def lead(s: tuple[float, int]) -> float:
+        return s[1] - GAME_UPS * s[0]
+
+    a = max((s for s in samples if s[0] <= (first + last) / 2.0), key=lead)
+    b = max((s for s in samples if s[0] >= last - 1.0), key=lead)
+    return (b[1] - a[1]) / (b[0] - a[0]), b[0] - a[0]
+
+
+def _compute_ups(frames: list) -> float | None:
+    """Server UPS from row[11] (Bridge.server_tick) delta over elapsed frame time between tick samples.
+
+    Preserves full floating-point precision (display formatting handles rounding); None when the ticks step back
+    further or for longer than tick_dip_fault allows.
+    """
+    samples = [
+        (i, int(r[11]))
+        for i, r in enumerate(frames)
+        if isinstance(r, list) and len(r) > 11 and _is_finite_number(r[11]) and int(r[11]) > 0
+    ]
+    if len(samples) < 2:
+        return None
+    i0, t0 = samples[0]
+    i1, t1 = samples[-1]
+    dt_ticks = t1 - t0
+    if dt_ticks <= 0 or i1 <= i0:
+        return None
+    secs = [0.0, *itertools.accumulate(float(frames[i][0]) / 1000.0 for i in range(i0 + 1, i1 + 1))]
+    if tick_dip_fault([(secs[i - i0], t) for i, t in samples]) is not None:
+        return None
+    elapsed_s = math.fsum(float(frames[i][0]) for i in range(i0 + 1, i1 + 1)) / 1000.0
+    if elapsed_s <= 0.0:
+        return None
+    return dt_ticks / elapsed_s
+
+
+def _slow_frame_accounted_ms(row: list) -> float:
+    """Accounted time on a frame: _process + pre_process + after_process (falling back to flush+draw+present
+    when after_process is absent), capped at frame_ms so overlapping timings never double-count."""
+    frame_ms = float(row[0])
+    proc_ms = float(row[12]) if len(row) > 12 and _is_finite_number(row[12]) else 0.0
+    ph = _phases(row)
+    pre = float(ph.get("pre_process", 0.0)) if _is_finite_number(ph.get("pre_process", 0.0)) else 0.0
+    if "after_process" in ph and _is_finite_number(ph["after_process"]):
+        outside = max(0.0, pre) + max(0.0, float(ph["after_process"]))
+    else:
+        flush = float(ph.get("flush", 0.0)) if _is_finite_number(ph.get("flush", 0.0)) else 0.0
+        draw = float(ph.get("draw", 0.0)) if _is_finite_number(ph.get("draw", 0.0)) else 0.0
+        present = float(ph.get("present", 0.0)) if _is_finite_number(ph.get("present", 0.0)) else 0.0
+        outside = max(0.0, pre) + max(0.0, flush) + max(0.0, draw) + max(0.0, present)
+    return min(frame_ms, max(0.0, proc_ms) + outside)
+
+
+_STAMP_PHASE_KEYS = (
+    "flush", "draw", "present", "pre_process", "after_process",
+    "ap_deferred", "ap_delete_timers_draw", "ap_physics", "rt_lag",
+)
+_SHEET_BAKE_REASONS = ("initial", "grow", "shrink", "return")
+_KNOWN_PC_STAMP_KEYS = frozenset({
+    "pc_ml_slow_make", "pc_ch_rebuilds", "pc_dh_level_sw", "pc_ground_apply",
+    *(f"pc_sheet_bake_{r}" for r in _SHEET_BAKE_REASONS),
+})
+
+
+def _collect_stamps(frames: list) -> dict:
+    """Aggregate all 7 per-frame probe stamp categories across `frames`."""
+    pipelines = 0
+    pl_by_kind: dict[str, int] = {}
+    tex_mem_events = 0
+    tex_mem_net = 0.0
+    buf_mem_events = 0
+    buf_mem_net = 0.0
+    model_slow_makes = 0
+    model_slow_make_ms = 0.0
+    chunk_rebuilds = 0
+    chunk_rebuild_ms = 0.0
+    sheet_bakes = {r: 0 for r in _SHEET_BAKE_REASONS}
+    sheet_bake_ms = 0.0
+    dh_level_sw = 0
+    dh_level_sw_ms = 0.0
+    ground_applies = 0
+    ground_apply_ms = 0.0
+    other_pc: dict[str, int] = {}
+
+    for row in frames:
+        ph = _phases(row)
+        pl_sum = 0
+        for k, v in ph.items():
+            if not _is_finite_number(v):
+                continue
+            if k.startswith("pl_"):
+                iv = int(v)
+                if iv > 0:
+                    pl_sum += iv
+                    pl_by_kind[k] = pl_by_kind.get(k, 0) + iv
+            elif k.startswith("pc_") and k not in _KNOWN_PC_STAMP_KEYS:
+                iv = int(v)
+                if iv != 0:
+                    sk = k[3:]
+                    other_pc[sk] = other_pc.get(sk, 0) + iv
+        row_pl = int(row[15]) if len(row) > 15 and _is_finite_number(row[15]) else 0
+        pipelines += max(row_pl, pl_sum)
+
+        if "tex_mem" in ph and _is_finite_number(ph["tex_mem"]):
+            tex_mem_events += 1
+            tex_mem_net += float(ph["tex_mem"])
+        if "buf_mem" in ph and _is_finite_number(ph["buf_mem"]):
+            buf_mem_events += 1
+            buf_mem_net += float(ph["buf_mem"])
+
+        if "pc_ml_slow_make" in ph and _is_finite_number(ph["pc_ml_slow_make"]):
+            model_slow_makes += int(ph["pc_ml_slow_make"])
+        if "w_ml_slow_make" in ph and _is_finite_number(ph["w_ml_slow_make"]):
+            model_slow_make_ms += float(ph["w_ml_slow_make"])
+
+        if "pc_ch_rebuilds" in ph and _is_finite_number(ph["pc_ch_rebuilds"]):
+            chunk_rebuilds += int(ph["pc_ch_rebuilds"])
+        elif "c_rebuilds" in ph and _is_finite_number(ph["c_rebuilds"]):
+            chunk_rebuilds += int(ph["c_rebuilds"])
+        if "w_ch_rebuild" in ph and _is_finite_number(ph["w_ch_rebuild"]):
+            chunk_rebuild_ms += float(ph["w_ch_rebuild"])
+        elif "w_build" in ph and _is_finite_number(ph["w_build"]):
+            chunk_rebuild_ms += float(ph["w_build"])
+
+        for reason in _SHEET_BAKE_REASONS:
+            key = f"pc_sheet_bake_{reason}"
+            if key in ph and _is_finite_number(ph[key]):
+                sheet_bakes[reason] += int(ph[key])
+        if "w_sheet_bake" in ph and _is_finite_number(ph["w_sheet_bake"]):
+            sheet_bake_ms += float(ph["w_sheet_bake"])
+
+        if "pc_dh_level_sw" in ph and _is_finite_number(ph["pc_dh_level_sw"]):
+            dh_level_sw += int(ph["pc_dh_level_sw"])
+        if "w_dh_level_sw" in ph and _is_finite_number(ph["w_dh_level_sw"]):
+            dh_level_sw_ms += float(ph["w_dh_level_sw"])
+
+        if "pc_ground_apply" in ph and _is_finite_number(ph["pc_ground_apply"]):
+            ground_applies += int(ph["pc_ground_apply"])
+        if "w_ground_apply" in ph and _is_finite_number(ph["w_ground_apply"]):
+            ground_apply_ms += float(ph["w_ground_apply"])
+
+    sheet_bakes["total"] = sum(sheet_bakes[r] for r in _SHEET_BAKE_REASONS)
+    return {
+        "pipelines": pipelines,
+        "pipelines_by_kind": pl_by_kind,
+        "tex_mem_events": tex_mem_events,
+        "tex_mem_mb_net": round(tex_mem_net, 2),
+        "buf_mem_events": buf_mem_events,
+        "buf_mem_mb_net": round(buf_mem_net, 2),
+        "model_slow_makes": model_slow_makes,
+        "model_slow_make_ms": round(model_slow_make_ms, 2),
+        "chunk_rebuilds": chunk_rebuilds,
+        "chunk_rebuild_ms": round(chunk_rebuild_ms, 2),
+        "sheet_bakes": sheet_bakes,
+        "sheet_bake_ms": round(sheet_bake_ms, 2),
+        "dh_level_switches": dh_level_sw,
+        "dh_level_switch_ms": round(dh_level_sw_ms, 2),
+        "ground_applies": ground_applies,
+        "ground_apply_ms": round(ground_apply_ms, 2),
+        "other_pc": other_pc,
+    }
+
+
+def _slow_frame_breakdown(frames: list) -> dict:
+    """Accounted vs unexplained slow-frame (> 16.7 ms) time plus top phases, segments, and stamps."""
+    slow = [r for r in frames if float(r[0]) > 16.7]
+    if not slow:
+        return {
+            "slow_frames": 0,
+            "slow_total_ms": 0.0,
+            "accounted_ms": 0.0,
+            "unexplained_ms": 0.0,
+            "unexplained_pct": 0.0,
+            "process_ms": 0.0,
+            "process_segments_ms": 0.0,
+            "top_phases_ms": {},
+            "top_segments_ms": {},
+            "stamps": {},
+        }
+    total_ms = 0.0
+    accounted_ms = 0.0
+    proc_ms_total = 0.0
+    seg_ms_total = 0.0
+    phase_totals: dict[str, float] = {}
+    seg_totals: dict[str, float] = {}
+    stamp_totals: dict[str, int] = {}
+
+    for row in slow:
+        fms = float(row[0])
+        total_ms += fms
+        accounted_ms += _slow_frame_accounted_ms(row)
+        pms = float(row[12]) if len(row) > 12 and _is_finite_number(row[12]) else 0.0
+        proc_ms_total += max(0.0, pms)
+        if len(row) > 14 and isinstance(row[14], dict):
+            s_sum = 0.0
+            for k, v in row[14].items():
+                if _is_finite_number(v) and float(v) > 0.0:
+                    fv = float(v)
+                    s_sum += fv
+                    seg_totals["seg:" + str(k)] = seg_totals.get("seg:" + str(k), 0.0) + fv
+            seg_ms_total += min(max(0.0, pms), s_sum)
+        ph = _phases(row)
+        for k, v in ph.items():
+            if not _is_finite_number(v):
+                continue
+            if k.startswith("w_") or k in _STAMP_PHASE_KEYS:
+                fv = float(v)
+                if fv > 0.0:
+                    phase_totals[k] = phase_totals.get(k, 0.0) + fv
+            elif k.startswith(("pc_", "pl_", "pipes_")) or k in ("c_rebuilds", "pop_ground_jumps"):
+                iv = int(v)
+                if iv != 0:
+                    stamp_totals[k] = stamp_totals.get(k, 0) + iv
+            elif k in ("tex_mem", "buf_mem"):
+                ek = k + "_events"
+                stamp_totals[ek] = stamp_totals.get(ek, 0) + 1
+
+    unexplained_ms = max(0.0, total_ms - accounted_ms)
+    unexplained_pct = round(100.0 * unexplained_ms / total_ms, 2) if total_ms > 0.0 else 0.0
+    top_phases = {k: round(v, 2) for k, v in sorted(phase_totals.items(), key=lambda kv: -kv[1])[:10]}
+    top_segs = {k: round(v, 2) for k, v in sorted(seg_totals.items(), key=lambda kv: -kv[1])[:10]}
+    return {
+        "slow_frames": len(slow),
+        "slow_total_ms": round(total_ms, 2),
+        "accounted_ms": round(accounted_ms, 2),
+        "unexplained_ms": round(unexplained_ms, 2),
+        "unexplained_pct": unexplained_pct,
+        "process_ms": round(proc_ms_total, 2),
+        "process_segments_ms": round(seg_ms_total, 2),
+        "top_phases_ms": top_phases,
+        "top_segments_ms": top_segs,
+        "stamps": stamp_totals,
+    }
+
+
+def _leg_label(name: str) -> str:
+    parts = str(name).strip().split(None, 1)
+    return (parts[1] if len(parts) == 2 and parts[0].isdigit() else str(name).strip()).lower()
+
+
+def _collect_pop_counters(probe: dict, frames: list) -> dict:
+    """Aggregate ground pop-in jumps (> 0.25 tile between consecutive frames) from frames + probe header."""
+    frame_jumps = 0
+    jump_frames = 0
+    max_jump = 0.0
+    for row in frames:
+        ph = _phases(row)
+        j = ph.get("pop_ground_jumps", 0)
+        if _is_finite_number(j) and int(j) > 0:
+            frame_jumps += int(j)
+            jump_frames += 1
+        mj = ph.get("pop_ground_max", 0.0)
+        if _is_finite_number(mj) and float(mj) > max_jump:
+            max_jump = float(mj)
+    hdr = probe.get("pop_counters") if isinstance(probe, dict) and isinstance(probe.get("pop_counters"), dict) else {}
+    hdr_jumps = int(hdr["ground_jumps"]) if _is_finite_number(hdr.get("ground_jumps")) else 0
+    hdr_jframes = int(hdr["ground_jump_frames"]) if _is_finite_number(hdr.get("ground_jump_frames")) else 0
+    hdr_max = float(hdr["ground_max_jump"]) if _is_finite_number(hdr.get("ground_max_jump")) else 0.0
+    return {
+        "ground_jumps": frame_jumps if frame_jumps > 0 or not hdr else hdr_jumps,
+        "ground_jump_frames": jump_frames if jump_frames > 0 or not hdr else hdr_jframes,
+        "ground_max_jump": round(max(max_jump, hdr_max), 3),
+        "ground_threshold": float(hdr.get("ground_threshold", 0.25)) if _is_finite_number(hdr.get("ground_threshold", 0.25)) else 0.25,
+    }
+
+
+def _out_return_leg_summary(rows: list) -> dict:
+    parts = [frame_parts(r) for r in rows]
+    t, stalls = _stalls_summary(parts)
+    stamps = _collect_stamps(rows)
+    slow_bd = _slow_frame_breakdown(rows)
+    pop = _collect_pop_counters({}, rows)
+    return {
+        "frames": len(rows),
+        "seconds": round(t, 2),
+        "frame": stats([r["frame"] for r in parts]),
+        "main": stats([r["main"] for r in parts]),
+        "render_wait": stats([r["render_wait"] for r in parts]),
+        "over": {
+            "16.7": sum(1 for r in parts if r["frame"] > 16.7),
+            "33": sum(1 for r in parts if r["frame"] > 33.0),
+            "50": sum(1 for r in parts if r["frame"] > 50.0),
+        },
+        "stalls": stalls,
+        "chunk_rebuilds": stamps["chunk_rebuilds"],
+        "sheet_bakes": stamps["sheet_bakes"],
+        "pop_ground_jumps": pop["ground_jumps"],
+        "unexplained_slow_pct": slow_bd["unexplained_pct"],
+    }
+
+
+def _out_return_summary(probe: dict, frames: list) -> dict | None:
+    """Out vs return leg split for route `outback` or any probe whose legs include out and return."""
+    legs = probe.get("legs") or []
+    route_kind = str(probe.get("route_kind") or "")
+    out_idx: int | None = None
+    ret_idx: int | None = None
+    for i, name in enumerate(legs):
+        lbl = _leg_label(name)
+        if lbl == "out" and out_idx is None:
+            out_idx = i
+        elif lbl == "return" and ret_idx is None:
+            ret_idx = i
+    if out_idx is None and ret_idx is None and route_kind == "outback":
+        out_idx, ret_idx = 0, 2
+    if out_idx is None or ret_idx is None:
+        return None
+    out_rows = [r for r in frames if _phases(r).get("leg") == out_idx]
+    ret_rows = [r for r in frames if _phases(r).get("leg") == ret_idx]
+    return {
+        "out": _out_return_leg_summary(out_rows),
+        "return": _out_return_leg_summary(ret_rows),
+    }
+
+
+def summarize(probe: dict) -> dict:
+    """The walk's summary from the probe's output (its `frames`, the walk; screenshot frames are apart)."""
+    raw_frames = probe.get("frames", []) if isinstance(probe, dict) else []
+    frames = [r for r in raw_frames if isinstance(r, list) and r and _is_finite_number(r[0]) and float(r[0]) > 0.0]
+    rows = [frame_parts(r) for r in frames]
+    lags = [r["rt_lag"] for r in rows if r["rt_lag"] is not None]
+    t, stalls = _stalls_summary(rows)
+    frame_stats = stats([r["frame"] for r in rows])
+    fps = round(len(rows) / t, 2) if t > 0.0 else 0.0
+    fps_p50 = round(1000.0 / frame_stats["p50"], 2) if frame_stats["p50"] > 0.0 else 0.0
+    ups = _compute_ups(frames)
+    stamps = _collect_stamps(frames)
+    slow_bd = _slow_frame_breakdown(frames)
+    pop_counters = _collect_pop_counters(probe if isinstance(probe, dict) else {}, frames)
+    out_ret = _out_return_summary(probe if isinstance(probe, dict) else {}, frames)
     worst = sorted(frames, key=lambda r: -float(r[0]))[:10]
     return {
         "frames": len(rows), "seconds": round(t, 2),
-        "frame": stats([r["frame"] for r in rows]),
+        "fps": fps, "fps_p50": fps_p50, "ups": ups,
+        "frame": frame_stats,
         "main": stats([r["main"] for r in rows]),
         "render_wait": stats([r["render_wait"] for r in rows]),
         "rt_lag": stats(lags) if lags else None,
         "rt_behind_frames": sum(r["rt_behind"] for r in rows),
         "over": {"16.7": sum(1 for r in rows if r["frame"] > 16.7), "33": sum(1 for r in rows if r["frame"] > 33.0),
                  "50": sum(1 for r in rows if r["frame"] > 50.0)},
-        "stalls": {"100_300": len(stall_at), "over_300": over, "share": round(len(stall_at) / len(rows), 4) if rows else 0.0,
-                   "gap_p50_s": round(pct(gaps, 0.5), 2) if gaps else None},
+        "stalls": stalls,
+        "unexplained_slow_pct": slow_bd["unexplained_pct"],
+        "slow_frame_breakdown": slow_bd,
+        "stamps": stamps,
+        "pop_counters": pop_counters,
         "worst": [{"frame": round(float(r[0]), 2), **{k: round(v, 2) for k, v in frame_parts(r).items()
                                                       if k in ("main", "render_wait", "rt_lag") and v is not None},
                    "parts": worst_parts(r)} for r in worst],
-        **({"legs": by_leg(probe), "fly_speed": probe.get("fly_speed")} if probe.get("legs") else {}),
+        **({"route_kind": probe.get("route_kind")} if isinstance(probe, dict) and probe.get("route_kind") else {}),
+        **({"out_return": out_ret} if out_ret is not None else {}),
+        **({"legs": by_leg(probe), "fly_speed": probe.get("fly_speed")} if isinstance(probe, dict) and probe.get("legs") else {}),
     }
 
 
@@ -555,8 +955,10 @@ def engine_conditions(probe: dict, logs: list) -> dict:
 def format_summary(s: dict) -> str:
     def line(name, st):
         return "  %-12s p50 %7.2f  p90 %7.2f  p99 %7.2f  max %8.2f ms" % (name, st["p50"], st["p90"], st["p99"], st["max"])
-    out = ["walk: %d frames over %.1f s; over 16.7 ms %d, over 33 ms %d, over 50 ms %d" % (
-        s["frames"], s["seconds"], s["over"]["16.7"], s["over"]["33"], s["over"]["50"]),
+    ups_txt = "%.2f" % s["ups"] if s.get("ups") is not None else "-"
+    out = ["walk: %d frames over %.1f s (fps %.1f, p50 %.1f; ups %s); over 16.7 ms %d, over 33 ms %d, over 50 ms %d" % (
+        s["frames"], s["seconds"], float(s.get("fps", 0.0)), float(s.get("fps_p50", 0.0)), ups_txt,
+        s["over"]["16.7"], s["over"]["33"], s["over"]["50"]),
         line("frame", s["frame"]), line("main", s["main"]), line("render wait", s["render_wait"])]
     if s["rt_lag"]:
         out.append(line("rt lag", s["rt_lag"]) + " (%d frames still behind a frame on)" % s["rt_behind_frames"])
@@ -565,6 +967,31 @@ def format_summary(s: dict) -> str:
     st = s["stalls"]
     out.append("stalls of 100-300 ms: %d (%.1f%% of frames), over 300 ms: %d; median gap between them %s" % (
         st["100_300"], st["share"] * 100.0, st["over_300"], "%.2f s" % st["gap_p50_s"] if st["gap_p50_s"] is not None else "-"))
+    if s.get("unexplained_slow_pct") is not None:
+        sbd = s.get("slow_frame_breakdown") or {}
+        out.append("slow frames (>16.7 ms): %d, unexplained %.1f%% (%.1f / %.1f ms)" % (
+            int(sbd.get("slow_frames", s["over"]["16.7"])), float(s["unexplained_slow_pct"]),
+            float(sbd.get("unexplained_ms", 0.0)), float(sbd.get("slow_total_ms", 0.0))))
+    stm = s.get("stamps")
+    if isinstance(stm, dict):
+        sb = stm.get("sheet_bakes") or {}
+        out.append("stamps: pipelines %d | tex_mem %d (%+.1f MB) buf_mem %d (%+.1f MB) | slow_makes %d (%.1f ms) | "
+                   "ch_rebuilds %d (%.1f ms) | sheet_bakes %d (init %d grow %d shrink %d ret %d; %.1f ms) | "
+                   "dh_level_sw %d (%.1f ms) | ground_apply %d (%.1f ms)" % (
+                       int(stm.get("pipelines", 0)),
+                       int(stm.get("tex_mem_events", 0)), float(stm.get("tex_mem_mb_net", 0.0)),
+                       int(stm.get("buf_mem_events", 0)), float(stm.get("buf_mem_mb_net", 0.0)),
+                       int(stm.get("model_slow_makes", 0)), float(stm.get("model_slow_make_ms", 0.0)),
+                       int(stm.get("chunk_rebuilds", 0)), float(stm.get("chunk_rebuild_ms", 0.0)),
+                       int(sb.get("total", 0)), int(sb.get("initial", 0)), int(sb.get("grow", 0)),
+                       int(sb.get("shrink", 0)), int(sb.get("return", 0)), float(stm.get("sheet_bake_ms", 0.0)),
+                       int(stm.get("dh_level_switches", 0)), float(stm.get("dh_level_switch_ms", 0.0)),
+                       int(stm.get("ground_applies", 0)), float(stm.get("ground_apply_ms", 0.0))))
+    pop = s.get("pop_counters")
+    if isinstance(pop, dict):
+        out.append("pop-in: ground jumps >%.2f tile: %d (%d frames, max %.3f tile)" % (
+            float(pop.get("ground_threshold", 0.25)), int(pop.get("ground_jumps", 0)),
+            int(pop.get("ground_jump_frames", 0)), float(pop.get("ground_max_jump", 0.0))))
     eng = (s.get("run") or {}).get("engine") or s.get("engine")
     if eng:
         out.append("engine: %s (%s, %s), render thread %s, worker pool cap %s of %s processors, 3D scaling mode %s at %s; DLSS %s" % (
@@ -573,8 +1000,31 @@ def format_summary(s: dict) -> str:
             eng.get("scaling_3d_scale", "?"), "ran" if eng.get("dlss_ran") else "did not run"))
         for u in eng.get("upscaling", []):
             out.append("  " + u)
+    if s.get("out_return"):
+        out.append("out-and-back split (out vs return):")
+        for tag in ("out", "return"):
+            leg = s["out_return"][tag]
+            fr = leg["frame"]
+            mn = leg["main"]
+            rw = leg["render_wait"]
+            ls = leg["stalls"]
+            sb = leg.get("sheet_bakes") or {}
+            out.append("  %-6s %5.1f s (%4d f) | frame p50 %6.2f p99 %6.2f max %7.2f ms | "
+                       "main p99 %6.2f | rw p99 %6.2f | stalls 100-300:%d >300:%d | "
+                       "ch_rebuilds %d | sheet_bakes %d (init %d grow %d shrink %d ret %d) | unexp_slow %.1f%%" % (
+                           tag, leg["seconds"], leg["frames"], fr["p50"], fr["p99"], fr["max"],
+                           mn["p99"], rw["p99"], ls["100_300"], ls["over_300"],
+                           int(leg.get("chunk_rebuilds", 0)),
+                           int(sb.get("total", 0)), int(sb.get("initial", 0)), int(sb.get("grow", 0)),
+                           int(sb.get("shrink", 0)), int(sb.get("return", 0)),
+                           float(leg.get("unexplained_slow_pct", 0.0))))
+    if "governor" in s:
+        import governor_log
+        out.append("Hold 60 UPS: " + governor_log.text(s["governor"]))
+        out += ["  " + x for x in (s["governor"] or {}).get("lines", [])]
     if s.get("legs"):
-        out.append("fly speed %s tiles/s" % s.get("fly_speed"))
+        if not s.get("out_return"):
+            out.append("fly speed %s tiles/s" % s.get("fly_speed"))
         out.append(format_legs(s["legs"]))
     if s.get("te_timer_lines") is not None:
         out.append("Terrain Elevation [te-timers] lines: %d" % s["te_timer_lines"])
@@ -617,6 +1067,27 @@ def write_early_summary(info: dict, out: pathlib.Path, why: str) -> None:
     print("summary: %s" % (out / "summary.json"), flush=True)
 
 
+def open_window(cmd, **kwargs):
+    import owner_game
+    return owner_game.open_window(cmd, **kwargs)
+
+
+def script_errors(a, out: pathlib.Path):
+    """A function that says, once client.out has one, the client's first SCRIPT ERROR line: the run can't count any
+    more, so it ends there (--keep-going: it runs on)."""
+    import stop_on
+    watch, follow = stop_on.Watch([stop_on.SCRIPT_ERROR]), stop_on.Follow(out / "client.out", from_start=True)
+
+    def stopped(info: dict) -> bool:
+        hit = None if getattr(a, "keep_going", False) else stop_on.first_hit(watch, follow)
+        if hit:
+            info["stopped"] = hit[1]
+            print("FAIL: stopped after %s" % hit[1], flush=True)
+        return bool(hit)
+
+    return stopped
+
+
 def run_mock(a, wt: pathlib.Path, out: pathlib.Path, cmd: list, info: dict) -> None:
     """--mock: tools/mock_server.py --busy on the UDP port, then the client until it quits (or --timeout). Only the
     two processes started here are stopped (their PIDs in pids.txt)."""
@@ -629,16 +1100,20 @@ def run_mock(a, wt: pathlib.Path, out: pathlib.Path, cmd: list, info: dict) -> N
     try:
         time.sleep(3)
         t_client = time.time()
-        client = subprocess.Popen(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
+        client = open_window(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         with open(out / "pids.txt", "a") as f:
             f.write("%d client\n" % client.pid)
+        stopped = script_errors(a, out)
         while client.poll() is None:
             time.sleep(1)
+            if stopped(info):
+                break
             if time.time() - t_client > a.timeout:
                 print("the client didn't finish in %.0f s: stopped" % a.timeout, flush=True)
                 break
         info["client_quit"] = client.poll() is not None
+        stopped(info)  # (also the last lines of a client that quit by itself)
         record_client_end(info, client, out)
         info["seconds"] = round(time.time() - t_client)
         if not a.exe:
@@ -660,20 +1135,27 @@ def format_cmd_line(cmd: list) -> str:
     return subprocess.list2cmdline([str(x) for x in cmd])
 
 
+def run_dir(a) -> pathlib.Path:
+    """Where the run's files belong: --out, or a folder of the main checkout's art-src/bench/walk."""
+    import test_profile
+    default = test_profile.main_checkout(ROOT) / "art-src" / "bench" / "walk" / time.strftime("%Y%m%d-%H%M%S")
+    return (pathlib.Path(a.out) if a.out else default).resolve()
+
+
 def run(a) -> int:
     import belt_view_check as bvc
     import test_profile
     wt = pathlib.Path(a.worktree).resolve()
-    out = pathlib.Path(a.out) if a.out else test_profile.main_checkout(ROOT) / "art-src" / "bench" / "walk" / time.strftime("%Y%m%d-%H%M%S")
-    out = out.resolve()
+    out = run_dir(a)
     out.mkdir(parents=True, exist_ok=True)
     server_root = pathlib.Path(a.server_root or (pathlib.Path(a.exe).resolve().parent if a.exe else wt)).resolve()
     if a.exe:
         exe = str(pathlib.Path(a.exe).resolve())
-        profile = {"line": "exported build as packaged: %s" % pathlib.Path(exe).parent.name, "args": [], "profile": "exe"}
+        profile = {"line": "exported build as packaged: %s" % pathlib.Path(exe).parent.name
+                   + ("; left out: " + ", ".join(a.without_addon) if a.without_addon else ""), "args": [], "profile": "exe"}
     else:
         exe = bvc.godot_exe(a.godot)
-        profile = test_profile.for_tool(test_profile.chosen(a), wt)
+        profile = test_profile.for_tool(test_profile.chosen(a), wt, without=a.without_addon)
     cfg = out / "settings.cfg"
     write_settings(cfg, a)
     cmd = client_command(a, exe, out, cfg, list(profile["args"]))
@@ -765,11 +1247,12 @@ def run(a) -> int:
                     pass
             print("server up in %.0f s; client starting (%s view, render thread %s)" % (time.time() - t0, a.view, a.render_thread), flush=True)
             t_client = time.time()
-            client = subprocess.Popen(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
+            client = open_window(cmd, cwd=str(wt), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             # Joined: the bridge's /f3d-status names the client's port (belt_view_check's wait without a capture);
             # then the character goes to the walk's start again (the bridge takes it over on joining).
             port_text = "client on port %d" % (a.port_list[0] + 3)
+            stopped = script_errors(a, out)
             while port_text not in bvc.rc_quiet(server_root, a.port_list[2], "/f3d-status"):
                 if client.poll() is not None:
                     record_client_end(info, client, out)
@@ -777,6 +1260,9 @@ def run(a) -> int:
                     raise SystemExit("FAIL: the client stopped before joining (exit code %s): see %s" % (info.get("client_exit_code"), out / "client.out"))
                 if time.time() - t_client > a.join_timeout:
                     raise SystemExit("FAIL: the client didn't join in %.0f s (--join-timeout)" % a.join_timeout)
+                if stopped(info):
+                    write_early_summary(info, out, info["stopped"])
+                    raise SystemExit("FAIL: a SCRIPT ERROR before the client joined: see %s" % (out / "client.out"))
                 time.sleep(1)
             bvc.teleport(server_root, a.port_list[2], a.at_xy, a.surface)
             at = bvc.puppet_at(server_root, a.port_list[2])
@@ -791,10 +1277,13 @@ def run(a) -> int:
                     pass
             while client.poll() is None:
                 time.sleep(1)
+                if stopped(info):
+                    break
                 if time.time() - t_client > a.timeout:
                     print("the client didn't finish in %.0f s: stopped" % a.timeout, flush=True)
                     break
             info["client_quit"] = client.poll() is not None
+            stopped(info)
             record_client_end(info, client, out)
             info["seconds"] = round(time.time() - t_client)
             if tel is not None:
@@ -830,7 +1319,95 @@ def run(a) -> int:
                 pass
 
 
+def _parse_requested_view_radius(cfg_path: pathlib.Path | None = None, client_settings: list[str] | None = None) -> int | None:
+    """Read requested view_radius from settings.cfg [graphics] or --client-setting view_radius=<n>."""
+    if cfg_path is not None and cfg_path.is_file():
+        try:
+            in_gfx = False
+            for raw in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    in_gfx = line[1:-1].strip().lower() == "graphics"
+                    continue
+                if not in_gfx or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip().lower() == "view_radius":
+                    try:
+                        return int(v.strip().strip('"').strip("'"))
+                    except ValueError:
+                        return None
+        except OSError:
+            pass
+    for item in (client_settings or []):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        if k.strip().lower() == "view_radius":
+            try:
+                return int(v.strip().strip('"').strip("'"))
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_effective_view_radius(probe: dict | None) -> int | None:
+    if not isinstance(probe, dict):
+        return None
+    raw = probe.get("world_view_radius")
+    if _is_finite_number(raw) and int(raw) >= 0:
+        return int(raw)
+    return None
+
+
+def probe_ups(data) -> float | None:
+    """The game's speed while the frames were measured, from the ticks the probe saw (None: it saw none)."""
+    rows = [r for r in (data.get("frames") if isinstance(data, dict) else None) or [] if isinstance(r, list) and r and _is_finite_number(r[0])]
+    ticks = [r[11] for r in rows if len(r) > 11 and r[11]]
+    secs = sum(r[0] for r in rows) / 1000.0
+    return (ticks[-1] - ticks[0]) / secs if len(ticks) > 1 and secs > 0 else None
+
+
+def judge(val: dict, data, s: dict, diagnostic: bool) -> dict:
+    """The verdict of a well-formed run: INVALID when the game didn't hold UPS_HELD (its figures are of a slower game),
+    FAIL when the 99th-percentile frame is over P99_LIMIT_MS. A diagnostic run is held to neither."""
+    if diagnostic or not val["valid"]:
+        return val
+    val = dict(val, details=dict(val.get("details") or {}))
+    ups = probe_ups(data)
+    p99 = (s.get("frame") or {}).get("p99")
+    if ups is None or ups < UPS_HELD:
+        val.update(valid=False, status="INVALID",
+                   reasons=list(val["reasons"]) + ["UPS_NOT_MEASURED" if ups is None else "UPS_NOT_HELD"])
+        val["details"]["ups"] = None if ups is None else round(ups, 2)
+    elif p99 is not None and p99 > P99_LIMIT_MS:
+        val.update(status="FAIL", reasons=list(val["reasons"]) + ["FRAME_P99_OVER_LIMIT"])
+        val["details"]["frame_p99_ms"] = p99
+    return val
+
+
+def left_out_but_ran(a, data) -> list[str]:
+    """The --without-addon add-ons that the client's own [profile] record (the probe's `setup`) still has running."""
+    setup = data.get("setup") if isinstance(data, dict) else None
+    running = {x.get("id") for x in (setup.get("addons") if isinstance(setup, dict) else None) or []}
+    return [x for x in a.without_addon if x in running]
+
+
+def cap_line(a, data) -> str:
+    """The run's cap line: the probe's frames, and the UPS from the game ticks it saw."""
+    rows = [r for r in (data.get("frames") if isinstance(data, dict) else None) or [] if isinstance(r, list) and r and _is_finite_number(r[0])]
+    return cap_choice(a).result(frames_ms=[r[0] for r in rows], ups=probe_ups(data))
+
+
 def finish(a, out: pathlib.Path, info: dict) -> int:
+    """The run's summary and exit code. A stopped run is never a pass, whatever its probe says."""
+    code = summarize_run(a, out, info)
+    return 1 if info.get("stopped") else code
+
+
+def summarize_run(a, out: pathlib.Path, info: dict) -> int:
     probe = out / "probe.json"
     is_diag = bool(getattr(a, "diagnostic", False) or getattr(a, "mock", False) or getattr(a, "headless", False))
     if not probe.exists():
@@ -852,17 +1429,34 @@ def finish(a, out: pathlib.Path, info: dict) -> int:
         return 1
 
     val = validate_probe(data, route=getattr(a, "route", ""), info=info, diagnostic=bool(getattr(a, "diagnostic", False)))
-    valid = bool(val["valid"])
-    qualifies_production = bool(valid and not is_diag)
+    req_vr = _parse_requested_view_radius(out / "settings.cfg", getattr(a, "client_setting", None))
+    eff_vr = _extract_effective_view_radius(data if isinstance(data, dict) else None)
+    vr_mismatch = bool(req_vr is not None and eff_vr is not None and eff_vr != req_vr)
+    if vr_mismatch:
+        val["reasons"].append(f"VIEW_RADIUS_MISMATCH (requested={req_vr}, effective={eff_vr})")
+        val["valid"] = False
+        val["status"] = "INVALID"
+    ran = left_out_but_ran(a, data)
+    if ran:
+        val.update(valid=False, status="INVALID", reasons=list(val["reasons"]) + ["ADDON_NOT_LEFT_OUT"])
+        val.setdefault("details", {})["addon_not_left_out"] = ran
     if isinstance(data, dict) and isinstance(data.get("frames"), list):
         s = summarize(data)
     else:
         s = {"frames": 0, "seconds": 0.0, "frame": stats([]), "main": stats([]), "render_wait": stats([]),
              "rt_lag": None, "rt_behind_frames": 0, "over": {"16.7": 0, "33": 0, "50": 0},
              "stalls": {"100_300": 0, "over_300": 0, "share": 0.0, "gap_p50_s": None}, "worst": []}
+    val = judge(val, data, s, is_diag)
+    valid = bool(val["valid"])
+    qualifies_production = bool(valid and not is_diag)
     info["engine"] = engine_conditions(data if isinstance(data, dict) else {}, [out / "client.out", out / "godot.log"])
+    import governor_log
+    s["governor"] = governor_log.measured(data, [out / "godot.log", out / "client.out"])
     if a.route == "fly":
         s["te_timer_lines"] = te_timer_lines([out / "client.out", out / "godot.log"])
+    s["requested_view_radius"] = req_vr
+    s["effective_view_radius"] = eff_vr
+    s["view_radius_mismatch"] = vr_mismatch
     s["status"] = val["status"]
     s["valid"] = valid
     s["diagnostic"] = bool(getattr(a, "diagnostic", False))
@@ -871,6 +1465,8 @@ def finish(a, out: pathlib.Path, info: dict) -> int:
     if not valid:
         s["invalid_reasons"] = val["reasons"]
     s["run"] = info
+    s["frame_cap"] = cap_line(a, data)
+    print(s["frame_cap"])
     (out / "summary.json").write_text(json.dumps(s, indent=1), encoding="utf-8")
     try:  # headline numbers for the Agent Board's plan conditions (art-src/check-logs/metrics.jsonl)
         import test_telemetry  # noqa: E402
@@ -915,8 +1511,10 @@ def finish(a, out: pathlib.Path, info: dict) -> int:
         print("INVALID: walk benchmark rejected (%s)" % ", ".join(val["reasons"]))
     elif not qualifies_production:
         print("DIAGNOSTIC: valid non-production run (diagnostic/mock/headless)")
+    elif val["status"] == "FAIL":
+        print("FAIL: frame p99 %.2f ms over %.2f ms" % (s["frame"]["p99"], P99_LIMIT_MS))
     print("summary: %s" % (out / "summary.json"))
-    return 0 if valid else 1
+    return 1 if not valid else EXIT_OVER_LIMIT if val["status"] == "FAIL" else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -931,6 +1529,7 @@ def main(argv: list[str] | None = None) -> int:
         val = validate_probe(data, route="", diagnostic=bool(getattr(a, "diagnostic", False)))
         s = summarize(data) if isinstance(data, dict) else {"frames": 0, "seconds": 0.0, "frame": stats([]), "main": stats([]), "render_wait": stats([]), "rt_lag": None, "rt_behind_frames": 0, "over": {"16.7": 0, "33": 0, "50": 0}, "stalls": {"100_300": 0, "over_300": 0, "share": 0.0, "gap_p50_s": None}, "worst": []}
         s["engine"] = engine_conditions(data if isinstance(data, dict) else {}, [path.parent / "client.out", path.parent / "godot.log"])
+        val = judge(val, data, s, bool(getattr(a, "diagnostic", False)))
         s["status"] = val["status"]
         s["valid"] = val["valid"]
         s["validation"] = val
@@ -938,9 +1537,23 @@ def main(argv: list[str] | None = None) -> int:
         if not val["valid"]:
             print("INVALID: probe rejected (%s)" % ", ".join(val["reasons"]))
             return 1
+        if val["status"] == "FAIL":
+            print("FAIL: frame p99 %.2f ms over %.2f ms" % (s["frame"]["p99"], P99_LIMIT_MS))
+            return EXIT_OVER_LIMIT
         return 0
-    return run(a)
+    if a.dry_run:
+        return run(a)
+    import test_telemetry
+    test_telemetry.refuse_if_locked()
+    import owner_game
+    owner_game.refuse()
+    test_telemetry.perf_turn(f"Walk bench, route {a.route}", f"walk_bench:{a.route}" + (":mock" if a.mock else ""), now=a.now, turn_wait=a.turn_wait)
+    import run_folder
+    with run_folder.fast(run_dir(a)) as out:
+        a.out = str(out)
+        return run(a)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import test_telemetry
+    sys.exit(test_telemetry.run_main(main))

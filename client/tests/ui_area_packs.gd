@@ -242,7 +242,7 @@ func _model_packs_window() -> void:
 		f.store_buffer(bytes)
 		f.close()
 	write.call(dir.path_join("iron-chest.glb"), chest)
-	write.call(dir.path_join("Belts/pack.json"), JSON.stringify({"name": "Test belts", "version": "2.0", "author": "Tester",
+	write.call(dir.path_join("Belts/pack.json"), JSON.stringify({"name": "Test belts", "version": "2.0", "author": "Tester", "homepage": "https://www.patreon.com/tester",
 		"icon_image": "art/logo.png"}).to_utf8_buffer())
 	var logo := Image.create(6, 4, false, Image.FORMAT_RGBA8)
 	logo.fill(Color(0.2, 0.6, 0.9))
@@ -355,6 +355,8 @@ func _model_packs_window() -> void:
 	var facts_text := (facts.find_child("Facts", true, false) as Label).text if facts != null else ""
 	check(facts_text.contains("Belts/") and facts_text.contains("Version: 2.0") and facts_text.contains("Author: Tester"),
 		"with no model chosen, the listed pack's details beside its models: %s" % facts_text)
+	var link: Button = facts.find_child("PackLink", true, false) if facts != null else null
+	check(link != null and link.text == "Patreon" and link.tooltip_text.contains("https://www.patreon.com/tester"), "a pack's own page is a button beside its name")
 	# ▶: on top of Selected, saved and used at once.
 	(row_of.call("Available", "dir:Belts").find_child("add", true, false) as Button).pressed.emit()
 	# A pack turned on is used once its copy check (a worker's) has found it clean, so wait for that.
@@ -503,13 +505,13 @@ func _model_packs_window() -> void:
 	await _model_packs_items(w, models, dir)
 	await _model_packs_factorio(w, models)
 	await _model_packs_ores(w)
-	# Built-in Placeholders' 48 3D decoratives were removed (owner, 2a52be70): its Decoratives tab has none.
+	# Placeholders' Decoratives tab: Nauvis's grass (pictures), plants, rocks and stumps.
 	w.select_pack("builtin:placeholders")
 	(w.find_child("TabDecoratives", true, false) as Button).pressed.emit()
 	w.finish_fill()
 	var ph_dec_btns: Array = tab_list.call()
-	check(models.find_child("decor-garballo", true, false) == null,
-		"Placeholders' Decoratives tab lists none of the removed 3D decorative models: %d entries" % [ph_dec_btns.size()])
+	check(models.find_child("decor-garballo", true, false) != null and models.find_child("decor-green-hairy-grass", true, false) != null
+		and ph_dec_btns.size() == 30, "Placeholders' Decoratives tab lists its 30 decoratives: %d entries" % [ph_dec_btns.size()])
 	# Empty-tab hooks: FUE5 has no tiles, no decoratives, and no icons.
 	w.select_pack("builtin:fue5")
 	for tab: Array in [["TabTiles", "tiles", "No tiles in this pack."], ["TabDecoratives", "decoratives", "No decoratives in this pack."], ["TabIcons", "icons", "No icons in this pack."]]:
@@ -1043,6 +1045,14 @@ func _model_packs_window() -> void:
 		check(compare != null and compare.visible and pack_pic.texture != null and pack_pic.texture.get_size() == Vector2(8, 8)
 			and w.find_child("version-dir_TilePack", true, false) != null,
 			"a clicked tile shows its swatch beside Factorio's and its pack's card")
+		var tiles_were: bool = ModelPacks.tiles_on
+		for on: bool in [false, true]:
+			ModelPacks.set_tiles_on(on)
+			tile_grass.pressed.emit()
+			await get_tree().process_frame
+			check((w.find_child("TilesOffNote*", true, false) != null) == (not on),
+				"the Tiles tab says when packs' ground textures are off (on: %s)" % on)
+		ModelPacks.set_tiles_on(tiles_were)
 		(w.find_child("use-dir_TilePack", true, false) as Button).pressed.emit()
 		check(str((Settings.get_value("model_packs", "choices") as Dictionary).get("tile:grass-1", "")) == "dir:TilePack"
 			and ModelPacks.tile_choice("grass-1") == "dir:TilePack" and not (w.find_child("UseOrder", true, false) as Button).disabled,
@@ -1342,6 +1352,11 @@ func _model_packs_layout() -> void:
 	ModelPacks.wait()
 	ModelPacks.folder = dir
 	var sizes := [Vector2(1280, 720), Vector2(1920, 1080), Vector2(2560, 1440)]
+	# Without an install the Factorio pack has nothing to draw, so it has no Selected row: seven, not eight.
+	var least_rows := 8
+	if ModelPacks._install() == "":
+		least_rows = 7
+		print("skip: no Factorio install: the Factorio pack's own Selected row not checked")
 	for ui_scale: float in [1.0, 1.5]:
 		for screen: Vector2 in sizes:
 			var room := (screen * Kit.scale / ui_scale).floor()
@@ -1396,7 +1411,7 @@ func _model_packs_layout() -> void:
 						if row.has_meta("pack"):
 							rows += 1
 							all_in = all_in and shown.encloses((row as Control).get_global_rect())
-					check(rows >= 8 and all_in, "every Selected row (%d, four packs over the four built in) in view without scrolling at 1080p" % rows)
+					check(rows >= least_rows and all_in, "every Selected row (%d, four packs over the four built in) in view without scrolling at 1080p" % rows)
 					var grid := w.find_child("Models", true, false) as GridContainer
 					check(grid.columns >= 2, "the models in columns as wide as fit: %d" % grid.columns)
 				var sel := w.find_child("Selected", true, false) as Control
@@ -1411,7 +1426,7 @@ func _model_packs_layout() -> void:
 						await get_tree().process_frame
 						reached = reached and reach.grow(0.5).encloses((row as Control).get_global_rect())
 				sel_scroll.scroll_vertical = 0
-				check(count >= 8 and reached, "each Selected row (%d) in view once scrolled to, its list (%s) in the window, %s" % [count, reach, at])
+				check(count >= least_rows and reached, "each Selected row (%d) in view once scrolled to, its list (%s) in the window, %s" % [count, reach, at])
 				var cut := _cut_text(w as Control)
 				check(cut.is_empty(), "no text cut off in the Model packs window, %s: %s" % [at, cut])
 				# The longest names on two lines where one column is too narrow for them, only those.

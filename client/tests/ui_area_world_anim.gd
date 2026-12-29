@@ -307,6 +307,27 @@ func _binary_world() -> void:
 	w.flush_states()
 	WorldMirror.states_sliced = was_sliced
 	check(small and waited and int(w.working.get(6099, -1)) == 1, "binary st: packed lists applied, a big one sliced: %s %s" % [small, waited])
+	# mst: status and second byte by unit, `st` where nothing was heard; an `upd` keeps them, a `del` forgets them.
+	check(w.status_of(6000) == 0 and w.status_of(424242) == 255 and w.second_of(6000) == 16, "without mst: status from st, speed 16")
+	var serial: int = w.machine_serial
+	w.handle({"t": "mst", "k": 1, "r": 4, "l": PackedInt64Array([6000, 6 + 256 * 32, 6001, 255, 4294967295, 3 + 256 * 16])})
+	check([w.status_of(6000), w.second_of(6000), w.status_of(6001), w.second_of(6001), w.status_of(4294967295)] == [6, 32, 255, 0, 3]
+		and w.machine_serial == serial + 1, "mst: kept by unit: %s" % [w.machine_state])
+	# A beacon's two tiers come above its second byte (hello mt): the byte is still the byte.
+	w.handle({"t": "mst", "k": 8, "r": 4, "l": [6002, 256 * 34 + 65536 * 13]})
+	check(w.second_of(6002) == 34 and w.status_of(6002) == 0, "mst: a beacon's tiers are not in its second byte: %d" % w.second_of(6002))
+	w.handle({"t": "upd", "k": 1, "r": 5, "e": [6000, 4, 128, 128, 4]})
+	var kept: int = w.status_of(6000)
+	w._on_machine_states([6000, 9 + 256 * 16, 6001, 9 + 256 * 16])
+	var warned: Array = w.machine_warned.keys()
+	w.handle({"t": "del", "k": 1, "r": 6, "u": 6000})
+	check(warned == [6000, 6001] and w.machine_warned.keys() == [6001], "mst: frozen ones kept apart for their icon, a del's no longer")
+	check(kept == 6 and not w.machine_state.has(6000) and w.machine_state.has(6001), "mst: an upd keeps a machine's, its del forgets it")
+	w.handle({"t": "mst", "k": 1, "r": 7, "l": []})
+	check(w.machine_state.is_empty() and w.machine_warned.is_empty() and w.status_of(6001) == 0 and w.second_of(6001) == 16, "mst: an empty one: back to what st says")
+	w.handle({"t": "mst", "k": 1, "r": 8, "l": [6001, 5]})
+	w.reset()
+	check(w.machine_state.is_empty(), "mst: a new world starts without any")
 	w.queue_free()
 
 
@@ -752,6 +773,38 @@ func _surface_change() -> void:
 	w.handle({"t": "kept", "rs": 1, "l": [0, 0, 2, 2]})
 	check(w._cached_offer(Vector2i.ZERO) == [1, 0, 0, 2, 2],
 		"`kept` promotes delta-tracked chunk back into offerable _cache with updated [rv, n]")
+	# Safety: a regressive `kept` (rv < cur_rv) never downgrades _live or _cache.
+	w.handle({"t": "kept", "rs": 1, "l": [0, 0, 1, 1]})
+	check(w._cached_offer(Vector2i.ZERO) == [1, 0, 0, 2, 2],
+		"regressive `kept` does not downgrade RAM cache [rv, n]")
+	# Safety: a `kept` whose rv jumps with zero deltas recorded never recertifies a stale snapshot.
+	w.reset()
+	w.surface_index = 1
+	w.protos.add_tiles([[0, "zz-test-ground", 90, 90, 90]])
+	w.protos.add_entities([[1, "wooden-chest", 1.0, 1.0, 0, "container"]])
+	var scv := ChunkView.new()
+	scv.coord = Vector2i.ZERO
+	scv.loaded = true
+	w.chunks[Vector2i.ZERO] = scv
+	w.add_child(scv)
+	w.handle({"t": "chunk", "cx": 0, "cy": 0, "rs": 1, "rv": 3, "n": 1, "parts": 1, "tiles": [0, 1024]})
+	w.handle({"t": "ents", "cx": 0, "cy": 0, "part": 1, "e": [[20, 1, 256, 256, 0]]})
+	w.handle({"t": "kept", "rs": 1, "l": [0, 0, 4, 1]})
+	check(w._cached_offer(Vector2i.ZERO).is_empty() and not w._live.has(Vector2i.ZERO),
+		"rev-only `kept` jump with zero deltas taints RAM cache and drops stale _live offer")
+	# Restore chunk at rv=2 for the remaining unload/replay assertions below.
+	w.reset()
+	w.surface_index = 1
+	w.protos.add_tiles([[0, "zz-test-ground", 90, 90, 90]])
+	w.protos.add_entities([[1, "wooden-chest", 1.0, 1.0, 0, "container"]])
+	var dcv_r := ChunkView.new()
+	dcv_r.coord = Vector2i.ZERO
+	w.chunks[Vector2i.ZERO] = dcv_r
+	w.add_child(dcv_r)
+	w.handle({"t": "chunk", "cx": 0, "cy": 0, "rs": 1, "rv": 1, "n": 1, "parts": 1, "tiles": [0, 1024]})
+	w.handle({"t": "ents", "cx": 0, "cy": 0, "part": 1, "e": [[10, 1, 256, 256, 0]]})
+	w.handle({"t": "add", "e": [11, 1, 512, 512, 0]})
+	w.handle({"t": "kept", "rs": 1, "l": [0, 0, 2, 2]})
 	w._unload(Vector2i.ZERO)
 	w._remove(10)
 	w._remove(11)
@@ -816,7 +869,7 @@ func _surface_change() -> void:
 	pm2.set_pedia_fingerprint(pfp)
 	sent()
 	var cached_page := pm2.pedia_page("entity", "iron-chest")
-	check(cached_page.get("found", false) and int(cached_page.get("d", {}).get("hp", 0)) == 200 and sent().is_empty(),
+	check(cached_page.get("found", false) and int(cached_page.get("d", {}).get("hp", 0)) == 200 and nothing_sent(),
 		"UiModel loads cached Factoriopedia page on matching fingerprint with 0 Bridge.send calls")
 	DirAccess.remove_absolute(ppath)
 	PediaCache.enabled = was_pedia_cache
@@ -885,10 +938,12 @@ func _surface_change() -> void:
 ## Full screen's Resolution scales to the monitor: the sums, as no real full screen exists headless.
 
 
+## Trees whose crowns have leaf cards, dark cores and solid strands: Placeholders' before its own pictures
+## (tests/model_fixtures/, Zenith's own models); packs may still be made so. Its trees now: nauvis_pack_test.gd.
 func _tree_crowns() -> void:
 	var loaded := func(name: String, combine: bool) -> ArrayMesh:
 		var l := ModelLibrary.Load.new()
-		l.path = _own_glb(name)
+		l.path = "res://tests/model_fixtures/" + name + ".glb" if name != "tree-01" else _own_glb(name)  # (the shipped one)
 		l.combine = combine
 		l.run()
 		return ModelLibrary._commit_load(l, []) as ArrayMesh
@@ -1058,10 +1113,12 @@ func _tree_crowns() -> void:
 	arms_w.free()
 
 
-## --timed-shaders-ahead: the model shaders' TIME variants come from the worker's job (made off the
-## main thread), each with the define and its own code, and timed_shader hands those out.
+## --timed-shaders-ahead=on (off by default): the model shaders' TIME variants come from the worker's job (made
+## off the main thread), each with the define and its own code, and timed_shader hands those out.
 func _timed_ahead() -> void:
 	var Looks: GDScript = ModelLibrary.Looks
+	Switches.set_test_args(PackedStringArray(["--timed-shaders-ahead=on"]))
+	Looks._ahead_asked = false
 	Looks.timed_ahead()
 	var until := Time.get_ticks_msec() + 10000
 	while int(Looks._ahead_job) >= 0 and Time.get_ticks_msec() < until:
@@ -1076,6 +1133,7 @@ func _timed_ahead() -> void:
 		all_ahead = all_ahead and (Looks._timed_shaders as Dictionary).has(sh)
 	check(all_ahead, "timed_ahead: every model shader's TIME variant made ahead, before any creature asked")
 	check(Looks.timed_shader(base) == timed, "timed_ahead: the same variant handed out again")
+	Switches.reset_cache()
 
 
 ## --anim-write-hoist: _write's per-part answers kept on the group give the same custom data as asking
@@ -1651,7 +1709,7 @@ func _check_roboport_door(anim: AnimScript, door: ModelLibrary.AnimPart) -> void
 	var top := door.mesh.get_aabb().get_endpoint(7)
 	var slid := _shader_part_pos(door, door_group.customs[0], anim.clock(), top) - top
 	check(floori(-shut.b - 1.0) % 2 == 0 and floori(-opened.b - 1.0) % 2 == 1 and anim.writes == door_writes
-		and slid.distance_to(door.slide * AnimScript.DOOR_TRAVEL) < 0.01,
+		and slid.distance_to(door.slide * float(door.animation.get("open", AnimScript.DOOR_TRAVEL))) < 0.01,
 		"a roboport's door opens for a robot near at its group's look and slides open in the shader (%s, %d writes after)" % [slid, anim.writes - door_writes])
 
 
@@ -1686,6 +1744,18 @@ func _gpu_anim_world() -> void:
 	if AnimScript.is_ticked_kind(dgroup.kind):  # (what chunk_view's _add_group does)
 		cv.anim_tick_groups.append(dgroup)
 	world._on_states([9600, 1])
+	# `mst`: its speed reaches the parts, once; a status alone writes nothing.
+	world.protos.add_entities([[7, "electric-mining-drill", "mining-drill", -1.5, -1.5, 1.5, 1.5, 200, 200, 160, 1, 1]])
+	rec.proto_id = 7
+	world._on_machine_states([9600, 256 * 32])
+	world._apply_speeds_waiting()
+	var fast := floori(-dgroup.customs[0].b - 1.0) >> 4
+	world._on_machine_states([9600, 3 + 256 * 32])
+	var again: int = world._speeds_waiting.size()
+	world._on_machine_states([])  # (no more of it: back to its models' own speed)
+	world._apply_speeds_waiting()
+	check(fast == 32 and again == 0 and floori(-dgroup.customs[0].b - 1.0) < 16,
+		"`mst` gives a drill's part its speed, a status alone writes nothing: %d %d %s" % [fast, again, dgroup.customs[0]])
 	var on_custom := dgroup.customs[0]
 	var writes: int = world.animator.writes
 	for k in 30:
@@ -1902,7 +1972,8 @@ static func _shader_part_pos(part: ModelLibrary.AnimPart, c: Color, clock: Vecto
 		return v
 	var code := -c.b - 1.0
 	var flags := floori(code)
-	var s0 := code - flags
+	var s0 := (code - flags) * (16.0 if flags >= 16 else 1.0)
+	var factor := (flags >> 4) / 16.0 if flags >= 16 else 1.0
 	var on := flags % 2 == 1
 	var dt := maxf((clock.y if floori(flags / 2.0) % 2 == 1 else clock.x) - c.r, 0.0)
 	if mode == 5:
@@ -1912,7 +1983,7 @@ static func _shader_part_pos(part: ModelLibrary.AnimPart, c: Color, clock: Vecto
 	if mode == 6:
 		x = move_toward(c.g, float(m.get_shader_parameter("anim_open")) if on else 0.0, float(m.get_shader_parameter("anim_speed")) * dt) * amount
 	else:
-		var goal := 1.0 if on else 0.0
+		var goal := factor if on else 0.0
 		var tau := 0.35 if on else 0.9
 		var e := exp(-dt / tau)
 		var speed := goal + (s0 - goal) * e
@@ -1925,7 +1996,7 @@ static func _shader_part_pos(part: ModelLibrary.AnimPart, c: Color, clock: Vecto
 		elif mode == 3:
 			x = amount * sin(loops * TAU)
 		else:
-			x = (0.5 - 0.5 * cos(loops * TAU)) * minf(speed * 3.0, 1.0)
+			x = (0.5 - 0.5 * cos(loops * TAU)) * minf(speed * (12.0 if flags >= 16 else 3.0), 1.0)
 	var slide: Vector3 = m.get_shader_parameter("anim_slide")
 	if slide != Vector3.ZERO:
 		return v + slide * x

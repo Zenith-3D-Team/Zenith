@@ -478,14 +478,46 @@ def _lod_overlay_slicing_and_ttl_jitter(cold_ref):
     _reset_lod_caches(keep_storage=True)
     _reset_find_spy()
     send({"t": "lod_sub", "act": "want", "si": 1, "res": 2, "c": [[0, 0]]})
-    burst_lods = [m for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lod"]
-    spy_tick1, j_tick1 = _read_find_spy(), _lod_job()
-    check(not burst_lods and j_tick1 is not None and int(j_tick1["step"]) <= 4
-          and len(spy_tick1["areas"]) <= 4,
-          f"lod_opt_034: overlay_cache miss slices instead of 16-strip sync burst (job={j_tick1})")
-    rest_lods = [m for m in _drain(25, port=CLIENT_PORT) if m.get("t") == "lod" and m.get("cx") == 0]
-    check(bool(rest_lods) and rest_lods[0].get("tl") == cold_ref.get("tl"),
-          "lod_opt_034: sliced overlay_cache rebuild finishes with matching tiles")
+    kept_lods, kept_ticks = [], 0
+    while not kept_lods and kept_ticks < 25:
+        kept_lods = [m for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lod"]
+        kept_ticks += 1
+    _reset_find_spy()
+    send({"t": "lod_sub", "act": "want", "si": 1, "res": 2, "c": [[0, 0]]})
+    hit_ticks = 0
+    hit_lods = []
+    while not hit_lods and hit_ticks < 25:
+        hit_lods = [m for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lod"]
+        hit_ticks += 1
+    # (A peer that loaded has storage's word that the chunk is cached, not the cache: it must end the job in the same
+    # tick as the peers that have it, so it makes the chunk whole instead of in slices.)
+    check(kept_ticks == hit_ticks and _lod_job() is None,
+          f"lod_opt_034: a chunk cached before a load is sent in the tick a warm peer sends it ({kept_ticks}, warm {hit_ticks})")
+    check(bool(kept_lods) and kept_lods[0].get("tl") == cold_ref.get("tl") and kept_lods[0].get("el") == cold_ref.get("el"),
+          "lod_opt_034: the chunk made whole after a load matches the sliced one")
+
+    # Several cached ones wanted right after a load: at most two made whole a tick.
+    four = [[cx, 0] for cx in range(4)]
+    send({"t": "lod_sub", "act": "want", "si": 1, "res": 2, "c": four})
+    _drain(30, port=CLIENT_PORT)
+    _reset_lod_caches(keep_storage=True)
+    send({"t": "lod_sub", "act": "want", "si": 1, "res": 2, "c": four})
+    whole = [len([m for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lod"]) for _ in range(20)]
+    check(sum(whole) == 4 and max(whole) <= 2, f"lod_opt_034: at most two chunks made whole a tick after a load ({whole})")
+
+    # A client's handshake (the usual thing after a load) forgets what was cached: counted and sliced again.
+    _hello("lod-034-again")
+    check(g.storage.f3d_lod is None, "lod_opt_034: a handshake forgets which far chunks are cached")
+    _drain(6)
+    send({"t": "budget", "u": 2000})
+    _reset_lod_caches(keep_storage=True)
+    _reset_find_spy()
+    send({"t": "lod_sub", "act": "want", "si": 1, "res": 2, "c": [[0, 0]]})
+    first = [m for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lod"]
+    j_first = _lod_job()
+    check(not first and j_first is not None and int(j_first["step"]) <= 4,
+          f"lod_opt_034: after a load and a handshake a chunk is made in slices (job={j_first})")
+    _drain(25, port=CLIENT_PORT)
 
     _reset_lod_caches()
     grid = [[cx, cy] for cx in range(4) for cy in range(3)]
@@ -514,11 +546,166 @@ def _lod_overlay_slicing_and_ttl_jitter(cold_ref):
     first_exp, last_exp = int(ttl_info["uniq"][0]), int(ttl_info["uniq"][-1])
     lua.execute(f"game.tick = {max(first_exp + 1, (first_exp + last_exp) // 2)}; if storage.f3d and storage.f3d.client then storage.f3d.client.last_seen = game.tick end")
     c_mid0 = _lod_counts()
+    _opt_perf("lod_keep_rows off")
     send({"t": "lod_sub", "act": "want", "si": 1, "res": 16, "c": grid})
     _drain(20, port=CLIENT_PORT)
     c_mid1 = _lod_counts()
+    _opt_perf("lod_keep_rows default")
     check(c_mid1["cache_misses"] > c_mid0["cache_misses"] and c_mid1["cache_hits"] > c_mid0["cache_hits"],
           "lod_opt_034: staggered TTL expires early chunks while keeping later chunks warm")
+
+
+def _lod_later(ticks):
+    lua.execute(f"game.tick = game.tick + {ticks}; if storage.f3d and storage.f3d.client then storage.f3d.client.last_seen = game.tick end")
+
+
+def _lod_ask(res, chunks):
+    """These chunks asked for: what came by chunk, in which tick the last did, what it cost."""
+    c0 = _lod_counts()
+    _reset_find_spy()
+    send({"t": "lod_sub", "act": "want", "si": 1, "res": res, "c": chunks})
+    got, last = {}, 0
+    for i in range(1, 60):
+        for m in _drain(1, port=CLIENT_PORT):
+            if m.get("t") == "lod":
+                got[(m["cx"], m["cy"])], last = (to_py(m.get("tl")), to_py(m.get("el"))), i
+        if len(got) == len(chunks):
+            break
+    c1, spy = _lod_counts(), _read_find_spy()
+    return got, last, {k: c1[k] - c0[k] for k in ("cache_hits", "cache_misses", "renewed")}, spy
+
+
+def _lod_keep_rows():
+    """Rows older than their minute (lod_keep_rows): counted, not read anew, while nothing changed."""
+    grid = [[cx, cy] for cx in range(4) for cy in range(3)]
+    for res, chunks in ((16, grid), (2, grid[:4])):
+        n = len(chunks)
+        _reset_lod_caches()
+        first, _, cost, _ = _lod_ask(res, chunks)
+        check(len(first) == n and cost["cache_misses"] == n, f"lod_keep_rows: res {res}: read once ({len(first)} of {n}, {cost})")
+        _, warm, _, _ = _lod_ask(res, chunks)
+        _lod_later(4300)
+        again, ticks, cost, spy = _lod_ask(res, chunks)
+        check(again == first and cost == {"cache_hits": n, "cache_misses": 0, "renewed": n} and spy["find"] == 0 and spy["count"] == n,
+              f"lod_keep_rows: res {res}: past their minute the rows stay, each chunk counted once ({cost}, {spy})")
+        check(ticks == warm, f"lod_keep_rows: res {res}: as soon as fresh ones ({ticks} ticks, {warm})")
+        # A peer that has loaded since has no rows, only storage's word for them: it sends in the same ticks and writes the same.
+        _lod_later(4300)
+        _reset_lod_caches(keep_storage=True)
+        loaded, ticks, cost, _ = _lod_ask(res, chunks)
+        check(loaded == first and cost["renewed"] == n, f"lod_keep_rows: res {res}: the same after a load ({cost})")
+        # Something built without an event: only its chunk is read again.
+        _lod_later(4300)
+        pole = spawn("small-electric-pole", chunks[1][0] * 32 + 20.5, chunks[1][1] * 32 + 20.5, force="player")
+        changed, _, cost, _ = _lod_ask(res, chunks)
+        check(cost["cache_misses"] == 1 and cost["renewed"] == n - 1 and [k for k in first if changed[k] != first[k]] == [tuple(chunks[1])],
+              f"lod_keep_rows: res {res}: where the number of things changed without an event it is read again ({cost})")
+        pole.destroy()
+        # Ten minutes after its reading a row goes in any case.
+        _lod_later(4300)
+        _lod_ask(res, chunks)
+        _lod_later(LOD_KEEP_TICKS)
+        _, _, cost, _ = _lod_ask(res, chunks)
+        check(cost["renewed"] == 0 and cost["cache_misses"] == n, f"lod_keep_rows: res {res}: all read again after ten minutes ({cost})")
+        _lod_later(4300)
+        _opt_perf("lod_keep_rows off")
+        old, _, cost, _ = _lod_ask(res, chunks)
+        check(len(old) == n and cost == {"cache_hits": 0, "cache_misses": n, "renewed": 0},
+              f"lod_keep_rows off: res {res}: read anew after a minute ({cost})")
+        _opt_perf("lod_keep_rows default")
+
+
+LOD_KEEP_TICKS = 36000
+
+
+def _lod_swaps():
+    """Something swapped for something else, as many things as before, in a chunk whose row was kept past its minute: the event
+    decides, the number only stands in where there is none. The region's count goes up, so the client asks, and gets what is there."""
+    cx, cy = 1, 1
+    x0, y0 = cx * 32, cy * 32
+    world = g.package.loaded["scripts.world"]
+    others = [[0, 1], [2, 1]]
+    F.charted["1,1"] = F.charted["0,1"] = F.charted["2,1"] = True
+
+    def here():
+        return int(F.surface.count_entities_filtered(lua.table_from(
+            {"area": lua.table_from([lua.table_from([x0, y0]), lua.table_from([x0 + 32, y0 + 32])])})))
+
+    def event(name, **fields):
+        F["raise"](name, lua.table_from({"player_index": 1, "surface_index": 1, **fields}, recursive=True))
+
+    def gone(e, by):
+        event(by, entity=e)
+        e.destroy()
+
+    def furnace(by):
+        def do(old):
+            old.destroy()  # (the weakest case: only the new one is told of)
+            new = spawn("burner-mining-drill", x0 + 20, y0 + 20, force="player")
+            event(by, entity=new, destination=new)
+            return new
+        return lambda: spawn("stone-furnace", x0 + 20, y0 + 20, force="player"), do, True
+
+    def belt(by):
+        def do(old):
+            old.direction = 8
+            event(by, entity=old, previous_direction=4)
+            return old
+        # (The far view has no directions: what is sent stays the same, but it was read again.)
+        return lambda: spawn("transport-belt", x0 + 20.5, y0 + 20.5, force="player", direction=4), do, False
+
+    def tree(cut, built):
+        def do(old):
+            gone(old, cut)
+            new = spawn("small-electric-pole", x0 + 20.5, y0 + 20.5, force="player")
+            event(built, entity=new)
+            return new
+        return lambda: spawn("tree-01", x0 + 20.5, y0 + 20.5, force="neutral"), do, True
+
+    def tiles(by):
+        def do(old):
+            # (Not up to the edge: a change within 2 tiles of it counts for the chunk next to it as well, world.bump.)
+            laid = [(x, y) for x in range(x0 + 4, x0 + 28) for y in range(y0 + 4, y0 + 28)]
+            for x, y in laid:
+                F.surface.set_tile(x, y, "stone-path")
+            event(by, tiles=[{"position": {"x": x, "y": y}, "old_tile": {"name": "grass-1"}, "name": "stone-path"} for x, y in laid])
+            return None
+        return lambda: None, do, True
+
+    cases = {f"a furnace swapped ({by})": furnace(by) for by in ("on_built_entity", "on_robot_built_entity", "on_space_platform_built_entity",
+                                                              "script_raised_built", "script_raised_revive")}
+    cases.update({f"a belt turned ({by})": belt(by) for by in ("on_player_rotated_entity", "on_player_flipped_entity")})
+    cases.update({f"a tree gone, a pole there ({cut}, {built})": tree(cut, built) for cut, built in (
+        ("on_player_mined_entity", "on_built_entity"), ("on_robot_mined_entity", "on_robot_built_entity"),
+        ("on_entity_died", "on_built_entity"), ("script_raised_destroy", "script_raised_built"))})
+    cases.update({f"the ground paved ({by})": tiles(by) for by in ("on_player_built_tile", "on_robot_built_tile",
+                                                                "on_space_platform_built_tile", "script_raised_set_tiles")})
+    for name, (before, swap, shows) in cases.items():
+        for res in (16, 2):
+            old = before()
+            _reset_lod_caches()
+            ask = [[cx, cy], *others]
+            first, _, _, _ = _lod_ask(res, ask)
+            _lod_later(4300)
+            _, _, cost, _ = _lod_ask(res, ask)  # (kept once: from here on only its count and an event speak for the row)
+            count, rev = here(), int(world.region_rev(1, 0, 0))
+            kept = cost["renewed"] == 3
+            new = swap(old)
+            same = here() == count
+            send({"t": "lod_sub", "act": "revs", "si": 1, "q": 5, "rg": [[0, 0, rev]]})
+            told = [to_py(m["l"]) for m in _drain(1, port=CLIENT_PORT) if m.get("t") == "lodr"]
+            then, _, cost, _ = _lod_ask(res, ask)
+            check(kept and same and bool(told) and told[0][:2] == [0, 0] and told[0][2] > rev,
+                  f"lod_keep_rows: {name}, res {res}: as many things as before, and the region's count tells it ({kept}, {same}, {told})")
+            check(cost["cache_misses"] == 1 and cost["cache_hits"] == 2 and (then[(cx, cy)] != first[(cx, cy)]) == shows
+                  and all(then[tuple(o)] == first[tuple(o)] for o in others),
+                  f"lod_keep_rows: {name}, res {res}: its chunk alone is read again, at once ({cost})")
+            if new is not None:
+                new.destroy()
+            else:
+                for x in range(x0, x0 + 32):
+                    for y in range(y0, y0 + 32):
+                        F.surface.set_tile(x, y, "grass-1")
 
 
 def test_lod_opt_034():
@@ -541,6 +728,8 @@ def test_lod_opt_034():
         cold_ref = _lod_cold_warm_and_count_check()
         _lod_caps_pricing_and_job_lifecycle()
         _lod_overlay_slicing_and_ttl_jitter(cold_ref)
+        _lod_keep_rows()
+        _lod_swaps()
     finally:
         _restore_find_spy()
         _opt_perf("lod_opt_034 default")
@@ -661,6 +850,15 @@ def _map_not_on_map_and_gui_noop(map_mod, world_mod):
         F["raise"]("on_gui_closed", lua.table_from({"player_index": 1, "gui_type": ent_gui, "entity": asm}))
         check(int(world_mod.counts["revs_bumps"]) > rb_g0,
               "map_inval_034: mutating recipe during GUI open still triggers world.bump on close")
+
+        asm.set_recipe("iron-gear-wheel", "rare")
+        # (get_recipe's quality is a LuaObject: userdata to type(), as in the game, for this check.)
+        lua.execute("local q = prototypes.quality.rare; _f3d_rare_was = F.userdata[q]; F.userdata[q] = true")
+        F["raise"]("on_gui_opened", lua.table_from({"player_index": 1, "gui_type": ent_gui, "entity": asm}))
+        lua.execute("F.userdata[prototypes.quality.rare] = _f3d_rare_was; _f3d_rare_was = nil")
+        sig = str(g.storage.f3d.gui_open[1].sig)
+        check("iron-gear-wheel@rare|" in sig, f"map_inval_034: the open window's signature names the recipe's quality: {sig}")
+        F["raise"]("on_gui_closed", lua.table_from({"player_index": 1, "gui_type": ent_gui, "entity": asm}))
     finally:
         lua.execute("""
           local p = prototypes.entity["stone-wall"]

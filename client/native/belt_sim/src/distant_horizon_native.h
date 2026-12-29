@@ -31,11 +31,16 @@ protected:
 public:
 	// --- lod_data.gd: bake_from_world_chunk ---
 	Array pack_bake_entities(const Array &ent_values) const;
+	Array pack_bake_entities_dict(const Dictionary &entities) const;
 	Array bake_chunk_packed(int cx, int cy, int target_res, const PackedInt32Array &tile_ids,
 			const PackedInt32Array &ent_pids, const PackedVector2Array &ent_pos,
 			const PackedInt32Array &ent_dirs, const PackedByteArray &proto_cat,
 			const PackedByteArray &proto_prio, const PackedByteArray &proto_glow,
 			const PackedByteArray &proto_hint, const PackedFloat32Array &proto_box) const;
+	// The tiles of a chunk's cells with its shores kept (far_shore.h): what bake_chunk_* give, but a cell with land and
+	// water is the commonest tile of the kind that shows. `around`: the 3 x 3 chunks' tiles row by row (the chunk at
+	// 4), empty where not loaded; `kind_of` by tile id: 0 land, 1 water, 2 empty space. Empty for cells over 8 tiles.
+	PackedInt32Array bake_tiles(int target_res, const Array &around, const PackedByteArray &kind_of) const;
 	Array bake_chunk_dict(int cx, int cy, int target_res, const PackedInt32Array &tile_ids,
 			const Dictionary &entities, const PackedByteArray &proto_cat,
 			const PackedByteArray &proto_prio, const PackedByteArray &proto_glow,
@@ -50,7 +55,7 @@ public:
 			int cone_r, int max_subs, int collar, const Vector2 &base_yr, bool per_chunk,
 			const Vector2i &g_b0, const Vector2i &g_n, const PackedFloat32Array &g_range,
 			bool fading, bool p_on, const Vector2i &p_b0, const Vector2i &p_n,
-			const PackedFloat32Array &p_range) const;
+			const PackedFloat32Array &p_range, const Vector2i &lead = Vector2i(0, 0)) const;
 	Array ground_slab_points(Object *cam_obj, double max_far, double y_lo, double y_hi) const;
 	Rect2 ground_view_rect(Object *cam_obj, double max_far, double pad, double y_lo, double y_hi) const;
 
@@ -78,13 +83,17 @@ public:
 			const Dictionary &loaded_chunks, const Dictionary &mask_levels) const;
 	Array schedule_scan(const Dictionary &sections, const Vector3 &cam_pos,
 			const Array &frustum, const Dictionary &handoff_urgent) const;
-	Array gather_section_src(Dictionary mem_chunks, Object *cache, int cx0, int cy0, int side) const;
+	// `margin`: that many chunks more on every side (the first row and column are then theirs); the third value says
+	// whether the section itself has any.
+	Array gather_section_src(Dictionary mem_chunks, Object *cache, int cx0, int cy0, int side, int margin) const;
 	bool section_uses(const PackedInt32Array &tiles, const PackedInt32Array &protos,
 			const PackedInt32Array &tile_ids, const PackedInt32Array &ent_ids) const;
 	bool runs_have(const PackedInt32Array &runs, int x) const;
 	bool runs_meet(const PackedInt32Array &runs, int a, int b) const;
 	PackedInt32Array runs_subtract(int x0, int x1, const PackedInt32Array &runs) const;
 	PackedInt32Array normalized_runs(const PackedInt32Array &runs) const;
+	Array diff_map_runs(const Dictionary &pending_rows, const Dictionary &old_rows,
+			bool was_known, const Dictionary &sections) const;
 	bool retiree_ready_scan(const Rect2i &rect, const Dictionary &sections) const;
 	bool retiree_ready_indexed(Dictionary entry, const Dictionary &sections) const;
 	Array drive_lod_sub_prepare(const Dictionary &sections, const Vector3 &cam_pos,

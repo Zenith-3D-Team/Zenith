@@ -4,193 +4,175 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>How Zenith works</title>
-<meta name="zenith-doc" content="group=Overview; order=1; summary=How Factorio, the bridge mod, localhost UDP and the Godot client fit together, with a step-through of one player action.">
+<meta name="zenith-doc" content="group=Start here; order=103; summary=Factorio runs the game; Zenith draws it in 3D and sends your moves back.">
 <style>
-:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
-h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
-p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
-.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
-.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
-.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
-table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
-
-.controls button{min-height:36px;min-width:44px}
-.fig svg.wide{min-width:780px;max-width:none}
-.box rect{fill:var(--panel);stroke:var(--line);stroke-width:1.5;cursor:pointer}.box text{fill:var(--fg);font-size:13px;pointer-events:none}.box text.h{font-weight:700;font-size:15px}
-.box:hover rect,.box:focus rect,.box.sel rect{stroke:var(--accent);stroke-width:2.5}.box:focus{outline:none}
-.ln{stroke:var(--muted);stroke-width:2;fill:none}.ln.dash{stroke-dasharray:5 4}
-.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
-.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:13px;cursor:pointer}
-.chip small{display:block;color:var(--muted);font-size:11px}
-.chip.on{border-color:var(--accent);border-width:3px;background:var(--code)}.chip.done{border-color:var(--ok)}
-.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--muted)}
-/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+#map .box{cursor:pointer}#map .box rect{fill:var(--panel);stroke:var(--line);stroke-width:1.5}#map .box:hover rect,#map .box:focus rect,#map .box.sel rect{stroke:var(--accent);stroke-width:2.5}#map .box:focus{outline:none}
+#map .game rect{stroke:var(--accent2)}#map .zen rect{stroke:var(--accent)}#map text{pointer-events:none}#map text.h{font-weight:700;font-size:16px}
 </style>
 </head>
 <body>
 <main>
 <h1>How Zenith works</h1>
-<p class="lead">Factorio keeps running the factory exactly as it always does. Zenith only watches it, draws it in 3D, and passes your key presses back.</p>
+<p class="lead">Factorio still runs your game. Zenith draws it in 3D and sends your moves back to it.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
 
-<h2>What it does and why</h2>
-<p>Factorio 2.1 runs unchanged, normally as a <em>headless server</em> (no window), or as ordinary single-player beside its own window (<em>hybrid</em> mode). A small Lua mod, the <strong>bridge</strong> (<code>mod/factorio-3d-bridge/</code>), reads the game's state every tick and sends it out over <strong>localhost UDP</strong> (messages sent as datagrams on this PC, no internet involved). A separate <strong>Godot 4 client</strong> (<code>client/</code>) receives it, draws it in 3D, and sends input back the same way. Factorio stays the simulation, so saves, mods and rules are the real game's; Zenith is a viewer and a controller.</p>
-<p>To save the bridge work, the client simulates a few things itself (belts, inserter swings, flying robots) and the bridge only sends start values and corrections. The character is not simulated: it is drawn from the game's own answers, a short fixed delay behind the game clock so its motion is even.</p>
+<div class="short"><h2>In short</h2><ul>
+<li><strong>Factorio decides everything.</strong> Your saves, mods and rules are the real game's.</li>
+<li>A small mod inside Factorio, the <strong>bridge mod</strong>, tells Zenith what is happening and passes your moves on.</li>
+<li>Add-ons and model packs change what you see in Zenith. Model packs never change the game.</li>
+<li>If Factorio runs slowly, Zenith shows a slow game too.</li>
+</ul></div>
 
-<h2>The parts, and how they connect</h2>
-<p>Tap or click any box to see what it is and where its code lives. On a phone the picture scrolls sideways inside its frame.</p>
+<h2>The parts</h2>
+<p data-web>Select a box to read what it does.</p>
 <figure class="fig">
-<svg id="map" class="wide" viewBox="0 0 980 420" role="img" aria-label="Architecture map of Zenith">
-  <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--muted)"/></marker></defs>
-  <g class="box" data-k="factorio" tabindex="0"><rect x="10" y="150" width="190" height="120" rx="8"/><text x="105" y="190" text-anchor="middle" class="h">Factorio 2.1</text><text x="105" y="212" text-anchor="middle">headless server or</text><text x="105" y="230" text-anchor="middle">single-player</text></g>
-  <g class="box" data-k="bridge" tabindex="0"><rect x="250" y="150" width="190" height="120" rx="8"/><text x="345" y="190" text-anchor="middle" class="h">Bridge mod</text><text x="345" y="212" text-anchor="middle">factorio-3d-bridge</text><text x="345" y="230" text-anchor="middle">Lua, runs inside</text></g>
-  <g class="box" data-k="relay" tabindex="0"><rect x="250" y="20" width="190" height="70" rx="8"/><text x="345" y="50" text-anchor="middle" class="h">Relay (optional)</text><text x="345" y="70" text-anchor="middle">server/relay.py, TCP 34200</text></g>
-  <g class="box" data-k="udp" tabindex="0"><rect x="490" y="165" width="120" height="90" rx="8"/><text x="550" y="195" text-anchor="middle" class="h">UDP</text><text x="550" y="215" text-anchor="middle">34200 to bridge</text><text x="550" y="233" text-anchor="middle">34201 to client</text></g>
-  <g class="box" data-k="client" tabindex="0"><rect x="660" y="110" width="310" height="200" rx="8"/><text x="815" y="138" text-anchor="middle" class="h">Godot client</text><text x="815" y="160" text-anchor="middle">autoload Bridge (net/bridge.gd)</text><text x="815" y="178" text-anchor="middle">scripts/world/*  draws the world</text><text x="815" y="196" text-anchor="middle">scripts/player/*  input, camera</text><text x="815" y="214" text-anchor="middle">scripts/ui/factorio/*  Factorio's UI</text></g>
-  <g class="box" data-k="native" tabindex="0"><rect x="660" y="330" width="150" height="75" rx="8"/><text x="735" y="360" text-anchor="middle" class="h">Native C++</text><text x="735" y="380" text-anchor="middle">client/native/belt_sim</text></g>
-  <g class="box" data-k="addons" tabindex="0"><rect x="820" y="330" width="75" height="75" rx="8"/><text x="857" y="365" text-anchor="middle" class="h">Add-ons</text></g>
-  <g class="box" data-k="packs" tabindex="0"><rect x="900" y="330" width="75" height="75" rx="8"/><text x="937" y="358" text-anchor="middle" class="h">Model</text><text x="937" y="376" text-anchor="middle" class="h">packs</text></g>
-  <g class="box" data-k="menu" tabindex="0"><rect x="660" y="20" width="310" height="70" rx="8"/><text x="815" y="50" text-anchor="middle" class="h">Boot and menu</text><text x="815" y="70" text-anchor="middle">scenes/boot.tscn, scripts/menu/*</text></g>
-  <path d="M200 210H250" class="ln" marker-end="url(#ar)" marker-start="url(#ar)"/>
-  <path d="M440 210H490" class="ln" marker-end="url(#ar)" marker-start="url(#ar)"/>
-  <path d="M610 210H660" class="ln" marker-end="url(#ar)" marker-start="url(#ar)"/>
-  <path d="M345 90V150" class="ln dash"/>
-  <path d="M735 310V330M857 310V330M937 310V330" class="ln"/>
-  <path d="M815 90V110" class="ln"/>
+<svg id="map" class="wide" viewBox="0 0 700 330" role="group" aria-label="Factorio with the bridge mod on the left, Zenith on the right, add-ons and model packs below Zenith">
+<g class="box game" data-k="factorio" tabindex="0" role="button"><rect x="10" y="20" width="220" height="90" rx="8"/><text x="120" y="56" text-anchor="middle" class="h">Factorio</text><text x="120" y="82" text-anchor="middle">runs the factory</text></g>
+<g class="box game" data-k="bridge" tabindex="0" role="button"><rect x="10" y="118" width="220" height="90" rx="8"/><text x="120" y="154" text-anchor="middle" class="h">Bridge mod</text><text x="120" y="180" text-anchor="middle">lives inside Factorio</text></g>
+<g class="box zen" data-k="zenith" tabindex="0" role="button"><rect x="460" y="20" width="230" height="188" rx="8"/><text x="575" y="80" text-anchor="middle" class="h">Zenith</text><text x="575" y="112" text-anchor="middle">draws the world in 3D</text><text x="575" y="136" text-anchor="middle">takes your keys and mouse</text></g>
+<g class="box zen" data-k="addons" tabindex="0" role="button"><rect x="460" y="250" width="110" height="66" rx="8"/><text x="515" y="288" text-anchor="middle" class="h">Add-ons</text></g>
+<g class="box zen" data-k="packs" tabindex="0" role="button"><rect x="580" y="250" width="110" height="66" rx="8"/><text x="635" y="280" text-anchor="middle" class="h">Model</text><text x="635" y="300" text-anchor="middle" class="h">packs</text></g>
+<path class="ln" d="M232 140H446"/><path d="M457 140l-13-7v14z" fill="var(--muted)"/><text x="345" y="130" text-anchor="middle">what is happening</text>
+<path class="ln" d="M458 184H244"/><path d="M233 184l13-7v14z" fill="var(--muted)"/><text x="345" y="174" text-anchor="middle">your moves</text>
+<path class="ln" d="M515 248V222M635 248V222"/><path d="M515 211l-7 13h14zM635 211l-7 13h14z" fill="var(--muted)"/>
 </svg>
-<figcaption>Solid arrows = data in both directions. The relay (dashed) only appears when the server is on another PC; the client then talks TCP to it instead of UDP to the bridge.</figcaption>
+<figcaption>Orange boxes are the game. Blue boxes are Zenith.</figcaption>
 </figure>
-<div class="callout" id="info"><strong>Tap a box.</strong></div>
+<div class="callout" id="info" aria-live="polite" data-web></div>
+<template data-launcher id="parts"><div class="tablewrap"><table>
+<tr><th>Part</th><th>What it does</th></tr>
+<tr><td><strong>Factorio</strong></td><td>Your own copy of Factorio 2.1, with or without Space Age. It runs the factory, the enemies and your mods exactly as usual. Zenith never changes Factorio's program files.</td></tr>
+<tr><td><strong>Bridge mod</strong></td><td>A small mod, called Zenith Bridge, running inside Factorio. It tells Zenith what is around you and carries out what you press. Games you start in Zenith always use the right version. If you copied the mod into Factorio yourself, copy it again after each Zenith update.</td></tr>
+<tr><td><strong>Zenith</strong></td><td>The 3D program you play in. It draws the world, shows Factorio's windows and takes your keys and mouse. It reads pictures and sounds from your Factorio install.</td></tr>
+<tr><td><strong>Add-ons</strong></td><td>Optional extras such as new looks, weather, hills and a camera tool. You switch them on or off in the Add-ons menu. Some looks, such as Cozy, are installed from the launcher's Add-ons page.</td></tr>
+<tr><td><strong>Model packs</strong></td><td>Sets of 3D models for buildings and items. You choose which packs to use and in what order.</td></tr>
+</table></div></template>
 
-<h2>One player action, step by step</h2>
-<p>Follow what happens when you hold a walk key. Tap a step, or use the buttons. The constants are the real ones from the code.</p>
-<figure class="fig">
-<div class="chips" id="chips"></div>
-<div class="controls"><button id="fprev">Back</button><button id="fplay">Play</button><button id="fnext">Step</button><span id="fcount" class="tag">step 1 / 7</span></div>
-<div class="callout" id="ftext"></div>
-<figcaption>The same path is used for every action: building, mining, opening a chest. Only the command name changes. A command in <code>PRIORITY_COMMANDS</code> (<code>bridge.gd</code>) goes out through the priority outbox.</figcaption>
-</figure>
-
-<h2>One tick of data, from the game to the screen</h2>
-<ol>
-<li>Factorio runs a tick (60 a second). The bridge's <code>on_tick</code> in <code>control.lua</code> serves each connected client in turn with its list of <strong>41 steps</strong> (<code>STEPS</code>: transport, tracker, puppet, ... mod_gui), each inside its own failure barrier (<code>barrier.lua</code>) so one failing step cannot stop the others. <code>scripts/budget.lua</code> caps the work at <strong>300 units a tick</strong> by default (settable 50 to 20,000; one unit is about one entity read, 15-30 microseconds).</li>
-<li>Each step decides whether it is due (a plain <code>game.tick % N</code>, or <code>rate.lua</code> when it can be slowed) and whether anything changed. Events from <code>tracker.lua</code> (a belt built, a machine started) are noted at once.</li>
-<li><code>transport.lua</code> packs messages into datagrams of at most 60,000 bytes (Factorio allows 65,507): JSON lines, or compact binary frames (wire version 5) when the client's hello asked for them. It sends them over UDP.</li>
-<li>On the client a thread reads the socket (<code>UdpSocketNative</code>, 8 MB receive buffer, high priority), a second thread parses (<code>wire_decode.gd</code>, native <code>WireDecodeNative</code>), and the main thread routes at most 3 ms of parsed datagrams a frame into queues. The reliable sequence number <code>r</code> is checked; a gap is answered with <code>nack</code>, then <code>resync</code>.</li>
-<li>Messages become signals; <code>scripts/world/*</code> turns entity records into MultiMesh draws per chunk (one draw call for many copies of a mesh), and the HUD and Factorio-style windows read the rest.</li>
-</ol>
-<p>Details of the messages: the page <em>The bridge and its messages</em>. Several players and the relay: <em>Multiplayer and the relay</em>.</p>
-
-<h2>How it stays in step with Factorio</h2>
+<h2>What you see in the game</h2>
 <ul>
-<li><strong>Hello and welcome.</strong> The client sends <code>hello</code> every second (<code>HELLO_INTERVAL</code>); the bridge answers with <code>welcome</code> and then streams dictionaries, the character's state and chunks a stage a tick under the work budget. With no hello for 600 ticks (10 s, <code>TIMEOUT</code> in <code>session.lua</code>) the bridge drops the client.</li>
-<li><strong>Reliable and immediate.</strong> World data (<code>chunk</code>, <code>ents</code>, <code>add</code>, <code>upd</code>, <code>del</code>, ...) is numbered with <code>r</code> and kept in a 256-frame ring per client; the client's <code>nack</code> names up to 64 missing numbers and gets exactly those frames back. Live state (<code>me</code>, <code>mv</code>, <code>bs</code>, ...) is never resent: the next update replaces it.</li>
-<li><strong>The client looks ahead only where it can be exact.</strong> It runs Factorio's belt rules itself and corrects from the bridge's reads of input spots; inserter swings and robot flights are likewise computed on the client. Everything else is shown as the game last said it.</li>
-<li><strong>When the server is slow.</strong> The client can ask the bridge for a rate level (0-3) that sends the costliest updates less often, so the game keeps its speed; your own character's update never slows. The bridge page has the table.</li>
+<li><strong>Starting from the menu</strong> (the usual way): Zenith starts Factorio for you with no window. You only see Zenith. This is called a <em>headless server</em>.</li>
+<li><strong>Hybrid single-player:</strong> you play in your own open Factorio window, and Zenith shows the same world beside it.</li>
+<li><strong>Another PC:</strong> Factorio can run elsewhere. A small relay program runs beside it and carries the messages.</li>
+<li><kbd>Ctrl</kbd>+<kbd>F9</kbd> switches to Factorio's window, for things Zenith doesn't show, such as most mods' own windows.</li>
 </ul>
 
-<h2>Changing the protocol: five places move together</h2>
-<p>The bridge and client talk in a private protocol, kept in step by hand across five places (<code>docs/PROTOCOL.md</code>, <code>AGENTS.md</code>):</p>
+<h2>How it works: one key press</h2>
+<p>This is what happens when you hold a key to walk. Building, mining and opening a chest go the same way.</p>
+<figure class="fig" data-web>
+<div class="chips" id="chips"></div>
+<div class="controls"><button id="fprev">Back</button><button id="fplay">Play</button><button id="fnext">Next</button><span id="fcount" class="tag"></span></div>
+<div class="callout" id="ftext" aria-live="polite"></div>
+</figure>
+<template data-launcher id="steps"><ol>
+<li data-who="Zenith"><b>You hold a key.</b> Zenith sees the key and turns it into a direction, following the way your camera is facing.</li>
+<li data-who="Zenith"><b>Zenith sends it.</b> It tells the bridge mod "walk this way", and repeats it several times a second while you hold the key.</li>
+<li data-who="Bridge mod"><b>The mod passes it on.</b> The mod tells your character to walk. If it stops hearing from Zenith, the character stops after half a second.</li>
+<li data-who="Factorio"><b>Factorio moves you.</b> The game moves your character with its own speed and collisions, the same as in Factorio itself.</li>
+<li data-who="Bridge mod"><b>The mod reports back.</b> About 30 times a second it tells Zenith where you are and which way you face.</li>
+<li data-who="Zenith"><b>Zenith draws it.</b> Zenith draws you a tiny moment behind the game, so the motion is even, and loads the new ground ahead.</li>
+</ol></template>
+<p>A few things move too fast to report one by one: items on belts, inserter arms and flying robots. Zenith works out their motion itself from what the game tells it, and corrects itself from the game's later reports. See <a href="belt-v2.html">Belts</a>, <a href="inserters.html">Inserters</a> and <a href="robots.html">Robots and logistics</a>.</p>
+
+<h2>If something looks wrong</h2>
+<div class="tablewrap"><table>
+<tr><th>What you see</th><th>Why, and what to do</th></tr>
+<tr><td>"Waiting for Factorio"</td><td>Zenith can't hear the game. In hybrid play, check that the bridge mod is on and Factorio has the launch option in <a href="play.html">Set up and play</a>.</td></tr>
+<tr><td>Flat ground, missing icons or no sound</td><td>Zenith can't find Factorio's files. Set the folder in <strong>Settings &gt; Factorio install</strong>, then restart Zenith.</td></tr>
+<tr><td>The whole game feels slow</td><td>Factorio itself may be behind. Turn on <strong>Show FPS/UPS</strong> in <strong>Settings &gt; Interface</strong>: UPS is the game's speed, 60 is full speed. See <a href="rendering.html">Frame rate and smoothness</a>.</td></tr>
+</table></div>
+
+<details class="tech"><summary>Technical details<span>The pieces, one tick of data, determinism and protocol rules</span></summary>
+<h3>The pieces</h3>
+<ul>
+<li><strong>Factorio 2.1</strong>, unchanged: a headless server, or your own game started with <code>--enable-lua-udp</code>.</li>
+<li><strong>Bridge mod</strong> (<code>mod/factorio-3d-bridge/</code>, Lua): reads state, sends it, carries out commands. See <a href="bridge.html">The bridge mod</a>.</li>
+<li><strong>Client</strong> (<code>client/</code>, Godot 4.8): the autoload <code>scripts/net/bridge.gd</code> owns the socket; <code>scripts/main.gd</code> builds the game scene; <code>scripts/world/</code> draws, <code>scripts/player/</code> handles input and camera, <code>scripts/ui/factorio/</code> is Factorio's windows, <code>scripts/menu/</code> the menu and server start.</li>
+<li><strong>Native library</strong> (<code>client/native/belt_sim/</code>, C++): the hot paths. See <a href="native.html">The C++ library</a>.</li>
+<li><strong>Add-ons</strong> (<code>scripts/addons/</code>, <code>docs/ADDONS.md</code>) and <strong>model packs</strong> (<code>.glb</code> files; 1 unit is 1 tile, facing north).</li>
+<li><strong>Relay</strong> (<code>server/relay.py</code>): Factorio's Lua UDP only reaches <code>127.0.0.1</code>, so for a server on another PC the client talks TCP to the relay.</li>
+</ul>
+<h3>One tick of data</h3>
+<ol>
+<li>Factorio runs a tick (60 a second). <code>on_tick</code> in <code>control.lua</code> serves each client with a fixed list of steps, each behind its own failure barrier. The list has 50 steps.</li>
+<li>Big jobs share a work budget of 300 units a tick by default (<code>scripts/budget.lua</code>).</li>
+<li><code>scripts/transport.lua</code> packs messages into datagrams, as JSON lines or binary frames. See <a href="protocol.html">Messages between game and client</a>.</li>
+<li>The client reads and parses off the main thread, then routes messages into the world and UI. A missing reliable message is asked for again (<code>nack</code>, then <code>resync</code>).</li>
+<li>Repeated models are drawn with <code>MultiMesh</code>, per chunk.</li>
+</ol>
+<h3>The walk command</h3>
+<p><code>player_input.gd</code> (<code>_update_walk</code>) sends <code>walk</code> with a direction and angle, again every 0.15 s while held. <code>walk</code> is in <code>PRIORITY_COMMANDS</code>. <code>puppet.lua</code> holds it for 30 ticks unless repeated and reports the character (<code>me</code>) every 2 ticks. Walking is not predicted on the client: it is drawn a short fixed delay behind the game clock.</p>
+<h3>Determinism</h3>
+<p>A mod's state must match on every PC in multiplayer, or the game desyncs. The bridge writes to <code>storage</code> only from events and <code>on_tick</code>, keeps only prototype-derived caches in plain Lua variables, guards reads of keys an object may not have, wraps 2.0/2.1 differences in <code>pcall</code>, and counts work in units because a mod can't read a clock. <code>tools/mod_tests/bridge_world/16_two_peer_determinism.py</code> checks that a joiner stays identical to the host.</p>
+<h3>Changing the protocol: five places</h3>
 <div class="tablewrap"><table>
 <tr><th>Place</th><th>Role</th></tr>
-<tr><td><code>mod/factorio-3d-bridge/</code></td><td>The sender (and receiver of commands).</td></tr>
-<tr><td><code>client/scripts/</code> (<code>net/bridge.gd</code>, <code>net/wire_decode.gd</code>, <code>WireDecodeNative</code>)</td><td>The receiver (and sender of commands).</td></tr>
-<tr><td><code>tools/mock_server.py</code></td><td>A fake bridge, so the client runs without Factorio.</td></tr>
-<tr><td><code>tools/protocol.py</code></td><td>The validator: <code>RELIABLE</code>, <code>IMMEDIATE</code> and <code>CLIENT</code> sets, checked against the PROTOCOL.md tables.</td></tr>
-<tr><td><code>docs/PROTOCOL.md</code></td><td>The written contract.</td></tr>
+<tr><td><code>mod/factorio-3d-bridge/</code></td><td>Sends state, receives commands</td></tr>
+<tr><td><code>client/scripts/</code> and the native decoder</td><td>Receives state, sends commands</td></tr>
+<tr><td><code>tools/mock_server.py</code></td><td>A fake bridge, to run the client without Factorio</td></tr>
+<tr><td><code>tools/protocol.py</code></td><td>The message validator</td></tr>
+<tr><td><code>docs/PROTOCOL.md</code></td><td>The written contract</td></tr>
 </table></div>
-<p>An incompatible change also raises <code>PROTOCOL</code> in <code>scripts/session.lua</code> and in <code>net/bridge.gd</code> (both are <code>1</code> today; binary frames have their own wire version, 5). A new Factorio API call used by the mod must also be added to the strict fake API in <code>tools/mod_tests/fake_factorio.lua</code>, or the mod tests fail.</p>
-
-<h2>Rules that keep the mod honest (determinism)</h2>
-<p>A Factorio mod's state must be the same on every PC in a multiplayer game, or the game desynchronises (the PCs disagree and the game is torn apart). The bridge therefore follows the rules in <code>AGENTS.md</code>: write to <code>storage</code> only from events and <code>on_tick</code>; never keep state that differs between PCs in plain Lua variables (caches of prototype data are fine, and sending UDP is safe); read missing keys of Factorio objects with a guard (reading a missing key throws); guard 2.0/2.1 differences with <code>pcall</code>. Even <code>rate.lua</code> and <code>budget.lua</code> count work in units instead of reading a clock, because a mod cannot read a clock. A test with two simulated PCs (<code>tools/mod_tests/bridge_world/16_two_peer_determinism.py</code>) checks that a joiner's storage stays identical to the host's over 600 ticks.</p>
-
-<h2>Main pieces of the client</h2>
-<div class="tablewrap"><table>
-<tr><th>Piece</th><th>What it is</th></tr>
-<tr><td>Boot and menu</td><td><code>project.godot</code> starts <code>scenes/boot.tscn</code> (loading screen, shader warm-up), then the menu (<code>scripts/menu/</code>) which makes maps, starts servers and connects.</td></tr>
-<tr><td><code>Bridge</code> (the one autoload)</td><td><code>scripts/net/bridge.gd</code>: socket, hello, decode, reliability, rate governor. Everything else reads its signals.</td></tr>
-<tr><td><code>scenes/main.tscn</code> / <code>scripts/main.gd</code></td><td>The game scene: builds the world, player, UI.</td></tr>
-<tr><td>World</td><td><code>scripts/world/</code>: chunks, belts (<code>belt_sim.gd</code>, items, lanes), inserter arms, movers, terrain, sky.</td></tr>
-<tr><td>Player</td><td><code>scripts/player/</code>: avatar, camera rig, controls, drag-building, cursor.</td></tr>
-<tr><td>Factorio's UI</td><td><code>scripts/ui/factorio/</code>: windows and hotkeys as in the game.</td></tr>
-<tr><td>Native C++ library</td><td><code>client/native/belt_sim/src/</code>, loaded through <code>client/native/belt_sim.gdextension</code>: the belt simulation and drawing, wire decoding, the UDP socket, inserter pose, chunk building, Alt-mode icons and more. GDScript twins exist and are used when a switch turns the native one off.</td></tr>
-<tr><td>Add-ons</td><td>Optional packages (Cinematic shaders, Cinematic camera, Terrain Elevation, Immersive Weather, Immersive Enemies ship bundled) that use a documented API (<code>scripts/addons/</code>, <code>docs/ADDONS.md</code>) and can send messages to their own bridge-side mod.</td></tr>
-<tr><td>Model packs</td><td><code>client/assets/models/packs/&lt;pack&gt;/&lt;prototype&gt;.glb</code>: Placeholders, Wube3DP, FUE5 (in the tree) and Vasillo's Zenith pack. 1 unit = 1 tile, origin at the footprint centre, facing north. The first pack in the chosen order with a model for a prototype wins.</td></tr>
-</table></div>
-
-<h2>Switches and key numbers</h2>
-<div class="tablewrap"><table>
-<tr><th>Switch</th><th>What it does</th></tr>
-<tr><td><code>--factorio-port=34200</code>, <code>--factorio-host=&lt;ip&gt;</code></td><td>Skip the menu and connect straight to a bridge; a host that is not this PC goes through the TCP relay.</td></tr>
-<tr><td><code>--relay</code></td><td>Force relay framing even for a local address.</td></tr>
-<tr><td><code>--port=34201</code></td><td>The client's own UDP port (it tries the next 7 when taken).</td></tr>
-<tr><td><code>--binary-messages=off</code></td><td>Ask for JSON only (the hello leaves <code>bin</code> out).</td></tr>
-<tr><td><code>--nack=off</code></td><td>No retransmission requests, only full resyncs.</td></tr>
-<tr><td><code>--udp-socket=godot</code></td><td>Godot's own socket instead of <code>UdpSocketNative</code> (default native when the library loads).</td></tr>
-<tr><td><code>--native-*</code> family (e.g. <code>--native-collect=off</code>)</td><td>Use the GDScript twin instead of the C++ one. Full list in <code>docs/SWITCHES.md</code>.</td></tr>
-<tr><td><code>/f3d-status</code>, <code>/f3d-profile</code>, <code>/f3d-rate</code>, <code>/f3d-perf</code>, <code>/f3d-bs</code></td><td>Factorio console commands (admins only in multiplayer): bridge status, per-module timing, rate level, performance switches, belt-simulation switches. See the bridge page.</td></tr>
-</table></div>
+<p>An incompatible change also raises <code>PROTOCOL</code> in <code>scripts/session.lua</code> and <code>net/bridge.gd</code>. A newly used Factorio API key must be added to <code>tools/mod_tests/fake_factorio.lua</code>.</p>
+<h3>Numbers, switches and limits</h3>
 <ul>
-<li>Ports: Factorio UDP <strong>34200</strong> (<code>--enable-lua-udp</code>), client <strong>34201</strong> (34202-34208 for further clients), normal game 34197, RCON 34198, relay TCP 34200.</li>
-<li>Positions on the wire are integers in 1/256 tile; Factorio (x east, y south) becomes Godot (x, height, y).</li>
-<li>A datagram is at most 65,507 bytes; the bridge fills batches to 60,000; big lists are split in parts of about 30 KB (<code>eprops</code>: <code>EPROPS_PART_BYTES = 30000</code>).</li>
-<li>The bridge sends <strong>141 message types</strong> (46 reliable, 95 immediate) and the client sends <strong>160 command types</strong>: counted from the <code>RELIABLE</code>, <code>IMMEDIATE</code> and <code>CLIENT</code> sets in <code>tools/protocol.py</code>.</li>
+<li>Ports: Factorio UDP <strong>34200</strong>, client <strong>34201</strong> (up to 34208 for more clients), relay TCP 34200.</li>
+<li>Positions are integers in 1/256 tile. Factorio's (x, y) becomes Godot's (x, height, y).</li>
+<li>The mod drops a client after 10 s without a <code>hello</code>.</li>
+<li><code>--factorio-host=&lt;ip&gt;</code> and <code>--factorio-port=34200</code> connect without the menu; <code>--binary-messages=off</code> asks for JSON. All switches are in <code>docs/SWITCHES.md</code>.</li>
+<li>Known limits: modded buildings without a model show as sprite cards or boxes; mods' own windows are off by default.</li>
+<li>More: <code>ARCHITECTURE.md</code>, <code>docs/RUNNING.md</code>.</li>
 </ul>
+</details>
 
-<h2>Known limits and open items</h2>
-<ul>
-<li>Hybrid single-player (your own Factorio window beside Zenith) has had little play; the headless server is the main set-up. <code>docs/RUNNING.md</code> says the hybrid mode is less battle-tested.</li>
-<li>Real Factorio joining a Zenith world (L13 in <code>STATUS.md</code>) is waiting for a test by the owner.</li>
-<li>Many recent client and bridge changes were checked headless (no window) or with the mock server only; <code>STATUS.md</code> marks each one "window check pending".</li>
-<li>Mods' own windows are off by default; unmodelled mod entities show as sprite or icon cards.</li>
-<li>The belt full-view simulation (<code>--belt-fullsim</code>) is off by default and has only had headless and mock tests.</li>
-<li>Movers (cars, trains) are streamed within 192 tiles of the camera; the map shows trains further out.</li>
-</ul>
-
-<h2>Where to look</h2>
-<ul>
-<li><code>mod/factorio-3d-bridge/control.lua</code>, <code>scripts/session.lua</code> (<code>on_packet</code>, hello/welcome), <code>scripts/transport.lua</code>, <code>scripts/budget.lua</code>, <code>scripts/rate.lua</code>, <code>scripts/barrier.lua</code> - the bridge's tick loop.</li>
-<li><code>scripts/puppet.lua</code> - the character: walking, mining, the <code>me</code> message.</li>
-<li><code>client/scripts/net/bridge.gd</code>, <code>wire_decode.gd</code>, <code>parts_join.gd</code> - receiving.</li>
-<li><code>client/scripts/main.gd</code>, <code>scripts/world/</code> - drawing; <code>scripts/player/player_input.gd</code> - keys to commands.</li>
-<li><code>client/native/belt_sim/src/*.cpp</code> - native twins.</li>
-<li><code>docs/PROTOCOL.md</code>, <code>docs/RUNNING.md</code>, <code>docs/ADDONS.md</code>, <code>docs/REPO-MAP.md</code>; PROGRESS.md entries <code>binary-step3</code> and <code>stream-stutters</code>.</li>
-</ul>
+<p class="next"><strong>Read next:</strong> <a href="play.html">Set up and play</a> · <a href="glossary.html">Words used here</a> · <a href="bridge.html">The bridge mod</a></p>
 </main>
 <script>
-var INFO={
-factorio:"Factorio 2.1 (Space Age or not), unchanged. Runs the real simulation. Headless server (server/run-server.ps1, server/run-headless.sh) or single-player started with --enable-lua-udp. Zenith never touches its files, graphics or sounds.",
-bridge:"The Lua mod factorio-3d-bridge (mod/factorio-3d-bridge/). control.lua's on_tick serves each client with 41 steps under a work budget (300 units a tick by default); scripts/session.lua handles hello/welcome and every incoming command; transport.lua sends; tracker.lua turns game events into messages.",
-relay:"server/relay.py. Factorio's Lua UDP only reaches 127.0.0.1, so for a server on another PC the relay runs beside it and the client talks TCP (34200). One local UDP port per client toward the bridge. See the multiplayer page.",
-udp:"Localhost UDP: commands go to the bridge on 34200; the bridge sends to the client on 34201 (34202-34208 for more clients). JSON lines or binary frames (0xF3 header, wire version 5); reliable messages carry a number r and are re-sent on the client's nack.",
-client:"The Godot 4.4+ client. The Bridge autoload (net/bridge.gd) is the only autoload; main.gd builds the game scene; scripts/world draws, scripts/player handles input and camera, scripts/ui/factorio is Factorio's windows.",
-native:"client/native/belt_sim/ builds one C++ library (GDExtension, client/native/belt_sim.gdextension) with the canonical belt simulation and drawing, wire decoding, the UDP socket, inserter swing and pose, chunk building, Alt-mode icon sorting and more. Each has a GDScript twin kept behind a switch.",
-addons:"Optional packages loaded by scripts/addons/ through a versioned API (docs/ADDONS.md): Cinematic shaders, Cinematic camera, Terrain Elevation, Immersive Weather, Immersive Enemies. Look and feel departures from Factorio live here.",
-packs:"Model packs under client/assets/models/packs/ (placeholders, wube3dp, fue5 in the tree; Vasillo's Zenith pack separately). 1 unit = 1 tile, origin at the footprint centre, facing north. The first pack in the chosen order with a model wins.",
-menu:"scenes/boot.tscn is the main scene (project.godot): loading screen and shader warm-up. Then scripts/menu/*: create or pick a map, start a headless server, connect, settings, add-ons window."
-};
-var boxes=document.querySelectorAll('.box'),info=document.getElementById('info');
-function pick(b){boxes.forEach(function(x){x.classList.remove('sel')});b.classList.add('sel');info.textContent=INFO[b.getAttribute('data-k')]}
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
+<script>
+(function(){
+function $(i){return document.getElementById(i)}
+var ROWS=[].slice.call($('parts').content.querySelectorAll('tr')).slice(1),INFO={};
+['factorio','bridge','zenith','addons','packs'].forEach(function(k,i){INFO[k]=[ROWS[i].cells[0].textContent,ROWS[i].cells[1].innerHTML]});
+var boxes=document.querySelectorAll('#map .box');
+function pick(b){boxes.forEach(function(x){x.classList.remove('sel')});b.classList.add('sel');var d=INFO[b.getAttribute('data-k')];$('info').innerHTML='<strong>'+d[0]+'.</strong> '+d[1]}
 boxes.forEach(function(b){b.addEventListener('click',function(){pick(b)});b.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();pick(b)}})});
-var STEPS=[
-["You hold W","client/scripts/player/player_input.gd (_update_walk) turns the keys into a direction d (a 16-way code) and an angle a, and Bridge.send()s {t: walk, d, a}. While the key stays down it sends again every 0.15 s (REPEAT), and at once when the direction changes."],
-["Command sent","net/bridge.gd send(): walk is in PRIORITY_COMMANDS, so it leaves through the priority outbox (straight onto the native socket when it can) instead of waiting behind other commands. Movement is not predicted on the client."],
-["Bridge receives","mod scripts/session.lua on_packet decodes it (a bad packet is ignored) inside a barrier and hands it to scripts/puppet.lua walk(). A walk command lasts HOLD_TICKS = 30 ticks unless repeated; a d of 16 or more means stop."],
-["Factorio moves you","puppet.lua tick_walk sets the character's walking state each tick. Factorio's own next tick simulates collisions, speed and terrain exactly as in the real game."],
-["Change noticed","Every STATE_INTERVAL = 2 ticks the bridge builds a me message (position, direction, walking, health...). rate.lua never slows it, and a changed walk sends one at once (me_now)."],
-["Message to client","transport.lua packs it with the tick's other messages into one datagram (batches up to 60,000 bytes) and sends it to the client's port, 34201 for the first client."],
-["Client draws","bridge.gd reads, parses and routes it; the avatar and camera rig move you a fixed short delay behind the game clock (GameClock.DELAY_SENDS) so the motion is even, and the world streams in the new chunks."]
-];
-var NAMES=["Key","Command","Bridge","Factorio","me","Datagram","Draw"],WHERE=["client","client","mod","game","mod","mod","client"],cur=0,timer=null,chips=document.getElementById('chips');
-STEPS.forEach(function(s,i){var b=document.createElement('button');b.type='button';b.className='chip';b.innerHTML=(i+1)+'. '+NAMES[i]+'<small>'+WHERE[i]+'</small>';b.addEventListener('click',function(){cur=i;show()});chips.appendChild(b)});
-function show(){var els=chips.children;for(var i=0;i<els.length;i++){els[i].className='chip'+(i===cur?' on':i<cur?' done':'')}document.getElementById('fcount').textContent='step '+(cur+1)+' / '+STEPS.length;document.getElementById('ftext').innerHTML='<strong>'+STEPS[cur][0]+'.</strong> '+STEPS[cur][1]}
-document.getElementById('fnext').onclick=function(){cur=(cur+1)%STEPS.length;show()};
-document.getElementById('fprev').onclick=function(){cur=(cur+STEPS.length-1)%STEPS.length;show()};
-document.getElementById('fplay').onclick=function(){var b=document.getElementById('fplay');if(timer){clearInterval(timer);timer=null;b.textContent='Play'}else{b.textContent='Pause';timer=setInterval(function(){cur=(cur+1)%STEPS.length;show()},1800)}};
+var STEPS=[].slice.call($('steps').content.querySelectorAll('li')).map(function(li){var b=li.firstChild;return [b.textContent.replace(/\.$/,''),li.getAttribute('data-who'),b.nextSibling.textContent.trim()]});
+var cur=0,timer=null,chips=$('chips');
+STEPS.forEach(function(s,i){var b=document.createElement('button');b.type='button';b.className='chip';b.innerHTML=(i+1)+'. '+s[0]+'<small>'+s[1]+'</small>';b.addEventListener('click',function(){cur=i;show()});chips.appendChild(b)});
+function show(){var els=chips.children;for(var i=0;i<els.length;i++)els[i].className='chip'+(i===cur?' on':i<cur?' done':'');$('fcount').textContent='Step '+(cur+1)+' of '+STEPS.length;$('ftext').innerHTML='<strong>'+STEPS[cur][0]+'.</strong> '+STEPS[cur][2]}
+function move(n){cur=(cur+STEPS.length+n)%STEPS.length;show()}
+$('fnext').onclick=function(){move(1)};
+$('fprev').onclick=function(){move(-1)};
+$('fplay').onclick=function(){if(timer){clearInterval(timer);timer=null;this.textContent='Play'}else{this.textContent='Pause';timer=setInterval(function(){move(1)},2500)}};
 show();pick(boxes[0]);
+})();
 </script>
 </body>
 </html>

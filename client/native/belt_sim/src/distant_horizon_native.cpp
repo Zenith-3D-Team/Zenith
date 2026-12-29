@@ -2,6 +2,8 @@
 // DistantHorizonNative: C++ hot loops for distant_horizon.gd, lod_data.gd, behind_cull.gd, view_priority.gd.
 #include "distant_horizon_native.h"
 
+#include "far_shore.h"
+
 #include <godot_cpp/classes/camera3d.hpp>
 #include <godot_cpp/classes/geometry2d.hpp>
 #include <godot_cpp/classes/node3d.hpp>
@@ -745,6 +747,18 @@ Array DistantHorizonNative::pack_bake_entities(const Array &ent_values) const {
 	return ret;
 }
 
+Array DistantHorizonNative::pack_bake_entities_dict(const Dictionary &entities) const {
+	if (entities.is_empty()) {
+		Array ret;
+		ret.resize(3);
+		ret[0] = PackedInt32Array();
+		ret[1] = PackedVector2Array();
+		ret[2] = PackedInt32Array();
+		return ret;
+	}
+	return pack_bake_entities(entities.values());
+}
+
 Array DistantHorizonNative::bake_chunk_packed(int cx, int cy, int target_res, const PackedInt32Array &tile_ids,
 		const PackedInt32Array &ent_pids, const PackedVector2Array &ent_pos,
 		const PackedInt32Array &ent_dirs, const PackedByteArray &proto_cat,
@@ -756,6 +770,69 @@ Array DistantHorizonNative::bake_chunk_packed(int cx, int cy, int target_res, co
 			cnt > 0 ? ent_pos.ptr() : nullptr,
 			cnt > 0 ? ent_dirs.ptr() : nullptr,
 			cnt, proto_cat, proto_prio, proto_glow, proto_hint, proto_box);
+}
+
+PackedInt32Array DistantHorizonNative::bake_tiles(int target_res, const Array &around, const PackedByteArray &kind_of) const {
+	PackedInt32Array out;
+	if (!(target_res == 2 || target_res == 4 || target_res == 8) || around.size() != 9) {
+		return out;
+	}
+	PackedInt32Array arrs[9];
+	const int32_t *ptrs[9] = {};
+	for (int i = 0; i < 9; i++) {
+		arrs[i] = around[i];
+		if (arrs[i].size() == DH_CHUNK * DH_CHUNK) {
+			ptrs[i] = arrs[i].ptr();
+		}
+	}
+	if (ptrs[4] == nullptr) {
+		return out;
+	}
+	const uint8_t *kinds = kind_of.ptr();
+	const int64_t n_kinds = kind_of.size();
+	FarShore shore(target_res, ptrs, kinds, n_kinds);
+	const int n = DH_CHUNK / target_res;
+	out.resize(n * n);
+	int32_t *w = out.ptrw();
+	std::vector<std::pair<int32_t, int>> counts;
+	counts.reserve(32);
+	for (int gy = 0; gy < n; gy++) {
+		for (int gx = 0; gx < n; gx++) {
+			counts.clear();
+			// [0] of any tile, [1] of the kind that shows.
+			int32_t best_tid[2] = { 0, 0 };
+			int best_cnt[2] = { -1, -1 };
+			bool seen[2] = { false, false };
+			const uint8_t shows = shore.cell(gx, gy);
+			for (int i = 0; i < target_res * target_res; i++) {
+				const int32_t tid = ptrs[4][(gy * target_res + i / target_res) * DH_CHUNK + gx * target_res + i % target_res];
+				const uint8_t kind = tid >= 0 && tid < n_kinds ? kinds[tid] : FarShore::LAND;
+				if (kind <= FarShore::WATER) {
+					seen[kind] = true;
+				}
+				int cnt = 1;
+				bool found = false;
+				for (std::pair<int32_t, int> &c : counts) {
+					if (c.first == tid) {
+						cnt = ++c.second;
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					counts.push_back({ tid, 1 });
+				}
+				for (int k = 0; k < (kind == shows ? 2 : 1); k++) {
+					if (cnt > best_cnt[k] || (cnt == best_cnt[k] && tile_beats(tid, best_tid[k]))) {
+						best_cnt[k] = cnt;
+						best_tid[k] = tid;
+					}
+				}
+			}
+			w[gy * n + gx] = best_tid[seen[0] && seen[1] ? 1 : 0];
+		}
+	}
+	return out;
 }
 
 Array DistantHorizonNative::bake_chunk_dict(int cx, int cy, int target_res, const PackedInt32Array &tile_ids,
@@ -881,7 +958,7 @@ Array DistantHorizonNative::cone_chunks(Object *cam_obj, const Vector2 &vp_size,
 		const Vector2 &base_yr, bool per_chunk,
 		const Vector2i &g_b0, const Vector2i &g_n, const PackedFloat32Array &g_range,
 		bool fading, bool p_on, const Vector2i &p_b0, const Vector2i &p_n,
-		const PackedFloat32Array &p_range) const {
+		const PackedFloat32Array &p_range, const Vector2i &lead) const {
 	Array out;
 	Camera3D *cam = Object::cast_to<Camera3D>(cam_obj);
 	if (cam == nullptr || cone_r < 0 || max_subs <= 0) {
@@ -901,56 +978,61 @@ Array DistantHorizonNative::cone_chunks(Object *cam_obj, const Vector2 &vp_size,
 	const int gr_sz = g_range.size();
 	const float *pr_p = p_range.ptr();
 	const int pr_sz = p_range.size();
+	const bool has_lead = (lead.x != 0 || lead.y != 0);
 
 	for (int i = 0; i < r_cnt; i++) {
 		const Vector2i off = ring_offsets[i];
-		if (off.x * off.x + off.y * off.y > max_d2) {
-			break;
-		}
 		const Vector2i c = cam_chunk + off;
 		if (std::max(std::abs(off.x), std::abs(off.y)) <= collar) {
 			out.append(c);
 		} else {
-			Vector2 yr = base_yr;
-			if (per_chunk) {
-				// GroundHeight.lift_range_in for Rect2(c.x*32, c.y*32, 32, 32) with BLOCK=32:
-				// single block (c.x, c.y) since floor(c*32/32)=c and floor((c*32+31.999)/32)=c.
-				double lo = std::numeric_limits<double>::infinity();
-				double hi = -std::numeric_limits<double>::infinity();
-				const int lx = c.x - g_b0.x;
-				const int lz = c.y - g_b0.y;
-				if (lx < 0 || lz < 0 || lx >= g_n.x || lz >= g_n.y) {
-					lo = std::min(lo, 0.0);
-					hi = std::max(hi, 0.0);
-				} else {
-					const int k = (lz * g_n.x + lx) * 2;
-					if (k + 1 < gr_sz) {
-						lo = std::min(lo, (double)gr_p[k]);
-						hi = std::max(hi, (double)gr_p[k + 1]);
-					}
-				}
-				if (fading) {
-					const int plx = c.x - p_b0.x;
-					const int plz = c.y - p_b0.y;
-					if (!p_on || plx < 0 || plz < 0 || plx >= p_n.x || plz >= p_n.y) {
+			if (off.x * off.x + off.y * off.y > max_d2) {
+				continue;
+			}
+			if (has_lead && std::max(std::abs(off.x - lead.x), std::abs(off.y - lead.y)) <= 1) {
+				out.append(c);
+			} else {
+				Vector2 yr = base_yr;
+				if (per_chunk) {
+					// GroundHeight.lift_range_in for Rect2(c.x*32, c.y*32, 32, 32) with BLOCK=32:
+					// single block (c.x, c.y) since floor(c*32/32)=c and floor((c*32+31.999)/32)=c.
+					double lo = std::numeric_limits<double>::infinity();
+					double hi = -std::numeric_limits<double>::infinity();
+					const int lx = c.x - g_b0.x;
+					const int lz = c.y - g_b0.y;
+					if (lx < 0 || lz < 0 || lx >= g_n.x || lz >= g_n.y) {
 						lo = std::min(lo, 0.0);
 						hi = std::max(hi, 0.0);
 					} else {
-						const int kp = (plz * p_n.x + plx) * 2;
-						if (kp + 1 < pr_sz) {
-							lo = std::min(lo, (double)pr_p[kp]);
-							hi = std::max(hi, (double)pr_p[kp + 1]);
+						const int k = (lz * g_n.x + lx) * 2;
+						if (k + 1 < gr_sz) {
+							lo = std::min(lo, (double)gr_p[k]);
+							hi = std::max(hi, (double)gr_p[k + 1]);
 						}
 					}
+					if (fading) {
+						const int plx = c.x - p_b0.x;
+						const int plz = c.y - p_b0.y;
+						if (!p_on || plx < 0 || plz < 0 || plx >= p_n.x || plz >= p_n.y) {
+							lo = std::min(lo, 0.0);
+							hi = std::max(hi, 0.0);
+						} else {
+							const int kp = (plz * p_n.x + plx) * 2;
+							if (kp + 1 < pr_sz) {
+								lo = std::min(lo, (double)pr_p[kp]);
+								hi = std::max(hi, (double)pr_p[kp + 1]);
+							}
+						}
+					}
+					const double rlo = std::floor(lo / 0.5) * 0.5;
+					const double rhi = std::ceil(hi / 0.5) * 0.5;
+					yr = Vector2((float)(-32.0 + rlo), (float)(64.0 + rhi));
 				}
-				const double rlo = std::floor(lo / 0.5) * 0.5;
-				const double rhi = std::ceil(hi / 0.5) * 0.5;
-				yr = Vector2((float)(-32.0 + rlo), (float)(64.0 + rhi));
-			}
-			const Vector3 lo((float)(c.x * 32), yr.x, (float)(c.y * 32));
-			const Vector3 hi((float)((c.x + 1) * 32), yr.y, (float)((c.y + 1) * 32));
-			if (cone_box_in_view_vec(planes, lo, hi)) {
-				out.append(c);
+				const Vector3 lo((float)(c.x * 32), yr.x, (float)(c.y * 32));
+				const Vector3 hi((float)((c.x + 1) * 32), yr.y, (float)((c.y + 1) * 32));
+				if (cone_box_in_view_vec(planes, lo, hi)) {
+					out.append(c);
+				}
 			}
 		}
 		if (out.size() >= max_subs) {
@@ -1631,19 +1713,22 @@ Array DistantHorizonNative::schedule_scan(const Dictionary &sections, const Vect
 }
 
 Array DistantHorizonNative::gather_section_src(Dictionary mem_chunks, Object *cache,
-		int cx0, int cy0, int side) const {
+		int cx0, int cy0, int side, int margin) const {
 	static const StringName sn_tiles("tiles");
 	static const StringName sn_protos("protos");
 	static const StringName sn_flags("flags");
 	static const StringName sn_get_chunk("get_chunk");
 
 	const bool has_cache = (cache != nullptr && cache->has_method(sn_get_chunk));
+	margin = std::max(margin, 0);
+	const int inner = side;
+	side += margin * 2;
 	Array src;
 	src.resize(side * side);
 	bool any = false;
 	for (int oy = 0; oy < side; oy++) {
 		for (int ox = 0; ox < side; ox++) {
-			const Vector2i c(cx0 + ox, cy0 + oy);
+			const Vector2i c(cx0 + ox - margin, cy0 + oy - margin);
 			Variant chv = mem_chunks.get(c, Variant());
 			if (chv.get_type() == Variant::NIL && has_cache) {
 				chv = cache->call(sn_get_chunk, c.x, c.y);
@@ -1664,7 +1749,7 @@ Array DistantHorizonNative::gather_section_src(Dictionary mem_chunks, Object *ca
 			slot[1] = ch->get(sn_protos);
 			slot[2] = ch->get(sn_flags);
 			src[oy * side + ox] = slot;
-			any = true;
+			any = any || (ox >= margin && oy >= margin && ox < margin + inner && oy < margin + inner);
 		}
 	}
 	Array ret;
@@ -1795,6 +1880,105 @@ PackedInt32Array DistantHorizonNative::normalized_runs(const PackedInt32Array &r
 		std::memcpy(out.ptrw(), merged.data(), sizeof(int32_t) * merged.size());
 	}
 	return out;
+}
+
+Array DistantHorizonNative::diff_map_runs(const Dictionary &pending_rows, const Dictionary &old_rows,
+		bool was_known, const Dictionary &sections) const {
+	Dictionary norm_rows;
+	Array pkeys = pending_rows.keys();
+	const int pkn = pkeys.size();
+	for (int i = 0; i < pkn; i++) {
+		const Variant &cy_v = pkeys[i];
+		Variant rv = pending_rows[cy_v];
+		PackedInt32Array runs = (rv.get_type() == Variant::PACKED_INT32_ARRAY) ? (PackedInt32Array)rv : PackedInt32Array();
+		norm_rows[cy_v] = normalized_runs(runs);
+	}
+
+	Array affected;
+	if (was_known) {
+		std::unordered_set<Vector3i, Vec3iHash> seen;
+		std::vector<int32_t> fresh;
+		for (int i = 0; i < pkn; i++) {
+			const Variant &cy_v = pkeys[i];
+			const int cy = (int)(int64_t)cy_v;
+			const PackedInt32Array new_runs = norm_rows[cy_v];
+			const int nn = new_runs.size();
+			if (nn < 2) {
+				continue;
+			}
+			Variant ov = old_rows.get(cy, Variant());
+			if (ov.get_type() != Variant::PACKED_INT32_ARRAY && cy_v.get_type() != Variant::INT) {
+				ov = old_rows.get(cy_v, Variant());
+			}
+			const PackedInt32Array old_runs = (ov.get_type() == Variant::PACKED_INT32_ARRAY)
+					? (PackedInt32Array)ov
+					: PackedInt32Array();
+			const int on = old_runs.size();
+			const int32_t *np = new_runs.ptr();
+			const int32_t *op = old_runs.ptr();
+			if (nn == on && std::memcmp(np, op, sizeof(int32_t) * (size_t)nn) == 0) {
+				continue;
+			}
+			for (int ri = 0; ri + 1 < nn; ri += 2) {
+				const int x0 = np[ri];
+				const int x1 = np[ri + 1];
+				if (x1 <= x0) {
+					continue;
+				}
+				fresh.clear();
+				int at = x0;
+				for (int oi = 0; oi + 1 < on; oi += 2) {
+					const int a = op[oi];
+					const int b = op[oi + 1];
+					if (b <= at) {
+						continue;
+					}
+					if (a >= x1) {
+						break;
+					}
+					if (a > at) {
+						fresh.push_back(at);
+						fresh.push_back(a);
+					}
+					at = std::max(at, b);
+					if (at >= x1) {
+						break;
+					}
+				}
+				if (at < x1) {
+					fresh.push_back(at);
+					fresh.push_back(x1);
+				}
+				for (size_t fi = 0; fi + 1 < fresh.size(); fi += 2) {
+					const int fx0 = fresh[fi];
+					const int fx1 = fresh[fi + 1];
+					if (fx1 <= fx0) {
+						continue;
+					}
+					for (int l = 0; l < 5; l++) {
+						const int sec = SECTION_CHUNKS[l];
+						const int sy = floor_div(cy, sec);
+						const int sx0 = floor_div(fx0, sec);
+						const int sx1 = floor_div(fx1 - 1, sec);
+						for (int sx = sx0; sx <= sx1; sx++) {
+							const Vector3i key(l, sx, sy);
+							if (seen.insert(key).second && sections.has(key)) {
+								affected.append(key);
+							}
+						}
+					}
+				}
+			}
+		}
+	} else {
+		affected = sections.keys();
+	}
+
+	Array ret;
+	ret.resize(2);
+	ret[0] = norm_rows;
+	ret[1] = affected;
+	return ret;
 }
 
 bool DistantHorizonNative::retiree_ready_scan(const Rect2i &rect, const Dictionary &sections) const {
@@ -2485,12 +2669,14 @@ Array DistantHorizonNative::collect_want_batch_impl(const Array &bucket, bool mi
 
 void DistantHorizonNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("pack_bake_entities", "ent_values"), &DistantHorizonNative::pack_bake_entities);
+	ClassDB::bind_method(D_METHOD("pack_bake_entities_dict", "entities"), &DistantHorizonNative::pack_bake_entities_dict);
 	ClassDB::bind_method(D_METHOD("bake_chunk_packed", "cx", "cy", "target_res", "tile_ids", "ent_pids", "ent_pos", "ent_dirs", "proto_cat", "proto_prio", "proto_glow", "proto_hint", "proto_box"), &DistantHorizonNative::bake_chunk_packed);
+	ClassDB::bind_method(D_METHOD("bake_tiles", "target_res", "around", "kind_of"), &DistantHorizonNative::bake_tiles);
 	ClassDB::bind_method(D_METHOD("bake_chunk_dict", "cx", "cy", "target_res", "tile_ids", "entities", "proto_cat", "proto_prio", "proto_glow", "proto_hint", "proto_box"), &DistantHorizonNative::bake_chunk_dict);
 
 	ClassDB::bind_method(D_METHOD("view_choose", "dists", "models", "cap", "slack"), &DistantHorizonNative::view_choose);
 	ClassDB::bind_method(D_METHOD("cone_planes", "cam", "vp_size", "far_tiles", "pad_deg", "margin"), &DistantHorizonNative::cone_planes);
-	ClassDB::bind_method(D_METHOD("cone_chunks", "cam", "vp_size", "ring_offsets", "cone_r", "max_subs", "collar", "base_yr", "per_chunk", "g_b0", "g_n", "g_range", "fading", "p_on", "p_b0", "p_n", "p_range"), &DistantHorizonNative::cone_chunks);
+	ClassDB::bind_method(D_METHOD("cone_chunks", "cam", "vp_size", "ring_offsets", "cone_r", "max_subs", "collar", "base_yr", "per_chunk", "g_b0", "g_n", "g_range", "fading", "p_on", "p_b0", "p_n", "p_range", "lead"), &DistantHorizonNative::cone_chunks, DEFVAL(Vector2i(0, 0)));
 	ClassDB::bind_method(D_METHOD("ground_slab_points", "cam", "max_far", "y_lo", "y_hi"), &DistantHorizonNative::ground_slab_points);
 	ClassDB::bind_method(D_METHOD("ground_view_rect", "cam", "max_far", "pad", "y_lo", "y_hi"), &DistantHorizonNative::ground_view_rect);
 
@@ -2504,12 +2690,13 @@ void DistantHorizonNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("lod0_visibility_scan", "sections", "loaded_chunks", "mask_levels", "vis_keys", "vis_incremental", "vis_full"), &DistantHorizonNative::lod0_visibility_scan);
 	ClassDB::bind_method(D_METHOD("fill_mask_bytes", "mask_origin", "mask_size", "loaded_chunks", "mask_levels"), &DistantHorizonNative::fill_mask_bytes);
 	ClassDB::bind_method(D_METHOD("schedule_scan", "sections", "cam_pos", "frustum", "handoff_urgent"), &DistantHorizonNative::schedule_scan);
-	ClassDB::bind_method(D_METHOD("gather_section_src", "mem_chunks", "cache", "cx0", "cy0", "side"), &DistantHorizonNative::gather_section_src);
+	ClassDB::bind_method(D_METHOD("gather_section_src", "mem_chunks", "cache", "cx0", "cy0", "side", "margin"), &DistantHorizonNative::gather_section_src, DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("section_uses", "tiles", "protos", "tile_ids", "ent_ids"), &DistantHorizonNative::section_uses);
 	ClassDB::bind_method(D_METHOD("runs_have", "runs", "x"), &DistantHorizonNative::runs_have);
 	ClassDB::bind_method(D_METHOD("runs_meet", "runs", "a", "b"), &DistantHorizonNative::runs_meet);
 	ClassDB::bind_method(D_METHOD("runs_subtract", "x0", "x1", "runs"), &DistantHorizonNative::runs_subtract);
 	ClassDB::bind_method(D_METHOD("normalized_runs", "runs"), &DistantHorizonNative::normalized_runs);
+	ClassDB::bind_method(D_METHOD("diff_map_runs", "pending_rows", "old_rows", "was_known", "sections"), &DistantHorizonNative::diff_map_runs);
 	ClassDB::bind_method(D_METHOD("retiree_ready_scan", "rect", "sections"), &DistantHorizonNative::retiree_ready_scan);
 	ClassDB::bind_method(D_METHOD("retiree_ready_indexed", "entry", "sections"), &DistantHorizonNative::retiree_ready_indexed);
 	ClassDB::bind_method(D_METHOD("drive_lod_sub_prepare", "sections", "cam_pos", "frustum", "now_ms", "charted_known", "map_old", "charted_sections", "charted_rows", "charted_sec_cache"), &DistantHorizonNative::drive_lod_sub_prepare);

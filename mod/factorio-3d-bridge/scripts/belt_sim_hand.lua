@@ -108,7 +108,9 @@ local function get_belt_stack_ov(e)
 end
 
 local PROTO_MAX_STACK = {}
+-- (Read once a tick: a script or a command changes it with no event, and a peer that joined since would read the new one.)
 local FORCE_STACK_BONUS = {}
+local force_bonus_t = -1
 
 local function get_max_belt_stack(proto)
   return proto.max_belt_stack_size
@@ -143,6 +145,12 @@ local function belt_stack_cap(e)
   local ok_ov, ov = pcall(get_belt_stack_ov, e)
   if ok_ov and type(ov) == "number" and ov > 0 then
     return math.max(1, math.min(mx, floor(ov)))
+  end
+  if force_bonus_t ~= game.tick then
+    force_bonus_t = game.tick
+    for k in pairs(FORCE_STACK_BONUS) do
+      FORCE_STACK_BONUS[k] = nil
+    end
   end
   local f = e.force
   local fidx = f and f.index or nil
@@ -959,9 +967,35 @@ local function judge(b, a, hs, now)
   end
 end
 
+-- A hand that holds less than at its last look, but something: put down one by one (it is at its drop end), or emptied
+-- and filled again since (it is at its pickup end): then what it holds now is a take, said here. Returns that count.
+local function refilled(b, a, dt, now)
+  if not a[2] or O.hand_held == false or O.hand_takes == false then
+    return 0
+  end
+  local g = geometry(a)
+  local ok, item, n, ql, hx, hy, name = pcall(read_hand, a[1])
+  if not (g and ok and item) then
+    return 0
+  end
+  local px, py, dx, dy = hx - g[10], hy - g[11], hx - g[12], hy - g[13]
+  if px * px + py * py >= dx * dx + dy * dy then
+    return 0
+  end
+  push(b, TAKE, a[1].unit_number, now, item, n, ql, dt, a[2], 0, 0, 0)
+  count("hand_takes")
+  count("hand_refilled")
+  a.hc, a.hi = n, item
+  if a[3] then
+    a.hp = { item, n, ql, name, hx, hy, now }
+  end
+  return n
+end
+
 -- (H.acted) An inserter's hand holds more (took) or less (put) than at its check dt ticks ago. Returns whether the
--- read of its pickup belt and of its drop belt is left out (the hand's record says it).
-function M.acted(b, a, took, put, dt)
+-- read of its pickup belt and of its drop belt is left out (the hand's record says it). `was`: what the hand held at
+-- that check, whatever it puts into (nil: not known there, then what the last call here saw, a.hc).
+function M.acted(b, a, took, put, dt, was)
   local e = a[1]
   local unit = e.unit_number
   local now = game.tick
@@ -972,12 +1006,22 @@ function M.acted(b, a, took, put, dt)
     if not ok or not item then
       a.hs = nil
       a.hp = nil
+      a.hc = nil
       drop_conf(a)
       cert_miss(b, a[2])
       cert_miss(b, a[3])
       return false, false
     end
     local had = (a.hp and a.hp[2]) or (a.hs and a.hs[3]) or 0
+    if O.hand_held ~= false then
+      -- (hp and hs are kept only for a hand that puts onto a belt. One that fills a machine said its whole hand again
+      -- at every look within a swing: 8, then 12, for 12.)
+      had = was or a.hc or had
+      if had >= n or (had > 0 and a.hi and a.hi ~= item) then
+        had = 0 -- (No more than before, or another item: the hand was emptied and filled again in between.)
+      end
+    end
+    a.hc, a.hi = n, item
     if a[2] and O.hand_takes ~= false then
       -- (uid 0: which item went isn't known without reading the lane; a read names it by its absence.)
       push(b, TAKE, unit, now, item, math.max(1, n - had), ql, dt, a[2], 0, 0, 0)
@@ -1031,6 +1075,10 @@ function M.acted(b, a, took, put, dt)
       return st.valid_for_read and st.count or 0
     end)
     cur = okc and cur or 0
+    a.hc = cur
+    if cur > 0 and refilled(b, a, dt, now) > 0 then
+      cur = 0 -- (All of the swing before is down.)
+    end
     local on_time = (not hs[5] and not hs[10]) and (hs[7] or (land > now - dt and land <= now))
     if on_time then
       if not hs[7] then
@@ -1074,6 +1122,10 @@ function M.acted(b, a, took, put, dt)
       local st = e.held_stack
       return st.valid_for_read and st.count or 0
     end)
+    a.hc = okc and cur or nil
+    if okc and cur > 0 then
+      refilled(b, a, dt, now)
+    end
     if okc and cur == 0 then
       local lf = M.leg_full(a)
       if lf > 1 then

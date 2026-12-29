@@ -367,6 +367,19 @@ const FORGET_AFTER := 10.0
 var _forget_timer := 0.0
 
 var _states := {}  # unit -> TurretState
+## Where the turrets stand, for the searches a fight asks for hundreds of times a second (flame_nozzle for every flame
+## stream, turret_near for every beam): going through all of a base's 1200 took frames of 60-240 ms.
+const PLACE_CELL := 32.0
+const NOZZLE_OUT := 4.0  # a nozzle is this near its turret's centre
+var _place_of := {}  # unit -> its centre (Vector2), of the turrets in _places
+var _places := {}  # cell -> {unit -> true}
+var _flame_places := {}  # the same, flamethrower turrets only
+var _roaming := {}  # unit -> true: a vehicle, or its name or place isn't known yet
+var _anywhere := PackedInt64Array()  # those of _roaming a search has to look at: all but the never drawn
+var _roamed := -1  # the frame _roaming was last gone through
+var _forgotten := 0  # turrets let go: with count(), it tells whether a new one has come
+var _placed_at := -1  # count() + _forgotten when the new ones were last put in their places
+var _looked_at := 0  # turrets whose state a search has read (for the tests)
 var _fx_units := {}  # unit -> true (turrets with active light, beam, or flame)
 var _clock := 0.0
 var _muzzles := {}  # model -> muzzle point in model space
@@ -386,6 +399,9 @@ var railgun_length := RAILGUN_LENGTH
 ## Laser beams from the emitter at the top front of the head; `--laser-origin=old`: from the middle
 ## of the head's foremost faces, and the game's beams (`pj`) from the turret's centre (weapon_fx.gd).
 static var laser_origin_old := Switches.has("--laser-origin=old")
+## Main-thread trim step 2 (`--native-main-trim=on|off`, default on): per-part turret metadata cache in step_group.
+static var native_main_trim := Switches.on("--native-main-trim")
+var _part_step_cache := {}  # part instance id -> [pivot, mesh, model, source, kind, clip, anchor, laser_origin_old, size, muzzle_local, pivot_inv, is_left]
 
 
 func _init() -> void:
@@ -415,7 +431,15 @@ func reset(keep_beams := false) -> void:
 	for st: TurretState in _states.values():
 		_free_nodes(st)
 	_states.clear()
+	_place_of.clear()
+	_places.clear()
+	_flame_places.clear()
+	_roaming.clear()
+	_anywhere.clear()
+	_roamed = -1
+	_placed_at = -1
 	_fx_units.clear()
+	_part_step_cache.clear()
 	if _ensure_native() != null:
 		_nat.turret_clear()
 	CombatLights.clear_shadow_source(get_instance_id())
@@ -522,17 +546,55 @@ func _dispatch_events(unit: int, ev: int) -> void:
 func step_group(group, delta: float) -> void:
 	var nat := _ensure_native()
 	var part: ModelLibrary.AnimPart = group.part
-	var size := part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
-	var cfg0: Dictionary = TURRETS.get(part.model, TURRETS["gun-turret"])
-	var kind := str(cfg0.get("kind", ""))
-	var muzzle_local := _muzzle_for_part(part, kind)
+	var size: Vector3
+	var muzzle_local: Vector3
+	var pivot_inv: Transform3D
+	var is_left: bool
+	var clip: Vector3
+	if native_main_trim:
+		var pid := part.get_instance_id()
+		var bake_empty := part.bake.is_empty()
+		var cur_clip: Vector3 = Vector3.ZERO if bake_empty else part.bake.get("action_clip", Vector3.ZERO)
+		var cur_anchor: Variant = null if bake_empty else part.bake.get("action_anchor")
+		var cached: Variant = _part_step_cache.get(pid)
+		var hit := false
+		if cached is Array:
+			var ca := cached as Array
+			if ca[0] == part.pivot and ca[1] == part.mesh and ca[2] == part.model \
+					and ca[3] == part.source and ca[4] == part.kind \
+					and ca[5] == cur_clip and ca[6] == cur_anchor and bool(ca[7]) == laser_origin_old:
+				size = ca[8] as Vector3
+				muzzle_local = ca[9] as Vector3
+				pivot_inv = ca[10] as Transform3D
+				is_left = bool(ca[11])
+				clip = cur_clip
+				hit = true
+		if not hit:
+			size = part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
+			var cfg0: Dictionary = TURRETS.get(part.model, TURRETS["gun-turret"])
+			var kind := str(cfg0.get("kind", ""))
+			muzzle_local = _muzzle_for_part(part, kind)
+			pivot_inv = part.pivot.affine_inverse()
+			is_left = head_front(part) == Vector3.LEFT
+			clip = cur_clip
+			if _part_step_cache.size() > 256:
+				_part_step_cache.clear()
+			_part_step_cache[pid] = [part.pivot, part.mesh, part.model, part.source, part.kind,
+				cur_clip, cur_anchor, laser_origin_old, size, muzzle_local, pivot_inv, is_left]
+	else:
+		size = part.mesh.get_aabb().size if part.mesh != null else Vector3.ONE
+		var cfg0: Dictionary = TURRETS.get(part.model, TURRETS["gun-turret"])
+		var kind := str(cfg0.get("kind", ""))
+		muzzle_local = _muzzle_for_part(part, kind)
+		pivot_inv = part.pivot.affine_inverse()
+		is_left = head_front(part) == Vector3.LEFT
+		clip = part.bake.get("action_clip", Vector3.ZERO)
 	var mm_rid: MultiMesh = group.mm
-	var clip: Vector3 = part.bake.get("action_clip", Vector3.ZERO)
 	if clip != Vector3.ZERO and group.clip_colors.size() != group.units.size():
 		group.clip_colors.assign(Array(group.customs))
 	var events: PackedInt64Array = nat.turrets_step_group(group.units, group.bases, group.drawn,
-		mm_rid, part.model, part.pivot, part.pivot.affine_inverse(), size,
-		head_front(part) == Vector3.LEFT, muzzle_local, delta, _clock, clip, group.clip_colors)
+		mm_rid, part.model, part.pivot, pivot_inv, size,
+		is_left, muzzle_local, delta, _clock, clip, group.clip_colors)
 	var i := 0
 	while i + 1 < events.size():
 		_dispatch_events(int(events[i]), int(events[i + 1]))
@@ -873,23 +935,94 @@ func _flame_on(st: TurretState, gcfg: Dictionary) -> void:
 func flame_nozzle(at: Vector2, reach: float) -> Array:
 	var best: TurretState = null
 	var best_score := INF
-	for u_var in _ensure_native().turret_all_units():
-		var st := state_of(int(u_var))
-		if st == null or st.muzzle == Vector3.ZERO or str(_gun_cfg(st).get("kind", st.cfg.get("kind", ""))) != "flame":
+	var best_muzzle := Vector3.ZERO
+	var nat := _ensure_native()
+	for unit: int in _placed_near(_flame_places, at, reach + NOZZLE_OUT):
+		_looked_at += 1
+		var snap: Dictionary = nat.turret_get_snapshot(unit)  # (once: each value read from a TurretState makes one)
+		var muzzle: Vector3 = snap.get("muzzle", Vector3.ZERO)
+		if muzzle == Vector3.ZERO:
 			continue
-		var to := at - Vector2(st.muzzle.x, st.muzzle.z)
+		var to := at - Vector2(muzzle.x, muzzle.z)
 		var d := to.length()
 		if d > reach:
 			continue
-		var ahead := Vector2(st.forward.x, st.forward.z)
+		var st := state_of(unit)
+		if st == null or str(_gun_cfg(st).get("kind", st.cfg.get("kind", ""))) != "flame":
+			continue
+		var forward: Vector3 = snap.get("forward", Vector3.FORWARD)
+		var ahead := Vector2(forward.x, forward.z)
 		var off := 0.0 if d < 0.5 or ahead.length() < 0.01 else absf(ahead.angle_to(to))
-		var score := off + d * 0.002 + (0.0 if st.flame_left > 0.0 or st.since_shot < 1.0 else 1.0)
+		var score := off + d * 0.002 + (0.0 if st.flame_left > 0.0 or float(snap.get("since_shot", 100.0)) < 1.0 else 1.0)
 		if score < best_score:
 			best_score = score
 			best = st
+			best_muzzle = muzzle
 	if best == null:
 		return []
-	return [best.muzzle, best.unit]
+	return [best_muzzle, best.unit]
+
+
+## The nozzle and unit of flamethrower `unit`, found for a stream before, or [] when it is gone.
+func nozzle_of(unit: int) -> Array:
+	var muzzle = muzzle_of(unit)
+	return [] if muzzle == null else [muzzle, unit]
+
+
+## The units of `cells` (_places, _flame_places) within `reach` of `at`, and the roaming ones.
+func _placed_near(cells: Dictionary, at: Vector2, reach: float) -> PackedInt64Array:
+	_place_new()
+	var out := PackedInt64Array()
+	var lo := Vector2i(((at - Vector2(reach, reach)) / PLACE_CELL).floor())
+	var hi := Vector2i(((at + Vector2(reach, reach)) / PLACE_CELL).floor())
+	var far := reach * reach
+	for cy in range(lo.y, hi.y + 1):
+		for cx in range(lo.x, hi.x + 1):
+			var here = cells.get(Vector2i(cx, cy))
+			if here == null:
+				continue
+			for unit: int in here:
+				if (_place_of[unit] as Vector2).distance_squared_to(at) <= far:
+					out.append(unit)
+	out.append_array(_anywhere)
+	return out
+
+
+## Puts turrets that have come since the last search in their places.
+func _place_new() -> void:
+	var nat := _ensure_native()
+	var come := int(nat.turret_count()) + _forgotten
+	if come != _placed_at:
+		_placed_at = come
+		for u_var in nat.turret_all_units():
+			if not _place_of.has(u_var):
+				_roaming[int(u_var)] = true
+	elif _roamed == Engine.get_process_frames():
+		return
+	_roamed = Engine.get_process_frames()
+	_anywhere.clear()
+	for unit: int in _roaming.keys():
+		var snap: Dictionary = nat.turret_get_snapshot(unit)
+		var pname := str(snap.get("name", ""))
+		if pname == "":
+			continue  # (never drawn: it has no nozzle and no centre yet)
+		if bool(snap.get("vehicle", false)):
+			_anywhere.append(unit)
+			continue
+		var place: Vector2 = snap.get("at", Vector2.INF)
+		if absf(place.x) > 1e9:  # not drawn yet: where the world has it
+			var rec = world.entities.get(unit) if world != null else null
+			if rec == null:
+				_anywhere.append(unit)
+				continue
+			place = rec.pos
+		_roaming.erase(unit)
+		_place_of[unit] = place
+		var cell := Vector2i((place / PLACE_CELL).floor())
+		for cells: Dictionary in ([_places, _flame_places] if str((TURRETS.get(pname, {}) as Dictionary).get("kind", "")) == "flame" else [_places]):
+			if not cells.has(cell):
+				cells[cell] = {}
+			cells[cell][unit] = true
 
 
 ## Whether `unit`'s shots are lit here (a turret's or vehicle's own flash light), so weapon_fx.gd
@@ -1048,6 +1181,8 @@ func _flash(st: TurretState, color: Color, energy: float) -> void:
 	st.light_color = color
 	st.light_range = FLASH_RANGE if CombatLights.old else FLASH_RANGE_NEW
 	_fx_units[st.unit] = true
+	if not FxSettings.effects_enabled:
+		return  # no flash drawn: no light of it
 	if CombatLights.old:
 		st.light_energy = maxf(st.light_energy, energy * FLASH_GAIN)
 	else:
@@ -1282,6 +1417,8 @@ func _light_landing(st: TurretState) -> void:
 		st.flame_pos = Vector3(at.x, FLAME_LANDING_HEIGHT_NEW + _ground_under(st, at), at.z)
 		st.flame_energy = FLAME_LANDING_ENERGY_NEW * CombatLights.strength * _flicker(st, 1.7)
 		st.flame_active = CombatLights.strength > 0.0
+	if not FxSettings.effects_enabled:
+		st.flame_active = false
 	if light_pool:
 		if st.flame_active and st.flame_light == null:
 			st.flame_light = _acquire_flame_light()
@@ -1372,14 +1509,17 @@ static func emitter_point(faces: PackedVector3Array, aabb: AABB, ahead: Vector3)
 func turret_near(at: Vector2, radius: float) -> int:
 	var best := 0
 	var best_d := radius * radius
-	for u_var in _ensure_native().turret_all_units():
-		var st := state_of(int(u_var))
-		if st == null or st.vehicle or st.at == Vector2.INF:
+	var nat := _ensure_native()
+	for unit: int in _placed_near(_places, at, radius + 1.0):
+		_looked_at += 1
+		var snap: Dictionary = nat.turret_get_snapshot(unit)
+		if bool(snap.get("vehicle", false)):
 			continue
-		var d := st.at.distance_squared_to(at)
+		var place: Vector2 = snap.get("at", Vector2.INF)
+		var d := place.distance_squared_to(at)
 		if d <= best_d:
 			best_d = d
-			best = st.unit
+			best = unit
 	return best
 
 
@@ -1439,7 +1579,17 @@ func _free_nodes(st: TurretState) -> void:
 func forget(unit: int) -> void:
 	_fx_units.erase(unit)
 	if _nat != null:
+		if _nat.turret_has(unit):
+			_forgotten += 1
 		_nat.turret_forget(unit)
+	if _roaming.erase(unit):
+		_roamed = -1
+	if _place_of.has(unit):
+		var cell := Vector2i(((_place_of[unit] as Vector2) / PLACE_CELL).floor())
+		_place_of.erase(unit)
+		for cells: Dictionary in [_places, _flame_places]:
+			if cells.has(cell):
+				cells[cell].erase(unit)
 	var st: TurretState = _states.get(unit)
 	if st != null:
 		_free_nodes(st)

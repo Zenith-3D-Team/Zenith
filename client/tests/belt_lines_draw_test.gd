@@ -108,6 +108,8 @@ func _init() -> void:
 	_draw_catchup()
 	_meta_after_patch(true)
 	_meta_after_patch(false)
+	_turning_belt_geo_sync()
+	_staged_camera_freed()
 	var ua := OS.get_cmdline_user_args()
 	if ua.has("--perf"):
 		_perf(1800, 200)
@@ -670,12 +672,16 @@ func _g_item(g: Dictionary, rows: PackedFloat32Array, inst: int, clock: float) -
 		var b1 := int(e1.x + 0.5)
 		var line1 := int(bl[b1 * 16] + 0.5)
 		var p1 := _g_block_place(bl, b1, t0 + 1.0) + e1.y
-		if line1 == line0 and absf(p1 - p0) <= 128.0:
+		# (--belt-blend-limit) 40 on the yellow lines, 48 on the red one, which has no step between the two
+		if line1 == line0 and absf(p1 - p0) <= 40.0:
 			return _g_point(g, line0, p0 + (p1 - p0) * f)
+		if line1 == line0 and absf(p1 - p0) <= 128.0:
+			return _g_point(g, line0, p0)
 		var a := _g_point(g, line0, p0)
 		var b := _g_point(g, line1, p1)
 		# (v2-rebuild-frame, --belt-v2-draw-jump 0.5 + --belt-v2-jump-hold=on default) farther apart: hold t0
-		if Vector2(b.x - a.x, b.z - a.z).length_squared() > 0.25:
+		var far := 40.0 / 256.0 if line1 == line0 else 0.5
+		if Vector2(b.x - a.x, b.z - a.z).length_squared() > far * far:
 			return a
 		return Vector4(lerpf(a.x, b.x, f), lerpf(a.y, b.y, f), lerpf(a.z, b.z, f), maxf(a.w, b.w))
 	return _g_point(g, line0, p0)
@@ -3008,3 +3014,98 @@ func _warm_history() -> void:
 	var gap: PackedFloat64Array = d.call("items_at", 140.0, PackedInt64Array())
 	_ok(gap.is_empty(), "expired position cannot fill the interval before return")
 	_ok(_drawn(d, 150.0)[0].has(71), "latest position survives startup churn")
+
+
+## (Bug 10) Existing belts turned between straight and curve, or rotated 90 deg, must follow the new geometry:
+## - Late update_pieces after patch (length changed) heals geo_[pi] instead of sticking on old pre-turn geometry.
+## - Pre-pushed update_pieces before patch (adapter fix) updates geo_[pi] for same-length 90 deg rotation too.
+func _turning_belt_geo_sync() -> void:
+	# (a) Straight WEST (len 256: (1.0, 0.25) -> (0.0, 0.25)) patched into NORTH->WEST left curve (len 295: (0.0, 0.25) -> (0.75, 1.0))
+	var key := 9501
+	var straight_w := PackedInt64Array([key, K_STRAIGHT, 256, 8, 0, 64, 128, 64, 256, 64])
+	var curve_nw := PackedInt64Array([key, K_CURVE, 295, 8, 0, 64, 136, 120, 192, 256])
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e.call("set_window", 32)
+	e.call("build", PackedInt64Array([key, 256, 8, -1, END_DEAD, SH_STRAIGHT]),
+			PackedInt64Array([key, 200, 951, 7, 1]), 0)
+	var d: RefCounted = ClassDB.instantiate("BeltLinesDrawNative")
+	d.call("set_meta_relay", true)
+	d.call("attach", e)
+	e.call("set_capture", d)
+	d.call("set_pieces", straight_w)
+	d.call("set_height", 0.1)
+	d.call("capture")
+	var p0_v: Variant = d.call("item_position", 951, 0.0)
+	if _ok(p0_v is Vector3, "turning(a): straight item has position"):
+		var p0: Vector3 = p0_v
+		_ok(absf(p0.z - 0.25) < 0.03, "turning(a): straight item starts on z=0.25 (got %.3f)" % p0.z)
+	# Patch FIRST, late update_pieces AFTER (simulating the race/sync bug order).
+	var pr := int(e.call("patch", PackedInt64Array([key, 295, 8, -1, END_DEAD, SH_CURVE]),
+			PackedInt64Array(), PackedInt64Array([key, 200, 951, 7, 1]), PackedInt64Array(), 1))
+	_ok(pr == 0, "turning(a): patch straight->curve incremental (%d)" % pr)
+	d.call("capture")
+	d.call("update_pieces", curve_nw)
+	e.call("step_to", 2)
+	d.call("capture")
+	var p1_v: Variant = d.call("item_position", 951, 2.0)
+	if _ok(p1_v is Vector3, "turning(a): curved item has position"):
+		var p1: Vector3 = p1_v
+		# On the curve near d=184/295, z must bend well south of straight z=0.25 (> 0.45).
+		_ok(p1.z > 0.45, "turning(a): straight->curve late meta bends south off z=0.25 (got %.3f, %.3f)" % [p1.x, p1.z])
+	# (b) Curve NORTH->WEST (len 295) patched back into straight NORTH (len 256: (0.75, 0.0) -> (0.75, 1.0))
+	var straight_n := PackedInt64Array([key, K_STRAIGHT, 256, 8, 192, 0, 192, 128, 192, 256])
+	pr = int(e.call("patch", PackedInt64Array([key, 256, 8, -1, END_DEAD, SH_STRAIGHT]),
+			PackedInt64Array(), PackedInt64Array([key, 200, 952, 7, 1]), PackedInt64Array(), 3))
+	_ok(pr == 0, "turning(b): patch curve->straight incremental (%d)" % pr)
+	d.call("capture")
+	d.call("update_pieces", straight_n)
+	e.call("step_to", 4)
+	d.call("capture")
+	var p2_v: Variant = d.call("item_position", 952, 4.0)
+	if _ok(p2_v is Vector3, "turning(b): straight-N item has position"):
+		var p2: Vector3 = p2_v
+		# On straight NORTH, x stays at 0.75 (not curving west toward x < 0.6).
+		_ok(absf(p2.x - 0.75) < 0.03, "turning(b): curve->straight late meta stays on x=0.75 (got %.3f, %.3f)" % [p2.x, p2.z])
+	# (c) Same-length 90-deg rotation: straight NORTH (len 256) -> straight EAST (len 256: (1.0, 0.75) -> (0.0, 0.75))
+	# with update_pieces pushed BEFORE patch (fixed adapter order).
+	var key_r := 9502
+	var straight_n2 := PackedInt64Array([key_r, K_STRAIGHT, 256, 8, 192, 0, 192, 128, 192, 256])
+	var straight_e := PackedInt64Array([key_r, K_STRAIGHT, 256, 8, 256, 192, 128, 192, 0, 192])
+	var e2: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	e2.call("set_window", 32)
+	e2.call("build", PackedInt64Array([key_r, 256, 8, -1, END_DEAD, SH_STRAIGHT]),
+			PackedInt64Array([key_r, 200, 953, 7, 1]), 0)
+	var d2: RefCounted = ClassDB.instantiate("BeltLinesDrawNative")
+	d2.call("set_meta_relay", true)
+	d2.call("attach", e2)
+	e2.call("set_capture", d2)
+	d2.call("set_pieces", straight_n2)
+	d2.call("set_height", 0.1)
+	d2.call("capture")
+	d2.call("update_pieces", straight_e)
+	pr = int(e2.call("patch", PackedInt64Array([key_r, 256, 8, -1, END_DEAD, SH_STRAIGHT]),
+			PackedInt64Array(), PackedInt64Array([key_r, 200, 953, 7, 1]), PackedInt64Array(), 1))
+	_ok(pr == 0, "turning(c): patch rotate 90 deg incremental (%d)" % pr)
+	d2.call("sync_geo")
+	e2.call("step_to", 2)
+	d2.call("capture")
+	var p3_v: Variant = d2.call("item_position", 953, 2.0)
+	if _ok(p3_v is Vector3, "turning(c): rotated item has position"):
+		var p3: Vector3 = p3_v
+		# On straight EAST near d=192, z must be 0.75 and x ~ 0.25 (not x=0.75).
+		_ok(absf(p3.z - 0.75) < 0.03 and p3.x < 0.5, "turning(c): pre-pushed 90 deg rotate moves item onto east belt (got %.3f, %.3f)" % [p3.x, p3.z])
+	e2.call("set_capture", null)
+	e.call("set_capture", null)
+
+
+## A staged frame whose camera was freed meanwhile is dropped by the drawing side, never handed on.
+func _staged_camera_freed() -> void:
+	var draw: Node3D = BeltLinesDraw.new()
+	var cam := Camera3D.new()
+	cam.free()
+	var got: Variant = draw.call("_apply_staged_gpu", true, cam, {}, 0, 0.0, Vector3.ZERO)
+	checks += 1
+	if typeof(got) != TYPE_BOOL or got != false:
+		fails += 1
+		print("FAIL a staged frame with a freed camera is dropped: %s" % [got])
+	draw.free()

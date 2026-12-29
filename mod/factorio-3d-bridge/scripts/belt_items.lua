@@ -36,6 +36,7 @@ local belt_sim = require("scripts.belt_sim")
 local bs_options = require("scripts.belt_sim_options")
 local bs_write = require("scripts.belt_sim_write")
 local perf = require("scripts.perf")
+local teams = require("scripts.map_teams")
 local tracker = require("scripts.tracker")
 local work_budget = require("scripts.budget")
 
@@ -134,10 +135,23 @@ end
 -- gives how it moves.
 local known = {}
 -- Lane key -> the unique ids its last full read sent (kept in `known` while it is held), and
--- lanes whose items have a quality or spoil: those are always read in full for what is sent (bq
--- and bf are whole lists every update), though counted as the check decided.
+-- lanes whose items have a quality (0) or spoil (the tick the first of them does): those are read in
+-- full for what is sent (special_due), though counted as the check decided.
 local lane_uids = {}
 local lane_special = {}
+
+-- Whether a held lane is read in full all the same: always with quality items, or spoiling ones while
+-- /f3d-perf belt_fresh is on (bq and bf are whole lists every update); else from the tick its first item
+-- spoils, which can put another item in the same place, unseen by the lane's check.
+local function special_due(p, key, now)
+  local from = lane_special[key]
+  return from and (p.belt_fresh or from <= now)
+end
+
+local function spoil_tick(stack)
+  return stack.spoil_tick
+end
+
 -- Unit number -> the belt's LuaTransportLines, for the belts the last round and this one read (a
 -- belt not read in a round is forgotten: gone, or out of the square).
 local line_cache = {}
@@ -252,7 +266,7 @@ local function find_band(round, surface)
     if #types > 0 then
       -- The belts found go in storage (the round): the remote view's filter as the game is now, not
       -- its module-local cache (map.view_filter).
-      for _, belt in pairs(map.view_only(surface.find_entities_filtered({ area = area, type = types }), true)) do
+      for _, belt in pairs(map.view_only(surface.find_entities_filtered({ area = area, type = types }), true, b)) do
         units = units + 1
         local p = belt.position
         local dx, dy = p.x - fx, p.y - fy
@@ -394,9 +408,8 @@ local function read_belt(belt, p, now, round, lanes, force)
       -- The cheap check first (storage: only game reads decide it).
       key = unit * LANE_KEYS + i
       -- A quiet lane (unchanged at its last quiet_after checks: backed up) isn't checked again within
-      -- quiet_ticks of its last check (see M.quiet_ticks). (Decided from storage only. A lane with
-      -- spoiling or quality items is still read for what is sent, bq and bf being whole lists every
-      -- update, uncounted, as a held one is.)
+      -- quiet_ticks of its last check (see M.quiet_ticks). (Decided from storage only. A lane
+      -- special_due is still read for what is sent, uncounted, as a held one is.)
       local quiet = lanes[key]
       local skip = quiet and not force and (quiet[12] or 0) >= M.quiet_after and quiet[6] and now - quiet[6] < M.quiet_ticks
         and (key + round.count) % M.lane_refresh ~= 0
@@ -406,7 +419,7 @@ local function read_belt(belt, p, now, round, lanes, force)
         keys[#keys + 1] = key
         held = held + quiet[1]
         M.counts.quiet = M.counts.quiet + 1
-        if p and lane_special[key] then
+        if p and special_due(p, key, now) then
           full = "send"
           M.counts.special = M.counts.special + 1
         else
@@ -472,7 +485,7 @@ local function read_belt(belt, p, now, round, lanes, force)
       local keys = round.ring_keys
       keys[#keys + 1] = key
       if not full and p then
-        if lane_special[key] then
+        if special_due(p, key, now) then
           full = "send"  -- read for what is sent only: counted as held
           M.counts.special = M.counts.special + 1
         else
@@ -512,7 +525,7 @@ local function read_belt(belt, p, now, round, lanes, force)
       fx, fy = d[1] * s[3], d[2] * s[3]
     end
     M.counts.full = M.counts.full + 1
-    local sent_uids, special = key and p and {}, false
+    local sent_uids, special = key and p and {}, nil
     local wrote_from = p and #p.raw
     local counted = full ~= "send"
     local first_uid, last_uid = 0, 0
@@ -573,9 +586,15 @@ local function read_belt(belt, p, now, round, lanes, force)
           p.st[j] = k[10]
           if sent_uids then
             sent_uids[#sent_uids + 1] = uid
-            special = special or k[2] or k[3] ~= "normal"
+            if k[3] ~= "normal" then
+              special = 0
+            elseif k[2] and special ~= 0 then
+              local ok, at_tick = pcall(spoil_tick, item.stack)
+              at_tick = ok and at_tick or 0
+              special = special and special < at_tick and special or at_tick
+            end
           end
-          if k[2] then
+          if k[2] and p.belt_fresh then
             local fr = spoilage.freshness(item.stack)
             if fr then
               local fresh = p.fresh
@@ -635,7 +654,7 @@ local function read_belt(belt, p, now, round, lanes, force)
     end
     if sent_uids then
       lane_uids[key] = sent_uids
-      lane_special[key] = special or nil
+      lane_special[key] = special
       if #p.raw == wrote_from then
         p.emptied[#p.emptied + 1] = key
       end
@@ -904,7 +923,7 @@ local function emit(round, now, period, lanes_left)
     transport.send_now({ t = "bq", l = quality })
   end
   bq_sent = #quality > 0
-  -- Only where something spoils, so other bases send nothing extra.
+  -- Only with /f3d-perf belt_fresh, and where something spoils.
   local per = 600  -- numbers a part: 300 items
   local parts = math.ceil(#fresh / per)
   for part = 1, parts do
@@ -1033,7 +1052,7 @@ function M.tick()
       ring_keys = {}, count = b.count or 0, prev = b.fr }
     b.round = round
     pays[s] = { id = now, raw = {}, vx = {}, vy = {}, at = {}, bodies = {}, written = 0, lk = {}, st = {}, tails = {}, emptied = {},
-      lanes = s.bl ~= nil, fresh = {}, quality = {}, seen = {}, held_only = {}, emptied_upto = {}, mark = { 0, 0, 0, 0 } }
+      lanes = s.bl ~= nil, belt_fresh = perf.on("belt_fresh"), fresh = {}, quality = {}, seen = {}, held_only = {}, emptied_upto = {}, mark = { 0, 0, 0, 0 } }
   end
   if round and not round.done then
     -- On its due tick what is left is read up to DUE_BURST slices, smooth or not; past that the
@@ -1216,7 +1235,7 @@ local function mark_far_dirty(cs, key)
 end
 
 tracker.listeners[#tracker.listeners + 1] = function(entity)
-  if not (entity and entity.valid and registry.BELT_SET[entity.type]) then
+  if not (entity and entity.valid and registry.BELT_SET[entity.type]) or teams.hides(entity) then
     return
   end
   local p = entity.position
@@ -1227,6 +1246,11 @@ tracker.listeners[#tracker.listeners + 1] = function(entity)
       mark_far_dirty(cs, key)
     end
   end
+end
+
+-- (map_teams.lua) A chunk that came into sight: another team's belts in it have not been read.
+world.sight_listeners[#world.sight_listeners + 1] = function(key)
+  mark_far_dirty(storage.f3d, key)
 end
 
 -- A full lane holds 4 items (or stacks) a belt.
@@ -1271,10 +1295,17 @@ end
 -- and fresh so walking doesn't issue duplicate `find_entities_filtered` calls. Returns cur, found_count, from_cache.
 local function far_find(surface, types, key, c, cached)
   local belts = {}
+  local hidden = teams.filter() -- (map_teams.lua: another team's belts out of sight)
+  if teams.unknown(surface, c[1], c[2]) then -- (read once it is explored: sight_listeners)
+    return { key = key, c = c, belts = belts, i = 1, l = {}, counts = {}, piles = {}, bin = transport.binary(2) or nil }, 0, true
+  end
   if cached then
     local cn = #cached
     for idx = 1, cn do
-      belts[idx] = cached[idx][1]
+      local belt = cached[idx][1]
+      if not (hidden and belt.valid and hidden(belt)) then
+        belts[#belts + 1] = belt
+      end
     end
     return { key = key, c = c, belts = belts, i = 1, l = {}, counts = {}, piles = {}, bin = transport.binary(2) or nil }, cn, true
   end
@@ -1284,7 +1315,7 @@ local function far_find(surface, types, key, c, cached)
   for idx = 1, fn do
     local belt = found[idx]
     local p = belt.position
-    if p.x >= x0 and p.x < x0 + 32 and p.y >= y0 and p.y < y0 + 32 then
+    if p.x >= x0 and p.x < x0 + 32 and p.y >= y0 and p.y < y0 + 32 and not (hidden and hidden(belt)) then
       belts[#belts + 1] = belt
     end
   end

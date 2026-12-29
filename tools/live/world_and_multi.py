@@ -179,6 +179,274 @@ def check_multi(c, hello):
     c.pump(0.5, every=hello)
 
 
+def check_shared_revs(c, hello):
+    """Row 1.5 (/f3d-perf shared_revs): a late joiner after an in-place entity rotation (same
+    entity count, bumped shared rev) receives the full chunk with the rotated entity, never stale
+    `same`; a rejoining client with the matching revision gets `same`."""
+    port2 = live_lib.SECOND_CLIENT_PORT or live_lib.CLIENT_PORT + 1
+    c2 = None
+    c3 = None
+    belt_unit = 0
+    try:
+        rcon.run("/f3d-perf shared_revs on")
+        c.send({"t": "sub", "c": []})
+        c.pump(0.4, every=hello)
+        raw = live_lib.mod_lua(
+            "local a = storage.f3d.puppet local surf = a.surface "
+            "local p = surf.find_non_colliding_position('transport-belt', { a.position.x + 3, a.position.y }, 10, 0.5) "
+            "if not p then rcon.print('0 0 0 0 0') return end "
+            "local e = surf.create_entity({ name = 'transport-belt', position = p, direction = defines.direction.north, "
+            "  force = a.force, raise_built = true }) "
+            "if not e then rcon.print('0 0 0 0 0') return end "
+            "rcon.print(e.unit_number .. ' ' .. e.position.x .. ' ' .. e.position.y .. ' ' "
+            "  .. math.floor(e.position.x / 32) .. ' ' .. math.floor(e.position.y / 32))"
+        ).strip().splitlines()[-1]
+        parts = raw.split()
+        belt_unit = int(parts[0])
+        bx, by = float(parts[1]), float(parts[2])
+        cx, cy = int(parts[3]), int(parts[4])
+        live_lib.report(belt_unit > 0, "shared_revs: placed test belt near character", raw)
+        if belt_unit <= 0:
+            return
+        c.send({"t": "sub", "c": [[cx, cy]]})
+        msgs1 = c.pump(3.0, every=hello,
+                       until=lambda m: m.get("t") == "ents" and m.get("cx") == cx and m.get("cy") == cy
+                       and m.get("part") == m.get("parts"))
+        ch1 = [m for m in live_lib.of_type(msgs1, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents1 = [e for m in live_lib.of_type(msgs1, "ents") if m.get("cx") == cx and m.get("cy") == cy for e in m.get("e", [])]
+        belt_rec1 = [e for e in ents1 if e[0] == belt_unit]
+        live_lib.report(bool(ch1) and "tiles" in ch1[-1] and bool(belt_rec1),
+                        "shared_revs: client 1 gets initial chunk and belt", f"ch={ch1[-1:]}, belt={belt_rec1[:1]}")
+        if not (ch1 and belt_rec1):
+            return
+        rs, rv0, n0 = int(ch1[-1]["rs"]), int(ch1[-1]["rv"]), int(ch1[-1]["n"])
+        proto_id = int(belt_rec1[0][1])
+
+        # Rotate the belt in place: entity count stays n0, shared revision advances.
+        c.send({"t": "rotate", "u": belt_unit, "p": proto_id, "x": int(round(bx * 256)), "y": int(round(by * 256)), "rev": 0})
+        msgs_rot = c.pump(2.0, every=hello, until=lambda m: m.get("t") == "upd" and m["e"][0] == belt_unit)
+        upds = [m["e"] for m in live_lib.of_type(msgs_rot, "upd") if m["e"][0] == belt_unit]
+        new_dir = int(upds[-1][4]) if upds else -1
+        live_lib.report(new_dir != 0 and new_dir >= 0, "shared_revs: rotating belt changes direction without changing count", str(upds[-1:]))
+
+        # Late joiner sends pre-rotation sub.h (same count n0, stale rv0) -> must get FULL chunk, never `same`.
+        c2 = live_lib.Client(live_lib.FACTORIO_PORT, port2)
+        c2.sid += "-sr-late"
+        hello2 = (1.0, {"t": "hello", "v": 1, "sid": c2.sid, "w": 1})
+        msgs_h2 = c2.pump(6.0, until=lambda m: m.get("t") == "ready",
+                          every=(1.0, {"t": "hello", "v": 1, "sid": c2.sid, "w": 0}))
+        live_lib.report(bool(live_lib.of_type(msgs_h2, "ready")), "shared_revs: late joiner completed handshake")
+        c2.send({"t": "sub", "c": [[cx, cy]], "h": [[rs, cx, cy, rv0, n0]]})
+        msgs2 = c2.pump(4.0, every=hello2,
+                        until=lambda m: m.get("t") == "ents" and m.get("cx") == cx and m.get("cy") == cy
+                        and m.get("part") == m.get("parts"))
+        ch2 = [m for m in live_lib.of_type(msgs2, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents2 = [e for m in live_lib.of_type(msgs2, "ents") if m.get("cx") == cx and m.get("cy") == cy for e in m.get("e", [])]
+        belt_rec2 = [e for e in ents2 if e[0] == belt_unit]
+        rv1 = int(ch2[-1].get("rv", -1)) if ch2 else -1
+        n1 = int(ch2[-1].get("n", -1)) if ch2 else -1
+        live_lib.report(bool(ch2) and "same" not in ch2[-1] and "tiles" in ch2[-1] and rv1 > rv0
+                        and bool(belt_rec2) and int(belt_rec2[0][4]) == new_dir,
+                        "shared_revs: late joiner after rotation gets full chunk (not stale same) with rotated belt",
+                        f"ch={ch2[-1:]}, rv0={rv0}, belt={belt_rec2[:1]}")
+
+        # Rejoin with matching (rs, rv1, n1) -> must get `same` and no `ents`.
+        c2.send({"t": "bye"})
+        c2.pump(0.4)
+        c2.sock.close()
+        c2 = None
+        c3 = live_lib.Client(live_lib.FACTORIO_PORT, port2)
+        c3.sid += "-sr-rejoin"
+        hello3 = (1.0, {"t": "hello", "v": 1, "sid": c3.sid, "w": 1})
+        c3.pump(6.0, until=lambda m: m.get("t") == "ready",
+                every=(1.0, {"t": "hello", "v": 1, "sid": c3.sid, "w": 0}))
+        c3.send({"t": "sub", "c": [[cx, cy]], "h": [[rs, cx, cy, rv1, n1]]})
+        msgs3 = c3.pump(2.0, every=hello3,
+                        until=lambda m: m.get("t") == "chunk" and m.get("cx") == cx and m.get("cy") == cy)
+        ch3 = [m for m in live_lib.of_type(msgs3, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents3 = [m for m in live_lib.of_type(msgs3, "ents") if m.get("cx") == cx and m.get("cy") == cy]
+        live_lib.report(bool(ch3) and ch3[-1].get("same") == rv1 and not ents3,
+                        "shared_revs: rejoining client with matching sub.h gets same without ents",
+                        f"ch={ch3[-1:]}, ents={len(ents3)}")
+    finally:
+        for cl in (c2, c3):
+            if cl is not None:
+                try:
+                    cl.send({"t": "bye"})
+                    cl.pump(0.3)
+                except OSError:
+                    pass
+                cl.sock.close()
+        if belt_unit > 0:
+            live_lib.destroy_units([belt_unit])
+        live_lib.mod_lua(
+            "for _, ch in pairs(storage.f3d_parked or {}) do if ch.valid then ch.destroy() end end "
+            "storage.f3d_parked = {}"
+        )
+        rcon.run("/f3d-perf shared_revs default")
+        c.pump(0.4, every=hello)
+
+
+def check_rev_silent(c, hello):
+    """Row 1.7: a chunk changed silently via `e.destroy({ raise_destroy = false })` or mod
+    `create_decoratives`/`destroy_decoratives` (no Factorio event) is never answered `same` on
+    resubscribe, and entity count drift is healed by `count_check` while subscribed."""
+    chest1 = 0
+    chest2 = 0
+    chest1_pos = None
+    chest2_pos = None
+    dec_spot = None
+    try:
+        c.send({"t": "sub", "c": []})
+        c.pump(0.4, every=hello)
+        raw = (live_lib.mod_lua(
+            "local a = storage.f3d.puppet local surf = a.surface "
+            "local cx, cy = math.floor(a.position.x / 32), math.floor(a.position.y / 32) "
+            "local mid = { cx * 32 + 16, cy * 32 + 16 } "
+            "local p1 = surf.find_non_colliding_position('wooden-chest', mid, 12, 0.5) "
+            "if not p1 or math.floor(p1.x / 32) ~= cx or math.floor(p1.y / 32) ~= cy then rcon.print('0 0 0 0 0 0 0 0') return end "
+            "local e1 = surf.create_entity({ name = 'wooden-chest', position = p1, force = a.force, raise_built = true }) "
+            "local p2 = surf.find_non_colliding_position('wooden-chest', mid, 12, 0.5) "
+            "if not p2 or math.floor(p2.x / 32) ~= cx or math.floor(p2.y / 32) ~= cy then "
+            "  if e1 and e1.valid then e1.destroy() end rcon.print('0 0 0 0 0 0 0 0') return end "
+            "local e2 = surf.create_entity({ name = 'wooden-chest', position = p2, force = a.force, raise_built = true }) "
+            "if not (e1 and e2) then rcon.print('0 0 0 0 0 0 0 0') return end "
+            "rcon.print(e1.unit_number .. ' ' .. e1.position.x .. ' ' .. e1.position.y .. ' ' "
+            ".. e2.unit_number .. ' ' .. e2.position.x .. ' ' .. e2.position.y .. ' ' .. cx .. ' ' .. cy)"
+        ).strip().splitlines() or ["0 0 0 0 0 0 0 0"])[-1]
+        parts = raw.split()
+        chest1, x1, y1 = int(parts[0]), float(parts[1]), float(parts[2])
+        chest2, x2, y2 = int(parts[3]), float(parts[4]), float(parts[5])
+        cx, cy = int(parts[6]), int(parts[7])
+        if chest1 > 0:
+            chest1_pos = (x1, y1)
+        if chest2 > 0:
+            chest2_pos = (x2, y2)
+        live_lib.report(chest1 > 0 and chest2 > 0, "rev_silent: placed two test chests in chunk", raw)
+        if chest1 <= 0 or chest2 <= 0:
+            return
+
+        c.send({"t": "sub", "c": [[cx, cy]]})
+        msgs0 = c.pump(3.0, every=hello,
+                       until=lambda m: m.get("t") == "ents" and m.get("cx") == cx and m.get("cy") == cy
+                       and m.get("part") == m.get("parts"))
+        ch0 = [m for m in live_lib.of_type(msgs0, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents0 = [e[0] for m in live_lib.of_type(msgs0, "ents") if m.get("cx") == cx and m.get("cy") == cy for e in m.get("e", [])]
+        live_lib.report(bool(ch0) and "tiles" in ch0[-1] and chest1 in ents0 and chest2 in ents0,
+                        "rev_silent: initial snapshot contains both chests", f"ch={ch0[-1:]}, has=({chest1 in ents0},{chest2 in ents0})")
+        if not ch0:
+            return
+        rs, rv0, n0 = int(ch0[-1]["rs"]), int(ch0[-1]["rv"]), int(ch0[-1]["n"])
+
+        # Unsubscribe, destroy chest1 silently (raise_destroy=false), and resubscribe with stale sub.h.
+        c.send({"t": "sub", "c": []})
+        c.pump(0.4, every=hello)
+        d1_out = (live_lib.mod_lua(
+            f"local e = storage.f3d.puppet.surface.find_entity('wooden-chest', {{ {x1}, {y1} }}) "
+            "if e and e.valid then e.destroy({ raise_destroy = false }) rcon.print('destroyed') "
+            "else rcon.print('missing') end"
+        ).strip().splitlines() or [""])[-1]
+        live_lib.report(d1_out == "destroyed", "rev_silent: silently destroyed chest1 via find_entity", d1_out)
+        if d1_out == "destroyed":
+            chest1_pos = None
+        c.send({"t": "sub", "c": [[cx, cy]], "h": [[rs, cx, cy, rv0, n0]]})
+        msgs1 = c.pump(3.0, every=hello,
+                       until=lambda m: m.get("t") == "ents" and m.get("cx") == cx and m.get("cy") == cy
+                       and m.get("part") == m.get("parts"))
+        ch1 = [m for m in live_lib.of_type(msgs1, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents1 = [e[0] for m in live_lib.of_type(msgs1, "ents") if m.get("cx") == cx and m.get("cy") == cy for e in m.get("e", [])]
+        live_lib.report(bool(ch1) and "same" not in ch1[-1] and "tiles" in ch1[-1] and int(ch1[-1]["n"]) == n0 - 1
+                        and chest2 in ents1,
+                        "rev_silent: silently destroyed chunk is never answered `same` on resubscribe",
+                        f"ch={ch1[-1:]}, expected n={n0 - 1}")
+
+        # While still subscribed, silently destroy chest2 -> count_check must heal and re-send chunk.
+        d2_out = (live_lib.mod_lua(
+            f"local e = storage.f3d.puppet.surface.find_entity('wooden-chest', {{ {x2}, {y2} }}) "
+            "if e and e.valid then e.destroy({ raise_destroy = false }) rcon.print('destroyed') "
+            "else rcon.print('missing') end"
+        ).strip().splitlines() or [""])[-1]
+        live_lib.report(d2_out == "destroyed", "rev_silent: silently destroyed chest2 via find_entity", d2_out)
+        destroyed2 = chest2
+        if d2_out == "destroyed":
+            chest2_pos = None
+        msgs2 = c.pump(6.0, every=hello,
+                       until=lambda m: m.get("t") == "ents" and m.get("cx") == cx and m.get("cy") == cy
+                       and m.get("part") == m.get("parts"))
+        ch2 = [m for m in live_lib.of_type(msgs2, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        ents2 = [e[0] for m in live_lib.of_type(msgs2, "ents") if m.get("cx") == cx and m.get("cy") == cy for e in m.get("e", [])]
+        live_lib.report(bool(ch2) and "tiles" in ch2[-1] and destroyed2 not in ents2,
+                        "rev_silent: count_check catches silent destroy while subscribed and re-sends chunk",
+                        f"ch={ch2[-1:]}, still_has={destroyed2 in ents2}")
+
+        # Silent mod decorative changes (create_decoratives / destroy_decoratives) under rev_extra_events on + dc=1.
+        rcon.run("/f3d-perf rev_extra_events on")
+        hello_dc = (1.0, dict(hello[1], dc=1))
+        c.send(hello_dc[1])
+        c.send({"t": "sub", "c": []})
+        c.pump(0.4, every=hello_dc)
+        c.send({"t": "sub", "c": [[cx, cy]]})
+        msgs_d0 = c.pump(4.0, every=hello_dc,
+                         until=lambda m: m.get("t") == "dec" and m.get("cx") == cx and m.get("cy") == cy
+                         and m.get("part") == m.get("parts"))
+        ch_d0 = [m for m in live_lib.of_type(msgs_d0, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+        dec_d0 = [m for m in live_lib.of_type(msgs_d0, "dec") if m.get("cx") == cx and m.get("cy") == cy]
+        live_lib.report(bool(ch_d0) and "tiles" in ch_d0[-1] and bool(dec_d0),
+                        "rev_silent (dec): initial chunk + dec recorded with dc=1", f"ch={ch_d0[-1:]}, decs={len(dec_d0)}")
+        if ch_d0 and dec_d0:
+            rs_d, rv_d0, n_d0 = int(ch_d0[-1]["rs"]), int(ch_d0[-1]["rv"]), int(ch_d0[-1]["n"])
+            tx, ty = cx * 32 + 16, cy * 32 + 16
+            c.send({"t": "sub", "c": []})
+            c.pump(0.4, every=hello_dc)
+            dec_name = live_lib.mod_lua(
+                f"local s = storage.f3d.puppet.surface "
+                f"local n = prototypes.decorative['green-carpet-grass'] and 'green-carpet-grass' or next(prototypes.decorative) "
+                f"if n then s.create_decoratives({{ check_collision = false, decoratives = {{ {{ name = n, position = {{ {tx}, {ty} }}, amount = 3 }} }} }}) end "
+                f"rcon.print(n or '')"
+            ).strip().splitlines()[-1]
+            if dec_name:
+                dec_spot = (tx, ty, dec_name)
+                c.send({"t": "sub", "c": [[cx, cy]], "h": [[rs_d, cx, cy, rv_d0, n_d0]]})
+                msgs_d1 = c.pump(4.0, every=hello_dc,
+                                 until=lambda m: m.get("t") == "dec" and m.get("cx") == cx and m.get("cy") == cy
+                                 and m.get("part") == m.get("parts"))
+                ch_d1 = [m for m in live_lib.of_type(msgs_d1, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+                live_lib.report(bool(ch_d1) and "same" not in ch_d1[-1] and "tiles" in ch_d1[-1] and int(ch_d1[-1]["rv"]) > rv_d0,
+                                "rev_silent (dec create): silently created decorative is never answered `same`",
+                                f"ch={ch_d1[-1:]}, rv0={rv_d0}")
+                if ch_d1 and "tiles" in ch_d1[-1]:
+                    rv_d1, n_d1 = int(ch_d1[-1]["rv"]), int(ch_d1[-1]["n"])
+                    c.send({"t": "sub", "c": []})
+                    c.pump(0.4, every=hello_dc)
+                    live_lib.mod_lua(
+                        f"storage.f3d.puppet.surface.destroy_decoratives({{ area = {{ {{ {tx} - 0.5, {ty} - 0.5 }}, {{ {tx} + 1.5, {ty} + 1.5 }} }}, name = '{dec_name}' }})"
+                    )
+                    dec_spot = None
+                    c.send({"t": "sub", "c": [[cx, cy]], "h": [[rs_d, cx, cy, rv_d1, n_d1]]})
+                    msgs_d2 = c.pump(4.0, every=hello_dc,
+                                     until=lambda m: m.get("t") == "dec" and m.get("cx") == cx and m.get("cy") == cy
+                                     and m.get("part") == m.get("parts"))
+                    ch_d2 = [m for m in live_lib.of_type(msgs_d2, "chunk") if m.get("cx") == cx and m.get("cy") == cy]
+                    live_lib.report(bool(ch_d2) and "same" not in ch_d2[-1] and "tiles" in ch_d2[-1] and int(ch_d2[-1]["rv"]) > rv_d1,
+                                    "rev_silent (dec destroy): silently destroyed decorative is never answered `same`",
+                                    f"ch={ch_d2[-1:]}, rv1={rv_d1}")
+    finally:
+        if dec_spot is not None:
+            tx, ty, dec_name = dec_spot
+            live_lib.mod_lua(
+                f"storage.f3d.puppet.surface.destroy_decoratives({{ area = {{ {{ {tx} - 0.5, {ty} - 0.5 }}, {{ {tx} + 1.5, {ty} + 1.5 }} }}, name = '{dec_name}' }})"
+            )
+        rcon.run("/f3d-perf rev_extra_events default")
+        c.send(hello[1])
+        for pos in (chest1_pos, chest2_pos):
+            if pos is not None:
+                live_lib.mod_lua(
+                    f"local e = storage.f3d.puppet.surface.find_entity('wooden-chest', {{ {pos[0]}, {pos[1]} }}) "
+                    "if e and e.valid then e.destroy() end"
+                )
+        c.pump(0.4, every=hello)
+
+
 LINK_CH = "zenith-link-test"
 
 
@@ -457,6 +725,12 @@ def check_mod_graphics(c, hello, welcome):
            "modgfx: the iron plate's icon", str(icons.get("item", {}).get("iron-plate")))
     live_lib.report(tiles.get("grass-1", {}).get("main") and tiles.get("water", {}).get("water") == 1,
            "modgfx: grass's variants and water's mask", str(tiles.get("water"))[:200])
+    liq = tiles.get("water", {}).get("liq") or []
+    live_lib.report(len(liq) == 5 and abs(liq[1] - 147 / 255) < 0.01 and liq[3] == 1, "modgfx: the water's colour", str(liq))
+    red = tiles.get("red-refined-concrete", {}).get("tint") or []
+    live_lib.report(len(red) == 3 and red[0] == 1 and red[1] < 0.3, "modgfx: a coloured floor's tint", str(red))
+    live_lib.report([tiles.get(n, {}).get("bank", [None, None])[1] for n in ("grass-1", "sand-1")] == [0, 1],
+           "modgfx: grass's bank and sand's beach", str(tiles.get("sand-1", {}).get("bank")))
     live_lib.report(len(decor) > 20, "modgfx: decoratives", str(len(decor)))
     c.send({"t": "gfx", "fp": fp, "need": [n]})
     again = [m["part"] for m in live_lib.of_type(c.pump(2.0, every=hello), "gfx")]
@@ -634,7 +908,68 @@ def check_save(c, hello):
            f"{back['items']} items, armour {back['armor']!r}")
     rcon.run("/f3d-player " + players[0])
     c.pump(8, every=hello, until=lambda m: m.get("t") == "ready")
+    # The stand-in dies: what it requests is the away player's again at once, and the next one's after the respawn.
+    asked = ("local function asks(p) local out = {} for _, s in pairs(p and p.sections or {}) do out[#out + 1] = s.group .. '/' .. tostring(s.active) "
+             "for _, f in pairs(s.filters) do if f.value then out[#out + 1] = f.value.name .. ':' .. f.min .. ':' .. tostring(f.max) end end end "
+             "return table.concat(out, ' ') end local c, p = storage.f3d.puppet, game.get_player(" + json.dumps(players[0]) + ") ")
+    want = live_lib.mod_lua(asked + "local r = c.get_requester_point() if not r then rcon.print('none') return end "
+                            "r.add_section('f3d live held').filters = { { value = { type = 'item', name = 'copper-cable', quality = 'normal', comparator = '=' }, min = 7 } } "
+                            "rcon.print(asks(r)) c.die()")
+    if want != "none":
+        theirs = live_lib.mod_lua(asked + "rcon.print(asks(p.get_requester_point()))")
+        live_lib.report("copper-cable:7" in want and theirs == want, "save: a stand-in's death gives the player its requests at once", f"{theirs[:150]} | {want[:150]}")
+        c.pump(14, every=hello)
+        again = live_lib.mod_lua(asked + "rcon.print(asks(c and c.get_requester_point()))")
+        live_lib.report(again == want, "save: the next stand-in has them", f"{again[:150]} | {want[:150]}")
     print("  players:", owner.replace("\n", " | "), "|", lines.strip().replace("\n", " | "))
+
+
+def check_saved_place(c, hello):
+    """A save made in a platform's hub, or with the map open (run against such copies: see check_save): its player is
+    recognised without /f3d-player, and is in the hub in Zenith when they were. Prints how Factorio reads them, which
+    takeover.lua body_kind and hub_of go by."""
+    player = "local p for _, q in pairs(game.players) do p = p or q end "
+    if live_lib.mod_lua(player + "rcon.print(p and not p.connected and 'away' or 'none')") != "away":
+        live_lib.report(True, "saved place: no player who is away in this save (a new map)")
+        return
+    rcon.run("/f3d-player none")
+    read = live_lib.mod_lua(player + "local function r(k) local ok, v = pcall(function() return p[k] end) "
+                            "return not ok and 'unreadable' or v == nil and 'nil' or type(v) == 'number' and v or v.name end "
+                            "local platform = p.physical_surface.platform local hub = platform and platform.hub "
+                            "local at, b = p.physical_position, hub and hub.bounding_box "
+                            "rcon.print(helpers.table_to_json({ controller = r('controller_type'), physical = r('physical_controller_type'), hub = r('hub'), "
+                            "aboard = platform ~= nil, over = b ~= nil and at.x >= b.left_top.x and at.x <= b.right_bottom.x "
+                            "and at.y >= b.left_top.y and at.y <= b.right_bottom.y }))")
+    # What they carry (-1: Factorio shows no such inventory of who is away): on the player before, on the stand-in, back.
+    count = ("local function carried(who) local out = {} for _, k in ipairs({ 'main', 'guns', 'ammo', 'armor', 'trash' }) do "
+             "local inv = who and who.get_inventory(defines.inventory['character_' .. k]) local n = inv and 0 or -1 "
+             "for _, i in pairs(inv and inv.get_contents() or {}) do n = n + i.count end out[k] = n end return out end ")
+    before = json.loads(live_lib.mod_lua(player + count + "rcon.print(helpers.table_to_json(carried(p)))") or "{}")
+    live_lib.mod_lua("storage.f3d.owner_pick, storage.f3d.owner_checked, storage.f3d.recheck = nil, nil, true")
+    c.pump(3, every=hello)
+    got = json.loads(live_lib.mod_lua("local s = storage.f3d local c = s.puppet rcon.print(helpers.table_to_json({ held = s.held_for or 0, "
+                                      "hub = c ~= nil and c.valid and c.hub ~= nil, surface = c and c.valid and c.surface.name or '' }))") or "{}")
+    was = json.loads(read or "{}")
+    live_lib.report(got.get("held", 0) > 0, "saved place: the save's player is recognised", f"{read} -> {got}")
+    live_lib.report(not was.get("aboard") or got.get("hub") is True, "saved place: saved aboard a platform, they are in its hub", f"{read} -> {got}")
+    after = json.loads(live_lib.mod_lua(count + "local c = storage.f3d.puppet rcon.print(helpers.table_to_json(carried(c and c.valid and c or nil)))") or "{}")
+    # Given back (/f3d-player none): the character itself, where it was, and stood in for once more there.
+    rcon.run("/f3d-player none")
+    if before.get("main", -1) < 0:  # (with the map open Factorio shows nothing of who is away: read behind it, then as it was)
+        before = json.loads(live_lib.mod_lua(player + count + "local at, on = p.position, p.surface p.exit_remote_view() rcon.print(helpers.table_to_json(carried(p))) "
+                                             "p.set_controller({ type = defines.controllers.remote, position = at, surface = on })") or "{}")
+    live_lib.report(before.get("main", -1) >= 0 and before == after, "saved place: with everything they carried", f"{before} -> {after}")
+    back = json.loads(live_lib.mod_lua(player + count + "local open = p.controller_type == defines.controllers.remote if open then p.exit_remote_view() end local at, c = p.physical_position, carried(p) c.surface = p.physical_surface.name "
+                                       "c.x, c.y = at.x, at.y rcon.print(helpers.table_to_json(c)) "
+                                       "if open then p.set_controller({ type = defines.controllers.remote, position = at, surface = p.physical_surface }) end") or "{}")
+    live_lib.report({k: back.get(k) for k in before} == before and back.get("surface") == got.get("surface"),
+                    "saved place: given back, the player has it all, on the same surface", f"{back}")
+    live_lib.mod_lua("storage.f3d.owner_pick, storage.f3d.owner_checked, storage.f3d.recheck = nil, nil, true")
+    c.pump(3, every=hello)
+    again = json.loads(live_lib.mod_lua(count + "local c = storage.f3d.puppet local out = carried(c and c.valid and c or nil) "
+                                        "out.hub = c ~= nil and c.valid and c.hub ~= nil rcon.print(helpers.table_to_json(out))") or "{}")
+    live_lib.report({k: again.get(k) for k in before} == before and again.get("hub") == got.get("hub"),
+                    "saved place: and stood in for again, the same", f"{again}")
 
 
 def check_join(c, hello):
@@ -742,7 +1077,7 @@ def check_steps(c, hello):
     data = os.path.join(data, "data") if data and os.path.isdir(os.path.join(data, "data")) else None
     if data:
         missing = []
-        for key, _vol, count in sounds:
+        for key, _vol, count, *_rules in sounds:
             files = key if isinstance(key, list) else (
                 [f"{key}-{i}.ogg" for i in range(1, count + 1)] if not (count == 1 and os.path.exists(os.path.join(data, key + ".ogg")))
                 else [key + ".ogg"])
@@ -759,6 +1094,66 @@ def check_steps(c, hello):
     live_lib.report(t3 == total and sorted(p3) == list(range(1, total + 1)) and p3[1].get("s") == parts[1].get("s"),
            "steps: sent again whole on a reconnect (a new sid), the same list", f"{sorted(p3)} of {t3}")
     c.pump(1.0, every=(1.0, {"t": "hello", "v": 1, "sid": c.sid, "w": 1}))
+
+
+def check_event_sounds(c):
+    """Sounds of what only the game sees (event_sounds.lua), made to happen: an agricultural tower planting and
+    harvesting, a demolisher falling below its first hurt threshold and a car running into a chest (`esnd`), a space platform made and gone
+    (`ui_sfx`), and a construction robot mending a wall (`rb` flag 2048). Needs Space Age; wrecks the ground 16 tiles
+    round the character."""
+    handshake_msgs(c)
+    hello = {"t": "hello", "v": 1, "sid": c.sid, "w": 1, "rb": 1}
+    c.send(hello)
+    c.pump(2.0)
+    lua = live_lib.mod_lua
+    lua("local c = storage.f3d.puppet local s, p, f = c.surface, c.position, c.force "
+        "for _, e in pairs(s.find_entities_filtered{ position = p, radius = 30 }) do if e.type ~= 'character' then e.destroy() end end "
+        "local tiles = {} for x = -16, 16 do for y = -16, 16 do tiles[#tiles + 1] = { name = 'grass-1', position = { p.x + x, p.y + y } } end end "
+        "s.set_tiles(tiles) "
+        "local power = s.create_entity{ name = 'electric-energy-interface', position = { p.x + 8, p.y + 8 }, force = f } "
+        "power.power_production = 10000000 power.electric_buffer_size = 1000000000 power.energy = 1000000000 "
+        "s.create_entity{ name = 'substation', position = { p.x, p.y + 4 }, force = f } "
+        "storage.f3d_live_tower = s.create_entity{ name = 'agricultural-tower', position = { p.x - 6.5, p.y + 6.5 }, force = f } "
+        "storage.f3d_live_tower.insert{ name = 'tree-seed', count = 20 } "
+        "local port = s.create_entity{ name = 'roboport', position = { p.x + 6, p.y - 3 }, force = f } port.energy = 100000000 "
+        "port.get_inventory(defines.inventory.roboport_robot).insert{ name = 'construction-robot', count = 5 } "
+        "port.get_inventory(defines.inventory.roboport_material).insert{ name = 'repair-pack', count = 20 } "
+        "for i = 0, 4 do s.create_entity{ name = 'stone-wall', position = { p.x - 4.5 + i, p.y - 8.5 }, force = f }.health = 20 end "
+        "game.speed = 3")
+    ping = (1.0, hello)
+    seen = c.pump(25.0, until=lambda m: m.get("t") == "esnd" and m.get("c") == "pl", every=ping)
+    planted = [m for m in live_lib.of_type(seen, "esnd") if m["c"] == "pl"]
+    live_lib.report(planted, "event sounds: a tower planting (`esnd` pl)", str(planted[:1]))
+    if not planted:
+        print("  INFO", lua("local t = storage.f3d_live_tower rcon.print(t.status .. ' energy ' .. t.energy)"))
+    seen += c.pump(6.0, every=ping)
+    mending = [u for m in live_lib.of_type(seen, "rb") for u in m["u"][10::11] if int(u) & 2048]
+    live_lib.report(mending, "event sounds: a robot mending says so (`rb` 2048)", f"{len(mending)} records")
+    lua("for _, p in pairs(storage.f3d_live_tower.surface.find_entities_filtered{ type = 'plant' }) do p.tick_grown = game.tick end")
+    seen = c.pump(25.0, until=lambda m: m.get("t") == "esnd" and m.get("c") == "hv", every=ping)
+    cut = [m for m in live_lib.of_type(seen, "esnd") if m["c"] == "hv"]
+    live_lib.report(cut, "event sounds: a tower harvesting (`esnd` hv)", str(cut[:1]))
+    out = lua("game.speed = 1 local c = storage.f3d.puppet local p = c.position "
+              "local u = c.surface.create_segmented_unit{ name = 'small-demolisher', position = { p.x + 12, p.y - 12 }, direction = 0 } "
+              "local was = u.health u.damage(6000, c.force, 'laser') "
+              "local now = u.health u.destroy() rcon.print(was .. ' ' .. now)")
+    seen = c.pump(3.0, every=ping)
+    hurt = [m for m in live_lib.of_type(seen, "esnd") if m["c"] == "hr"]
+    live_lib.report(hurt, "event sounds: a demolisher hurt (`esnd` hr)", f"health {out}, {hurt[:1]}")
+    lua("local c = storage.f3d.puppet local s, p = c.surface, c.position for _, e in pairs(s.find_entities_filtered{ type = 'stone-wall' }) do e.destroy() end "
+        "s.create_entity{ name = 'wooden-chest', position = { p.x + 8.5, p.y + 1.5 }, force = c.force } "
+        "local v = s.create_entity{ name = 'car', position = { p.x + 2, p.y + 1.5 }, force = c.force } v.orientation = 0.25 v.speed = 0.4")
+    seen = c.pump(3.0, every=ping)
+    crash = [m for m in live_lib.of_type(seen, "esnd") if m["c"] == "im"]
+    live_lib.report(len(crash) == 1, "event sounds: a car running into a chest (`esnd` im), once", str(crash[:2]))
+    lua("local f = storage.f3d.puppet.force local pf = f.create_space_platform{ name = 'Sound check', planet = 'nauvis', "
+        "starter_pack = 'space-platform-starter-pack' } pf.apply_starter_pack() storage.f3d_live_platform = pf")
+    seen = c.pump(3.0, every=ping)
+    lua("storage.f3d_live_platform.destroy(1) storage.f3d_live_platform = nil storage.f3d_live_tower = nil")
+    seen += c.pump(5.0, every=ping)
+    said = [m["s"] for m in live_lib.of_type(seen, "ui_sfx")]
+    live_lib.report(said == ["console_platform_created", "console_platform_destroyed"],
+                    "event sounds: a space platform made and gone (`ui_sfx`)", str(said))
 
 
 def check_as_player(c, hello):
@@ -867,7 +1262,10 @@ def lua_command(text):
     code = re.sub(r"\bgame\s*\.\s*player\s*\.\s*print\s*\(", "__zprint(", code)
     code = re.sub(r"\bgame\s*\.\s*print\s*\(", "__zgprint(", code)
     code = re.sub(r"\bgame\s*\.\s*player\b", "__zp", code)
-    return head + " " + prelude.replace("%USER%", code + "\n")
+    eq = "="
+    while f"]{eq}]" in code:
+        eq += "="
+    return head + " " + prelude.replace("%USER%", f"[{eq}[{code}\n]{eq}]")
 
 
 def check_console(c, hello, cheat=False):
@@ -888,9 +1286,18 @@ def check_console(c, hello, cheat=False):
     print(f"     (the bridge plays {'a LuaPlayer' if who == 'player' else 'its own character, no LuaPlayer'})")
 
     def ask(text, cid):
-        c.send({"t": "cmd", "id": cid, "text": text})
-        msgs = c.pump(3.0, every=hello, until=lambda m: m.get("t") == "cmdr" and m.get("id") == cid)
-        got = [m for m in live_lib.of_type(msgs, "cmdr") if m.get("id") == cid]
+        # (Asked once more only when this test itself was silent for so long that the bridge dropped it, on a busy PC, and
+        # no answer lies unread either; else no answer is a FAIL. So no command runs twice without need.)
+        answered = lambda m: m.get("t") == "cmdr" and m.get("id") == cid
+        for _ in range(2):
+            at = time.perf_counter()
+            c.send({"t": "cmd", "id": cid, "text": text})
+            msgs = c.pump(3.0, every=hello, until=answered)
+            if c.was_silent(at) and not any(answered(m) for m in msgs):
+                msgs = c.pump(3.0, every=hello, until=answered)
+            got = [m for m in msgs if answered(m)]
+            if got or not c.was_silent(at):
+                break
         return got[-1] if got else {}
     for name, cid in (("version", 901), ("seed", 902)):
         r, want = ask("/" + name, cid), rcon.run("/" + name).strip()

@@ -6,6 +6,7 @@
 local transport = require("scripts.transport")
 local world = require("scripts.world")
 local puppet = require("scripts.puppet")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -38,7 +39,7 @@ function M.query(cmd)
         local e = game.get_entity_by_unit_number(n)
         if not (e and e.valid) then
           g[#g + 1] = n
-        elseif seen(e, c.force) then
+        elseif seen(e, c.force) and not teams.hides(e, true) then
           l[#l + 1] = { n, world.fixed(e.position.x), world.fixed(e.position.y), e.surface.index }
         end
       end

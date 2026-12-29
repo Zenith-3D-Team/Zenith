@@ -16,6 +16,7 @@ extends RefCounted
 ## and returns a Control; changes are sent at once.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const Switches := preload("res://scripts/switches.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
@@ -25,6 +26,7 @@ const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const ScheduleEditor := preload("res://scripts/ui/factorio/schedule_editor.gd")
+const PlatformWindows := preload("res://scripts/ui/factorio/platform_windows.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 
 ## Factorio's platform wait conditions (WaitConditionType), in the order its menu lists them.
@@ -109,6 +111,14 @@ static func hub_request_box(screen, h: Dictionary) -> Control:
 	return c
 
 
+## True when the docked circuit window (circuit_window.gd, `gui.cc`) has this pad's settings, so the
+## window leaves out its own copy. A bridge that sends no `cc` keeps the copy, and so does
+## `--pad-circuit-side=off`.
+static func pad_circuit_docked(msg: Dictionary) -> bool:
+	var cc = msg.get("cc")
+	return cc is Dictionary and str(cc.get("o", "")) == "cargo_landing_pad" and Switches.on("--pad-circuit-side")
+
+
 ## A landing pad's circuit settings (Factorio puts them in its circuit connection panel).
 static func pad_circuit(screen, p: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
@@ -128,7 +138,10 @@ static func pad_circuit(screen, p: Dictionary) -> Control:
 static func _platform_state(screen, h: Dictionary) -> Control:
 	var box := EntityPanels.column(4)
 	var title := EntityPanels.row(8)
-	title.add_child(Kit.label(plain(str(h.get("n", "Space platform"))), "FHeading"))
+	var name_label := Kit.label(plain(str(h.get("n", "Space platform"))), "FHeading")
+	name_label.name = "PlatformName"
+	title.add_child(name_label)
+	_name_buttons(screen, h, title, name_label)
 	var state := Kit.label("")
 	state.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title.add_child(state)
@@ -147,9 +160,46 @@ static func _platform_state(screen, h: Dictionary) -> Control:
 	box.add_child(info)
 	var fuel_box := EntityPanels.column(2)
 	box.add_child(fuel_box)
-	screen.set_meta("hub_live", {"state": state, "bar": bar, "info": info, "fuel": fuel_box})
+	screen.set_meta("hub_live", {"name": name_label, "state": state, "bar": bar, "info": info, "fuel": fuel_box})
 	refresh(screen, {"hub": h})
 	return EntityPanels.pane(box)
+
+
+## At the platform's name, as Factorio's hub has them: the pencil (a text box in the name's place until Enter) and the
+## bin. Not with an older bridge.
+static func _name_buttons(screen, h: Dictionary, row: HBoxContainer, label: Label) -> void:
+	var windows = screen.get("platform_windows")
+	if windows == null or not windows.can_edit():
+		return
+	var index := int(h.get("i", 0))
+	var field := MenuKit.textbox("")
+	field.name = "PlatformNameField"
+	field.visible = false
+	field.custom_minimum_size.x = Kit.px(170)
+	var done := func() -> void:
+		field.visible = false
+		label.visible = true
+	var renamed := func(text: String) -> void:
+		var new_name := PlatformWindows.clean_name(text)
+		if new_name != "" and new_name != str(field.get_meta("was", "")):
+			label.text = plain(new_name)
+			Bridge.send({"t": "plat_name", "i": index, "n": new_name})
+		done.call()
+		field.release_focus()
+	EntityPanels.send_text_when_left(field, renamed, Callable(), func() -> bool: return screen.picker != null and screen.picker.writes_into(field))
+	LogicKit.icon_textbox(field, screen, "platform_name")
+	row.add_child(field)
+	var rename := LogicKit.rename_button(PlatformWindows.words("gui-permissions-names.RenameSpacePlatform", "Rename space platform"), func() -> void:
+		var now: Dictionary = screen._last.get("hub") if screen._last.get("hub") is Dictionary else h
+		field.text = str(now.get("n", ""))
+		field.set_meta("was", field.text)
+		label.visible = false
+		field.visible = true
+		field.grab_focus()
+		field.select_all())
+	rename.name = "RenamePlatform"
+	row.add_child(rename)
+	row.add_child(windows.bin_button(index, str(h.get("n", ""))))
 
 
 ## Updates the hub's moving parts from a new `gui` (machine_screen.gd calls it every message).
@@ -158,6 +208,7 @@ static func refresh(screen, msg: Dictionary) -> void:
 	var h = msg.get("hub")
 	if not (live is Dictionary and h is Dictionary and is_instance_valid(live["state"])):
 		return
+	(live["name"] as Label).text = plain(str(h.get("n", "Space platform")))
 	var st := str(h.get("st", ""))
 	var loc := str(h.get("loc", ""))
 	var travelling: bool = h.has("to")
@@ -217,9 +268,11 @@ static func _schedule(screen, h: Dictionary) -> Control:
 	var unit: int = screen.unit
 	var send := func(l: Array) -> void: screen.model.set_schedule(unit, l)
 	var kind := _schedule_kind(dest)
+	kind["standing"] = int(h.get("pa", 0)) == 1
 	var frame := Kit.panel("FDeepFrame")
 	var list := EntityPanels.column(4)
 	frame.add_child(LogicKit.padded(list, 4, 4))
+	ScheduleEditor.stripe(frame)
 	ScheduleEditor.records(screen, list, records, int(sched.get("current", 0)), kind, true, send, "stations")
 	list.add_child(ScheduleEditor.add_station(screen, records, kind, send, true))
 	ScheduleEditor.interrupts(screen, list, Wire.array(sched.get("interrupts")).duplicate(true), kind, Wire.array(h.get("ints")))
@@ -265,6 +318,8 @@ static func planet_icon(name: String) -> Texture2D:
 
 # --- logistic sections (the hub's requests from planets, the pad's from orbit, chests, char) ---
 
+## The requests of a section a bridge mod before 0.3.4 sends, saying nothing of the rest.
+const OLD_BRIDGE_SHOWS := 100
 const QUALITY_COMPARATORS := ["=", "≠", "<", "≤", ">", "≥"]
 const QUALITY_ORDER := ["normal", "uncommon", "rare", "epic", "legendary"]
 const TINT_UNSATISFIED := Color(0.85, 0.18, 0.15, 0.35)
@@ -405,7 +460,18 @@ static func sections(screen, secs: Array, dest: Array, hub_like: bool, status_ct
 		var sec_on := int(sec.get("on", 1)) == 1
 		if not editable and filters.is_empty():
 			return _dim("No active requests (set automatically)")
-		return _request_slots(screen, filters, dest, qualities, hub_like, send, Kit.COLUMNS, editable, status_ctx, mult, sec_on)
+		var note := ""
+		var hidden := int(sec.get("n", 0)) - filters.size()
+		if hidden > 0:
+			note = "%d more requests or signals, not shown here (they are kept)" % hidden
+		elif editable and not sec.has("n") and filters.size() >= OLD_BRIDGE_SHOWS:
+			# It would write back the list it cut, without the rest.
+			editable = false
+			note = "This section may hold more requests: update the bridge mod to change it here"
+		var list := _request_slots(screen, filters, dest, qualities, hub_like, send, Kit.COLUMNS, editable, status_ctx, mult, sec_on)
+		if note != "":
+			list.add_child(_dim(note))
+		return list
 	box.add_child(ProductionPanels.sections(screen, secs, slots))
 	return box
 
@@ -417,7 +483,12 @@ static func _request_slots(screen, filters: Array, dest: Array, qualities: Array
 	frame.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
 	var grid := Kit.slot_grid(columns)
 	frame.add_child(grid)
-	var editor := EntityPanels.column(4)
+	var editor := PanelContainer.new()
+	editor.name = "RequestEditor"
+	editor.theme = MenuKit.theme()
+	editor.theme_type_variation = "FFrame"
+	editor.top_level = true
+	editor.z_index = 15
 	editor.visible = false
 	var extra_cell := 1 if editable else 0
 	var cells := maxi(columns, ceili((filters.size() + extra_cell) / float(columns)) * columns)
@@ -484,9 +555,10 @@ static func _request_slots(screen, filters: Array, dest: Array, qualities: Array
 					if button_index == MOUSE_BUTTON_RIGHT:
 						var l := filters.duplicate(true)
 						l.remove_at(index)
+						editor.visible = false  # it holds the list as it was, and holds the window's redraw
 						on_change.call(l)
 					elif button_index == MOUSE_BUTTON_LEFT:
-						_edit_request(screen, editor, filters, index, dest, qualities, hub_like, on_change)
+						_edit_request(screen, editor, filters, index, dest, qualities, hub_like, on_change, s)
 				elif button_index == MOUSE_BUTTON_LEFT:
 					# The model read now, not when the picker answers: by then the window (the character
 					# Logistics tab's sections holder) may have been redrawn and freed.
@@ -496,6 +568,8 @@ static func _request_slots(screen, filters: Array, dest: Array, qualities: Array
 							var l := filters.duplicate(true)
 							var def_count := _stack_size_of(model_ref, item)
 							l.append([item, "normal", def_count, -1, "", -1])
+							if is_instance_valid(editor):
+								editor.visible = false
 							on_change.call(l)
 					var held: String = screen.held_item.call() if screen.get("held_item") is Callable and screen.held_item.is_valid() else ""
 					if held != "":
@@ -510,14 +584,33 @@ static func _request_slots(screen, filters: Array, dest: Array, qualities: Array
 	return box
 
 
-## One request's editor under the slots: swap item, quality + comparator, min/max sliders & boxes,
-## infinite max checkbox, quick auto-trash (0-0), and on a hub import from + minimum delivery count.
-static func _edit_request(screen, editor: VBoxContainer, filters: Array, index: int, dest: Array, qualities: Array, hub_like: bool, on_change: Callable) -> void:
-	for c in editor.get_children():
-		editor.remove_child(c)
+## Factorio's "Set request" floating popup: title bar + close, item slot to swap item, quality +
+## comparator, min/max sliders & boxes, infinite max (`∞`), quick auto-trash (0–0), and on a hub
+## import from + minimum delivery count.
+static func _edit_request(screen, pop: PanelContainer, filters: Array, index: int, dest: Array, qualities: Array, hub_like: bool, on_change: Callable, anchor: Control = null) -> void:
+	for c in pop.get_children():
+		pop.remove_child(c)
 		c.queue_free()
-	editor.name = "RequestEditor"
-	editor.visible = true
+	pop.name = "RequestEditor"
+	pop.visible = true
+	var outer := EntityPanels.column(6)
+	pop.add_child(outer)
+	var title_bar := Kit.title_bar("Set request", true)
+	var close := title_bar.get_child(title_bar.get_child_count() - 1) as Button
+	close.name = "CloseRequest"
+	close.pressed.connect(func() -> void: pop.visible = false)
+	outer.add_child(title_bar)
+	var shallow := Kit.panel("FShallowFrame")
+	outer.add_child(shallow)
+	var pad := MarginContainer.new()
+	for side_name in ["left", "right"]:
+		pad.add_theme_constant_override("margin_" + side_name, Kit.px(10))
+	for side_name in ["top", "bottom"]:
+		pad.add_theme_constant_override("margin_" + side_name, Kit.px(8))
+	shallow.add_child(pad)
+	var editor := EntityPanels.column(6)
+	editor.custom_minimum_size.x = Kit.px(360)
+	pad.add_child(editor)
 	var f: Array = (filters[index] as Array).duplicate()
 	while f.size() < 6:
 		f.append(-1 if f.size() == 3 or f.size() == 5 else "")
@@ -533,6 +626,8 @@ static func _edit_request(screen, editor: VBoxContainer, filters: Array, index: 
 			var picked := func(_t: String, item: String) -> void:
 				if item != "":
 					f[0] = item
+				# (The editor may be gone by now: a change in the hand rebuilds the window all the same.)
+				if item != "" and is_instance_valid(item_btn) and is_instance_valid(title):
 					item_btn.set_stack(item, -1)
 					title.text = Kit.pretty(item)
 			screen.picker.choose(["item"], picked)
@@ -647,21 +742,29 @@ static func _edit_request(screen, editor: VBoxContainer, filters: Array, index: 
 			f.resize(6)
 		var l := filters.duplicate(true)
 		l[index] = f
-		editor.visible = false
+		pop.visible = false
 		on_change.call(l)
 	min_box.text_submitted.connect(commit)
 	max_box.text_submitted.connect(commit)
+	var on_esc := func(ev: InputEvent) -> void:
+		var k := ev as InputEventKey
+		if k != null and k.pressed and k.physical_keycode == KEY_ESCAPE:
+			pop.visible = false
+			pop.accept_event()
+	min_box.gui_input.connect(on_esc)
+	max_box.gui_input.connect(on_esc)
 	var btns := EntityPanels.row(6)
-	var set_btn := EntityPanels.button("Set", func() -> void: commit.call(), 60)
-	set_btn.theme_type_variation = "FGreenButton"
-	btns.add_child(set_btn)
 	var trash_zero := func() -> void:
 		min_box.text = "0"
 		inf_box.button_pressed = false
 		max_box.text = "0"
 		commit.call()
 	btns.add_child(EntityPanels.button("Auto-trash (0–0)", trash_zero, 120))
+	var set_btn := EntityPanels.button("Set", func() -> void: commit.call(), 68)
+	set_btn.theme_type_variation = "FGreenButton"
+	LogicKit.push_right(btns, set_btn)
 	editor.add_child(btns)
+	ProductionPanels.place_popup(pop, anchor)
 
 
 ## Quality buttons (each quality's icon), the chosen one pressed; on_pick(quality) gets a choice.
@@ -703,7 +806,7 @@ static func _has_starter_pack(screen) -> bool:
 	return false
 
 
-## gui.rk: {parts, need, st, auto, sp?, to: [[platform, name, state], ...]}.
+## gui.rk: {parts, need, st, auto, sp?, pf?, to: [[platform, name, state], ...]}.
 static func silo(screen, rk: Dictionary) -> Control:
 	var box := EntityPanels.column(6)
 	var parts := int(rk.get("parts", 0))
@@ -734,8 +837,18 @@ static func silo(screen, rk: Dictionary) -> Control:
 	box.add_child(build)
 	var to := Wire.array(rk.get("to"))
 	box.add_child(EntityPanels.heading("Launch to"))
-	if to.is_empty():
+	if to.is_empty() and int(rk.get("pf", 1)) == 1:
+		# Space Age: a rocket needs a platform in orbit to go to (a mod that doesn't say `pf` launches none without).
 		box.add_child(_dim("No platform in orbit here"))
+	elif to.is_empty():
+		# The base game's silo: the rocket just launches.
+		var plain_launch := EntityPanels.button("Launch",
+			func() -> void: Bridge.send({"t": "silo_launch", "u": unit}), 90)
+		plain_launch.name = "LaunchRocket"
+		plain_launch.theme_type_variation = "FGreenButton"
+		plain_launch.disabled = not ready
+		plain_launch.tooltip_text = "Launch the rocket" if ready else "The rocket isn't ready"
+		box.add_child(plain_launch)
 	for t in to:
 		if not (t is Array and t.size() >= 3):
 			continue
@@ -763,6 +876,231 @@ static func silo(screen, rk: Dictionary) -> Control:
 			else ("The platform has no hub yet" if waiting else "The rocket isn't ready"))
 		r.add_child(ride)
 		box.add_child(r)
+	return box
+
+
+## Whether this silo supplies space platforms: its prototype's launch_to_space_platforms (`rk` pl). An older bridge
+## doesn't say: then whether the game has platforms at all.
+static func has_platforms(screen, rk: Dictionary) -> bool:
+	if rk.has("pl"):
+		return int(rk["pl"]) == 1
+	if not Wire.array(rk.get("to")).is_empty():
+		return true
+	return screen.protos != null and screen.protos.entities_by_name.has("space-platform-hub")
+
+
+static func _rocket_empty(screen) -> bool:
+	var slots: Variant = screen._last.get("slots")
+	for entry in Wire.array((slots as Dictionary).get("rocket") if slots is Dictionary else null):
+		if entry is Array and not (entry as Array).is_empty():
+			return false
+	return true
+
+
+## The silo's third column under the rocket's slots, as Factorio 2.1's: its buttons at the right, a line, the
+## logistic requests under "Automatic requests from space platforms", the trash slots. The words are core.cfg's
+## [gui-rocket-silo]. Without Space Age there is nothing to choose: Launch, and "Send to orbit automatically".
+static func silo_column(screen, rk: Dictionary, col: VBoxContainer) -> void:
+	var unit: int = screen.unit
+	var ready := str(rk.get("st", "")) == "rocket_ready"
+	var platforms := has_platforms(screen, rk)
+	if platforms:
+		var to := Wire.array(rk.get("to"))
+		var not_ready := LocaleNames.words("gui-rocket-silo.rocket-is-not-ready", "Rocket is not ready.")
+		var none := "" if ready else not_ready
+		if none == "" and to.is_empty():
+			none = LocaleNames.words("gui-rocket-silo.no-valid-destination-platforms", "No space platforms currently in orbit overhead.")
+		var cargo_why := none if none != "" or not _rocket_empty(screen) else LocaleNames.words("gui-rocket-silo.empty-rocket", "Rocket inventory is empty.")
+		col.add_child(_silo_button(screen, "DeliverCargo", LocaleNames.words("gui-rocket-silo.deliver-cargo", "Deliver cargo"), cargo_why, _toggle_pick(screen, "cargo")))
+		if _silo_pick(screen) == "cargo" and cargo_why == "":
+			col.add_child(_silo_targets(screen, to, false))
+		var has_starter := int(rk.get("sp", 0)) == 1 or _has_starter_pack(screen)
+		var build_why := ""
+		if not has_starter and int(rk.get("tr", 0)) != 1:
+			build_why = LocaleNames.words("gui-rocket-silo.space-platform-button-tooltip-disabled", "Rocket inventory must contain one Space platform starter pack or have 'Automatic requests from space platforms' enabled to create a new space platform.")
+		elif has_starter and not ready and int(rk.get("tr", 0)) != 1:
+			build_why = not_ready
+		col.add_child(_silo_button(screen, "BuildPlatform", LocaleNames.words("gui-rocket-silo.space-platform-button", "Build new space platform"), build_why,
+			func() -> void: Bridge.send({"t": "plat_new", "u": unit})))
+		var travel_why := none
+		if travel_why == "" and screen.far():
+			travel_why = LocaleNames.words("gui-rocket-silo.cant-travel-remotely", "Can't travel to space while using remote view.")
+		if int(rk.get("tl", 0)) == 1:
+			travel_why = LocaleNames.words("gui-rocket-silo.travel-to-space-platforms-locked", "Not available yet.\nDiscover a planet via research to unlock.")
+		var travel := _silo_button(screen, "TravelToPlatform", LocaleNames.words("gui-rocket-silo.travel-to-space", "Travel to space platform"), travel_why, _toggle_pick(screen, "travel"))
+		var b := travel.find_child("TravelToPlatform", true, false) as Button
+		b.icon = Kit.item_icon("character")
+		b.expand_icon = b.icon != null
+		b.add_theme_constant_override("icon_max_width", Kit.px(16))
+		col.add_child(travel)
+		if _silo_pick(screen) == "travel" and travel_why == "":
+			col.add_child(_silo_targets(screen, to, true))
+	else:
+		var why := "" if ready else LocaleNames.words("gui-rocket-silo.rocket-is-not-ready", "Rocket is not ready.")
+		if why == "" and _rocket_empty(screen):
+			why = LocaleNames.words("gui-rocket-silo.cant-send-empty-rocket", "Can't send an empty rocket.")
+		var launch := _silo_button(screen, "LaunchRocket", LocaleNames.words("gui.rocket-launch", "Launch"), why,
+			func() -> void: Bridge.send({"t": "silo_launch", "u": unit}))
+		col.add_child(launch)
+	# (On a silo set so before Space Age it stays reachable, to turn it off.)
+	if not platforms or int(rk.get("auto", 0)) == 1:
+		var auto := func(on: bool) -> void: Bridge.send({"t": "set_silo", "u": unit, "auto": 1 if on else 0})
+		var box := EntityPanels.checkbox(LocaleNames.words("gui-rocket-silo.send-to-orbit-automatically", "Send to orbit automatically"), int(rk.get("auto", 0)) == 1, auto)
+		box.name = "SendToOrbit"
+		# (The sentence names such an item: the base game's only one is the satellite, which Space Age takes away.)
+		box.tooltip_text = "When the rocket inventory contains an item that has rocket launch products, it will be automatically sent to orbit."
+		if screen.protos != null and screen.protos.item_names.values().has("satellite"):
+			box.tooltip_text = LocaleNames.words("gui-rocket-silo.send-to-orbit-automatically-tooltip", box.tooltip_text, [LocaleNames.item("satellite")])
+		col.add_child(box)
+	var lc: Dictionary = screen._last.get("lc") if screen._last.get("lc") is Dictionary else {}
+	if platforms or not lc.is_empty():
+		col.add_child(ProductionPanels.line())
+		_silo_requests(screen, rk, lc, platforms, col)
+	if screen.knows_slots("trash"):
+		col.add_child(ProductionPanels.trash_slots(screen))
+
+
+static func _silo_requests(screen, rk: Dictionary, lc: Dictionary, platforms: bool, col: VBoxContainer) -> void:
+	var unit: int = screen.unit
+	var in_net := int(lc.get("in_net", 0)) == 1 or (screen._last.get("lg") is Dictionary and (screen._last["lg"] as Dictionary).get("net") is Dictionary)
+	col.add_child(ProductionPanels.network_heading(LocaleNames.words("gui-logistic.title-requests", "Logistic requests"), in_net))
+	if platforms:
+		var strip := LogicKit.subheader()
+		var tr := func(on: bool) -> void: Bridge.send({"t": "set_silo", "u": unit, "tr": 1 if on else 0})
+		var box := LogicKit.info_checkbox(LocaleNames.words("gui.controlled-by-transitional-requests", "Automatic requests from space platforms"),
+			LocaleNames.words("gui.controlled-by-transitional-requests-tooltip", "Automatically request supplies from the local logistic network to fulfill requests from space platforms in orbit."), int(rk.get("tr", 0)) == 1, tr)
+		(box.get_child(0) as Control).name = "AutomaticRequests"
+		(box.get_child(0) as Control).add_theme_font_override("font", Kit.font("bold"))
+		(strip[1] as Control).add_child(box)
+		col.add_child(strip[0])
+	# Factorio's window has no "Trash unrequested"; on a silo where it is on (set in the earlier window) it stays, to turn it off.
+	if int(lc.get("tu", 0)) == 1:
+		var tu := func(on: bool) -> void: Bridge.send({"t": "set_chest_logistics", "u": unit, "tu": 1 if on else 0})
+		col.add_child(EntityPanels.checkbox(LocaleNames.words("trash-not-requested-items", "Trash unrequested"), true, tu))
+	# The game gives a silo a section of its own for what the platforms ask (never manual, there with the box off too):
+	# shown, read only, while they ask by themselves; else what the player asks by hand, the first request adding a section.
+	var automatic := int(rk.get("tr", 0)) == 1
+	var asks_itself := func(s: Variant) -> bool: return s is Dictionary and int((s as Dictionary).get("man", 1)) != 1
+	var by_hand := func(s: Variant) -> bool: return s is Dictionary and int((s as Dictionary).get("man", 1)) == 1
+	var all_secs: Array = (lc["sec"] as Array).duplicate(true) if lc.get("sec") is Array else []
+	var secs: Array = all_secs.filter(by_hand)
+	var ctx := build_status_context(screen._slot_list("rocket"), Wire.array(lc.get("del")), Wire.array(lc.get("pick")))
+	if automatic:
+		var own: Array = all_secs.filter(asks_itself)
+		var asked: Dictionary = own[0] if not own.is_empty() else {}
+		col.add_child(_silo_slots(screen, asked, false, ctx, "SiloAutomatic"))
+		if secs.is_empty():
+			return
+	if secs.size() > 1 or (secs.size() == 1 and (automatic or str(secs[0].get("g", "")) != "")):  # each with its header
+		var all := sections(screen, secs, [], false, ctx)
+		var title := all.get_child(0)
+		all.remove_child(title)
+		title.queue_free()
+		col.add_child(all)
+		return
+	var only: Dictionary = secs[0] if not secs.is_empty() else {}
+	col.add_child(_silo_slots(screen, only, true, ctx, "SiloRequests"))
+
+
+## How long a silo's first request by hand waits for the section it asked for before it may ask again.
+const SILO_FIRST_MSEC := 3000
+
+
+## A section's request slots without a header; `sec` {}: none yet (`set_section` i 0 adds it).
+static func _silo_slots(screen, sec: Dictionary, editable: bool, ctx: Dictionary, node_name: String) -> Control:
+	var unit: int = screen.unit
+	var filters: Array = (sec.get("f") as Array).duplicate(true) if sec.get("f") is Array else []
+	var index := int(sec.get("i", 0))
+	# The first request by hand asks for a section (i 0). Until it is there what is set next is kept and sent to it then:
+	# asked again, the bridge would add a second one.
+	var first: Variant = screen.get_meta("silo_first") if screen.has_meta("silo_first") else null
+	if editable and first is Dictionary and int(first["u"]) == unit:
+		var waits: bool = Time.get_ticks_msec() - int(first["t"]) < SILO_FIRST_MSEC
+		if index > 0:
+			screen.remove_meta("silo_first")
+			if waits and bool(first["more"]):
+				filters = (first["f"] as Array).duplicate(true)
+				Bridge.send({"t": "set_section", "u": unit, "i": index, "f": filters})
+		elif waits:
+			filters = (first["f"] as Array).duplicate(true)
+	var send := func(l: Array) -> void:
+		if index > 0:
+			# Only the request that changed (a bridge that counts them): a list from when the window was drawn would
+			# put back what was removed since.
+			var msg := {"t": "set_section", "u": unit, "i": index}
+			if sec.has("n"):
+				var change := ProductionPanels.request_change(filters, l)
+				if change.is_empty():
+					return
+				msg.merge(change)
+			else:
+				msg["f"] = l
+			Bridge.send(msg)
+			return
+		var asked: Variant = screen.get_meta("silo_first") if screen.has_meta("silo_first") else null
+		var again: bool = asked is Dictionary and int(asked["u"]) == unit and Time.get_ticks_msec() - int(asked["t"]) < SILO_FIRST_MSEC
+		if not again:
+			Bridge.send({"t": "set_section", "u": unit, "i": 0, "f": l})
+		screen.set_meta("silo_first", {"u": unit, "f": l.duplicate(true), "more": again,
+			"t": int(asked["t"]) if again else Time.get_ticks_msec()})
+		screen._rebuild_now()
+	var strip_slots := _request_slots(screen, filters, [], _unlocked_qualities(screen), false, send, Kit.COLUMNS, editable, ctx,
+		float(sec.get("m", 1.0)), int(sec.get("on", 1)) == 1)
+	strip_slots.name = node_name
+	return strip_slots
+
+
+## One of the silo's buttons, at the column's right; `why`: why it can't be pressed now ("": it can).
+static func _silo_button(_screen, node_name: String, text: String, why: String, on_press: Callable) -> Control:
+	var r := EntityPanels.row(0)
+	r.alignment = BoxContainer.ALIGNMENT_END
+	var b := EntityPanels.button(text, on_press, 198)
+	b.name = node_name
+	b.disabled = why != ""
+	b.tooltip_text = why
+	r.add_child(b)
+	return r
+
+
+## Which of the two lists of platforms is open in this silo's window ("cargo", "travel", "").
+static func _silo_pick(screen) -> String:
+	var pick: Variant = screen.get_meta("silo_pick") if screen.has_meta("silo_pick") else null
+	return str(pick[1]) if pick is Array and int(pick[0]) == int(screen.unit) else ""
+
+
+static func _toggle_pick(screen, which: String) -> Callable:
+	return func() -> void:
+		screen.set_meta("silo_pick", [screen.unit, "" if _silo_pick(screen) == which else which])
+		screen._rebuild_now()
+
+
+## "Select rocket destination": the platforms overhead, a button each. Cargo also goes to one still waiting for its
+## starter pack when the rocket has it; nobody can travel to one without a hub.
+static func _silo_targets(screen, to: Array, travel: bool) -> Control:
+	var unit: int = screen.unit
+	var box := EntityPanels.column(4)
+	box.name = "Destinations"
+	box.add_child(EntityPanels.heading(LocaleNames.words("gui-rocket-silo.select-space-platform", "Select rocket destination")))
+	for t in to:
+		if not (t is Array and t.size() >= 3):
+			continue
+		var index := int(t[0])
+		var waiting := str(t[2]) in ["waiting_for_starter_pack", "starter_pack_requested"]
+		var go := func() -> void:
+			screen.set_meta("silo_pick", [unit, ""])
+			if travel:
+				Bridge.send({"t": "ride", "u": unit, "to": index})
+				screen.close()
+			else:
+				Bridge.send({"t": "silo_launch", "u": unit, "to": index})
+				screen._rebuild_now()
+		var b := LogicKit.wide_button(plain(str(t[1])), go)
+		b.name = "Destination%d" % index
+		if waiting and (travel or not _has_starter_pack(screen)):
+			b.disabled = true
+			var called := plain(str(t[1]))
+			b.tooltip_text = LocaleNames.words("gui-rocket-silo.platform-needs-starter-pack", "Space platform %s has not been built yet." % called, [called])
+		box.add_child(b)
 	return box
 
 

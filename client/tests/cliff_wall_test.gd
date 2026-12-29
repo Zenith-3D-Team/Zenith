@@ -1,5 +1,5 @@
 extends SceneTree
-## Nauvis's cliffs as one generated wall (cliff_wall.gd, --cliff-wall=on): off by default; neighbours weld
+## Nauvis's cliffs as one generated wall (cliff_wall.gd, Settings or --cliff-wall=on): off by default; neighbours weld
 ## (a straight run, outer and inner corners, a chain's ends: the vertices on their shared edge are the same
 ## from both cells at every level of detail); deterministic by position (a cell built twice, or among other
 ## cells in another order, gives the same triangles; another position another wall); the levels get coarser;
@@ -57,12 +57,37 @@ func _weld(name: String, a: Array, b: Array, axis: int, at: float) -> void:
 		check(_same(pa, pb), "%s level %d: the shared edge differs (%d vs %d vertices)" % [name, level, pa.size(), pb.size()])
 
 
+## A saved `cliff_wall` from before (on or off, only the old default's meaning) goes once; set again it stays.
+func _migration() -> void:
+	var was: String = Settings.path
+	var file := ProjectSettings.globalize_path("user://cliff-wall-settings.cfg")
+	for saved: bool in [true, false]:
+		var cfg := ConfigFile.new()
+		cfg.set_value("graphics", "cliff_wall", saved)
+		cfg.set_value("graphics", "merge_far", false)
+		cfg.save(file)
+		Settings.path = file
+		Settings._loaded = false
+		check(Settings.get_value("graphics", "cliff_wall") == false and not Settings.has_value("graphics", "cliff_wall"),
+			"an older file's cliff_wall=%s is dropped" % saved)
+		check(Settings.get_value("graphics", "merge_far") == false, "its other settings stay")
+	Settings.set_value("graphics", "cliff_wall", true)
+	Settings._cfg.save(file)
+	Settings._loaded = false
+	check(Settings.get_value("graphics", "cliff_wall") == true, "turned on since, it stays on")
+	DirAccess.remove_absolute(file)
+	Settings.path = was
+	Settings._loaded = false
+
+
 func _initialize() -> void:
-	# On by default: no switch on the command line, the setting on; --cliff-wall=off (or the setting off) gives the pieces.
-	check(CliffWall.on and not CliffWall.arg_off, "the wall is on without --cliff-wall=off")
+	# Off by default (Placeholders' cliff models); the setting or --cliff-wall=on gives the wall.
+	check(not CliffWall.on and not CliffWall.arg_on and not CliffWall.arg_off, "the wall is off without a switch")
+	check(CliffWall.set_on(true) and CliffWall.on, "the setting turns it on")
 	var defaults: Dictionary = Settings.DEFAULTS
 	if defaults.has("graphics"):
-		check(defaults["graphics"].get("cliff_wall", false) == true, "Settings' cliff_wall is on by default")
+		check(defaults["graphics"].get("cliff_wall", true) == false, "Settings' cliff_wall is off by default")
+	_migration()
 	CliffWall.set_on(false)
 	check(not CliffWall.covers("cliff", {"co": "west-to-east"}), "off: no cliff covered")
 

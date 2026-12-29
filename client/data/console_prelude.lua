@@ -16,5 +16,7 @@ if not __zp then __zp = setmetatable({}, {
   end,
   __newindex = function(_, k, v) if __zc then __zc[k] = v end end,
 }) end
-local __zok, __zerr = pcall(function() %USER%
-end) if not __zok then rcon.print("Error: " .. tostring(__zerr)) end
+local __zf, __zerr = load("local __zp, __zprint, __zgprint = ... " .. %USER%, "=command")
+local __zok = false
+if __zf then __zok, __zerr = pcall(__zf, __zp, __zprint, __zgprint) end
+if not __zok then rcon.print("Error: " .. tostring(__zerr)) end

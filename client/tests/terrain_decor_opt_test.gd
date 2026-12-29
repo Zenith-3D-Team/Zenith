@@ -28,6 +28,7 @@ func check(ok: bool, what: String) -> void:
 
 func _initialize() -> void:
 	TestEnv.isolate("terrain-decor-opt-test")
+	TerrainMesher.shore_fill = false  # --shore-line=old: the coast in the land tiles (shore_line_test.gd has the new one)
 	_test_shore_split()
 	_test_terrain_params()
 	_test_chunk_sheet()
@@ -131,6 +132,11 @@ func _test_terrain_params() -> void:
 	shore_copy = null
 	Visuals.set_terrain_param(param, was_land)
 	check(Visuals._terrain_chunk_mats.size() == before - 2, "the list is back to where it was")
+	# Chunks come and go with no parameter set (walking about): the dead refs don't pile up.
+	for i in 2000:
+		Visuals.make_chunk_terrain_material(land)
+	check(Visuals._terrain_chunk_mats.size() <= maxi(256, (before - 2) * 2) + 1,
+		"dead chunk copies are dropped without a set_terrain_param (%d)" % Visuals._terrain_chunk_mats.size())
 	land.set_shader_parameter(param, was_land)
 	shore.set_shader_parameter(param, was_shore)
 

@@ -1,8 +1,8 @@
-// Shadow-only stand-in shader for belt items (item_cards.gd, item_models.gd shadow_box_mesh):
-// places the lightweight AABB proxy on the GPU via belt_place() without reading variants,
+// Shadow-only stand-in shader for belt items (item_cards.gd, item_models.gd):
+// places the model's cached silhouettes or the legacy box on the GPU via belt_place(),
 // collapsing instances hidden by belt_place() or beyond shadow_max_sq from shadow_cam.
 shader_type spatial;
-render_mode world_vertex_coords;
+render_mode world_vertex_coords, cull_disabled;
 
 #define BELT_IGNORE_VARIANTS
 #define BELT_NO_VIEW_CULL
@@ -11,6 +11,7 @@ render_mode world_vertex_coords;
 
 uniform vec3 shadow_cam = vec3(0.0);
 uniform float shadow_max_sq = 0.0;
+uniform sampler2D item_masks : filter_linear, repeat_disable, hint_default_white;
 
 void vertex() {
 	if (belt_base >= 0) {
@@ -44,4 +45,8 @@ void vertex() {
 }
 
 void fragment() {
+	// Legacy boxes have no UVs. A projection has a positive atlas pixel coordinate.
+	if (UV.x > 0.0 && textureLod(item_masks, UV / vec2(textureSize(item_masks, 0)), 0.0).r > 0.025) {
+		discard;
+	}
 }

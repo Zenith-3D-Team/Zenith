@@ -56,6 +56,8 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "sched-walk-probe"))
     ap.add_argument("--ports", default="%d,%d,%d" % PORTS)
     a = ap.parse_args()
+    import test_telemetry
+    test_telemetry.refuse_if_locked()  # (and marks the run: its bridge_load asks for no turn of its own)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     ports = [int(v) for v in a.ports.split(",")]

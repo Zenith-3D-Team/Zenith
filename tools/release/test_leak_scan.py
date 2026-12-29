@@ -67,6 +67,24 @@ with tempfile.TemporaryDirectory() as tmp:
         check(leak_scan.scan_target(dll, None, None) == [] or "Users" in co,
               f"without --local-paths the checkout path alone is not a hit ({enc})")
 
+with tempfile.TemporaryDirectory() as tmp:
+    # A forbidden string is found in any case, in both encodings; the bridge mod's public name is not a hit,
+    # even when a forbidden string is its start.
+    root = pathlib.Path(tmp)
+    public = "factorio-3d-bridge"
+    start = public.removesuffix("-bridge")
+    strings = root / "strings.txt"
+    strings.write_text("Secret-Name\n" + start.capitalize() + "\n", encoding="utf-8")
+    probe = root / "probe.bin"
+    for enc in ("utf-8", "utf-16-le"):
+        for text in ("Secret-Name", "secret-name", "SECRET-NAME", start.upper() + " notes",
+                     public + " then " + start):
+            probe.write_bytes(b"\x00x" + text.encode(enc) + b"\x00")
+            check(len(leak_scan.scan_target(probe, strings, None)) == 1, f"one hit ({enc}): {text}")
+        for text in (public, public.upper() + "_0.3.4.zip", "nothing here"):
+            probe.write_bytes(b"\x00x" + text.encode(enc) + b"\x00")
+            check(leak_scan.scan_target(probe, strings, None) == [], f"no hit ({enc}): {text}")
+
 if failures:
     print(f"{len(failures)} leak_scan check(s) failed")
     raise SystemExit(1)

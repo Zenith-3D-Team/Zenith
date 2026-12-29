@@ -1,43 +1,22 @@
 # 3D models
 
-## Quick start: add your own model
-
-This works for any entity, mods' too. The details are still changing as we refine the standard with
-Vasillo; everything below this section is the full reference.
-
-1. **Make it** in Blender (or anything that exports glTF 2.0), exported as `.glb` with +Y up:
-   - 1 unit = 1 tile;
-   - the origin at the centre of the entity's footprint, on the ground;
-   - the model facing **north** (Blender +Y);
-   - the footprint the size of the entity's selection box.
-2. **Name it** after the entity's prototype name, for example `assembling-machine-1.glb` or
-   `my-mod-furnace.glb`. The wiki shows it as "Internal name"; for a mod's entity it is the `name` in the
-   mod's prototype data.
-3. **Put it** in a folder inside the `models` folder beside Zenith (beside `Zenith.exe`), for example
-   `models/My Pack/my-mod-furnace.glb`. The folder is your model pack. You can also zip the folder.
-   - An optional `pack.json` in it gives the pack's `name`, `author`, `licence` and `description`.
-4. **Turn it on:** main menu or Esc menu, then Model packs. Move your pack to Selected, at the top.
-   Changes apply at once.
-5. **Moving parts** can use rigid nodes or baked glTF clips. See [pack animation settings](../../../docs/PACK-ANIMATIONS.md).
-   - Give each part that moves its own node named `anim_<kind>`, with the node's origin on the axis
-     it turns about. For example, `anim_spin_fan` turns while the machine works.
-   - The kinds are listed in "Moving parts" below.
-6. **Share it:** send the folder or zip. Others drop it into their own `models` folder.
-
-Anything with no model in any pack is drawn as its Factorio picture on a card, so a mod is always
-visible; your model replaces the card.
+How Zenith's own models are made, stored and drawn. **Making a pack?** Read the
+[quick start](../../../docs/MODELLERS.md) and the [model pack standard](../../../docs/MODEL-PACK-STANDARD.md) instead:
+every rule for a model (units, facing, names, textures, moving parts, `pack.json`) is there and only there, and our own
+packs follow it too. The [entity list](../../../docs/MODEL-PACK-ENTITIES.md) has every name, size and budget
+(`tools/models/pack_entities.py` makes it from `specs.py` and the client's tables).
 
 ## The built-in packs
 
 The models that come with Zenith are three built-in model packs in `packs/`, each with its
 `pack.json`:
 
-- `packs/placeholders/` ("Placeholders", 348 files): Zenith's own, built by the scripts in
+- `packs/placeholders/` ("Placeholders"): Zenith's own, built by the scripts in
   `tools/models/` from Factorio's sprites, with the belt pieces, curves and underground ends. It is
   the last resort under every other pack, always on, so every entity keeps a model.
-- `packs/wube3dp/` ("Wube3DP (Adapted)", 94): Wube's printable models as `tools/models/wube.py` converts them,
+- `packs/wube3dp/` ("Wube3DP (Adapted)"): Wube's printable models as `tools/models/wube.py` converts them,
   and the poses made from them; its `CREDITS.md` lists them.
-- `packs/fue5/` ("FUE5 (Adapted)", 39): FUE5's textured models, CC BY-NC-SA 3.0; its README says where each
+- `packs/fue5/` ("FUE5 (Adapted)"): FUE5's textured models, CC BY-NC-SA 3.0; its README says where each
   came from.
 
 `items/` (models of items on belts, "Items" below) isn't a pack.
@@ -49,34 +28,14 @@ packs' order ("Model packs" below). The model tools find and write models throug
 `tools/models/packs.py`: a model of ours is in placeholders or wube3dp, a rebuild writes over it where
 it is, and a new one goes into placeholders.
 
-Conventions (see `docs/PLAN.md` §4):
-
-- glTF 2.0 (`.glb` or `.gltf`), exported from Blender with +Y up.
-- 1 unit = 1 tile. The origin is the centre of the entity's footprint, at ground level.
-- The model faces **north**: Blender +Y, Godot -Z. The client rotates it for other directions.
-  Entities that can't rotate (chests, furnaces, labs) keep their front to the south, towards
-  the default camera, like Factorio's sprites.
-- The footprint matches the entity's selection box, with a small inset so neighbours read as
-  separate (belts and walls run edge to edge so lines of them join up).
-- Static geometry is flattened for instancing. Rigid parts can use `anim_*` nodes or a
-  `nodes` mapping in the manifest. Place the origin at the pivot. Zenith can also bake glTF
-  actions for machine playback. See [animation profiles](../../../docs/PACK-ANIMATIONS.md)
-  for clip selection, custom cycles and the separate rigged character controls.
-
 ## Textures
 
-A model may bring its own pictures: give a glTF material a base colour texture (and optionally a
-metallic-roughness one, glTF's green = roughness, blue = metallic), embedded in the `.glb` (PNG or
-JPEG) and read through the material's first UV map. The client mipmaps them when it reads the model
-(`model_textures.gd`) and the model shader draws the base colour texture in place of the part
-colour, times the material's base colour factor (keep it white), with the usual light weathering
-on top; normal maps are ignored (the merged meshes carry no tangents). The picture's roughness is
-used as it is; its metal is drawn at the look's `texture_metal` share (0.1 by default, as part
-colours' metal is), so it takes the sun, the shadows and the look's fill as paint does;
-`--texture-metal=full` draws it in full (docs/RUNNING.md). Far merged chunks
-(`far_chunks.gd`) colour each vertex from a small copy of the texture. One material with one atlas
-per model is cheapest (`tools/models/fue5.py` bakes FUE5's textures that way). Models without
-textures are drawn as before.
+What a model may bring is in the standard's sections 6 and 7. In the client, `model_textures.gd` mipmaps the pictures
+and compresses them for the graphics card, keeps equal ones once, and hands the base colour, metal and roughness,
+occlusion, normal and emission maps to the model shader. In a `"factorio"` pack metal is drawn at the look's
+`texture_metal` share (0.1 by default, as part colours' metal is), so it takes the sun, the shadows and the look's fill
+as paint does; `--texture-metal=full` draws it in full (docs/RUNNING.md). Far merged chunks (`far_chunks.gd`) colour each
+vertex from a small copy of the texture. `tools/models/fue5.py` bakes FUE5's textures to one atlas a model.
 
 Occlusion: a glTF occlusion texture (its red channel, usually packed as the red of the
 metallic-roughness picture) is read and darkens the colour and the light, as the baked per-vertex
@@ -94,7 +53,9 @@ wear patches of its leaves picture, its bark (`bark-01`..`bark-09`) and the rock
 `sand-rock`) the grain of their pictures; each tree grows in one of Factorio's variations and leaf
 colours. A tree model is still variation a's shape: the client scales it to the others and lays the
 fallen ones down (`client/data/nature_looks.json`, from `tools/models/nature/tree_looks.py`; run it
-again after changing a tree's height or its materials' names). `tools/models/nature/raster.py`
+again after changing a tree's height or its materials' names, and then `tree_pictures.py`
+beside it, which fits the model's turn, width, depth and lean to each of Factorio's pictures).
+`tools/models/nature/raster.py`
 draws one beside its sprite without Blender, `score.py` scores its silhouette against the sprite,
 and `build_plain.py` builds the nature models without Blender (then part_colors.py, as after any
 build). Crowns are clumps of leaf cards round small dark cores (`leaf-shadow-*`); solid leaves
@@ -181,13 +142,8 @@ window does. "Usual model" and "Every one by the order" undo them. The building 
 MultiMesh in its chunk at once. Client only: nothing goes to the game. An inserter's arm
 (`inserter_arms.gd`) and the building window's own picture of the entity keep the usual model.
 
-An optional `pack.json` at a pack's top (or one folder down; a built-in pack's at its top) names it
-in the window:
-
-```json
-{"name": "Vasillo's belts", "version": "1.2", "author": "Vasillo", "licence": "CC BY-NC 4.0",
- "description": "Textured belts, splitters and undergrounds.", "icon": "transport-belt"}
-```
+`pack.json`'s fields are in the standard's section 4 (`model_packs.gd` `_read_info`, `_take_info`); what follows is how the
+client uses some of them.
 
 `shading` (optional): `"pbr"` draws the pack's materials (pictured or plain colours), and its pictured items, as
 their files say (glTF's PBR as Godot's own material draws it, metal in full reflecting a neutral surrounding lit as
@@ -274,7 +230,7 @@ atlas). Optional `pack.json` `"tiles"` entries (supporting `*` wildcards such as
 `nxn` or `[w, h]`), `count`, `roughness`, `specular`, or PBR map scale/orientation. Same pack order and
 switches as icons and sounds; the Tiles tab saves a choice as `"tile:<name>": <pack id>`, a pack below
 Factorio gives only tiles Factorio hasn't, and changing the order, choice, or Settings > Graphics >
-"Ground textures from model packs" (`[graphics] pack_tiles`, `--pack-tiles=off`) reloads the ground
+"Ground textures from model packs" (off by default, except a look's own pack's with that look; `[graphics] pack_tiles`, `--pack-tiles=on|off`) reloads the ground
 live (`ModelPacks.tiles_version`). A pack of tiles or companion maps alone is a pack.
 
 A pack may also carry 3D models (`.glb`, `.gltf`) or 2D images (`.png`, `.webp`, `.jpg`, `.jpeg`) for
@@ -317,33 +273,8 @@ collector's arm and worms are still moved by script, near the camera. A part is 
 so put the node's origin on the axis it turns about. The weathering stays painted on the part as
 it turns.
 
-| Node name | Turns about | When | Models using it |
-|---|---|---|---|
-| `anim_spin_drill` | node's Y (up) | while the machine works (`st`), clockwise from above | electric and burner mining drill |
-| `anim_spin_arms` | node's Y | while working | custom pack assembling machines |
-| `anim_gear_am1_*`, `anim_arm_am1_nw`, `anim_head_am1_e`, `anim_fan_am1_w` | `CYCLES` | while working | assembling machine 1 (wube3dp) |
-| `anim_am2_*`, `anim_am3_*` | `CYCLES` | while working | assembling machines 2 & 3 (placeholders) |
-| `anim_spin_flywheel` | node's X (east-west) | while working | steam engine |
-| `anim_turret_head` | node's Y | where the mod says the turret aims (`ts`, `turrets.gd`: turning, raising and folding at the prototype's speeds); barrels point north at rest | every turret, the car, tank and artillery wagon |
-| `anim_spin_crane` | node's Y | while working, slowly (`SPIN_SPEEDS_EXTRA`) | agricultural tower (its crane) |
-| `anim_glow_*` | doesn't move | glows (its colour as emission) while working, dark when idle; `<style>` picks its look (below) | lab, beacon, electric furnace, nuclear reactor, thruster, Space Age machines... |
-| `anim_upright_still` | doesn't move | always faces north, whatever way the entity faces | pumpjack frame |
-| `anim_upright_rock_beam` | node's Z (north-south) | rocks +-0.2 rad in step with the model's `spin_crank` | pumpjack beam |
-| `anim_upright_spin_crank` | node's Z | while working | pumpjack cranks |
-| `anim_spin_fan` | node's Y | while working | electric furnace (its two fans) |
-| `anim_door_n`, `anim_door_s` | slide (`SLIDE_KINDS` in `model_library.gd`): apart and down into the body | open while a robot flies within 3 tiles (a client-side guess) | roboport hatch |
-| `anim_charge` | doesn't move | its emissive material lights while a robot is within 3 tiles | roboport charging points |
-| `anim_gate_door` | slides 1.27 tiles down (`SLIDE_KINDS`) | sinks into the ground while the character is within 2.5 tiles or a friendly vehicle within 4 (a client-side guess), at Factorio's gate speed (a quarter second) | gate |
-| `anim_spin_rotor` | node's Y | while working | centrifuge (three rotors) |
-| `anim_lit_green`, `_yellow`, `_red`, `_blue` | doesn't move | hidden, then shown and lit while the signal's reported colour (`st`) is that one | rail signal (three lenses), chain signal (its glass) |
-| `anim_lit_charge`, `anim_lit_discharge` | doesn't move | shown, flickering, while the accumulator charges / discharges (`st` 1 / 2) | accumulator (glow on the cells, arcs round the frame, `kit.arc`) |
-| `anim_lit_strike` | doesn't move | shown after a lightning strike lands on it (`lt`), fading over a few seconds | lightning rod and collector (sparks) |
-| `anim_bob_a`, `anim_bob_b` | slide (`MODEL_SLIDES`) and back | while working, half a cycle apart, at the sprite's loop | pump and offshore pump (pistons in their windows) |
-| `anim_switch` | slides (`SLIDE_KINDS`) | in while the power switch is on (`st` 1), in half a second | power switch (its contact) |
-| `anim_hatch_e`, `anim_hatch_w` | slide apart (`SLIDE_KINDS`) | open while a robot is within 1.2 tiles (a client-side guess) | logistic chests (Wube's; the hatch's halves, from a `wube_recipes.py` paint rule) |
-| `anim_spin_gear` | node's Y | always (the belt always runs) | splitter and lane splitter (gear wheels on the lid) |
-| `anim_crank_split_wa`/`_wb`/`_ea`/`_eb` | node's Z (north-south), `CYCLES` | always: each pair lifts its inner ends 55 degrees and lays them down once per 0.76 s loop, the east pair half a loop behind | splitter and lane splitter (oval cranks, pivoted at their outer ends) |
-| `anim_slide_split_rack` | slides 0.9 tiles west and back (`CYCLES`) | always, once a loop | splitter and lane splitter (rack housing on the front rod) |
+The names, their axes and when they move: the standard's section 8. Which of our models have which: the entity list's
+*Moves* column.
 
 `anim_upright_*` parts keep facing north (their part colours come from the model's `<name>.upright`
 sprite entry; Factorio draws the pumpjack's beam, post and gearbox as one layer for every direction; only its
@@ -358,8 +289,7 @@ carry their model's name):
 | `HATCHES` | `slide` (model space) open | while a mover of `types` (a cargo pod, the silo's rocket) is within `reach` tiles, taking `time` seconds (a client-side guess) |
 
 `anim_glow_<style>` picks its look from `GLOW_STYLES`: `fire` flickers (`glow_flicker`), others pulse
-(`glow_pulse` deep, `glow_rate` a second); no entry is steady. Emissive materials named `fire`, `flame`
-or `molten` flicker as `fire` wherever they are.
+(`glow_pulse` deep, `glow_rate` a second); no entry is steady.
 
 Spinning parts ease up to speed in about a third of a second and coast to a stop in about a
 second. Speeds are `SPIN_SPEEDS` / `MODEL_SPEEDS` in `anim.gd` (turns per second, picked to look
@@ -393,6 +323,8 @@ wrap round the roller), nor do Zenith's own belts (drawn slats on a closed frame
 full detail, not in the shadows or far away; `-- --belt-return=off` leaves it out to compare.
 
 ## Variants
+
+The pieces a pack needs are in the standard's section 9; this is how the client picks them.
 
 Some entities are drawn with a variant model picked from their entity record
 (`model_library.gd`, `model_name`). If the variant is missing the client falls back to the
@@ -689,6 +621,21 @@ sprite, and the client's blueprint window draws its previews from it. One entry 
   models store their centre line's x, y in UV (`rails.py`, `centre_uvs`).
 - `deferred`: rails (their sheets are 4096x8192). `atlas_scale` works for any mode.
 
+## Checking and cleaning up a modeller's pack
+
+```bash
+python tools/models/validate_pack.py <pack folder or zip>     # the standard's rules, by number (--level standard)
+python tools/models/check.py <model-or-dir>                   # our own packs: name, footprint, origin, turn, triangles
+python tools/models/review.py <name>                          # comparison shots in the client, in a window
+python tools/models/fix_pack.py <in_dir> <out_dir> [--fixes tools/models/fixes/vasillo.json]
+python tools/models/compress_pack.py <in.zip> <out.zip>       # its pictures as WebP
+```
+
+`fix_pack.py` puts an export right without touching the original, from a list of rules: names, origins, pipe pieces made
+from others, blend modes, emission left on, colours, the resting turn of animated parts, inside faces for open pipes.
+`starter_pack.py` builds the standard's example pack, `model-packs/starter/`, with the small glTF writer `glb_write.py`.
+Before replacing a model, look in [ASSET-INVENTORY.md](../../../docs/ASSET-INVENTORY.md) for the families that need work.
+
 ## Building the procedural models
 
 Zenith's own models (Placeholders) are generated by Blender Python scripts in `tools/models/`, no
@@ -831,9 +778,18 @@ the walkers' MultiMeshes.
 | Gleba spawner | egg sacs swell | always, on Factorio's idle loop (16 frames forward and back at 0.1 a tick: 5 s) |
 | Character | bones posed in the shader (`mode: pose`, `character_anim.gd`) | runs by distance at Factorio's cycle length, `character-gun` while firing, mining; the look follows the armour worn |
 
+### The mech armour's own rig
+
+`character-mech-armor.glb` is drawn by a pose rig built into Zenith, so packs can't bring one yet (the standard's gap
+G5). One opaque material named `mech_enamel` opts into the textured rig: UV carries the base, normal and packed
+occlusion, roughness and metallic maps; the base's alpha says how much player colour a spot takes, from none on bare
+steel to all on enamel; UV2 carries the joint pair (`a + 16 * b`) and the weight of joint A. Untextured rigs keep their
+weights in UV. After exporting the suit with `tools/models/build.py`, run
+`python tools/models/part_colors.py character-mech-armor`, or `tools/models/mech_finish.py` on the raw `.glb`.
+
 ## Items (on belts, on the ground, in inserter hands)
 
-Item models are part of the model packs: a folder called `items` in a pack holds `<item>.glb` (or
+The rules for an item are in the standard's section 9.8. Item models are part of the model packs: a folder called `items` in a pack holds `<item>.glb` (or
 `.gltf`), apart from its entity models (model_packs.gd `item_model_path`, `items`); they go by the
 packs' order, switches and per-item choices (settings.cfg `[model_packs]` `choices`, keyed
 `item:<name>`). Zenith's own are the Placeholders pack's, `packs/placeholders/items/<item>.glb`

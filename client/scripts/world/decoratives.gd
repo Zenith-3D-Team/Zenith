@@ -9,6 +9,13 @@ extends Node3D
 ##
 ## The density setting keeps a share of them, the same ones every time (by position).
 ##
+## Factorio lays up to 255 pieces of a decorative on one tile (`dec` amount), each somewhere on that tile
+## and each one of its pictures at random. Where and which can't be read from the game, so a hash of the
+## tile and the piece decides: the same on every client and after every rebuild. Pictures are coloured with
+## the prototype's tint. The built-in pack's 3D grass stands on Factorio's own pictures (pack.json "ground") and
+## in their colour. --ground-plants=old: one piece in the tile's middle, the first eight pictures, the pack's
+## pictures on the ground and its own colours.
+##
 ## A chunk is built on a worker thread (D6: 10-55 ms each on the main thread while walking, and a
 ## decorative's first appearance read its pictures from the install there, up to 300 ms): its
 ## instances' transforms are worked out into a MultiMesh buffer and new pictures loaded into an
@@ -74,6 +81,29 @@ static var legacy_shaders: bool = grass_opt_old or old_sheen_on
 ## as before, not drawn by the ground's own shader (terrain_common.gdshaderinc, chunk_view.gd set_decor_sheet).
 ## The legacy plant shaders (--grass-opt=old, --grass-backlight=old) keep the separate sheets too.
 static var decor_composite: bool = Switches.on("--decor-composite") and not legacy_shaders
+## --ground-plants=old: one piece of a decorative a tile, in its middle, from its first OLD_PICS pictures, and
+## the built-in pack's own grass pictures under its 3D grass; all of it as bright as its pictures, where the ground's
+## are drawn at 0.8 (picture_gain.gdshaderinc).
+static var plants_old: bool = Switches.has("--ground-plants=old")
+const OLD_PICS := 8
+## The raised grass of a tile's further pieces stands near by only: from a quarter of the 3D grass's range they sink into
+## their flat pictures, at half of it as many stand as with one piece a tile (decorative_grass.gdshaderinc pieces_grow),
+## and a chunk wholly past that (and PIECES_SLACK, for roots shifted out of it and the cull's step) draws only those.
+## --ground-pieces=all: every piece stands as far as the grass does.
+static var pieces_far: bool = Switches.value("--ground-pieces") != "all" and not plants_old and not legacy_shaders
+const PIECES_FAR := 0.5
+const PIECES_SLACK := 6.0
+## A pack's 3D decoratives (stones, stumps, pitas) cast shadows only in chunks within CASTER_RING tiles of the focus,
+## which is past what is on screen in the usual view. --decor-models-near=off: as far as any shadow is drawn.
+static var casters_near: bool = Switches.on("--decor-models-near")
+const CASTER_RING := 32.0
+const CASTER_STEP := 4.0
+## A decorative's atlas (its pictures side by side): no wider than this, and past OLD_PICS pictures no
+## bigger. Nauvis's plants have 12-20 small ones, which all fit; big decals stay at about eight.
+const ATLAS_WIDTH := 8192
+const ATLAS_PIXELS := 2097152
+## The most a pack's plant is brightened to reach Factorio's colour.
+const TONE_MAX := 4.0
 const SHADER_FLAT_OLD := "res://shaders/decorative_flat_old.gdshader"
 const SHADER_SHEET_OLD := "res://shaders/decorative_sheet_old.gdshader"
 const SHADER_GRASS_OLD := "res://shaders/decorative_grass_old.gdshader"
@@ -146,8 +176,18 @@ const FLAT_SHADE_TUFT := 0.55
 const META_FLAT := &"f3d_flat"
 ## Floats per instance in a MultiMesh buffer: a 3x4 transform, then the custom data.
 const STRIDE := 16
+## Numbers a piece in DecorNative's lists: its tile's x and y, and which of that tile's pieces it is.
+const PIECE := 3
 ## 3D grass: [range in tiles, wind] per Settings > Graphics > 3D grass.
-const GRASS_MODES := {"off": [0.0, false], "short": [30.0, false], "normal": [40.0, true], "far": [50.0, true]}
+const GRASS_MODES := {"off": [0.0, false], "short": [30.0, false], "normal": [40.0, true], "far": [50.0, true],
+	"extended": [96.0, true], "horizon": [160.0, true]}
+## The extended modes use the usual focus and a shorter mesh beyond the near field.
+## The shader finishes the transition at 23 tiles. Leave room for shifted roots,
+## a cull step and hysteresis before dropping the now invisible triangles.
+const GRASS_NEAR := 50.0
+const GRASS_RESTORE := 27.0
+const GRASS_REDUCE := 31.0
+const GRASS_LONG_STEP := 2.0
 ## The decoratives that rise: "decorative"-layer pictures of plants, by name. Rocks, decals, lichens
 ## and mushrooms stay flat; standing plants ("object") are cards.
 const GRASS_WORDS := ["grass", "fluff", "asterisk", "croton", "pita", "bush", "fern", "reed", "shrub"]
@@ -184,6 +224,24 @@ const GRASS_PX_OFF := 14.0
 ## Floors by name, for a bridge that sent no `iuse` (and the mock): Nauvis's paths and concrete in
 ## every colour, landfill, Space Age's foundations, platforms and artificial or overgrown soils.
 const FLOOR_WORDS := ["concrete", "stone-path", "landfill", "foundation", "platform", "artificial-", "overgrowth-"]
+## North-facing centre lines matching tools/models/rails.py and placeholders.py.
+## Curves carry two tangent handles. Direction 2 mirrors X on these pieces.
+const HALF_TRACK := Vector2(-0.4472136, -0.8944272)
+const DIAG_TRACK := Vector2(-0.7071068, -0.7071068)
+const RAIL_BEDS := {
+	"straight-rail": Rect2i(-1, -1, 2, 2),
+	"legacy-straight-rail": Rect2i(-1, -1, 2, 2),
+	"half-diagonal-rail": [Vector2(1, 2), Vector2(-1, -2)],
+	"curved-rail-a": [Vector2(0, 2), Vector2(-1, -3), Vector2.UP * 1.4, -HALF_TRACK * 1.4],
+	"curved-rail-b": [Vector2(1, 2), Vector2(-2, -2), HALF_TRACK * 1.8, -DIAG_TRACK * 1.8],
+	"legacy-curved-rail": [Vector2(1, 4), Vector2(-2, -3), Vector2.UP * 2.8, -DIAG_TRACK * 2.8],
+	# A northbound ramp starts at +8. Its embankment clears the grass near +3.
+	"rail-ramp": Rect2i(-1, 3, 2, 5),
+}
+const DIAGONAL_BEDS := {
+	"straight-rail": [Vector2(-1, 1), Vector2(1, -1)],
+	"legacy-straight-rail": [Vector2(0, -1), Vector2(1, 0)],
+}
 ## Entity types that aren't buildings: decoratives grow round them (ore, trees, rocks, cliffs, biter
 ## bases and worms on their creep, remnants, ghosts, things that move or fly).
 const NOT_BUILDINGS := {"resource": true, "tree": true, "plant": true, "simple-entity": true, "cliff": true,
@@ -209,6 +267,7 @@ class KindData:
 	var name := ""
 	var atlas: Image  # until its texture is made (_kind)
 	var kind: Kind  # made from it (_kind), on the main thread
+	var packed: Image  # the atlas compressed for the graphics card (_packed); null: it goes there as it is
 	var texture: ImageTexture  # made with the atlas on the worker (texture_thread), else by _kind
 	var upright := false
 	var lift := 0.02
@@ -220,6 +279,7 @@ class KindData:
 	var grass_height := 0.0  # tiles; 0: stays flat
 	var grass_cells := 0  # grid cells a side
 	var grass_carpet := false  # a wide scatter of low lumps: raised after the tufts and bushes
+	var meadow := false  # bottom quarter of the pack atlas contains four side views
 	var grass_tuft := false  # blades arching out of a root; otherwise lumps where the plant is thick
 	var grass_lod := 3.0  # the mipmap as coarse as the grid
 	var grass_triangles := 0  # one raised instance's
@@ -227,11 +287,17 @@ class KindData:
 	var carpet_cells: Image
 	var carpet_texture: ImageTexture
 	var carpet_clumps := 0
+	## Factorio's plant's, without its shadow: the mean of its sRGB numbers, and in linear light; black: not known.
+	var plant_colour := Color.BLACK
+	var plant_linear := Color.BLACK
+	var model_tone := Color.BLACK  # decorative_model.gdshader tone (linear); black: the model's own colours
 	var model_paths := PackedStringArray()
+	var model_ahead := {}  # path -> [mtime, Mesh] read with the kind on its worker (_read_ahead), till _take_ahead
 	var model_scale := 1.0
 	var model_height_scale := 1.0
 	var model_shift := Vector2.ZERO
 	var model_rigid := false
+	var model_shadows := false
 	var has_flat := true
 	## DecorNative's inputs, made once from the arrays above (nat_ready last).
 	var nat_uvs := PackedFloat32Array()
@@ -251,6 +317,7 @@ static var texture_thread := Switches.on("--decor-texture-thread")
 static var parallel_kind_load := Switches.on("--decor-parallel-load")
 ## Made once on the main thread (_build); its methods keep no state, so workers share it (DecorNative).
 static var _decor_native: Object = null
+static var _old_library := false  # it is from before a tile had more than one piece (_use_native)
 ## --decor-sheet=off: keeps flat decoratives as overlapping MultiMeshInstance3Ds per chunk.
 static var sheet_enabled := Switches.on("--decor-sheet")
 ## Block-compress baked decorative sheets when --decor-sheet-compress=on in editor builds or when
@@ -259,6 +326,8 @@ static var _tex_compress_native: Object = null
 static var _tex_compress_checked := false
 static var _tex_compress_mutex := Mutex.new()
 static var sheet_compress := _init_sheet_compress()
+## The decoratives' own pictures (each kind's atlas) go to the graphics card in BC3, in the editor too.
+static var atlas_compress := _native_bc_mode() != "off"
 
 
 static func _native_bc_mode() -> String:
@@ -310,6 +379,7 @@ static func refresh_compress_mode() -> bool:
 		_tex_compress_native = null
 	_tex_compress_mutex.unlock()
 	sheet_compress = _init_sheet_compress()
+	atlas_compress = _native_bc_mode() != "off"
 	return sheet_compress
 
 
@@ -342,11 +412,46 @@ class Kind:
 	var mesh: Mesh
 	var upright := false
 	var grass_mesh: Mesh  # null: stays flat
+	var grass_far_mesh: Mesh  # same instance transforms and atlas, fewer clumps
+	var grass_far_triangles := 0
 	var grass_material: ShaderMaterial
 	var grass_triangles := 0
 	var is_model := false
 	var model_meshes: Array[Mesh] = []
 	var model_materials: Array[ShaderMaterial] = []
+
+
+## Switching the shared mesh leaves the MultiMesh and its instance buffer in place.
+class GrassChunk extends Node3D:
+	var reduced := false
+	var batches: Array[MultiMesh] = []
+	var kinds: Array[Kind] = []
+	# Bushes and pack models have no cheap mesh. Defer these until the
+	# original range, then hold them hidden while the chunk is still in use.
+	var local_batches: Array[MultiMeshInstance3D] = []
+	var local_pending := false
+	var thinned: Array = []  # [MultiMesh, how many of its first instances stand far away]
+	var few_only := false
+	var local_visible := true
+
+	func pieces(few: bool) -> void:
+		if few == few_only:
+			return
+		few_only = few
+		for t: Array in thinned:
+			(t[0] as MultiMesh).visible_instance_count = int(t[1]) if few else -1
+
+	func detail(light: bool, nearby: bool) -> void:
+		if nearby != local_visible:
+			local_visible = nearby
+			for inst in local_batches:
+				inst.visible = nearby
+		if light == reduced:
+			return
+		reduced = light
+		for i in batches.size():
+			var k := kinds[i]
+			batches[i].mesh = k.grass_far_mesh if light else k.grass_mesh
 
 
 ## A chunk's clutter worked out on a worker thread: per decorative [name, buffer, instances, KindData,
@@ -361,7 +466,7 @@ class BuildJob:
 	var edge_groups: Array = []  # [name, edge_buffer, edge_count, KindData]
 	var edge_dirs := 0  # bitmask for dx, dy in -1..1
 	## The mask's inputs (copies or never changed after): the chunk's tile ids, 1 per floor tile id,
-	## its entity records, proto id -> Vector4(tiles across, down, box centre) for buildings, the
+	## its entity records, proto id -> building size and centre or directional rail runs, the
 	## neighbours' footprints reaching in [x0, y0, x1, y1, ...] and their masks (offset -> rows).
 	var tiles := PackedInt32Array()
 	var floors := PackedByteArray()
@@ -375,8 +480,13 @@ class BuildJob:
 	## Out: a bit per tile (row by row, lowest bit west), this chunk's footprints reaching out, and the
 	## places of tufts kept flat by the mask.
 	var mask := PackedInt32Array()
+	var solid := PackedInt32Array()  # hard edges only, before adding track centres
+	var track := PackedByteArray()
+	var track_spill: Array = []
 	var spill := PackedInt32Array()
 	var edge: Array = []
+	var clip_grass := false  # this chunk or a neighbour has blocked ground
+	var few := {}  # name -> how many of its raised pieces stand far away (pieces_far)
 
 
 ## Shared between games: the index, the pictures read from it (null: none) and the decoratives
@@ -387,7 +497,11 @@ static var _packs_version := -1  # ModelPacks.decor_version last synced
 static var _retired: Array = []
 static var _kind_data := {}  # name -> KindData (null: no pictures), each holding the Kind made from it
 static var _model_tris_cache := {}  # glb path -> int triangle count (guarded by _kind_mutex)
-static var _model_mesh_cache := {}  # glb path -> [mtime, Mesh] (main thread only)
+## A kind's model files are read with its pictures, by the job that meets it first, so that walking onto new ground reads
+## none on the main thread. --decor-models-ahead=off: there, one a step, as before.
+static var models_ahead: bool = Switches.on("--decor-models-ahead")
+static var main_reads := 0  # model files read by _read_decor_mesh itself, on the main thread
+static var _model_mesh_cache := {}  # glb path -> [mtime, Mesh, null when it can't be read] (main thread only)
 static var _flat_order := {}  # flat decorative -> its rank in the drawing order (_flat_priority)
 static var _grass_order := {}  # raised decorative -> its rank in the drawing order (_grass_priority)
 static var _grass_meshes := {}  # grid cells a side -> the grid; minus a carpet's clumps -> its mesh
@@ -406,6 +520,7 @@ var density := 1.0
 var full_detail := false:
 	set(on):
 		full_detail = on
+		_casters_at = Vector2.INF
 		_culled_distance = -1.0  # culled again on the next frame
 		_shares.clear()
 ## Tiles from the focus to the last clutter drawn (Settings > Graphics > Decorative distance).
@@ -484,17 +599,27 @@ var _grass_lists := {}  # Vector2i -> [[Kind, buffer, instances], ...] what a ch
 var _grass := {}  # Vector2i -> Node3D holding that chunk's raised MultiMeshes
 var _grass_queue: Array[Vector2i] = []  # chunks coming into range, made one a frame
 var _grass_root: Node3D
+var _caster_chunks := {}  # Vector2i -> the chunk's casting MultiMeshInstance3Ds (casters_near)
+var _casters_at := Vector2.INF
 var _grass_stats_at := 0.0  # --grass-stats: seconds to the next line
 ## Ground no decorative covers (the header). Tile names an item lays (`iuse` "t").
 var _floor_names := {}
 var _floor_gen := 0  # raised by each `iuse`
 var _floors := PackedByteArray()  # per tile id: 1 a floor
-var _foot := {}  # proto id -> Vector4(tiles across, down, box centre x, y): buildings only
+var _foot := {}  # proto id -> Vector4(width, height, offset x, y) or the eight rail directions
 var _silos := {}  # proto id -> true: rocket-silo prototypes (octagonal footprint)
 var _rules_key := Vector3i(-1, -1, -1)  # tile names, entity protos and floor names they were made from
 var _masks := {}  # Vector2i -> PackedInt32Array, a row of bits per tile row
+var _track_fields := {}  # only chunks within two tiles of angled track
+var _track_solids := {}  # their building, floor and axis-aligned rail masks
+var _track_spills := {}  # immutable track records reaching into neighbours
+var _track_slots := {}  # occupied slots in the wrapped texture
+var _track_image: Image
+var _track_texture: ImageTexture
+var _track_dirty := false
 var _spills := {}  # Vector2i -> PackedInt32Array: its buildings' footprints reaching out of it
 var _edges := {}  # Vector2i -> the tufts its last build kept flat
+var _grass_clipped := {}  # chunks needing a displaced blade check in the shader
 var _read_revs := {}  # Vector2i -> the chunk's content_rev (chunk_view.gd) its last build read
 var _restale := {}  # Vector2i -> true: build again next frame, its mask may have changed
 var _relist: Array[Vector2i] = []  # a new graphics list's rebuild, nearest first (_build_some)
@@ -514,6 +639,7 @@ var _edge_flat := {}  # Vector2i -> Array of [Kind, edge_buffer, edge_count]
 var _edge_dirs := {}  # Vector2i -> int direction bitmask of overhanging edges
 var _sheet_gen := {}  # Vector2i -> int, bumped on each chunk rebuild or drop
 var _sheet_size := {}  # Vector2i -> int baked texture resolution (0 if unbaked)
+var _sheet_ever_baked := {}  # Vector2i -> true (Probing.stamps_on only: tells initial from return bakes)
 var _sheet_shade := {}  # Vector2i -> float weighted raised_shade for this chunk
 var _sheet_tex := {}  # Vector2i -> ImageTexture: the chunk's baked sheet, drawn by its ground or a FlatSheet
 var _composited := {}  # Vector2i -> true: that chunk's ground (chunk_view.gd) draws the sheet
@@ -543,8 +669,16 @@ func reset(keep_names := false) -> void:
 	_drops.clear()
 	_versions.clear()
 	_masks.clear()
+	_track_fields.clear()
+	_track_solids.clear()
+	_track_spills.clear()
+	_track_slots.clear()
+	if _track_image != null:
+		_track_image.fill(Color.BLACK)
+		_track_dirty = true
 	_spills.clear()
 	_edges.clear()
+	_grass_clipped.clear()
 	_read_revs.clear()
 	_restale.clear()
 	_relist = []
@@ -559,6 +693,7 @@ func reset(keep_names := false) -> void:
 	_drop_composites()
 	_sheet_gen.clear()
 	_sheet_size.clear()
+	_sheet_ever_baked.clear()
 	_sheet_shade.clear()
 	_bake_dirty.clear()
 	_sheet_content_dirty.clear()
@@ -604,7 +739,7 @@ func set_options(on: bool, share: float) -> void:
 ## know which of them rise, and the raised copies come and go by range.
 func set_grass(mode: String) -> void:
 	var m: Array = GRASS_MODES.get(mode, GRASS_MODES["off"])
-	grass_range = m[0]
+	grass_range = minf(m[0], GRASS_NEAR) if legacy_shaders else m[0]
 	grass_wind = m[1]
 	WeatherState.base_grass_wind = grass_wind
 	RenderingServer.global_shader_parameter_set(&"f3d_grass_wind", WeatherState.grass_wind_value())
@@ -666,6 +801,7 @@ func _process(delta: float) -> void:
 	var t0 := Time.get_ticks_usec()
 	if _jobs.is_empty() and _restale.is_empty() and _relist_at >= _relist.size():
 		FrameBudget.waiting(&"decoratives", 0)
+		_let_retired_go()
 	else:
 		var allow := FrameBudget.grant(&"decoratives")
 		_build_some(t0, allow)
@@ -695,6 +831,16 @@ func _process(delta: float) -> void:
 		tp = Time.get_ticks_usec()
 		_drop_some()
 		Probing.add("dc_drop", tp)
+
+
+## Every chunk is built again with the new list's or pack's pictures: the old ones go (up to a planet's whole set,
+## which stayed for the session before). What something still draws with, its material keeps.
+static func _let_retired_go() -> void:
+	if _retired.is_empty():
+		return
+	_kind_mutex.lock()
+	_retired = []
+	_kind_mutex.unlock()
 
 
 ## Drops (or hides and queues for sliced freeing) any chunk clutter no longer in `world.chunks`.
@@ -859,6 +1005,54 @@ func _world_changed(c: Vector2i) -> void:
 		_restale[c] = true
 
 
+## Sample the model's centre line once per shape, not per placed rail. Each
+## R8 sample is 1 on the line, 0.5 at the ballast edge and 0 two tiles out.
+static func _track_stamp(path: Array) -> PackedInt32Array:
+	var curve := Curve2D.new()
+	curve.bake_interval = 0.2
+	curve.add_point(path[0], Vector2.ZERO, path[2] if path.size() > 2 else Vector2.ZERO)
+	curve.add_point(path[1], path[3] if path.size() > 2 else Vector2.ZERO)
+	var bounds := Rect2i(Vector2i(path[0]), Vector2i.ZERO).expand(Vector2i(path[1])).grow(2)
+	var stamp := PackedInt32Array()
+	for y in range(bounds.position.y, bounds.end.y):
+		for x in range(bounds.position.x, bounds.end.x):
+			var at := Vector2(x + 0.5, y + 0.5)
+			var sample := roundi(255.0 * (1.0 - 0.5 * at.distance_to(curve.get_closest_point(at))))
+			if sample > 0:
+				stamp.append_array([x, y, sample])
+	return stamp
+
+
+## Mirror and quarter-turn the tile centres. The cardinal straight and ramp
+## remain simple boxes and need no filtered texture.
+static func _rail_beds(kind: String) -> Array:
+	var directions := []
+	var north: Variant = RAIL_BEDS[kind]
+	if north is Array:
+		north = _track_stamp(north)
+	var ne: Variant = _track_stamp(DIAGONAL_BEDS[kind]) if DIAGONAL_BEDS.has(kind) else north
+	for index in 8:
+		var diagonal := index % 2 == 1
+		var src: Variant = ne if diagonal else north
+		if src is Rect2i:
+			var box: Rect2i = src
+			for turn in (index >> 1):
+				box = Rect2i(-box.end.y, box.position.x, box.size.y, box.size.x)
+			directions.append([box])
+			continue
+		var stamp: PackedInt32Array = src.duplicate()
+		for i in range(0, stamp.size(), 3):
+			var p := Vector2i(stamp[i], stamp[i + 1])
+			if diagonal and not DIAGONAL_BEDS.has(kind):
+				p.x = -1 - p.x
+			for turn in (index >> 1):
+				p = Vector2i(-1 - p.y, p.x)
+			stamp[i] = p.x
+			stamp[i + 1] = p.y
+		directions.append(stamp)
+	return directions
+
+
 ## The floors' tile ids and the buildings' footprints, again when the prototypes or `iuse` changed.
 ## True if they did.
 func _refresh_rules() -> bool:
@@ -879,10 +1073,18 @@ func _refresh_rules() -> bool:
 	# A new table each time: jobs on worker threads read the one they were given.
 	var foot := {}
 	var silos := {}
+	var beds := {}
 	for id in entities:
 		var p = entities[id]
 		if NOT_BUILDINGS.has(p.type):
 			continue
+		if RAIL_BEDS.has(p.type):
+			if not beds.has(p.type):
+				beds[p.type] = _rail_beds(p.type)
+			foot[id] = beds[p.type]
+			continue
+		if ModelLibrary.RAIL_TYPES.has(p.type) and str(p.type).begins_with("elevated-"):
+			continue  # only the support on the ground needs a footprint
 		if p.type == "rocket-silo":
 			silos[id] = true
 		var tiles: Vector2i = p.tile_size
@@ -923,6 +1125,20 @@ func _mask_rightful(c: Vector2i) -> bool:
 func _write_mask(c: Vector2i, mask: PackedInt32Array) -> void:
 	var slot := _mask_slot(c)
 	_mask_owner[slot] = c
+	if _track_fields.has(c):
+		mask = _track_solids[c]
+		var field: PackedByteArray = _track_fields[c]
+		if _track_slots.get(slot, PackedByteArray()) != field:
+			if _track_image == null:
+				_track_image = Image.create(MASK_CHUNKS * CHUNK, MASK_CHUNKS * CHUNK, false, Image.FORMAT_R8)
+				_track_image.fill(Color.BLACK)
+			var patch := Image.create_from_data(CHUNK, CHUNK, false, Image.FORMAT_R8, field)
+			_track_image.blit_rect(patch, Rect2i(0, 0, CHUNK, CHUNK), slot * CHUNK)
+			_track_slots[slot] = field
+			_track_dirty = true
+	elif _track_slots.erase(slot):
+		_track_image.fill_rect(Rect2i(slot * CHUNK, Vector2i(CHUNK, CHUNK)), Color.BLACK)
+		_track_dirty = true
 	for y in CHUNK:
 		var row := mask[y] if mask.size() == CHUNK else 0
 		var o := ((slot.y * CHUNK + y) * MASK_CHUNKS + slot.x) * 4
@@ -944,7 +1160,8 @@ func _mask_follow(at: Vector2) -> void:
 			_write_mask(c, _masks[c])
 
 
-## The texture again if a mask changed this frame: 128 KB, once.
+## The hard mask is 128 KB. The separate R8 field is only uploaded when
+## angled track changes, never for ordinary building/floor updates.
 func _upload_mask() -> void:
 	if not _mask_dirty:
 		return
@@ -960,8 +1177,17 @@ func _upload_mask() -> void:
 		_mask_texture = ImageTexture.create_from_image(img)
 		RenderingServer.global_shader_parameter_set(&"f3d_decor_mask", _mask_texture)
 		RenderingServer.global_shader_parameter_set(&"f3d_decor_mask_on", 1.0)
-		return
-	_mask_texture.update(img)
+	else:
+		_mask_texture.update(img)
+	if _track_dirty:
+		_track_dirty = false
+		var snapshot: Image = _track_image.duplicate()
+		if _track_texture == null:
+			_track_texture = ImageTexture.create_from_image(snapshot)
+			RenderingServer.global_shader_parameter_set(&"f3d_decor_track", _track_texture)
+		else:
+			_track_texture.update(snapshot)
+		RenderingServer.global_shader_parameter_set(&"f3d_decor_mask_on", 1.0 if _track_slots.is_empty() else 2.0)
 
 
 ## The decoratives on a map tile (their ids, as `dec` lists them, whatever share is drawn): what the
@@ -1060,6 +1286,7 @@ func _cull() -> void:
 		return
 	_mask_follow(at)
 	_grass_follow(_grass_centre(at))
+	_cull_casters(at)
 	if at.distance_squared_to(_culled_at) < CULL_STEP * CULL_STEP and distance == _culled_distance:
 		return
 	_ensure_native()
@@ -1095,6 +1322,26 @@ func _cull() -> void:
 	var vis_changed: Array = res["vis_changed"]
 	for pair: Array in vis_changed:
 		_composite_visible(pair[0], bool(pair[1]))
+
+
+## The shadows of the chunks that came into the ring or left it, once the focus has moved CASTER_STEP.
+func _cull_casters(at: Vector2) -> void:
+	if _caster_chunks.is_empty() or at.distance_squared_to(_casters_at) < CASTER_STEP * CASTER_STEP:
+		return
+	_casters_at = at
+	for c: Vector2i in _caster_chunks.keys():
+		if _chunks.has(c):
+			_cast_chunk(c, at)
+		else:
+			_caster_chunks.erase(c)
+
+
+func _cast_chunk(c: Vector2i, at: Vector2) -> void:
+	var mode := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if full_detail or _chunk_distance(c, at) <= CASTER_RING \
+		else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	for inst: Variant in _caster_chunks[c]:
+		if is_instance_valid(inst) and (inst as MultiMeshInstance3D).cast_shadow != mode:
+			(inst as MultiMeshInstance3D).cast_shadow = mode
 
 
 ## (--decor-cull=changed) Whether the behind-view cull hides chunks now (a change culls every chunk again).
@@ -1157,9 +1404,10 @@ func _grass_centre(at: Vector2) -> Vector2:
 		_grass_fade = 1.0
 		return at
 	var camera := get_viewport().get_camera_3d() if is_inside_tree() else null
-	var goal := ViewPriority.grass_centre(rig, camera, at, grass_range) - at
+	var focus_range := minf(grass_range, GRASS_NEAR)
+	var goal := ViewPriority.grass_centre(rig, camera, at, focus_range) - at
 	var dt := get_process_delta_time()
-	if goal.distance_to(_grass_offset) > grass_range:
+	if goal.distance_to(_grass_offset) > focus_range:
 		_grass_fade = maxf(_grass_fade - dt * GRASS_FADE, 0.0)
 		if _grass_fade <= 0.0:
 			_grass_offset = goal
@@ -1172,12 +1420,13 @@ func _grass_centre(at: Vector2) -> Vector2:
 ## The shaders follow the grass's centre every frame; its chunks are queued and freed again once it
 ## has moved CULL_STEP or the range changed.
 func _grass_follow(g: Vector2) -> void:
+	var stride := GRASS_LONG_STEP if grass_range > GRASS_NEAR else CULL_STEP
+	if g.distance_squared_to(_grass_at) >= stride * stride or grass_range != _grass_culled_range:
+		_grass_at = g
+		_grass_culled_range = grass_range
+		_cull_grass(g)
+	# The view test has the final say, including on frames that change LOD.
 	_grass_view(g)
-	if g.distance_squared_to(_grass_at) < CULL_STEP * CULL_STEP and grass_range == _grass_culled_range:
-		return
-	_grass_at = g
-	_grass_culled_range = grass_range
-	_cull_grass(g)
 
 
 func _grass_chunk_visible(c: Vector2i, at: Vector2, planes: Array[Plane] = [], margin := 0.0) -> bool:
@@ -1281,6 +1530,8 @@ func _grass_zoom(at: Vector2) -> float:
 	if grass_cap_lines:
 		lines = ModelLods.counted_lines(lines)
 	var px := lines / maxf(span, 0.01)
+	if grass_range > GRASS_NEAR:
+		return smoothstep(7.0, 19.0, px)
 	return clampf((px - GRASS_PX_OFF) / (GRASS_PX_FULL - GRASS_PX_OFF), 0.0, 1.0)
 
 
@@ -1292,20 +1543,37 @@ static func _chunk_distance(c: Vector2i, at: Vector2) -> float:
 
 ## Queues chunks coming into range and frees those well past it.
 func _cull_grass(at: Vector2) -> void:
+	# Rebuild pending work from the current focus. Old requests after a jump or
+	# range reduction must not re-create a distant chunk, or cost a linear has() per chunk.
+	_grass_queue.clear()
 	if grass_range <= 0.0:
-		_grass_queue.clear()
 		for c: Vector2i in _grass.keys():
 			_free_grass(c)
 		return
 	for c: Vector2i in _grass_lists:
-		if not _grass.has(c) and not _grass_queue.has(c) and _chunk_distance(c, at) <= grass_range + GRASS_MARGIN:
+		if not _grass.has(c) and _chunk_distance(c, at) <= grass_range + GRASS_MARGIN:
 			_grass_queue.append(c)
-	_grass_ver += 1
+	var extended := grass_range > GRASS_NEAR
+	var view_culls := _behind_active()
 	for c: Vector2i in _grass.keys():
 		var d := _chunk_distance(c, at)
-		_grass[c].visible = _grass_chunk_visible(c, at)
 		if d > grass_range + GRASS_MARGIN + CHUNK * 0.5:
 			_free_grass(c)
+			continue
+		var node := _grass[c] as GrassChunk
+		if node != null:
+			node.detail(extended and d > (GRASS_RESTORE if node.reduced else GRASS_REDUCE),
+				not extended or d <= GRASS_NEAR + GRASS_VIEW_MARGIN)
+			node.pieces(_few_at(d))
+			if node.local_pending and d <= GRASS_NEAR + GRASS_MARGIN:
+				_grass_queue.append(c)
+		if not view_culls:
+			_grass[c].visible = d <= grass_range + (GRASS_LONG_STEP if extended else 0.0)
+
+
+## Whether a chunk `d` tiles away has none of its further pieces standing.
+func _few_at(d: float) -> bool:
+	return d > minf(grass_range, GRASS_NEAR) * PIECES_FAR + PIECES_SLACK
 
 
 ## One queued chunk a frame, the nearest: each MultiMesh that starts being drawn costs the renderer
@@ -1314,24 +1582,51 @@ func _make_grass_some() -> void:
 	if _grass_queue.is_empty():
 		return
 	var best := 0
+	var nearest := INF
 	for i in _grass_queue.size():
-		if _chunk_distance(_grass_queue[i], _grass_at) < _chunk_distance(_grass_queue[best], _grass_at):
+		var dist := _chunk_distance(_grass_queue[i], _grass_at)
+		if dist < nearest:
 			best = i
+			nearest = dist
 	var c := _grass_queue[best]
 	_grass_queue.remove_at(best)
-	if _grass_lists.has(c) and not _grass.has(c):
+	if _grass_lists.has(c) and grass_range > 0.0 and nearest <= grass_range + GRASS_MARGIN:
 		_make_grass(c)
 
 
 ## The chunk's raised MultiMeshes: the first instances of the flat ones, over a grid.
 func _make_grass(c: Vector2i) -> void:
-	var node := Node3D.new()
+	var existing := _grass.get(c) as GrassChunk
+	if existing != null:
+		if existing.local_pending:
+			existing.local_pending = false
+			_add_grass_batches(c, existing, true)
+		return
+	var d := _chunk_distance(c, _grass_at)
+	var node := GrassChunk.new()
+	node.reduced = grass_range > GRASS_NEAR and d > GRASS_REDUCE
+	node.local_visible = grass_range <= GRASS_NEAR or d <= GRASS_NEAR + GRASS_VIEW_MARGIN
+	node.few_only = _few_at(d)
 	node.name = "Grass %d,%d" % [c.x, c.y]
+	_add_grass_batches(c, node, false)
+	node.visible = _grass_chunk_visible(c, _grass_at)
+	_grass_root.add_child(node)
+	_grass[c] = node
+	_grass_ver += 1
+
+
+func _add_grass_batches(c: Vector2i, node: GrassChunk, local_only: bool) -> void:
+	var defer_local := not local_only and _chunk_distance(c, _grass_at) > GRASS_NEAR + GRASS_MARGIN
 	# Each mesh is flat until the shader raises it (and the hills lift it): bounds that hold it all.
 	var flat_bounds := AABB(Vector3(c.x * CHUNK - 8.0, -2.0, c.y * CHUNK - 8.0), Vector3(CHUNK + 16.0, 6.0, CHUNK + 16.0))
 	var legacy_bounds := AABB(Vector3(c.x * CHUNK - 8.0, -64.0, c.y * CHUNK - 8.0), Vector3(CHUNK + 16.0, 128.0, CHUNK + 16.0))
 	for g: Array in _grass_lists[c]:
 		var kind: Kind = g[0]
+		if local_only and kind.grass_far_mesh != null:
+			continue
+		if defer_local and kind.grass_far_mesh == null:
+			node.local_pending = true
+			continue
 		var mesh_use: Mesh = kind.grass_mesh
 		var mat_use: ShaderMaterial = kind.grass_material
 		if kind.is_model and g.size() >= 4:
@@ -1344,12 +1639,33 @@ func _make_grass(c: Vector2i) -> void:
 		var mm := MultiMesh.new()
 		mm.transform_format = MultiMesh.TRANSFORM_3D
 		mm.use_custom_data = true
+		if kind.grass_far_mesh != null:
+			node.batches.append(mm)
+			node.kinds.append(kind)
+			if node.reduced:
+				mesh_use = kind.grass_far_mesh
 		mm.mesh = mesh_use
 		mm.instance_count = int(g[2])
+		if kind.grass_far_mesh != null and mm.instance_count > 0:
+			# Godot RD reads the whole GPU buffer to recalculate bounds on a mesh
+			# change unless a CPU cache exists. Prime it before the first upload.
+			# The packed buffer below replaces this first transform too.
+			mm.set_instance_transform(0, Transform3D.IDENTITY)
 		mm.buffer = g[1]
 		var inst := MultiMeshInstance3D.new()
 		inst.multimesh = mm
 		inst.material_override = mat_use
+		if _grass_clipped.has(c) and (mat_use.shader == SHADER_CARPET or mat_use.shader == SHADER_GRASS):
+			inst.set_instance_shader_parameter(&"clip_ground", 1.0)
+		var few := int(g[4]) if g.size() >= 5 else 0
+		if few > 0:
+			inst.set_instance_shader_parameter(&"few_pieces", float(few))
+			node.thinned.append([mm, few])
+			if node.few_only:
+				mm.visible_instance_count = few
+		if kind.grass_far_mesh == null:
+			node.local_batches.append(inst)
+			inst.visible = node.local_visible
 		inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		inst.layers = Visuals.GROUND_LAYER  # ground cover: the fill light leaves it (looks.gd fill_light)
 		if ViewPriority.tight_cull:
@@ -1357,10 +1673,6 @@ func _make_grass(c: Vector2i) -> void:
 		else:
 			inst.custom_aabb = legacy_bounds
 		node.add_child(inst)
-	node.visible = _grass_chunk_visible(c, _grass_at)
-	_grass_root.add_child(node)
-	_grass[c] = node
-	_grass_ver += 1
 
 
 func _free_grass(c: Vector2i) -> void:
@@ -1388,10 +1700,20 @@ func grass_stats() -> Dictionary:
 			seen = seen and not p.is_point_over(area.get_support(-p.normal))
 		var instances := 0
 		var triangles := 0
+		var node := _grass[c] as GrassChunk
 		for g: Array in _grass_lists.get(c, []):
-			instances += int(g[2])
-			triangles += int(g[2]) * (g[0] as Kind).grass_triangles
+			var k := g[0] as Kind
+			if node != null and k.grass_far_mesh == null and (node.local_pending or not node.local_visible):
+				continue
+			var shown := int(g[4]) if node != null and node.few_only and g.size() >= 5 and int(g[4]) > 0 else int(g[2])
+			instances += shown
+			var reduced := node != null and node.reduced and k.grass_far_mesh != null
+			triangles += shown * (k.grass_far_triangles if reduced else k.grass_triangles)
 		var meshes: int = _grass[c].get_child_count()
+		if node != null and not node.local_visible:
+			meshes -= node.local_batches.size()
+		if meshes == 0:
+			continue
 		out["chunks"] += 1
 		out["multimeshes"] += meshes
 		out["instances"] += instances
@@ -1431,8 +1753,12 @@ func _drop(c: Vector2i) -> void:
 	_grass_lists.erase(c)
 	_free_grass(c)
 	_masks.erase(c)
+	_track_fields.erase(c)
+	_track_solids.erase(c)
+	_set_track_spill(c, [])
 	_spills.erase(c)
 	_edges.erase(c)
+	_grass_clipped.erase(c)
 	_read_revs.erase(c)
 	_full_pending.erase(c)
 	_clear_flat_sheet_state(c)
@@ -1491,7 +1817,14 @@ func _build(c: Vector2i, mask_only := false) -> void:
 
 static func _ensure_native() -> void:
 	if _decor_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"DecorNative"):
-		_decor_native = ClassDB.instantiate(&"DecorNative")
+		_use_native(ClassDB.instantiate(&"DecorNative"))
+
+
+## An older library lays plants out as it did, one piece a tile told by x and y alone, with no colours read off pictures.
+static func _use_native(nat: Object) -> void:
+	_old_library = NativeLibrary.is_old(nat, &"tint_pixels", "plants on the ground are drawn as with --ground-plants=old")
+	plants_old = plants_old or _old_library
+	_decor_native = nat
 
 
 ## What the job's mask is made from, read here on the main thread: the chunk's tiles and records
@@ -1519,6 +1852,8 @@ func _mask_inputs(c: Vector2i, job: BuildJob) -> void:
 				continue
 			if _spills.has(n):
 				job.spill_in.append_array(_spills[n])
+			if _track_spills.has(n):
+				job.recs.append_array(_track_spills[n])
 			if _masks.has(n):
 				job.near[Vector2i(dx, dy)] = _masks[n]
 
@@ -1536,10 +1871,20 @@ func _finish_jobs(usec: int, node_cap := -1) -> void:
 			return
 		if made > 0 and cap > 0 and nodes >= cap:
 			return  # the rest next frame: each new MultiMesh is work for the render thread
+		# A new chunk's decoratives are made first, one at a time: the first chunk after a join asked for every
+		# kind and model file at once, frames of 654 and 2564 ms on a 4-thread PC. The job waits meanwhile.
+		var job: BuildJob = entry[1]
+		if int(_versions.get(job.chunk, -1)) == job.version:
+			var warmed := false
+			while _warm_one(job):
+				warmed = true
+				if Time.get_ticks_usec() - start > usec:
+					return
+			if warmed and Time.get_ticks_usec() - start > usec:
+				return
 		_jobs.pop_front()
 		if not waited:
 			JobPool.task_finish(entry[0], "decor")
-		var job: BuildJob = entry[1]
 		if int(_versions.get(job.chunk, -1)) != job.version:
 			continue  # built again since, or dropped
 		var ground_changed := _take_mask(job)
@@ -1554,17 +1899,55 @@ func _finish_jobs(usec: int, node_cap := -1) -> void:
 		made += 1
 
 
+## Makes one thing a finished job's decoratives still lack, a model file read or a kind's materials, meshes and
+## textures; false when nothing is left. Nothing of the job's is in the tree until then.
+static func _warm_one(job: BuildJob) -> bool:
+	for groups: Array in [job.groups, job.edge_groups]:
+		for g: Array in groups:
+			var data: KindData = g[3]
+			var name := str(g[0])
+			if data == null or data.kind != null or name == "" or (data.atlas == null and data.model_paths.is_empty()):
+				continue
+			var t0 := Time.get_ticks_usec()
+			_take_ahead(data)
+			for p: String in data.model_paths:
+				if not _model_mesh_cache.has(p):
+					_read_decor_mesh(p)
+					Probing.add("dc_kinds", t0)
+					return true
+			_kind(name, data)
+			Probing.add("dc_kinds", t0)
+			return true
+	return false
+
+
 ## A finished job's mask kept and put in the texture; neighbours whose ground or tufts it can change
 ## are built again. True if this chunk's mask or its flat tufts changed.
 func _take_mask(job: BuildJob) -> bool:
 	var c := job.chunk
 	var old: PackedInt32Array = _masks.get(c, PackedInt32Array())
 	var mask_changed := old != job.mask
+	var field_changed: bool = _track_fields.get(c, PackedByteArray()) != job.track
+	if job.track.is_empty():
+		_track_fields.erase(c)
+		_track_solids.erase(c)
+	else:
+		field_changed = field_changed or _track_solids.get(c, PackedInt32Array()) != job.solid
+		_track_fields[c] = job.track
+		_track_solids[c] = job.solid
+	_set_track_spill(c, job.track_spill)
 	var edge_changed: bool = _edges.get(c, []) != job.edge
+	# The first blocked tile across a seam can affect a clump even when
+	# none of this chunk's own roots were removed.
+	var clip_changed := _grass_clipped.has(c) != job.clip_grass
+	if job.clip_grass:
+		_grass_clipped[c] = true
+	else:
+		_grass_clipped.erase(c)
 	_masks[c] = job.mask
 	_edges[c] = job.edge
 	var slot := _mask_slot(c)
-	if mask_changed and (_mask_rightful(c) or not _mask_owner.has(slot) or _mask_owner[slot] == c):
+	if (mask_changed or field_changed) and (_mask_rightful(c) or not _mask_owner.has(slot) or _mask_owner[slot] == c):
 		_write_mask(c, job.mask)
 	var touched := {}
 	if mask_changed:
@@ -1577,7 +1960,23 @@ func _take_mask(job: BuildJob) -> bool:
 	for n: Vector2i in touched:
 		if _lists.has(n):
 			_restale[n] = true
-	return mask_changed or edge_changed
+	return mask_changed or edge_changed or clip_changed
+
+
+## Pieces are shorter than a chunk. Only notify neighbours if the set of
+## tracks reaching across this border actually changed.
+func _set_track_spill(c: Vector2i, spill: Array) -> void:
+	if _track_spills.get(c, []) == spill:
+		return
+	if spill.is_empty():
+		_track_spills.erase(c)
+	else:
+		_track_spills[c] = spill
+	for dy in range(-1, 2):
+		for dx in range(-1, 2):
+			var n := c + Vector2i(dx, dy)
+			if n != c and _lists.has(n):
+				_restale[n] = true
 
 
 ## Neighbours whose tufts near the shared edge a change of this chunk's mask (old to new) can reach.
@@ -1654,13 +2053,18 @@ func _replace(c: Vector2i, node: Node3D) -> void:
 	# Made together with the flat pictures: those already darken under their raised copies.
 	_free_grass(c)
 	if _grass_lists.has(c) and grass_range > 0.0 and _grass_at.is_finite() and _chunk_distance(c, _grass_at) <= grass_range + GRASS_MARGIN:
-		_make_grass(c)
+		if grass_range > GRASS_NEAR and _chunk_distance(c, _grass_at) > GRASS_NEAR:
+			if not _grass_queue.has(c):
+				_grass_queue.append(c)
+		else:
+			_make_grass(c)
 
 
 ## The chunk's node with a MultiMesh per decorative from a finished job, or null if it has none.
 func _node_for(job: BuildJob) -> Node3D:
 	var c := job.chunk
 	_grass_lists.erase(c)
+	_caster_chunks.erase(c)
 	if job.groups.is_empty():
 		return null
 	var raised: Array = []
@@ -1702,7 +2106,12 @@ func _node_for(job: BuildJob) -> Node3D:
 				var inst := MultiMeshInstance3D.new()
 				inst.multimesh = mm
 				inst.material_override = kind.model_materials[vi]
-				inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				if not (g[3] as KindData).model_shadows:
+					inst.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				elif casters_near:
+					if not _caster_chunks.has(c):
+						_caster_chunks[c] = []
+					(_caster_chunks[c] as Array).append(inst)
 				if ViewPriority.tight_cull:
 					GroundHeight.cull_box(inst, flat_bounds)
 				node.add_child(inst)
@@ -1739,7 +2148,8 @@ func _node_for(job: BuildJob) -> Node3D:
 				if not added_model:
 					raised.append([kind, (g[1] as PackedFloat32Array).slice(0, rising * STRIDE), rising])
 			else:
-				raised.append([kind, (g[1] as PackedFloat32Array).slice(0, rising * STRIDE), rising])
+				var few := int(job.few.get(str(g[0]), 0))
+				raised.append([kind, (g[1] as PackedFloat32Array).slice(0, rising * STRIDE), rising, -1, few if few < rising else 0])
 			shade_sum += float(rising) * (CARPET_SHADE if data.grass_carpet else FLAT_SHADE_TUFT)
 			rising_total += rising
 	if not raised.is_empty():
@@ -1749,6 +2159,8 @@ func _node_for(job: BuildJob) -> Node3D:
 		var ekind := _kind(str(eg[0]), eg[3])
 		if ekind != null and not ekind.upright:
 			edge_list.append([ekind, eg[1], int(eg[2])])
+	if _caster_chunks.has(c) and _casters_at.is_finite():
+		_cast_chunk(c, _casters_at)
 	var shade := shade_sum / rising_total if rising_total > 0 else 0.0
 	_record_flat_sheet_state(c, flat_list, edge_list, job.edge_dirs if not edge_list.is_empty() else 0, shade, has_existing_sheet and not flat_list.is_empty())
 	return node
@@ -1763,13 +2175,17 @@ static func _run_job(job: BuildJob) -> void:
 	_mask_of(job)
 	var mask := job.mask
 	var flat_near := _any_blocked(job)
+	job.clip_grass = flat_near
 	if _decor_native == null:
 		_ensure_native()
 	var nat: Object = _decor_native
 	if nat == null:
 		return
-	var groups := {}  # id -> PackedInt32Array tiles kept
-	var placed: Dictionary = nat.call("place", PackedInt32Array(l), c.x, c.y, mask, job.density)
+	var groups := {}  # id -> PackedInt32Array pieces kept: x, y, which of its tile's
+	var wanted: Array = [PackedInt32Array(l), c.x, c.y, mask, job.density]
+	if not _old_library:
+		wanted.append(1 if plants_old else 255)
+	var placed: Dictionary = nat.callv("place", wanted)
 	var pids: PackedInt32Array = placed["ids"]
 	var ptiles: Array = placed["tiles"]
 	for pi in pids.size():
@@ -1781,7 +2197,7 @@ static func _run_job(job: BuildJob) -> void:
 	for id in groups:
 		var grass_data := _kind_data_for(str(job.names.get(id, "")))
 		if grass_data != null and grass_data.grass_height > 0.0:
-			var t: int = (groups[id].size() >> 1) * grass_data.grass_triangles
+			var t: int = (groups[id].size() / (2 if _old_library else PIECE)) * grass_data.grass_triangles
 			if grass_data.grass_carpet:
 				carpet_triangles += t
 			else:
@@ -1795,6 +2211,35 @@ static func _run_job(job: BuildJob) -> void:
 			continue
 		var tiles: PackedInt32Array = groups[id]
 		_fill_native(nat, job, name, data, tiles, flat_near, carpet_share if data.grass_carpet else stand_share, id)
+	if pieces_far and not _old_library:
+		_count_few(job, groups)
+
+
+## How many of each raised kind would stand with one piece a tile, within the same budget (BuildJob.few). The instances
+## are in a random order, so the first so many are an even thinning.
+static func _count_few(job: BuildJob, groups: Dictionary) -> void:
+	var firsts := {}
+	var stand := 0
+	var carpet := 0
+	for id in groups:
+		var data := _kind_data_for(str(job.names.get(id, "")))
+		if data == null or data.grass_height <= 0.0 or not data.model_paths.is_empty():
+			continue
+		var pieces: PackedInt32Array = groups[id]
+		var n := 0
+		for i in range(2, pieces.size(), PIECE):
+			if pieces[i] == 0:
+				n += 1
+		firsts[data] = [str(job.names.get(id, "")), n]
+		if data.grass_carpet:
+			carpet += n * data.grass_triangles
+		else:
+			stand += n * data.grass_triangles
+	var stand_share := minf(1.0, float(GRASS_CHUNK_TRIANGLES) / maxf(stand, 1.0))
+	var carpet_share := clampf(float(GRASS_CHUNK_TRIANGLES - stand) / maxf(carpet, 1.0), 0.0, 1.0)
+	for data: KindData in firsts:
+		var of: Array = firsts[data]
+		job.few[of[0]] = maxi(1, floori(int(of[1]) * (carpet_share if data.grass_carpet else stand_share)))
 
 
 ## One kind's instances through DecorNative: the same as the loop in _run_job (order, raised first part,
@@ -1814,12 +2259,15 @@ static func _fill_native(nat: Object, job: BuildJob, name: String, data: KindDat
 		data.nat_sizes = sz
 		data.nat_shifts = sh
 		data.nat_ready = true
-	var count := tiles.size() >> 1
+	var count := tiles.size() / (2 if _old_library else PIECE)
 	var rising := 0
 	if data.grass_height > 0.0:
 		rising = floori(count * share)
 	var blocks: Array = []
-	if flat_near and data.grass_height > 0.0 and not data.grass_carpet:
+	# What stands up straight (a card, a pack's model) keeps clear of a building or floor beside its tile: the cut at
+	# the floor's edge (decor_mask.gdshaderinc) is for what lies on the ground.
+	var stands := data.upright and not plants_old
+	if flat_near and (stands or data.grass_height > 0.0 and not data.grass_carpet):
 		for dy in range(-1, 2):
 			for dx in range(-1, 2):
 				blocks.append(job.mask if dx == 0 and dy == 0 else job.near.get(Vector2i(dx, dy), PackedInt32Array()))
@@ -1829,6 +2277,7 @@ static func _fill_native(nat: Object, job: BuildJob, name: String, data: KindDat
 		"rising": rising, "flat_near": flat_near and not blocks.is_empty(),
 		"model_count": data.model_paths.size(), "model_scale": data.model_scale,
 		"model_hs": data.model_height_scale, "model_shift": data.model_shift,
+		"keep_off": 0.25 if stands else 0.0, "scatter": not plants_old, "seed": 0 if plants_old else name.hash() & 0xffff,
 	}
 	var r: Dictionary = nat.call("fill_group", tiles, cfg, data.nat_uvs, data.nat_sizes, data.nat_shifts, blocks)
 	rising = int(r["rising"])
@@ -1861,6 +2310,9 @@ static func _mask_of(job: BuildJob) -> void:
 		job.recs, job.foot, job.silos, job.spill_in, ModelLibrary.rocket_vfx_enhanced)
 	job.mask = res["mask"]
 	job.spill = res["spill"]
+	job.track = res["track"]
+	job.track_spill = res["track_spill"]
+	job.solid = res.get("solid", job.mask)
 
 
 ## Whether the job's chunk or a neighbour has any blocked tile (else no tuft needs testing).
@@ -1902,20 +2354,59 @@ static func _mesh_tris(mesh: Mesh) -> int:
 	return total
 
 
+## The kind's model files, read on the thread it is loaded on. One without its .glb (an imported scene alone) is left to
+## the main thread, which such a scene needs.
+static func _read_ahead(data: KindData) -> KindData:
+	if data == null or not models_ahead:
+		return data
+	for path: String in data.model_paths:
+		if FileAccess.file_exists(path):
+			data.model_ahead[path] = [FileAccess.get_modified_time(path),
+				ItemModels._read_gltf(path, ModelPacks.pbr(path), ModelPacks.owns(path))]
+	return data
+
+
+## Main thread: what _read_ahead read goes where _read_decor_mesh finds it.
+static func _take_ahead(data: KindData) -> void:
+	for path: String in data.model_ahead:
+		var got: Array = data.model_ahead[path]
+		_model_mesh_cache[path] = got
+		var tris := _mesh_tris(got[1] as Mesh)
+		if tris > 0:
+			_kind_mutex.lock()
+			_model_tris_cache[path] = tris
+			_kind_mutex.unlock()
+	data.model_ahead = {}
+
+
+## Main thread. A file that can't be read is left out of its pack: the next pack's is there once the packs are
+## synced (_sync_packs).
 static func _read_decor_mesh(path: String) -> Mesh:
 	var mtime := FileAccess.get_modified_time(path)
 	var cached: Variant = _model_mesh_cache.get(path)
 	if cached is Array and (cached as Array).size() >= 2 and int((cached as Array)[0]) == mtime:
+		if (cached as Array)[1] == null:
+			ModelPacks.leave_out(path)  # (its folder was looked at again since)
 		return (cached as Array)[1] as Mesh
+	main_reads += 1
 	var mesh := ItemModels.read(path)
-	if mesh != null:
-		_model_mesh_cache[path] = [mtime, mesh]
+	_model_mesh_cache[path] = [mtime, mesh]
+	if mesh == null:
+		ModelPacks.leave_out(path)
+	else:
 		var tris := _mesh_tris(mesh)
 		if tris > 0:
 			_kind_mutex.lock()
 			_model_tris_cache[path] = tris
 			_kind_mutex.unlock()
 	return mesh
+
+
+## (Cards standing up, decorative.gdshader, take no gain: their faces catch less of the sun, and Factorio's red pitas on
+## Nauvis's sand came out at 0.7 of their brightness as they are.)
+static func _set_gain(material: ShaderMaterial) -> void:
+	if plants_old or legacy_shaders:
+		material.set_shader_parameter(&"picture_gain", 1.0)  # as before; else picture_gain.gdshaderinc's
 
 
 static func _kind(name: String, data: KindData) -> Kind:
@@ -1925,6 +2416,7 @@ static func _kind(name: String, data: KindData) -> Kind:
 		return data.kind
 	var kind: Kind = null
 	var has_models := not data.model_paths.is_empty()
+	_take_ahead(data)
 	if data.atlas != null or has_models:
 		kind = Kind.new()
 		kind.name = name
@@ -1938,12 +2430,14 @@ static func _kind(name: String, data: KindData) -> Kind:
 				kind.material.set_shader_parameter(&"old_sheen", true)
 			Probing.add("dc_k_material", t0)
 			t0 = Time.get_ticks_usec()
-			texture = data.texture if data.texture != null else ImageTexture.create_from_image(data.atlas)
+			texture = data.texture if data.texture != null else ImageTexture.create_from_image(data.packed if data.packed != null else data.atlas)
 			Probing.add("dc_k_texture", t0)
 			t0 = Time.get_ticks_usec()
 			kind.material.set_shader_parameter("atlas", texture)
+			_set_gain(kind.material)
 			Probing.add("dc_k_param", t0)
 			data.atlas = null  # the texture has it now; jobs only read the regions
+			data.packed = null
 			data.texture = null
 			t0 = Time.get_ticks_usec()
 			if kind.upright:
@@ -1958,6 +2452,7 @@ static func _kind(name: String, data: KindData) -> Kind:
 				kind.bake_material = ShaderMaterial.new()
 				kind.bake_material.shader = DecorSheetBaker.SHADER_BAKE
 				kind.bake_material.set_shader_parameter("atlas", texture)
+				_set_gain(kind.bake_material)
 				kind.bake_material.render_priority = prio
 				var plane := PlaneMesh.new()
 				plane.size = Vector2.ONE
@@ -1973,11 +2468,24 @@ static func _kind(name: String, data: KindData) -> Kind:
 				mat.set_shader_parameter(&"sway_enabled", not data.model_rigid)
 				mat.set_shader_parameter(&"follow_slope", (not kind.upright) and data.grass_carpet)
 				mat.set_shader_parameter(&"exposure", 0.85)
+				if data.model_tone != Color.BLACK:
+					mat.set_shader_parameter(&"tone", Vector3(data.model_tone.r, data.model_tone.g, data.model_tone.b))
 				if old_sheen_on:
 					mat.set_shader_parameter(&"old_sheen", true)
-				if m != null and m.has_meta(ItemModels.PICTURE_META):
+				var picture := ItemModels.picture(m)
+				if picture == null and ItemModels.has_own(m):
+					# With pack PBR disabled, a normal-mapped model keeps its
+					# albedo in the material instead of the picture metadata.
+					picture = ItemModels.picture_of(m)
+				if picture != null:
 					mat.set_shader_parameter(&"use_picture", true)
-					mat.set_shader_parameter(&"picture", m.get_meta(ItemModels.PICTURE_META))
+					mat.set_shader_parameter(&"picture", picture)
+					var src := ItemModels.pbr_material(m)
+					if src != null:
+						ItemModels.set_pbr(mat, m)
+						# An arbitrary glTF's red channel need not contain AO.
+						var orm := src.metallic_texture if src.metallic_texture != null else src.roughness_texture
+						mat.set_shader_parameter(&"packed_occlusion", src.ao_enabled and orm != null and src.ao_texture == orm)
 				kind.model_meshes.append(m)
 				kind.model_materials.append(mat)
 				if first_tris <= 0 and m != null:
@@ -1995,14 +2503,21 @@ static func _kind(name: String, data: KindData) -> Kind:
 			kind.grass_triangles = data.grass_triangles
 			kind.grass_material = ShaderMaterial.new()
 			kind.grass_material.set_shader_parameter("atlas", texture)
+			_set_gain(kind.grass_material)
 			if old_sheen_on:
 				kind.grass_material.set_shader_parameter(&"old_sheen", true)
 			if data.grass_carpet:
 				kind.grass_mesh = _carpet_mesh(data.carpet_clumps)
+				if not legacy_shaders:
+					kind.grass_far_mesh = _carpet_mesh(data.carpet_clumps, true)
+					kind.grass_far_triangles = _far_clumps(data.carpet_clumps) * 2
 				kind.grass_material.shader = _plant_shader(SHADER_CARPET, SHADER_CARPET_OLD)
-				var cells_tex: ImageTexture = data.carpet_texture if data.carpet_texture != null else ImageTexture.create_from_image(data.carpet_cells)
-				kind.grass_material.set_shader_parameter("cells", cells_tex)
-				data.carpet_texture = null
+				if data.meadow:
+					kind.grass_material.set_shader_parameter("meadow", Vector2(data.carpet_clumps, data.grass_height))
+				else:
+					var cells_tex: ImageTexture = data.carpet_texture if data.carpet_texture != null else ImageTexture.create_from_image(data.carpet_cells)
+					kind.grass_material.set_shader_parameter("cells", cells_tex)
+					data.carpet_texture = null
 				kind.grass_material.set_shader_parameter("variants", float(data.uvs.size()))
 				kind.grass_material.set_shader_parameter("stretch", CARPET_STRETCH)
 				kind.grass_material.set_shader_parameter("wind_noise", _wind_noise())
@@ -2010,6 +2525,10 @@ static func _kind(name: String, data: KindData) -> Kind:
 			else:
 				kind.grass_mesh = _grass_mesh(data.grass_cells)
 				kind.grass_material.shader = _plant_shader(SHADER_GRASS, SHADER_GRASS_OLD)
+				if not legacy_shaders and name.contains("grass"):
+					kind.grass_far_mesh = _grass_mesh(1)
+					kind.grass_far_triangles = 2
+					kind.grass_material.set_shader_parameter("long_grass", true)
 				kind.grass_material.set_shader_parameter("height", data.grass_height)
 				kind.grass_material.set_shader_parameter("mass_lod", data.grass_lod)
 				kind.grass_material.set_shader_parameter("tuft", data.grass_tuft)
@@ -2030,7 +2549,7 @@ static func _kind_data_for(name: String) -> KindData:
 	if not parallel_kind_load:
 		_kind_mutex.lock()
 		if not _kind_data.has(name):
-			_kind_data[name] = _load_kind_data(name, _index.get(name))
+			_kind_data[name] = _read_ahead(_load_kind_data(name, _index.get(name)))
 		var legacy_out: KindData = _kind_data[name]
 		_kind_mutex.unlock()
 		return legacy_out
@@ -2055,7 +2574,7 @@ static func _kind_data_for(name: String) -> KindData:
 	var gen := _index_generation
 	var pver := _packs_version
 	_kind_mutex.unlock()
-	var data := _load_kind_data(name, entry)
+	var data := _read_ahead(_load_kind_data(name, entry))
 	_kind_mutex.lock()
 	if _index_generation == gen and _packs_version == pver:
 		if not _kind_data.has(name):
@@ -2068,16 +2587,7 @@ static func _kind_data_for(name: String) -> KindData:
 
 
 static func _load_pack_image(path: String) -> Image:
-	var img: Image = null
-	if path.begins_with("res://") and not FileAccess.file_exists(path):
-		var tex := load(path) as Texture2D
-		if tex != null:
-			# A renderer read (waits for the render thread when it runs on its own), but only while a pack's
-			# pictures load or its swatch is drawn in the packs list, once per picture (an imported res:// picture
-			# keeps no CPU copy): left as it is.
-			img = tex.get_image()
-	else:
-		img = Image.load_from_file(path)
+	var img := ModelPacks.load_image(path)
 	if img == null or img.is_empty():
 		return null
 	if img.is_compressed():
@@ -2086,15 +2596,41 @@ static func _load_pack_image(path: String) -> Image:
 	return img
 
 
-static func _load_install_kind_data(name: String, entry: Dictionary) -> KindData:
-	var images: Array[Image] = []
-	var pics: Array = []
+## The pictures of an index entry that are drawn: `pics`, then `more` (kept apart from it, as clients before
+## this put every one of `pics` side by side in one atlas), as many as fit ATLAS_WIDTH and ATLAS_PIXELS.
+static func pictures_of(entry: Dictionary) -> Array:
+	var all: Array = Wire.array(entry.get("pics")).slice(0, 1024)
+	if plants_old:
+		return all.slice(0, OLD_PICS)
+	all.append_array(Wire.array(entry.get("more")))
+	var cell := Vector2i.ONE
+	var out: Array = []
+	for pic: Variant in all:
+		if not (pic is Array) or (pic as Array).size() < 8:
+			continue
+		var wider := Vector2i(maxi(cell.x, int(pic[3])), maxi(cell.y, int(pic[4])))
+		var n := out.size() + 1
+		if n > OLD_PICS and (n * wider.x > ATLAS_WIDTH or n * wider.x * wider.y > ATLAS_PIXELS):
+			break
+		cell = wider
+		out.append(pic)
+	return out
+
+
+## An index entry's pictures that could be read, with their records.
+static func _read_pictures(entry: Dictionary, images: Array[Image], pics: Array) -> void:
 	var files := {}  # path -> Image, as a sheet holds several variants
-	for pic in entry.get("pics", []):
+	for pic in pictures_of(entry):
 		var image := _region(pic, files)
 		if image != null:
 			images.append(image)
 			pics.append(pic)
+
+
+static func _load_install_kind_data(name: String, entry: Dictionary) -> KindData:
+	var images: Array[Image] = []
+	var pics: Array = []
+	_read_pictures(entry, images, pics)
 	return _make_kind_data(name, entry, images, pics) if not images.is_empty() else null
 
 
@@ -2141,10 +2677,16 @@ static func _load_kind_data(name: String, entry: Variant) -> KindData:
 					kd.sizes.append(Vector2.ONE)
 					kd.shifts.append(mshift)
 				kd.model_paths = PackedStringArray(mods)
+				# (Its mean colour, linear, as the shader draws it: tools/models/nature/model_colour.py.)
+				var mean: Array = Wire.array(spec.get("model_colour"))
+				if not plants_old and not legacy_shaders and mean.size() >= 3 and kd.plant_linear != Color.BLACK:
+					kd.model_tone = _tone(kd.plant_linear, Color(float(mean[0]), float(mean[1]), float(mean[2])))
 				var style := str(spec.get("grass_style", "auto"))
 				kd.grass_carpet = (style == "carpet") or (style == "auto" and name.contains("carpet"))
 				kd.grass_height = maxf(float(spec.get("grass_height", 0.35)), 0.05)
-				kd.grass_triangles = _cached_model_tris(str(mods[0]), 64 if kd.grass_carpet else 36)
+				# Account for authored geometry before the first main-thread import.
+				var fallback := int(spec.get("model_triangles", 64 if kd.grass_carpet else 36))
+				kd.grass_triangles = _cached_model_tris(str(mods[0]), fallback)
 				kd.model_scale = mscale
 				kd.model_height_scale = (float(spec["grass_height"]) / 0.35) if spec.has("grass_height") else 1.0
 				kd.model_rigid = _is_rigid_decor(name)
@@ -2158,6 +2700,7 @@ static func _load_kind_data(name: String, entry: Variant) -> KindData:
 			ukd.model_paths = PackedStringArray(mods)
 			ukd.model_scale = mscale
 			ukd.model_rigid = _is_rigid_decor(name)
+			ukd.model_shadows = bool(spec.get("cast_shadow", false))
 			ukd.model_shift = mshift
 			for _m in mods.size():
 				ukd.uvs.append(Vector4.ZERO)
@@ -2172,9 +2715,13 @@ static func _load_kind_data(name: String, entry: Variant) -> KindData:
 
 
 static func _make_pack_kind_data(name: String, base_entry: Dictionary, images: Array[Image], spec: Dictionary) -> KindData:
+	var on_ground := _on_factorio_ground(name, base_entry, images, spec)
+	if on_ground != null:
+		return on_ground
 	var cell := Vector2i.ZERO
 	for image in images:
 		cell = Vector2i(maxi(cell.x, image.get_width()), maxi(cell.y, image.get_height()))
+	cell = _whole_blocks(cell)
 	var atlas := Image.create(cell.x * images.size(), cell.y, false, Image.FORMAT_RGBA8)
 	var kind := KindData.new()
 	kind.name = name
@@ -2225,21 +2772,143 @@ static func _make_pack_kind_data(name: String, base_entry: Dictionary, images: A
 	if raises and not kind.upright:
 		var box := _box_of(base_entry) if base_entry.has("box") else Rect2(-mean_size * 0.5, mean_size)
 		_size_grass(kind, synth_pics, images, box, spec)
+	_finish_atlas(kind, atlas)
+	return kind
+
+
+## A pack's plant with Factorio's own pictures on the ground (pack.json "ground": "factorio"), or null where the
+## player's install has none (or with --ground-plants=old): the pack then gives the 3D plant over them, and its own
+## picture only lies there without an install. Zenith's own grass was painted 1.3 to 2.1 times as bright as
+## Factorio's and lay on Factorio's ground as pale carpets; its small tufts laid down as little as a seventh of the paint.
+static func _on_factorio_ground(name: String, base_entry: Dictionary, images: Array[Image], spec: Dictionary) -> KindData:
+	if plants_old or legacy_shaders or str(spec.get("ground", "")) != "factorio" or base_entry.is_empty():
+		return null
+	var own: Array[Image] = []
+	var pics: Array = []
+	_read_pictures(base_entry, own, pics)
+	if own.is_empty():
+		return null
+	if str(spec.get("grass_style", "")) != "meadow":
+		return _make_kind_data(name, base_entry, own, pics)  # its picture is what rises: Factorio's, or the pack's model
+	return _make_meadow_data(name, base_entry, images, own, pics, spec)
+
+
+## Factorio's pictures from above over the pack's bunches seen from the side, in a meadow picture's own order (three
+## quarters and one, decorative_carpet.gdshader): stretched to the pack's size, which keeps the bunches sharp close
+## by; the instance's own size takes the stretch back. The bunches are given the plant's colour in Factorio's
+## pictures, without its shadow.
+static func _make_meadow_data(name: String, entry: Dictionary, bunches: Array[Image], own: Array[Image], pics: Array, spec: Dictionary) -> KindData:
+	var cell := bunches[0].get_size()
+	var top := cell.y * 3 / 4
+	var count := mini(own.size(), maxi(OLD_PICS, mini(ATLAS_WIDTH / cell.x, ATLAS_PIXELS / (cell.x * cell.y))))
+	var kind := KindData.new()
+	kind.name = name
+	kind.lift = float(LAYER_LIFT.get(str(entry.get("layer", "")), 0.036))
+	_take_plant(kind, own)
+	var strips: Array[Image] = []
+	for image in bunches:
+		if image.get_size() != cell:
+			continue
+		var strip := image.get_region(Rect2i(0, top, cell.x, cell.y - top))
+		strip.clear_mipmaps()
+		var alone: Array[Image] = [strip]
+		strips.append(_coloured(strip, _tone(kind.plant_colour, _plant_colours(alone)[0]), false))
+	var atlas := Image.create(cell.x * count, cell.y, false, Image.FORMAT_RGBA8)
+	for i in count:
+		var flat := own[i]
+		var pic: Array = pics[i]
+		kind.uvs.append(Vector4(float(i) / count, 1.0 / count, 1.0, 0.0))
+		kind.sizes.append(Vector2(flat.get_size()) * float(pic[5]) / PX_PER_TILE)
+		kind.shifts.append(Vector2(float(pic[6]), float(pic[7])))
+		flat.fix_alpha_edges()  # (the stretch mixes in the colour of empty pixels)
+		flat.resize(cell.x, top, Image.INTERPOLATE_BILINEAR)
+		atlas.blit_rect(flat, Rect2i(0, 0, cell.x, top), Vector2i(i * cell.x, 0))
+		atlas.blit_rect(strips[i % strips.size()], Rect2i(0, 0, cell.x, cell.y - top), Vector2i(i * cell.x, top))
+	_size_grass(kind, pics, own, _box_of(entry), spec)
+	_finish_atlas(kind, atlas)
+	return kind
+
+
+static func _take_plant(kind: KindData, images: Array[Image]) -> void:
+	var colours := _plant_colours(images)
+	kind.plant_colour = colours[0]
+	kind.plant_linear = colours[1]
+
+
+## The mean colour of what is drawn of some pictures, without their black shadows, 0-1: of the sRGB numbers, which is
+## what a tint on the numbers has to meet, and in linear light, which a shader's has to (the first made linear is up
+## to a third darker). Black without the library.
+static func _plant_colours(images: Array[Image]) -> Array[Color]:
+	_ensure_native()
+	if _decor_native == null or _old_library or images.is_empty():
+		return [Color.BLACK, Color.BLACK]
+	var sum := Vector3.ZERO
+	var linear := Vector3.ZERO
+	for image in images:
+		var l: PackedFloat32Array = _decor_native.call("look_of_pixels", image.get_data(), 0, image.get_width() * image.get_height())
+		sum += Vector3(l[0], l[1], l[2]) / images.size()
+		linear += Vector3(l[3], l[4], l[5]) / images.size()
+	return [Color(sum.x, sum.y, sum.z), Color(linear.x, linear.y, linear.z)]
+
+
+## What brings the colour `ours` to `wanted`, or nothing (1, 1, 1) where either isn't known.
+static func _tone(wanted: Color, ours: Color) -> Color:
+	if wanted == Color.BLACK or ours == Color.BLACK:
+		return Color.WHITE
+	return Color(clampf(wanted.r / maxf(ours.r, 0.002), 0.0, TONE_MAX), clampf(wanted.g / maxf(ours.g, 0.002), 0.0, TONE_MAX),
+		clampf(wanted.b / maxf(ours.b, 0.002), 0.0, TONE_MAX))
+
+
+## An RGBA8 picture without mipmaps with a tint on it: multiplied, or blended as an overlay (DecorNative tint_pixels).
+static func _coloured(image: Image, tint: Color, overlay: bool) -> Image:
+	_ensure_native()
+	if _decor_native == null or _old_library:
+		return image
+	var data: PackedByteArray = _decor_native.call("tint_pixels", image.get_data(), PackedFloat32Array([tint.r, tint.g, tint.b, tint.a]),
+		overlay, 0, image.get_width() * image.get_height())
+	return Image.create_from_data(image.get_width(), image.get_height(), false, Image.FORMAT_RGBA8, data)
+
+
+## A side of an atlas's cells: whole blocks of 4 pixels, so that no block holds parts of two pictures.
+static func _whole_blocks(cell: Vector2i) -> Vector2i:
+	return Vector2i((cell.x + 3) / 4 * 4, (cell.y + 3) / 4 * 4)
+
+
+## A finished atlas in BC3 (a quarter of the memory; Gleba's decoratives take 520 MB plain), its mipmaps kept, or null:
+## --native-bc-compress=off, or a library without it. On a card without BC3 the renderer unpacks it again.
+static func _packed(atlas: Image) -> Image:
+	if not atlas_compress:
+		return null
+	var comp := _native_tex_compressor()
+	if comp == null or not comp.has_method(&"compress_cutout"):
+		return null
+	var out: Image = comp.call(&"compress_cutout", atlas, false) as Image
+	return out if out != null and not out.is_empty() else null
+
+
+static func _finish_atlas(kind: KindData, atlas: Image) -> void:
+	var edged := atlas
 	if not kind.upright:
-		atlas.fix_alpha_edges()
+		atlas.fix_alpha_edges()  # blended (decorative_flat.gdshader): mipmaps without dark rims
+	elif atlas_compress:
+		# The black under a card's empty pixels would pull at the colours of the blocks along its edge.
+		edged = atlas.duplicate() as Image
+		edged.fix_alpha_edges()
+		edged.generate_mipmaps()
 	atlas.generate_mipmaps()
 	kind.atlas = atlas
+	kind.packed = _packed(edged)
 	if texture_thread:
-		kind.texture = ImageTexture.create_from_image(atlas)
+		kind.texture = ImageTexture.create_from_image(kind.packed if kind.packed != null else atlas)
 		if kind.carpet_cells != null:
 			kind.carpet_texture = ImageTexture.create_from_image(kind.carpet_cells)
-	return kind
 
 
 static func _make_kind_data(name: String, entry: Dictionary, images: Array[Image], pics: Array) -> KindData:
 	var cell := Vector2i.ZERO
 	for image in images:
 		cell = Vector2i(maxi(cell.x, image.get_width()), maxi(cell.y, image.get_height()))
+	cell = _whole_blocks(cell)
 	var atlas := Image.create(cell.x * images.size(), cell.y, false, Image.FORMAT_RGBA8)
 	var kind := KindData.new()
 	kind.name = name
@@ -2256,14 +2925,8 @@ static func _make_kind_data(name: String, entry: Dictionary, images: Array[Image
 		kind.shifts.append(Vector2(float(pic[6]), float(pic[7])))
 	if is_grass(name, str(entry.get("layer", ""))):
 		_size_grass(kind, pics, images, _box_of(entry))
-	if not kind.upright:
-		atlas.fix_alpha_edges()  # blended (decorative_flat.gdshader): mipmaps without dark rims
-	atlas.generate_mipmaps()
-	kind.atlas = atlas
-	if texture_thread:
-		kind.texture = ImageTexture.create_from_image(atlas)
-		if kind.carpet_cells != null:
-			kind.carpet_texture = ImageTexture.create_from_image(kind.carpet_cells)
+		_take_plant(kind, images)
+	_finish_atlas(kind, atlas)
 	return kind
 
 
@@ -2287,6 +2950,19 @@ static func _size_grass(kind: KindData, pics: Array, images: Array[Image], box: 
 		mean += s / kind.sizes.size()
 	var span := maxf(mean.x, mean.y)
 	var style := str(spec.get("grass_style", "auto"))
+	if style == "meadow":
+		# Both the flat shader and the chunk baker see only the overhead painting.
+		# The legacy grass shader can still raise that painting as an ordinary tuft.
+		for i in kind.uvs.size():
+			kind.uvs[i].z *= 0.75
+		if not legacy_shaders:
+			kind.meadow = true
+			kind.grass_carpet = true
+			kind.grass_height = float(spec.get("grass_height", 0.36))
+			kind.carpet_clumps = 28 if span > GRASS_CARPET else 8
+			kind.grass_triangles = kind.carpet_clumps * 4
+			return
+		style = "tuft"
 	var carpet := (style == "carpet") if style != "auto" else (span > GRASS_CARPET)
 	var cover := 0.0
 	for i in images.size():
@@ -2406,20 +3082,33 @@ static func _wind_noise() -> NoiseTexture2D:
 	return _wind
 
 
-## A carpet's mesh: `clumps` clumps of two crossed cards (decorative_carpet.gdshader), each corner's
-## VERTEX (across, down the picture, which card) and UV.x its clump. Shared by size (main thread).
-static func _carpet_mesh(clumps: int) -> Mesh:
-	var key := -clumps
+static func _far_clumps(clumps: int) -> int:
+	return maxi(1, roundi(clumps * 0.19))
+
+
+## The coarse mesh is a subset of the full mesh. UV.x keeps each clump's
+## original root and sprite. UV.y marks close (0), long (1) and middle (2) cards.
+## Spread those slots across the patch instead of keeping only its centre.
+static func _carpet_mesh(clumps: int, reduced := false) -> Mesh:
+	var key := -2 * clumps - int(reduced)
 	if not _grass_meshes.has(key):
 		var verts := PackedVector3Array()
 		var uvs := PackedVector2Array()
 		var index := PackedInt32Array()
+		var slots := PackedInt32Array()
+		var count := _far_clumps(clumps)
+		for slot in count:
+			slots.append(floori((slot + 0.5) * clumps / count))
 		for i in clumps:
+			var rank := slots.find(i)
 			for card in 2:
+				var tier := 1 + rank % 2 if card == 0 and rank >= 0 else 0
+				if reduced and tier == 0:
+					continue
 				var base := verts.size()
 				for corner: Vector2 in [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2(1, 1)]:
 					verts.append(Vector3(corner.x, corner.y, card))
-					uvs.append(Vector2(i, 0))
+					uvs.append(Vector2(i, tier))
 				index.append_array([base, base + 1, base + 2, base + 1, base + 3, base + 2])
 		var arrays := []
 		arrays.resize(Mesh.ARRAY_MAX)
@@ -2430,6 +3119,12 @@ static func _carpet_mesh(clumps: int) -> Mesh:
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		_grass_meshes[key] = mesh
 	return _grass_meshes[key]
+
+
+## The grass carpet's own vertex layout (place and UV, no normals) under the shader that draws it, for render_warm.gd:
+## the shader warm-up draws it on a box only, whose pipelines are not these.
+static func warm_surface() -> Array:
+	return [_carpet_mesh(1), _plant_shader(SHADER_CARPET, SHADER_CARPET_OLD)]
 
 
 ## The grid raised plants are drawn on, `cells` a side, shared between decoratives (main thread).
@@ -2492,7 +3187,8 @@ static func _grass_priority(name: String) -> int:
 	return Material.RENDER_PRIORITY_MIN + FLAT_PRIORITIES + 1 + mini(rank * GRASS_PRIORITIES / maxi(_grass_order.size(), 1), GRASS_PRIORITIES - 1)
 
 
-## [file, x, y, width, height, scale, shift x, shift y] -> that region of the file, or null.
+## [file, x, y, width, height, scale, shift x, shift y, tint?] -> that region of the file, or null, with
+## Factorio's tint on it: [r, g, b, a, 1 when it is blended as an overlay, 0 when multiplied].
 ## The file is Factorio's path ("base/graphics/..." in decoratives.json, "__mod__/graphics/..." in the
 ## bridge's list), read through mod_files.gd.
 static func _region(pic: Array, files: Dictionary) -> Image:
@@ -2509,7 +3205,12 @@ static func _region(pic: Array, files: Dictionary) -> Image:
 	var r := Rect2i(int(pic[1]), int(pic[2]), int(pic[3]), int(pic[4])).intersection(Rect2i(Vector2i.ZERO, image.get_size()))
 	if r.size.x <= 0 or r.size.y <= 0:
 		return null
-	return image.get_region(r)
+	var region := image.get_region(r)
+	var tint: Array = Wire.array(pic[8]) if pic.size() > 8 else []
+	if tint.size() >= 5:
+		region.clear_mipmaps()
+		region = _coloured(region, Color(float(tint[0]), float(tint[1]), float(tint[2]), float(tint[3])), int(tint[4]) == 1)
+	return region
 
 
 static func _sync_packs() -> void:
@@ -2546,7 +3247,8 @@ static func index() -> Dictionary:
 			var parsed = JSON.parse_string(FileAccess.get_file_as_string(INDEX))
 			if parsed is Dictionary:
 				merged = parsed
-		merged.merge(ModGraphics.decor, true)
+		for name: String in ModGraphics.decor:
+			merged[name] = _with_own(ModGraphics.decor[name], merged.get(name))
 		_kind_mutex.lock()
 		_index_generation = target_gen
 		# The pictures read before (each KindData with its Kind) stay alive (_retired) until the chunks
@@ -2560,6 +3262,32 @@ static func index() -> Dictionary:
 		_index = merged
 		_kind_mutex.unlock()
 	return _index
+
+
+## The bridge's record of a decorative; from a bridge before `more`, which lists neither tints nor further
+## pictures, with those the own index has for the same pictures.
+static func _with_own(rec: Variant, own: Variant) -> Variant:
+	if not (rec is Dictionary) or not (own is Dictionary) or (rec as Dictionary).has("more"):
+		return rec
+	var pics: Array = Wire.array(rec.get("pics"))
+	var own_pics: Array = Wire.array(own.get("pics"))
+	if pics.is_empty() or pics.size() > own_pics.size():
+		return rec
+	for i in pics.size():
+		if not (pics[i] is Array) or (pics[i] as Array).size() < 8 or _plain_path(str(pics[i][0])) != str(own_pics[i][0]):
+			return rec  # a mod's own pictures
+		for k in range(1, 8):  # (place, size, scale and shift; the bridge writes five digits)
+			if absf(float(pics[i][k]) - float(own_pics[i][k])) > 0.001:
+				return rec  # a mod changed them
+	var out: Dictionary = (rec as Dictionary).duplicate()
+	out["pics"] = own_pics
+	out["more"] = own.get("more", [])
+	return out
+
+
+## "__base__/graphics/a.png" as decoratives.json writes it: "base/graphics/a.png".
+static func _plain_path(path: String) -> String:
+	return path.trim_prefix("__").replace("__/", "/") if path.begins_with("__") else path
 
 
 ## A number from the wire, 0 for anything else (null, a list, a string).
@@ -2798,7 +3526,10 @@ func _step_sheets(delta: float) -> void:
 		add_child(_baker)
 	if _baker == null:
 		return
+	var t_sb := Time.get_ticks_usec() if Probing.on and Probing.stamps_on and _baker.busy() else 0
 	_baker.step(delta, _apply_sheet)
+	if t_sb > 0:
+		Probing.stamp_add("sheet_bake", t_sb)
 	if not _baker.is_idle() or _bake_dirty.is_empty():
 		return
 	var best_c := Vector2i.ZERO
@@ -2835,6 +3566,8 @@ func _step_sheets(delta: float) -> void:
 			found = true
 	if not found:
 		return
+	var t_start := Time.get_ticks_usec() if Probing.on and Probing.stamps_on else 0
+	var prev_size := int(_sheet_size.get(best_c, 0))
 	_bake_dirty.erase(best_c)
 	_sheet_content_dirty.erase(best_c)
 	_cull_soon(best_c)
@@ -2842,10 +3575,20 @@ func _step_sheets(delta: float) -> void:
 	var sources := _collect_sheet_sources(best_c)
 	if sources.is_empty():
 		_apply_sheet(best_c, gen, 0, null, true)
+		if t_start > 0:
+			Probing.stamp_add("sheet_bake", t_start)
 		return
-	var want := sheet_size_for(best_c, _culled_at, int(_sheet_size.get(best_c, 0)))
+	var want := sheet_size_for(best_c, _culled_at, prev_size)
 	var nat_comp: Object = _native_tex_compressor() if _use_native_bc3() else null
-	_baker.start_bake(best_c, gen, want, sources, sheet_compress, texture_thread, nat_comp)
+	if _baker.start_bake(best_c, gen, want, sources, sheet_compress, texture_thread, nat_comp):
+		if Probing.on and Probing.stamps_on:
+			var reason := "grow" if prev_size > 0 and want > prev_size else (
+				"shrink" if prev_size > 0 and want < prev_size else (
+				"return" if prev_size > 0 or _sheet_ever_baked.has(best_c) else "initial"))
+			_sheet_ever_baked[best_c] = true
+			Probing.stamp_count("sheet_bake_" + reason)
+	if t_start > 0:
+		Probing.stamp_add("sheet_bake", t_start)
 
 
 func _apply_sheet(c: Vector2i, gen: int, size: int, texture: ImageTexture, empty: bool) -> void:
@@ -3020,7 +3763,7 @@ static func preview_image(decor_name: String) -> Image:
 	if not ModGraphics.decor.has(decor_name) and ItemIcons.factorio_data_dir() == "":
 		return null
 	var files := {}
-	for pic in (entry as Dictionary).get("pics", []):
+	for pic: Variant in Wire.array((entry as Dictionary).get("pics")):
 		if pic is Array:
 			var img := _region(pic as Array, files)
 			if img != null and not img.is_empty():

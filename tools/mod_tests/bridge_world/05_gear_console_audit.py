@@ -28,6 +28,19 @@ tick(1)
 cinfo2 = of_type(take(), "cinfo")
 check(cinfo2 and cinfo2[-1].get("mwf") == 1, f"cinfo: once it can (Uranium mining researched), mwf 1: {cinfo2[-1:]}")
 g.game.forces.player.mining_with_fluid = False
+# The worn armour's own inventory slots count as "from the armour", more at higher quality, not only its grid's.
+worn = puppet.get_inventory(g.defines.inventory.character_armor)
+for quality, slots in (("normal", 20), ("rare", 32)):
+    worn.insert(lua.table_from({"name": "power-armor", "count": 1, "quality": quality}))
+    g.storage.f3d.info_sig = None
+    tick(1)
+    got = of_type(take(), "cinfo")
+    check(got and got[-1]["eqinv"] == slots, f"cinfo: {quality} power armour's own slots are eqinv {slots}: {got[-1:]}")
+    worn[1].clear()
+g.storage.f3d.info_sig = None
+tick(1)
+got = of_type(take(), "cinfo")
+check(got and got[-1]["eqinv"] == 0, f"cinfo: without armour eqinv is 0: {got[-1:]}")
 pl = of_type(msgs, "pl")
 check(pl and pl[-1]["me"] == 0 and pl[-1]["u"] == puppet.unit_number, f"pl: the bridge's own character plays no player: {pl[-1:]}")
 send({"t": "eq_put", "kind": "char", "fi": gear_slots["energy-shield-equipment"], "x": 2, "y": 0})
@@ -68,8 +81,18 @@ send({"t": "eq_toggle", "what": "movement", "on": 0})
 tick(1)
 eqs = [m for m in of_type(take(), "eq") if m["kind"] == "char"]
 check(not puppet.allow_dispatching_robots and grid.inhibit_movement_bonus and eqs and eqs[-1]["rb"] == 0 and eqs[-1]["mvon"] == 0
+      and "rp" not in eqs[-1]
       and eqs[-1]["mv"] == 0, f"eq_toggle: Alt+F turns the personal roboport off, Alt+E the exoskeletons: {eqs[-1:]}")
 send({"t": "eq_toggle", "what": "movement", "on": 1})
+tick(1)
+take()
+grid.put(lua.table_from({"name": "personal-roboport-equipment", "position": lua.table_from({"x": 6, "y": 0})}))
+g.storage.f3d.eq_sent = lua.table_from({})
+tick(1)
+eqs = [m for m in of_type(take(), "eq") if m["kind"] == "char"]
+check(eqs and list(eqs[-1].get("rp", [])) == [10, 2, 15], f"eq: the roboports' totals from their prototypes: {eqs[-1:]}")
+grid.take(lua.table_from({"position": lua.table_from({"x": 6, "y": 0})}))
+g.storage.f3d.eq_sent = lua.table_from({})
 tick(1)
 take()
 car = F.spawn("car", puppet.position.x + 2, puppet.position.y, lua.table_from({"force": "player"}))
@@ -86,6 +109,9 @@ tick(1)
 take()
 # Death: the bridge's own character waits out the respawn time, then comes back at the spawn.
 dead_unit = puppet.unit_number
+send({"t": "set_char_color", "c": [200, 40, 10]})
+tick(1)
+take()
 puppet.teleport(lua.table_from({"x": 30, "y": 30}))
 F["raise"]("on_entity_died", lua.table_from({"entity": puppet}))
 puppet.destroy()
@@ -108,6 +134,19 @@ welcome = of_type(msgs, "welcome")
 check(new and new.valid and new.unit_number != dead_unit and new.position.x == 0 and new.position.y == 0
       and welcome and welcome[-1]["u"] == new.unit_number, "after the respawn time a new character at the spawn, with a welcome")
 check(g.storage.f3d.respawn is None and g.storage.f3d.death is None, "and the death is forgotten")
+check(abs(new.color.r - 200 / 255) < 1e-6 and abs(new.color.g - 40 / 255) < 1e-6 and g.storage.f3d.own_color.u == new.unit_number,
+      f"it wears the colour chosen for the one that died: {new.color.r}, {new.color.g}, {new.color.b}")
+colours = [m["c"] for m in of_type(msgs, "ccol")]
+check(not colours or colours[-1] == [200, 40, 10], f"and ccol says no other: {colours}")
+# Nobody chose one, and the game leaves it black: the force's colour, not the dead one's say.
+g.storage.f3d.own_color = None
+new.color = lua.table_from({"r": 0, "g": 0, "b": 0, "a": 0})
+g.game.forces.player.color = lua.table_from({"r": 0.8, "g": 0.4, "b": 0.2, "a": 0.5})
+tick(121)
+colours = [m["c"] for m in of_type(take(), "ccol")]
+check(colours and colours[-1] == [204, 102, 51], f"without a choice the force's colour again: {colours}")
+new.color = lua.table_from({"r": 1, "g": 0.63, "b": 0.26, "a": 1})
+g.game.forces.player.color = None
 new_main = new.get_main_inventory()
 new_guns = new.get_inventory(g.defines.inventory.character_guns)
 new_ammo = new.get_inventory(g.defines.inventory.character_ammo)
@@ -189,6 +228,7 @@ check(welcome and welcome[-1]["u"] == real.unit_number, "and the client plays it
 zbtn = g.game.get_player(1).gui.top["mod_gui_top_frame"]["mod_gui_inner_frame"]["f3d-zenith-button"]
 check(zbtn is not None and zbtn.sprite == "f3d-zenith-gear" and zbtn.style.name == "mod_gui_button",
       "the Zenith button is in the player's top-left mod buttons, with the gear logo")
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1})  # (heard from in the last three seconds, as a running Zenith is)
 take()
 F["raise"]("on_gui_click", lua.table_from({"player_index": 1, "element": zbtn}))
 check(of_type(take(), "raise"), "clicking it brings the client to the front, as Ctrl+F9 does (raise)")
@@ -214,10 +254,9 @@ help_win = screen["f3d-launch-help"]
 kids = list(help_win.children.values()) if help_win is not None else []
 field = [k.text for k in kids if k.type == "textfield"]
 captions = [str(k.caption[1]) for k in kids if k.type == "label"]
-check(help_win is not None and help_win.auto_centered and len(field) == 2 and "Zenith-3D-Team/Zenith/releases" in field[0]
-      and "factorio-with-zenith.ps1" in field[1] and "%command%" in field[1]
+check(help_win is not None and help_win.auto_centered and len(field) == 1 and "Zenith-3D-Team/Zenith/releases" in field[0]
       and "f3d-launch.step1" in captions and "f3d-launch.step2" in captions,
-      f"no answer from the launcher: both steps, Zenith's download page and the launch options line to copy ({captions})")
+      f"no answer from the launcher: both steps, Zenith's download page to copy and where its launch options line is ({captions})")
 close = [k for k in kids if k.type == "button"]
 F["raise"]("on_gui_click", lua.table_from({"player_index": 1, "element": close[0]}))
 check(screen["f3d-launch-help"] is None and not help_win.valid, "its Close button closes it")
@@ -299,6 +338,43 @@ check(launch and g.storage.f3d.client is not None and g.storage.f3d.client.raise
 g.storage.f3d.launch_wait = None
 send({"t": "hello", "v": 1, "sid": old_sid, "w": 1}, kept_client.port)
 tick(1)
+take()
+# On a server the pressing player's own machine is read while the launcher may answer: a Zenith there that talks to their
+# Factorio isn't one of the server's, so nothing but the launcher's answer counts, for as long as it may take.
+F.multiplayer = True
+take()
+now_client = g.storage.f3d.client
+g.storage.f3d.client = None
+F.handlers["f3d-show-3d"](lua.table_from({"player_index": 1, "input_name": "f3d-show-3d"}))
+g.storage.f3d.client = now_client
+F.take_sent()
+
+
+def clients_now():
+    return g.storage.f3d.client.sid, sorted(s.client.sid for s in (g.storage.f3d_extra or {}).values())
+
+
+gate_before = clients_now()
+stranger = json.dumps({"t": "hello", "v": 1, "sid": "not-ours", "w": 1})
+for port in (now_client.port, now_client.port + 7):
+    F.packet(stranger, port, 1)
+check(clients_now() == gate_before,
+      f"Show in Zenith on a server: a hello from the player's own machine is dropped: {clients_now()}, was {gate_before}")
+now_client.last_seen = 0
+send({"t": "hello", "v": 1, "sid": now_client.sid, "w": 1}, now_client.port)
+check(now_client.last_seen == g.game.tick, "Show in Zenith on a server: the server's own packets are read on")
+F.printed = lua.table_from([])
+F.packet('{"t":"launching"}', 34209, 1)
+check(any("f3d-launch.starting" in str(p) for p in F.printed.values()) and not g.storage.f3d.launch_wait[1],
+      "Show in Zenith on a server: the launcher's answer counts")
+F.packet(stranger, now_client.port, 1)
+check(clients_now() == gate_before, "Show in Zenith on a server: also what comes right behind that answer is dropped")
+for _ in range(2):
+    tick(23)
+    send({"t": "hello", "v": 1, "sid": now_client.sid, "w": 1}, now_client.port)
+now_client.last_seen = 0
+F.packet(json.dumps({"t": "hello", "v": 1, "sid": now_client.sid, "w": 1}), now_client.port, 1)
+check(now_client.last_seen == g.game.tick, "Show in Zenith on a server: after those 45 ticks packets are read as before")
 take()
 F.multiplayer = was_mp
 take()
@@ -510,6 +586,25 @@ send({"t": "cmd", "id": 21, "text": "/cheat off"})
 tick(1)
 take()
 check(F.cheat_mode is False, "hybrid: /cheat off turns it off")
+
+# Up to a platform without a rocket: only while Factorio lets the player cheat (cheat mode, the map editor).
+before = [p.index for p in g.game.forces.player.platforms.values()]
+F.commands["f3d-platform"](lua.table_from({"name": "f3d-platform", "parameter": "new nauvis"}))
+board = next(p for p in g.game.forces.player.platforms.values() if p.index not in before)
+boarded, board_from = [], {"x": puppet.position.x, "y": puppet.position.y}
+for cheat, editor in ((False, False), (True, False), (False, True), (False, False)):
+    F.cheat_mode, F.in_editor = cheat, editor
+    take()
+    send({"t": "plat_board", "i": board.index})
+    refused = any("Only a rocket goes up" in t for t in texts(take()))
+    boarded.append((puppet.surface.name != "nauvis", refused))
+    F.cheat_mode, F.in_editor = False, False
+    if puppet.surface.name != "nauvis":
+        send({"t": "plat_board", "i": 0})
+        check(puppet.surface.name == "nauvis", "plat_board 0 goes down without cheating")
+        puppet.teleport(lua.table_from(board_from))
+check(boarded == [(False, True), (True, False), (True, False), (False, True)],
+      f"plat_board up: refused, then with cheat mode, with the editor, without either again: {boarded}")
 lines = selftest(player_index=1)
 check(lines and all(l.startswith("PLAYER ") for l in lines) and any("PASS the player's quickbar can be read and written" in l for l in lines)
       and any("PASS character.player is the player playing it" in l for l in lines) and not any("FAIL" in l for l in lines),
@@ -530,9 +625,9 @@ check(len(F.screenshots) == 1 and F.screenshots[1].position.x == 12 and F.screen
       and F.screenshots[1].zoom == 1.5 and r["l"] == ["Screenshot requested"], f"/screenshot calls take_screenshot: {r}")
 r = console("/screenshot bad", 45)
 check("/screenshot [x y zoom]" in r["l"][0], f"/screenshot usage guard: {r}")
-F.printed = lua.table_from([])
+F.prints = lua.table_from([])
 r = console("/whisper player hello there", 46)
-check(any("(whisper): hello there" in str(x) for x in F.printed.values()) and r["l"] == ["Whispered to player: hello there"],
+check([(x.to, x.text.endswith("player[/color] (command-output.whisper): hello there")) for x in F.prints.values()] == [("player", True)] and r["l"] == ["Whispered to player: hello there"],
       f"/whisper sends to target player: {r}")
 r = console("/w nobody hello", 47)
 check('Player "nobody" was not found' in r["l"][0], f"/w reports missing target player: {r}")
@@ -1117,6 +1212,7 @@ st.techs_job = "half a job from an older bridge"
 st.bi = lua.table_from({"round": {"si": 1}})
 st.hs_stage = 2
 st.quickbar = lua.table_from({"page": 3, "sel": 0, "items": {}})
+st.own_color = lua.table_from({"u": old_unit, "r": 0, "g": 0, "b": 0})
 F.on_config(lua.table_from({"mod_changes": {"another-mod": {"old_version": "1.0.0", "new_version": "1.1.0"}}}, recursive=True))
 check(st.client is not None and st.techs_job is not None and g.storage.f3d_extra[PORT_OLD] is not None,
       "another mod's update leaves the bridge's clients and jobs alone")
@@ -1127,6 +1223,8 @@ check(st.client is None and st.techs_job is None and st.bi is None and st.hs_sta
       f"a new version of the bridge drops the save's client and half-done jobs: {st.client} {st.techs_job} {st.bi} {st.hs_stage}")
 check(st.puppet.unit_number == old_unit and st.quickbar.page == 3 and st.outbox is not None and st.subs is not None,
       "and keeps the character and the quickbar, with the tables every client needs")
+check(st.own_color is not None and st.own_color.u == old_unit, "and the colour chosen for the character")
+st.own_color = None
 check(len(g.storage.f3d_extra) == 0 and g.storage.f3d_parked["old-extra"].unit_number == extra_unit,
       f"other clients are dropped too, their characters waiting for them: {len(g.storage.f3d_extra)}")
 tick(5)
@@ -1262,13 +1360,13 @@ send({"t": "sub", "c": [[0, 0], [1, 0]]})
 tick(40)
 take()
 quiet = spawn("tree-01", 40.5, 9.5)
-tick(16)
+tick(32)  # (counted less often while nothing changes)
 resent = [m for m in take() if m["t"] in ("chunk", "ents") and (m["cx"], m["cy"]) == (1, 0)]
 check(any(m["t"] == "chunk" and m.get("tiles") for m in resent)
       and any(rec[1] == eid["tree-01"] and rec[2] == fixed(40.5) for m in resent if m["t"] == "ents" for rec in m["e"]),
       f"a tree made by a script without an event: its chunk is counted and sent again with it: {[m['t'] for m in resent]}")
 quiet.destroy()
-tick(16)
+tick(32)
 resent = [m for m in take() if m["t"] in ("chunk", "ents") and (m["cx"], m["cy"]) == (1, 0)]
 check(any(m["t"] == "chunk" for m in resent)
       and not any(rec[1] == eid["tree-01"] for m in resent if m["t"] == "ents" for rec in m["e"]),

@@ -60,7 +60,7 @@ while (-not $game.HasExited) {
   }
   if ([Text.Encoding]::UTF8.GetString($bytes) -notmatch '"launch"') { continue }
   if ($zenith -and -not $zenith.HasExited) { Send-Reply '{"t":"launching"}'; continue }  # still starting: it comes to the front when joined
-  $l = if (Test-Path $info) { Get-Content $info -Raw | ConvertFrom-Json }
+  $l = if (Test-Path $info) { Get-Content $info -Raw -Encoding UTF8 | ConvertFrom-Json }
   if (-not $l -or -not $l.exe -or -not (Test-Path $l.exe)) {
     # Never opened on this PC, or moved or removed since: the bridge's window says what to do.
     Send-Reply ('{"t":"launching","need":"zenith","moved":' + $(if ($l -and $l.exe) { 1 } else { 0 }) + '}')

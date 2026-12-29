@@ -1,19 +1,26 @@
 extends HBoxContainer
 ## Factorio's alert bar (bottom right, over the shortcut bar): one button per kind of alert with
 ## Factorio's alert picture (core/graphics/icons/alerts) and how many there are; its tooltip says
-## what is wrong in Factorio's words and lists the entities by kind. Clicking one looks at its
-## entities in remote view, one after another, as Factorio's alert buttons do. alert_icons.gd puts
-## the same pictures over the entities in the world.
+## what is wrong in Factorio's words and lists the entities by kind. Clicking one opens Factorio 2.0's
+## "Alert overview" (alert_overview.gd, after FFF-400), which lists the alerts by planet; a click there looks at them.
+## `--alert-click=old`: a click looks at the kind's entities in remote view, one after another, as before.
+## alert_icons.gd puts the same pictures over the entities in the world.
+##
+## A programmable speaker's alert (`custom`) has a button of its own for each icon and message, with that icon, and is on
+## the maps only when the speaker says so ("Show icon on map").
 ##
 ## The alerts come from the mod (`al`, alerts.lua: LuaPlayer.get_alerts needs a player, so the mod
 ## works them out for the force). With an older mod that doesn't send them, the client's own
 ## guesses stand in: machines without power (`pw`) and damaged buildings (`hp`).
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const AlertIcons := preload("res://scripts/ui/factorio/alert_icons.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const Switches := preload("res://scripts/switches.gd")
+const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
 ## Look at a position (tiles) in remote view.
 signal show_at(at: Vector2)
@@ -23,6 +30,12 @@ signal say(text: String)
 signal show_on_surface(at: Vector2, si: int)
 ## What the bar shows changed (the minimap and the map view draw its alerts again).
 signal shown_changed
+## The alerts came again (the overview lists them again if they changed).
+signal updated
+## A button was clicked: Factorio's Alert overview.
+signal overview_requested
+## The mouse came onto an alert button, left it, or its entries changed: the entries now, [] for none.
+signal hover_changed(entries: Array)
 ## An alert kind was muted or unmuted directly on the bar (kind, muted).
 
 const REFRESH := 0.5
@@ -34,12 +47,15 @@ const HIDDEN_BY_DEFAULT := ["output_full"]
 const STATUS_ONLY := ["no_power", "unplugged", "low_power", "no_fuel", "depleted", "no_network", "train_dest_full"]
 ## Types whose damage isn't the player's alert: enemies and nature.
 const NOT_OURS := ["unit-spawner", "turret", "tree", "simple-entity", "resource", "cliff", "fish", "plant"]
-## kind -> [picture, title, what Factorio's tooltip says (%d: how many; one or several)].
+## kind -> [picture, title, what Factorio's tooltip says (%d: how many; one or several)]. The words count without an
+## install, and for the kinds not in WORDS.
 const KINDS := {
 	"destroyed": ["destroyed-icon.png", "Entity destroyed", ["%d entity is destroyed.", "%d entities are destroyed."]],
 	"attack": ["danger-icon.png", "Entity under attack", ["%d entity is being damaged.", "%d entities are being damaged."]],
 	"fire": ["warning-icon.png", "Turret fire", ["%d turret is engaged with the enemy.", "%d turrets are engaged with the enemy."]],
 	"no_ammo": ["ammo-icon-red.png", "Turret out of ammo", ["%d turret just ran out of ammunition.", "%d turrets just ran out of ammunition."]],
+	# A programmable speaker's; its buttons are CUSTOM + its icon and message (see _split_custom).
+	"custom": ["warning-icon.png", "Custom alert", ["%d custom alert.", "%d custom alerts."]],
 	"no_material": ["no-building-material-icon.png", "No material for construction",
 		["%d entity is missing the material for construction.", "%d entities are missing the material for construction."]],
 	"no_robots": ["not-enough-construction-robots-icon.png", "Not enough construction robots",
@@ -61,6 +77,12 @@ const KINDS := {
 	"launch": ["destination-full-icon.png", "Rocket can't launch", ["%d rocket silo can't launch.", "%d rocket silos can't launch."]],
 	# L11: Factorio's pipeline_disabled_icon and its alert's words ("Pipeline has been overextended.").
 	"pipeline": ["fluid-icon-red.png", "Pipeline overextended", ["Pipeline has been overextended.", "%d pipelines have been overextended."]],
+	"expansion": ["biter-base-icon.png", "Enemy expansion base detected",
+		["Enemy expansion base detected.", "%d enemy expansion bases detected."]],
+	"unclaimed": ["unclaimed-cargo-icon.png", "Unclaimed items waiting", ["Unclaimed items waiting.", "%d unclaimed items waiting."]],
+	"platform_tiles": ["no-building-material-icon.png", "Space platform cannot place tiles",
+		["Space platform cannot place tiles.", "%d space platforms cannot place tiles."]],
+	"fluid_mixing": ["fluid-icon-red.png", "Fluids mixed", ["Fluids mixed.", "%d places with fluids mixed."]],
 	"no_power": ["electricity-icon-red.png", "No power", ["%d entity has no power.", "%d entities have no power."]],
 	"unplugged": ["electricity-icon-unplugged.png", "Not connected to power", ["%d entity isn't connected to an electric network.",
 		"%d entities aren't connected to an electric network."]],
@@ -71,6 +93,21 @@ const KINDS := {
 		"%d mining drills have nothing left to mine."]],
 	# The client's own, for an older mod:
 	"damaged": ["danger-icon.png", "Damaged", ["%d entity is damaged.", "%d entities are damaged."]],
+}
+## kind -> its texts in the player's Factorio: [its name in [alerts-config-gui] after "name-", its sentence in [gui-alert-tooltip]].
+const WORDS := {
+	"destroyed": ["entity_destroyed", "destroyed"], "attack": ["entity_under_attack", "attack"], "fire": ["turret_fire", "turret-fire"],
+	"no_ammo": ["turret_out_of_ammo", "turret-out-of-ammo"], "custom": ["custom", "custom-alert"],
+	"no_material": ["no_material_for_construction", "no-material-for-construction"],
+	"no_robots": ["not_enough_construction_robots", "not-enough-construction-robots"],
+	"no_repair": ["not_enough_repair_packs", "not-enough-repair-packs"], "no_storage": ["no_storage", "no-storage"],
+	"train_fuel": ["train_out_of_fuel", "train-out-of-fuel"], "train_path": ["train_no_path", "train-no-path"],
+	"platform_storage": ["no_platform_storage", "no-platform-storage"], "collector": ["collector_path_blocked", "collector-path-blocked"],
+	"no_roboport_storage": ["no_roboport_storage", "no-roboport-storage"], "pipeline": ["pipeline_overextended", "pipeline-overextended"],
+	"expansion": ["expansion_base_built", "expansion-base-built"],
+	"unclaimed": ["unclaimed_cargo", "unclaimed-cargo"],
+	"platform_tiles": ["platform_tile_building_blocked", "platform-tile-building-blocked"],
+	"fluid_mixing": ["fluid_mixing", "fluid-mixing"],
 }
 
 ## A button whose tooltip is Factorio's (title, lines) from its "tip" meta. It draws its alert picture
@@ -85,6 +122,8 @@ class AlertButton extends Button:
 	var picture: Texture2D = null
 	var count := 0
 	var muted := false
+	## A quality's icon in the bottom-left corner, as on a slot (a speaker's alert), or null.
+	var quality: Texture2D = null
 
 	func _make_custom_tooltip(_for_text: String) -> Object:
 		var tip = get_meta("tip", null)
@@ -97,6 +136,9 @@ class AlertButton extends Button:
 		var rect := Rect2(((size - Vector2(side, side)) * 0.5).round(), Vector2(side, side))
 		if picture != null:
 			draw_texture_rect(picture, rect, false, Color(1, 1, 1, 0.48) if muted else Color.WHITE)
+		if quality != null:
+			var q := side * 0.45
+			draw_texture_rect(quality, Rect2(rect.position + Vector2(0.0, side - q), Vector2(q, q)), false)
 		if muted:
 			var pad := float(K.px(6))
 			var a := Vector2(rect.position.x + pad, rect.position.y + rect.size.y - pad)
@@ -138,6 +180,17 @@ static var rmb_mute_on := Switches.on("--alert-rmb-mute", false)
 ## The bar's alerts on the minimap and the map view (Factorio's changelog 0.7.1: "Alert notifications
 ## are visible on the minimap as well"). `--minimap-alerts=off`: neither draws them, as before.
 static var map_marks_on := Switches.on("--minimap-alerts")
+## `--alert-click=old`: a click looks at the places one after another, as before.
+static var overview_on := not Switches.has("--alert-click=old")
+## What a speaker's alert's kind begins with: "custom|<signal name>|<quality>|<message>".
+const CUSTOM := "custom|"
+## The mouse on an alert button enlarges its icons on the maps and shows arrows at the screen's edges to
+## its entities (alert_arrows.gd), as in Factorio (wiki, Alerts). `--alert-hover=off`: neither, as before.
+static var hover_on := Switches.on("--alert-hover")
+## How much larger the hovered kind's icons are on the maps (not in Factorio's data; not measured yet).
+const HOVER_GROW := 2.0
+## The kind whose button the mouse is on, "" for none.
+var hovered_kind := ""
 ## `--alert-sounds=ammo`: the out-of-ammunition beep as before.
 static var sound_kinds: Array = SOUND_KINDS_AMMO if Switches.has("--alert-sounds=ammo") else SOUND_KINDS
 ## Kinds muted in the Alerts configuration (alerts_config.gd apply).
@@ -171,6 +224,9 @@ func _ready() -> void:
 
 
 static func texture(kind: String) -> Texture2D:
+	if kind.begins_with(CUSTOM):
+		var icon := kind.get_slice("|", 1)
+		return Kit.item_icon(icon) if icon != "" else GuiAssets.core_sprite("icons/alerts/" + str(KINDS["custom"][0]))
 	var k: Array = KINDS.get(kind, KINDS["attack"])
 	return GuiAssets.core_sprite("icons/alerts/" + str(k[0]))
 
@@ -183,13 +239,26 @@ func _button(kind: String) -> AlertButton:
 	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Kit.pxv(Kit.SLOT, Kit.SLOT)
 	b.picture = texture(kind)
+	if kind.begins_with(CUSTOM) and kind.get_slice("|", 2) != "":
+		b.quality = GuiAssets.data_sprite("quality/graphics/icons/quality-%s.png" % kind.get_slice("|", 2))
 	b.texture_filter = Kit.ICON_FILTER
 	b.tooltip_text = kind
-	b.pressed.connect(look.bind(kind))
+	b.pressed.connect(_clicked.bind(kind))
 	b.gui_input.connect(_on_button_input.bind(kind, b))
+	b.mouse_entered.connect(_hover.bind(kind, true))
+	b.mouse_exited.connect(_hover.bind(kind, false))
 	add_child(b)
 	_buttons[kind] = b
 	return b
+
+
+func _hover(kind: String, on: bool) -> void:
+	# (Leaving one button may be told after entering the next.)
+	if not hover_on or on == (hovered_kind == kind):
+		return
+	hovered_kind = kind if on else ""
+	hover_changed.emit(_lists.get(hovered_kind, []))
+	_marks_changed()
 
 
 func _on_button_input(event: InputEvent, kind: String, b: AlertButton) -> void:
@@ -218,8 +287,7 @@ func toggle_mute(kind: String) -> bool:
 	else:
 		muted_kinds.erase(kind)
 	refresh_muted()
-	var k: Array = KINDS.get(kind, ["", kind, []])
-	say.emit("%s: %s" % ["Muted" if now_muted else "Unmuted", str(k[1])])
+	say.emit("%s: %s" % ["Muted" if now_muted else "Unmuted", name_of(kind)])
 	return true
 
 
@@ -233,17 +301,108 @@ func refresh_muted() -> void:
 			b.muted = is_muted
 			b.queue_redraw()
 		if KINDS.has(k):
-			b.set_meta("tip", [str(KINDS[k][1]), tooltip_lines(k)])
+			b.set_meta("tip", [name_of(k), tooltip_lines(k)])
 
 
-## Looks at the kind's next entity, as a click on its button does.
+func _clicked(kind: String) -> void:
+	if overview_on:
+		overview_requested.emit()
+	else:
+		look(kind)
+
+
+## Everything the bar holds, for the overview beside an older mod: [[kind, entry], ...] in the bar's order.
+func shown_entries() -> Array:
+	var out: Array = []
+	for kind in _kinds_in_order(_lists):
+		for e in _lists.get(kind, []):
+			out.append([kind, e])
+	return out
+
+
+## Whether the bar shows this kind at all (not switched off, not only an icon over the entity).
+func shows(kind: String) -> bool:
+	return KINDS.has(kind) and not hidden_kinds.has(kind) and not STATUS_ONLY.has(kind)
+
+
+## A speaker's alert's kind, from its icon ([signal type, name, quality?] or []) and message.
+static func custom_kind(icon: Array, message: String) -> String:
+	return "%s%s|%s|%s" % [CUSTOM, str(icon[1]) if icon.size() > 1 else "", str(icon[2]) if icon.size() > 2 else "", message]
+
+
+## Factorio's sentence for `n` alerts of a kind ("2 entities are missing the material for construction."), or a
+## speaker's message.
+static func sentence_of(kind: String, n: int) -> String:
+	if kind.begins_with(CUSTOM):
+		return title_of(kind)
+	var k: Array = KINDS.get(kind, ["", kind, ["%d", "%d"]])
+	var said: String = k[2][0] if n == 1 else k[2][1]
+	said = said % n if said.contains("%d") else said
+	return LocaleNames.words("gui-alert-tooltip." + str(WORDS[kind][1]), said, [n]) if WORDS.has(kind) else said
+
+
+## Factorio's name for a kind of alert.
+static func name_of(kind: String) -> String:
+	var ours := str((KINDS.get(kind, ["", kind]) as Array)[1])
+	return LocaleNames.words("alerts-config-gui.name-" + str(WORDS[kind][0]), ours) if WORDS.has(kind) else ours
+
+
+## How many alerts the bridge counts but doesn't list (it lists 40 a kind).
+func unlisted() -> int:
+	var n := 0
+	for kind in _counts:
+		n += maxi(0, int(_counts[kind]) - (_lists.get(kind, []) as Array).size())
+	return n
+
+
+## What an alert is, in a few words: Factorio's title for its kind, or a speaker's message.
+static func title_of(kind: String) -> String:
+	if kind.begins_with(CUSTOM):
+		var said := RichText.plain(kind.substr(kind.find("|", kind.find("|", CUSTOM.length()) + 1) + 1))
+		return said if said != "" else name_of("custom")
+	return name_of(kind)
+
+
+## KINDS' order, a speaker's alerts where `custom` stands.
+static func _kinds_in_order(lists: Dictionary) -> Array:
+	var out: Array = []
+	for kind: String in KINDS:
+		if kind != "custom":
+			out.append(kind)
+			continue
+		for k: String in lists:
+			if k.begins_with(CUSTOM):
+				out.append(k)
+	return out
+
+
+## The speakers' alerts by icon and message, each a kind of its own.
+static func _split_custom(lists: Dictionary, counts: Dictionary) -> void:
+	var more := int(counts.get("custom", 0)) - (lists.get("custom", []) as Array).size()
+	for e: Dictionary in lists.get("custom", []):
+		var kind := custom_kind(e.get("icon", []), str(e["subject"]))
+		if not lists.has(kind):
+			lists[kind] = []
+		(lists[kind] as Array).append(e)
+		counts[kind] = (lists[kind] as Array).size()
+	lists.erase("custom")
+	counts.erase("custom")
+	if more > 0:
+		counts["custom"] = more  # (those past the 40 listed, for unlisted())
+
+
+## Looks at the kind's next entity.
 func look(kind: String) -> void:
 	var list: Array = _lists.get(kind, [])
 	if list.is_empty():
 		return
 	var i := int(_next.get(kind, 0)) % list.size()
 	_next[kind] = i + 1
-	var e: Dictionary = list[i]
+	look_at_entry(list[i])
+
+
+## Looks at a place: an entry of the bar's, or a line of the overview ("position", "si").
+func look_at_entry(e: Dictionary) -> void:
 	var here := int(model.character_si) if model != null and model.get("character_si") != null else 0
 	if int(e.get("si", 0)) != 0 and here != 0 and int(e["si"]) != here:
 		show_on_surface.emit(e["position"], int(e["si"]))
@@ -254,18 +413,24 @@ func look(kind: String) -> void:
 ## The bar's alerts with a position, for the maps: [{"position" (tiles), "si", "kind"}], the kinds the
 ## bar leaves out (hidden, status-only) left out here too, least important first so the important ones
 ## are drawn on top (Factorio's 0.9.7: destroyed over damaged over turrets firing over the rest; KINDS'
-## order reversed). An entry without a surface (the client's own guesses) is the character's.
+## order reversed). An entry without a surface (the client's own guesses) is the character's. The hovered
+## kind's carry "grow", how much larger they are drawn.
 func map_marks() -> Array:
 	var out: Array = []
 	if not map_marks_on:
 		return out
 	var here := int(model.character_si) if model != null and model.get("character_si") != null else 0
-	var kinds: Array = KINDS.keys()
+	var kinds: Array = _kinds_in_order(_lists)
 	kinds.reverse()
 	for kind in kinds:
 		for e in _lists.get(kind, []):
+			if int(e.get("map", 1)) == 0:
+				continue  # a speaker without "Show icon on map"
 			var si := int(e.get("si", 0))
-			out.append({"position": e["position"], "si": si if si != 0 else here, "kind": kind})
+			var mark := {"position": e["position"], "si": si if si != 0 else here, "kind": kind}
+			if kind == hovered_kind:
+				mark["grow"] = HOVER_GROW
+			out.append(mark)
 	return out
 
 
@@ -273,9 +438,7 @@ func map_marks() -> Array:
 func tooltip_lines(kind: String) -> Array:
 	var list: Array = _lists.get(kind, [])
 	var n := int(_counts.get(kind, list.size()))
-	var k: Array = KINDS.get(kind, ["", kind, ["%d", "%d"]])
-	var sentence: String = k[2][0] if n == 1 else k[2][1]
-	var lines: Array = [[sentence % n if sentence.contains("%d") else sentence]]
+	var lines: Array = [[sentence_of(kind, n)]]
 	var by_name := {}
 	var order: Array = []
 	for e in list:
@@ -295,13 +458,15 @@ func tooltip_lines(kind: String) -> Array:
 		lines.append(["and %d more" % (n - list.size()), "", Kit.DISABLED_TEXT])
 	if can_mute(kind) and muted_kinds.has(kind):
 		lines.append(["Muted (alert sound off)", "", Kit.ORANGE])
-	lines.append(["Click: look at it" + (" (again: the next one)" if list.size() > 1 else ""), "", Kit.DISABLED_TEXT])
+	var click := "Click: alert overview" if overview_on else "Click: look at it" + (" (again: the next one)" if list.size() > 1 else "")
+	lines.append([click, "", Kit.DISABLED_TEXT])
 	if can_mute(kind):
 		lines.append(["Right-click: unmute" if muted_kinds.has(kind) else "Right-click: mute", "", Kit.DISABLED_TEXT])
 	return lines
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	if _icons == null and player != null and player.get_parent() != null:
 		_icons = AlertIcons.new()
 		_icons.name = "AlertIcons"
@@ -343,6 +508,19 @@ func _refresh() -> void:
 		counts[a["kind"]] = a["count"]
 	_sound_new(lists)
 	_show(lists, counts)
+
+
+## Another world was loaded: the last one's alerts, buttons and "Latest" times go, and the alerts already
+## there in this one don't sound.
+func new_world() -> void:
+	_sounded = {}
+	_sound_primed = false
+	_sound_msec = -SOUND_GAP_MSEC
+	_next = {}
+	if model != null:
+		model.alerts = []
+	_show({}, {})
+	last_seen = {}
 
 
 ## The alert sound for what is new among the kinds that sound (see SOUND_KINDS, sound_kinds).
@@ -417,10 +595,16 @@ func _show(lists: Dictionary, counts: Dictionary) -> void:
 	for kind in STATUS_ONLY:
 		lists.erase(kind)
 		counts.erase(kind)
+	_split_custom(lists, counts)
 	_lists = lists
 	_counts = counts
+	for kind: String in _buttons.keys():
+		if kind.begins_with(CUSTOM) and not lists.has(kind):
+			(_buttons[kind] as Button).queue_free()
+			_buttons.erase(kind)
+			_next.erase(kind)
 	var order := 0
-	for kind in KINDS:
+	for kind in _kinds_in_order(lists):
 		var list: Array = lists.get(kind, [])
 		var n := int(counts.get(kind, list.size()))
 		if n <= 0:
@@ -436,16 +620,27 @@ func _show(lists: Dictionary, counts: Dictionary) -> void:
 			b.count = n
 			b.muted = is_muted
 			b.queue_redraw()
-		b.set_meta("tip", [str(KINDS[kind][1]), tooltip_lines(str(kind))])
-		b.tooltip_text = str(KINDS[kind][1])
+		var title := name_of("custom" if str(kind).begins_with(CUSTOM) else str(kind))
+		b.set_meta("tip", [title, tooltip_lines(str(kind))])
+		b.tooltip_text = title
 	if _icons != null:
 		_icons.show_alerts(icon_lists, int(model.character_si) if model != null and model.get("character_si") != null else 0)
+	if hovered_kind != "":
+		var hovered_list: Array = lists.get(hovered_kind, [])
+		if int(counts.get(hovered_kind, hovered_list.size())) <= 0:
+			hovered_kind = ""
+		hover_changed.emit(hovered_list)
+	_marks_changed()
+
+
+func _marks_changed() -> void:
 	# Only when what the maps draw changed (an `al` comes about once a second, mostly the same); with
 	# --minimap-alerts=off map_marks() is empty, so this never fires and the maps keep their old cadence.
 	var sig := hash(map_marks())
 	if sig != _marks_sig:
 		_marks_sig = sig
 		shown_changed.emit()
+	updated.emit()
 
 
 func _exit_tree() -> void:

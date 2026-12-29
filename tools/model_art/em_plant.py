@@ -1,236 +1,340 @@
-"""Fulgora 4x4 Electromagnetic Plant for the Foundry pack.
+"""Fulgora electromagnetic plant. Z up, north along +Y, one unit per tile.
 
-Blender coordinates: Z up, +Y north, -Y south.
-Matches Factorio's circular dark-steel plinth encircled by a fat ribbed
-rust-brown perimeter hose, NW finned heatsink & blue cable harness, west
-brass capacitor drums, east moss-green capsule tank, open turntable pit with
-front toothed ring & meshing 12:24 gear drive, and the rotating twin slate-blue
-& cream Fulgoran arches bracketing the glowing copper-wound electromagnetic core.
+The fixed coolant manifold encloses a geared turntable. All of the magnet's
+wiring travels with its yoke. The inner electrode carrier turns independently.
 """
-from math import cos, pi, sin, tau
+from math import cos, hypot, pi, sin, tau
 
-from forge import Model, Z
-from mechanisms import check_gear_mesh, corrugated_hose, curved_pipe, dome, gear_wheel
+from fittings import coupling, section
+from forge import Model, O, Z
+from mechanisms import check_gear_mesh, dome, gear_wheel
 
 DURATION = 3.0
 TURNS_ROTOR = 1
 TURNS_PIN = -2
 MOD = 0.026
 N_PIN, N_WHL = 12, 24
-CENTRES = 0.5 * MOD * (N_PIN + N_WHL)  # 0.468
+CENTRES = 0.5 * MOD * (N_PIN + N_WHL)
 PIT_C = (0.0, -0.24)
 PIN_POS = (PIT_C[0], PIT_C[1] - CENTRES, 0.34)
 WHL_POS = (PIT_C[0], PIT_C[1], 0.34)
-ZERO = (0.0, 0.0, 0.0)
+PORTS = (((-2, -.5), (-1, 0)), ((2, .5), (1, 0)),
+         ((.5, -2), (0, -1)), ((-.5, 2), (0, 1)))
 
 
-def _static_base(p):
-    # Dark circular plinth & oil-stained sunken turntable pit.
-    p.cyl("black", (0.0, -0.02, 0.0), (0.0, -0.02, 0.14), 1.84, 28)
-    p.cyl("black", (PIT_C[0], PIT_C[1], 0.12), (PIT_C[0], PIT_C[1], 0.22), 1.26, 24)
-    p.cyl("rust_smooth", (PIT_C[0], PIT_C[1], 0.22), (PIT_C[0], PIT_C[1], 0.25), 0.84, 24)
-    p.cyl("iron", (PIT_C[0], PIT_C[1], 0.25), (PIT_C[0], PIT_C[1], 0.28), 0.78, 24)
-
-    # Iconic fat ribbed rust-brown perimeter hose wrapping around plinth + steel clamp collars.
-    ring_pts = [(1.68 * cos(a), -0.02 + 1.68 * sin(a), 0.22)
-                for a in [i * tau / 24 for i in range(25)]]
-    corrugated_hose(p, "rust_smooth", ring_pts, 0.19, segs=8, ring_step=0.16, rib_mat="iron")
-    for a_deg in (205, 240, 300, 335):
-        a = a_deg * pi / 180
-        p.box("iron", (1.68 * cos(a), -0.02 + 1.68 * sin(a), 0.25), (0.10, 0.42, 0.42),
-              bevel=0.02, rot=(0, 0, a + pi * 0.5))
-
-    # Front-south horizontal brass condenser drum with dark iron strap bands.
-    p.cyl("rustic_brass", (-0.32, -1.68, 0.34), (0.32, -1.68, 0.34), 0.23, 12)
-    for bx in (-0.28, 0.0, 0.28):
-        p.cyl("iron", (bx - 0.035, -1.68, 0.34), (bx + 0.035, -1.68, 0.34), 0.255, 12)
-    for cx, cy, r, h in ((-1.38, -1.10, 0.21, 0.38), (-1.04, -1.36, 0.17, 0.32)):
-        p.cyl("rust_smooth", (cx, cy, 0.18), (cx, cy, 0.18 + h), r, 12)
-        p.cyl("rustic_steel", (cx, cy, 0.18 + h), (cx, cy, 0.23 + h), r * 0.84, 12)
-
-    # West compact brass capacitor pots & dark iron collar base (hugging perimeter).
-    for cx, cy, h, r in ((-1.50, 0.24, 0.56, 0.24), (-1.50, -0.32, 0.44, 0.21)):
-        p.cyl("rustic_brass", (cx, cy, 0.20), (cx, cy, 0.20 + h), r, 12)
-        p.cyl("iron", (cx, cy, 0.20 + h), (cx, cy, 0.25 + h), r * 0.86, 12)
-
-    # NW finned heatsink & sweeping blue cable harness + stepped North ribbed transformer bank + twin rear pressure pots.
-    p.box("charcoal", (-1.14, 1.16, 0.44), (0.70, 0.58, 0.44), rot=(0, 0, 0.42))
-    for k in range(6):
-        p.box("rustic_steel", (-1.30 + k * 0.075, 1.22 + k * 0.03, 0.68), (0.035, 0.48, 0.11), rot=(0, 0, 0.42))
-    for off in (-0.11, 0.0, 0.11):
-        curved_pipe(p, "fulgora_blue", [(-1.42, 0.76 + off, 0.34), (-1.26, 1.04 + off, 0.52),
-                                        (-0.82, 1.38 + off, 0.54)], 0.040, 6, bend_r=0.10, flanges=False)
-    p.box("iron", (0.10, 1.20, 0.48), (1.12, 0.62, 0.50))
-    p.box("charcoal", (0.10, 1.24, 0.78), (0.92, 0.48, 0.16))
-    for rx in (-0.28, -0.09, 0.10, 0.29, 0.48):
-        p.box("rustic_steel", (rx, 1.24, 0.88), (0.055, 0.52, 0.08))
-    # Twin rear cylindrical pressure pots + blue top manifold conduit.
-    for px in (-0.22, 0.36):
-        p.cyl("charcoal", (px, 1.56, 0.20), (px, 1.56, 0.76), 0.19, 10)
-        p.cyl("iron", (px, 1.56, 0.74), (px, 1.56, 0.82), 0.21, 10)
-        dome(p, "rustic_steel", (px, 1.56, 0.82), 0.17, 0.11, segs=10, rings=2)
-    curved_pipe(p, "fulgora_blue", [(-0.22, 1.56, 0.88), (0.08, 1.58, 0.96), (0.36, 1.56, 0.88)],
-                0.042, 6, bend_r=0.08, flanges=False)
-
-    # NE horizontal cream/charcoal induction coil barrel & East moss-green capsule tank.
-    p.cyl("iron", (0.92, 1.24, 0.42), (1.44, 0.90, 0.42), 0.24, 12)
-    p.cyl("rustic_enamel", (1.00, 1.19, 0.42), (1.36, 0.95, 0.42), 0.26, 12)
-    p.cyl("charcoal", (1.14, 1.10, 0.42), (1.22, 1.04, 0.42), 0.275, 12)
-    p.cyl("moss", (1.60, -0.24, 0.34), (1.60, 0.34, 0.34), 0.22, 10)
-    for ey in (-0.24, 0.34):
-        p.cyl("moss", (1.60, ey, 0.18), (1.60, ey, 0.52), 0.21, 10)
-    p.cyl("iron", (1.60, -0.02, 0.34), (1.60, 0.08, 0.34), 0.245, 10)
-
-    # Front semicircular toothed pit rail + 6 heavy bogie clamps & 4 prominent rim cogs around the pit arc.
-    for i in range(15):
-        a = pi * (1.08 + 0.84 * i / 14)
-        rx, ry = PIT_C[0] + 0.92 * cos(a), PIT_C[1] + 0.92 * sin(a)
-        p.box("rustic_steel", (rx, ry, 0.40), (0.17, 0.10, 0.12), rot=(0, 0, a + pi * 0.5))
-    for i in range(6):
-        a = pi * (1.12 + 0.76 * i / 5)
-        bx, by = PIT_C[0] + 0.98 * cos(a), PIT_C[1] + 0.98 * sin(a)
-        p.box("charcoal", (bx, by, 0.42), (0.20, 0.14, 0.18), rot=(0, 0, a + pi * 0.5))
-        p.box("iron", (bx, by, 0.52), (0.14, 0.10, 0.06), rot=(0, 0, a + pi * 0.5))
-    for a_deg in (210, 246, 294, 330):
-        a = a_deg * pi / 180
-        gx, gy = PIT_C[0] + 0.82 * cos(a), PIT_C[1] + 0.82 * sin(a)
-        gear_wheel(p, (gx, gy, 0.46), Z, 8, 0.022, 0.10, 0.05, spokes=0,
-                   rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-
-    # Four compact dark fluid port brackets at Factorio's EM-plant connection edges.
-    for sx, sy in ((-1.86, -0.5), (1.86, 0.5), (0.5, -1.86), (-0.5, 1.86)):
-        p.cyl("iron", (sx, sy, 0.26), (sx, sy, 0.48), 0.13, 10)
+def _casting(part, mat, sections):
+    """Loft octagonal armour plates through (x, y, z, width, depth) sections."""
+    previous = None
+    for x, y, z, width, depth in sections:
+        u, v = width / 2, depth / 2
+        k = .36 * min(u, v)
+        rim = [(x + i, y + j, z) for i, j in (
+            (u, k-v), (u, v-k), (u-k, v), (k-u, v),
+            (-u, v-k), (-u, k-v), (k-u, -v), (u-k, -v))]
+        if previous is None:
+            part.face(mat, rim[::-1])
+        else:
+            for i in range(8):
+                part.face(mat, [previous[i-1], previous[i], rim[i], rim[i-1]])
+        previous = rim
+    part.face(mat, previous)
 
 
-def _rotating_plant(m):
-    cx, cy = PIT_C
-    # 12-tooth drive pinion on front pit floor meshing with 24-tooth central carousel.
-    pin = m.part("DrivePinion", pivot=PIN_POS, axis=Z,
-                 motion=lambda t: (ZERO, pi / N_PIN + TURNS_PIN * tau * t))
-    gear_wheel(pin, PIN_POS, Z, N_PIN, MOD, 0.07, 0.06, spokes=0,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-    pin.cyl("rustic_chrome", (PIN_POS[0], PIN_POS[1], 0.26), (PIN_POS[0], PIN_POS[1], 0.40), 0.036, 8)
+def _stack(part, x, y, z, radius, profile, segs=10):
+    """A turned part with shared edges between its tapered courses."""
+    for height, r, mat in profile:
+        part.cyl(mat, (x, y, z), (x, y, height), radius, segs, r2=r, caps=False)
+        z, radius = height, r
+    part.face(mat, [(x + radius*cos(tau*i/segs), y + radius*sin(tau*i/segs), z)
+                    for i in range(segs)])
 
-    # Main rotating twin-arch Fulgoran gantry (+1 turn).
-    rotor = m.part("RotorTurret", pivot=(cx, cy, 0.34), axis=Z,
-                   motion=lambda t: (ZERO, TURNS_ROTOR * tau * t))
-    gear_wheel(rotor, WHL_POS, Z, N_WHL, MOD, 0.07, 0.18, spokes=6,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-    # 4-lobed turntable plate & central vertical spindle.
-    rotor.cyl("iron", (cx, cy, 0.38), (cx, cy, 0.44), 0.64, 16)
-    for a in (0.78, 2.35, 3.92, 5.49):
-        rotor.box("rustic_steel", (cx + 0.34 * cos(a), cy + 0.34 * sin(a), 0.45), (0.30, 0.18, 0.05), rot=(0, 0, a))
-    rotor.cyl("rustic_steel", (cx, cy, 0.44), (cx, cy, 1.56), 0.065, 10)
 
-    # Glowing molten inner core wrapped by 3 intersecting tilted copper induction torus loops.
-    dome(rotor, "molten", (cx, cy, 1.02), 0.17, 0.17, segs=12, rings=2)
-    dome(rotor, "molten", (cx, cy, 1.02), 0.17, 0.17, segs=12, rings=2, invert=True)
-    rotor.ring("arc", (cx, cy, 0.99), (cx, cy, 1.05), 0.185, 0.16, 12)
-    for ax, ay, az in ((0.016, 0.010, 0.018), (-0.016, 0.012, 0.016), (0.002, -0.018, 0.018)):
-        rotor.ring("rustic_copper", (cx - ax, cy - ay, 1.02 - az), (cx + ax, cy + ay, 1.02 + az),
-                   0.255, 0.205, 14)
-        rotor.ring("iron", (cx - ax * 1.4, cy - ay * 1.4, 1.02 - az * 1.4),
-                   (cx - ax * 0.9, cy - ay * 0.9, 1.02 - az * 0.9), 0.26, 0.21, 12)
+def _static_base(b, profile):
+    # Two independent races. Only the outer shoes touch the high sliding rail.
+    x, y = PIT_C
+    b.cyl("black", (0, 0, 0), (0, 0, .16), 1.85, 32, r2=1.79)
+    b.cyl("iron", (x, y, .15), (x, y, .25), 1.34, 28)
+    b.cyl("black", (x, y, .24), (x, y, .277), 1.02, 28)
+    b.ring("rustic_steel", (x, y, .245), (x, y, .37), 1.27, .97, 32)
+    b.ring("black", (x, y, .368), (x, y, .385), 1.21, 1.03, 32)
+    for i in range(32):
+        a = tau * i / 32
+        b.box("iron", (1.254*cos(a), y+1.254*sin(a), .329), (.08, .11, .125), rot=(0, 0, a))
+    # Quarter runs of lagged coolant hose, each seated in a radial valve body.
+    for (px, py), normal in PORTS:
+        nx, ny = normal
+        height, outer, bore, _, _ = section(profile, horizontal=bool(nx))
+        coupling(b, (px, py), normal, profile, horizontal=bool(nx), flush=True)
+        inner = (px-.379*nx, py-.379*ny, height)
+        end = (px-.23*nx, py-.23*ny, height)
+        b.cyl("rustic_steel", inner, end, outer*.72, 12, r2=bore*.8)
+        b.cyl("iron", (px-.437*nx, py-.437*ny, height), inner, outer*.75, 12)
+        b.box("black", (px-.37*nx, py-.37*ny, .216), (.39, .39, .35), bevel=.035)
+        pts = []
+        for i in range(13):
+            a = .38 + i * .114
+            u, v = 1.71*cos(a), 1.71*sin(a)
+            pts.append((nx*u-ny*v, ny*u+nx*v, .26))
+        b.pipe("rust_smooth", pts, .138, 7)
+        for i, (a, c) in enumerate(zip(pts, pts[1:])):
+            # Short tapered raised ribs. Only their outside is visible.
+            j = 2 if i in (2, 9) else 1
+            start = tuple((p+q)*.5 - (q-p)*.11*j for p, q in zip(a, c))
+            stop = tuple((p+q)*.5 + (q-p)*.11*j for p, q in zip(a, c))
+            b.cyl("iron" if j == 2 else "rustic_copper", start, stop, .156, 7)
 
-    # West tall sculpted crane boot, 5 stacked copper toroid rings on West pillar, 6-segment gantry boom & 3 tapered NW spires.
-    wx, wy = cx - 0.88, cy - 0.22
-    rotor.box("fulgora_blue", (wx, wy, 0.66), (0.58, 0.72, 0.56))
-    rotor.box("iron", (wx, wy - 0.36, 0.54), (0.42, 0.10, 0.26))
-    rotor.cyl("iron", (wx - 0.04, wy + 0.06, 0.92), (wx - 0.04, wy + 0.06, 1.48), 0.11, 10)
-    for kz in range(5):
-        tz = 0.99 + kz * 0.105
-        rotor.ring("rustic_copper", (wx - 0.04, wy + 0.06, tz - 0.032), (wx - 0.04, wy + 0.06, tz + 0.032),
-                   0.165, 0.115, 12)
-    rotor.cyl("fulgora_blue", (wx - 0.04, wy + 0.06, 1.48), (wx - 0.04, wy + 0.06, 1.62), 0.13, 10)
-    # Smooth curved Fulgora-blue gantry arch sweeping continuously into NW spire tower (no saw-tooth beam steps).
-    w_pts = [
-        (wx, wy + 0.04, 1.32),
-        (wx + 0.14, wy + 0.24, 1.72),
-        (cx - 0.56, cy + 0.36, 2.02),
-        (cx - 0.32, cy + 0.50, 2.08),
-    ]
-    curved_pipe(rotor, "fulgora_blue", w_pts, 0.22, 10, bend_r=0.36, flanges=False)
-    curved_pipe(rotor, "rustic_steel",
-                [(pt[0], pt[1], pt[2] + 0.18) for pt in w_pts], 0.065, 6, bend_r=0.32, flanges=False)
-    rotor.box("rustic_steel", (wx + 0.10, wy + 0.20, 1.74), (0.28, 0.24, 0.07))
-    # NW cream louvered tower + arc coil window + 3 staggered stepped-taper lightning spires (reaching z=3.12).
-    rotor.box("rustic_enamel", (cx - 0.32, cy + 0.50, 2.06), (0.50, 0.52, 0.68))
-    for lz in (1.84, 2.04, 2.24):
-        rotor.box("charcoal", (cx - 0.32, cy + 0.50, lz), (0.54, 0.38, 0.06))
-    rotor.box("arc", (cx - 0.55, cy + 0.42, 1.96), (0.04, 0.22, 0.16))
-    for sx, sy, top_z, r_b, r_m, r_t in (
-        (cx - 0.32, cy + 0.50, 3.12, 0.052, 0.032, 0.016),
-        (cx - 0.20, cy + 0.50, 2.86, 0.040, 0.024, 0.012),
-        (cx - 0.42, cy + 0.56, 2.68, 0.034, 0.020, 0.011),
-    ):
-        mid_z = 2.46 + 0.48 * (top_z - 2.46)
-        rotor.cyl("iron", (sx, sy, 2.40), (sx, sy, 2.48), r_b + 0.016, 8)
-        rotor.cyl("rustic_steel", (sx, sy, 2.48), (sx, sy, mid_z), r_m, 8)
-        rotor.cyl("rustic_steel", (sx, sy, mid_z), (sx, sy, top_z), r_t, 6)
-
-    # East massive sculpted transformer shoulder, rounded horizontal cream barrel, SE corner pylon & ribbed NE dome tower.
-    ex, ey = cx + 0.78, cy - 0.12
-    rotor.box("fulgora_blue", (ex + 0.16, ey - 0.48, 0.66), (0.38, 0.44, 0.84))
-    rotor.box("rustic_steel", (ex + 0.16, ey - 0.48, 0.34), (0.42, 0.48, 0.14))
-    rotor.cyl("rustic_enamel", (ex - 0.04, ey - 0.22, 0.94), (ex - 0.04, ey + 0.38, 0.94), 0.32, 12)
-    rotor.box("charcoal", (ex - 0.04, ey + 0.08, 0.68), (0.58, 0.62, 0.24))
-    rotor.box("arc", (ex - 0.34, ey + 0.08, 0.96), (0.04, 0.22, 0.18))
-    rotor.box("molten", (ex + 0.08, ey - 0.24, 0.98), (0.14, 0.04, 0.08))
-    # Paired vertical copper & iron heat-exchanger tubes along front face of east transformer.
-    curved_pipe(rotor, "rustic_copper", [(ex - 0.14, ey - 0.26, 0.66), (ex - 0.14, ey - 0.26, 1.28),
-                                  (ex + 0.04, ey - 0.10, 1.38)], 0.055, 6, bend_r=0.08, flanges=False)
-    curved_pipe(rotor, "iron", [(ex + 0.08, ey - 0.26, 0.66), (ex + 0.08, ey - 0.26, 1.24)],
-                0.055, 6, bend_r=0.06, flanges=False)
-    # Smooth curved broad slate-blue shoulder cowling with continuous top charcoal cooling spine.
-    e_pts = [
-        (ex + 0.04, ey + 0.04, 1.24),
-        (ex - 0.08, ey + 0.28, 1.68),
-        (cx + 0.56, cy + 0.38, 1.94),
-        (cx + 0.32, cy + 0.48, 2.00),
-    ]
-    curved_pipe(rotor, "fulgora_blue", e_pts, 0.25, 10, bend_r=0.38, flanges=False)
-    curved_pipe(rotor, "charcoal",
-                [(pt[0] - 0.04, pt[1] + 0.04, pt[2] + 0.20) for pt in e_pts],
-                0.08, 6, bend_r=0.34, flanges=False)
-    rotor.pipe("rustic_red", [(ex + 0.14, ey + 0.16, 1.48), (cx + 0.56, cy + 0.40, 1.92), (cx + 0.36, cy + 0.48, 2.02)],
-               0.032, 6)
-    rotor.box("rustic_enamel", (cx + 0.32, cy + 0.48, 1.98), (0.48, 0.48, 0.46))
-    dome(rotor, "rustic_steel", (cx + 0.32, cy + 0.48, 2.26), 0.22, 0.20, segs=12, rings=3)
-    dome(rotor, "rustic_steel", (cx + 0.32, cy + 0.48, 2.26), 0.22, 0.20, segs=12, rings=3, invert=True)
-    for r_z in (2.22, 2.30, 2.38):
-        rotor.ring("charcoal", (cx + 0.32, cy + 0.48, r_z - 0.015), (cx + 0.32, cy + 0.48, r_z + 0.015),
-                   0.235, 0.20, 10)
-
-    # Counter-rotating 3-arm inner magnetic flux caliper ring (-1 turn) cleanly inside arch span (pod_r <= 0.51).
-    pods = m.part("FluxPods", pivot=(cx, cy, 1.02), axis=Z,
-                  motion=lambda t: (ZERO, -TURNS_ROTOR * tau * t))
-    pods.ring("rustic_steel", (cx, cy, 0.99), (cx, cy, 1.05), 0.47, 0.39, 14)
+    # The ends of the corrugated runs terminate in cast, bolted ferrules.
+    for angle in (3.91, 4.32, 5.56, 5.99):
+        u, v = cos(angle), sin(angle)
+        b.box("iron", (1.71*u, 1.71*v, .285), (.395, .132, .33),
+              bevel=.022, rot=(0, 0, angle))
+        for r in (1.592, 1.838):
+            b.cyl("rustic_steel", (u*r, v*r, .445), (u*r, v*r, .469), .037, 5)
+    # Capacitors, cable duct, cooling fins and the north pressure bottle stay
+    # outside the swept radius of the two moving feet.
+    for x, y, top in ((-1.58, .14, .67), (-1.54, .64, .55), (-1.36, -1.13, .51)):
+        _stack(b, x, y, .145, .222, [
+            (.365, .238, "iron"), (top, .218, "rustic_brass"), (top+.042, .19, "rustic_steel"),
+            (top+.052, .105, "black"), (top+.087, .085, "rustic_copper")])
+    b.box("black", (-1.03, 1.24, .39), (.75, .45, .46), bevel=.047, rot=(0, 0, .52))
+    for i in range(-3, 4):
+        b.box("rustic_steel", (-1.03+.078*i, 1.24+.044*i, .644),
+              (.043, .40, .125), rot=(0, 0, .52))
     for i in range(3):
-        a = i * tau / 3 + 0.4
-        px, py = cx + 0.43 * cos(a), cy + 0.43 * sin(a)
-        pods.box("charcoal", (px, py, 1.02), (0.12, 0.12, 0.22), rot=(0, 0, a))
-        pods.box("arc", (cx + 0.34 * cos(a), cy + 0.34 * sin(a), 1.02),
-                 (0.06, 0.08, 0.16), rot=(0, 0, a))
+        b.pipe("fulgora_blue", [(-1.48-i*.06, .57, .52), (-1.39-i*.06, .92, .58),
+                                (-1.24-i*.05, 1.13, .55)], .033, 5)
+    b.box("iron", (.45, 1.44, .29), (.92, .52, .29), bevel=.06)
+    b.cyl("fulgora_cream", (-.09, 1.48, .55), (.9, 1.48, .55), .245, 12)
+    for x in (.03, .44, .80):
+        b.cyl("iron", (x-.049, 1.48, .55), (x+.049, 1.48, .55), .264, 10)
+    b.pipe("rustic_copper", [(.83, 1.48, .55), (1.13, 1.42, .53), (1.41, 1.12, .35),
+                             (1.58, .66, .47)], .119, 7)
+    b.cyl("rustic_green", (1.61, -.77, .43), (1.61, .125, .43), .237, 12)
+    for v in (-.72, -.125):
+        b.cyl("iron", (1.61, v-.055, .43), (1.61, v+.055, .43), .25, 10)
+    b.pipe("rustic_brass", [(1.61, -.69, .43), (1.50, -.93, .4),
+                            (1.23, -1.17, .29)], .084, 7)
+    # Strapped bottle with a brass regulator and red return line.
+    b.cyl("rustic_steel", (1.61, -.406, .43), (1.61, -.34, .43), .262, 10)
+    b.cyl("rustic_brass", (1.61, -.375, .607), (1.61, -.375, .756), .097, 8)
+    b.pipe("rustic_red", [(1.61, -.375, .742), (1.61, -.375, .803),
+                          (1.76, -.176, .692), (1.72, .202, .583)], .035, 6)
 
 
-def build():
-    m = Model("electromagnetic-plant", seconds=DURATION)
-    _static_base(m.body)
-    _rotating_plant(m)
+def _drive(m):
+    pin = m.part("DrivePinion", pivot=PIN_POS, axis=Z,
+                 motion=lambda t: (O, pi/N_PIN + TURNS_PIN*tau*t))
+    rotor = m.part("RotorTurret", pivot=WHL_POS, axis=Z,
+                   motion=lambda t: (O, TURNS_ROTOR*tau*t))
+    for part, centre, teeth, bore, spokes in ((pin, PIN_POS, N_PIN, .06, 0),
+                                              (rotor, WHL_POS, N_WHL, .18, 6)):
+        gear_wheel(part, centre, Z, teeth, MOD, .07, bore, spokes=spokes,
+                   rim_mat="rustic_steel", face_mat="black", hub_mat="iron")
+        x, y, _ = centre
+        part.cyl("steel", (x, y, .277), (x, y, .402), bore*.61, 8)
+    x, y = PIT_C
+    rotor.cyl("black", (x, y, .394), (x, y, .477), .376, 12)
+    rotor.cyl("iron", (x, y, .47), (x, y, .514), .311, 8)
+    for i in range(8):
+        a = i*tau/8
+        rotor.cyl("steel", (x+.25*cos(a), y+.25*sin(a), .51),
+                  (x+.25*cos(a), y+.25*sin(a), .538), .034, 5)
+    for s in (-1, 1):
+        rotor.beam("iron", (x, y, .47), (s*.96, y, .47), .30, .094)
+        rotor.box("black", (s*1.09, y, .425), (.20, .45, .08))
+        _casting(rotor, "fulgora_blue", [
+            (.923*s, y, .43, .52, .73), (.928*s, y, .498, .575, .77),
+            (.92*s, y, .735, .533, .698), (.89*s, y, .822, .425, .565)])
+        for off in (-.14, 0, .14):
+            rotor.box("black", (1.201*s, y+off, .583), (.023, .074, .124))
+        rotor.box("rustic_blue", (s*.929, y-.373, .578), (.295, .071, .153), bevel=.016)
+        for xoff in (-.097, .097):
+            xx = s*(.929+xoff)
+            rotor.cyl("steel", (xx, y-.408, .579), (xx, y-.423, .579), .026, 5)
+    return rotor
+
+
+def _flux(m, rotor):
+    # Orange wire cage around a recessed emitter. The three pickups ride an
+    # independent sleeve on the spindle, leaving the winding visible between them.
+    x, y = PIT_C
+    _stack(rotor, x, y, .49, .16, [
+        (.58, .16, "rustic_steel"), (.61, .061, "iron"), (.857, .061, "steel"),
+        (.91, .132, "iron")])
+    rotor.cyl("molten", (x, y, .891), (x, y, 1.157), .112, 9)
+    for u, v, w in ((.064, .026, .061), (-.047, .036, .061), (.013, -.056, .054)):
+        rotor.ring("copper", (x-u*.215, y-v*.215, 1.02-w*.215),
+                   (x+u*.215, y+v*.215, 1.02+w*.215), .235, .205, 14)
+        # Anchor each copper loop on its horizontal diameter.
+        d = .222/hypot(u, v)
+        rotor.cyl("rustic_copper", (x-v*d, y+u*d, 1.02), (x+v*d, y-u*d, 1.02), .013, 5)
+    rotor.cyl("rustic_copper", (x, y, 1.135), (x, y, 1.205), .113, 8, r2=.047)
+    rotor.cyl("steel", (x, y, 1.202), (x, y, 1.286), .035, 6, r2=.014)
+    pods = m.part("FluxPods", pivot=(x, y, 1.02), axis=Z,
+                  motion=lambda t: (O, -TURNS_ROTOR * tau * t))
+    pods.ring("iron", (x, y, .612), (x, y, .704), .143, .068, 10)
+    for i in range(3):
+        a = tau*i/3+.4
+        u, v = cos(a), sin(a)
+        px, py = x+.426*u, y+.426*v
+        pods.beam("rustic_steel", (x+.10*u, y+.10*v, .66), (px, py, .71), .082, .068)
+        pods.cyl("iron", (px, py, .68), (px, py, 1.052), .055, 7)
+        pods.cyl("rustic_steel", (px+.066*u, py+.066*v, 1.02), (px-.08*u, py-.08*v, 1.02), .116, 9, r2=.093)
+        pods.cyl("arc", (px-.078*u, py-.078*v, 1.02), (px-.098*u, py-.098*v, 1.02), .057, 7)
+
+
+def _coils(p):
+    # The high-current side has a heavy jacket and a return bend. The opposite
+    # pole carries an exposed winding, a thin feedthrough and a ceramic guard.
+    y = PIT_C[1]
+    for s in (-1, 1):
+        x = s*.906
+        _stack(p, x, y, .767, .23, [
+            (.875, .261, "iron"), (.914, .197, "steel"), (1.09, .19, "rustic_brass"),
+            (1.127, .212, "iron"), (1.37, .195, "rustic_copper"), (1.41, .246, "iron"),
+            (1.586, .24, "rustic_steel"), (1.645, .214, "fulgora_blue")], 12)
+        p.cyl("rustic_steel", (x, y+.146, 1.03), (x, y+.374, 1.03), .13, 9)
+        _casting(p, "rustic_blue", [
+            (x, y+.27, .684, .40, .211), (x, y+.357, 1.346, .31, .238),
+            (x, y+.196, 1.722, .277, .236)])
+        for i in range(3):
+            p.box("iron", (x, y+.466, 1.29-i*.09), (.236, .059, .045))
+        p.pipe("rustic_copper", [(x, y+.35, .896), (x*.79, y+.431, .96),
+                                 (x*.71, y+.414, 1.27), (x*.81, y+.24, 1.516)], .051, 6)
+    # Armoured overhead supply and insulated return to the opposite terminal.
+    for off, mat in ((0, "black"), (.076, "rustic_copper")):
+        p.pipe(mat, [(-.736-off, y+.242, 1.419), (-.723-off, y+.332, 1.631),
+                     (-.524-off, y+.494, 1.882), (-.311-off, y+.493, 1.981)], .042, 6)
+    for i in range(5):
+        z = 1.132+i*.052
+        p.cyl("copper", (-.906, y, z), (-.906, y, z+.031), .218, 12)
+    _stack(p, -.982, y-.337, .693, .143, [
+        (.913, .138, "rustic_brass"), (.968, .102, "iron"), (1.092, .105, "steel"),
+        (1.281, .084, "rustic_copper"), (1.414, .103, "fulgora_cream"),
+        (1.47, .119, "iron"), (1.583, .104, "fulgora_blue"), (1.643, .067, "steel")])
+    for i in range(4):
+        z = 1.111+i*.043
+        p.cyl("copper", (-.982, y-.337, z), (-.982, y-.337, z+.024), .111, 9)
+    p.pipe("rustic_brass", [(-.982, y-.337, 1.55), (-1.127, y-.276, 1.612),
+                            (-1.19, y-.113, 1.855), (-1.03, y+.033, 2.112)], .049, 6)
+    p.box("fulgora_cream", (-1.164, y, 1.61), (.095, .374, .479), bevel=.032, rot=(0, .16, 0))
+    for i in range(3):
+        p.box("black", (-1.217+i*.013, y, 1.557+i*.075), (.016, .226, .032), rot=(0, .16, 0))
+
+    p.pipe("rustic_brass", [(.727, y-.062, 1.341), (.68, y-.224, 1.309),
+                           (.777, y-.331, 1.241), (1.05, y-.331, 1.241),
+                           (1.163, y-.244, 1.307), (1.143, y-.046, 1.399)], .094, 9)
+    p.box("fulgora_blue", (.913, y-.24, 1.577), (.438, .258, .451), bevel=.048)
+    p.box("fulgora_cream", (.876, y-.354, 1.59), (.292, .102, .288), bevel=.027)
+    p.box("black", (.889, y-.406, 1.57), (.191, .019, .169))
+    for i, mat in enumerate(("rustic_green", "rustic_red")):
+        dx = i*.077
+        p.pipe(mat, [(.847+dx, y-.41, 1.528), (.834+dx, y-.442, 1.618),
+                     (.794+dx, y-.384, 1.751), (.811+dx, y-.269, 1.825)], .018, 5)
+    p.cyl("iron", (1.036, y-.156, 1.512), (1.196, y-.156, 1.512), .152, 10)
+    p.cyl("steel", (1.194, y-.156, 1.512), (1.213, y-.156, 1.512), .092, 8)
+
+
+def _bridge(p, s):
+    # A continuous box-section arm, with a separate spine, top armour and
+    # recessed rails. The pole shoes face one another across the central slot.
+    _casting(p, "fulgora_blue", [
+        (.915*s, -.249, 1.531, .492, .559), (.92*s, -.232, 1.736, .587, .64),
+        (.852*s, -.161, 1.988, .569, .661), (.724*s, -.032, 2.14, .487, .665),
+        (.556*s, .028, 2.233, .474, .608), (.464*s, .052, 2.26, .407, .56)])
+    p.beam("rustic_blue", (1.026*s, -.155, 1.764), (.547*s, .146, 2.222), .179, .188)
+    p.pipe("black", [(.906*s, .154, 1.284), (.953*s, .246, 1.64),
+                     (.843*s, .317, 1.955), (.572*s, .366, 2.135), (.356*s, .354, 2.135)], .073, 7)
+    p.pipe("rustic_red" if s > 0 else "rustic_green", [
+        (1.157*s, -.044, 1.646), (1.091*s, .148, 1.99),
+        (.821*s, .276, 2.207), (.446*s, .268, 2.297)], .024, 5)
+    p.box("rustic_blue", (.871*s, -.236, 1.997), (.33, .394, .144),
+          bevel=.033, rot=(.15, .694*s, -.23*s))
+    p.box("rustic_steel", (.889*s, -.235, 2.05), (.231, .294, .069),
+          bevel=.015, rot=(.15, .694*s, -.23*s))
+    p.beam("rustic_blue", (.941*s, -.563, 1.719), (.812*s, -.486, 2.014), .248, .068)
+    for x, y, z in ((.985, -.526, 1.812), (.744, -.35, 2.124)):
+        p.cyl("steel", (x*s, y+.06, z), (x*s, y-.032, z), .032, 6)
+    # Inset access spine on each chamfer, with a brass end retainer.
+    for u, v, z, pitch in ((.798, -.09, 2.175, .5), (.989, -.137, 2.04, .875)):
+        p.box("rustic_blue", (s*u, v, z), (.252, .184, .074),
+              bevel=.02, rot=(.0, s*pitch, -.065*s))
+    p.box("iron", (s*.772, -.075, 2.216), (.181, .106, .041), rot=(0, .49*s, 0))
+    p.box("rustic_brass", (s*.677, -.074, 2.266), (.042, .137, .048), rot=(0, .49*s, 0))
+    # Backplate and a pair of shielded steel ties to the slotted ceramic jaws.
+    _casting(p, "iron", [(.421*s, .104, 1.748, .418, .437),
+                         (.37*s, .091, 1.852, .525, .552),
+                         (.37*s, .091, 2.403, .534, .605)])
+    for off in (-.141, .314):
+        p.beam("rustic_steel", (.737*s, off-.084, 1.89), (.384*s, off, 1.825), .087, .103)
+        p.cyl("rustic_copper", (.444*s, off, 1.773), (.444*s, off, 2.488), .037, 7)
+    for i in range(4):
+        z = 1.827+i*.159
+        p.box("fulgora_cream", (.233*s, .075, z), (.376, .554, .116), bevel=.018)
+        p.box("rustic_steel", (.086*s, .075, z), (.105, .411, .13))
+        p.cyl("iron", (.206*s, -.196, z), (.206*s, -.219, z), .032, 6)
+    p.box("fulgora_cream", (.377*s, .076, 2.448), (.571, .661, .181), bevel=.043)
+    p.box("black", (.374*s, -.114, 2.532), (.332, .186, .033))
+    for i in range(5):
+        p.box("iron", ((.25+.061*i)*s, -.113, 2.553), (.021, .167, .027))
+    p.box("rustic_steel", (.349*s, .174, 2.559), (.367, .354, .104), bevel=.018)
+    for off in (-.09, .09):
+        p.cyl("iron", ((.356+off)*s, .418, 1.952), ((.356+off)*s, .418, 2.412), .057, 7)
+    p.box("fulgora_cream", (.363*s, .405, 2.012), (.331, .138, .097))
+    p.box("fulgora_cream", (.363*s, .405, 2.332), (.331, .138, .097))
+
+
+def _yoke(p):
+    _coils(p)
+    for side in (-1, 1):
+        _bridge(p, side)
+
+    # Lightning comb on the left, spun metal terminal in a split band on the right.
+    p.box("iron", (-.349, .174, 2.637), (.269, .275, .106), bevel=.019)
+    for x, y, top in ((-.399, .219, 3.12), (-.297, .181, 2.977), (-.431, .111, 2.867)):
+        _stack(p, x, y, 2.676, .051, [
+            (2.744, .049, "rustic_steel"), (2.758, .023, "rustic_brass"),
+            (top, .011, "rustic_copper")], 6)
+    p.cyl("iron", (.349, .174, 2.576), (.349, .174, 2.717), .128, 10)
+    for inv in (False, True):
+        dome(p, "steel", (.349, .174, 2.77), .192, .175, 12, 3, invert=inv)
+    p.ring("rustic_copper", (.349, .174, 2.742), (.349, .174, 2.792), .201, .184, 12)
+    arc = [(.349+.193*cos(i*pi/9), .174, 2.77+.18*sin(i*pi/9)) for i in range(10)]
+    p.pipe("iron", arc, .018, 5)
+
+
+def build(profile="zenith"):
+    m = Model("electromagnetic-plant", seconds=DURATION, bake_ao=True)
+    _static_base(m.body, profile)
+    rotor = _drive(m)
+    _flux(m, rotor)
+    _yoke(rotor)
+    _check_clearances(m)
     return m
 
 
+def _check_clearances(m):
+    """Check the radial envelopes at the sliding rail and the pickup heads."""
+    parts = {part.name: part for part in m.parts}
+
+    def radii(part_name, lo, hi):
+        part = parts[part_name]
+        dx, dy, dz = part.pivot
+        return [hypot(x+dx-PIT_C[0], -z+dy-PIT_C[1])
+                for vertices, _ in part.groups.values() for (x, h, z), _, _ in vertices
+                if lo <= h + dz <= hi]
+
+    # The shoe sits at .385 on the track. Compare its outer corners to the
+    # nearest static fitting and the moving pickups to the inside of each leg.
+    track_gap = min(radii("body", .395, .96)) - max(radii("RotorTurret", .385, .96))
+    pod_radius = max(radii("FluxPods", .60, 1.14))
+    arch_radius = min(r for r in radii("RotorTurret", .60, 1.14) if r > .3)
+    assert track_gap > .018, f"insufficient turntable clearance {track_gap}"
+    assert arch_radius > pod_radius + .03, "pickup heads overlap the yoke"
+    return {"flux_pod_clearance": arch_radius - pod_radius, "track_clearance": track_gap}
+
+
 def validate():
-    mesh_res = check_gear_mesh(
-        N_PIN, N_WHL, MOD, CENTRES, TURNS_PIN, TURNS_ROTOR,
-        phase1=pi / N_PIN, phase2=0.0, samples=120,
-    )
-    # Flux pods outer radius ~0.51 clears inner arch faces (~0.58+) across full rotation.
-    pod_r = 0.44 + 0.07
-    arch_inner_r = 0.58
-    assert arch_inner_r > pod_r, f"flux pod clears arches: {arch_inner_r - pod_r}"
-    return {
-        "gear_ratio": -N_PIN / N_WHL,
-        "min_tooth_gap": mesh_res["min_tooth_gap"],
-        "flux_pod_clearance": arch_inner_r - pod_r,
-    }
+    mesh = check_gear_mesh(N_PIN, N_WHL, MOD, CENTRES, TURNS_PIN, TURNS_ROTOR,
+                           phase1=pi/N_PIN, phase2=0.0, samples=120)
+    return {"gear_ratio": -N_PIN/N_WHL, "min_tooth_gap": mesh["min_tooth_gap"]}

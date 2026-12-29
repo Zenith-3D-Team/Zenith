@@ -39,7 +39,7 @@ MAIN_TRY_SWITCHES = [
     "--bridge-bs=sched=on,sched_send=on,sched_loader=on,sched_noread=on",
 ]
 PORTS_DEFAULT = "38160,38161,38162"
-UPS_MIN = 59.0
+UPS_MIN = wb.UPS_HELD
 SLOW_FRAME = 1.25
 SLOW_SHARE_MAX = 1.0
 
@@ -274,6 +274,9 @@ def run_one(
         bvc.stop_server(ROOT)
 
     val = evaluate_validity(out_dir)
+    if r.returncode == 1:  # walk_bench's own INVALID stands, whatever this tool's gate says
+        val["valid"] = False
+        val["why"] = val["why"] + ["walk_bench INVALID"]
     (out_dir / "validity.json").write_text(json.dumps(val, indent=1), encoding="utf-8")
     print("VALIDITY:", json.dumps(val), flush=True)
     return r.returncode
@@ -295,7 +298,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--diag", choices=("none", "path", "bench", "census", "bench_census"), default="none",
                     help="diagnostic mode (not counted as timed runs): path (--belt-path-probe), bench (--item-bench), census (--probe-unload-walk), bench_census (both)")
     ap.add_argument("--dry-run", action="store_true")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args(argv)
+    if not a.dry_run:
+        test_telemetry.refuse_if_locked()
+        test_telemetry.perf_turn("Belt drawing cost", "bench_g7", now=a.now, turn_wait=a.turn_wait)
 
     g7_dir = pathlib.Path(a.g7_dir)
     save_path, models_dir = ensure_isolated_inputs(main_repo, g7_dir)
@@ -342,7 +350,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             if rc == 2:
                 return 2
-            if rc != 0 and a.diag == "none":
+            # A slow run is a result, not the series' end: walk_bench exits 3 (p99 over the limit) or 1 (INVALID, with a
+            # probe written). Anything else (locked, no probe) stops it.
+            measured = rc == 3 or (rc == 1 and (out_dir / "probe.json").exists())
+            if rc != 0 and a.diag == "none" and not measured:
                 return rc
             if a.until_valid > 0 and a.diag == "none" and not a.dry_run:
                 v = json.loads((out_dir / "validity.json").read_text(encoding="utf-8"))
@@ -358,4 +369,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import test_telemetry
+    sys.exit(test_telemetry.run_main(main))

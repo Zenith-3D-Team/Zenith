@@ -52,6 +52,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import belt_view_check as bvc  # noqa: E402
+import owner_game  # noqa: E402
 import rcon  # noqa: E402
 import test_profile  # noqa: E402
 
@@ -648,13 +649,26 @@ def record_walk(wt, ports, area, ticks, every, phase, hw, hh, out):
 
 def client_cmd(a, godot, wt, ports, out, cfg, cam, warm, shot_times, profile):
     """The client's command line: the profile's arguments after the settings file, the probe and capture after."""
-    args = [godot, "--path", str(wt / "client"), "--log-file", str((out / "godot.log").resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
+    args = [godot, "--path", str(wt / "client"), "--audio-driver", "Dummy", "--log-file", str((out / "godot.log").resolve()), "--", "--factorio-port=%d" % ports[0], "--port=%d" % a.client_port,
             "--settings-file=%s" % cfg] + list(profile["args"]) + ["--camera=%s" % cam, "--sky=@0", "--belt-capture=%s" % (out / "stream.jsonl"),
             "--belt-draw-dump=%s" % (out / "draw.bin"), "--stutter-probe=%s@%s" % (out / "probe.json", a.route), "--probe-warmup=%d" % warm]
     args.extend(a.client_arg)
     for t in shot_times:
         args.append("--screenshot=%s@%d" % (out / ("shot_%03d.png" % t), t))
     return args
+
+
+def cap_line(cap, probe, truth, log):
+    """The run's frame cap line: the frames and the game's UPS while the belts were recorded, from the stutter probe
+    (its frames' length in ms and the game's tick); the log's last seconds are after the walk."""
+    try:
+        frames = json.loads(pathlib.Path(probe).read_text())["frames"]
+        ticks = [s[0] for s in json.loads(pathlib.Path(truth).read_text())["pos"]]
+        frames = [f for f in frames if ticks[0] <= f[11] <= ticks[-1]]
+        ms = [f[0] for f in frames]
+        return cap.result(frames_ms=ms, ups=(frames[-1][11] - frames[0][11]) / (sum(ms[1:]) / 1000.0))
+    except (OSError, ValueError, KeyError, IndexError, ZeroDivisionError):
+        return cap.result(log=log)
 
 
 def live(a, wt, ports, out, lock):
@@ -667,6 +681,8 @@ def live(a, wt, ports, out, lock):
     bvc.sync_mod(wt)
     cfg = out / "settings.cfg"
     bvc.settings_file(cfg, "automatic", a.hold60, a.client_setting)
+    import frame_cap
+    cap = frame_cap.choose("belts", a.fps_cap, given=a.client_setting)
     stream, truth, dump, probe = out / "stream.jsonl", out / "truth.json", out / "draw.bin", out / "probe.json"
     for f in (stream, truth, dump, probe, pathlib.Path(str(dump) + ".apply.jsonl")):
         f.unlink(missing_ok=True)
@@ -708,7 +724,7 @@ def live(a, wt, ports, out, lock):
         t_client = time.time()
         args = client_cmd(a, godot, wt, ports, out, cfg, cam, warm, shot_times, profile)
         (out / "cmd.txt").write_text(" ".join(args))
-        client = subprocess.Popen(args, cwd=str(wt), stdout=open(out / "client.out", "w"), stderr=subprocess.STDOUT)
+        client = owner_game.open_window(cap.apply(args), cwd=str(wt), stdout=open(out / "client.out", "w"), stderr=subprocess.STDOUT)
         while True:
             time.sleep(1)
             if client.poll() is not None:
@@ -788,6 +804,7 @@ def live(a, wt, ports, out, lock):
     info["t_end"] = t_end
     (out / "run.json").write_text(json.dumps(info))
     print("done in %.0f s, %d screenshots" % (time.time() - t_start, len(kept)), flush=True)
+    print(cap_line(cap, probe, truth, out / "godot.log"), flush=True)
     return info
 
 
@@ -844,12 +861,19 @@ def main():
                     "<yaw>,<pitch>,<distance>[,ortho] (a perspective camera's recorded area is --size round the view, widened)")
     ap.add_argument("--bs", action="append", default=[], help="a bridge switch set once the server is up: name=value (/f3d-bs name value)")
     ap.add_argument("--godot", default="")
+    import frame_cap
+    frame_cap.add_argument(ap, "belts")
     test_profile.add_arguments(ap)
     ap.add_argument("--lock", default="")
     ap.add_argument("--keep", default="")
     ap.add_argument("--json", default="")
     ap.add_argument("--analyze", action="store_true", help="score the files in --keep again, no live run")
     a = ap.parse_args()
+    if not a.analyze:
+        import test_telemetry
+        test_telemetry.refuse_if_locked()
+        bvc.refuse_v2(a.worktree, a.client_arg, "belt_walk_check")
+        owner_game.refuse()
     ports = [int(p) for p in a.ports.split(",")]
     a.client_port = a.client_port or ports[0] + 3
     a.at = tuple(float(v) for v in a.at.split(","))

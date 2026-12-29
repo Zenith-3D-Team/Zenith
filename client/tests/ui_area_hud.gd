@@ -1,9 +1,11 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: hud.
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
 const CraftingPanelScript := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const ModelPreviewScript := preload("res://scripts/ui/factorio/model_preview.gd")
+const ModView := preload("res://scripts/ui/factorio/mod_view.gd")
 
 func _hud(hud: Hud, player: Node) -> void:
 	var ui = hud.ui
@@ -125,6 +127,17 @@ func _hud(hud: Hud, player: Node) -> void:
 	ui._on_shortcut("import")
 	check(ui.planners._string_box.visible and ui.planners._string_mode == "import", "Import string opens the import box")
 	ui.planners._string_box.visible = false
+	# Mods' shortcuts (`mshort`): one that gives a blueprint does what Zenith's does, a mod's own says to use Factorio.
+	m.handle({"t": "mshort", "part": 1, "parts": 1, "s": [["m-print", "spawn-item", "blueprint", "", 0, ["", "Print"], ""],
+		["m-lua", "lua", "", "", 0, ["", "Overlay"], ""]], "hk": {}})
+	player.cursor_tool = ""
+	(bar.button("mod:m-print") as Button).pressed.emit()
+	check(player.cursor_tool == "blueprint", "a mod's shortcut that gives a blueprint holds one: %s" % player.cursor_tool)
+	player.cursor_tool = ""
+	(bar.button("mod:m-lua") as Button).pressed.emit()
+	check(player.cursor_tool == "" and _texts(hud._messages).has("Use in Factorio (Ctrl+F9)"), "one only the mod can answer says where to use it")
+	m.forget_mod_shortcuts()
+	check(bar.button("mod:m-lua") == null, "a new welcome takes the mods' shortcuts off the bar")
 	# Owner: no see-through fade of trees and buildings in the way (the tall-entities toggle is gone).
 	check(bar.button("tall") == null and not Settings.DEFAULTS["interface"].has("hide_tall")
 		and not FileAccess.get_file_as_string("res://shaders/factorio_material.gdshaderinc").contains("f3d_fade"),
@@ -202,7 +215,11 @@ func _hud(hud: Hud, player: Node) -> void:
 	check(is_equal_approx(float(ui.minimap.settings.get_value("map/minimap_zoom")), zoom_was), "the wheel alone doesn't zoom the minimap")
 	wheel.shift_pressed = true
 	ui.minimap._on_area_input(wheel)
-	check(float(ui.minimap.settings.get_value("map/minimap_zoom")) > zoom_was, "Shift + wheel does")
+	var zoom_shift := float(ui.minimap.settings.get_value("map/minimap_zoom"))
+	check(zoom_shift > zoom_was, "Shift + wheel does")
+	wheel.alt_pressed = true
+	ui.minimap._on_area_input(wheel)
+	check(float(ui.minimap.settings.get_value("map/minimap_zoom")) > zoom_shift, "and Shift + Alt + wheel")
 	ui.minimap.settings.set_value("map/minimap_zoom", zoom_was)
 	check(ui.minimap.find_children("*", "BaseButton", true, false).is_empty(), "the minimap has no zoom buttons, as Factorio's")
 
@@ -499,8 +516,75 @@ func _hud(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 
 
+## The mouse on an alert button: an arrow at the screen's edge to each of its entities off the screen.
+func _alert_hover(ui, m, ammo: Button) -> void:
+	var said: Array = m.alerts.duplicate(true)
+	var layer = ui.alert_arrows
+	check(not layer.visible and not layer.is_processing(), "no alert hovered: the arrows' layer is hidden and idle")
+	var camera_was := get_viewport().get_camera_3d()
+	var cam := Camera3D.new()
+	add_child(cam)
+	cam.position = Vector3(0, 30, 20)
+	cam.rotation_degrees = Vector3(-55, 0, 0)
+	cam.make_current()
+	layer.size = Vector2(1280, 720)  # (the headless window is 64x64)
+	# One entity where the middle of the screen meets the ground, two far off to its left and right.
+	var ground: Vector3 = Plane(Vector3.UP, 0.0).intersects_ray(cam.global_position, -cam.global_transform.basis.z)
+	var mid := Vector2(ground.x, ground.z)
+	var right := Vector2(cam.global_transform.basis.x.x, cam.global_transform.basis.x.z).normalized() * 900.0
+	var si_was := int(m.character_si)
+	m.character_si = 1  # known, as in a game: with none every surface counts as the shown one
+	var si := 1
+	var entry := func(at: Vector2, unit: int, on: int) -> Array: return [roundi(at.x * 256.0), roundi(at.y * 256.0), on, "stone-wall", unit]
+	m.handle({"t": "al", "l": [["no_ammo", 1, [entry.call(mid + right, 20, si)]],
+		["destroyed", 4, [entry.call(mid, 21, si), entry.call(mid + right, 22, si), entry.call(mid - right, 23, si), entry.call(mid - right, 24, si + 7)]]]})
+	await get_tree().process_frame
+	var wall: Button = ui.alerts._buttons.get("destroyed")
+	wall.mouse_entered.emit()
+	for i in 2:
+		await get_tree().process_frame
+	var frame := Rect2(Vector2.ZERO, layer.size)
+	var xs: Array = layer.arrows.map(func(a: Dictionary) -> float: return a["at"].x)
+	xs.sort()
+	check(xs.size() == 2 and xs[0] < 100.0 and xs[1] > frame.size.x - 100.0
+		and layer.arrows.all(func(a: Dictionary) -> bool: return frame.has_point(a["at"])),
+		"hovering an alert: an arrow at the edge to each entity off the screen, none to the one on it or on another surface: %s" % [layer.arrows])
+	check(layer.arrows.all(func(a: Dictionary) -> bool:
+		var out := Vector2.UP.rotated(float(a["angle"]))
+		return out.dot((a["at"] as Vector2) - frame.get_center()) > 0.0), "the arrows point outwards")
+	# Straight to the next button, and its enter told before the last one's exit.
+	ammo.mouse_entered.emit()
+	wall.mouse_exited.emit()
+	for i in 2:
+		await get_tree().process_frame
+	check(ui.alerts.hovered_kind == "no_ammo" and layer.arrows.size() == 1, "the next button's entities take over: %s" % [layer.arrows])
+	ammo.mouse_exited.emit()
+	for i in 2:
+		await get_tree().process_frame
+	check(layer.arrows.is_empty() and not layer.visible and not layer.is_processing(), "leaving the button takes the arrows away")
+	ui.alerts.hover_on = false
+	wall.mouse_entered.emit()
+	for i in 2:
+		await get_tree().process_frame
+	check(layer.arrows.is_empty() and not layer.visible and ui.alerts.hovered_kind == "", "--alert-hover=off: no arrows")
+	ui.alerts.hover_on = true
+	wall.mouse_entered.emit()
+	m.handle({"t": "al", "l": []})
+	for i in 2:
+		await get_tree().process_frame
+	check(ui.alerts.hovered_kind == "" and not layer.visible, "the hovered alert ended: its arrows go too")
+	layer.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	cam.free()
+	if camera_was != null:
+		camera_was.make_current()
+	m.character_si = si_was
+	m.alerts = said
+	m.alerts_changed.emit()
+	await get_tree().process_frame
+
+
 ## The information windows: the alert bar (`al`: buttons, counts, tooltips, clicking through the
-## entities, icons in the world), Factoriopedia (F2, Alt+click, the index's tabs and grid, pages,
+## entities, icons in the world), Factoriopedia (its key, Alt+click, the index's tabs and grid, pages,
 ## links, history), item tooltips' stats, the logistic networks window (L), the statistics' tabs,
 ## surfaces and graphs, rich text in the chat (icons, colours, gps links and pings) and the
 ## technology screen's details (effects, trigger tasks, infinite levels).
@@ -530,6 +614,7 @@ func _info(hud: Hud, player: Node) -> void:
 	check(str(tip[0][0]) == "3 turrets just ran out of ammunition." and str(tip[1][0]).ends_with("× 2") and str(tip[1][1]) == "gun-turret"
 		and str(tip[2][0]) == "and 1 more", "the alert's tooltip says it in Factorio's words and lists the entities: %s" % [tip])
 	check(str(ui.alerts.tooltip_lines("no_material")[1][0]).contains("needs"), "a ghost's alert says what it needs")
+	Alerts.overview_on = false  # (as with --alert-click=old: a press looks at the place; the overview has its own checks below)
 	var looked: Array = []
 	var catch := func(at: Vector2) -> void: looked.append(at)
 	ui.alerts.show_at.connect(catch)
@@ -538,8 +623,10 @@ func _info(hud: Hud, player: Node) -> void:
 	ammo.pressed.emit()
 	ui.alerts.show_at.disconnect(catch)
 	check(looked == [Vector2(10, 0), Vector2(20, 0), Vector2(10, 0)], "clicking an alert looks at its entities one after another: %s" % [looked])
+	Alerts.overview_on = true
 	check(ui.alerts._icons != null and ui.alerts._icons.shown.get("no_ammo") == 2 and ui.alerts._icons.shown.get("no_material") == 1,
 		"alert icons over the entities in the world: %s" % [ui.alerts._icons.shown if ui.alerts._icons != null else null])
+	await _alert_hover(ui, m, ammo)
 	# Owner's G19: icons only over entities the 3D world holds. The mod's lists are seconds old, so a
 	# building mined since (or one on a surface the world doesn't show) left its icon on empty ground.
 	var fake_world := GDScript.new()
@@ -565,6 +652,27 @@ func _info(hud: Hud, player: Node) -> void:
 		"alert icons are drawn only over entities the world has (a mined drill's goes, a train's follows its locomotive): %s" % [icons.shown])
 	check(icons.placed.get("train_fuel", []).size() == 1 and (icons.placed["train_fuel"][0] as Vector3).x == 30.0,
 		"the train's icon is over the locomotive where it is drawn: %s" % [icons.placed.get("train_fuel")])
+	# U4b: what lacks nutrients or food has their icon, not the fuel one; none of it on the alert bar.
+	for unit: int in [21, 22, 23]:
+		var machine := WorldMirror.Rec.new()
+		machine.key = unit
+		machine.unit = unit
+		machine.pos = Vector2(unit, 0)
+		fw.entities[unit] = machine
+	var unfed := {"t": "al", "l": [["no_fuel", 3, [[5376, 0, 1, "biochamber", 21, "nutrients"],
+		[5632, 0, 1, "captive-biter-spawner", 22, "food"], [5888, 0, 1, "stone-furnace", 23, "no_fuel"]]]]}
+	m.handle(unfed)
+	await get_tree().process_frame
+	var by_kind: Array = ["no_nutrients", "no_food", "no_fuel"].map(func(k: String) -> Array:
+		return icons.placed.get(k, []).map(func(at: Vector3) -> float: return at.x))
+	check(by_kind == [[21.0], [22.0], [23.0]], "U4b: nutrients, food and fuel, each its own icon: %s" % [by_kind])
+	check(not ui.alerts.KINDS.has("no_nutrients") and not ui.alerts.KINDS.has("no_food") and ui.alerts.map_marks().is_empty(),
+		"U4b: neither is on the alert bar or the maps")
+	AlertIconsScript.warnings_on = false
+	icons.show_alerts(icons._last_lists, icons._last_si)
+	check(icons.shown.get("no_fuel") == 3 and icons.shown.get("no_nutrients") == 0 and icons.shown.get("no_food") == 0,
+		"U4b: --warning-icons=old: the fuel icon over all three: %s" % [icons.shown])
+	AlertIconsScript.warnings_on = true
 	# O4 (FFF-395): a train's state over its locomotive, from `tr`: "No path" flashing always, "Destination
 	# full" steady and only in Alt-mode; the alert list's no-path icon isn't drawn twice.
 	var state_movers := GDScript.new()
@@ -685,6 +793,61 @@ func _info(hud: Hud, player: Node) -> void:
 	check(nf_y - 0.5 * AlertIconsScript.SIZE > pj_top and dep_after > dep_before + 1.5,
 		"AlertIcons clears animated parts and refreshes when ModelLibrary.generation advances: nf=%.2f dep %.2f->%.2f"
 		% [nf_y, dep_before, dep_after])
+	# U4b: frozen, a turret without fluid and a roboport recharging, from `mst`; not over what has an alert's icon.
+	aw.protos.add_entities([[105, "flamethrower-turret", "fluid-turret", -1, -1.5, 1, 1.5, 120, 120, 120, 2, 3],
+		[106, "roboport", "roboport", -2, -2, 2, 2, 120, 120, 120, 4, 4]])
+	var aport: WorldMirror.Rec
+	for of: Array in [[505, 105, Vector2(20, 6)], [506, 106, Vector2(30, 6)]]:
+		aport = WorldMirror.Rec.new()
+		aport.key = of[0]
+		aport.unit = of[0]
+		aport.proto_id = of[1]
+		aport.pos = of[2]
+		if aport.unit == 505:
+			aw.entities[505] = aport
+	var status_x := func() -> Array:
+		aicons._process(0.6)
+		return ["frozen", "no_fluid", "recharging"].map(func(k: String) -> Array:
+			return aicons.placed.get(k, []).map(func(at: Vector3) -> float: return at.x))
+	var one := 16 * 256
+	aw._on_machine_states([501, 9 + one, 504, 13 + one, 505, 13 + one, 506, 16 + one])
+	var first: Array = status_x.call()
+	check(first == [[], [20.0], []], "U4b: fluid icon over the turret only, none over the frozen drill with a fuel icon or a roboport not here: %s" % [first])
+	aicons.show_alerts({}, 1)
+	aw.entities[506] = aport
+	aw.entities_changed.emit(Vector2i.ZERO)
+	var then: Array = status_x.call()
+	check(then == [[5.0], [20.0], [30.0]], "U4b: the frozen icon once the alert's is gone, the roboport's once it is here: %s" % [then])
+	var frozen_mm := (aicons._meshes["frozen"] as MultiMeshInstance3D).multimesh
+	# A mark a rewrite would take away (writing a kind puts its count back). Not a transform: the headless renderer keeps none.
+	var frozen_count := frozen_mm.instance_count
+	frozen_mm.instance_count = frozen_count + 2
+	aw._on_machine_states([501, 9 + one])
+	aicons._process(0.6)
+	check(frozen_mm.instance_count == frozen_count + 2, "U4b: an `mst` that moves no icon writes none again")
+	frozen_mm.instance_count = frozen_count
+	var frozen_paint := (aicons._meshes["frozen"] as MultiMeshInstance3D).material_override as ShaderMaterial
+	check(float(frozen_paint.get_shader_parameter("blink_period")) > 0.0 and ["frozen", "no_fluid", "recharging"].all(
+		func(k: String) -> bool: return not ui.alerts.KINDS.has(k)), "U4b: they blink, and none is on the alert bar")
+	aw._on_machine_states([501, one, 504, one, 505, one, 506, 7 + one])
+	var working_again: Array = status_x.call()
+	check(working_again == [[], [], []] and aw.machine_warned.is_empty(), "U4b: gone when it works again, or is only low on power: %s" % [working_again])
+	# The only one warned of is removed: its icon goes though no `mst` comes.
+	aw._on_machine_states([505, 13 + one])
+	var before: Array = status_x.call()
+	aw.handle({"t": "del", "k": 1, "r": 1, "u": 505})
+	var after: Array = status_x.call()
+	check(before == [[], [20.0], []] and after == [[], [], []], "U4b: a removed turret's icon goes with it: %s %s" % [before, after])
+	AlertIconsScript.warnings_on = false
+	var old_icons := AlertIconsScript.new()
+	add_child(old_icons)
+	old_icons.world = aw
+	aw._on_machine_states([501, 9 + one])
+	old_icons._process(0.6)
+	check(not old_icons.placed.has("frozen"), "U4b: --warning-icons=old: none of them")
+	AlertIconsScript.warnings_on = true
+	old_icons.world = null
+	old_icons.queue_free()
 	aicons.world = null
 	aicons.queue_free()
 	apower.world = null
@@ -709,7 +872,9 @@ func _info(hud: Hud, player: Node) -> void:
 	m.character_si = 1
 	m.handle({"t": "al", "l": [["no_ammo", 1, [[40 * 256, 8 * 256, 3, "gun-turret", 21]]]]})
 	await get_tree().process_frame
+	Alerts.overview_on = false  # (--alert-click=old: at once, as a click in the overview does)
 	ui.alerts._buttons.get("no_ammo").pressed.emit()
+	Alerts.overview_on = true
 	check(ui.map_open() and m.map_si == 3 and ui.map_view.centre == Vector2(40, 8) and not ui.map_view.following,
 		"clicking an alert on another surface shows it on that surface's map: si %d at %s" % [m.map_si, ui.map_view.centre])
 	ui.open_map(false)
@@ -718,12 +883,45 @@ func _info(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(not ammo.visible and ui.alerts._icons.shown.get("no_ammo") == 0, "alerts that ended go away")
 
+	# --- F1, F2, F3: the character's tabs -------------------------------------------------------------
+	var logistics_was = m.char_logistics
+	m.char_logistics = true
+	for f in [[KEY_F1, "Logistics"], [KEY_F3, "Crafting"], [KEY_F2, "Character"]]:
+		key(f[0])
+		check(ui.window.is_open() and ui.window.current_tab() == f[1], "%s opens the character's %s: %s" % [OS.get_keycode_string(f[0]), f[1], ui.window.current_tab()])
+	ui.close_all()
+	ui.trains_window.open(true)
+	key(KEY_F1)
+	check(ui.window.current_tab() == "Logistics" and ui.window.is_open() and not ui.trains_window.is_open(), "F1 with another window open: the character's in its place")
+	ui.window.show_tab("Crafting")
+	ui.close_all()
+	m.char_logistics = logistics_was
+
+	# --- the train overview's key, the second quickbar's -----------------------------------------------
+	key(KEY_O)
+	var trains_open: bool = ui.trains_window.is_open()
+	key(KEY_O)
+	check(trains_open and not ui.trains_window.is_open(), "O opens and closes the train overview")
+	var page_was: int = m.quickbar_page
+	Settings.bind("next_quickbar", [KEY_F7])
+	Settings.bind("previous_quickbar", [KEY_F9])
+	key(KEY_F7)
+	var page_next: int = m.quickbar_page
+	key(KEY_F9)
+	key(KEY_F9)
+	check(not m.server_quickbar or (page_next == page_was % 10 + 1 and m.quickbar_page == (page_was + 8) % 10 + 1),
+		"next and previous quickbar, bound: %d, %d, %d" % [page_was, page_next, m.quickbar_page])
+	m.select_quickbar_page(page_was)
+	for action in ["next_quickbar", "previous_quickbar"]:
+		Settings.bind(action, [])
+
 	# --- Factoriopedia ----------------------------------------------------------------------------
 	m._pedia_index_asked = -10000  # _parity's ItemPicker open may have asked within the 3 s throttle
 	sent()
-	key(KEY_F2)
+	Settings.bind("toggle_factoriopedia", [KEY_F7])
+	key(KEY_F7)
 	await get_tree().process_frame
-	check(ui.pedia.is_open() and sent().any(func(c) -> bool: return c.get("t") == "pedia_index"), "F2 opens Factoriopedia and asks for its index")
+	check(ui.pedia.is_open() and sent().any(func(c) -> bool: return c.get("t") == "pedia_index"), "its key, once bound, opens Factoriopedia and asks for its index")
 	m.handle({"t": "pidx", "part": 1, "parts": 2, "g": [["logistics", "a"], ["intermediate-products", "c"], ["technologies", "zzz"]],
 		"l": [["item", "transport-belt", "logistics", "belt", "a"], ["item", "wooden-chest", "logistics", "storage", "a"]]})
 	m.handle({"t": "pidx", "part": 2, "parts": 2, "l": [["item", "iron-plate", "intermediate-products", "raw-material", "a"],
@@ -805,11 +1003,35 @@ func _info(hud: Hud, player: Node) -> void:
 		await get_tree().process_frame
 	check(_texts(ui.pedia._page).has("0.7% × ") and _texts(ui.pedia._page).has("99.3% × "),
 		"a recipe's products give their chance (0.7%% Uranium-235), not the average: %s" % [_texts(ui.pedia._page)])
-	key(KEY_F2)
+	# Red slots for locked entries while unresearched things are visible, tile picture, and space connection page.
+	m.handle({"t": "plock", "part": 1, "parts": 1, "hide": 0, "all": 1, "l": [["item", "wooden-chest"], ["recipe", "basic-oil-processing"]]})
 	await get_tree().process_frame
-	check(not ui.pedia.is_open(), "F2 again closes it")
+	var red_ok := false
+	for r in ui.pedia.grid_rows():
+		for b in ui.pedia.row_things(r):
+			if b.thing == "wooden-chest":
+				red_ok = b.theme_type_variation == "FRedSlotButton"
+	check(red_ok, "locked entries use FRedSlotButton when unresearched things are shown")
+	m.handle({"t": "pedia", "kind": "tile", "name": "grass-1", "found": 1, "d": {"walk": 1.0, "color": [0.3, 0.45, 0.2]}})
+	ui.pedia.show_page("tile", "grass-1")
+	await get_tree().process_frame
+	check(ui.pedia._page.find_child("Picture", true, false) != null, "tile page shows a tile swatch Picture")
+	m.handle({"t": "pedia", "kind": "space-connection", "name": "nauvis-vulcanus", "found": 1,
+		"d": {"from": "nauvis", "to": "vulcanus", "length": 15000,
+			"spawns": [["item", "metallic-asteroid-chunk", [[0.1, 0.01], [0.9, 0.02]]]]}})
+	ui.pedia.show_page("space-connection", "nauvis-vulcanus")
+	await get_tree().process_frame
+	var route_texts: Array = _texts(ui.pedia._page)
+	check(ui.pedia._page.find_child("SpawnGraph", true, false) != null and route_texts.has("Length:") and route_texts.has(" 15k km")
+		and route_texts.has("Asteroids") and route_texts.has("Connections"),
+		"space connection page shows stats, asteroid spawn graph, asteroids and planet links: %s" % [route_texts])
+	key(KEY_F7)
+	Settings.bind("toggle_factoriopedia", [])
+	await get_tree().process_frame
+	check(not ui.pedia.is_open(), "the key again closes it")
 	# Alt+click on an inventory slot opens its page.
-	hud.set_inventory([["iron-plate", 60]])
+	var slots_were := [m.main_slots, m.counts, m.has_slots]
+	m.set_inventory_slots([["iron-plate", 60]], 10)
 	ui.toggle_inventory()
 	await get_tree().process_frame
 	await get_tree().process_frame
@@ -822,6 +1044,10 @@ func _info(hud: Hud, player: Node) -> void:
 	check(slot != null and ui.pedia.is_open() and ui.pedia.thing == "iron-plate" and player.cursor_item == "",
 		"Alt+click on an inventory slot opens its Factoriopedia page (and picks nothing up)")
 	ui.close_all()
+	m.main_slots = slots_were[0]
+	m.counts = slots_were[1]
+	m.has_slots = slots_were[2]
+	m._shown = []
 
 	# --- logistic networks (L) --------------------------------------------------------------------
 	# A player with a camera rig, so the remote view can start.
@@ -862,21 +1088,33 @@ func _info(hud: Hud, player: Node) -> void:
 	ui.networks.show_at.disconnect(catch_net)
 	check(looks == [[Vector2(10, 2), 1]], "Look at it goes to a roboport of the network: %s" % [looks])
 	await get_tree().process_frame
-	check(ui.remote and ui.remote_frame.visible and ui.remote_frame.networks_open and not ui.map_view.surfaces_panel.visible
+	check(ui.map_view.is_open() and not ui.remote and ui.remote_frame.visible and ui.remote_frame.networks_open and not ui.map_view.surfaces_panel.visible
 		and not (ui.remote_frame.title_bar.find_child("Search", true, false) as Control).visible,
-		"as in Factorio it opens in the remote view: the frame's title bar without search, its frames where the Surfaces panel was")
+		"as in Factorio it opens on the map: the frame's title bar without search, its frames where the Surfaces panel was")
+	check(ui.map_view.layers.force_logistic and ui.map_view.centre == Vector2(10, 2),
+		"the map is centred on the network with its logistic area shown: %s" % [ui.map_view.centre])
 	ui.networks.open(true)
 	key(KEY_L)
 	await get_tree().process_frame
 	await get_tree().process_frame
-	check(not ui.networks.is_open() and not ui.remote, "L again closes it, and the remote view it opened")
+	check(not ui.networks.is_open() and not ui.map_view.is_open() and not ui.map_view.layers.force_logistic, "L again closes it, and the map it opened")
 	key(KEY_L)
 	await get_tree().process_frame
 	await get_tree().process_frame
 	ui.remote_frame.close_requested.emit()
 	await get_tree().process_frame
 	await get_tree().process_frame
-	check(not ui.networks.is_open() and not ui.remote, "the remote view's close closes the networks window too")
+	check(not ui.networks.is_open() and not ui.map_view.is_open() and not ui.remote, "the frame's close closes the networks window and the map")
+	var map_was: bool = ui.get_script().networks_map
+	ui.get_script().networks_map = false
+	key(KEY_L)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(ui.networks.is_open() and ui.remote and not ui.map_view.is_open(), "--networks-map=off: over the remote view, as before")
+	key(KEY_L)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	ui.get_script().networks_map = map_was
 	ui.player = real_player
 	rig_player.queue_free()
 	world_holder.queue_free()
@@ -932,16 +1170,50 @@ func _info(hud: Hud, player: Node) -> void:
 	check(ui.stats._title.text == "Electric network info" and ui.stats._summary.visible and not ui.stats._tabs.visible
 		and ui.stats._sides[2]["box"].visible, "a pole opens Electric network info: summary bars, no tabs, three panels")
 	m.handle({"t": "stats", "kind": "electric", "prec": ui.stats.prec, "l": [["steam-engine", 0.0, 540.0, 0, 32400],
-		["inserter", 540.0, 0.0, 792, 0]], "st": [["accumulator", 1000, 5000000]]})
+		["inserter", 540.0, 0.0, 792, 0]], "st": [["accumulator", 1000, 5000000]],
+		"sgr": [["accumulator", [1000000, 2000000, 3000000]]]})
 	await get_tree().process_frame
-	check(_texts(ui.stats).has("9 W / 9 W") and _texts(ui.stats).has("5 MJ") and ui.stats._sides[2]["grid"].find_child("Row_accumulator", false, false) != null,
-		"satisfaction, the accumulators' charge and their rows: %s" % [_texts(ui.stats._summary)])
+	var acc_graph: Control = ui.stats._sides[2]["graph"]
+	check(_texts(ui.stats).has("9 W / 9 W") and _texts(ui.stats).has("5 MJ") and ui.stats._sides[2]["grid"].find_child("Row_accumulator", false, false) != null
+		and acc_graph.lines.size() == 1 and acc_graph.lines[0][0] == "accumulator" and acc_graph.unit == "J",
+		"satisfaction, the accumulators' charge, their rows and storage graph: %s (%d lines)" % [_texts(ui.stats._summary), acc_graph.lines.size()])
+	sent()
+	var row_acc: Control = ui.stats._sides[2]["grid"].find_child("Row_accumulator", false, false)
+	row_acc.gui_input.emit(click)
+	check(not (sent_one("stats").get("sg", []) as Array).has("accumulator"), "clicking an accumulator row takes its line away")
+	sent()
+	(ui.stats._sides[2]["box"].find_child("Reset", true, false) as Button).pressed.emit()
+	check(ui.stats.storage_graph_names.is_empty() and (sent_one("stats").get("sg", []) as Array).has("accumulator"),
+		"accumulator panel reset draws the busiest accumulators again")
 	m.handle({"t": "stats", "kind": "electric", "prec": ui.stats.prec, "l": [["steam-engine", 0.0, 540.0, 0, 32400]],
-		"st": [], "ef": [500, 1000, 500, 2000, 2500000, 5000000]})
+		"st": [], "sgr": [], "ef": [500, 1000, 500, 2000, 2500000, 5000000]})
 	await get_tree().process_frame
 	check(_texts(ui.stats).has("30 kW / 60 kW") and _texts(ui.stats).has("30 kW / 120 kW") and _texts(ui.stats).has("2.5 MJ / 5 MJ")
 		and is_equal_approx((ui.stats._bars["Satisfaction"][0] as ProgressBar).value, 0.5),
 		"the summary bars from the network's last update (flow_last_tick): %s" % [_texts(ui.stats._summary)])
+	# Quality choice in production statistics: All (separate), All (merged), and unlocked qualities.
+	m.handle({"t": "quals", "l": [["normal", 0, 1], ["uncommon", 1, 1], ["rare", 2, 1]]})
+	ui.stats.visible = false
+	ui.stats.toggle("item")
+	await get_tree().process_frame
+	var qopt := ui.stats._sides[0]["quality"] as OptionButton
+	check(qopt.visible and qopt.item_count == 5 and qopt.get_item_text(0) == "All (separate)" and qopt.get_item_text(1) == "All (merged)",
+		"quality dropdown offers All (separate), All (merged), and unlocked qualities: %d" % qopt.item_count)
+	sent()
+	ui.stats.set_quality("uncommon")
+	var qask := sent_one("stats")
+	check(qask.get("q") == "uncommon" and (ui.stats._sides[1]["quality"] as OptionButton).selected == qopt.selected,
+		"picking a quality asks with q and syncs both panels: %s" % [qask])
+	m.handle({"t": "stats", "kind": "item", "prec": ui.stats.prec, "q": "uncommon", "si": 1,
+		"l": [["iron-plate@uncommon", 12.0, 0.0, 720, 0]], "gr": [["iron-plate@uncommon", [10, 12], [0, 0]]]})
+	await get_tree().process_frame
+	var urow: Control = ui.stats._sides[0]["grid"].find_child("Row_iron-plate_uncommon", false, false)
+	var uslot: Control = urow.find_children("*", "Button", true, false)[0] if urow != null else null
+	check(urow != null and uslot != null and uslot.get("quality") == "uncommon",
+		"non-normal quality row renders with its quality badge")
+	ui.stats.set_quality("separate")
+	_find_button(ui.stats, "Fluids").pressed.emit()
+	check(not (ui.stats._sides[0]["quality"] as OptionButton).visible, "Fluids tab hides the quality dropdown")
 	ui.stats.visible = false
 
 	# --- the game-wide windows: bonuses, alerts configuration, achievements, permissions -----------
@@ -957,12 +1229,22 @@ func _info(hud: Hud, player: Node) -> void:
 		and bt.has("Damage: +40%\n(Stacks with ammo bonuses)") and ui.bonuses._grid.get_child_count() % 4 == 0,
 		"bonuses in Factorio's words, the same things' bonuses in one cell, four to a row: %s" % [bt])
 	m.handle({"t": "bonus", "l": [["character_running_speed_modifier", 0.2, []], ["character_build_distance_bonus", 2, []], ["maximum_following_robot_count", 5, ["defender-capsule"]],
-		["character_trash_slot_count", 10, []]]})
+		["character_trash_slot_count", 10, []], ["recipe_productivity:steel-plate", 0.2, ["steel-plate"]],
+		["recipe_productivity:plastic-bar", 0.2, ["plastic-bar"]], ["recipe_productivity:rocket-fuel", 0.1, ["rocket-fuel"]]]})
 	await get_tree().process_frame
 	bt = _texts(ui.bonuses)
 	var joined := "\n".join(PackedStringArray(bt))
-	check(joined.contains("Walking speed: +20%") and joined.contains("Build distance: +2") and joined.contains("Follower robot count: +5") and joined.contains("Logistic trash slots: +10"),
-		"walking speed, build distance, follower robots and trash slots are Bonuses lines as in Factorio: %s" % [bt])
+	var bcells: Array = ui.bonuses.cells()
+	var prod_cells: Array = bcells.filter(func(c: Dictionary) -> bool: return bool(c.get("recipes", false)))
+	check(joined.contains("Walking speed: +20%") and joined.contains("Build distance: +2") and joined.contains("Follower robot count: +5")
+		and joined.contains("Logistic trash slots: +10") and joined.contains("Productivity: +20%") and joined.contains("Productivity: +10%")
+		and prod_cells.size() == 2 and int(prod_cells[0]["pct"]) == 20 and (prod_cells[0]["icons"] as Array).size() == 2,
+		"walking speed, build distance, follower robots, trash slots and merged recipe productivity bonuses: %s" % [bt])
+	ui.bonuses.search = "steel"
+	ui.bonuses.rebuild()
+	check(_texts(ui.bonuses).has("Productivity: +20%") and not _texts(ui.bonuses).has("Productivity: +10%"),
+		"Bonuses search matches recipe names inside recipe productivity cells")
+	ui.bonuses.search = ""
 	m.handle({"t": "bonus", "l": []})
 	await get_tree().process_frame
 	check(_texts(ui.bonuses).has("No bonuses researched yet."), "an empty Bonuses window says so (gui-bonus.no-bonuses)")
@@ -1104,6 +1386,83 @@ func _info(hud: Hud, player: Node) -> void:
 	Alerts.rmb_mute_on = was_rmb
 	bar.refresh_muted()
 	bar.say.disconnect(on_m7_say)
+	# Programmable speakers' alerts (`custom`): a button for each icon and message, on the maps only with "Show icon on map".
+	var spk_a := [2560, 0, 1, "programmable-speaker", 81, "Out of coal", ["item", "coal"], 1]
+	var spk_b := [2816, 0, 1, "programmable-speaker", 82, "Out of coal", ["item", "coal"], 0]
+	var spk_c := [3072, 0, 2, "programmable-speaker", 83, "50% | full", "", 1]
+	var spk_d := [3328, 0, 1, "programmable-speaker", 84, "Out of coal", ["item", "coal", "rare"], 1]
+	al.call([["no_ammo", 1, [turret]], ["custom", 6, [spk_a, spk_b, spk_c, spk_d]]])
+	var coal: Alerts.AlertButton = bar._buttons.get("custom|coal||Out of coal")
+	var full_note: Alerts.AlertButton = bar._buttons.get("custom|||50% | full")
+	check(coal != null and coal.visible and coal.count == 2 and coal.picture == Kit.item_icon("coal") and full_note != null and full_note.count == 1
+		and bar._buttons.has("custom|coal|rare|Out of coal"),
+		"speakers' alerts: one button for the two alike with their icon, one for each other, by quality too: %s" % [bar._buttons.keys()])
+	check(str(bar.tooltip_lines("custom|||50% | full")[0][0]) == "50% | full", "its tooltip says its message: %s" % [bar.tooltip_lines("custom|||50% | full")])
+	check(bar.unlisted() == 2, "those past the 40 listed are counted: %d" % bar.unlisted())
+	check(bar.map_marks().filter(func(d: Dictionary) -> bool: return str(d["kind"]).begins_with("custom")).size() == 3, "only those with Show icon on map are on the maps")
+	# A click opens Factorio 2.0's Alert overview (FFF-400's picture): over the bar, by planet, a line for each group with its
+	# sentence, its pin on the left. It asks the bridge, whose lines hold every kind on every surface.
+	var over = ui.alert_overview
+	sent()
+	coal.pressed.emit()
+	await get_tree().process_frame
+	check(over.is_open() and _texts(over).has("Alert overview"), "a click on an alert opens the Alert overview: %s" % [_texts(over)])
+	check(sent().any(func(c: Dictionary) -> bool: return c.get("t") == "alov"), "which asks the bridge for its lines")
+	check(over.by_surface().map(func(x: Array) -> int: return (x[1] as Array).size()).reduce(func(p: int, q: int) -> int: return p + q) == 4,
+		"until it answers, or beside an older one, the bar's own alerts: %s" % [over.by_surface()])
+	check(absf(over.get_global_rect().end.y - bar.global_position.y) < 2.0 or over.position.y == 0.0, "the window stands on the alert bar: %s %s" % [over.get_global_rect(), bar.global_position])
+	var had_surfaces: Array = m.map_surfaces.duplicate(true)
+	m.handle({"t": "surfs", "l": [[1, "nauvis", "nauvis", "", 0], [2, "fulgora", "fulgora", "", 0]]})
+	m.handle({"t": "alov", "m": 7, "l": [["no_material", 1, 12, 0, 0, 0, [["stone-wall", 12]]], ["no_material", 2, 101, 90000, 0, 0, [["stone-wall", 101]]],
+		["no_material", 2, 144, 2560, 5120, 0, [["stone-wall", 100], ["gate", 44]]], ["no_ammo", 2, 1, 0, 0, 71, [["gun-turret", 1]]],
+		["custom", 2, 1, 2560, 0, 81, [["programmable-speaker", 1]], "Out of coal", ["item", "coal"]], ["output_full", 2, 9, 0, 0, 0, []]]})
+	await get_tree().process_frame
+	var on_fulgora: Array = over.by_surface().filter(func(x: Array) -> bool: return int(x[0]) == 2)
+	var fulgora: Array = on_fulgora[0][1].map(func(x: Dictionary) -> String: return Alerts.sentence_of(str(x["kind"]), int(x["count"])))
+	check(fulgora == ["1 turret just ran out of ammunition.", "Out of coal", "144 entities are missing the material for construction.",
+		"101 entities are missing the material for construction."], "a planet's groups with Factorio's sentences, the biggest first, no kind the bar hasn't: %s" % [fulgora])
+	check(_texts(over).has("and 7 more"), "and how many are in no line: %s" % [_texts(over)])
+	var alert_lines: Array = over.find_children("Alert", "Button", true, false).filter(func(b: Node) -> bool: return not b.is_queued_for_deletion())
+	var alert_line: Button = alert_lines.filter(func(b: Button) -> bool: return b.text.begins_with("144 "))[0]
+	check(alert_line.get_meta("what") == [["%s × 100" % Kit.entity_name("stone-wall"), "stone-wall"], ["%s × 44" % Kit.entity_name("gate"), "gate"]],
+		"pointed at, what the group is made of: %s" % [alert_line.get_meta("what")])
+	check(alert_line.get_index() == 1 and alert_line.get_parent().get_child(0).name == "Pin", "the pin stands left of the line")
+	var pins_were: int = over.pins.list.size()
+	(alert_line.get_parent().get_node("Pin") as Button).pressed.emit()
+	var pinned: Dictionary = over.pins.place_near(Vector2(10, 20), 2)
+	check(over.pins.list.size() == pins_were + 1 and not pinned.is_empty(), "it pins the group's place on that planet")
+	over.pins.remove(int(pinned["i"]))
+	var went_to: Array = []
+	var on_look := func(at: Vector2) -> void: went_to.append(at)
+	bar.show_at.disconnect(ui.remote_view)
+	bar.show_at.connect(on_look)
+	bar.look_at_entry({"position": Vector2(10, 0), "si": 0})
+	check(went_to == [Vector2(10, 0)], "a click on a line looks at its place: %s" % [went_to])
+	al.call([["no_ammo", 1, [turret]]])
+	await get_tree().process_frame
+	check(not bar._buttons.has("custom|coal||Out of coal"), "gone again with the alert")
+	m.alert_lines_msec = 0
+	m.handle({"t": "surfs", "l": had_surfaces.map(func(s: Dictionary) -> Array: return [s["si"], s["name"], s["planet"], s["platform"], s["pf"]])})
+	# The groups the client makes itself follow the bridge's rule: chunks that touch are one, a chunk between parts them.
+	var spots: Array = [Vector2(1, 1), Vector2(33, 1), Vector2(65, 33), Vector2(130, 1)]
+	var made: Array = over.groups_of(spots.map(func(p: Vector2) -> Array: return ["attack", {"position": p, "si": 0, "name": "gate", "unit": 5}]), 1)
+	check(made.map(func(g: Dictionary) -> Array: return [g["count"], g["si"], g["unit"]]) == [[3, 1, 0], [1, 1, 5]], "groups: %s" % [made])
+	over.open(false)
+	ac.set_flag("Custom alert", "disabled", true)
+	al.call([["custom", 1, [spk_a]]])
+	check(not bar._buttons.has("custom|coal||Out of coal"), "Custom alert disabled in the configuration: no button")
+	ac.set_flag("Custom alert", "disabled", false)
+	Alerts.overview_on = false
+	al.call([["no_ammo", 1, [turret]]])
+	var on_look_far := func(at: Vector2, si: int) -> void: went_to.append([at, si])
+	bar.show_on_surface.connect(on_look_far)
+	went_to.clear()
+	(bar._buttons["no_ammo"] as Button).pressed.emit()
+	check(went_to.size() == 1 and not over.is_open(), "--alert-click=old: a click looks at the place, no window")
+	Alerts.overview_on = true
+	bar.show_on_surface.disconnect(on_look_far)
+	bar.show_at.disconnect(on_look)
+	bar.show_at.connect(ui.remote_view)
 	bar.alert_beep = was_beep
 	m.alerts = had_alerts
 	m.alerts_changed.emit()
@@ -1149,12 +1508,72 @@ func _info(hud: Hud, player: Node) -> void:
 	ui.chat.gps.disconnect(catch_gps)
 	check(gps_seen == [[Vector2(10, -5), true]], "clicking a gps link looks there")
 
+	# The line's icon button: the picked icon's tag goes in at the caret, the text and the open chat stay.
+	ui.chat.open()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var chat_icon := ui.chat.find_child("ChatIconButton", true, false) as Button
+	check(chat_icon != null and chat_icon.get_parent() == ui.chat._input, "the chat line has the icon button in it")
+	var room: Texture2D = ui.chat._input.right_icon
+	check(room != null and room.get_width() == Kit.px(24) and room.get_image().is_invisible(), "text stays off the button, with nothing drawn for it")
+	if chat_icon != null:
+		ui.chat._input.text = "ab"
+		ui.chat._input.caret_column = 1
+		chat_icon.pressed.emit()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		check(ui.picker.is_open() and ui.picker._kinds == ["item", "fluid", "virtual"] and ui.chat.is_open(), "it opens the chooser over the open chat")
+		var chosen: Callable = ui.picker._callback  # as a slot's click does it
+		ui.picker.close()
+		chosen.call("item", "iron-plate")
+		await get_tree().process_frame
+		check(ui.chat._input.text == "a[item=iron-plate]b" and ui.chat._input.has_focus() and ui.chat.is_open(),
+			"the pick goes in at the caret and the line has the keyboard again: %s" % ui.chat._input.text)
+		chat_icon.pressed.emit()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		ui.picker._search.release_focus()  # Enter in the search
+		check(ui.typing(), "with the search left the keys are still not the game's while a text waits for the icon")
+		var closed: bool = ui.escape()
+		await get_tree().process_frame
+		check(closed and not ui.picker.is_open() and ui.chat.is_open() and ui.chat._input.has_focus() and ui.chat._input.text == "a[item=iron-plate]b",
+			"Esc closes the chooser first and gives the line the keyboard back")
+	ui.chat.close()
+	# The other listed boxes, the switch, and no half tag in a full box.
+	var Logic := preload("res://scripts/ui/factorio/logic_kit.gd")
+	check(ui.map_view.dialog.text_field.has_node("MapTagIconButton"), "a map tag's name has it")
+	check(ui.planners.bp_window._sub["edit"].has_node("BlueprintNameIconButton") and ui.planners.bp_window._description.has_node("BlueprintDescriptionIconButton"),
+		"a blueprint's name and description have it")
+	var small := LineEdit.new()
+	small.max_length = 10
+	small.text = "Copper"
+	add_child(small)
+	Logic.icon_textbox(small, ui, "map_tag")
+	small.get_node("MapTagIconButton").get_meta("put").call("item", "iron-plate")
+	check(small.text == "Copper", "a tag that doesn't fit isn't cut off: %s" % small.text)
+	small.free()
+	Logic.rich_text_button = false
+	var bare := LineEdit.new()
+	Logic.icon_textbox(bare, ui, "chat")
+	check(bare.get_child_count() == 0, "--rich-text-button=off: no icon button")
+	bare.free()
+	Logic.rich_text_button = true
+	m.players.append({"name": "Armoured", "armor": "power-armor"})
+	check(RichText.icon("armor", "Armoured") == Kit.item_icon("power-armor") and RichText.icon("armor", "Nobody") == null,
+		"[armor=player]: the armour that player wears")
+	m.players.pop_back()
+
 	# --- the technology screen's details -------------------------------------------------------------
 	m.handle({"t": "techs", "part": 1, "parts": 1, "l": [
 		["automation", "a", [], [["automation-science-pack", 1]], 10, 10, 2, "", [["unlock-recipe", "assembling-machine-1", 0]], 1, 1, [], 0, ""],
 		["steam-power", "a", [], [], 1, 0, 1, "craft-item", [["unlock-recipe", "boiler", 0]], 1, 1, ["craft-item", "iron-plate", 50], 0, ""],
 		["mining-productivity-3", "b", ["automation"], [["automation-science-pack", 1]], 1000, 60, 1, "", [["mining-drill-productivity-bonus", "", 0.1]],
-			7, -1, [], 250, "1000*(L - 2)"]]})
+			7, -1, [], 250, "1000*(L - 2)"],
+		["automation-2", "c", ["automation"], [["automation-science-pack", 1]], 40, 10, 1, "", [], 1, 1, [], 0, ""],
+		["automation-3", "d", ["automation-2"], [["automation-science-pack", 1]], 60, 10, 0, "", [], 1, 1, [], 0, ""],
+		["logistics-2", "e", ["automation-3"], [["automation-science-pack", 1]], 80, 10, 0, "", [], 1, 1, [], 0, ""],
+		["logistics-3", "f", ["logistics-2"], [["automation-science-pack", 1]], 100, 10, 0, "", [], 1, 1, [], 0, ""],
+		["rocket-silo", "g", ["logistics-3"], [["automation-science-pack", 1]], 120, 10, 0, "", [], 1, 1, [], 0, ""]]})
 	ui.open_research(true)
 	ui.research.select("mining-productivity-3")
 	await get_tree().process_frame
@@ -1191,6 +1610,20 @@ func _info(hud: Hud, player: Node) -> void:
 	check(ui.research._tree_slots.has("mining-productivity-3") and ui.research._tree_slots["mining-productivity-3"].position.y > ui.research._tree_slots["automation"].position.y
 		and ui.research._tree_slots["automation"].size.x > ui.research._tree_slots["mining-productivity-3"].size.x,
 		"the tree centres on the selected technology, drawn large, with what needs it below")
+	check(ui.research._tree_slots.has("automation-2") and ui.research._tree_slots.has("automation-3")
+		and ui.research._tree_slots.has("logistics-2") and ui.research._tree_slots.has("logistics-3")
+		and not ui.research._tree_slots.has("rocket-silo")
+		and ui.research._tree_slots["automation-3"].position.y > ui.research._tree_slots["automation-2"].position.y
+		and ui.research._tree_slots["logistics-3"].position.y > ui.research._tree_slots["logistics-2"].position.y,
+		"the technology tree shows four rows of successors below the selected technology: %s" % [ui.research._tree_slots.keys()])
+	ui.research.tree_rows_old = true
+	ui.research._tree_key = ""
+	ui.research.refresh()
+	check(ui.research._tree_slots.has("automation-2") and not ui.research._tree_slots.has("automation-3"),
+		"--research-tree-rows=old shows only direct successors below")
+	ui.research.tree_rows_old = false
+	ui.research._tree_key = ""
+	ui.research.refresh()
 	ui.research.go_back()
 	check(ui.research.selected == "steam-power", "back goes to the technology selected before")
 	ui.research.go_forward()
@@ -1347,8 +1780,30 @@ func _mod_windows(hud: Hud) -> void:
 	pick_button.pressed.emit()
 	fake_picker.free()
 	mg.picker = null
-	check(picked_kinds == [["item", "fluid", "virtual"]] and mg.sets_sent == [[23, {"type": "virtual", "name": "signal-B"}]],
+	check(picked_kinds == [SignalKit.kinds("mod_button")] and mg.sets_sent == [[23, {"type": "virtual", "name": "signal-B"}]],
 		"mod windows: a choose-elem-button opens the picker for a signal's kinds: %s %s" % [picked_kinds, mg.sets_sent])
+	# A minimap, a camera and an entity preview: a picture of the size the mod gave each, what the mod put on it over it,
+	# and the same picture kept when the window is built again.
+	var views := func(label: String) -> Dictionary:
+		return {"t": "mgui", "ids": [5, 6, 7, 14, 21, 30], "l": [{"i": 30, "r": "screen", "at": [10, 10], "e": {"t": "frame", "ix": 30, "a": [
+			{"t": "label", "ix": 31, "c": label},
+			{"t": "minimap", "ix": 32, "n": "mini", "sz": [90, 90, 80, 80], "po": [256, 256], "sf": 1, "zm": 1, "a": [{"t": "label", "ix": 33, "c": "Train 7"}]},
+			{"t": "camera", "ix": 34, "n": "cam", "sz": [120, 120, 60, 60], "po": [256, 256], "sf": 1, "zm": 0.5},
+			{"t": "entity-preview", "ix": 35, "n": "look", "sz": [50, 50, 50, 50], "ent": "inserter"}]}}]}
+	mg.handle(views.call("one"))
+	await get_tree().process_frame
+	var w30: Control = mg._windows[30]["node"]
+	var part := func(n: String) -> Control: return (mg._windows[30]["node"] as Control).find_children(n, "PanelContainer", true, false)[0]
+	check(part.call("mini").size.is_equal_approx(Kit.pxv(90, 80)) and part.call("cam").size.is_equal_approx(Kit.pxv(120, 60))
+		and part.call("look").size.is_equal_approx(Kit.pxv(50, 50)), "mod windows: a minimap, camera and preview are as big as the mod made them (%s, %s, %s)" % [part.call("mini").size, part.call("cam").size, part.call("look").size])
+	check(_texts(part.call("mini")).has("Train 7") and part.call("mini").get_child(0) is ModView and not part.call("mini").get_child(0).camera
+		and part.call("cam").get_child(0).camera and part.call("look").get_child(0) is ModelPreviewScript, "mod windows: each is drawn, with what the mod put on it")
+	var kept: Control = part.call("cam").get_child(0)
+	var kept_preview: Control = part.call("look").get_child(0)
+	mg.handle(views.call("two"))
+	await get_tree().process_frame
+	check(mg._windows[30]["node"] != w30 and part.call("cam").get_child(0) == kept and part.call("look").get_child(0) == kept_preview and mg._views.is_empty(),
+		"mod windows: a window built again keeps its pictures")
 	# A newer tree held back while the player drags is built when they let go.
 	mg._held[14] = {"i": 14, "r": "screen", "at": [500, 300], "e": {"t": "frame", "ix": 14, "a": [{"t": "slider", "ix": 19, "n": "slide", "v": 4, "mn": 0, "mx": 10}]}}
 	mg._process(0.0)
@@ -1380,6 +1835,22 @@ func _mod_windows(hud: Hud) -> void:
 	check(LocaleNames._plurals("__plural_for_parameter__1__{1=day|rest=days}__", [1]) == "day"
 		and LocaleNames._plurals("__plural_for_parameter__1__{1=day|rest=days}__", [3]) == "days"
 		and LocaleNames.localise(["", "a", 2, "b"]) == "a2b", "locale: plural forms and joined strings")
+	# A refusal in Factorio's own words (`msg` `ls`): the install's text, else the English beside it.
+	check(LocaleNames.said({"text": "Out of reach"}) == "Out of reach"
+		and LocaleNames.said({"text": "Chest is in the way", "ls": ["", "Coffre", " bloque"]}) == "Coffre bloque"
+		and LocaleNames.said({"text": "Plain", "ls": ["cant-build-reason.no-such-reason", ["no.name"]]}) == "Plain"
+		and LocaleNames.said({"text": "Plain", "ls": ["", "x ", ["no-section.no-name"]]}) == "Plain",
+		"locale: a refusal shows Factorio's words, its English where they can't be read")
+	# A refusal by a permission group (`msg` with `pm`): Factorio's name for the action where the locale has one.
+	LocaleNames._load()
+	var perm_names = LocaleNames._sections.get("gui-permissions-names")
+	LocaleNames._sections["gui-permissions-names"] = {"BeginMining": "Bergbau"}
+	var refused := "Your permission group \"A: b\" doesn't allow this: begin mining, build"
+	check(LocaleNames.refused_actions(refused, ["begin_mining", "build"]) == "Your permission group \"A: b\" doesn't allow this: Bergbau, build",
+		"permissions: a refused action by Factorio's name, one it has none for in plain words")
+	check(LocaleNames.refused_actions("Another text", ["build"]) == "Another text" and LocaleNames.refused_actions(refused, []) == refused,
+		"permissions: a text that doesn't end with the actions stays")
+	LocaleNames._sections["gui-permissions-names"] = perm_names if perm_names != null else {}
 	# A button the bridge can press itself (ck: Informatron's, through its remote interface) goes to
 	# the bridge as `mpress`, never clicked in Factorio's window (owner: those clicks missed). A label
 	# Factorio wraps (ml) wraps at its maximal width (mw), rich text too, instead of running off the screen.
@@ -1516,6 +1987,23 @@ func _window_bounds(hud: Hud) -> void:
 	button.pressed.emit()
 	check(button.visible and pressed[0] == 1 and button.position.is_equal_approx(Kit.pxv(8, 8)),
 		"the Factorio button sits at the top left in a game and does what Ctrl+F9 does")
+	# The status text (Waiting for Factorio on ...) began under the button.
+	var line: Label = hud.status
+	var text_was := line.text
+	var overlay_was: bool = hud.ui.debug_overlay
+	hud.ui.debug_overlay = true
+	line.text = "Waiting for Factorio on 127.0.0.1:34200\nStart it with --enable-lua-udp 34200"
+	for i in 2:
+		await get_tree().process_frame
+	check(line.visible and not line.get_global_rect().intersects(button.get_global_rect()),
+		"the status text is clear of the Factorio button: %s and %s" % [line.get_global_rect(), button.get_global_rect()])
+	hud.ui.show_factorio = Callable()
+	for i in 2:
+		await get_tree().process_frame
+	check(is_equal_approx(line.position.x, Kit.px(12)), "without the button it is back at the edge: %.0f" % line.position.x)
+	line.text = text_was
+	line.reset_size()  # (a label doesn't shrink by itself: _layout found it wide)
+	hud.ui.debug_overlay = overlay_was
 	hud.ui.show_factorio = keep
 	await _focus_never_blocks()
 
@@ -1631,7 +2119,7 @@ func _layout(hud: Hud) -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	check(help_was.contains(drop_was) and help_rebound.contains("J: drop") and not help_rebound.contains(drop_was)
-		and str(hud.help.get_meta("full_text", "")).contains(drop_was) and help_was.contains("hide help"),
+		and str(hud.help.get_meta("full_text", "")).contains(drop_was),  # (F1 hides it only when bound to that: _help)
 		"the help (F1) names the keys bound now: %s, J once rebound, back after reset" % drop_was)
 	Settings.set_value("interface", "show_help", had_help)
 	ui.debug_overlay = false
@@ -1741,6 +2229,8 @@ func _help(hud: Hud) -> void:
 	var had_help := bool(Settings.get_value("interface", "show_help"))
 	Settings.set_value("interface", "show_help", true)
 	hud.refresh_help()
+	check(not Hud.help_text().contains("hide help"), "no key to hide it by default: none named")
+	Settings.bind("toggle_help", [KEY_F7])
 	var text := Hud.help_text()
 	var named := Hud.help_actions()
 	var missing: Array = []
@@ -1753,10 +2243,11 @@ func _help(hud: Hud) -> void:
 		if shown != "" and (not named.has(action) or not (text.contains(shown) or (row != "" and text.contains(row)))):
 			missing.append("%s (%s)" % [action, shown])
 	check(missing.is_empty(), "the help names every control bound now (missing: %s)" % ", ".join(missing))
-	check(text.begins_with("%s: hide help" % Hud._key("toggle_help")), "its first line says how to hide it")
+	check(text.begins_with("%s: hide help" % Hud._key("toggle_help")), "with a key bound its first line says how to hide it")
+	Settings.bind("toggle_help", [])
 	check(text.contains("Shift+1-0: quickbar page") and text.contains("1-0: quickbar") and text.contains("WASD: walk")
-		and text.contains("Ctrl+= / Ctrl+- / Ctrl+0: UI scale") and text.contains("Numpad + / Numpad -: tile area"),
-		"keys read short: ranges, WASD, = and -, the numpad (%s)" % text.replace("\n", " | "))
+		and text.contains("Ctrl+Numpad + / Ctrl+Numpad - / Ctrl+Numpad 0: UI scale") and text.contains("Numpad + / Numpad -: tile area"),
+		"keys read short: ranges, WASD, the numpad (%s)" % text.replace("\n", " | "))
 	var bbcode := str(hud.help.get_meta("full_bbcode", ""))
 	check(bbcode.contains("[color=#%s]" % Kit.KEY_TEXT.to_html(false)) and bbcode.contains("[b][color=#%s]Moving and camera" % Kit.CAPTION.to_html(false)),
 		"keys in Factorio's hint blue, headings in its caption colour")

@@ -4,8 +4,8 @@ extends Node
 ## the base ambience and the wind, crossfaded by zoom (zoomed out, the wind; close up, the
 ## ambience; Gleba's day and night ambiences by darkness); now and then one of the planet's distant
 ## sounds (Vulcanus' rumbles, Fulgora's thunder, Aquilo's cracking ice, Gleba's birds and rain);
-## and the music written for the planet (space platforms: the space tracks), only when the music
-## volume is above 0. Not positional: they play on the Ambient and Music buses.
+## and the music written for the planet (space platforms: the space tracks), only while the music
+## can be heard; muted it is held, and leaving the planet fades its track out. Not positional: they play on the Ambient and Music buses.
 ##
 ## sfx.gd owns it; fx.gd tells it the planet (set_planet) and how dark it is; sfx.gd the zoom.
 ##
@@ -16,9 +16,11 @@ extends Node
 ## Up to 5 tracks before are remembered, as in Factorio. `--music-keys=off`: the keys do nothing.
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const Controls := preload("res://scripts/player/controls.gd")
 const Switches := preload("res://scripts/switches.gd")
+const LayeredMusic := preload("res://scripts/fx/layered_music.gd")
 
 static var music_keys := Switches.on("--music-keys")
 ## --fx-async-audio=off: decode ambience, music, and FX streams synchronously on the main thread.
@@ -30,6 +32,8 @@ const MUSIC_HISTORY := 5
 const FADE := 2.0  # seconds to fade the ambience in or out when the planet changes
 const MUSIC_GAP := Vector2(40.0, 120.0)
 
+## Before each bus's name, and with one no music (sfx.gd bus_prefix: the menu backdrop's).
+var bus_prefix := ""
 ## Factorio's zoom: about 1.8 at the default view, smaller further out (sfx.gd sets it).
 var zoom := 1.8
 var darkness := 0.0
@@ -53,10 +57,18 @@ var _played: Array = []
 var _last_entry: Array = []
 ## Paused with "Pause/Resume music": the track holds where it is and no new one starts.
 var music_paused := false
+## The music is held because it can't be heard (volume 0, or its box or the master's unticked).
+var _muted := false
+## Seconds left of the fade of a planet's track after leaving that planet, -1: none.
+var _music_leaving := -1.0
+var _music_leaving_db := 0.0
 ## The planet's tracks ([file, volume, ..., weight]) and a track's stream (tests put their own).
 var tracks_for := func(planet: String) -> Array: return SoundBank.music_for(planet)
 var stream_for := func(path: String) -> AudioStream: return SoundBank.stream(path)
 var _default_stream_for: Callable
+## A layered track's parsed form, {} for an ordinary one (tests put their own).
+var layered_for := func(path: String) -> Dictionary: return SoundBank.layered_track(path)
+var _layered := LayeredMusic.new()  # Space Age's layered tracks play here instead of on _music
 var _pending_loops: Array = []
 var _pending_oneshot: Array = []
 var _pending_music: Array = []
@@ -74,13 +86,17 @@ func _ready() -> void:
 	_music.bus = "Music"
 	_music.finished.connect(func(): _music_wait = randf_range(MUSIC_GAP.x, MUSIC_GAP.y))
 	add_child(_music)
-	_oneshot.bus = "Wind"
+	_layered.load_stream = _layer_stream
+	_layered.finished.connect(func(): _music_wait = randf_range(MUSIC_GAP.x, MUSIC_GAP.y))
+	add_child(_layered)
+	_oneshot.bus = bus_prefix + "Wind"
 	add_child(_oneshot)
 
 
 func _exit_tree() -> void:
 	stop()
 	_music.stream = null
+	_layered.stop()
 	_oneshot.stream = null
 
 
@@ -88,9 +104,39 @@ func _exit_tree() -> void:
 func set_planet(planet: String, space := false) -> void:
 	if planet == _planet and space == _space and not _pending:
 		return
+	if planet != _planet or space != _space:
+		_leave_music("" if space else planet)
 	_planet = planet
 	_space = space
 	_pending = true  # built once the prototypes are read (and after the old one faded)
+
+
+## Another planet (or a platform, `here` ""): the track playing fades out unless it is also one of there's.
+func _leave_music(here: String) -> void:
+	_pending_music.clear()
+	if not (_music.playing or _music.stream_paused or _layered.active):
+		return
+	for t: Array in tracks_for.call(here):
+		if str(t[0]) == _last_track:
+			_stay_music()
+			return
+	if music_paused or _muted:
+		_music.stop()
+		_layered.stop()
+		return
+	if _layered.active:
+		_layered.fade_out(FADE)
+	if _music.playing:
+		_music_leaving = FADE
+		_music_leaving_db = _music.volume_db
+
+
+## Back before the fade ran out: the track goes on, as loud as it was.
+func _stay_music() -> void:
+	if _music_leaving >= 0.0:
+		_music.volume_db = _music_leaving_db
+		_music_leaving = -1.0
+	_layered.fade_cancel()
 
 
 func stop() -> void:
@@ -144,7 +190,7 @@ func _build() -> void:
 
 func _start_loop_player(stream: AudioStream, bus: String) -> AudioStreamPlayer:
 	var p := AudioStreamPlayer.new()
-	p.bus = bus
+	p.bus = bus_prefix + bus
 	p.stream = stream
 	p.volume_db = -80.0
 	add_child(p)
@@ -199,7 +245,7 @@ func _poll_pending_audio() -> void:
 				_pending_oneshot.clear()
 				_oneshot.play()
 	if not _pending_music.is_empty():
-		if not _music_on() or _music.playing:
+		if not _music_on() or _music.playing or _layered.active:
 			_pending_music.clear()
 		else:
 			var t: Array = _pending_music[0]
@@ -211,6 +257,7 @@ func _poll_pending_audio() -> void:
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	if _pending and SoundBank.ready():
 		_build()
 	_poll_pending_audio()
@@ -282,7 +329,18 @@ func _zoom_gain(fade) -> float:
 
 ## The planet's music, one track at a time with a pause between, when the music volume is above 0.
 func _update_music(delta: float) -> void:
-	if FxSettings.volumes["music"] <= 0.0 or _music.playing or _pending or not _pending_music.is_empty() or (_planet == "" and not _space) or music_paused:
+	# Music nobody can hear is held where it is, not decoded on.
+	if _muted == _audible():
+		_muted = not _muted
+		_music.stream_paused = music_paused or _muted
+		_layered.set_paused(music_paused or _muted)
+	if _music_leaving >= 0.0:
+		_music_leaving = maxf(0.0, _music_leaving - delta)
+		_music.volume_db = _music_leaving_db + linear_to_db(maxf(_music_leaving / FADE, 0.0001))
+		if _music_leaving == 0.0:
+			_music_leaving = -1.0
+			_music.stop()
+	if _muted or _music.playing or _layered.active or _pending or not _pending_music.is_empty() or (_planet == "" and not _space) or music_paused:
 		return
 	_music_wait -= delta
 	if _music_wait > 0.0:
@@ -312,6 +370,9 @@ func _pick_track() -> Array:
 func _play_track(t: Array, back := false) -> bool:
 	if t.is_empty():
 		return false
+	var layered: Dictionary = layered_for.call(str(t[0]))
+	if not layered.is_empty():
+		return _start_layered(t, layered, back)
 	if _using_async_audio():
 		var astream := SoundBank.stream_soon(str(t[0]))
 		if astream == null:
@@ -324,14 +385,37 @@ func _play_track(t: Array, back := false) -> bool:
 	return _start_track(t, stream, back)
 
 
-func _start_track(t: Array, stream: AudioStream, back := false) -> bool:
+func _layer_stream(path: String) -> AudioStream:
+	return SoundBank.stream_soon(path) if async_audio else SoundBank.stream(path)
+
+
+## The track played before is kept for "previous", unless this is going back to it.
+func _remember(t: Array, back: bool) -> void:
 	if not back and not _last_entry.is_empty() and _last_track != str(t[0]):
 		_played.append(_last_entry)
 		while _played.size() > MUSIC_HISTORY:
 			_played.pop_front()
-	_music.stream = stream
 	_last_track = str(t[0])
 	_last_entry = t
+
+
+func _start_layered(t: Array, track: Dictionary, back: bool) -> bool:
+	_remember(t, back)
+	_pending_music.clear()
+	_music.stop()
+	_music_leaving = -1.0
+	music_paused = false
+	_layered.play(track)
+	if FxSettings.log_sounds:
+		print("sfx: music %s" % t[0])
+	return true
+
+
+func _start_track(t: Array, stream: AudioStream, back := false) -> bool:
+	_remember(t, back)
+	_layered.stop()
+	_music_leaving = -1.0
+	_music.stream = stream
 	_music.volume_db = linear_to_db(maxf(float(t[1]), 0.0001))
 	_music.stream_paused = false
 	music_paused = false
@@ -341,9 +425,16 @@ func _start_track(t: Array, stream: AudioStream, back := false) -> bool:
 	return true
 
 
-## Whether the music can play at all here: its volume above 0 and a planet (or a platform) to play for.
+func _audible() -> bool:
+	for key: String in ["music", "master"]:
+		if FxSettings.volumes[key] <= 0.0 or not bool(FxSettings.enabled.get(key, true)):
+			return false
+	return true
+
+
+## Whether the music can play at all here: it can be heard and a planet (or a platform) to play for.
 func _music_on() -> bool:
-	return FxSettings.volumes["music"] > 0.0 and not (_planet == "" and not _space)
+	return bus_prefix == "" and _audible() and not (_planet == "" and not _space)
 
 
 ## "Play the next music track": another of the planet's tracks now, the pause between left out.
@@ -363,12 +454,13 @@ func previous_track() -> bool:
 ## "Pause/Resume music": the track holds where it is (and none starts) until pressed again.
 func pause_resume_music() -> void:
 	music_paused = not music_paused
-	_music.stream_paused = music_paused
+	_music.stream_paused = music_paused or _muted
+	_layered.set_paused(music_paused or _muted)
 
 
 func _unhandled_input(event: InputEvent) -> void:
 	var key := event as InputEventKey
-	if not music_keys or key == null or not key.pressed or key.echo:
+	if not music_keys or bus_prefix != "" or key == null or not key.pressed or key.echo:
 		return
 	if Controls.pressed(event, "play_next_track"):
 		next_track()

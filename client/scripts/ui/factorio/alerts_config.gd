@@ -11,28 +11,30 @@ extends "res://scripts/ui/factorio/global_window.gd"
 
 const Alerts := preload("res://scripts/ui/factorio/alerts.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
-## Factorio's alert types in its order: [Factorio's name, picture, the alerts.gd kind it covers ("" none)].
+## Factorio's alert types in its order: [Factorio's name, picture, the alerts.gd kind it covers ("" none)]. The name is
+## what the settings keep; shown is the player's Factorio's (shown_name()).
 const TYPES := [
 	["Entity destroyed", "destroyed-icon.png", "destroyed"],
 	["Entity being damaged", "danger-icon.png", "attack"],
 	["Not enough construction robots", "not-enough-construction-robots-icon.png", "no_robots"],
 	["Missing material for construction", "no-building-material-icon.png", "no_material"],
 	["Missing repair packs", "not-enough-repair-packs-icon.png", "no_repair"],
-	["Space platform cannot place tiles", "no-building-material-icon.png", ""],
+	["Space platform cannot place tiles", "no-building-material-icon.png", "platform_tiles"],
 	["Turret out of ammunition", "ammo-icon-red.png", "no_ammo"],
 	["Turret engaged with the enemy", "warning-icon.png", "fire"],
-	["Custom alert", "warning-icon.png", ""],
+	["Custom alert", "warning-icon.png", "custom"],
 	["Not enough logistic network storage", "no-storage-space-icon.png", "no_storage"],
 	["Train out of fuel", "fuel-icon-red.png", "train_fuel"],
 	["Train cannot find path", "no-path-icon.png", "train_path"],
 	["Not enough platform hub storage", "no-platform-storage-space-icon.png", "platform_storage"],
 	["Asteroid collector blocked", "asteroid-collector-path-blocked-icon.png", "collector"],
-	["Unclaimed items waiting", "unclaimed-cargo-icon.png", ""],
+	["Unclaimed items waiting", "unclaimed-cargo-icon.png", "unclaimed"],
 	["Not enough empty roboport robot slots", "no-roboport-storage-space-icon.png", "no_roboport_storage"],
 	["Pipeline overextended", "fluid-icon-red.png", "pipeline"],
-	["Fluids mixed", "fluid-icon-red.png", ""],
-	["Enemy expansion base detected", "biter-base-icon.png", ""],
+	["Fluids mixed", "fluid-icon-red.png", "fluid_mixing"],
+	["Enemy expansion base detected", "biter-base-icon.png", "expansion"],
 ]
 ## The game's alert type names (defines.alert_type), in TYPES' order: what `/alerts` takes.
 const KEYS := ["entity_destroyed", "entity_under_attack", "not_enough_construction_robots", "no_material_for_construction",
@@ -52,13 +54,18 @@ var _table := GridContainer.new()
 
 
 func _ready() -> void:
-	_init_frame("Alerts configuration", false)
+	_init_frame(LocaleNames.words("alerts-config-gui.title", "Alerts configuration"), false)
 	var deep: Array = Kit.deep_scroll(Kit.pxv(520, 28 * TYPES.size() + 32))
 	body.add_child(deep[0])
 	_table.columns = COLUMNS.size()
 	_table.add_theme_constant_override("h_separation", 0)
 	_table.add_theme_constant_override("v_separation", 0)
 	(deep[1] as ScrollContainer).add_child(_table)
+
+
+## The name of TYPES' row `i` as the player's Factorio has it.
+static func shown_name(i: int) -> String:
+	return LocaleNames.words("alerts-config-gui.name-" + str(KEYS[i]), str(TYPES[i][0]))
 
 
 ## The kinds the player switched off or muted (Factorio's names).
@@ -89,6 +96,9 @@ func apply() -> void:
 	alerts.muted_kinds = silent
 	if alerts.has_method("refresh_muted"):
 		alerts.refresh_muted()
+	# A kind switched off or on leaves or comes back now, not at the next `al`.
+	if alerts.has_method("_refresh"):
+		alerts.call("_refresh")
 
 
 ## The alerts.gd kinds that have a row here (what the bar's right-click may mute).
@@ -155,12 +165,9 @@ func _age(t: Array) -> float:
 
 static func age_text(s: float) -> String:
 	if s < 0.0:
-		return "never"
-	if s < 60.0:
-		return "%.1f s ago" % s
-	if s < 3600.0:
-		return "%d m ago" % int(s / 60.0)
-	return "%d h ago" % int(s / 3600.0)
+		return LocaleNames.words("alerts-config-gui.time-never", "never")
+	var long := "%.1f s" % s if s < 60.0 else ("%d m" % int(s / 60.0) if s < 3600.0 else "%d h" % int(s / 3600.0))
+	return LocaleNames.words("alerts-config-gui.time-ago", long + " ago", [long])
 
 
 func rows() -> Array:
@@ -171,7 +178,7 @@ func rows() -> Array:
 		var t: Array = r[1]
 		match sort_by:
 			"Name":
-				return str(t[0])
+				return shown_name(int(r[0]))
 			"Muted":
 				return 1 if muted().has(t[0]) else 0
 			"Disabled":
@@ -195,7 +202,8 @@ func rebuild() -> void:
 		var h := Button.new()
 		var c: String = COLUMNS[i]
 		h.name = "Sort" + c
-		h.text = ("▲ " if ascending else "▼ ") + c if c == sort_by else c
+		var head: String = LocaleNames.words("alerts-config-gui.column-" + ("time" if c == "Latest" else c.to_lower()), c)
+		h.text = ("▲ " if ascending else "▼ ") + head if c == sort_by else head
 		h.flat = true
 		h.alignment = HORIZONTAL_ALIGNMENT_LEFT
 		h.focus_mode = Control.FOCUS_NONE
@@ -214,7 +222,7 @@ func rebuild() -> void:
 		icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		icon.custom_minimum_size = Kit.pxv(WIDTHS[0], 28)
 		_table.add_child(icon)
-		var l := Kit.label(name)
+		var l := Kit.label(shown_name(int(r[0])))
 		l.custom_minimum_size.x = Kit.px(WIDTHS[1])
 		l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		_table.add_child(l)

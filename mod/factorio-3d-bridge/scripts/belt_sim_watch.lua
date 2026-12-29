@@ -251,6 +251,13 @@ end
 
 local function get_dc(line, f, unit, i)
   local key = unit and i and (unit * LANE_KEYS + i) or nil
+  -- (dc_lean: the tick's own cache answers for the step's too, and nothing is worked out for a profile nobody reads.)
+  if key and O.dc_lean then
+    local c = H.dc_quick(key, unit, line, f)
+    if c then
+      return c
+    end
+  end
   local dedup = O.det_split and O.det_fullread_opt and O.det_dedup_reads
   if unit and i and step_dc_unit == unit and step_dc_tick == game.tick then
     local cached = step_dc[i]
@@ -280,13 +287,70 @@ local function get_dc(line, f, unit, i)
   return contents
 end
 
-local function front_moved(line, rec, f, unit, i)
+-- (id_handles) The front and back items of a lane as they were last read here: { line, front's stack, front's id, back's
+-- stack, back's id, the count }, by lane key. A stack from get_detailed_contents stays valid only while its item is on that line in the
+-- same place counted from the front (measured in 2.1 on every kind of belt line: never valid for an item that had gone), so
+-- with the count unchanged two property reads tell what a whole new list of the lane's items would. Module-local: a peer
+-- without an entry (it joined, or loaded the save) reads the list and comes to the same answer, so storage doesn't differ.
+-- Two game objects held a lane, against one made and thrown away for every item of every list (each a finalizer in the
+-- collector's last step). Only for lanes that stand (one that flows would never find its ends still there), and at most
+-- ENDS_MOST lanes: past it all are forgotten and those still checked come back with their next list.
+local ends = {}
+local ends_n = 0
+local ENDS_MOST = 1024
+local function forget_ends(unit)
+  for i = 1, LANE_KEYS do
+    local key = unit * LANE_KEYS + i
+    if ends[key] then
+      ends[key] = nil
+      ends_n = ends_n - 1
+    end
+  end
+end
+
+-- `full`: the caller goes through the items, so they are read.
+local function front_moved(line, rec, f, unit, i, full)
   M.counts.identity = (M.counts.identity or 0) + 1
+  local key = O.id_handles and unit and i and unit * LANE_KEYS + i
+  local e = key and not full and ends[key]
+  if e and e[1] == line then
+    if e[6] == #line and e[2].valid and e[4].valid then
+      M.counts.idh_kept = (M.counts.idh_kept or 0) + 1
+      if O.id_handles_check then
+        local now_there = line.get_detailed_contents()
+        local x, y = now_there[1], now_there[#now_there]
+        if not (x and x.unique_id == e[3] and y.unique_id == e[5]) then
+          M.counts.idh_wrong = (M.counts.idh_wrong or 0) + 1
+        end
+      end
+      if H.mark then H.mark(key, "identity", rec[1]) end
+      return e[3] ~= rec[10] or e[5] ~= rec[11], e[3], e[5], nil
+    end
+  end
   local contents = get_dc(line, f, unit, i)
   if H.mark and unit and i then H.mark(unit * LANE_KEYS + i, "identity", #contents) end
   local first, last = contents[1], contents[#contents]
   local fu, bu = first and first.unique_id, last and last.unique_id
-  return fu ~= rec[10] or bu ~= rec[11], fu, bu, contents
+  local moved = fu ~= rec[10] or bu ~= rec[11]
+  if key then
+    e = ends[key]
+    if moved or not first then
+      if e then
+        ends[key] = nil
+        ends_n = ends_n - 1
+      end
+    elseif e then
+      e[1], e[2], e[3], e[4], e[5], e[6] = line, first.stack, fu, last.stack, bu, #contents
+    else
+      if ends_n >= ENDS_MOST then
+        ends, ends_n = {}, 0
+      end
+      ends[key] = { line, first.stack, fu, last.stack, bu, #contents }
+      ends_n = ends_n + 1
+    end
+    M.counts.idh_lanes = ends_n
+  end
+  return moved, fu, bu, contents
 end
 
 -- How long a quiet lane goes unchecked: spot_quiet_ticks at an input spot (its inserters and drills
@@ -442,7 +506,78 @@ end
 -- had it there, and may cross from since + 1. b.sxp (storage, per client): unit * 2 + side -> { f0, f1, seen0, seen1,
 -- sent, since } (seen: the last tick each front was known there; since: the last change's). 0: no item; -1 (out0):
 -- the row's mark, a uid the game never gives.
+-- (let_repeat) A row with no fronts lets a side's holds go; it was sent once, and `bs` is unreliable: a client that missed
+-- it held the splitter's input until the next row or read of that side, 1800 ticks at most. Every packed row passes here (each
+-- file's own row function): b.let[side key] = { its since, updates left to say it in again, the round it went in }, dropped by
+-- a row that names a front and by a hint (H.let_off: the client holds the fronts a hint of the same tick names, and a row
+-- after it would let those go). In storage, and noted whether or not this peer has the payload: the same on every peer.
+local function let_note(unit, side, since, f0, f1)
+  local b = storage.f3d and storage.f3d.bs
+  if not b then
+    return
+  end
+  local k = unit * 2 + side
+  local n = floor(tonumber(O.let_repeat) or 0)
+  if n > 0 and (f0 or 0) == 0 and (f1 or 0) == 0 then
+    local let = b.let
+    if not let then
+      let = {}
+      b.let = let
+    end
+    let[k] = { since, n, b.round and b.round.start or game.tick }
+  elseif b.let then
+    b.let[k] = nil
+  end
+end
+
+local function let_off(b, unit, side)
+  if b.let then
+    b.let[unit * 2 + side] = nil
+  end
+end
+
+-- (let_repeat) Once an update, before its parts are made: the rows of earlier updates that let a side go, said again as of
+-- now; left out once the side is held again (its own rows, `sh`) or its splitter is gone.
+local function let_again(b, p)
+  local let = b.let
+  if not let then
+    return
+  end
+  local round = b.round and b.round.start or game.tick
+  local keys = {}
+  for k, e in pairs(let) do
+    if e[3] ~= round then
+      keys[#keys + 1] = k
+    end
+  end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    local e = let[k]
+    local unit, side = floor(k / 2), k % 2
+    local rec, st = b.belts[unit], b.sxp and b.sxp[k]
+    if not rec or rec[side == 0 and "sh0" or "sh1"] or (st and (st[1] ~= 0 or st[2] ~= 0)) then
+      let[k] = nil
+    else
+      e[2] = e[2] - 1
+      if e[2] <= 0 then
+        let[k] = nil
+      end
+      M.counts.sxp_let_rep = (M.counts.sxp_let_rep or 0) + 1
+      if p then
+        local sx = p.sx
+        local m = #sx
+        sx[m + 1], sx[m + 2], sx[m + 3], sx[m + 4] = S(unit), S(side), S(game.tick), S(-1)
+        sx[m + 5], sx[m + 6], sx[m + 7] = S(e[1]), S(0), S(0)
+      end
+    end
+  end
+  if next(let) == nil then
+    b.let = nil
+  end
+end
+
 local function sxp_row(p, unit, side, now, since, f0, f1)
+  let_note(unit, side, since, f0, f1)
   M.counts.sxp_rows = (M.counts.sxp_rows or 0) + 1
   if not p then
     return
@@ -472,6 +607,27 @@ local function sxp_spend(b, units)
     r.sxu = (r.sxu or 0) + units
   end
   M.counts.sxp_units = (M.counts.sxp_units or 0) + units
+end
+
+-- (sx_turns) The updates between two reads of one side's fronts: 1 while the last update's sides wanted no more than
+-- their share, else as many as it takes for all of them to be read once (sx_turns at most; 0: no turns, as before).
+-- The queue goes nearest first, so without turns a share cut by the work budget read the same near sides on every
+-- update and the rest never. b.sxw: the units wanted this update; b.sxn: the updates between reads (both in storage).
+local function sxp_turns(b, units)
+  local most = tonumber(O.sx_turns) or 0
+  local r = b.round
+  if most <= 1 or not r then
+    return 1
+  end
+  if not r.sxw then
+    r.sxw = true
+    local share = math.max(1, (tonumber(O.sx_units) or 1500) * options.extra_scale())
+    -- (Down one step an update: the sides the watch read itself want nothing for that one update.)
+    b.sxn = math.min(math.floor(most), math.max(1, math.ceil((b.sxw or 0) / share), (b.sxn or 1) - 1))
+    b.sxw = 0
+  end
+  b.sxw = b.sxw + units
+  return b.sxn
 end
 
 -- As with sig_before, the two inputs are checked synchronously. Keep only numbers and
@@ -598,6 +754,21 @@ local function sxp_side(b, unit, side, lines, p, moved)
   end
   local checked = false
   local units = 0
+  -- (sx_turns: not_turn: its fronts stay as last read, nothing let go; waited: passed over when its turn came, so it
+  -- may use the whole share; keep_unread: refused, but read lately enough to keep its fronts.)
+  local want = 0
+  for h = 1, 2 do
+    local rec = b.lanes[unit * LANE_KEYS + (h == 1 and i0 or i1)]
+    if rec and (rec[1] or 0) > 0 and rec[5] ~= now and rec[12] ~= now then
+      want = want + H.CHECK_UNITS + rec[1] * H.ITEM_UNITS
+    end
+  end
+  local turns = want > 0 and sxp_turns(b, want) or 1
+  local since_read = st.turn and b.count - st.turn or math.huge
+  local not_turn = turns > 1 and since_read < turns
+  local take_turns = (tonumber(O.sx_turns) or 0) > 1
+  local waited = take_turns and since_read > turns
+  local keep_unread = take_turns and since_read <= 2 * turns + 2
   local f, known, s = sx_front, sx_known, sx_selected
   local sxp_keep = O.sxp_fix or (O.det_split and not (storage.f3d_bs and storage.f3d_bs.sxp_fix == false))
   local evid_v = lines.v or 0
@@ -628,7 +799,12 @@ local function sxp_side(b, unit, side, lines, p, moved)
         known[h] = false
         all_exact = false
         note_evid_count("sxp_blocked_skip", 1)
-      elseif sxp_left(b, urgent and 1 or 0.5) then
+      elseif not_turn then
+        f[h] = st[7 + h] >= 0 and st[7 + h] or 0
+        known[h] = false
+        all_exact = false
+        M.counts.sxp_turn_skips = (M.counts.sxp_turn_skips or 0) + 1
+      elseif sxp_left(b, (urgent or waited) and 1 or 0.5) then
         -- (Its own copy of the front: the record's ids stay the watch's, which its next check compares with: written
         -- here they would hide a shift from it.)
         local _, fu = front_moved(lines[i], rec, H.fns(lines, i), unit, i)
@@ -640,14 +816,18 @@ local function sxp_side(b, unit, side, lines, p, moved)
         M.counts.sxp_reads = (M.counts.sxp_reads or 0) + 1
         checked = true
       elseif urgent then
-        if sxp_keep and st[7 + h] >= 0 then
+        if (sxp_keep or keep_unread) and st[7 + h] >= 0 then
           f[h] = st[7 + h]
         elseif sxp_keep and O.det_split and st[h] > 0 then
           f[h] = st[h]
         end
         known[h] = false
         all_exact = false
-        M.counts.sxp_stale = (M.counts.sxp_stale or 0) + 1
+        if keep_unread then
+          M.counts.sxp_waits = (M.counts.sxp_waits or 0) + 1
+        else
+          M.counts.sxp_stale = (M.counts.sxp_stale or 0) + 1
+        end
       else
         -- (Unread, the side standing and its outputs still: the front as last read.)
         f[h] = st[7 + h] >= 0 and st[7 + h] or 0
@@ -659,6 +839,9 @@ local function sxp_side(b, unit, side, lines, p, moved)
   end
   if checked then
     st.check_t = now
+  end
+  if known[1] and known[2] then
+    st.turn = b.count
   end
   if evid and all_exact then
     if cur_ex == nil then
@@ -674,7 +857,7 @@ local function sxp_side(b, unit, side, lines, p, moved)
   end
   for h = 1, 2 do
     local si = h == 1 and 7 or 10
-    if f[h] ~= st[7 + h] or (not sxp_keep and not known[h] and urgent) then
+    if f[h] ~= st[7 + h] or (not sxp_keep and not not_turn and not keep_unread and not known[h] and urgent) then
       st[si] = 0
     elseif known[h] then
       st[si] = st[si] + 1
@@ -976,7 +1159,7 @@ local function emit_pc_light(p, key, rec, now, n, p1, pn, total)
   end
 end
 
-local function l3_uniform_ok(line, rec, n, f)
+local function l3_uniform_ok(line, rec, n, f, total)
   if n == 0 then
     return true
   end
@@ -987,11 +1170,11 @@ local function l3_uniform_ok(line, rec, n, f)
   if not exp_name then
     return false
   end
-  local ok3, fn, fc, bn, bc = grad.probe_l3_ends(line, n, true)
+  local ok3, fn, fc, bn, bc, uni = grad.probe_l3_ends(line, n, true, f, total)
   if not (ok3 and fn == exp_name and fc == rec[18] and bn == exp_name and bc == rec[18]) then
     return false
   end
-  if n > 2 and not grad.verify_uniform_kind(line, f, rec[17]) then
+  if n > 2 and uni ~= rec[17] and not grad.verify_uniform_kind(line, f, rec[17]) then
     return false
   end
   return true
@@ -1035,9 +1218,6 @@ local function keep_sxp_hold(b, brec, unit, lines, side, rec, now, p, side_still
 end
 
 local function skip_flow_blocked(b, brec, rec, lines, n, now, was_still)
-  if O.skip_flow_loader_guard ~= true then
-    return false
-  end
   if brec and (brec[22] or brec[27] or (H.LOADERS and H.LOADERS[brec[14]])) then
     return true
   end
@@ -1092,7 +1272,7 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
   local was_still = (rec[7] or 0) >= 1
   local was_empty = (rec[1] or 0) == 0
   -- (split_quiet: a settled splitter side's lane is not checked, belt_sim_splitq.lua.)
-  if lines.input > 0 and H.splitq.quiet_lane(b, unit, i, lines) then
+  if lines.input > 0 and brec and brec.sq and H.splitq.quiet_lane(b, unit, i, lines) then
     M.counts.sq_lanes_skipped = (M.counts.sq_lanes_skipped or 0) + 1
     if H.mark then H.mark(key, O.det_split and "sp_sleep" or "quiet_split") end
     return 0.05
@@ -1129,12 +1309,12 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
     M.counts.checkpoints = (M.counts.checkpoints or 0) + 1
   end
   -- (crossings game: a splitter's output, checked every update by its ids: what crossed shows there.)
-  if not cp and crossing_lane(b, unit, i, lines) then
+  if not cp and O.crossings == "game" and crossing_lane(b, unit, i, lines) then
     cp = true
     M.counts.crossings = (M.counts.crossings or 0) + 1
   end
-  local quiet_ticks = quiet_for(brec, rec)
   local edge_owned = edge and O.edge_watch_lean and not fed and not woke and not cp and H.edge.owns(b, key)
+      and not options.edge_ids()
   local edge_raw = edge and not edge_owned
   -- A quiet lane (unchanged at its last quiet_after checks: most watched lanes are backed up) is
   -- checked again only quiet_ticks after its last check: a change there is sent at most that much
@@ -1142,11 +1322,15 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
   local fix = perf.on("splitter_fix")
   local held_in = fix and not far and O.hold_inputs and lines.input >= i and rec[14] and (rec[1] or 0) > 0
       and splitter_side_active(b, unit, lines.input == 2, i)
-  local teach_hold = O.split_learn and lines.input > 0 and H.splitq.teaching_active and H.splitq.teaching_active(brec, line_side(lines, i), now)
-  if not edge and not fed and not woke and not cp and not held_in and not teach_hold and quiet_ticks > 0 and (rec[7] or 0) >= M.quiet_after and now - rec[6] < quiet_ticks then
-    M.counts.quiet = M.counts.quiet + 1
-    if H.mark then H.mark(key, "quiet") end
-    return 0.5
+  local teach_hold = O.split_learn and lines.input > 0 and brec and brec.sq and H.splitq.teaching_active and H.splitq.teaching_active(brec, line_side(lines, i), now)
+  if (rec[7] or 0) >= M.quiet_after and not edge and not fed and not woke and not cp and not held_in and not teach_hold then
+    -- (How long it may wait is worked out only for a lane that stands.)
+    local quiet_ticks = quiet_for(brec, rec)
+    if quiet_ticks > 0 and now - rec[6] < quiet_ticks then
+      M.counts.quiet = M.counts.quiet + 1
+      if H.mark then H.mark(key, "quiet") end
+      return 0.5
+    end
   end
   local n, p1, pn, total
   -- (two_call: not for a lane leading out or fed from outside, a belt woken under wake_strict, or an
@@ -1201,8 +1385,8 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
   -- A crossing can replace even a single item at the same position. Far splitters have
   -- no hints, and near single-item outputs are below the packed hint threshold.
   -- Check their IDs on existing visits within the extra read budget.
-  local check_splitter_ids = fix and lines.input > 0 and not H.splitq.quiet_lane(b, unit, i, lines)
-      and (far or (i > lines.input and n == 1))
+  local check_splitter_ids = fix and lines.input > 0 and (far or (i > lines.input and n == 1))
+      and not (brec and brec.sq and H.splitq.quiet_lane(b, unit, i, lines))
   -- A fresh near-tier ID can already be stale on the first far visit.
   -- Verify a released splitter even if a single item still fills the same slot.
   if same and n > 0 and M.identity and (strict_pickup or leaving_hold or (pn - p1 == GAP * (n - 1)
@@ -1291,7 +1475,7 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
           and (n == 0 or (rec[10] ~= nil and rec[11] ~= nil))
           and (n == 0 or (type(rec[17]) == "number" and rec[17] > 0 and type(rec[18]) == "number" and rec[18] > 0 and total == n * rec[18]))
           and topo_gen_valid(b, brec, rec, lines.v)
-          and (n == 0 or not O.det_graduated_verify or l3_uniform_ok(lines[i], rec, n, f)) then
+          and (n == 0 or not O.det_graduated_verify or l3_uniform_ok(lines[i], rec, n, f, total)) then
         emit_pc_light(p, key, rec, now, n, p1, pn, total)
         rec[7], rec[8] = c, nil
         M.counts.det_reads_avoided = (M.counts.det_reads_avoided or 0) + 1
@@ -1389,7 +1573,7 @@ local function watch_lane(b, belt, unit, i, lines, p, far, side_still, leaving_h
       and topo_gen_valid(b, brec, rec, lines.v) then
     local dt = now - (rec[6] or now)
     local pred_ok = grad.predict_packed_match(rec, n, p1, pn, total, lines.v, dt, rec[9], nil, rec[12] == now)
-    if pred_ok and (n == 0 or not O.det_graduated_verify or l3_uniform_ok(lines[i], rec, n, f)) then
+    if pred_ok and (n == 0 or not O.det_graduated_verify or l3_uniform_ok(lines[i], rec, n, f, total)) then
       local prev_n, prev_p1 = rec[1], rec[2]
       rec[1], rec[2], rec[3], rec[4], rec[6], rec[7], rec[8], rec[14] = n, p1, pn, total, now, 0, true, nil
       if sfu ~= nil then
@@ -1495,7 +1679,7 @@ local function boundary_lanes_match(b, w, next_side, cause, settle_only)
           for idx = 1, bm_len do bm_lr[idx] = nil end
           return false, cost
         end
-        if n > 0 and O.det_graduated_verify and not l3_uniform_ok(lines_w[li], lr_w, n, H.fns(lines_w, li)) then
+        if n > 0 and O.det_graduated_verify and not l3_uniform_ok(lines_w[li], lr_w, n, H.fns(lines_w, li), total) then
           for idx = 1, bm_len do bm_lr[idx] = nil end
           return false, cost
         end
@@ -1545,6 +1729,14 @@ local rr_seen = {}
 local rr_seen_list = {}
 local rr_cur_u, rr_cur_s = {}, {}
 local rr_nxt_u, rr_nxt_s = {}, {}
+
+-- (As H.clear_marks, belt_sim_read.lua.)
+local function clear_seen()
+  for i = #rr_seen_list, 1, -1 do
+    rr_seen[rr_seen_list[i]] = nil
+    rr_seen_list[i] = nil
+  end
+end
 
 local function read_run_up(b, p, u, depth, side, tail_opt, seen_n)
   local r = b.belts[u]
@@ -1932,17 +2124,22 @@ local function drift_check(b, belt, unit, p, force_pu)
       local uni_id, uni_cnt = rec[17], rec[18]
       local uni_name = (type(uni_id) == "number" and uni_id > 0 and type(uni_cnt) == "number" and uni_cnt > 0 and total == n * uni_cnt)
           and registry.item_name(uni_id) or nil
-      local mid_rot = (b and b.count or now) + key
+      -- The item the client compares `mid_pos` with: by the check's tick, as everywhere (lines_v2_wire.cpp pf_check_matches).
+      local mid_rot = now + key
       if not read_packed and not read_rot and want_pf and n >= 3 then
         units = units + 1
         local gip = f and f[2] or lines[i].get_item_position
         local mid_idx = 2 + (mid_rot % (n - 2))
-        mid_pos = H.fixed(gip(mid_idx))
+        -- A settled lane is looked at by turns of its own, every update another item (ticks 6 apart would always give
+        -- the same of two); packed as it is, the client's item then stands where its place in the row says.
+        local look_idx = settled_unchanged and 2 + (((b and b.count or now) + key) % (n - 2)) or mid_idx
+        mid_pos = H.fixed(gip(look_idx))
         if H.mark then H.mark(key, "middle", n) end
         if settled_unchanged then
-          if mid_pos ~= p1 + GAP * (mid_idx - 1) then
+          if mid_pos ~= p1 + GAP * (look_idx - 1) then
             mid_mismatch = true
           else
+            mid_pos = p1 + GAP * (mid_idx - 1)
             local slot_r = (rec._mid_rot or 0) % (n - 2)
             local slot_idx = 2 + slot_r
             if uni_name then
@@ -2162,6 +2359,57 @@ local function watch_order(b)
   end
   b.wcache = { ver = ver, fe = O.feed_edges, inf = O.inputs_first, ins = driven, sr = sr, list = w }
   return w
+end
+
+-- (sx_turns) The watched belts of this update, `list` (watch_order's order: the input spots and the splitters on screen,
+-- then the rest), going on where the last update's queue stopped (b.wleft): what it didn't get to comes first, then the
+-- others of the same part. Started from the nearest every time, a queue cut by the work budget or a scan never got to the
+-- farther splitters for as long as that lasted. The same list when the last update got through.
+local function watch_turn(b, list)
+  local left = b.wleft
+  if not left or (tonumber(O.sx_turns) or 0) <= 1 then
+    b.wleft = nil
+    return list
+  end
+  local at = nil
+  for k = 1, #list do
+    if list[k] == left then
+      at = k
+      break
+    end
+  end
+  if not at or at == 1 then
+    return list
+  end
+  local sc, belts = b.scan, b.belts
+  local sr = perf.on("splitter_fix") and options.screen_ring() or 0
+  local nf = 0
+  for k = 1, #list do
+    local r = belts[list[k]]
+    local j = sc and sc.idx and sc.idx[list[k]]
+    local first = r and (r[12] or (j and sc.rings and sc.rings[j] < sr and (r[14] == "splitter" or r[14] == "lane-splitter")))
+    if not first then
+      break
+    end
+    nf = k
+  end
+  local out = {}
+  local function put(x, y)
+    for k = x, y do
+      out[#out + 1] = list[k]
+    end
+  end
+  if at <= nf then
+    put(at, nf)
+    put(1, at - 1)
+    put(nf + 1, #list)
+  else
+    put(1, nf)
+    put(at, #list)
+    put(nf + 1, at - 1)
+  end
+  M.counts.watch_turns = (M.counts.watch_turns or 0) + 1
+  return out
 end
 
 -- far_tier: the watched belts and actors (inserters, drills) split by their ring (far_ring): {near_w, near_a,
@@ -2561,6 +2809,7 @@ end
 
 function mod.reset()
   sig_before = {}
+  ends, ends_n = {}, 0
   clear_step_dc()
   pflow.reset()
 end
@@ -2593,6 +2842,7 @@ function mod.init(m, h)
   H.emit_hints = emit_hints
   H.sxp_side = sxp_side
   H.sxp_leave = sxp_leave
+  H.let_note, H.let_off, H.let_again = let_note, let_off, let_again
   H.leave_sh = leave_sh
   H.leave_sh_side = leave_sh_side
   H.sxp_client = sxp_client
@@ -2602,6 +2852,8 @@ function mod.init(m, h)
   H.extra_spend = extra_spend
   H.far_split = far_split
   H.front_moved = front_moved
+  H.forget_ends = forget_ends
+  H.clear_seen = clear_seen
   H.full_back = full_back
   H.hint_left = hint_left
   H.hint_spend = hint_spend
@@ -2622,6 +2874,7 @@ function mod.init(m, h)
   H.splitter_side_active = splitter_side_active
   H.watch_lane = watch_lane
   H.watch_order = watch_order
+  H.watch_turn = watch_turn
   H.fs_dist = fs_dist
   H.fs_band_of_unit = fs_band_of_unit
   H.fs_split = fs_split

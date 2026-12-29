@@ -181,6 +181,15 @@ var _applied_filter := -1
 static var _rs_atlas := -1
 static var _rs_filter := -1
 static var atlas_calls := 0
+## --shadow-filter-early (default on). Each call of directional_soft_shadow_filter_set_quality, even with the value it has,
+## makes Godot 4.8 wait for every scene pipeline in the making and throw all of them away (SceneShaderForwardClustered::
+## set_default_specialization). So the loading screen sets the filter the game will use before its warm-up (prepare_filter),
+## the game's parts start with that quality (start_with), and a filter that changes and changes back within a frame (a
+## look taken off and put on again) sets nothing. `off`: set at each step, the first time as the game's sky is made: the
+## warm-up's pipelines were waited for (20 s and more on a first start) and then made again.
+static var filter_early := Switches.value("--shadow-filter-early") != "off"
+static var filter_calls := 0
+static var _filter_want := -1
 
 
 func _ready() -> void:
@@ -206,6 +215,77 @@ static func spec_for(q: String) -> Dictionary:
 	return s
 
 
+## The filter for a quality, with `soft`: the sun has an angular size (PCSS).
+static func filter_for(q: String, soft: bool) -> int:
+	if legacy:
+		return RenderingServer.SHADOW_QUALITY_SOFT_LOW
+	var f := int(spec_for(q if QUALITY.has(q) else "high")["filter"])
+	return mini(f, PCSS_MAX_FILTER) if soft and not old_filter else f
+
+
+## Before anything 3D is drawn (boot.gd): the filter the game will use.
+static func prepare_filter(q: String, look: String, args: PackedStringArray) -> void:
+	if not filter_early:
+		return
+	for arg in args:
+		if arg.begins_with("--look=") and arg.get_slice("=", 1) != "":
+			look = arg.get_slice("=", 1)
+	_filter_want = filter_for(q, look_is_soft(look))
+	_set_filter()
+
+
+## Whether add-on look `look` ("<add-on>/<look>") gives the sun a size, by the add-on's saved choice ("pcss", off unless
+## chosen: the Cinematic Shaders' "Shadows soften with distance"): add-ons aren't loaded yet. It matters on Ultra alone;
+## there, with that choice saved but the add-on not loaded, the start sets the filter once more (the wait as before).
+static func look_is_soft(look: String) -> bool:
+	var settings := load("res://scripts/menu/settings.gd") as Script
+	var section := "addon_" + look.get_slice("/", 0).replace("-", "_")
+	return look.contains("/") and settings.call(&"has_value", section, "pcss") and settings.call(&"get_value", section, "pcss") == true
+
+
+## The filter prepare_filter set, -1 without one (or with --shadow-filter-early=off).
+static func prepared() -> int:
+	return _filter_want if filter_early else -1
+
+
+## The menu's backdrop: filter `f` (-1: the quality's own) whatever its quality; with `q`, a quality that has a fixed blur,
+## the blur keeps that quality's edge as wide as with its own filter.
+func keep_filter(f: int, q := "") -> void:
+	filter_override = f
+	blur_override = 0.0
+	if f >= 0 and q != "":
+		var s := spec_for(q)
+		if s.has("blur"):
+			blur_override = float(s["blur"]) * float(QUALITY_RADIUS[int(s["filter"])]) / float(QUALITY_RADIUS[f])
+
+
+## The quality a game starts with, before the look asks for its shadows (nothing is set in the renderer).
+func start_with(q: String) -> void:
+	if filter_early and not legacy:
+		quality = q if QUALITY.has(q) else "high"
+		spec = spec_for(quality)
+
+
+## The renderer's filter: at the end of this frame's work, so only the last one asked for counts.
+static func _ask_filter(f: int) -> void:
+	if not filter_early:
+		_filter_want = f
+		_set_filter()
+		return
+	if _filter_want == f:
+		return
+	_filter_want = f
+	_set_filter.call_deferred()
+
+
+static func _set_filter() -> void:
+	if _filter_want == _rs_filter and filter_early:
+		return
+	_rs_filter = _filter_want
+	filter_calls += 1
+	RenderingServer.directional_soft_shadow_filter_set_quality(_rs_filter)
+
+
 ## The shadows as they were before this fitting (--legacy-render, --probe-variants' "legacy render").
 func apply_legacy() -> void:
 	set_process(false)
@@ -217,9 +297,8 @@ func apply_legacy() -> void:
 		_rs_atlas = legacy_atlas
 		atlas_calls += 1
 		RenderingServer.directional_shadow_atlas_set_size(legacy_atlas, true)
-	if RenderingServer.SHADOW_QUALITY_SOFT_LOW != _rs_filter:
-		_rs_filter = RenderingServer.SHADOW_QUALITY_SOFT_LOW
-		RenderingServer.directional_soft_shadow_filter_set_quality(_rs_filter)
+	if RenderingServer.SHADOW_QUALITY_SOFT_LOW != _filter_want:
+		_ask_filter(RenderingServer.SHADOW_QUALITY_SOFT_LOW)
 	sun.directional_shadow_max_distance = 150.0
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS if quality == "low" else DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.directional_shadow_split_1 = 0.1
@@ -243,9 +322,8 @@ func apply_spec(s: Dictionary) -> void:
 	sun.directional_shadow_blend_splits = bool(spec["blend"])
 	sun.directional_shadow_fade_start = float(spec["fade"])
 	_applied_filter = filter_now()
-	if _applied_filter != _rs_filter:
-		_rs_filter = _applied_filter
-		RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
+	if _applied_filter != _filter_want:
+		_ask_filter(_applied_filter)
 	_fit(true)
 	apply_soft(true)
 	Visuals.configure_sun_contact_shadows(sun, Visuals.sscs_active() and ContactShade.enabled, float(SSCS_BLUR.get(quality, 0.5)))
@@ -268,9 +346,8 @@ func set_filter_override(q: int) -> void:
 	if sun == null or legacy:
 		return
 	_applied_filter = filter_now()
-	if _applied_filter != _rs_filter:
-		_rs_filter = _applied_filter
-		RenderingServer.directional_soft_shadow_filter_set_quality(_applied_filter)
+	if _applied_filter != _filter_want:
+		_ask_filter(_applied_filter)
 	apply_soft(true)
 
 
@@ -294,10 +371,9 @@ func apply_soft(force := false) -> void:
 	if sun == null or legacy:
 		return
 	var f := filter_now()
-	if f != _applied_filter or f != _rs_filter:
+	if f != _applied_filter or f != _filter_want:
 		_applied_filter = f
-		_rs_filter = f
-		RenderingServer.directional_soft_shadow_filter_set_quality(f)
+		_ask_filter(f)
 	var pcss := sun_size > 0.0
 	if not is_equal_approx(sun.light_angular_distance, sun_size):
 		sun.light_angular_distance = sun_size

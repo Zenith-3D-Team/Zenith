@@ -9,6 +9,7 @@ extends SceneTree
 
 const Rockets := preload("res://scripts/world/rockets.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
+const RocketVfx := preload("res://scripts/world/rocket_vfx.gd")
 
 var fails := 0
 
@@ -17,6 +18,9 @@ class FakeWorld:
 	extends RefCounted
 	var working := {}
 	var silo_positions := {}
+
+	func has_near(_type: String, _at: Vector2, _radius: float) -> bool:
+		return true
 
 
 class FakeMovers:
@@ -91,5 +95,20 @@ func _run() -> void:
 		var sh = layer._vfx.get_shaft(77)
 		_check(is_equal_approx(sh.lift, clampf(float(s["lift"]), 0.0, 1.0)) and is_equal_approx(sh.clamps, clampf(float(s["clamps"]), 0.0, 1.0)),
 			"the shaft holds the silo's last lift and clamps (%.3f/%.3f vs %.3f/%.3f)" % [sh.lift, sh.clamps, float(s["lift"]), float(s["clamps"])])
+	# A launch: fire in the shaft and no cloud over the pad, as in Factorio; the cloud with --launch-cloud=old.
+	for cloud: bool in [false, true]:
+		RocketVfx.launch_cloud = cloud
+		layer._vfx.reset()
+		layer._on_launch(1, at, "nauvis")
+		var most := 0
+		for f in 270:  # nine seconds: the engines start and it lets go
+			layer._update_launches(1.0 / 30.0)
+			layer._vfx.step(1.0 / 30.0)
+			most = maxi(most, layer._vfx._smoke_shown)
+		_check((most > 40) == cloud and (most == 0) != cloud, "a rocket lifts off with %d puffs round it, cloud %s" % [most, cloud])
+		for l: Dictionary in layer._launches:
+			(l["node"] as Node3D).queue_free()
+			(l["light"] as Node).queue_free()
+		layer._launches.clear()
 	print("SILO SHAFT FAILS: %d" % fails)
 	quit(1 if fails > 0 else 0)

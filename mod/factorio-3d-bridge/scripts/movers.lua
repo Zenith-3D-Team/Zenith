@@ -12,6 +12,9 @@ local perf = require("scripts.perf")
 local obs_cache = require("scripts.obs_cache")
 local robots = require("scripts.robots")
 local tracker = require("scripts.tracker")
+local teams = require("scripts.map_teams")
+local machine_state = require("scripts.machine_state")
+local flight = require("scripts.flight")
 
 local M = {}
 
@@ -86,6 +89,9 @@ M.counts = { mv_scans = 0, st_refreshes = 0, splitter_checks = 0, splitter_bs_sk
 -- searches again): with two clients one list for both gave each the other's movers, or searched
 -- again every tick.
 local scans = setmetatable({}, { __mode = "k" })
+-- The same for the resting units' facings (rests_of) and the vehicles' colours sent (send_paints).
+local rests = setmetatable({}, { __mode = "k" })
+local paints = setmetatable({}, { __mode = "k" })
 -- (gc_lean) Reusable scratch arrays (the cached animated-entity lists live in storage, s.st_scan).
 local animated_set
 local mv_live = {}
@@ -125,7 +131,7 @@ end
 local function is_animated_type(t)
   if not animated_set then
     animated_set = {}
-    for _, ty in ipairs(registry.animated_types()) do
+    for _, ty in ipairs(registry.machine_types()) do
       animated_set[ty] = true
     end
   end
@@ -143,6 +149,11 @@ tracker.listeners[#tracker.listeners + 1] = function(entity)
     if s and s.gate_scan then
       s.gate_dirty = true
     end
+  end
+  -- A plane that takes off or lands is another entity from one tick to the next (flight.lua): looked for at once,
+  -- or it would be away until the next search.
+  if t == "car" and flight.swaps(entity.name) then
+    M.wake()
   end
   if is_animated_type(t) then
     local s = storage.f3d
@@ -245,6 +256,8 @@ local function movers_in_focus(surface, s)
     s.mv_near_tick = t
     if perf.on("one_search") then
       scan.by, s.mv_scan.kinds = by_kind(found)
+      -- (The rolling stock itself: what trains.lua puts in storage goes by these, never by a peer's own list.)
+      s.mv_scan.tr = scan.by.tr
     end
     budget.learn("mvscan", SCAN_BASE + #scan.list * SCAN_PRICE)
     return scan.list
@@ -439,12 +452,15 @@ function M.reset()
   end
   if storage.f3d then
     scans[storage.f3d] = nil
+    rests[storage.f3d] = nil
+    paints[storage.f3d] = nil
     storage.f3d.st_scan = nil
     storage.f3d.mv_scan = nil
     storage.f3d.mv_near_tick = nil
     storage.f3d.gate_scan = nil
     storage.f3d.gate_dirty = nil
     storage.f3d.lamp_sig_t = nil
+    machine_state.reset(storage.f3d)
   end
 end
 
@@ -556,6 +572,132 @@ local function with_pip_movers(surface, s, found)
   return out or found
 end
 
+-- A unit (biter, spitter) that walks shows its way by its steps; one that stands still doesn't, and every
+-- resting nest guard faced north in the client. So its `orientation` goes out while it stands (and the first time
+-- it is seen), -1 as before while it walks: read when it stops, then every REST_READ ticks. Module-local, by client
+-- state: it only decides what is sent.
+local RESTING = { unit = true }
+local REST_READ = 30
+local REST_KEEP = 600
+
+local function rest_orientation(by, e, unit, x, y, t)
+  local r = by[unit]
+  if not r then
+    r = { x, y, math.floor(e.orientation * 1000 + 0.5), t, t }
+    by[unit] = r
+    return r[3]
+  end
+  r[5] = t
+  if r[1] ~= x or r[2] ~= y then
+    r[1], r[2], r[3] = x, y, -1
+    return -1
+  end
+  if r[3] < 0 or t - r[4] >= REST_READ then
+    r[3], r[4] = math.floor(e.orientation * 1000 + 0.5), t
+  end
+  return r[3]
+end
+
+-- This client's resting units, those not seen for REST_KEEP ticks forgotten.
+local function rests_of(s, t)
+  local k = rests[s]
+  if not k or t < k.swept then
+    k = { swept = t, by = {} }
+    rests[s] = k
+  elseif t - k.swept >= REST_KEEP then
+    k.swept = t
+    for unit, r in pairs(k.by) do
+      if t - r[5] >= REST_KEEP then
+        k.by[unit] = nil
+      end
+    end
+  end
+  return k.by
+end
+
+-- `vc`: the colours of the cars, tanks and spidertrons near the focus, when one is first seen or changes, and the
+-- whole list again PAINT_SOON ticks after a change and every PAINT_AGAIN ticks (the message may be lost). One without a
+-- colour is named too: the client may still hold the one it had, a driver's who got out while it was out of sight. A car shows its driver's colour, else its
+-- passenger's, else its own (LuaEntity.color); a new spidertron's own is orange. Module-local, by client state.
+local PAINTED = { car = true, ["spider-vehicle"] = true }
+local PAINT_EVERY = 10
+local PAINT_AGAIN = 300
+local PAINT_SOON = 30
+local PAINTS_PER_MESSAGE = 150
+
+local function rider_color(e, method)
+  local ok, rider = pcall(function() return e[method]() end)
+  if not (ok and rider and rider.valid) then
+    return nil
+  end
+  local rd = storage.f3d.remote_drive
+  if rd and rd.driver == rider then
+    return nil
+  end
+  local okc, c = pcall(get_entity_color, rider)
+  return okc and type(c) == "table" and c or nil
+end
+
+-- 0xRRGGBB and the alpha 0-255 (Factorio tints with it: at a half, half the bare picture shows through), -1, 0 for none.
+local function paint_of(e)
+  local c = e.type == "car" and (rider_color(e, "get_driver") or rider_color(e, "get_passenger")) or nil
+  if not c then
+    local ok, own = pcall(get_entity_color, e)
+    c = ok and own or nil
+  end
+  if type(c) ~= "table" then
+    return -1, 0
+  end
+  local r, g, b, a = tonumber(c.r or c[1]) or 0, tonumber(c.g or c[2]) or 0, tonumber(c.b or c[3]) or 0, tonumber(c.a or c[4])
+  -- (A Color is 0-1, or 0-255 when any part is over 1.)
+  local scale = (r > 1 or g > 1 or b > 1 or (a or 0) > 1) and 1 or 255
+  return color_part(r, scale) * 65536 + color_part(g, scale) * 256 + color_part(b, scale), a and color_part(a, scale) or 255
+end
+
+-- `list`: {unit, entity} of the vehicles sent.
+local function send_paints(s, list, t)
+  local k = paints[s]
+  if not k or t < k.again - PAINT_AGAIN then
+    k = { again = t, sent = {} }
+    paints[s] = k
+  end
+  k.next = t + PAINT_EVERY
+  local whole = t >= k.again
+  local was, now = k.sent, whole and {} or k.sent
+  local flat, changed = {}, false
+  for i = 1, #list do
+    local unit = list[i][1]
+    local rgb, alpha = paint_of(list[i][2])
+    local key = rgb * 256 + alpha
+    if was[unit] ~= key then
+      changed = true
+    end
+    if whole or was[unit] ~= key then
+      local n = #flat
+      flat[n + 1], flat[n + 2], flat[n + 3] = unit, rgb, alpha
+    end
+    now[unit] = key
+  end
+  k.sent = now
+  if changed then
+    k.again = whole and t + PAINT_SOON or math.min(k.again, t + PAINT_SOON)
+  elseif whole then
+    k.again = t + PAINT_AGAIN
+  end
+  for first = 1, #flat, PAINTS_PER_MESSAGE * 3 do
+    local part = {}
+    for i = first, math.min(#flat, first + PAINTS_PER_MESSAGE * 3 - 1) do
+      part[#part + 1] = flat[i]
+    end
+    transport.send_now({ t = "vc", l = part })
+  end
+end
+
+local function paints_due(s, t)
+  local k = paints[s]
+  return not k or t >= k.next or t < k.next - PAINT_EVERY
+end
+
 local function send_movers(surface, s, every)
   local found = map.view_only(with_pip_movers(surface, s, movers_in_focus(surface, s)))
   local tp = profile.start()
@@ -577,20 +719,46 @@ local function send_movers(surface, s, every)
   local n = 0
   local pu, pe, px, py = 0, 0, 0, 0
   local rd_driver = s.remote_drive and s.remote_drive.driver or nil
+  local t = game.tick
+  local resting = rests_of(s, t)
+  local vehicles = paints_due(s, t) and {} or nil
+  local robots_on = robots.active()
   for _, e in pairs(found) do
     local unit = e.unit_number or ids[e]
-    if unit and e ~= rd_driver and (not robots.active() or (e.type ~= "logistic-robot" and e.type ~= "construction-robot")) then
-      local eid = info[e]
+    local eid, ty, robot
+    if unit and e ~= rd_driver then
+      eid = info[e]
+      if eid then
+        robot = eid[5]
+      else
+        ty = e.type  -- (a mover's type never changes: read once, kept in eid[5] or as `false`)
+        robot = eid == false or ty == "logistic-robot" or ty == "construction-robot"
+      end
+      if robot and robots_on then
+        info[e] = eid or false
+      end
+    end
+    if unit and e ~= rd_driver and not (robot and robots_on) then
       if not eid then
-        eid = { registry.entity_id(e.name), oriented[e.type] or false }
+        ty = ty or e.type
+        eid = { registry.entity_id(e.name), oriented[ty] or false, RESTING[ty] or false, PAINTED[ty] or false, robot }
         info[e] = eid
       end
       local mx, my = obs_cache.pos_xy(e, unit)
       local x, y = fixed(mx), fixed(my)
+      local turned = -1
+      if eid[2] then
+        turned = floor(e.orientation * 1000 + 0.5)
+      elseif eid[3] then
+        turned = rest_orientation(resting, e, unit, x, y, t)
+      end
+      if vehicles and eid[4] then
+        vehicles[#vehicles + 1] = { unit, e }
+      end
       if bin then
         local at = n * MV_STRIDE
         flat[at + 1], flat[at + 2], flat[at + 3], flat[at + 4] = unit, eid[1], x, y
-        flat[at + 5] = eid[2] and floor(e.orientation * 1000 + 0.5) or -1
+        flat[at + 5] = turned
         n = n + 1
         if unit > INT32_MAX then
           wide[math.ceil(n / MOVERS_PER_MESSAGE)] = true
@@ -604,12 +772,12 @@ local function send_movers(surface, s, every)
         pu, pe, px, py = unit, eid[1], x, y
         local at = n * MV_STRIDE
         flat[at + 1], flat[at + 2], flat[at + 3], flat[at + 4] = a, b, c, d
-        flat[at + 5] = eid[2] and floor(e.orientation * 1000 + 0.5) or -1
+        flat[at + 5] = turned
         n = n + 1
       else
         local tail = ""
-        if eid[2] then
-          tail = "," .. floor(e.orientation * 1000 + 0.5)
+        if turned >= 0 then
+          tail = "," .. turned
         end
         local a, b, c, d = unit, eid[1], x, y
         -- (A part's first record is written whole, the rest as differences from the one before.)
@@ -669,6 +837,9 @@ local function send_movers(surface, s, every)
   for k = used + 1, #list do
     list[k] = nil
   end
+  if vehicles then
+    send_paints(s, vehicles, t)
+  end
   profile.stop("mv.send", tp)
 end
 
@@ -684,7 +855,7 @@ end
 
 -- Entities that report more than working or not (PROTOCOL.md, `st`). Signals: 1 green, 2 yellow,
 -- 3 red, 4 blue (a chain signal with some exits open). Accumulators: 1 charging, 2 discharging.
--- Power switches: 1 on.
+-- Power switches: 1 on. Train stops: stop_lights.
 local signal_states, chain_states  -- from defines, on first use
 
 local function signal_colour(e)
@@ -762,7 +933,34 @@ local function lamp_state(e, unit)
   return 0
 end
 
+local function get_trains_count(e)
+  return e.trains_count
+end
+
+local function get_stopped_train(e)
+  return e.get_stopped_train()
+end
+
+-- What a train stop's two lights show: 0 on no rail, 1 free, 2 a train on its way here (or through here), 3 a train
+-- standing here, 4 switched off by the circuit network (with a train standing here too).
+local function stop_lights(e, unit)
+  local es, status = defines.entity_status, obs_cache.status(e, unit)
+  if status == es.not_connected_to_rail then
+    return 0
+  elseif status == es.disabled_by_control_behavior then
+    return 4
+  end
+  -- (trains_count holds the one standing here too, so an unused stop, the most common, costs one more read.)
+  local ok, n = pcall(get_trains_count, e)
+  if not ok or not n or n == 0 then
+    return 1
+  end
+  local okt, train = pcall(get_stopped_train, e)
+  return okt and train and 3 or 2
+end
+
 local STATE_OF = {
+  ["train-stop"] = stop_lights,
   lamp = lamp_state,
   ["rail-signal"] = signal_colour,
   ["rail-chain-signal"] = signal_colour,
@@ -1141,10 +1339,11 @@ local function send_states(surface, s, strip)
   if throttle_on then
     spl_pre, spl_pick = prepare_splitters(s, found_lists, sig, bs_sig)
   end
+  local hidden = teams.filter() -- (map_teams.lua: one hidden counts as not found, and goes again once in sight)
   for _, e in pairs(found) do
     -- (N3) An invalid one in the cached list is skipped, not a reason to rescan: storage's dirty
     -- flag is the tracker's alone.
-    local unit = obs_cache.valid(e) and e.unit_number
+    local unit = obs_cache.valid(e) and not (hidden and hidden(e)) and e.unit_number
     if unit then
       local state_of = STATE_OF[e.type]
       local on
@@ -1255,7 +1454,8 @@ end
 
 local function state_region(surface, s, region)
   local low_ok = perf.on("st_low_power")
-  local types = registry.animated_types()
+  local mst = machine_state.begin(s, region)
+  local types = mst and registry.machine_types() or registry.animated_types()
   local sent = s.working
   local sig = s.split_sig or {}
   s.split_sig = sig
@@ -1292,11 +1492,12 @@ local function state_region(surface, s, region)
   end
   local spl_tick = s.st_spl_tick
   local bs = s.bs
+  local hidden = teams.filter() -- (as send_states)
   for _, found in ipairs(found_lists) do
     for _, e in pairs(found) do
       -- (N3) Skipped only: rc.dirty comes from the tracker (storage), not from the list.
       local valid = obs_cache.valid(e)
-      local unit = valid and e.unit_number
+      local unit = valid and not (hidden and hidden(e)) and e.unit_number
       -- (One on the edge of two boxes is found by both: once is enough.)
       if unit and not mine[unit] then
         mine[unit] = true
@@ -1316,6 +1517,10 @@ local function state_region(surface, s, region)
             read = read + w
             record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
           end
+        elseif registry.STATUS_ONLY[etype] then
+          if mst then  -- (switched off, they stay in the list kept until its next search)
+            machine_state.see(mst, e, unit, etype, obs_cache.status(e, unit))
+          end
         else
           local state_of = STATE_OF[etype]
           local on
@@ -1323,7 +1528,11 @@ local function state_region(surface, s, region)
             local ok, v = pcall(state_of, e, unit)
             on = ok and v or 0
           else
-            on = status_on(obs_cache.status(e, unit), low_ok) and 1 or 0
+            local status = obs_cache.status(e, unit)
+            on = status_on(status, low_ok) and 1 or 0
+            if mst then
+              machine_state.see(mst, e, unit, etype, status)
+            end
           end
           local changed = record_state_change(unit, on, sent, slice_on, rmod, rphase, changes)
           if etype == "lamp" then
@@ -1357,10 +1566,16 @@ local function state_region(surface, s, region)
       if spl_tick then
         spl_tick[unit] = nil
       end
+      if mst then
+        machine_state.forget(mst, unit)
+      end
     end
   end
   s.st_in[region] = mine
   send_state_changes(changes, lc, ao, region == 0)
+  if mst then
+    read = read + machine_state.finish(mst)
+  end
   if perf.on("budget_account") and read > 0 then
     budget.spend(math.ceil(read * 0.25), "st")
   end
@@ -1516,12 +1731,13 @@ local function send_gates(surface, s)
   local now = looked and {} or nil
   local changes = {}
   local lean = perf.on("gc_lean")
+  local hidden = teams.filter()
   for _, e in pairs(gates) do
     local valid = obs_cache.valid(e)
     if not valid and lean then
       s.gate_dirty = true
     end
-    local unit = valid and e.unit_number
+    local unit = valid and not (hidden and hidden(e)) and e.unit_number
     if unit then
       local ok, v = pcall(gate_state, e)
       if ok then
@@ -1560,6 +1776,7 @@ local function states_tick_body(surface, s)
     return
   end
   s.st_at, s.st_in, s.st_far, s.st_next = nil, nil, nil, nil
+  machine_state.stop(s)
   if settings.global["f3d-spread-jobs"].value then
     -- (The strips on the ticks after the due one; a new due run starts over.)
     if rate.due("st", STATE_INTERVAL) then

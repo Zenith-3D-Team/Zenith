@@ -13,6 +13,9 @@ extends Node
 ## the settings: `limit()` gives each knob's value under the player's, which main.gd applies.
 ## Ticks that stop altogether (a save, the game paused) are not slowness and are skipped.
 ##
+## That is --governor-recover=old. By default (=fast) see "Quick recovery" below: a 30 s fight costs at most two cheap
+## steps, a step that bought nothing is taken back at once, and they come back several at a time.
+##
 ## It also keeps the bridge's work budget per tick (budget.lua) to the room the game has, before
 ## anything is asked: a big request (a map zoom, a jump, another planet's remote view) is worked
 ## through within that budget, so it can't make a slow tick when it comes, it only fills in more
@@ -165,6 +168,17 @@ var budget_fast := Settings.arg_value("--budget-fast=") != "off"
 var _fast_samples: Array = []  # [seconds, tick], the last BUDGET_FAST_WINDOW plus a frame
 var _fast_since := 1e9
 var fast_cuts := 0  # how many the fast rule made (tests, the F4 log)
+## --governor-short-pause=on|off (on): an autosave stops the game for 0.2 to 0.8 s, too short for the pause check in
+## _measure(): the 3 s reading fell to 52 UPS and the bridge's work budget to a fifth, for about 13 s. Such a standstill
+## (PAUSE_LEAST seconds or more lost at one place) is now taken out of the readings, and the budget is cut only in a
+## frame in which a tick came, so not while the game stands. One in PAUSE_AGAIN seconds: a game that stops again and
+## again is slow. Off: as before.
+const PAUSE_LEAST := 0.2
+const PAUSE_AGAIN := 30.0
+var short_pause := Settings.arg_value("--governor-short-pause=") != "off"
+var _still := 0.0  # seconds since a tick came
+var _still_tick := -1  # the one that came last
+var _pause_at := -1e9
 ## The first load (see the top): how much of the belt item distance loaded still counts as one, the
 ## seconds after it before the UPS is judged again, and the budget's floor meanwhile.
 const BIG_LOAD := 0.75
@@ -205,9 +219,323 @@ var belts_last := Settings.arg_value("--governor-belts-last=") != "off":
 	set(v):
 		belts_last = v
 		_sync_steps()
+## --governor-belt-floor=on|off (on; the owner's rule: belts are cut last): the belts' distances (`near`, `far`) are never
+## held under what is on screen and BELT_FLOOR_AHEAD tiles more, so a running character's view finds its belts loaded
+## (8.9 tiles a second: over 2 s ahead). At the steps' own ends, 48 and 32 tiles, with 29 on screen, 2 to 7 % and over
+## 90 % of the belts came into view before the bridge had sent them, empty for a second or more. Steps under the floor
+## change nothing and are passed over (_changes_at). Off: down to 48 and 32, as before.
+const BELT_FLOOR_AHEAD := 20.0
+const BELT_FLOOR_MAX := 320.0  # (the shipped Belt item distance: zoomed far out the floor stops there)
+const BELT_FLOOR_STEP := 8.0
+var belt_floor_on := Settings.arg_value("--governor-belt-floor=") != "off"
+var belt_floor_least := float(Settings.arg_value("--governor-belt-floor=").to_int())  # =<tiles>: at least so many (to compare)
+var belt_floor := 0.0  # tiles; 0 until the view is known
 ## The steps in the order they are taken (STEPS / STEPS_V2, or with belts_last the outer belts' steps last).
-var steps: Array = order(Settings.arg_value("--governor-belts-last=") != "off", Settings.arg_value("--governor-v2=") != "off")
+var steps: Array = ladder(Settings.arg_value("--governor-belts-last=") != "off", Settings.arg_value("--governor-v2=") != "off",
+	Settings.arg_value("--governor-recover=") != "old")
 var _active: Array = _empty_active(steps.size())
+
+## Quick recovery (--governor-recover=fast|old, fast). Measured on the owner's PC: a 30 s dip in a fight took the
+## steps to 9 of 19 in 25 s, and at one step back every 30 to 240 s they were still held 20 minutes later at 60 UPS.
+## The bridge can't tell its own ms (Lua can't read a clock), so room and gain are both judged by the UPS.
+##   - Down, quick: a mean under FAST_QUICK_UNDER over FAST_QUICK s takes update level 1, after as long again the
+##     minimap: a slower game for half a minute is worse than one cheap step. A dip of under 5 s takes nothing.
+##   - Down, slow: FAST_BANK s under LOW (time at speed counts back off), or about 7 s under FAR_BELOW, then one step,
+##     judged FAST_SETTLE s later, the next after as long again. Only this takes anything beyond the two quick steps;
+##     a third step waits for FAST_LONG s of low however deep.
+##     The order is NEAR_LAST's: the belts' distances near the end (never under what is on screen), and rate levels 2
+##     and 3 after everything: they leave holes in full belt lanes (the bridge's edge reports stop at level 2). They
+##     are first back, and not tried while no other step is held (slowness that is not the client's).
+##   - Each step is judged: the mean of the 1 s readings of the FAST_JUDGE s before and after, against their scatter.
+##     Bought (FAST_GAIN or more, and FAST_SURE times the scatter's error): kept. Bought nothing (less, with little
+##     scatter): taken back at once, left alone for a while, and the next one tried instead. Undecided (the scatter
+##     too large, or the load clearly grew): a cheap step is kept, a belt step (the belts' distances, rate 2 and 3)
+##     is taken back. A belt step is bought only at FAST_SURE_BELT errors and with every reading after it above every
+##     one before; after a belt step is taken back, no other belt step straight after it.
+##   - Up: FAST_UP_HOLD s at FAST_UP_AT gives back half of what is held, again every few seconds (the two quick steps
+##     together).
+##   - If a give-back brings the dip back (HOLD_DOWN_AFTER_UP s low within AFTER_UP s), it is taken again, the next
+##     one waits (FAST_WAIT, doubling to FAST_WAIT_MAX) and gives back half as much; each give-back that holds, and
+##     each FAST_FORGET s, forgets one.
+## Off (old): one step at a time both ways, HOLD_UP to HOLD_UP_MAX, NO_GAIN at the last step, as before.
+var recover_fast := Settings.arg_value("--governor-recover=") != "old":
+	set(v):
+		recover_fast = v
+		_sync_steps()
+const NEAR_LAST := [["rate", 1], ["map", 2.0], ["entity", 128], ["map", 4.0], ["entity", 96], ["view", 7], ["fps", 45],
+	["view", 5], ["updates", 3000], ["updates", 1500], ["entity", 64], ["near", 96], ["near", 64], ["near", 48],
+	["far", 96], ["far", 64], ["far", 32], ["rate", 2], ["rate", 3]]
+const FAST_BANK := 40.0  # s of low (less the time at speed since) before a step of the slow rule
+const FAST_DEEP := 6.0  # and under FAR_BELOW the low counts this many times: a step after about 7 s
+const FAST_SETTLE := 6.0
+const FAST_SETTLE_FAR := 5.0  # under FAR_BELOW
+const FAST_JUDGE := 5.0  # s of 1 s readings before and after a step that its gain is judged by
+const FAST_GAIN := 0.7  # UPS a step must buy
+const FAST_SURE := 2.0  # standard errors a gain must stand out by to count
+const FAST_SURE_BELT := 4.0  # and for a belt step: few readings, and neighbours alike, can look steady by chance
+const FAST_NOISE := 1.5  # UPS: with FAST_SURE errors under this, a gain under FAST_GAIN is believed
+const FAST_WORSE := 2.0  # a mean this much lower: the load grew, the step can't be judged
+const FAST_QUICK := 8.0  # s: a mean this long under FAST_QUICK_UNDER takes a cheap step (update level 1, then the minimap)
+const FAST_QUICK_UNDER := 57.0
+const FAST_QUICK_END := 55.0  # and the first and last 2 s of it under this: the slowness lasted, it wasn't a spike
+const FAST_UP_AT := 58.5
+const FAST_UP_HOLD := 5.0
+const FAST_WAIT := 20.0
+const FAST_WAIT_MAX := 160.0
+const FAST_FORGET := 240.0
+const FAST_SKIP := 300.0  # a step that bought nothing is not tried again for this long, doubling
+const FAST_SKIP_MAX := 1200.0  # (forgotten once that long again has passed)
+var _bank := 0.0  # see FAST_BANK
+const FAST_LONG := 36.0  # s of low, unweighted, before more than two steps are held: longer than a fight
+var _slow := 0.0
+var _trial := -1  # the step just taken, not yet judged
+var _trial_before := Vector3.ZERO  # (mean, variance, readings) of the 1 s readings before it
+var _scatter := 0.0  # the readings' variance, averaged over the last judged steps (one quiet window isn't a quiet PC)
+var _scatter_n := 0
+var _range := Vector2.ZERO  # lowest and highest reading of the last _spread
+var _before_max := 0.0  # the highest one before the step on trial
+var _skip := {}  # step index -> [not before, seconds]
+var _batch: Array = []  # the steps of the last give-back, watched for AFTER_UP s
+var _batch_at := -1e9
+var _fails := 0  # give-backs that brought the dip back, less one per FAST_FORGET s
+var _fail_at := -1e9
+var _up_after := -1e9
+
+
+## The ladder as taken: `order`, and with quick recovery (and belts last) sorted as NEAR_LAST.
+static func ladder(last: bool, v2: bool, fast: bool) -> Array:
+	var out := order(last, v2)
+	if not fast or not last:
+		return out
+	var ranked: Array = []
+	for i in out.size():
+		var rank := -100 + i  # (not in NEAR_LAST: the full-view shares, first as before)
+		for j in NEAR_LAST.size():
+			if NEAR_LAST[j][0] == out[i][0] and is_equal_approx(float(NEAR_LAST[j][1]), float(out[i][1])):
+				rank = j
+				break
+		ranked.append([rank, out[i]])
+	ranked.sort_custom(func(a: Array, b: Array) -> bool: return int(a[0]) < int(b[0]))
+	return ranked.map(func(e: Array) -> Array: return e[1])
+
+
+func _forget_fast() -> void:
+	_trial = -1
+	_skip = {}
+	_batch = []
+	_fails = 0
+	_up_after = -1e9
+	_bank = 0.0
+	_slow = 0.0
+	_scatter = 0.0
+	_scatter_n = 0
+
+
+func _judge_fast(low: bool, delta: float) -> void:
+	if low:
+		_bank = minf(FAST_BANK, _bank + delta * (FAST_DEEP if ups < FAR_BELOW else 1.0))
+	else:
+		_bank = maxf(0.0, _bank - delta)
+	_slow = clampf(_slow + (delta if low else -delta), 0.0, FAST_BANK)
+	if _fails > 0 and _clock - _fail_at >= FAST_FORGET:
+		_fails -= 1
+		_fail_at = _clock
+	if not _batch.is_empty() and _clock - _batch_at < AFTER_UP and low:
+		if _low_for >= HOLD_DOWN_AFTER_UP:
+			_retake()
+		return
+	var settle := FAST_SETTLE_FAR if ups < FAR_BELOW else FAST_SETTLE
+	if _trial >= 0 and _since_step >= settle:
+		var judged := _trial
+		_trial = -1
+		if _active[judged]:
+			var after := _spread(FAST_JUDGE)
+			var gain := after.x - _trial_before.x
+			var variance := (after.y * (after.z - 1.0) + _trial_before.y * (_trial_before.z - 1.0)) / maxf(after.z + _trial_before.z - 2.0, 1.0)
+			_scatter_n = mini(_scatter_n + 1, 10)
+			_scatter = lerpf(_scatter, variance, 1.0 / _scatter_n)
+			variance = maxf(variance, _scatter)
+			var error := sqrt(variance / after.z + variance / _trial_before.z)
+			var verdict := judge(gain, error, FAST_SURE_BELT if _belt_step(judged) else FAST_SURE)
+			if verdict > 0 and _belt_step(judged) and _range.x <= _before_max:
+				verdict = 0  # (a belt step: every reading after it above every one before)
+			if verdict < 0 and not low and not _belt_step(judged):
+				verdict = 0  # (at speed again: a cheap step comes back by the give-back)
+			print("[governor-judge] step %s %s: %+.1f UPS, error %.1f: %s" % [steps[judged][0], str(steps[judged][1]), gain, error,
+				"bought" if verdict > 0 else ("nothing" if verdict < 0 else "undecided")])
+			if verdict < 0 or (verdict == 0 and _belt_step(judged)):
+				var wait := FAST_SKIP
+				if _skip.has(judged) and _clock - float(_skip[judged][0]) < float(_skip[judged][1]):
+					wait = minf(float(_skip[judged][1]) * 2.0, FAST_SKIP_MAX)
+				_skip[judged] = [_clock + wait, wait]
+				_active[judged] = false  # (the next one is chosen without it)
+				var other := _next_down() if low else -1
+				_active[judged] = true
+				if other >= 0 and not _quick_step(other) and _bank < FAST_BANK - 0.05:
+					other = -1  # (a dip too short for the slow rule: nothing in place of a quick step)
+				if other >= 0 and _belt_step(other):
+					other = -1  # (not one belt step straight after another: full belts between two trials)
+				_take(other, judged, "%s (%+.1f UPS), game at %.1f UPS" % [
+					"a step bought nothing" if verdict < 0 else "can't tell what a belt step bought", gain, after.x])
+				return
+	var quick := -1
+	if level < 2 and _since_step >= FAST_QUICK and _quick_low():
+		quick = _next_down()
+	if quick >= 0 and _quick_step(quick):
+		_take(quick, -1, "game under %d UPS for %d s" % [roundi(FAST_QUICK_UNDER), roundi(FAST_QUICK)])
+	elif low and _bank >= FAST_BANK - 0.05 and _since_step >= settle and (level < 2 or _slow >= FAST_LONG):
+		var next := _next_down()
+		if next >= 0:
+			_take(next, -1, "game at %.1f UPS for %d s" % [ups, roundi(_low_for)])
+			_bank = FAST_BANK - settle  # the overload is known: the next one after another `settle` s of it
+	elif _trial < 0 and level > 0 and _high_for >= FAST_UP_HOLD and _since_step >= FAST_UP_HOLD and _clock >= _up_after:
+		_give_back()
+
+
+## 1: the step bought UPS; -1: it bought nothing; 0: can't be told. `gain` is the mean after less the mean before,
+## `error` their standard error.
+static func judge(gain: float, error: float, sure: float = FAST_SURE) -> int:
+	if gain < -FAST_WORSE:
+		return 0
+	if gain >= FAST_GAIN and gain >= sure * error:
+		return 1
+	if (gain < FAST_GAIN and FAST_SURE * error <= FAST_NOISE) or gain + FAST_SURE * error < FAST_GAIN:
+		return -1
+	return 0
+
+
+## The 1 s UPS readings of the last `window` s: their mean, variance and number.
+func _spread(window: float) -> Vector3:
+	var values: Array = []
+	var j := _samples.size() - 1
+	while j > 0 and _clock - float(_samples[j][0]) < window - 0.5:
+		var k := j - 1
+		while k > 0 and float(_samples[j][0]) - float(_samples[k][0]) < 0.99:
+			k -= 1
+		var secs := float(_samples[j][0]) - float(_samples[k][0])
+		if secs < 0.99:
+			break
+		values.append((int(_samples[j][1]) - int(_samples[k][1])) / secs)
+		j = k
+	if values.size() < 2:
+		_range = Vector2(0.0, 1000.0)
+		return Vector3(ups, 100.0, 2.0)  # (nothing to judge by: undecided)
+	_range = Vector2(values.min(), values.max())
+	var mean := 0.0
+	for v: float in values:
+		mean += v / values.size()
+	var sum := 0.0
+	for v: float in values:
+		sum += (v - mean) * (v - mean)
+	return Vector3(mean, sum / (values.size() - 1), values.size())
+
+
+## A step cheap enough for a dip of seconds: update level 1 and the minimap. Nothing that shows on a belt.
+func _quick_step(i: int) -> bool:
+	return steps[i][0] == "map" or (steps[i][0] == "rate" and int(steps[i][1]) == 1)
+
+
+## The game clearly slow for FAST_QUICK s: the mean under FAST_QUICK_UNDER and the means of its first and last 2 s
+## under FAST_QUICK_END, which a dip of under 5 s cannot do to both.
+func _quick_low() -> bool:
+	if _samples.is_empty() or _clock - float(_samples[0][0]) < FAST_QUICK:
+		return false
+	for part: Array in [[FAST_QUICK, 0.0, FAST_QUICK_UNDER], [FAST_QUICK, FAST_QUICK - 2.0, FAST_QUICK_END], [2.0, 0.0, FAST_QUICK_END]]:
+		var mean := _rate_between(part[0], part[1])
+		if mean <= 0.0 or mean >= float(part[2]):
+			return false
+	return true
+
+
+## The mean UPS from `from_ago` s ago to `to_ago` s ago, by the samples next before each (0: no such stretch).
+func _rate_between(from_ago: float, to_ago: float) -> float:
+	var a := -1
+	var b := -1
+	for j in range(_samples.size() - 1, -1, -1):
+		var ago := _clock - float(_samples[j][0])
+		if b < 0 and ago >= to_ago - 0.15:
+			b = j
+		if ago >= from_ago - 0.15:
+			a = j
+			break
+	if a < 0 or b <= a:
+		return 0.0
+	return (int(_samples[b][1]) - int(_samples[a][1])) / (float(_samples[b][0]) - float(_samples[a][0]))
+
+
+## A step that shows on the belts: their distances, their cap, and the rate levels that leave holes.
+func _belt_step(i: int) -> bool:
+	var knob: String = steps[i][0]
+	return knob == "near" or knob == "far" or knob == "updates" or (knob == "rate" and int(steps[i][1]) >= 2)
+
+
+## Takes step `take` (-1: none), on trial, and gives back `drop` (-1: none), as one change.
+func _take(take: int, drop: int, why: String) -> void:
+	var before := _held_values()
+	var was := level
+	# (the time before it that was low: a dip just begun has good seconds further back)
+	_trial_before = _spread(clampf(maxf(_low_for, _slow), 3.0, FAST_JUDGE))
+	_before_max = _range.y
+	if drop >= 0:
+		_active[drop] = false
+	if take >= 0:
+		_active[take] = true
+	_trial = take
+	_batch = []
+	_fast_changed(before, why, was)
+
+
+func _give_back() -> void:
+	var before := _held_values()
+	var was := level
+	if not _batch.is_empty():
+		_fails = maxi(0, _fails - 1)  # the last one held: bolder again
+	var want := maxi(1, ceili(level / 2.0) >> _fails)
+	var only_quick := true
+	for i in steps.size():
+		only_quick = only_quick and (not _active[i] or _quick_step(i))
+	if only_quick and _fails == 0:
+		want = level  # (the cheap steps of a dip come back together)
+	var given := 0
+	_batch = []
+	var held := before
+	for i in range(steps.size() - 1, -1, -1):
+		if given >= want:
+			break
+		if not _active[i]:
+			continue
+		_active[i] = false
+		_batch.append(i)
+		_rebuild_caps()
+		var now := _held_values()
+		if _held_differs(held, now):
+			given += 1
+		held = now
+	_batch_at = _clock
+	_trial = -1
+	_fast_changed(before, "back at 60 for %d s" % roundi(_high_for), was)
+
+
+func _retake() -> void:
+	var before := _held_values()
+	var was := level
+	for i: int in _batch:
+		_active[i] = true
+	_batch = []
+	_trial = -1
+	_fails = mini(_fails + 1, 4)
+	_fail_at = _clock
+	_up_after = _clock + minf(FAST_WAIT * pow(2.0, _fails - 1), FAST_WAIT_MAX)
+	_fast_changed(before, "giving it back brought the dip back, game at %.1f UPS" % ups, was)
+
+
+func _fast_changed(before: Dictionary, why: String, was: int) -> void:
+	_rebuild_caps()
+	_log_held(before, why, was)
+	_since_step = 0.0
+	_low_for = 0.0
+	_high_for = 0.0
+	changed.emit()
 
 
 ## `STEPS` (or `STEPS_V2` when `v2`) in the order they are taken: with `last` the outer belts' steps (`far`, `updates`) after every other.
@@ -239,7 +567,8 @@ static func _empty_active(n: int) -> Array:
 
 
 func _sync_steps() -> void:
-	steps = order(belts_last, governor_v2)
+	steps = ladder(belts_last, governor_v2, recover_fast)
+	_forget_fast()
 	_active = _empty_active(steps.size())
 	level = 0
 	_caps = {}
@@ -296,8 +625,18 @@ func _on_setting(section: String, key: String) -> void:
 			reset()
 
 
-## Everything back to the player's settings (switched off; a new game makes a new governor).
-func reset() -> void:
+## The game stood still (the Esc menu): the speed is measured anew.
+func measure_afresh() -> void:
+	_samples.clear()
+	_fast_samples.clear()
+	_ready_for = 0.0
+	_low_for = 0.0
+	_high_for = 0.0
+	ups = 0.0
+
+
+## Everything back to the player's settings (switched off, or another world: `why`, for the log).
+func reset(why := "Hold 60 UPS off") -> void:
 	_samples.clear()
 	_fast_samples.clear()
 	_ready_for = 0.0
@@ -305,19 +644,45 @@ func reset() -> void:
 	_high_for = 0.0
 	_hold_up = HOLD_UP
 	_no_gain_until = -1e9
+	_last_up = -1e9
 	_ups_before = 0.0
+	_forget_fast()
 	ups = 0.0
 	_load_done_once = false
 	budget = BUDGET_DEFAULT
 	_budget_sent = -1
-	PerfLog.restore("budget", "budget", "Hold 60 UPS off")
+	PerfLog.restore("budget", "budget", why)
 	if level != 0 or not _caps.is_empty():
 		var before := _held_values()
+		var was := level
 		level = 0
 		_active = _empty_active(steps.size())
 		_caps = {}
-		_log_held(before, "Hold 60 UPS off")
+		_log_held(before, why, was)
 		changed.emit()
+
+
+## How far from the focus the ground on screen reaches, in tiles (main.gd, each frame; 0: not known). True when a belt
+## distance held back changed with it. Rounded up to BELT_FLOOR_STEP, and taken back only once it is two of those less,
+## so a camera that moves a little doesn't change the distance all the time.
+func set_view_reach(reach: float) -> bool:
+	var want := 0.0
+	if belt_floor_on and reach > 0.0:
+		want = minf(maxf(ceilf((reach + BELT_FLOOR_AHEAD) / BELT_FLOOR_STEP) * BELT_FLOOR_STEP, belt_floor_least), BELT_FLOOR_MAX)
+	if want == belt_floor or (want > 0.0 and want < belt_floor and belt_floor - want < 2.0 * BELT_FLOOR_STEP):
+		return false
+	var before := [_floored("near"), _floored("far")]
+	belt_floor = want
+	return before != [_floored("near"), _floored("far")]
+
+
+## A step's value for the knob, the belts' distances not under the floor; without `value` the one held now (-1: none).
+func _floored(knob: String, value: Variant = null) -> float:
+	if value == null:
+		if not _caps.has(knob):
+			return -1.0
+		value = _caps[knob]
+	return maxf(float(value), belt_floor) if knob == "near" or knob == "far" else float(value)
 
 
 ## The value to use for a knob whose player's setting is `wanted`: no more than the steps taken.
@@ -342,7 +707,7 @@ func limit(knob: String, wanted: float) -> float:
 	wanted = AddonRequests.lighter(knob, wanted)  # an add-on's lighter updates (a timelapse), under the setting
 	if not _caps.has(knob) or (knob == "updates" and not updates_steps):
 		return wanted
-	var cap := float(_caps[knob])
+	var cap := _floored(knob)
 	if knob == "map" or knob == "rate":
 		return maxf(wanted, cap)  # a refresh multiplier and a slow-down level: held back means larger
 	if knob == "fps":
@@ -378,7 +743,7 @@ func status() -> String:
 	for knob in _caps:
 		if absf(limit(knob, _player(knob)) - _player(knob)) < 0.001:
 			continue  # a step the player's own setting was already under
-		var v := float(_caps[knob])
+		var v := _floored(knob)
 		parts.append(LABELS[knob] % (str(int(v)) if v == floorf(v) else str(v)))
 	var own := "" if parts.is_empty() else "holding back for UPS: " + ", ".join(parts)
 	var gv := gv_values()
@@ -408,6 +773,8 @@ func _process(delta: float) -> void:
 		_budget_sent = -1  # a new session starts at the bridge's default: send ours again
 		_load_done_once = false
 		return
+	if Bridge.quiet_expected("game menu"):
+		return  # (menu_pause.gd: the game standing still isn't a slow one)
 	var q = Bridge.work_budget.get("q", {})
 	queued = 0
 	if q is Dictionary:
@@ -424,6 +791,8 @@ func feed(tick: int, delta: float) -> void:
 	_clock += delta
 	_ready_for += delta
 	_since_step += delta
+	if short_pause:
+		_skip_pause(tick, delta)
 	if _samples.is_empty() or _clock - float(_samples[-1][0]) >= 0.25:
 		_samples.append([_clock, tick])
 	while _samples.size() > 2 and _clock - float(_samples[1][0]) >= LONG_WINDOW:
@@ -460,6 +829,10 @@ func feed(tick: int, delta: float) -> void:
 	var low_thresh := LOW_PACE if call_pace else LOW
 	var pin_low := call_pace and level == 0 and budget <= BUDGET_FLOOR and ups < BUDGET_TIGHT_PACE
 	_low_for = _low_for + delta if (ups < low_thresh or pin_low) else 0.0
+	if recover_fast:
+		_high_for = _high_for + delta if ups >= FAST_UP_AT else 0.0
+		_judge_fast(ups < low_thresh or pin_low, delta)
+		return
 	_high_for = _high_for + delta if ups_long >= HIGH else 0.0
 	if _clock < _no_gain_until:
 		if governor_v2:
@@ -498,6 +871,22 @@ func feed(tick: int, delta: float) -> void:
 			_no_gain_until = -1e9
 
 
+## Takes a standstill that has just ended out of the readings (--governor-short-pause): what came before it moves up to it.
+func _skip_pause(tick: int, delta: float) -> void:
+	_still += delta
+	if tick == _still_tick:
+		return
+	var ran := float(tick - _still_tick) / 60.0
+	var lost := _still - ran
+	if _still_tick >= 0 and tick > _still_tick and lost >= PAUSE_LEAST and _clock - _pause_at >= PAUSE_AGAIN:
+		_pause_at = _clock
+		for sample: Array in _samples + _fast_samples:
+			sample[0] = minf(float(sample[0]) + lost, _clock - ran)
+		_samples.append([_clock, tick])  # (so that a stop from here on is seen as one)
+	_still = 0.0
+	_still_tick = tick
+
+
 ## Whether the client's governor would not judge its readings now (the report's `ld`).
 func _not_judging() -> bool:
 	return loading or _since_load < AFTER_LOAD or _ready_for < START_DELAY or (lifted and rest_lifted)
@@ -512,6 +901,7 @@ func _report(delta: float) -> void:
 	if _report_for < REPORT_EVERY - 0.0001:
 		return
 	_report_for = 0.0
+	_log_bridge()
 	Bridge.send({"t": "ups", "u": int(round(ups * 10.0)), "ul": int(round(ups_long * 10.0)),
 		"ld": 1 if _not_judging() else 0, "h": 1 if enabled else 0})
 
@@ -525,6 +915,7 @@ func _bridge_not_at_last() -> bool:
 ## While the bridge governs: gives back the newest step in a knob it covers (one that changes something).
 func _release_bridge() -> void:
 	var before := _held_values()
+	var was := level
 	var any := false
 	for i in range(steps.size() - 1, -1, -1):
 		if not _active[i] or not BRIDGE_KNOBS.has(steps[i][0]):
@@ -536,7 +927,7 @@ func _release_bridge() -> void:
 			break
 	if not any:
 		return
-	_log_held(before, "the server holds 60 UPS")
+	_log_held(before, "the server holds 60 UPS", was)
 	_since_step = 0.0
 	_low_for = 0.0
 	_high_for = 0.0
@@ -554,7 +945,7 @@ func _budget_max() -> int:
 ## Keeps the work budget to the game's room now, so the next request is already paced to it.
 func _keep_budget(delta: float) -> void:
 	_budget_for += delta
-	if _budget_for < BUDGET_EVERY and _budget_sent >= 0:
+	if (_budget_for < BUDGET_EVERY or _still > 0.0) and _budget_sent >= 0:
 		return
 	_budget_for = 0.0
 	var want := budget
@@ -597,7 +988,7 @@ func _fast_cut(tick: int, delta: float) -> void:
 		return
 	var first: Array = _fast_samples[0]
 	var secs := _clock - float(first[0])
-	if secs < BUDGET_FAST_WINDOW:
+	if secs < BUDGET_FAST_WINDOW or _still > 0.0:
 		return
 	var ticks := tick - int(first[1])
 	if ticks <= 0:
@@ -693,6 +1084,10 @@ func _next_down() -> int:
 	for i in steps.size():
 		if _active[i]:
 			continue
+		if recover_fast and _skip.has(i) and _clock < float(_skip[i][0]):
+			continue  # it bought nothing not long ago
+		if recover_fast and steps[i][0] == "rate" and int(steps[i][1]) >= 2 and not _active.has(true):
+			continue  # holes in belts are no price for a try: only once another step has helped
 		if not gv.is_empty():
 			var knob: String = steps[i][0]
 			if BRIDGE_KNOBS.has(knob) or (not client_ok and (knob == "map" or knob == "view" or knob == "fps")):
@@ -758,6 +1153,7 @@ static func _held_differs(before: Dictionary, after: Dictionary) -> bool:
 
 func _step(dir: int, why := "", keep_rate := false) -> void:
 	var before := _held_values()
+	var was := level
 	if dir > 0:
 		var next_idx := _next_down()
 		if next_idx >= 0:
@@ -777,7 +1173,7 @@ func _step(dir: int, why := "", keep_rate := false) -> void:
 			if _held_differs(before, _held_values()):
 				break
 	_rebuild_caps()
-	_log_held(before, why)
+	_log_held(before, why, was)
 	_since_step = 0.0
 	_low_for = 0.0
 	_high_for = 0.0
@@ -792,8 +1188,8 @@ func _changes_at(i: int) -> bool:
 	var now := _player(knob)
 	for j in steps.size():
 		if _active[j] and steps[j][0] == knob:
-			now = limit_with(knob, now, float(steps[j][1]))
-	return absf(limit_with(knob, now, float(steps[i][1])) - now) > 0.001
+			now = limit_with(knob, now, _floored(knob, steps[j][1]))
+	return absf(limit_with(knob, now, _floored(knob, steps[i][1])) - now) > 0.001
 
 
 ## Each knob's value under the steps taken now, for the player's settings (the performance log's from and to:
@@ -805,23 +1201,64 @@ func _held_values() -> Dictionary:
 		if out.has(knob) or (knob == "updates" and not updates_steps):
 			continue
 		var mine := _player(knob)
-		out[knob] = limit_with(knob, mine, float(_caps[knob])) if _caps.has(knob) else mine
+		out[knob] = limit_with(knob, mine, _floored(knob)) if _caps.has(knob) else mine
 	return out
 
 
 ## The performance log (perf_log.gd, the HUD's warning icon): one entry per knob whose value changed, a
-## knob back at the player's own value restored.
-func _log_held(before: Dictionary, why: String) -> void:
+## knob back at the player's own value restored. And one line in the log for the step (`was`: the level before it), which
+## a speed test reads (tools/bench/governor_log.py). Steps are PAUSE_DOWN_FAR_V2 apart at least, so the lines are rare.
+func _log_held(before: Dictionary, why: String, was: int) -> void:
 	var after := _held_values()
+	var bits: Array = []
 	for knob: String in after:
-		var was := float(before.get(knob, after[knob]))
+		var old := float(before.get(knob, after[knob]))
 		var now := float(after[knob])
-		if absf(now - was) < 0.001:
+		if absf(now - old) < 0.001:
 			continue
+		bits.append(LABELS[knob] % (_knob_text(knob, old) + " -> " + _knob_text(knob, now)))
 		if absf(now - _player(knob)) < 0.001:
 			PerfLog.restore("ups", knob, why)
 		else:
-			PerfLog.note("ups", knob, LABELS[knob], _knob_text(knob, was), _knob_text(knob, now), why)
+			PerfLog.note("ups", knob, LABELS[knob], _knob_text(knob, old), _knob_text(knob, now), why)
+	if was != level:
+		_log_line("step %d -> %d of %d" % [was, level, steps.size()], bits, why)
+
+
+## `[governor] 83.4 s: step 1 -> 2 of 19 (minimap refreshes 1 -> 2× apart): game at 55.2 UPS for 2 s`, the seconds
+## since the client started. `last_line`: for the tests.
+var last_line := ""
+
+
+func _log_line(step: String, bits: Array, why: String) -> void:
+	last_line = "[governor] %.1f s: %s (%s): %s" % [Time.get_ticks_msec() / 1000.0, step,
+		", ".join(bits) if not bits.is_empty() else "no setting changed", why]
+	print(last_line)
+
+
+## The bridge's own steps (its `gv`), looked at once a second (_report): they hold back what this client is sent.
+var _gv_logged := [0, 0, 0, 0, 0, 0]
+
+
+func _log_bridge() -> void:
+	if Time.get_ticks_msec() - Bridge.work_budget_msec >= GV_FRESH_MSEC:
+		return  # nothing heard: not known, the last stands
+	var gv := gv_values()
+	if gv.is_empty():
+		gv = [0, _gv_logged[1], 0, 0, 0, 0]  # it no longer governs this client
+	if gv[0] == _gv_logged[0]:
+		return
+	var bits: Array = []
+	var knobs := ["rate", "entity", "far", "updates"]
+	for i in knobs.size():
+		var a := int(_gv_logged[i + 2])
+		var b := int(gv[i + 2])
+		if a != b:
+			var none := "0" if i == 0 else "no limit"
+			bits.append(LABELS[knobs[i]] % ("%s -> %s" % [str(a) if a > 0 else none, str(b) if b > 0 else none]))
+	_log_line("server step %d -> %d of %d" % [_gv_logged[0], gv[0], gv[1]], bits,
+		"the server holds 60 UPS, game at %.1f UPS here" % ups if ups > 0.0 else "the server holds 60 UPS")
+	_gv_logged = gv
 
 
 static func _knob_text(knob: String, v: float) -> String:

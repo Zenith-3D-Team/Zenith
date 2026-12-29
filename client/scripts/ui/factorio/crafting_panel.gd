@@ -11,12 +11,14 @@ extends VBoxContainer
 const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
+const Info := preload("res://scripts/ui/factorio/info_text.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const SurfaceConditions := preload("res://scripts/ui/factorio/surface_conditions.gd")
 
 ## I4 / Q21: `--type-search=on` starts the crafting/chooser search when typing a letter over it
 ## without Ctrl+F (off by default so Shift/letters over the inventory never hijack focus; Ctrl+F
@@ -90,6 +92,7 @@ func _ready() -> void:
 	_scroll.add_child(_grid)
 	model.recipes_changed.connect(_rebuild)
 	model.inventory_changed.connect(_refresh_counts)
+	model.planet_changed.connect(_refresh_counts)  # what the new surface forbids
 	set_process(false)
 	model.research_done.connect(_note_research)
 	visibility_changed.connect(func() -> void:
@@ -340,6 +343,10 @@ func _recipe_slot(r: Dictionary) -> Slot:
 		if not bool(cur.get("hand", true)):
 			_show_notice("Cannot be crafted by hand", true)
 			return
+		var forbidden := model.cant_craft_reason(name, true)
+		if forbidden != "":
+			_show_notice(forbidden, true)
+			return
 		var n := 5 if button_index == MOUSE_BUTTON_RIGHT else 1
 		if shift:  # Factorio: as many as the inventory has ingredients for
 			n = maxi(1, int(cur.get("craftable", 1)))
@@ -356,10 +363,17 @@ func _recipe_slot(r: Dictionary) -> Slot:
 
 ## `refused`: a refused action, said with Factorio's cannot_build (v032-snd-w2b; --action-sounds).
 func _show_notice(text: String, refused := false) -> void:
+	show_notice(self, text, refused)
+
+
+static func show_notice(from: Node, text: String, refused := false) -> void:
 	if refused:
 		ActionSounds.refuse_sound(ActionSounds.REFUSE)
-	var p := get_parent()
+	var p := from.get_parent()
 	while p != null:
+		if refused and p.has_method("hud_refusal"):
+			p.hud_refusal(text)
+			return
 		if p.has_method("hud_message"):
 			p.hud_message(text)
 			return
@@ -379,7 +393,8 @@ func _tip_lines(r: Dictionary) -> Array:
 ## `inventory`: measured against the character's inventory (hand-crafting, the queue). An ingredient
 ## is red, as have/need, only when it is neither held nor hand-craftable from what is held (J16:
 ## ui_model.short_ingredients); a Total raw item red, as have/need, when fewer are held than one
-## craft breaks down to. Without (an assembler's recipe chooser, J14) nothing is red.
+## craft breaks down to. Without (an assembler's recipe chooser, J14) nothing is red but a surface
+## condition the surface on show fails (with, the character's own).
 static func recipe_tip_lines(m, r: Dictionary, inventory := true) -> Array:
 	var lines: Array = preload("res://scripts/ui/factorio/mod_owners.gd").lead("recipe", str(r.get("name", "")), [])  # E5: "Base mod › Space Age"
 	var short: Dictionary = m.short_ingredients(r) if inventory else {}
@@ -397,7 +412,13 @@ static func recipe_tip_lines(m, r: Dictionary, inventory := true) -> Array:
 		lines.append(["Products:"])
 		for p in products:
 			if p is Array and p.size() >= 2:
-				lines.append(["%s × %s" % [_amount(float(p[1])), Kit.pretty(str(p[0]))], str(p[0])])
+				# A chance or a range as Factoriopedia writes it: "0.7% × Uranium-235".
+				var amount := Info.amount_text(float(p[1]), p[2]) if p.size() > 2 and p[2] is Array else _amount(float(p[1])) + " × "
+				lines.append([amount + Kit.pretty(str(p[0])), str(p[0])])
+				if p.size() > 2 and p[2] is Array and (p[2] as Array).size() > 3:
+					lines.append(["  " + Info.extra_text(p[2]), "", Kit.DISABLED_TEXT])
+	var conditions: Array = r["conditions"] if r.has("conditions") else m.conditions_of(str(r.get("name", "")))
+	lines.append_array(SurfaceConditions.tip_lines("crafting-surface-conditions", conditions, m.craft_props(inventory)))
 	# Settings → Interface → "Show total raw in recipe tooltips" (Factorio's, on by default) off: none.
 	var raw: Dictionary = {"too_complex": false, "expanded": false}
 	if bool(Settings.get_value("interface", "show_total_raw")):
@@ -437,16 +458,17 @@ static func _amount(v: float) -> String:
 	return str(int(v)) if is_equal_approx(v, roundf(v)) else str(snappedf(v, 0.01))
 
 
-## Red when the inventory can't make it (only known with ingredient data), with the count it can.
+## Red when the inventory can't make it (only known with ingredient data), with the count it can;
+## faded too when no hand can, or none on this surface.
 ## The tooltip's lines are worked out as it opens (J16 follows intermediates: too much to do for
 ## every slot on each inventory change).
 func _style_recipe(s: Slot, r: Dictionary) -> void:
-	var hand := bool(r.get("hand", true))
+	var name := str(r["name"])
+	var hand := bool(r.get("hand", true)) and not model.forbids_recipe(name, true)
 	var n: int = r["craftable"]
 	s.theme_type_variation = "FRedSlotButton" if (not hand or n == 0) else "FSlotButton"
 	s.ghost = not hand
 	s.count = n if (hand and n > 0) else -1
-	var name := str(r["name"])
 	s.set_tip("%s (Recipe)" % Kit.recipe_name(name))
 	if not s.tip_fn.is_valid():
 		s.tip_fn = func() -> Array: return _tip_lines(model.recipe(name))

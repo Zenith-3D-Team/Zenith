@@ -26,6 +26,7 @@ extends "res://tests/ui_test_base.gd"
 
 const UiTestBase := preload("res://tests/ui_test_base.gd")
 const AreaBackdrop := preload("res://tests/ui_area_backdrop.gd")
+const AreaBackdropFlight := preload("res://tests/ui_area_backdrop_flight.gd")
 const AreaBelts := preload("res://tests/ui_area_belts.gd")
 const AreaBuild := preload("res://tests/ui_area_build.gd")
 const AreaCombatDebug := preload("res://tests/ui_area_combat_debug.gd")
@@ -54,6 +55,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_map_disk_cache_resources",
 	"_zoom_out_map",
 	"_pins_spiders",
+	"_map_planning",
 	"_play",
 	"_parity",
 	"_smooth_bars",
@@ -89,6 +91,7 @@ const SECTION_ORDER: PackedStringArray = [
 	"_window_bounds",
 	"_ui_clicks",
 	"_wires",
+	"_machine_windows",
 	"_logistics_parity",
 	"_build_tools",
 	"_wall_drag",
@@ -99,6 +102,12 @@ const SECTION_ORDER: PackedStringArray = [
 	"_menu_backdrop_cases",
 	"_menu_backdrop_list",
 	"_menu_backdrop_ground",
+	"_menu_backdrop_live",
+	"_menu_backdrop_flight",
+	"_menu_backdrop_picture",
+	"_menu_backdrop_window",
+	"_menu_backdrop_detail",
+	"_menu_backdrop_pace",
 	"_load_mods",
 	"_antialiasing_look",
 	"_texture_metal_look",
@@ -238,6 +247,8 @@ const SECTION_ORDER: PackedStringArray = [
 	"_inv_filter_copy",
 	"_hover_highlight",
 	"_quickbar_records",
+	"_whose_trash",
+	"_remote_hands",
 	"_cursor_count",
 	"_hand_stack",
 	"_hand_stack_more",
@@ -272,6 +283,10 @@ func _init_areas() -> Dictionary:
 	area_backdrop.name = "AreaBackdrop"
 	add_child(area_backdrop)
 	by_name["backdrop"] = area_backdrop
+	var area_backdrop_flight: Node = AreaBackdropFlight.new()
+	area_backdrop_flight.name = "AreaBackdropFlight"
+	add_child(area_backdrop_flight)
+	by_name["backdrop_flight"] = area_backdrop_flight
 	var area_belts: Node = AreaBelts.new()
 	area_belts.name = "AreaBelts"
 	add_child(area_belts)
@@ -436,6 +451,7 @@ func _ready() -> void:
 	_failed.clear()
 	var _areas := _init_areas()
 	var area_backdrop: Node = _areas["backdrop"]
+	var area_backdrop_flight: Node = _areas["backdrop_flight"]
 	var area_belts: Node = _areas["belts"]
 	var area_build: Node = _areas["build"]
 	var area_combat_debug: Node = _areas["combat_debug"]
@@ -567,6 +583,7 @@ func _ready() -> void:
 	await area_map_menus._map_disk_cache_resources(ui)
 	await area_map_menus._zoom_out_map(ui)
 	await area_map_menus._pins_spiders(ui, hud)
+	await area_map_menus._map_planning(ui, hud)
 	m.handle({"t": "tr", "l": [[4, "wait_station", 0, -150, 900, "Iron", [700, 701]]]})
 	check(m.trains.has(4) and m.trains[4]["speed"] == -0.15 and m.trains[4]["dest"] == "Iron" and m.train_of_unit.get(701) == 4, "tr message")
 	m.handle({"t": "clog", "on": 0, "trash": 1, "l": [["iron-plate", 100, -1], ["wood", 5, 20, "rare"]]})
@@ -633,6 +650,7 @@ func _ready() -> void:
 	await area_hud._window_bounds(hud)
 	await area_hud._ui_clicks(hud)
 	await area_parity._wires(hud)
+	await area_parity._machine_windows(hud)
 	await area_parity._logistics_parity(hud, player)
 	await area_build._build_tools(hud)
 	area_build._wall_drag(hud)
@@ -643,6 +661,12 @@ func _ready() -> void:
 	await area_backdrop._menu_backdrop_cases()
 	await area_backdrop._menu_backdrop_list()
 	await area_backdrop._menu_backdrop_ground()
+	await area_backdrop._menu_backdrop_live()
+	await area_backdrop_flight._menu_backdrop_flight()
+	await area_backdrop_flight._menu_backdrop_picture()
+	await area_backdrop._menu_backdrop_window()
+	await area_backdrop._menu_backdrop_detail()
+	await area_backdrop._menu_backdrop_pace()
 	await area_map_menus._load_mods()
 	await area_pbr_looks._antialiasing_look()
 	await area_pbr_looks._texture_metal_look()
@@ -745,6 +769,8 @@ func _ready() -> void:
 	area_play._mine_reach_more(hud)
 	await area_play._research_done(hud)
 	await area_play._research_open_queue(hud)
+	await area_play._win_screen(hud)
+	await area_play._goal_text(hud)
 	await area_play._first_person_aim(hud)
 	await area_play._center_aim(hud)
 	area_play._pick_up(hud)
@@ -780,6 +806,8 @@ func _ready() -> void:
 	area_play._inv_filter_copy(hud)
 	await area_play._hover_highlight(hud)
 	await area_play._quickbar_records(hud, player)
+	await area_play._whose_trash(hud, player)
+	await area_play._remote_hands(hud, player)
 	await area_play._cursor_count()
 	await area_play._hand_stack(hud)
 	await area_play._hand_stack_more(hud)

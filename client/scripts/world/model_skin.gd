@@ -42,6 +42,7 @@ static var old_anim := Switches.has("--baked-anim=old")
 const OLD_MAX_FRAMES := 512
 ## Bones whose matrix changes less than this over the action count as still.
 const STILL := 0.0005
+const FactorioMotion := preload("res://scripts/world/factorio_motion.gd")
 
 
 ## What a .glb's skeleton and actions need (or {} when it has neither a skin nor animated objects):
@@ -66,6 +67,7 @@ static func bake(path: String, read := {}, clips: Array = []) -> Dictionary:
 		doc = _select_clips(doc, clips)
 	var out: Dictionary = nat.call(&"skin_bake", doc, glb["bin"], old_anim)
 	if bool(out.get("animated", false)) and out.get("image") is Image:
+		FactorioMotion.plunge(out, path.get_file().get_basename(), doc.get("nodes", []))
 		out["tex"] = ImageTexture.create_from_image(out["image"] as Image)
 		# A single authored clip can opt into state-driven playback in its own GLB.
 		var meta: Variant = glb["doc"].get("extras", {})

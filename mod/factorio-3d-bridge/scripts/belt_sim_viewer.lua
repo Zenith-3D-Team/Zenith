@@ -4,6 +4,7 @@ local options = require("scripts.belt_sim_options")
 local transport = require("scripts.transport")
 local perf = require("scripts.perf")
 local profile = require("scripts.profile")
+local loaded = require("scripts.loaded")
 local M = {}
 local sessions = setmetatable({}, {__mode = "k"})
 local hooked = false
@@ -49,7 +50,7 @@ local function resolve_counts(h)
   if bound_counts then
     return bound_counts
   end
-  local bs = package.loaded["scripts.belt_sim"]
+  local bs = loaded.get("belt_sim")
   if bs and bs.counts then
     bound_counts = bs.counts
     return bound_counts

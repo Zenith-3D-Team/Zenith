@@ -426,7 +426,13 @@ def main():
     parser.add_argument("--measure", metavar="OUT.json", help="measure with a client of its own instead of printing /f3d-status")
     parser.add_argument("--budget", help="with --measure: fail when over this budget (JSON) times --tolerance")
     parser.add_argument("--tolerance", type=float, default=2.0)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(parser)
     args = parser.parse_args()
+    if not args.clear or args.measure:
+        test_telemetry.refuse_if_locked()
+        if args.measure:
+            test_telemetry.perf_turn("Busy base measured", "busy_base:measure", now=args.now, turn_wait=args.turn_wait)
     if args.big:
         args.loops, args.length, args.assemblers = max(args.loops, 20), max(args.length, 60), max(args.assemblers, 120)
 
@@ -467,4 +473,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

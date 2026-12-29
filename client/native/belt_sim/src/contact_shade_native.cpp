@@ -30,6 +30,7 @@ namespace {
 
 constexpr double FOOT_CELL = 0.25;
 constexpr int MAX_FEET = 8;
+constexpr double MAX_FOOT_POINTS = 2000000.0; // over them a model gets no feet: its ground edges are hundreds of tiles long
 constexpr double FOOT_HEIGHT = 0.05;
 constexpr double FLOATING = 0.12;
 constexpr double REACH = 0.27;
@@ -600,7 +601,11 @@ Array ContactShadeNative::feet_of(const Array &groups) const {
 				}
 				Vector2 a2(vp[i0].x, vp[i0].z);
 				Vector2 b2(vp[i1].x, vp[i1].z);
-				int steps = (int)(a2.distance_to(b2) / (FOOT_CELL * 0.5));
+				const double wanted = (double)a2.distance_to(b2) / (FOOT_CELL * 0.5);
+				if (!(wanted + (double)points.size() < MAX_FOOT_POINTS)) { // (not a number either)
+					return Array();
+				}
+				int steps = (int)wanted;
 				for (int k = 1; k < steps; k++) {
 					points.push_back(a2.lerp(b2, (real_t)k / (real_t)steps));
 				}

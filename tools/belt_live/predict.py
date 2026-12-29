@@ -58,8 +58,10 @@ def wire(T, M):
         fx, fy = f[7]
         best = None
         for j, m in enumerate(L, 1):
-            if m[0] == f[0] or m[2] not in ("transport-belt", "underground-belt") or m[6] != 256:
+            if m[0] == f[0] or m[2] not in ("transport-belt", "underground-belt"):
                 continue
+            if (m[2] == "underground-belt" and m[5] > 2) or (m[2] == "transport-belt" and m[6] != 256):
+                continue  # (an underground's hidden lanes; a curve's)
             ex, ey = m[7]
             nx, ny = m[9]
             vx, vy = ex - nx, ey - ny
@@ -83,10 +85,12 @@ def wire(T, M):
     for (mid, j), lst in by_main.items():
         lst.sort()
         for n, (N, sid) in enumerate(lst):
-            if len(lst) > 1 and n == 0:
+            m = L[j - 1]
+            # (onto an underground exit the lane that gets in is the one nearer the front, alone or not)
+            if (len(lst) > 1 and n == 0) or (m[2] == "underground-belt" and m[3] == "output"):
                 M.side(sid, mid, N - 1, FAR_LIMIT[0])
             else:
-                M.side(sid, mid, N, 63)
+                M.side(sid, mid, N, 63, T.seg_of[j].off[j] if m[2] == "underground-belt" else -1)
     return sps
 
 
@@ -133,7 +137,7 @@ def main():
     r = det.load(a.rec)
     if a.skip:
         r.ticks, r.rows = r.ticks[a.skip:], r.rows[a.skip:]
-    T = topo.Topo(r)
+    T = topo.V2Topo(r)
     M = model.Model(T)
     sps = wire(T, M)
     for sp in sps:

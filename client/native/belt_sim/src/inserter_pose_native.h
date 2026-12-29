@@ -14,6 +14,8 @@
 #include <godot_cpp/variant/packed_float32_array.hpp>
 #include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 #include <godot_cpp/variant/vector3.hpp>
@@ -35,6 +37,8 @@ public:
 	// inserter_arms.gd's RING_TICKS and KEEP_CYCLES.
 	static constexpr double RING_TICKS = 300.0;
 	static constexpr int KEEP_CYCLES = 6;
+	// No arm keeps more events than this from before the ring (6 cycles of a stack hand are about 200).
+	static constexpr int MAX_EVENTS = 512;
 	static constexpr int PREPLAN_MIN = 4;
 
 private:
@@ -115,10 +119,20 @@ private:
 	std::unordered_map<int, HeldKeyMeta> held_keys; // key -> metadata
 	std::vector<HeldBucket> held_buckets;
 	std::vector<int> held_active_idx;
+	PackedInt64Array out_held_keys_;
+	PackedInt32Array out_held_counts_;
+	PackedVector3Array out_held_pos_;
+	PackedFloat32Array out_held_yaws_;
+	std::vector<uint64_t> touched_mmis_;
+
+	bool pack_held_core(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
+			double pile_turn, double max_yaw, PackedInt32Array &miss_items, PackedInt32Array &miss_keys);
 
 	bool valid(int s) const { return s >= 0 && s < (int)slots.size() && slots[s].used; }
 	double side_at(const Slot &a, int i) const;
 	zswing::Plan plan_pair(Slot &a, int i, double reach_slack);
+	static bool same_sync(const Slot &a, size_t i, size_t j);
+	static void erase_events(Slot &a, size_t from, size_t n);
 	bool item_from_events(const Slot &a, double t, int &item, int &count) const;
 	int count_for_sample(const Slot &a, double t, int sample_item) const;
 	// One arm's pose at t (_pose_at): 1 pose and item set, 2 the item alone, 0 nothing.
@@ -195,6 +209,13 @@ public:
 	// is non-empty, `held` and `held_yaws` are left untouched so the caller can populate metadata and retry.
 	Array pack_held(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
 			double pile_turn, double max_yaw, Dictionary held, Dictionary held_yaws);
+	// Flat zero-boxing variant (--native-main-trim) for ItemCards.draw_flat(): returns
+	// [miss_items, miss_keys, keys: PackedInt64Array, counts: PackedInt32Array, positions: PackedVector3Array, yaws: PackedFloat32Array].
+	Array pack_held_flat(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
+			double pile_turn, double max_yaw);
+	// Batched MultiMesh upload for InserterArms._native_fill (--native-main-trim). Returns true if any MMI grew capacity.
+	bool fill_native_mmis(const Array &results, const Array &key_mmis, const PackedInt32Array &key_strides,
+			const Array &all_mmis);
 };
 
 } // namespace godot

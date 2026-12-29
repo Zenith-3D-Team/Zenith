@@ -16,6 +16,8 @@ extends Control
 ##   the title bar's Search (Ctrl+F): recipe production, resources, tags and train stops, highlighted (M4)
 ##   Alt+right click: Factorio's pin there, or its pin taken away (pins_hud.gd, QOL M3)
 ##   M or Esc: close (Esc closes the tag dialog first)
+##   with a blueprint, the clipboard, something that builds or a planner in the hand: left click and drag build and mark
+##       there, as in the 3D remote view (map_planner.gd)
 ##
 ## Factorio's surface switcher sits at the top left: a button per planet and space platform the
 ## mod lists (`surfs`); the map then shows that surface's charts and tags, centred on a planet's
@@ -37,13 +39,17 @@ const MapLayers := preload("res://scripts/ui/factorio/map_layers.gd")
 const UiSettings := preload("res://scripts/ui/ui_settings.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
+const PlatformWindows := preload("res://scripts/ui/factorio/platform_windows.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
+const ActionSounds := preload("res://scripts/player/action_sounds.gd")
 const MapSearch := preload("res://scripts/ui/factorio/map_search.gd")
 const MapHistory := preload("res://scripts/ui/factorio/map_history.gd")
 const ZoomChargeBar := preload("res://scripts/ui/factorio/zoom_charge_bar.gd")
+const MapPlanner := preload("res://scripts/ui/factorio/map_planner.gd")
 
 ## M5: a tag dragged with the left button moves it (Factorio's move-tag; `tag_move`). --move-tag=off: a drag
 ## that starts on a tag moves the map, as before.
@@ -92,7 +98,13 @@ signal gps_placed(at: Vector2, in_chat: bool)
 var cache: MapCache
 var model
 ## PlayerInput (optional; falls back to parent.player): used for Shift+wheel clipboard/book cycling.
-var player: Node = null
+var player: Node = null:
+	set(p):
+		player = p
+		if p != null and "map_plan" in p:
+			p.set("map_plan", planner)
+## Building and marking on the map with what is held.
+var planner := MapPlanner.new(self)
 ## Returns [position (tiles), heading (radians clockwise from north)] of the character.
 var character: Callable
 ## Returns whether the chat's line is open (factorio_ui.gd), for place-in-chat's Shift+click.
@@ -108,6 +120,8 @@ var layers := MapLayers.new()
 var panel := PanelContainer.new()
 ## The surface switcher (top left): a button per surface in model.map_surfaces.
 var surfaces_panel := PanelContainer.new()
+## platform_windows.gd: deleting a platform from its row, and the platforms being deleted.
+var platform_windows: Control = null
 ## platform_panel.gd (the force's platforms, `plat`), for the planet icons on platform rows.
 var platforms: Control = null
 ## The space map is open: its row is the chosen one (set_space_open).
@@ -176,10 +190,14 @@ var _tip: PanelContainer = null
 var _tip_icon: TextureRect = null
 var _tip_label: Label = null
 var resource_labels_drawn := 0
-var _unghost := {}  # unghost request id -> the screen point right-clicked
+var _unghost := {}  # unghost request id -> [the place right-clicked (tiles), its surface]
 var _me := [Vector2.ZERO, 0.0]
 ## How many other players the last draw showed (tests).
 var others_drawn := 0
+## How many player name labels (others + local player) the last draw showed (tests).
+var player_names_drawn := 0
+## How many artillery flares the last draw marked (tests).
+var flares_drawn := 0
 var _redraw := true
 var _layers_now := true  # opened: the layers drawn at once, around the view
 ## The landing pad asked for on switching to a planet (its ask's id; -1 none, or the view was moved).
@@ -194,7 +212,7 @@ var alerts = null:
 		alerts = a
 		if a != null and not a.shown_changed.is_connected(_queue_alerts):
 			a.shown_changed.connect(_queue_alerts)
-## The alerts drawn last, [[kind, screen point], ...] (tests).
+## The alerts drawn last, [[kind, screen point, side], ...] (tests).
 var alerts_placed: Array = []
 var _blink_was := false
 var _enter_3d_panel: ZoomChargeBar = null
@@ -210,6 +228,7 @@ func _ready() -> void:
 	# Panning draws the layers again only every LAYERS_SHIFT_PX (they move with the map meanwhile).
 	layers.shift_px = LAYERS_SHIFT_PX
 	add_child(layers)
+	add_child(planner)
 	_build_panel()
 	_build_surfaces()
 	model.map_surfaces_changed.connect(_on_surfaces_changed)
@@ -227,7 +246,7 @@ func _ready() -> void:
 	_hint.offset_top = Kit.px(8)
 	_hint.add_theme_font_size_override("font_size", Kit.px(13))
 	_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_hint.visible = false  # Factorio's remote view has no such line: F1's help says it
+	_hint.visible = false  # Factorio's remote view has no such line: the help says it
 	add_child(_hint)
 	_build_search()
 	add_child(dialog)
@@ -240,6 +259,7 @@ func _ready() -> void:
 		_tags_changed_for_search())
 	model.map_search_answered.connect(_on_search_answer)
 	model.others_moved.connect(func() -> void: _redraw = true)
+	model.flares_changed.connect(func() -> void: _redraw = true)
 	model.map_trains_changed.connect(func() -> void: _redraw = true)
 	model.train_paths_changed.connect(func() -> void: _redraw = true)
 	model.territories_changed.connect(func() -> void: _redraw = true)
@@ -288,6 +308,7 @@ func open(on: bool, keep_surface := false) -> void:
 	if not on and browse_on:
 		history.update(place())  # where the view was left, for back
 	visible = on
+	planner.cancel()
 	dialog.close()
 	search_panel.visible = false
 	search.clear()
@@ -309,7 +330,36 @@ func open(on: bool, keep_surface := false) -> void:
 	if not on:
 		model.clear_patch()
 		hover_stop = 0
+		_forget_asks()
 	_reset_enter_3d()
+
+
+## The map closed or shows another surface: answers still out to a click are for what was there.
+func _forget_asks() -> void:
+	_click_q = -1
+	_unghost.clear()
+	_clear_hover()
+
+
+## Another world was loaded: the last one's places for back and forward, asks still out and shown
+## patch and hover go.
+func new_world() -> void:
+	history = MapHistory.new()
+	_open_pending = false
+	_end_tag_drag(false)
+	dialog.close()
+	planner.new_world()
+	_pad_q = -1
+	_click_q = -1
+	_unghost.clear()
+	model.clear_patch()
+	_patch_edges = PackedVector2Array()
+	_hover_train_cars = PackedInt32Array()
+	_clear_hover()
+	hover_stop = 0
+	following = model.map_si == 0
+	_redraw = true
+	_layers_now = true
 
 
 func _build_enter_3d_bar() -> void:
@@ -415,17 +465,19 @@ func _process(delta: float) -> void:
 		model.ask_roboports(model.shown_surface())
 	_ask_train_paths()
 	cache.flush()
+	planner.update(delta)
 	_hover_patch()
 	_hover_entity()
 	_update_hover_tip()
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if scale >= 0.5 else CanvasItem.TEXTURE_FILTER_LINEAR
 	if _alerts_blinked():
 		_redraw = true
-	if _redraw or not model.live_pings().is_empty():
+	if _redraw or not model.live_pings(model.shown_surface()).is_empty():
 		_redraw = false
 		queue_redraw()
 	# The layers draw again only what changed: their own data, or the view moved or zoomed.
 	layers.character_at = _me[0]
+	layers.artillery_held = _remote_held()
 	if _layers_now:
 		_layers_now = false
 		layers.redraw(centre, scale)
@@ -462,7 +514,8 @@ func _hover_entity() -> void:
 	if not Bridge.world_ready:
 		return
 	var mouse := get_local_mouse_position()
-	if _dragging or dialog.is_open() or not Rect2(Vector2.ZERO, size).has_point(mouse) 			or get_viewport().gui_get_hovered_control() != self:
+	if _dragging or planner.pressing != MOUSE_BUTTON_NONE or dialog.is_open() or not Rect2(Vector2.ZERO, size).has_point(mouse) \
+			or get_viewport().gui_get_hovered_control() != self:
 		_clear_hover()
 		hover_stop = 0
 		return
@@ -531,7 +584,8 @@ func _update_hover_tip() -> void:
 	if _tip == null:
 		return
 	var mouse := get_local_mouse_position()
-	if _dragging or dialog.is_open() or not Rect2(Vector2.ZERO, size).has_point(mouse) or get_viewport().gui_get_hovered_control() != self:
+	if _dragging or planner.pressing != MOUSE_BUTTON_NONE or dialog.is_open() or not Rect2(Vector2.ZERO, size).has_point(mouse) \
+			or get_viewport().gui_get_hovered_control() != self:
 		_tip.visible = false
 		return
 	update_hover_tip_at(mouse)
@@ -711,10 +765,11 @@ static func _uncovered(run: Vector2i, others: Array) -> Array:
 	return pieces
 
 
-## The movement keys (WASD and the arrows unless rebound, as the help says), unless the tag dialog
-## is being typed in.
+## The movement keys (WASD and the arrows unless rebound, as the help says), unless the tag dialog is
+## open or a text field has the keyboard (the search, chat, a window's or a mod's).
 func _pan_input() -> Vector2:
-	if dialog.is_open() or search_field.has_focus():
+	var typing := get_viewport().gui_get_focus_owner()
+	if dialog.is_open() or typing is LineEdit or typing is TextEdit:
 		return Vector2.ZERO
 	var v := Vector2.ZERO
 	for a in [["move_left", Vector2.LEFT], ["move_right", Vector2.RIGHT], ["move_up", Vector2.UP], ["move_down", Vector2.DOWN]]:
@@ -815,17 +870,34 @@ func _draw() -> void:
 		resource_labels_drawn = _draw_resource_labels(area, scale, font)
 	search_drawn = search.draw(self, tiles_to_screen, scale, area) if search_panel.visible else 0
 	alerts_placed = MapCache.draw_alerts(self, alerts.map_marks(), tiles_to_screen, icon, area, model.shown_surface()) if alerts != null else []
-	MapCache.draw_pings(self, model.live_pings(), tiles_to_screen, float(Kit.px(24)))
+	MapCache.draw_pings(self, model.live_pings(model.shown_surface()), tiles_to_screen, float(Kit.px(24)))
 	if not _patch_edges.is_empty():
 		var pts := PackedVector2Array()
 		pts.resize(_patch_edges.size())
 		for i in _patch_edges.size():
 			pts[i] = tiles_to_screen(_patch_edges[i])
 		draw_multiline(pts, PATCH_OUTLINE, maxf(1.0, Kit.px(2)))
-	# The other players in their colours with their names, on the shown surface, as Factorio's map.
-	others_drawn = MapCache.draw_others(self, model.others_on(model.shown_surface()), tiles_to_screen, float(Kit.px(18)), area, font, font_size)
+	flares_drawn = MapCache.draw_flares(self, model.flares_on(model.shown_surface()), tiles_to_screen, scale, float(Kit.px(5)), area)
+	# The players in their colours with their names (when Player names is on), on the shown surface, as Factorio's map.
+	var show_names := bool(settings.get_value("map/show_players"))
+	var name_font: Font = font if show_names else null
+	others_drawn = MapCache.draw_others(self, model.others_on(model.shown_surface()), tiles_to_screen, float(Kit.px(18)), area, name_font, font_size)
+	player_names_drawn = others_drawn if show_names else 0
 	if model.map_si == 0:
-		MapCache.draw_player(self, tiles_to_screen(_me[0]), float(_me[1]), float(Kit.px(20)))
+		var me_at := tiles_to_screen(_me[0])
+		var me_size := float(Kit.px(20))
+		var me_color := MapCache.PLAYER_COLOR
+		var me_name := ""
+		for p: Dictionary in model.players:
+			if model.me_player != 0 and int(p["index"]) == model.me_player:
+				me_name = str(p["name"])
+				if p.get("color") is Color:
+					me_color = p["color"]
+				break
+		MapCache.draw_player(self, me_at, float(_me[1]), me_size, me_color)
+		if show_names and me_name != "" and font != null:
+			MapCache.draw_player_name(self, me_at, me_size, me_name, me_color, font, font_size)
+			player_names_drawn += 1
 
 
 ## Factorio's surface switcher: planets first, then space platforms, the shown one pressed.
@@ -919,7 +991,23 @@ func _on_surfaces_changed() -> void:
 	add.tooltip_text = "Create a new space platform over the current planet (needs a starter pack)"
 	add.custom_minimum_size.y = Kit.px(30)
 	add.pressed.connect(func() -> void: Bridge.send({"t": "plat_new"}))
-	_surface_box.add_child(add)
+	if platform_windows != null and platform_windows.can_edit():
+		# Beside it Factorio's button to the deleted platforms, green while there are any.
+		var line := HBoxContainer.new()
+		line.name = "AddRow"
+		line.add_theme_constant_override("separation", 0)
+		add.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		line.add_child(add)
+		var some: bool = not platforms.deleting.is_empty()
+		var undelete := LogicKit.tool_button("icons/mip/trash.png",
+			PlatformWindows.words("gui-undelete-space-platforms.title", "Deleted platforms"),
+			platform_windows.open_deleted, "FGreenButton" if some else "")
+		undelete.name = "DeletedPlatforms"
+		undelete.custom_minimum_size = Kit.pxv(30, 30)
+		line.add_child(undelete)
+		_surface_box.add_child(line)
+	else:
+		_surface_box.add_child(add)
 	if not others.is_empty():
 		_surface_box.add_child(_subheader("Other"))
 		for entry in others:
@@ -964,6 +1052,15 @@ func _surface_button(entry: Dictionary) -> Button:
 		at.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		at.texture_filter = Kit.ICON_FILTER
 		b.add_child(at)
+	if pf != 0 and platform_windows != null and platform_windows.can_edit():
+		var bin: Button = platform_windows.bin_button(pf, str(entry["platform"]))
+		bin.custom_minimum_size = Kit.pxv(24, 24)
+		bin.set_anchors_and_offsets_preset(Control.PRESET_RIGHT_WIDE)
+		bin.offset_left = -Kit.px(58)
+		bin.offset_right = -Kit.px(34)
+		bin.offset_top = Kit.px(3)
+		bin.offset_bottom = -Kit.px(3)
+		b.add_child(bin)
 	b.focus_mode = Control.FOCUS_NONE
 	b.custom_minimum_size = Vector2(Kit.px(SURFACES_WIDTH), Kit.px(30))
 	b.pressed.connect(func() -> void:
@@ -1032,9 +1129,16 @@ func show_surface(si: int, find_pad := true) -> void:
 	if browse_on and not _browsing and visible and not _open_pending:
 		history.update(place())  # where the view was, for back
 	_open_pending = false
+	planner.cancel(si != model.shown_surface())
+	if si != model.shown_surface():
+		_forget_asks()
 	model.set_map_surface(si)
+	model.clear_patch()
+	_patch_edges = PackedVector2Array()
+	_hover_train_cars = PackedInt32Array()
 	_clear_hover()
 	hover_stop = 0
+	search.clear()
 	_on_surfaces_changed()
 	dialog.close()
 	_pad_q = -1
@@ -1047,6 +1151,7 @@ func show_surface(si: int, find_pad := true) -> void:
 		if find_pad and str(model.map_surface(model.map_si).get("planet", "")) != "":
 			_pad_q = model.ask_landing_pad(model.map_si)
 	_redraw = true
+	_layers_now = true
 	if browse_on and not _browsing and visible:
 		history.push(place())
 	if search_panel.visible:
@@ -1149,11 +1254,11 @@ func look_at_on(si: int, at: Vector2) -> void:
 
 ## Factorio's map view settings: under the side menu, a grid of its own icon buttons (the
 ## side-map-menu-buttons.png rows, read from the install) in its order, lit orange when on, each
-## named by its option ("map-show_tags") with Factorio's name as its tooltip. Factorio's player
-## names and pipelines switches aren't here: the map doesn't draw those yet.
+## named by its option ("map-show_tags") with Factorio's name as its tooltip. Factorio's pipelines
+## switch isn't here: the map doesn't draw those yet.
 const LAYER_BUTTONS := [["map/show_logistic", 0], ["map/show_electric", 1], ["map/show_turrets", 2],
-	["map/show_pollution", 3], ["map/show_stops", 4], ["map/show_tags", 6], ["map/show_robots", 7],
-	["map/show_signals", 8], ["map/show_recipes", 9], ["map/show_resources", -1]]
+	["map/show_pollution", 3], ["map/show_stops", 4], ["map/show_players", 5], ["map/show_tags", 6],
+	["map/show_robots", 7], ["map/show_signals", 8], ["map/show_recipes", 9], ["map/show_resources", -1]]
 const LAYER_COLUMNS := 6
 
 
@@ -1234,7 +1339,19 @@ func _gui_input(event: InputEvent) -> void:
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and mb.alt_pressed and not mb.ctrl_pressed and not mb.shift_pressed 				and pin_click.is_valid() and bool(pin_click.call(screen_to_tiles(mb.position))):
 			accept_event()
 			return
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_RIGHT and _remote_held() and not (mb.alt_pressed or mb.ctrl_pressed or mb.shift_pressed):
+			player.call("hold", "")  # puts the remote away, as over the world; nothing under the mouse is touched
+			_press_at = Vector2.INF  # a left button still down opens nothing when it is let go
+			_dragging = false
+			accept_event()
+			return
 		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT and schedule_click.is_valid() 				and bool(schedule_click.call(mb, screen_to_tiles(mb.position), maxf(1.0, Kit.px(8) / scale_now()))):
+			accept_event()
+			return
+		if mb.pressed and planner.press(mb):
+			accept_event()
+			return
+		if mb.button_index == MOUSE_BUTTON_LEFT and not _drag_moving and _remote_click(mb):
 			accept_event()
 			return
 		match mb.button_index:
@@ -1259,6 +1376,9 @@ func _gui_input(event: InputEvent) -> void:
 								p.call("_cycle_book", -1 if up else 1)
 								accept_event()
 								return
+					if not horiz and p != null and p.has_method("quality_wheel") and bool(p.call("quality_wheel", mb)):
+						accept_event()
+						return
 					if not horiz:
 						zoom_by(ZOOM_STEP if up else 1.0 / ZOOM_STEP, mb.position)
 			MOUSE_BUTTON_XBUTTON1, MOUSE_BUTTON_XBUTTON2:
@@ -1299,6 +1419,8 @@ func _gui_input(event: InputEvent) -> void:
 		accept_event()
 		return
 	var mm := event as InputEventMouseMotion
+	if mm != null and _dragging and _press_at != Vector2.INF and mm.position.distance_to(_press_at) >= Kit.px(4) and _remote_held():
+		_press_at = Vector2.INF  # a drag, also when it ends where it began: no shell
 	if mm != null and _dragging and not _drag_tag.is_empty() and mm.button_mask & MOUSE_BUTTON_MASK_LEFT:
 		if not _drag_moving and _press_at != Vector2.INF and mm.position.distance_to(_press_at) >= Kit.px(4):
 			_drag_moving = true
@@ -1326,6 +1448,32 @@ func gps_click(mb: InputEventMouseButton) -> bool:
 	return true
 
 
+func _remote_held() -> bool:
+	return player != null and str(player.get("cursor_tool")) == "artillery"
+
+
+## The left button with the artillery remote held: a click (no drag) fires at its place and the remote stays in the
+## hand; tags and buildings under it aren't opened. False without the remote.
+func _remote_click(mb: InputEventMouseButton) -> bool:
+	if not _remote_held():
+		return false
+	_dragging = mb.pressed
+	_drag_tag = {}
+	if mb.pressed:
+		_press_at = Vector2.INF if mb.double_click else mb.position  # a double click is one shell
+		return true
+	if _press_at != Vector2.INF and mb.position.distance_to(_press_at) < Kit.px(4):
+		if model.map_si == 0:
+			player.call("throw_remote", screen_to_tiles(_press_at))
+		elif Bridge.remote_artillery:
+			player.call("throw_remote", screen_to_tiles(_press_at), model.map_si)
+		elif player.get("hud") != null:
+			# Without `si` the flare would land at these coordinates on the character's surface.
+			ActionSounds.refuse(player.get("hud"), "The artillery remote fires only on the surface you are on")
+	_press_at = Vector2.INF
+	return true
+
+
 ## A click on the map: asks the mod for the building, train or vehicle there; entity_picked says which.
 func click_entity(p: Vector2) -> void:
 	_clear_hover()
@@ -1339,14 +1487,16 @@ func right_click(p: Vector2) -> void:
 	if not tag_at(p).is_empty():
 		edit_tag_at(p)
 		return
-	_unghost[model.unghost(screen_to_tiles(p))] = p
+	var at := screen_to_tiles(p)
+	_unghost[model.unghost(at)] = [at, model.shown_surface()]
 
 
 func _on_unghost(q: int, n: int) -> void:
-	var p = _unghost.get(q)
+	var asked = _unghost.get(q)
 	_unghost.erase(q)
-	if p is Vector2 and n == 0 and is_open():
-		edit_tag_at(p)
+	# (The view may have been panned or zoomed since: the dialog goes where that place is now.)
+	if asked != null and n == 0 and is_open() and int(asked[1]) == model.shown_surface():
+		edit_tag_at(tiles_to_screen(asked[0]))
 
 
 func edit_tag_at(p: Vector2) -> void:
@@ -1464,7 +1614,7 @@ func refresh_search() -> void:
 	_search_wait += 1
 	var wait := _search_wait
 	if is_inside_tree() and MapSearch.clean(search_field.text) != "":
-		get_tree().create_timer(SEARCH_WAIT).timeout.connect(func() -> void:
+		get_tree().create_timer(SEARCH_WAIT, true, false, true).timeout.connect(func() -> void:
 			if wait == _search_wait and search_panel.visible:
 				_ask_search())
 	else:
@@ -1580,13 +1730,20 @@ func _on_tag_deleted() -> void:
 	_tag_editing = -1
 
 
-## Esc closes the dialog first, then the map. Returns true if it did something.
-func escape() -> bool:
+## Closes the search or the tag window on the map. Returns true if one was open.
+func close_part() -> bool:
 	if search_panel.visible:
 		close_search()
 		return true
 	if dialog.is_open():
 		dialog.close()
+		return true
+	return false
+
+
+## Esc closes the search and the tag window first, then the map. Returns true if it did something.
+func escape() -> bool:
+	if close_part():
 		return true
 	if visible:
 		open(false)
@@ -1596,6 +1753,6 @@ func escape() -> bool:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
-		for n in [dialog, layers, panel, surfaces_panel, _surface_box, _space_box, _hint, search_panel, search_field, _search_list]:
+		for n in [dialog, layers, planner, panel, surfaces_panel, _surface_box, _space_box, _hint, search_panel, search_field, _search_list]:
 			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
 				(n as Node).free()

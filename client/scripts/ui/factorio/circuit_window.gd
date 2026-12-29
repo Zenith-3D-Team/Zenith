@@ -111,7 +111,10 @@ func refresh(msg: Dictionary, entity_type: String) -> void:
 
 func _editing() -> bool:
 	var focus: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() else null
-	return focus is LineEdit and is_ancestor_of(focus)
+	if screen != null and _sig != "" and screen.clicking():
+		return true
+	return (focus is LineEdit and is_ancestor_of(focus)) or (screen != null and screen.picker != null and screen.picker.writes_into(self)) \
+			or EntityPanels.choosing(self)
 
 
 func _show() -> void:

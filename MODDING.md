@@ -1,18 +1,18 @@
 # Modding and Add-ons
 
-Zenith renders whatever real Factorio runs underneath, while offering safe, layered extension points for 3D models, client add-ons, and companion Factorio mods.
+Zenith renders whatever real Factorio runs underneath, while offering layered extension points for 3D models, client add-ons, and companion Factorio mods.
 
 ```mermaid
 flowchart LR
     MP["Model Packs (.glb + pack.json)<br/>Asset-only packs in models/<br/>Custom meshes, tiles, decoratives, sounds"] --> CL["Zenith Client (Godot 4.8)"]
-    AD["Client Add-ons (GDScript, API 1.91)<br/>Sandboxed by user toggle in addons/<br/>Camera, shaders, weather, audio, UI, terrain"] --> CL
+    AD["Client Add-ons (GDScript)<br/>Programs in addons/, off until you switch them on<br/>Camera, shaders, weather, audio, UI, terrain"] --> CL
     FM["Factorio Mods (standard Lua)<br/>Enabled in Mods menu or save<br/>Rendered via gfx sprites & icons automatically"] <--> MOD["Factorio 2.1 + Bridge"]
     AD <-- "Optional api.game channel (ext)" --> FM
     MOD <==> CL
 ```
 
 - **Code changes to Zenith itself** require a fork under GPL-3.0 ([CONTRIBUTING.md](CONTRIBUTING.md); the main repo does not accept pull requests).
-- **Client add-ons** use versioned **API `1.91`** ([docs/ADDONS.md](docs/ADDONS.md)); companion Factorio mods can exchange messages with an add-on via `api.game`.
+- **Client add-ons** use a versioned **API** ([docs/ADDONS.md](docs/ADDONS.md)). They run with your own permissions, not in a sandbox, so switch on only ones you trust. Companion Factorio mods can exchange messages with an add-on via `api.game`.
 
 ## What works today
 
@@ -22,25 +22,21 @@ flowchart LR
 | Override ground tiles, decoratives, or sounds | Add `tiles/`, `decoratives/`, or `sounds/` inside a model pack | Works |
 | Enable per-pack PBR materials & textures | Set `"shading": "pbr"` in `pack.json` and embed glTF textures | Works |
 | Add moving parts to a model | Name child objects `anim_*` or export one glTF skeletal action | Works |
-| Add custom camera, shaders, weather, audio, terrain, or UI | Write a client add-on (`addon.json` + GDScript, **API `1.91`**) | Works |
+| Add custom camera, shaders, weather, audio, terrain, or UI | Write a client add-on (`addon.json` + GDScript, [docs/ADDONS.md](docs/ADDONS.md)) | Works |
 | Play alongside Factorio content/overhaul mods | Enable in the menu's **Mods** window; `gfx` draws sprites, icons & tiles | Works *(custom mod GUIs stay in Factorio `Ctrl+F9` by default)* |
 
 ## Adding a 3D model
 
-See [docs/MODELLERS.md](docs/MODELLERS.md) for the modeller workflow and [client/assets/models/README.md](client/assets/models/README.md) for complete tables.
+Start with the [quick start](docs/MODELLERS.md). The [model pack standard](docs/MODEL-PACK-STANDARD.md) has every rule, and the [entity list](docs/MODEL-PACK-ENTITIES.md) every name and size. [`model-packs/starter/`](model-packs/starter) is a small pack to copy from.
 
 Entities are matched by Factorio internal **prototype name** (e.g. `assembling-machine-2`). Packs resolve top-to-bottom in the **Model packs** window:
 
 - **User & downloaded packs (`models/` or `--models=<folder>`):** `.zip` packs, folders, or loose `.glb` files placed in `models/` load above built-in packs by default. Pass `--models=<folder> --models-first` on CLI to test an external folder above everything.
-- **Built-in packs:** **Vasillo's Zenith pack** (`models/Zenith.zip`, when bundled), **FUE5 (Adapted)** (`packs/fue5/`), **Wube3DP (Adapted)** (`packs/wube3dp/`), **Placeholders** (`packs/placeholders/`), and **Factorio** (runtime 2D sprite cutouts).
+- **Built-in packs:** **Vasillo's Zenith pack** (`models/Zenith.zip`, in the downloads), **FUE5 (Adapted)** (`packs/fue5/`), **Wube3DP (Adapted)** (`packs/wube3dp/`), **Placeholders** (`packs/placeholders/`), and **Factorio** (runtime 2D sprite cutouts).
 
 ### Model requirements
 
-- **Format & scale:** Binary glTF `.glb` (Blender `+Y` up), **1 unit = 1 tile**, origin centered on footprint at ground level, facing north (`+Y` Blender / `-Z` Godot) for rotatable entities or south for non-rotating ones.
-- **Mesh & materials:** Static geometry flattens per pack/model; optional base-colour, metallic-roughness, occlusion, normal, and emission maps are read from embedded textures (`MATERIAL_CLASSES` in `model_library.gd` controls weathering; `"shading": "pbr"` opts into full PBR).
-- **Motion:** Either separate `anim_*` child objects (pivoted at their origin: `anim_spin_*`, `anim_glow_*`, `anim_turret_head`, `anim_door_*`, `anim_hatch_*`, `anim_lit_*`, `CYCLES`) or a single baked skeletal glTF animation loop.
-- **Variants:** Multi-piece/direction kits follow Factorio naming (`-curve-left`, `-input`/`-output`, `pipe-<shape>`, `-east`/`-south`/`-west`, numbered clutter `<name>-1`, `-2`, ...). See [client/assets/models/README.md#variants](client/assets/models/README.md#variants).
-- **Validation:** `python3 tools/models/check.py <name>` validates naming, footprint, origin, facing, and triangle budgets.
+In short: glTF 2.0 `.glb`, **1 unit = 1 tile**, the origin in the middle of the footprint on the ground, facing north (`+Y` in Blender). `python tools/models/validate_pack.py <folder or zip>` checks a pack and names the rule for everything it finds.
 
 ## Playing with other Factorio mods
 

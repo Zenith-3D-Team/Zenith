@@ -59,6 +59,25 @@ func heard(k: float, rows: Array) -> void:
 		p["off"] = jump if absf(jump) < SNAP else 0.0
 
 
+## How the planets stand now, for a menu backdrop's file: their turn, and how far the clouds have run ahead since the game
+## was joined. {k: tick, l: [[name, ticks per day, turned, frozen 0/1, clouds ahead], ...]}
+func told() -> Dictionary:
+	var l: Array = []
+	for name: String in _p:
+		l.append([name, _p[name]["day"], snappedf(turns(name), 0.00001), int(_p[name]["frozen"]), snappedf(float(_cloud.get(name, 0.0)), 0.00001)])
+	return {"k": clock.tick, "l": l}
+
+
+## The planets as told() told them.
+func stand(as_told: Variant) -> void:
+	if not as_told is Dictionary or not as_told.get("l") is Array:
+		return
+	for r in as_told["l"]:
+		if r is Array and (r as Array).size() >= 5:
+			_p[str(r[0])] = {"day": maxf(float(r[1]), 60.0), "at": float(r[2]), "k": float(as_told.get("k", 0)), "frozen": int(r[3]) == 1, "off": 0.0}
+			_cloud[str(r[0])] = fposmod(float(r[4]), 1.0)
+
+
 ## Once a frame: the clock and the corrections run on.
 func advance(delta: float) -> void:
 	clock.advance(delta)

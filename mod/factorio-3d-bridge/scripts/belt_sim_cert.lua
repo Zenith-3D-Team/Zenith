@@ -33,9 +33,8 @@ local CEIL_PER_TICK = 4
 local M = {}
 
 local H, BS, S
--- Module-local derived actor index keyed by client `bs` table (`ver`, `len`, `by_u`).
--- Never stored in `storage` and built deterministically from `ipairs(b.alist)`.
-local actor_idx = setmetatable({}, { __mode = "k" })
+-- The inserters and drills of the belt `unit_coverage` looks at: refilled for each belt.
+local belt_us = {}
 
 local function cert034()
   return O.opt_034_master ~= false and O.cert_sched_034 == true
@@ -165,7 +164,6 @@ end
 function M.clear(b)
   if b then
     b.cert = nil
-    actor_idx[b] = nil
   end
 end
 
@@ -490,43 +488,26 @@ local function recount_uncertain(b, cert, high)
   cert.unc_lanes = ul
 end
 
--- Deterministic module-local index from actor entities -> belt units (from ipairs(b.alist)).
-local function actor_map(b)
-  local ver = b.aver or 0
-  local len = b.alist and #b.alist or 0
-  local cache = actor_idx[b]
-  if cache and cache.ver == ver and cache.len == len then
-    return cache.by_u
-  end
-  local by_u = {}
-  local actors = b.actors
-  local alist = b.alist
-  if actors and alist then
-    for _, au in ipairs(alist) do
-      local a = actors[au]
-      if a and a[1] and a[1].valid then
-        local pu, du = a[2], a[3]
-        if pu and pu ~= false then
-          local list = by_u[pu]
-          if not list then
-            list = {}
-            by_u[pu] = list
-          end
-          list[#list + 1] = au
-        end
-        if du and du ~= false and du ~= pu then
-          local list = by_u[du]
-          if not list then
-            list = {}
-            by_u[du] = list
-          end
-          list[#list + 1] = au
-        end
-      end
+-- `b.belt_actors[belt_u]` in `belt_us`, sorted (no `pairs()` order in what follows); returns how many. That
+-- index is kept as inserters come and go. A list made anew from every inserter after each change cost
+-- about 300 ms in the tick a belt of a large base was turned.
+local function belt_actor_units(b, belt_u)
+  local ba = H.ensure_belt_actors(b)
+  local map = ba and ba[belt_u]
+  local n = 0
+  if map then
+    for au in pairs(map) do
+      n = n + 1
+      belt_us[n] = au
     end
   end
-  actor_idx[b] = { ver = ver, len = len, by_u = by_u }
-  return by_u
+  for i = #belt_us, n + 1, -1 do
+    belt_us[i] = nil
+  end
+  if n > 1 then
+    table.sort(belt_us)
+  end
+  return n
 end
 
 local function actor_covered_for_unit(b, au, a, belt_u)
@@ -564,7 +545,7 @@ local function actor_covered_for_unit(b, au, a, belt_u)
   return true
 end
 
-local function unit_coverage(b, u, by_u)
+local function unit_coverage(b, u)
   local rec = b.belts and b.belts[u]
   if not rec then
     return false, false
@@ -598,23 +579,19 @@ local function unit_coverage(b, u, by_u)
       end
     end
   end
-  local alist_u = by_u[u]
-  if alist_u then
-    local actors = b.actors
-    for _, au in ipairs(alist_u) do
-      local a = actors[au]
-      if a and a[1] and a[1].valid then
-        if not actor_covered_for_unit(b, au, a, u) then
-          return false, false
-        end
-      end
+  local actors = b.actors
+  for i = 1, belt_actor_units(b, u) do
+    local au = belt_us[i]
+    local a = actors[au]
+    if a and a[1] and a[1].valid and not actor_covered_for_unit(b, au, a, u) then
+      return false, false
     end
   end
   return true, false
 end
 
-local function check_unit_with_ins(b, u, by_u, skip_u)
-  local cov, leads_in = unit_coverage(b, u, by_u)
+local function check_unit_with_ins(b, u, skip_u)
+  local cov, leads_in = unit_coverage(b, u)
   local rec = b.belts and b.belts[u]
   local ins = rec and rec[8]
   if ins then
@@ -626,7 +603,7 @@ local function check_unit_with_ins(b, u, by_u, skip_u)
           leads_in = true
           cov = false
         else
-          local uok = unit_coverage(b, iu, by_u)
+          local uok = unit_coverage(b, iu)
           if not uok then
             cov = false
           end
@@ -639,7 +616,6 @@ end
 
 local function eval_coverage(b, cert, s)
   local high = cert.high or cert_high_val()
-  local by_u = actor_map(b)
   local cov = true
   local leads_in = false
   if s.sid > 0 then
@@ -668,7 +644,7 @@ local function eval_coverage(b, cert, s)
         local u = unit_of(keys[i])
         if not checked_u[u] then
           checked_u[u] = true
-          local ucov, uli = check_unit_with_ins(b, u, by_u, seen_u)
+          local ucov, uli = check_unit_with_ins(b, u, seen_u)
           if uli then
             leads_in = true
           end
@@ -682,7 +658,7 @@ local function eval_coverage(b, cert, s)
       end
     end
   else
-    cov, leads_in = check_unit_with_ins(b, -s.sid, by_u, nil)
+    cov, leads_in = check_unit_with_ins(b, -s.sid, nil)
   end
   s.cov = cov and 1 or 0
   s.leads_in = leads_in or false
@@ -1026,7 +1002,6 @@ function M.begin(b)
 end
 
 function M.reset()
-  actor_idx = {}
   cert_sched.reset()
 end
 
@@ -1470,7 +1445,6 @@ function M.on_splitq_settled(b, unit)
 end
 
 function M.on_actor_change(b, pick, drop)
-  actor_idx[b] = nil
   if not M.on(b) then
     return
   end
@@ -1675,7 +1649,7 @@ local function verify_belt_tiered(b, cert, belt, unit, rec, p, now, s)
               end
             else
               if O.det_graduated_verify and H.grad then
-                local ok3, f_name, f_cnt, b_name, b_cnt = H.grad.probe_l3_ends(line, n, true)
+                local ok3, f_name, f_cnt, b_name, b_cnt = H.grad.probe_l3_ends(line, n, true, f, total)
                 if not ok3 then
                   lane_escalated = true
                 elseif type(lr[17]) == "number" and lr[17] > 0 then
@@ -2087,6 +2061,254 @@ function M.filter_watch(b, list)
   return out
 end
 
+-- (cert_view) The belts on screen, each checked again once nothing was read from it for `every` ticks: a few an update round
+-- whatever else waits. The passes below take the oldest of the whole area first and stop when the work budget is spent, so
+-- with a large belt distance or a busy game a belt in view could go unread for minutes, and what the client had wrong there
+-- stayed. Twice as long apart from pace level 1 on. Its units are its own: not in the update's work, which the bound cuts
+-- the area by.
+-- (view_turn) Whose turn it is goes by when each belt was last confirmed (read or checked), oldest first: a queue of
+-- units in storage, one list a slot of VIEW_SLOT ticks (cert.vb[slot], cert.vt[unit] = the unit is in it, cert.vh = the
+-- oldest slot that may hold one). Taken from the oldest slot: one read since it was filed moves to the slot of that read,
+-- unchecked and not counted; else it is checked and filed at now. The scan's belts in view that aren't in it yet are
+-- added a slice an update, once per scan. So none waits much over a round, however the scan's list is made anew.
+-- view_turn off: a cursor by number round the scan's list, and a belt read lately skipped until the next round: a walking
+-- player's belts were passed over, and some waited two rounds and more.
+-- (cert_whole) A lane full from end to end is sent whole then, at every rate level, not by its count and ends: an item too few
+-- in the client leaves a hole, which moves up a full line to the first splitter whose input the client rightly holds, and
+-- stands behind it. A held input lets nothing through until it is told, so nothing but the lane's own content fills it.
+local VIEW_PER_UPDATE = 48
+local VIEW_SLOT = 8     -- ticks a slot of the queue
+local VIEW_ADD = 256    -- the scan's entries looked at an update for belts not in the queue
+local VIEW_SLOTS = 512  -- empty slots passed an update, after a long pause
+local view_sids = {}
+
+-- Whether the lane was full when last read: its items a gap apart from its front to its back.
+local function lane_full(lr)
+  local n, p1, pn = lr[1], lr[2], lr[3]
+  return type(n) == "number" and n >= 2 and type(p1) == "number" and type(pn) == "number"
+    and pn - p1 == 64 * (n - 1) and p1 < 64 and pn + 64 >= (lr[9] or 256) - 8
+end
+
+-- One belt's turn: its full lanes not read for `fresh` ticks sent whole (cert_whole), then its subjects not checked for
+-- `gap` ticks checked. Returns the units spent.
+local function view_belt(b, cert, u, rec, p, now, fresh, gap, max_u)
+  local spent = 0
+  if O.cert_whole and rec[1] and rec[1].valid and rec[14] ~= "splitter" then
+    local lines = nil
+    for i = 1, LANE_KEYS - 1 do
+      local lr = b.lanes[u * LANE_KEYS + i]
+      if lr and now - (lr[5] or 0) >= fresh and lane_full(lr) then
+        lines = lines or H.lines_of(rec[1], u)
+        if lines[i] then
+          spent = spent + H.read_lane(b, rec[1], u, i, lines, false, p, nil, nil, nil, nil, "cert")
+          count_raw("cert_whole")
+        end
+      end
+    end
+  end
+  local sids = subjects_for_unit(b, cert, u)
+  local n = #sids
+  for k = 1, n do
+    view_sids[k] = sids[k]
+  end
+  for k = 1, n do
+    local s = cert.sub[view_sids[k]]
+    if s and s.pend_t == nil and now - (s.check_t or 0) >= gap then
+      local did, units, alive = dispatch_check(b, cert, s, p, now, max_u)
+      if alive and did then
+        spent = spent + units
+        count_raw("cert_view")
+      end
+    end
+  end
+  return spent
+end
+
+-- (view_turn) When the belt was last confirmed: the oldest read of its lanes, or the oldest check of its subjects,
+-- whichever is later (cert_whole: the reads alone, a check by count leaves a hole). nil: nothing to confirm it by.
+local function view_confirmed(b, cert, u)
+  local read = nil
+  for k = u * LANE_KEYS + 1, u * LANE_KEYS + LANE_KEYS - 1 do
+    local lr = b.lanes[k]
+    if lr then
+      local t = lr[5] or 0
+      if not read or t < read then
+        read = t
+      end
+    end
+  end
+  if O.cert_whole and read then
+    return read
+  end
+  local checked = nil
+  local sids = subjects_for_unit(b, cert, u)
+  for k = 1, #sids do
+    local s = cert.sub[sids[k]]
+    if s then
+      local t = s.check_t or 0
+      if not checked or t < checked then
+        checked = t
+      end
+    end
+  end
+  if checked and (not read or checked > read) then
+    return checked
+  end
+  return read
+end
+
+local function view_file(cert, u, slot)
+  local q = cert.vb[slot]
+  if not q then
+    q = {}
+    cert.vb[slot] = q
+  end
+  q[#q + 1] = u
+  cert.vt[u] = true
+  if slot < cert.vh then
+    cert.vh = slot
+  end
+end
+
+-- (view_turn) The scan's belts in view that aren't in the queue: VIEW_ADD of its entries an update, from the start again
+-- for a new scan or a changed view once the last pass is through.
+local function view_add(cert, sc, last, slot)
+  local i = cert.va
+  if not i or i > last then
+    if i and cert.vsc == sc.tick and cert.vlast == last then
+      return
+    end
+    i = 1
+    cert.vsc, cert.vlast = sc.tick, last
+  end
+  local to = math_min(last, i + VIEW_ADD - 1)
+  local units, vt = sc.units, cert.vt
+  for j = i, to do
+    local u = units[j]
+    if not vt[u] then
+      view_file(cert, u, slot)
+    end
+  end
+  cert.va = to + 1
+end
+
+local function view_clear(cert)
+  cert.vb, cert.vt, cert.vh, cert.va, cert.vsc, cert.vlast, cert.vacc = nil, nil, nil, nil, nil, nil, nil
+end
+
+local function view_turn(b, cert, p, now, sc, last, every, period, fresh, gap, max_u)
+  local cur = floor(now / VIEW_SLOT)
+  if not cert.vb then
+    cert.vb, cert.vt, cert.vh, cert.vi = {}, {}, cur, nil
+  end
+  view_add(cert, sc, last, cur)
+  -- (As many belts an update as a round of `every` ticks takes, the fraction carried over.)
+  local acc = (cert.vacc or 0) + last * period
+  local quota = floor(acc / every)
+  cert.vacc = acc - quota * every
+  quota = math_min(VIEW_PER_UPDATE, quota)
+  local spent, visits = 0, 0
+  -- (Taken out or moved on without a visit: no more than twice the quota and a few.)
+  local takes = 3 * quota + 8
+  local slots = VIEW_SLOTS
+  local idx, units, vb = sc.idx, sc.units, cert.vb
+  while visits < quota and takes > 0 and cert.vh < cur do  -- (not the slot being filed into)
+    local h = cert.vh
+    local q = vb[h]
+    local m = q and #q or 0
+    if m == 0 then
+      vb[h] = nil
+      if slots <= 0 then
+        break
+      end
+      slots = slots - 1
+      cert.vh = h + 1
+    else
+      local u = q[m]
+      q[m] = nil
+      takes = takes - 1
+      local j = idx[u]
+      if not (j and j <= last and units[j] == u) then
+        cert.vt[u] = nil  -- (out of view: in again when the scan has it there)
+      else
+        local rec = b.belts and b.belts[u]
+        local t = rec and view_confirmed(b, cert, u)
+        if not t then
+          view_file(cert, u, cur)  -- (not loaded, or nothing on it to confirm)
+        elseif floor(t / VIEW_SLOT) > h then
+          view_file(cert, u, math_min(cur, floor(t / VIEW_SLOT)))
+          count_raw("cert_view_later")
+        else
+          visits = visits + 1
+          view_file(cert, u, cur)
+          spent = spent + view_belt(b, cert, u, rec, p, now, fresh, gap, max_u)
+        end
+      end
+    end
+  end
+  return spent
+end
+
+-- (view_turn off) The cursor is in storage (cert.vi).
+local function view_round(b, cert, p, now, sc, last, every, period, fresh, again, max_u)
+  local spent = 0
+  for _ = 1, math_min(VIEW_PER_UPDATE, math.ceil(last * period / every)) do
+    local i = cert.vi or 1
+    if i > last then
+      i = 1
+    end
+    cert.vi = i + 1
+    local u = sc.units[i]
+    local rec = b.belts and b.belts[u]
+    if rec then
+      -- (Every lane sent whole lately, as a watched belt's in motion are: nothing to do.)
+      local told = true
+      for k = u * LANE_KEYS + 1, u * LANE_KEYS + LANE_KEYS - 1 do
+        local lr = b.lanes[k]
+        if lr and now - (lr[5] or 0) >= fresh then
+          told = false
+          break
+        end
+      end
+      if not told then
+        spent = spent + view_belt(b, cert, u, rec, p, now, fresh, math_max(fresh, again), max_u)
+      end
+    end
+  end
+  return spent
+end
+
+local function view_step(b, cert, p, now, every, period, max_u)
+  local sc = b.scan
+  if not (sc and sc.first and sc.units) then
+    return
+  end
+  local last = (sc.first[math_min(options.screen_ring(), (sc.top or 0) + 1)] or 1) - 1
+  if last < 1 then
+    return
+  end
+  local whole = O.cert_whole
+  local fresh = math.floor(every / 2)
+  local again = options.pace_level() >= 1 and every or fresh  -- (the checks by count: half as often from level 1 on)
+  if not whole and again > fresh then
+    every, fresh = every * 2, every
+  end
+  local spent
+  if O.view_turn and sc.idx then
+    -- (Its turn checks it, however lately: the queue's order keeps the rounds apart. With cert_whole the counts keep
+    -- their longer time.)
+    spent = view_turn(b, cert, p, now, sc, last, every, period, fresh, whole and again > fresh and again or 0, max_u)
+  else
+    if cert.vb then
+      view_clear(cert)
+    end
+    spent = view_round(b, cert, p, now, sc, last, every, period, fresh, again, max_u)
+  end
+  if spent > 0 then
+    budget.spend(spent / UNITS_PER_BUDGET_UNIT, "bs_cert")
+  end
+end
+
 function M.step(b, p, round, period)
   if not M.on(b) then
     return 0
@@ -2120,8 +2342,14 @@ function M.step(b, p, round, period)
     end
   end
 
-  -- 2. Hard ceiling (`now - age_head.check_t >= O.cert_ceil`): regardless of `b.quiet`, <= 4/tick while budget & gov<14.
   local unit_budget = math_max(1, floor(tonumber(O.cert_units) or 60))
+  local view_every = floor(tonumber(O.cert_view) or 0)
+  if view_every > 0 then
+    -- (Also with nothing to send, p nil: every peer keeps the same storage.)
+    view_step(b, cert, p, now, view_every, math_max(1, tonumber(period) or 1), unit_budget)
+  end
+
+  -- 2. Hard ceiling (`now - age_head.check_t >= O.cert_ceil`): regardless of `b.quiet`, <= 4/tick while budget & gov<14.
   local ceil_did = 0
   local cur_sid = cert.a_head
   while cur_sid ~= nil and ceil_did < CEIL_PER_TICK do

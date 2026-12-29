@@ -202,6 +202,11 @@ func _init() -> void:
 func _run() -> void:
 	var tight := ViewPriority.tight_cull
 	ViewPriority.tight_cull = true
+	# (--inserter-items-dress-async) Held kinds dressed at once: no engine frame passes between this test's frames, so
+	# under the 1.5 ms budget a kind left over is never dressed, and which one is left over in each layer's own
+	# ItemCards goes by how long the others took (a pile's step then differs between the two).
+	var dress_async := Arms.dress_async
+	Arms.dress_async = false
 	var times := []
 	for lean in [true, false]:  # (--inserter-loop-lean on and off: the same frames either way)
 		Arms.loop_lean = lean
@@ -212,6 +217,7 @@ func _run() -> void:
 	if "--big" in OS.get_cmdline_user_args():  # (the timing at 1,500 arms, not compared: a bench, off by default)
 		times.append([true, 6, 1500, _scenario(true, 6, 1500, 4242, false)])
 	ViewPriority.tight_cull = tight
+	Arms.dress_async = dress_async
 	for t: Array in times:
 		var r: Dictionary = t[3]
 		print("%s, %d tick(s) a frame, %d arms: _process %.3f ms a frame with the GDScript loop, %.3f ms native (%d live on average); %d arm-frames compared" % [

@@ -79,17 +79,83 @@ PALETTE = {
     'bio_armor': ('545d2a', .06, .66),
     'bio_pewter': ('685a4e', .72, .54),
     # Dedicated biolab swatches (appended to preserve existing indices).
-    'biolab_flesh': ('6d4b4d', 0, .58),
-    'biolab_flesh_dark': ('4a2f32', 0, .66),
+    'biolab_flesh': ('99605c', 0, .49),
+    'biolab_flesh_dark': ('653b41', 0, .57),
     'biolab_bellows': ('68767d', .06, .48),
     'biolab_vial': ('522e5f', 0, .34),
-    'biolab_bulb': ('867e72', 0, .42),
+    'biolab_bulb': ('836954', 0, .31),
+    # Dedicated Wave D PBR swatches (strict dielectric metallic=0.0; metallic only on ore/chipped metal).
+    'crash_ochre': ('6c682a', 0.0, .68),
+    'crash_scorch': ('241e1a', 0.0, .88),
+    'fulgurite_glass': ('35454a', 0.0, .24),
+    'fulgurite_core': ('4d6368', 0.0, .20),
+    'sulfur_crust': ('645222', 0.0, .90),
+    'nauvis_granite': ('585249', 0.0, .93),
+    'nauvis_granite_dark': ('332f2a', 0.0, .96),
+    'fluorine_pool': ('283854', 0.0, .18),
+    'stroma_iron': ('383c32', 0.0, .86),
+    'stroma_copper': ('3e4422', 0.0, .86),
+    'lithium_ice': ('5e7d94', 0.0, .24),
+    'lithium_ice_deep': ('385164', 0.0, .30),
+    'crude_tar': ('141210', 0.0, .14),
+    # Calibrated Wave D colour-match swatches (appended to preserve existing indices).
+    'crash_shroud': ('827b68', 0.18, .56),       # warm dirty khaki-cream nacelle cowl (wreck-medium-2)
+    'crash_soil': ('473420', 0.0, .95),          # dark Nauvis impact dirt berm
+    'fulgora_ruin_stone': ('523a35', 0.0, .90),  # dusty rose-brown Fulgora masonry
+    'fulgora_ruin_dark': ('342624', 0.0, .95),   # dark mauve-brown crevice/shadow stone
+    'fulgora_ruin_slate': ('363434', 0.0, .88),  # muted dark grey-mauve stone (ruin-small base & bell ports)
+    'fulgurite_clay': ('5a3c42', 0.0, .86),      # dusty rose-mauve fused clay (H=348°)
+    'fulgurite_tip': ('7a5a60', 0.0, .82),       # lighter dusty pink-mauve fractured rim/top
+    'vulcanus_basalt': ('262423', 0.0, .94),     # deep neutral charcoal-ash basalt
+    'vulcanus_ash': ('373432', 0.0, .91),        # muted cool volcanic ash upper slab edge
+    'nauvis_rock_mid': ('4c3620', 0.0, .93),     # deep earthy umber-sandstone boulder body
+    'nauvis_rock_top': ('664b30', 0.0, .90),     # muted sunlit sandstone brow
+    'nauvis_sand_top': ('745937', 0.0, .91),     # warm desert sandstone crest (big-sand-rock)
+    'fluorine_ice': ('5e6c88', 0.0, .24),        # cool periwinkle-slate ice rim (H=220°)
+    'fluorine_ice_deep': ('36425a', 0.0, .30),   # shadowed slate-indigo ice slabs
+    'stroma_iron_cap': ('4c5045', 0.0, .84),     # muted olive-slate upper iron stromatolite cap
+    'stroma_copper_cap': ('6e4d18', 0.0, .82),   # deep dark burnt-amber copper stromatolite dome
+    'lithium_ice_dark': ('263847', 0.0, .34),    # deepest glacial blue underside crevice
+    # Chipped enamel for the two open-frame assemblers.
+    'rustic_assembly_blue': ('1d4268', 0, .56),
+    'rustic_assembly_green': ('606c20', 0, .58),
+    'rustic_cast': ('75543c', .58, .59),
+    'rustic_drive_case': ('644937', .75, .57),
+    'rustic_lab_frame': ('b2ad98', .4, .48),
+    'lab_smoke': ('29323d', 0, .18),
+    'lab_discharge': ('284697', 0, .26),
+    # Salvage equipment, kiln linings, cryogenics and orbital housings.
+    'rustic_scrap_green': ('778335', 0, .62),
+    'rustic_firebrick': ('91442a', 0, .80),
+    'rustic_sage': ('536442', 0, .64),
+    'rustic_ceramic': ('b29874', 0, .62),
+    'cryo_enamel': ('5b8585', 0, .52),
+    'cryo_glass': ('494449', .08, .20),
+    'cryo_bellows': ('986f47', .24, .66),
+    'collector_shell': ('aca998', 0, .54),
+    'bio_glass': ('8b8957', .02, .18),
+    # Heating tower casting and warm copper loop. The cold sockets use rustic_copper.
+    'rustic_violet_steel': ('6b5d68', .68, .58),
+    'thermal_copper': ('a05f44', .74, .52),
+    # Orbital transport. Dull aluminium under an ageing ceramic coat, heat-stained
+    # frame, textile fuel lines and the green lacquer on the shock absorbers.
+    'rustic_rocket_skin': ('aaa9a0', .29, .49),
+    'rustic_rocket_frame': ('6d6354', .68, .58),
+    'rustic_rocket_red': ('923943', .04, .62),
+    'rustic_rocket_green': ('355a3c', .18, .54),
+    # The pale tops of Nauvis' cliffs (nauvis_cliffs_thin.py) and the artillery turret's yellow, both after Factorio's sprites.
+    'cliff_cap': ('b8a383', 0, .88),
+    'warning_yellow': ('d9a514', 0, .56),
 }
+# A translucent swatch shares the PBR atlas, but needs a separate draw surface.
+BLEND = {'lab_smoke': .42}
 GLOW = {'hot': [1, .22, .009], 'lamp': [1, .55, .06], 'lime': [.42, 1, .06],
         'cyan': [.16, .62, .95], 'molten': [1.05, .28, .018], 'arc': [.18, .68, .95],
         'reactor_glow': [.08, .52, .14], 'signal_red': [1.0, .14, .08],
         'plasma': [0.95, 0.22, 0.78], 'bio_pulp_glow': [.11, .17, .025],
-        'biolab_bulb': [.04, .11, .15], 'biolab_vial': [.06, .02, .09]}
+        'biolab_bulb': [.045, .029, .025], 'biolab_vial': [.047, .005, .076],
+        'fluorine_pool': [.04, .08, .16], 'lab_discharge': [.025, .17, .97],
+        'thermal_copper': [.166, .035, .006]}
 N, PAD, GRID = 128, 6, 16
 
 
@@ -101,9 +167,26 @@ def uv(name, u, v):
 
 def tile(name, spec):
     rgb = tuple(bytes.fromhex(spec[0]))
-    cliff_stone = name.startswith('cliff_') or name in ('vulcanus_rock', 'vulcanus_cleft', 'vulcanus_crest', 'gleba_rock', 'gleba_cleft', 'fulgora_rock', 'fulgora_crest')
+    cliff_stone = name.startswith('cliff_') or name in (
+        'vulcanus_rock', 'vulcanus_cleft', 'vulcanus_crest', 'gleba_rock', 'gleba_cleft',
+        'fulgora_rock', 'fulgora_crest', 'nauvis_granite', 'nauvis_granite_dark',
+        'stroma_iron', 'stroma_copper',
+        'crash_soil', 'fulgora_ruin_stone', 'fulgora_ruin_dark', 'fulgora_ruin_slate',
+        'fulgurite_clay', 'fulgurite_tip', 'vulcanus_basalt', 'vulcanus_ash',
+        'nauvis_rock_mid', 'nauvis_rock_top', 'nauvis_sand_top',
+        'stroma_iron_cap', 'stroma_copper_cap',
+    )
     rail_mat = name in ('rail_ballast', 'rail_tie', 'rail_steel')
-    paint = spec[1] == 0 and (not cliff_stone) and (not rail_mat) and name not in ('gleba_root', 'bio_vat', 'bio_pulp_glow', 'biolab_flesh', 'biolab_flesh_dark', 'biolab_bellows', 'biolab_vial', 'biolab_bulb') and name not in ('rubber', 'rust', 'concrete', 'ceramic', 'refractory')
+    wave_d_plain = (
+        'fulgurite_glass', 'fulgurite_core', 'sulfur_crust',
+        'fluorine_pool', 'lithium_ice', 'lithium_ice_deep', 'crude_tar',
+        'fluorine_ice', 'fluorine_ice_deep', 'lithium_ice_dark',
+    )
+    paint = spec[1] == 0 and (not cliff_stone) and (not rail_mat) and name not in BLEND and name not in (
+        'gleba_root', 'bio_vat', 'bio_pulp_glow',
+        'biolab_flesh', 'biolab_flesh_dark', 'biolab_bellows', 'biolab_vial', 'biolab_bulb',
+        'crash_scorch', 'rustic_ceramic', 'rustic_firebrick',
+    ) and name not in wave_d_plain and name not in ('rubber', 'rust', 'concrete', 'ceramic', 'refractory')
     rng = random.Random(name)
     rng_grime = random.Random(name + '_grime')
     def grain(k):
@@ -111,10 +194,12 @@ def tile(name, spec):
     cloud, pits, flecks = [g.load() for g in (grain(9), grain(34), grain(N))]
     streaks = Image.frombytes('L', (28, 5), rng_grime.randbytes(28 * 5)).resize((N, N), Image.Resampling.BICUBIC).load()
     strata = Image.frombytes('L', (6, 36), rng_grime.randbytes(6 * 36)).resize((N, N), Image.Resampling.BICUBIC).load()
-    rustic = name.startswith('rustic_') or name in ('bio_armor', 'bio_pewter')
+    rustic = name.startswith('rustic_') or name in ('bio_armor', 'bio_pewter', 'crash_ochre', 'crash_scorch', 'crash_shroud')
+    chipped_enamel = name.startswith('rustic_assembly_') or name in (
+        'rustic_scrap_green', 'rustic_sage', 'collector_shell', 'cryo_enamel')
     heavy_rust = (not rustic) and (not cliff_stone) and name in ('rust_smooth', 'terracotta', 'moss', 'verdigris',
                           'jacket', 'rust', 'oxide', 'scale', 'pole_rust')
-    weathered = rustic or heavy_rust or name in ('tarnish', 'ochre_smooth', 'fulgora_blue', 'fulgora_cream',
+    weathered = rustic or heavy_rust or chipped_enamel or name in ('tarnish', 'ochre_smooth', 'fulgora_blue', 'fulgora_cream',
                                        'iron', 'steel', 'charcoal', 'brass', 'copper', 'red', 'yellow', 'black', 'grille',
                                        'reactor_cream', 'hose_brown', 'hose_crimson', 'cap_steel', 'pylon_steel', 'tank_steel', 'signal_red', 'purple', 'wood')
     col, orm = Image.new('RGB', (N,N)), Image.new('RGB', (N,N))
@@ -157,12 +242,74 @@ def tile(name, spec):
                 elif name.startswith('fulgora_'):
                     dark_rgb = (44, 24, 22)
                     band = 0.86 + 0.22 * bed + 0.18 * st + 0.10 * a
+                elif name.startswith('nauvis_granite'):
+                    dark_rgb = (38, 35, 31)
+                    band = 0.84 + 0.20 * bed + 0.18 * st + 0.14 * b + 0.08 * a
+                elif name in ('stroma_iron', 'stroma_iron_cap'):
+                    dark_rgb = (26, 28, 22)
+                    band = 0.84 + 0.22 * bed + 0.18 * st + 0.10 * a
+                elif name in ('stroma_copper', 'stroma_copper_cap'):
+                    dark_rgb = (36, 24, 10)
+                    band = 0.84 + 0.22 * bed + 0.18 * st + 0.10 * a
+                elif name in ('vulcanus_basalt', 'vulcanus_ash'):
+                    dark_rgb = (12, 11, 11)
+                    band = 0.84 + 0.22 * bed + 0.16 * st + 0.10 * a
+                elif name.startswith('fulgora_ruin') or name in ('fulgurite_clay', 'fulgurite_tip'):
+                    dark_rgb = (32, 20, 22)
+                    band = 0.86 + 0.20 * bed + 0.18 * st + 0.10 * a
+                elif name in ('nauvis_rock_mid', 'nauvis_rock_top', 'nauvis_sand_top', 'crash_soil'):
+                    dark_rgb = (30, 20, 11)
+                    band = 0.86 + 0.16 * bed + 0.18 * st + 0.12 * a
                 base_c = tuple(k * band for k in color)
                 color = tuple(k * (1.0 - crack * 0.72) + q * (crack * 0.72) for k, q in zip(base_c, dark_rgb))
                 metal = 0.0
-                rough = max(0.88, min(0.98, spec[2] + 0.05 * crack + 0.06 * b))
+                rough = max(0.84, min(0.98, spec[2] + 0.05 * crack + 0.06 * b))
+                if name in ('stroma_iron', 'stroma_iron_cap') and crack < 0.15 and (b + d * 0.5) > 0.30:
+                    metal = 0.85
+                    rough = 0.45
+                    color = tuple(min(255, k * 1.15 + 14) for k in color)
+                elif name in ('stroma_copper', 'stroma_copper_cap') and crack < 0.15 and (b + d * 0.5) > 0.30:
+                    metal = 0.92
+                    rough = 0.38
+                    color = (145, 86, 48)
                 ao = max(0.32, 1.0 - crack * 0.58 - max(0.0, -bed) * 0.12)
                 relief = 128 + 26 * bed + 22 * st + 16 * b + 10 * d - 44 * crack
+            if name in ('fulgurite_glass', 'fulgurite_core'):
+                rip = math.sin(i * math.tau * 3.0 + a * 3.4) * 0.5 + math.sin(j * math.tau * 4.0 + b * 2.8) * 0.5
+                sheen = 0.90 + 0.16 * rip + 0.10 * a
+                color = tuple(max(0, min(255, k * sheen)) for k in color)
+                metal = 0.0
+                rough = max(0.14, min(0.34, spec[2] + 0.06 * abs(b)))
+                ao = max(0.72, 0.95 + 0.10 * rip)
+                relief = 128 + 12 * rip + 6 * b
+            if name == 'sulfur_crust':
+                gran = 0.80 + 0.28 * b + 0.20 * d + 0.14 * a
+                color = tuple(max(0, min(255, k * gran)) for k in color)
+                metal = 0.0
+                rough = max(0.80, min(0.96, spec[2] + 0.06 * d))
+                ao = max(0.50, 0.88 + 0.18 * b)
+                relief = 128 + 24 * b + 14 * d
+            if name == 'fluorine_pool':
+                sw = math.sin(i * math.tau * 2.0 + a * 2.8) * math.cos(j * math.tau * 2.0 + b * 2.8)
+                color = tuple(max(0, min(255, k * (0.90 + 0.16 * sw + 0.10 * a))) for k in color)
+                metal = 0.0
+                rough = max(0.12, min(0.26, spec[2] + 0.04 * abs(b)))
+                ao = 0.94
+                relief = 128 + 5 * sw
+            if name in ('lithium_ice', 'lithium_ice_deep', 'fluorine_ice', 'fluorine_ice_deep', 'lithium_ice_dark'):
+                fac = abs(math.sin((i + j * 0.7) * math.tau * 2.0 + a * 2.2))
+                color = tuple(max(0, min(255, k * (0.90 + 0.15 * fac + 0.08 * a))) for k in color)
+                metal = 0.0
+                rough = max(0.14, min(0.36, spec[2] + 0.06 * (1.0 - fac)))
+                ao = max(0.74, 0.94 + 0.08 * fac)
+                relief = 128 + 10 * (fac - 0.5)
+            if name == 'crude_tar':
+                rip = math.sin(i * math.tau * 2.0 + a * 3.0) * math.cos(j * math.tau * 2.0 + s * 2.5)
+                color = tuple(max(0, min(255, k * (0.88 + 0.18 * rip + 0.08 * a))) for k in color)
+                metal = 0.0
+                rough = max(0.08, min(0.22, spec[2] + 0.04 * abs(b)))
+                ao = 0.92
+                relief = 128 + 4 * rip
             if name == 'gleba_root':
                 bark = math.sin(i * math.tau * 7.0 + a * 2.8 + s * 3.0)
                 fib = 0.82 + 0.20 * bark + 0.18 * s + 0.12 * d
@@ -170,13 +317,13 @@ def tile(name, spec):
                 rough = max(0.76, min(0.92, spec[2] + 0.08 * (1.0 - abs(bark))))
                 ao = max(0.45, 0.88 + 0.14 * bark)
                 relief = 128 + 20 * bark + 12 * s
-            if name == 'bio_vat':
+            if name in ('bio_vat', 'bio_glass'):
                 bio_m = 0.94 + 0.05 * math.sin(i * math.tau * 2.0 + a * 2.4) + 0.06 * s + 0.04 * a
                 pulp_mask = max(0.0, min(0.32, 0.14 - 0.10 * math.sin(i * math.tau * 2.0 + a * 2.4) - 0.08 * s + 0.08 * j))
                 base_c = tuple(max(0, min(255, k * bio_m)) for k in color)
                 color = tuple(k * (1.0 - pulp_mask) + q * pulp_mask for k, q in zip(base_c, (52, 54, 24)))
                 metal = spec[1]
-                rough = max(0.22, min(0.40, spec[2] + 0.05 * b))
+                rough = spec[2] + .05*b
                 ao = max(0.78, 0.96 - 0.14 * pulp_mask)
                 relief = 128 + 3 * s + 2 * a
             if name in ('biolab_flesh', 'biolab_flesh_dark'):
@@ -185,7 +332,7 @@ def tile(name, spec):
                 base_c = tuple(max(0, min(255, k * mottle)) for k in color)
                 color = tuple(k * (1.0 - crease) + q * crease for k, q in zip(base_c, (54, 30, 32)))
                 metal = 0.0
-                rough = max(0.48, min(0.68, spec[2] + 0.08 * b))
+                rough = max(0.34, min(0.68, spec[2] + 0.11 * b))
                 ao = max(0.62, 0.94 - 0.28 * crease)
                 relief = 128 + 10 * a + 6 * b
             if name == 'biolab_bellows':
@@ -239,6 +386,20 @@ def tile(name, spec):
                     stain_rgb = (64,42,26) if name == 'rustic_enamel' else (107,59,34)
                     color = tuple(k*(1-stain)+q*stain for k,q in zip(color,stain_rgb))
                     metal,rough = metal*(1-stain),rough*(1-stain)+.82*stain
+            if name == 'rustic_rocket_skin':
+                # Each curved panel has two lines of flush fixings, with oxide
+                # running down from the heads. Use the same mask in all PBR maps.
+                dx = min(abs(i-.11), abs(i-.89))
+                dy = (j*4-.5)/4 - round(j*4-.5)/4
+                pit = math.hypot(dx, dy*1.45)
+                drip = max(0., 1.-abs(dx+.013*b)*40) * max(0., 1.-abs(dy-.04)*12.)
+                corrosion = min(.9, max(0., .46-4*edge+.45*a+.4*b+.28*d, .68*drip, 1.3-pit*22))
+                color = tuple(k*(1-corrosion)+q*corrosion for k,q in zip(color, (84,49,26)))
+                rough += corrosion*.31
+                metal *= 1.-corrosion
+                relief -= corrosion*13
+                if pit < .023:
+                    color, metal, rough, relief = (107,99,83), .83, .38, 153
             if name in ('rib','conduit','vent','hose_brown','hose_crimson'):
                 # Corrugations follow the local length coordinate of the pipe.
                 f = (j*(11 if name in ('hose_brown','hose_crimson') else (9 if name=='conduit' else 12)))%1
@@ -283,6 +444,16 @@ def tile(name, spec):
                     color, metal, relief = (148,143,127), .95, 150
             # Worn paint and oxide share one height mask. Underlying metal only shows at chips.
             chip = .065 + a*.116+b*.085+d*.067 - edge
+            if chipped_enamel:
+                # Expose primer through scoured edges and isolated worn areas.
+                # A thinner topcoat over the primer changes both roughness and relief.
+                scuff = a*.43 + b*.19 + d*.08 + s*.12
+                chip = max(chip + .029, scuff - .145)
+                if .025 < chip <= .06:
+                    color = tuple(.65*k + .35*q for k,q in zip(rgb, (95, 59, 32)))
+                    rough += .17
+                if scuff < -.175:
+                    color = tuple(.75*k + .25*q for k,q in zip(rgb, (103, 116, 91)))
             if paint and chip > .06 and not name in GLOW and relief==128:
                 if chip > .104:
                     color, metal, rough = (164,157,142), .95, .4
@@ -324,14 +495,34 @@ def tile(name, spec):
                 color = tuple(k*(1.0 - soot) + q*soot for k, q in zip(color, soot_rgb))
                 ao *= (1.0 - soot * 0.34)
             grime = max(0, j-.56)*max(0, .52+a+b*.53) if paint else 0
-            scale = .23 if name == 'chrome' else 1
+            if name == 'rustic_lab_frame':
+                # Oxide accumulates unevenly under the rolled flanges.
+                oxide = min(.83, max(0., .25 - 1.17*edge + .65*a + .34*b + .13*d))
+                color = tuple(k*(1.-oxide)+q*oxide for k,q in zip(color, (93, 48, 25)))
+                metal *= 1.-oxide
+                rough += oxide*.29
+            if name == 'lab_smoke':
+                # Dust concentrates along the edge seals of each triangular pane.
+                seal = min(j, (i - .5*j)*.89, (1-i - .5*j)*.89)
+                haze = max(0., .16 - seal + .046*a + .027*b) * 2.6
+                rough += haze
+                color = tuple(k + haze*48 + a*19 + s*4 for k in rgb)
+            if name == 'cryo_glass':
+                frost = max(0., min(1., .49 - 3.8*edge + .43*a + .24*b + .22*s))
+                rough += frost*.48
+                color = tuple(k + frost*q for k,q in zip(rgb, (86, 106, 110)))
+                relief += frost*7
+            scale = .08 if name in BLEND or name in ('cryo_glass', 'bio_glass') else (.23 if name == 'chrome' else 1)
             variation = (a*.19+b*.13+d*.14)*scale
             c[x,y] = tuple(max(0, min(255, round(k*(1+variation-grime*.65)))) for k in color)
             ro_val = max(0.0, min(1.0, rough+variation*.4+grime*.19+soot*.12))
             ao_val = max(0.0, min(1.0, ao))
             mt_val = max(0.0, min(1.0, metal))
             m[x,y] = (int(255*ao_val), int(255*ro_val), round(255*mt_val))
-            pit_h = 0 if name in ('bio_vat', 'biolab_flesh', 'biolab_flesh_dark', 'biolab_bellows', 'biolab_vial', 'biolab_bulb') else ((b*11+d*8) if weathered and name not in GLOW else ((b*9+d*6) if cliff_stone else (b*7+d*6)))
+            pit_h = 0 if name in (
+                'bio_vat', 'bio_glass', 'biolab_flesh', 'biolab_flesh_dark', 'biolab_bellows', 'biolab_vial', 'biolab_bulb',
+                'fluorine_pool', 'lithium_ice', 'lithium_ice_deep', 'crude_tar',
+            ) else ((b*11+d*8) if weathered and name not in GLOW else ((b*9+d*6) if cliff_stone else (b*7+d*6)))
             h[x,y] = max(0, min(255, int(relief+pit_h*scale)))
     normal = Image.new('RGB',(N,N),(128,128,255))
     pix, h = normal.load(), height.filter(ImageFilter.GaussianBlur(.84)).load()

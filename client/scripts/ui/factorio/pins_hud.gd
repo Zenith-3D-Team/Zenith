@@ -387,6 +387,11 @@ func send_spiders(i: int) -> bool:
 	var pin := pins.by_index(i)
 	if pin.is_empty():
 		return false
+	# A place on another surface than the one shown means nothing to the spidertrons here.
+	var shown := int(ui.model.viewed_si) if int(ui.model.viewed_si) != 0 else int(ui.model.character_si)
+	if shown != 0 and int(pin["si"]) != shown:
+		ui.hud_message("That is on another surface")
+		return true
 	var said: String = player.spider_remote.go(pins.where(pin, _movers()), false)
 	if said != "" and ui.has_method("hud_message"):
 		ui.hud_message(said)

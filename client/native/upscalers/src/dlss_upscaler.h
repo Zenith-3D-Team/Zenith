@@ -1,15 +1,15 @@
 // ZenithDlssUpscaler: NVIDIA DLSS Super Resolution drawing a viewport through Zenith's engine hook (FSR 4 plan, step 7),
-// with NVIDIA Streamline built by Zenith itself from its MIT source without the updater (tools/dlss/README.md). It is
+// with NVIDIA Streamline: its open part built by Zenith itself from the MIT source without the updater (tools/dlss/README.md). It is
 // ZenithHookUpscaler with DLSS in place of the plain copy: the custom scaling mode (patch 0001) calls it at FSR 2.2's
 // place in the frame, it hands colour, depth, motion vectors and the output to the native callback (patch 0002) with
 // the upscale inputs (patch 0003), and the native side records Streamline's DLSS evaluate into Godot's own Direct3D 12
 // command list (Streamline's manual hooking: slSetD3DDevice on Godot's device, nothing of Godot's is wrapped).
 //
 // Nothing of NVIDIA's is linked or in the repo. At run time, from the nvidia folder Zenith is given (vendor/nvidia):
-// our three Streamline DLLs (sl.interposer, sl.common, sl.dlss), loaded only when their SHA-256s match the
-// zenith-sl-manifest.txt our build wrote beside them, and the player's own nvngx_dlss.dll, only when it carries
-// a valid NVIDIA Corporation signature (Windows' Authenticode check, no network). slInit never gets eAllowOTA or eLoadDownloadedPlugins, and our
-// Streamline has the update check taken out, so Streamline itself never starts NVIDIA's updater. NVIDIA's driver NGX
+// our sl.interposer.dll, loaded only when its SHA-256 matches the zenith-sl-manifest.txt our build wrote beside it,
+// and three files the player takes from NVIDIA: sl.common.dll, sl.dlss.dll (of the same Streamline release) and
+// nvngx_dlss.dll, only when each carries a valid NVIDIA Corporation signature (Windows' Authenticode check, no
+// network). slInit never gets eAllowOTA or eLoadDownloadedPlugins, and our interposer has the update check taken out, so Streamline itself never starts NVIDIA's updater. NVIDIA's driver NGX
 // runtime still starts its own (nvngx_update.exe, network) once Streamline asks NGX about DLSS (tools/dlss/README.md).
 // Streamline's MIT headers come from the git-ignored art-src/vendor-runtimes/streamline/ folder at build time
 // (SConstruct, sl_sdk=); a build without them still has this class, with built_with_sl() false. Everything of the

@@ -105,7 +105,7 @@ func _hand_stack(hud: Hud) -> void:
 	sent()
 	# L7: the key takes one stack, the biggest (slot 3's 5 of the 10).
 	ui._quickbar_key(0)
-	check(holder.cursor_item == "wooden-chest" and ui.held_slot() == 3 and ui.hand_count() == 5 and ui.cursor_count() == 5 and sent().is_empty(),
+	check(holder.cursor_item == "wooden-chest" and ui.held_slot() == 3 and ui.hand_count() == 5 and ui.cursor_count() == 5 and nothing_sent(),
 		"L7: a quickbar key takes one stack into the hand, not all of the item (slot %d, %d at the cursor of 10)" % [ui.held_slot(), ui.cursor_count()])
 	ui.toggle_inventory()
 	await get_tree().process_frame
@@ -175,7 +175,7 @@ func _hand_stack(hud: Hud) -> void:
 	Bridge.server_tick = tick0
 	sent()
 	ui.clear_cursor()
-	check(holder.cursor_item == "" and ui.hand.is_empty() and sent().is_empty(), "L7: Q puts the held stack back: the hand gone, nothing moved")
+	check(holder.cursor_item == "" and ui.hand.is_empty() and nothing_sent(), "L7: Q puts the held stack back: the hand gone, nothing moved")
 	ui._quickbar_key(0)
 	var again: int = ui.held_slot()
 	click_main(ui, 6)
@@ -805,6 +805,7 @@ func _ninth_list(hud: Hud, player: Node) -> void:
 
 	# --- J12: the main inventory sorts itself -----------------------------------------------------
 	ui.auto_sort = true
+	ui._sort_hold_until = 0
 	ui._sort_due = false
 	ui._sort_pending = false
 	var sorts := func() -> Array: return sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "sort")
@@ -843,6 +844,27 @@ func _ninth_list(hud: Hud, player: Node) -> void:
 	ui._sort_sent_ms = -100000
 	await get_tree().process_frame
 	check(sorts.call().size() == 1, "#19: a sort answer with a gap still schedules a re-sort")
+	# A5: nor while a window writes a blueprint back to its slot, new contents are selected for one, or a new one is on its way.
+	var in_use := {
+		"a blueprint's window": [func() -> void: ui.planners.edit({"blueprint": {"item": "blueprint", "entities": [{"entity_number": 1, "name": "wooden-chest", "position": {"x": 0.5, "y": 0.5}}]}},
+			{"kind": "slot", "slot": 4}),
+			func() -> void: ui.planners.bp_window.close()],
+		"a new blueprint on its way": [func() -> void: ui.hold_sorting(), func() -> void: ui._sort_hold_until = 0],
+	}
+	for what: String in in_use:
+		m.handle({"t": "slots", "l": {"main": row10.call([["coal", 5], ["iron-plate", 10], ["wood", 4]])}})
+		in_use[what][0].call()
+		sent()
+		ui._sort_due = true
+		ui._sort_pending = false
+		ui._sort_sent_ms = -100000
+		ui._auto_sort()
+		var held_back: bool = sorts.call().is_empty()
+		in_use[what][1].call()
+		ui._auto_sort()
+		check(held_back and sorts.call().size() == 1, "A5: no sorting under %s, and at once after it" % what)
+	ui._sort_pending = false
+	ui._sort_due = false
 	ui.auto_sort = false
 
 	# --- Batch 3 C12: All-inventory auto-sort (trash, chest, cargo, trunk) ------------------------
@@ -1444,12 +1466,239 @@ func _research_open_queue(hud: Hud) -> void:
 	list_states = drawn.call(r._slots, ["r-locked", "r-deep", "r-needs-trig", "r-avail-a", "r-done-00"])
 	check(list_states == [0, 0, 0, 1, 2] and r._big.state == 0, "and draws nothing orange (none of them can be queued then): %s" % [list_states])
 	r.research_chain = true
+	var window_before := get_window().size
+	get_window().size = Vector2i(1920, 1080)  # (64 x 64 without a screen: a mouse outside it hovers nothing)
+	for i in 4:
+		await get_tree().process_frame
+	await _research_queue_clicks(r, m)
+	await _research_queue_drag(hud, r, m)
+	get_window().size = window_before
 	sent()
 	ui.close_all()
 	m.techs = saved_techs
 	m.techs_rev += 1
 	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
 	await get_tree().process_frame
+
+
+## Shift+click and double-click queue a technology and leave the selection, history and view as they were (the first
+## click of a double-click moves the tree, so the second lands on another slot); a queue slot under the mouse has a red
+## remove button. --research-queue-clicks=off: a click only selects. Mouse events through the viewport, told first that
+## the mouse is in it: headless no window says so, and Godot then hovers nothing, and a Button not hovered takes no press.
+func _research_queue_clicks(r, m) -> void:
+	get_viewport().notification(NOTIFICATION_VP_MOUSE_ENTER)
+	var move := func(at: Vector2) -> void:
+		var ev := InputEventMouseMotion.new()
+		ev.position = at
+		ev.global_position = at
+		get_viewport().push_input(ev, true)
+		for i in 3:
+			await get_tree().process_frame
+	var press := func(at: Vector2, shift := false, double := false) -> void:
+		await move.call(at)
+		for down: bool in [true, false]:
+			var ev := InputEventMouseButton.new()
+			ev.button_index = MOUSE_BUTTON_LEFT
+			ev.position = at
+			ev.global_position = at
+			ev.pressed = down
+			ev.shift_pressed = shift
+			ev.double_click = double and down
+			get_viewport().push_input(ev, true)
+		for i in 4:
+			await get_tree().process_frame
+	var middle := func(c: Control) -> Vector2:
+		return c.get_global_rect().get_center()
+	var asked := func() -> Array:
+		return sent().filter(func(c: Dictionary) -> bool: return str(c["t"]).begins_with("research")).map(
+			func(c: Dictionary) -> String: return "%s %s" % [c["t"], c["name"]])
+	var answered := func(tech: String) -> void:
+		m.handle({"t": "rs", "cur": tech, "pr": 0, "q": [tech]})
+		m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
+		for i in 12:
+			await get_tree().process_frame
+	m.handle({"t": "rs", "cur": "", "pr": 0, "q": []})
+	r.select("r-locked")
+	for i in 12:
+		await get_tree().process_frame
+	asked.call()
+	await press.call(middle.call(r._tree_slots["r-avail-a"]), true)
+	var got: Array = asked.call()
+	check(got == ["research r-avail-a"] and r.selected == "r-locked", "Shift+click in the tree queues it, the selection stays: %s, %s" % [got, r.selected])
+	var again: Vector2 = middle.call(r._tree_slots["r-avail-a"])
+	await press.call(again, true, true)
+	if r._asked.has("r-avail-a"):
+		r._asked["r-avail-a"] = Time.get_ticks_msec() + 60000  # a busy PC's frames may outlast ASK_AGAIN_MS
+	await press.call(again, true)
+	got = asked.call()
+	check(got.is_empty(), "a second and third fast Shift+click before the answer send nothing: %s" % [got])
+	await answered.call("r-avail-a")
+	await press.call(again, true)
+	got = asked.call()
+	check(got == ["research r-avail-a"], "once it was queued and taken out, Shift+click sends it again: %s" % [got])
+	await answered.call("r-avail-a")
+	await press.call(middle.call(r._slots["r-avail-b"]), true)
+	got = asked.call()
+	check(got == ["research r-avail-b"] and r.selected == "r-locked", "and in the list: %s, %s" % [got, r.selected])
+	await press.call(middle.call(r._slots["r-trigtech"]), true)
+	got = asked.call()
+	check(got.is_empty() and r.selected == "r-locked", "Shift+click on a trigger technology does nothing: %s" % [got])
+	var tip := func(t: String) -> bool:
+		return str(r._slot_tip(t)).contains("Shift+click or double-click: add to queue")
+	check(tip.call("r-avail-a") and not tip.call("r-trigtech") and not tip.call("r-done-00"),
+		"the tooltip says what Shift+click and double-click do, on a technology they can queue")
+	for slots: Dictionary in [r._tree_slots, r._slots]:
+		var history: Array = r._history.duplicate()
+		var view := Vector2(r._tree_scroll.scroll_horizontal, r._tree_scroll.scroll_vertical)
+		var at: Vector2 = middle.call(slots["r-avail-a"])
+		await press.call(at)
+		check(r.selected == "r-avail-a" and asked.call().is_empty(), "a click selects it and sends nothing: %s" % r.selected)
+		await press.call(at, false, true)
+		for i in 12:
+			await get_tree().process_frame
+		got = asked.call()
+		check(got == ["research r-avail-a"], "a double-click sends one `research`, of the technology first clicked: %s" % [got])
+		check(r.selected == "r-locked" and r._history == history and r._tree_slots.has("r-locked")
+			and view.is_equal_approx(Vector2(r._tree_scroll.scroll_horizontal, r._tree_scroll.scroll_vertical)),
+			"and the selection, its history and the tree's view are as before: %s" % r.selected)
+		await answered.call("r-avail-a")
+
+	m.handle({"t": "rs", "cur": "r-avail-a", "pr": 100, "q": ["r-avail-a", "r-locked"]})
+	for i in 3:
+		await get_tree().process_frame
+	for t: String in ["r-locked", "r-avail-a"]:
+		var slot = r._queue_box.get_node("Queue_" + t)
+		var remove: Button = slot.remove_button
+		check(not remove.visible, "no remove button on %s without the mouse" % t)
+		await move.call(middle.call(slot))
+		check(remove.visible and remove.size == Kit.pxv(32, 20) and slot.get_global_rect().encloses(remove.get_global_rect()),
+			"the mouse on it shows the red button, 32x20, inside the slot: %s %s" % [remove.visible, remove.get_rect()])
+		await move.call(middle.call(remove))
+		check(remove.visible, "and it stays with the mouse on it")
+		await press.call(middle.call(remove))
+		got = asked.call()
+		check(got == ["research_cancel " + t] and r.selected == "r-locked", "it takes %s out of the queue, selecting nothing: %s" % [t, got])
+		await move.call(Vector2.ZERO)
+		check(not remove.visible, "it goes with the mouse")
+
+	r.queue_clicks = false
+	m.handle({"t": "rs", "cur": "r-avail-b", "pr": 0, "q": ["r-avail-b"]})
+	for i in 3:
+		await get_tree().process_frame
+	check(r._queue_box.get_node("Queue_r-avail-b").remove_button == null, "--research-queue-clicks=off: no remove button")
+	var spot: Vector2 = middle.call(r._slots["r-avail-a"])
+	await press.call(spot, true)
+	await press.call(spot)
+	await press.call(spot, false, true)
+	got = asked.call()
+	check(got.is_empty() and r.selected == "r-avail-a", "--research-queue-clicks=off: Shift+click and double-click only select: %s" % [got])
+	check(not tip.call("r-avail-a"), "and the tooltip doesn't offer them")
+	r.queue_clicks = true
+	get_viewport().notification(NOTIFICATION_VP_MOUSE_EXIT)
+
+
+## The queue's handle, under the mouse as the red button, drags a technology to another place, as Factorio's: shown moved
+## at once, `research_move` sent, the bridge's `rs` the last word. Not where one would come before what it needs.
+func _research_queue_drag(hud: Hud, r, m) -> void:
+	var vp := get_viewport()
+	vp.notification(NOTIFICATION_VP_MOUSE_ENTER)
+	var move := func(at: Vector2, held := false) -> void:
+		var ev := InputEventMouseMotion.new()
+		ev.position = at
+		ev.global_position = at
+		ev.relative = Vector2(20, 0)
+		ev.button_mask = MOUSE_BUTTON_MASK_LEFT if held else 0
+		vp.push_input(ev, true)
+		await get_tree().process_frame
+		await get_tree().process_frame
+	var button := func(at: Vector2, down: bool) -> void:
+		var ev := InputEventMouseButton.new()
+		ev.button_index = MOUSE_BUTTON_LEFT
+		ev.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+		ev.position = at
+		ev.global_position = at
+		ev.pressed = down
+		vp.push_input(ev, true)
+		for i in 3:
+			await get_tree().process_frame
+	var shown := func() -> Array:
+		return r._queue_box.get_children().filter(func(c: Node) -> bool: return c.has_meta("tech")).map(func(c: Node) -> String: return c.get_meta("tech"))
+	var handle_at := func(t: String) -> Vector2:
+		return r._queue_box.get_node("Queue_" + t).get_global_rect().position + Kit.pxv(20, 90)
+	var drag := func(t: String, to: Vector2) -> void:
+		await move.call(handle_at.call(t))
+		await button.call(handle_at.call(t), true)
+		await move.call(handle_at.call(t) + Vector2(20, 0), true)
+		await move.call(to, true)
+		await button.call(to, false)
+	var moves := func() -> Array:
+		return sent().filter(func(c: Dictionary) -> bool: return str(c["t"]).begins_with("research")).map(
+			func(c: Dictionary) -> String: return "%s %s %d" % [c["t"], c["name"], int(c.get("to", 0))])
+	var one := func(name: String, to: int) -> Array:
+		return ["research_move %s %d" % [name, to]]
+	var old := {"t": "rs", "cur": "r-avail-a", "pr": 100, "q": ["r-avail-a", "r-locked", "r-avail-b"]}
+	m.techs["r-avail-b"]["saved"] = 0.25
+	m.handle(old)
+	for i in 3:
+		await get_tree().process_frame
+	moves.call()
+	var slot = r._queue_box.get_node("Queue_r-avail-b")
+	check(not slot.drag_handle.visible, "no handle without the mouse")
+	await move.call(slot.get_global_rect().get_center())
+	check(slot.drag_handle.visible and slot.remove_button.visible and slot.drag_handle.size == Kit.pxv(40, 20)
+		and slot.get_global_rect().encloses(slot.drag_handle.get_global_rect())
+		and not slot.drag_handle.get_global_rect().intersects(slot.remove_button.get_global_rect()),
+		"the mouse on it shows the handle, 40x20, beside the red button: %s" % slot.drag_handle.get_rect())
+	var selected: String = r.selected
+	await drag.call("r-avail-b", r._queue_box.get_node("Queue_r-avail-a").get_global_rect().get_center())
+	var got: Array = moves.call()
+	check(got == one.call("r-avail-b", 1), "the third dropped on the first sends one research_move to 1: %s" % [got])
+	check(shown.call() == ["r-avail-b", "r-avail-a", "r-locked"] and r._queue_box.get_child(0).progress == 0.25 and r.selected == selected,
+		"and is drawn first at once, with its own progress, selecting nothing: %s %s" % [shown.call(), r._queue_box.get_child(0).progress])
+	# An older bridge doesn't know the command: its next `rs` has the old order.
+	m.handle(old)
+	for i in 3:
+		await get_tree().process_frame
+	check(shown.call() == ["r-avail-a", "r-locked", "r-avail-b"] and m.research == "r-avail-a", "an `rs` with the old order puts it back: %s" % [shown.call()])
+	await drag.call("r-avail-a", r._queue_box.get_child(5).get_global_rect().get_center())
+	got = moves.call()
+	check(got.is_empty() and shown.call() == ["r-avail-a", "r-locked", "r-avail-b"],
+		"what another needs isn't dropped behind it: %s %s" % [got, shown.call()])
+	var words: String = r.LocaleNames.core_text("gui-technology-queue.cannot-move-because-of-prerequisite")
+	var said: Array = hud._messages.get_children() + [hud._refusal]  # (a refusal shows at the pointer, or among the messages)
+	check(said.any(func(l: Node) -> bool: return l is Label and (l.text == words or (words == "" and "first" in l.text))),
+		"and the player is told why")
+	await drag.call("r-locked", r._queue_box.get_child(5).get_global_rect().get_center())
+	got = moves.call()
+	check(got == one.call("r-locked", 3), "dropped on an empty place it is last: %s" % [got])
+	# The queue changes while the mouse is held: the name counts, not the place.
+	m.handle(old)
+	for i in 3:
+		await get_tree().process_frame
+	await move.call(handle_at.call("r-avail-b"))
+	await button.call(handle_at.call("r-avail-b"), true)
+	await move.call(handle_at.call("r-avail-b") + Vector2(20, 0), true)
+	m.handle({"t": "rs", "cur": "r-avail-b", "pr": 0, "q": ["r-avail-b", "r-avail-a", "r-locked"]})
+	await get_tree().process_frame
+	var second: Vector2 = r._queue_box.get_node("Queue_r-avail-a").get_global_rect().get_center()
+	await move.call(second, true)
+	await button.call(second, false)
+	got = moves.call()
+	check(got == one.call("r-avail-b", 2), "an `rs` during the drag: the one dragged goes where it was dropped: %s" % [got])
+	# An infinite technology queued twice has one slot here and two places in the game's queue.
+	m.handle({"t": "rs", "cur": "r-avail-a", "pr": 0, "q": ["r-avail-a", "r-avail-a", "r-avail-b", "r-locked"]})
+	await get_tree().process_frame
+	moves.call()
+	r.move_in_queue("r-locked", "r-avail-b")
+	got = moves.call()
+	check(got == one.call("r-locked", 3), "places are counted in the game's queue, doubles too: %s" % [got])
+	r.queue_clicks = false
+	m.handle({"t": "rs", "cur": "r-avail-b", "pr": 0, "q": ["r-avail-b"]})
+	await get_tree().process_frame
+	check(r._queue_box.get_node("Queue_r-avail-b").drag_handle == null, "--research-queue-clicks=off: no handle")
+	r.queue_clicks = true
+	await move.call(Vector2.ZERO)
+	vp.notification(NOTIFICATION_VP_MOUSE_EXIT)
 
 
 ## M7: the Model packs window (model_packs_window.gd, Minecraft's resource packs screen for models):
@@ -1524,6 +1773,7 @@ func _play(hud: Hud, player: Node) -> void:
 	# --- a machine screen: moves by slot, Shift transfers, status, fluids --------------------
 	var screen: MachineScreen = hud.screen
 	screen.unit = 77
+	screen.target = {}  # (an earlier section opened one from the map: rv 1 would make this chest a remote one too)
 	screen.handle({"t": "gui", "u": 77, "p": 0, "kind": "container", "inv": {"chest": [["coal", 10]]},
 		"slots": {"chest": [["coal", 10], 0, 0, 0]}, "status": "working"})
 	await get_tree().process_frame
@@ -1678,8 +1928,6 @@ func _play(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(chooser_search != null and chooser_search.text == "" and _find_slot_tip(screen, Kit.recipe_name("electronic-circuit") + " (Recipe)") != null,
 		"Esc clears the search")
-	if chooser_search != null:
-		chooser_search.release_focus()
 	var uncommon := screen.find_children("*", "Button", true, false).filter(func(b): return (b as Button).tooltip_text == Kit.pretty("uncommon").capitalize())
 	if not uncommon.is_empty():
 		(uncommon[0] as Button).pressed.emit()
@@ -1789,6 +2037,7 @@ func _play(hud: Hud, player: Node) -> void:
 		pencil.pressed.emit()
 	var group_box: LineEdit = screen.find_child("GroupName", true, false)
 	check(group_box != null and group_box.is_visible_in_tree(), "the section's pencil opens its group picker")
+	check(group_box != null and group_box.has_node("LogisticGroupIconButton"), "its name box has the icon button")
 	if group_box != null:
 		group_box.text = "Mall"
 		group_box.text_submitted.emit("Mall")
@@ -2043,8 +2292,8 @@ func _play(hud: Hud, player: Node) -> void:
 	var tip = Kit.tooltip("Iron plate", [["100", "iron-plate"], ["Red", "", Kit.RED_TEXT]])
 	check(tip is Control and tip.get_child_count() == 3, "a Factorio tooltip has its title and lines")
 	tip.free()
-	check(Kit.scale_for(720) == 1.0 and Kit.scale_for(1080) == 1.0 and Kit.scale_for(1440) == 1.25 and Kit.scale_for(1659) == 1.5
-		and Kit.scale_for(2160) == 2.0, "UI scale like Factorio's: 1280x720 and 1080p 100%, 2880x1659 150%")
+	check(Kit.scale_for(720) == 0.75 and Kit.scale_for(899) == 0.75 and Kit.scale_for(900) == 1.0 and Kit.scale_for(0) == 1.0 and Kit.scale_for(1080) == 1.0 and Kit.scale_for(1440) == 1.25 and Kit.scale_for(1659) == 1.5
+		and Kit.scale_for(2160) == 2.0, "UI scale like Factorio's: 1280x720 75%, 1600x900 and 1080p 100%, 2880x1659 150%")
 	await _item_sounds_w4(hud, player)
 
 
@@ -2271,6 +2520,165 @@ func _center_aim(hud: Hud) -> void:
 ## the next research starts.
 
 
+## The scenario's goal (`goal`) at the top left, in the words of the campaign's own locale, until it is empty.
+func _goal_text(hud: Hud) -> void:
+	const ItemIcons := preload("res://scripts/world/item_icons.gd")
+	const LocaleNames := preload("res://scripts/world/locale_names.gd")
+	var ui = hud.ui
+	var m = ui.model
+	var g = ui.goal_frame
+	var data := ProjectSettings.globalize_path("user://goal_text_test")
+	var write := func(path: String, text: String) -> void:
+		DirAccess.make_dir_recursive_absolute(data.path_join(path).get_base_dir())
+		var file := FileAccess.open(data.path_join(path), FileAccess.WRITE)
+		file.store_string(text)
+		file.close()
+	write.call("core/locale/en/core.cfg", "[gui-goal-description]\ntitle=T-objective\n[control-keys]\nmouse-button-2=T-right\n")
+	write.call("base/campaigns/tut/level-01/locale/en/level.cfg", "goal-ore=T-mine __1__\\nT-now\n[more]\ndeep=T-deep\n")
+	write.call("base/campaigns/tut/locale/en/all.cfg", "goal-shared=T-shared\ngoal-keys=__CONTROL_MOVE__, __CONTROL__mine__, __CONTROL__open-character-gui__, __CONTROL__confirm-gui__, __CONTROL__no-key__\n")
+	write.call("base/scenarios/supply/locale/en/supply.cfg", "goal-ore=T-supply __1__\n")
+	ItemIcons.factorio_data_dir()
+	var was_dir: String = ItemIcons.data_dir
+	var was_language: String = LocaleNames.language
+	ItemIcons.data_dir = data
+	LocaleNames.language = "en"
+	LocaleNames.forget_texts()
+	ui.close_all()
+	check(not g.visible, "no goal, no frame")
+	check(m.handle({"t": "goal", "text": ["goal-ore", 5], "lv": "level-01", "cp": "tut"}) and g.visible and g.text == "T-mine 5\nT-now",
+		"`goal` shows the campaign's own text with its number: %s" % g.text)
+	await get_tree().process_frame
+	ui.layout()
+	await get_tree().process_frame
+	ui.layout()
+	check(_texts(g) == ["T-objective", "T-mine 5\nT-now"], "under Factorio's title: %s" % [_texts(g)])
+	check(g.get_index() < ui.window.get_index(), "under every window")
+	check(g.position.x == Kit.px(8) and g.position.y >= Kit.px(56), "at the top left, under the button row: %s" % g.position)
+	var kept: Node = g.get_child(0)
+	m.handle({"t": "goal", "text": ["goal-ore", 5], "lv": "level-01", "cp": "tut"})
+	check(g.get_child(0) == kept, "said again: not built again")
+	for row: Array in [[["goal-shared"], "level-01", "tut", "T-shared"], [["more.deep"], "level-01", "tut", "T-deep"],
+			[["goal-ore", 2], "supply", "", "T-supply 2"], ["Plain", "mine", "", "Plain"]]:
+		m.handle({"t": "goal", "text": row[0], "lv": row[1], "cp": row[2]})
+		check(g.text == row[3], "%s of %s %s: %s" % [row[0], row[2], row[1], g.text])
+	m.handle({"t": "goal", "text": ["goal-ore", 5], "lv": "../campaigns/tut/level-01", "cp": ""})
+	check(g.text == "" and not g.visible, "a level's name can't leave its folder, and a text that isn't found isn't shown: %s" % g.text)
+	m.handle({"t": "goal", "text": "Plain", "lv": "mine"})
+	m.handle({"t": "goal", "text": ["", ["goal-shared"], " ", ["goal-gone"]], "lv": "level-01", "cp": "tut"})
+	check(g.text == "" and not g.visible, "nor is one with a part that isn't found: %s" % g.text)
+	m.handle({"t": "goal", "text": ["goal-keys"], "lv": "level-01", "cp": "tut"})
+	var keys: Array = Array(str(_texts(g).back()).split(", "))
+	var e_key: String = Controls.keys_text("open_screen").get_slice(" / ", 0)
+	check(keys.slice(-4) == ["T-right", e_key, e_key, "no-key"] and not g.text.contains("__") and str(keys[0]).begins_with(Controls.keys_text("move_up").get_slice(" / ", 0)),
+		"controls are the keys to press in Zenith: %s" % [keys])
+	m.handle({"t": "goal", "text": "word ".repeat(200), "lv": "mine"})
+	await get_tree().process_frame
+	check(g.get_combined_minimum_size().x <= Kit.px(564), "a long line wraps at Factorio's width: %s" % g.get_combined_minimum_size())
+	m.handle({"t": "goal", "text": "", "lv": "mine"})
+	ui.layout()
+	check(not g.visible and g.text == "", "an empty text takes it away")
+	m.handle({"t": "goal", "text": "Plain", "lv": "mine"})
+	m.goal_changed.emit({})
+	check(not g.visible, "a new game's welcome forgets it")
+	g.enabled = false
+	m.handle({"t": "goal", "text": "Plain", "lv": "mine"})
+	ui.layout()
+	check(not g.visible, "--goal-text=off: nothing")
+	g.enabled = true
+	ItemIcons.data_dir = was_dir
+	LocaleNames.language = was_language
+	LocaleNames.forget_texts()
+
+
+func _win_screen(hud: Hud) -> void:
+	const ItemIcons := preload("res://scripts/world/item_icons.gd")
+	const LocaleNames := preload("res://scripts/world/locale_names.gd")
+	const Sfx := preload("res://scripts/fx/sfx.gd")
+	var ui = hud.ui
+	var m = ui.model
+	var w = ui.win_screen
+	# An install of its own, with other words than Factorio's.
+	var data := ProjectSettings.globalize_path("user://win_screen_test")
+	var write := func(path: String, text: String) -> void:
+		DirAccess.make_dir_recursive_absolute(data.path_join(path).get_base_dir())
+		var file := FileAccess.open(data.path_join(path), FileAccess.WRITE)
+		file.store_string(text)
+		file.close()
+	write.call("core/locale/en/core.cfg", "[other]\nvictory=no\n[gui-game-finished]\nvictory=T-won\nlost=T-lost\ntime-played=T-time\ncontinue=T-go\n")
+	write.call("base/scenarios/freeplay/locale/en/freeplay.cfg", "victory-message=[font=default-bold]T-base[/font]\\nT-more\n"
+		+ "victory-message-space-age=T-space\nvictory-bullet-point-1=T-one\nvictory-bullet-point-4=T-four\nvictory-final-message=T-end\n")
+	write.call("base/script/freeplay/none", "")
+	Image.create(4, 6, false, Image.FORMAT_RGBA8).save_png(data.path_join("base/script/freeplay/victory.png"))
+	ItemIcons.factorio_data_dir()
+	var was_dir: String = ItemIcons.data_dir
+	var was_language: String = LocaleNames.language
+	ItemIcons.data_dir = data
+	LocaleNames.language = "en"
+	LocaleNames.forget_texts()
+	var ears := GDScript.new()
+	ears.source_code = "extends Node\nvar played := []\nfunc utility(name: String, pos: Variant = null, kind := \"\") -> bool:\n\tplayed.append(name)\n\treturn true\n"
+	ears.reload()
+	var heard: Node = ears.new()
+	var was_sfx = Sfx.instance
+	Sfx.instance = heard
+	ui.close_all()
+	check(m.handle({"t": "won", "k": 5, "r": 9, "w": 1, "played": 60 * 3725, "sa": 0, "lv": "freeplay"}) and w.is_open(), "`won` shows the win screen")
+	await get_tree().process_frame
+	var said: Array = _texts(w)
+	check(said == ["T-won", "T-base\nT-more", "• T-one", "• T-four", "T-end", "T-time: 1:02:05", "T-go"],
+		"in the install's words: title, message, points, closing line, time played, Continue: %s" % [said])
+	check(w.find_child("Picture", true, false) != null, "with freeplay's picture")
+	check(heard.played == ["game_won"], "and plays game_won once: %s" % [heard.played])
+	check(w.mouse_filter == Control.MOUSE_FILTER_STOP, "the world behind takes no clicks")
+	_find_button(w, "T-go").pressed.emit()
+	check(not w.is_open(), "Continue closes it")
+	for code: Key in [KEY_E, KEY_ENTER]:
+		m.handle({"t": "won", "w": 1, "played": 0, "sa": 1, "lv": "freeplay"})
+		said = _texts(w)
+		check(said.has("T-space") and not said.has("T-base\nT-more"), "Space Age's message with it: %s" % [said])
+		key(code)
+		await get_tree().process_frame
+		check(not w.is_open() and not ui.is_open(), "%s presses Continue, and nothing else" % OS.get_keycode_string(code))
+	# Under the Esc menu (main.gd set_game_input) Enter and E are the menu's.
+	var keys_were: bool = ui.is_processing_unhandled_input()
+	m.handle({"t": "won", "w": 1, "played": 0, "sa": 1, "lv": "freeplay"})
+	ui.set_game_keys(false)
+	for code: Key in [KEY_E, KEY_ENTER]:
+		key(code)
+		await get_tree().process_frame
+		check(w.is_open(), "%s under a menu leaves the win screen open" % OS.get_keycode_string(code))
+	ui.set_game_keys(true)
+	key(KEY_ENTER)
+	await get_tree().process_frame
+	check(not w.is_open(), "and closes it once the menu is gone")
+	ui.set_process_unhandled_input(keys_were)
+	ui.close_all()
+	m.handle({"t": "won", "w": 1, "played": 0, "sa": 0, "lv": "sandbox"})
+	check(_texts(w) == ["T-won", "T-time: 0:00:00", "T-go"] and w.find_child("Picture", true, false) == null,
+		"another scenario: the title without freeplay's words: %s" % [_texts(w)])
+	heard.played.clear()
+	m.handle({"t": "won", "w": 0, "played": 0, "sa": 0, "lv": "freeplay"})
+	check(_texts(w) == ["T-lost", "T-time: 0:00:00", "T-go"] and heard.played == ["game_lost"], "lost: its title and sound: %s %s" % [_texts(w), heard.played])
+	w.confirm()
+	ItemIcons.data_dir = ""
+	LocaleNames.forget_texts()
+	m.handle({"t": "won", "w": 1, "played": 0, "sa": 0, "lv": "freeplay"})
+	check(_texts(w) == ["You won", "Time played: 0:00:00", "Continue"], "without an install: our words: %s" % [_texts(w)])
+	w.confirm()
+	heard.played.clear()
+	w.enabled = false
+	m.handle({"t": "won", "w": 1, "played": 0, "sa": 0, "lv": "freeplay"})
+	check(not w.is_open() and heard.played.is_empty(), "--win-screen=off: nothing")
+	w.enabled = true
+	# A client that doesn't know a message (an older one and `won`) leaves it alone.
+	check(not m.handle({"t": "won_later", "k": 6, "r": 10}) and not w.is_open(), "an unknown message is dropped")
+	Sfx.instance = was_sfx
+	heard.free()
+	ItemIcons.data_dir = was_dir
+	LocaleNames.language = was_language
+	LocaleNames.forget_texts()
+
+
 func _research_done(hud: Hud) -> void:
 	var ui = hud.ui
 	var m = ui.model
@@ -2442,7 +2850,7 @@ func _mining_feedback(hud: Hud) -> void:
 
 
 ## Issue #24: the right button held on something out of the character's reach (ore past its
-## resource reach, a tree past its reach) sends the `mine` (the bridge says "Out of reach") but gives
+## resource reach, a furnace past its reach) sends the `mine` (the bridge says "Out of reach") but gives
 ## no swing hint, so fx.gd plays no swing sound, sparks or dust; within reach the hint is as before;
 ## the bridge's "Out of reach" stops a swing the client let start and keeps it stopped on that target
 ## until the character moves; `--mine-reach-check=off` swings at anything, as before.
@@ -2456,13 +2864,13 @@ func _mine_reach(hud: Hud) -> void:
 	world.pick_build_usec = 1 << 40  # the whole pick index at once (see _predictions): the sections run in one frame
 	world.protos.add_entities([
 		[1, "iron-ore", "resource", -0.5, -0.5, 0.5, 0.5, 100, 120, 140, 1, 1],
-		[2, "tree-01", "tree", -0.5, -0.5, 0.5, 0.5, 60, 120, 60, 1, 1],
+		[2, "stone-furnace", "furnace", -0.5, -0.5, 0.5, 0.5, 60, 120, 60, 1, 1],
 	])
 	world.chunks[Vector2i.ZERO] = ChunkView.new()
-	world._add([0, 1, 5 * 256 + 128, 128, 0])  # ore 5 tiles off: past 2.7 + the bridge's 1.5
-	world._add([0, 1, 3 * 256 + 128, 128, 0])  # ore 3 tiles off: in reach
-	world._add([0, 2, 14 * 256 + 128, 128, 0])  # a tree 14 tiles off: past 10 + 1.5
-	world._add([0, 2, 8 * 256 + 128, 128, 0])  # a tree 8 tiles off
+	world._add([0, 1, 5 * 256 + 128, 128, 0])  # ore 5 tiles off: past 2.7 to its edge
+	world._add([0, 1, 2 * 256 + 128, 128, 0])  # ore 2 tiles off: in reach
+	world._add([0, 2, 14 * 256 + 128, 128, 0])  # a furnace 14 tiles off: past 10
+	world._add([0, 2, 8 * 256 + 128, 128, 0])  # a furnace 8 tiles off
 	var input := PlayerInput.new()
 	input.world = world
 	input.hud = hud
@@ -2486,15 +2894,15 @@ func _mine_reach(hud: Hud) -> void:
 	var far_ore: Vector2 = press.call(Vector2(5.5, 0.5))
 	var far_mines: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "mine")
 	check(far_ore == none and far_mines.size() == 1,
-		"issue #24: ore 5 tiles off (past its 2.7 reach and the bridge's slack): the `mine` is sent, no swing: %s %s" % [far_ore, far_mines])
-	var near_ore: Vector2 = press.call(Vector2(3.5, 0.5))
-	check(near_ore == Vector2(3.5, 0.5), "issue #24: ore 3 tiles off swings on the click, as before: %s" % near_ore)
+		"issue #24: ore 5 tiles off (past its 2.7 reach): the `mine` is sent, no swing: %s %s" % [far_ore, far_mines])
+	var near_ore: Vector2 = press.call(Vector2(2.5, 0.5))
+	check(near_ore == Vector2(2.5, 0.5), "issue #24: ore 2 tiles off swings on the click, as before: %s" % near_ore)
 	release.call()
 	var far_tree: Vector2 = press.call(Vector2(14.5, 0.5))
 	release.call()
 	var near_tree: Vector2 = press.call(Vector2(8.5, 0.5))
 	check(far_tree == none and near_tree == Vector2(8.5, 0.5),
-		"issue #24: a tree 14 tiles off doesn't swing, one 8 off does (reach 10): %s %s" % [far_tree, near_tree])
+		"issue #24: a furnace 14 tiles off doesn't swing, one 8 off does (reach 10): %s %s" % [far_tree, near_tree])
 	# The bridge refuses (its reach is the real character's): the swing stops and stays stopped.
 	input.heard_message("Out of reach")
 	var refused := body.mining_for_sound()
@@ -2525,9 +2933,9 @@ func _mine_reach(hud: Hud) -> void:
 	swept.append(body.mining_for_sound())
 	swept.append(press.call(Vector2(2.5, 2.5)))
 	swept.append(press.call(Vector2(3.5, 2.5)))
-	var iron_after: Vector2 = press.call(Vector2(3.5, 0.5))
+	var iron_after: Vector2 = press.call(Vector2(2.5, 0.5))
 	check(swept[0] == Vector2(1.5, 2.5) and swept.slice(1).all(func(v: Vector2) -> bool: return v == none)
-		and iron_after == Vector2(3.5, 0.5),
+		and iron_after == Vector2(2.5, 0.5),
 		"issue #24: \"This needs a mining drill\" stops the swing on uranium and the sweep over the patch stays silent; iron ore still swings: %s %s" % [swept, iron_after])
 	release.call()
 	var uranium_again: Vector2 = press.call(Vector2(2.5, 2.5))
@@ -2542,6 +2950,15 @@ func _mine_reach(hud: Hud) -> void:
 		"issue #24: uranium is tried again after a release; \"Can't mine that\" stops the swing on that chest, moving or not: %s %s %s" % [uranium_again, chest_first, chest_held])
 	check(PlayerInput.MINE_REFUSALS.has("This needs a pump or drill") and PlayerInput.MINE_REFUSALS.size() == 4,
 		"issue #24: every reason can_hand_mine refuses with is known: %s" % [PlayerInput.MINE_REFUSALS.keys()])
+	press.call(Vector2(4.5, 4.5))
+	input.heard_message("Your permission group \"Default\" doesn't allow this: Begin mining", true)
+	var forbidden_now := body.mining_for_sound()
+	var forbidden_next: Vector2 = press.call(Vector2(2.5, 2.5))
+	release.call()
+	var forbidden_after: Vector2 = press.call(Vector2(4.5, 4.5))
+	release.call()
+	check(forbidden_now == none and forbidden_next == none and forbidden_after == Vector2(4.5, 4.5),
+		"permissions: a forbidden hand mine stops the swing at everything until the button is let go: %s %s %s" % [forbidden_now, forbidden_next, forbidden_after])
 	# --mine-reach-check=off: uranium swept swings throughout, as before.
 	PlayerInput.mine_reach_check = false
 	var old_swept: Array = []
@@ -2572,12 +2989,67 @@ func _mine_reach(hud: Hud) -> void:
 	world.free()
 
 
-## Issue #24, the testing agent's cases: rocks (not resources: the character's reach, 10), a building
+## Issue #24, the testing agent's cases: rocks (the resource reach, 2.7, as the game has it), a building
 ## and a vehicle out of reach and in it; the reported case, the button held while the mouse sweeps
 ## across an out-of-reach ore patch (each tile a new target, the bridge refusing each), silent
 ## throughout and still sending `mine`; the sweep coming onto ore in reach swings; walking into reach
-## while holding on a refused target swings, a step still out of it doesn't; the edge (in reach at
-## exactly reach + 1.5, as the bridge's `>`, out 1/256 past it); the switch off is the old way.
+## while holding on a refused target swings, a step still out of it doesn't; the edge (in reach to
+## the ore's collision box, as the game measures, out just past it); the switch off is the old way.
+
+
+## The reach to the collision box (`eprops` `cb`), by kind, and Factorio's orange-red corners past it.
+func _hand_reach_edges(input: Node, hud: Hud, world: Node, body: Node3D) -> void:
+	var m: UiModel = hud.ui.model
+	world.protos.add_entities([
+		[21, "tree-01", "tree", -0.9, -2.2, 0.9, 0.6, 60, 120, 60, 1, 1],
+		[22, "jellystem", "plant", -1.2, -3.2, 1.2, 0.8, 60, 120, 60, 2, 2],
+		[23, "assembling-machine-1", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 60, 120, 60, 3, 3],
+	])
+	var had: Dictionary = m.eprops
+	m.eprops = {21: {"x": {"cb": [-0.4, -0.4, 0.4, 0.4]}}, 22: {"x": {"cb": [-0.8, -0.8, 0.8, 0.8]}},
+		23: {"x": {"cb": [-1.2, -1.2, 1.2, 1.2]}}}
+	body.position = Vector3(0.5, 0.0, 0.5)
+	for row: Array in [[21, 2.7 + 0.4, "a tree"], [22, 2.7 + 0.8, "a plant"], [23, 10.0 + 1.2, "a machine"]]:
+		var proto = world.protos.entity(int(row[0]))
+		var edge: float = 0.5 + float(row[1])
+		check(input.hand_in_reach(proto, Vector2(edge - 0.05, 0.5), 0) and not input.hand_in_reach(proto, Vector2(edge + 0.05, 0.5), 0),
+			"%s is in reach up to %.1f tiles to its middle and not past it" % [row[2], row[1]])
+	# The corners: yellow within reach, orange-red past it, yellow again on walking up with the mouse still.
+	var tree := WorldMirror.Rec.new()
+	tree.proto_id = 21
+	tree.pos = Vector2(8.5, 0.5)
+	var was_hovered = input.hovered
+	input.hovered = tree
+	check(input._hovered_too_far(), "a tree 8 tiles off is out of reach")
+	body.position = Vector3(6.5, 0.0, 0.5)
+	check(not input._hovered_too_far(), "not once the character stands by it")
+	body.position = Vector3(0.5, 0.0, 0.5)
+	hud.ui.remote = true
+	check(not input._hovered_too_far(), "nothing is out of reach in the remote view")
+	hud.ui.remote = false
+	tree.extra = {"gh": 23}
+	check(not input._hovered_too_far(), "nor a ghost")
+	tree.extra = {}
+	# A wagon lying east to west, 6 tiles long: reached at its end, not by its middle.
+	input.hovered = null
+	var wagon := [77, 24, Vector2i(14 * 256, 128), Vector2(14.0, 0.5), Vector2(1.0, 3.0), PI / 2.0, 0.0, 0.0]
+	world.protos.add_entities([[24, "cargo-wagon", "cargo-wagon", -1.0, -3.0, 1.0, 3.0, 60, 60, 60, 2, 6]])
+	check(not input.mover_in_reach([77, 24, wagon[2], Vector2(14.0, 0.5), wagon[4], 0.0]), "a wagon across the way, its side 12.5 tiles off, is out of reach")
+	check(not input.mover_in_reach(wagon), "one along it whose end is 10.5 off too")
+	wagon[3] = Vector2(13.0, 0.5)
+	check(input.mover_in_reach(wagon), "9.5 off it is reached, its middle 12.5 away")
+	input.hovered_mover = wagon
+	check(not input._hovered_too_far(), "its corners are yellow")
+	wagon[3] = Vector2(20.0, 0.5)
+	check(input._hovered_too_far(), "and orange-red further off")
+	input.hovered_mover = []
+	input.hovered = tree
+	PlayerInput.hand_reach = false
+	check(not input._hovered_too_far(), "--hand-reach=old: the corners stay yellow")
+	PlayerInput.hand_reach = true
+	input.hovered = was_hovered
+	m.eprops = had
+	check(Color(PlayerInput.CursorOverlay.NOT_ALLOWED, 1.0).is_equal_approx(Color8(255, 94, 0)), "Factorio's not_allowed orange-red")
 
 
 func _mine_reach_more(hud: Hud) -> void:
@@ -2594,13 +3066,14 @@ func _mine_reach_more(hud: Hud) -> void:
 	])
 	world.chunks[Vector2i.ZERO] = ChunkView.new()
 	world.chunks[Vector2i(0, -1)] = ChunkView.new()
-	for i in 5:  # an ore patch 5 to 9 tiles east (all past 2.7 + 1.5)
+	for i in 5:  # an ore patch 5 to 9 tiles east (all past 2.7)
 		world._add([0, 1, (5 + i) * 256 + 128, 128, 0])
 	world._add([0, 1, 3 * 256 + 128, 4 * 256 + 128, 0])  # ore about 5 off at (3.5, 4.5): 3 east, 4 south
 	world._add([0, 1, 2 * 256 + 128, 2 * 256 + 128, 0])  # ore 2.8 off at (2.5, 2.5): in reach
-	world._add([0, 3, 4 * 256, 10 * 256, 0])  # a huge rock at (4, 10): 10.1 off
+	world._add([0, 3, 3 * 256, -2 * 256, 0])  # a huge rock at (3, -2): its corner 2.1 off
+	world._add([0, 3, 4 * 256, 10 * 256, 0])  # another at (4, 10): 8.9 off
 	world._add([0, 3, 13 * 256, 12 * 256, 0])  # a huge rock at (13, 12): 17 off
-	world._add([0, 4, 128, 11 * 256 + 128, 0])  # a chest at (0.5, 11.5): 11 off
+	world._add([0, 4, 128, 10 * 256 + 128, 0])  # a chest at (0.5, 10.5): its edge 9.65 off
 	world._add([0, 4, 128, -12 * 256 - 128, 0])  # a chest at (0.5, -12.5): 13 off
 	var input := PlayerInput.new()
 	input.world = world
@@ -2624,29 +3097,37 @@ func _mine_reach_more(hud: Hud) -> void:
 	var mines := func() -> Array:
 		return sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "mine")
 	sent()
-	var rock_near: Vector2 = press.call(Vector2(4.0, 10.0))
+	var rock_near: Vector2 = press.call(Vector2(3.0, -2.0))
+	release.call()
+	var rock_ten: Vector2 = press.call(Vector2(4.0, 10.0))
 	release.call()
 	var rock_far: Vector2 = press.call(Vector2(13.0, 12.0))
 	release.call()
-	check(rock_near == Vector2(4.0, 10.0) and rock_far == none,
-		"issue #24 (test): a huge rock 10.1 off swings (reach 10, not the ore's 2.7), one 17 off doesn't: %s %s" % [rock_near, rock_far])
-	var chest_near: Vector2 = press.call(Vector2(0.5, 11.5))
+	check(rock_near == Vector2(3.0, -2.0) and rock_ten == none and rock_far == none,
+		"issue #24 (test): a huge rock within 2.7 of its edge swings, one 8.9 off and one 17 off don't: %s %s %s" % [rock_near, rock_ten, rock_far])
+	PlayerInput.hand_reach = false
+	rock_ten = press.call(Vector2(4.0, 10.0))
+	release.call()
+	PlayerInput.hand_reach = true
+	check(rock_ten == Vector2(4.0, 10.0), "--hand-reach=old: the rock 8.9 off swings, as before: %s" % rock_ten)
+	var chest_near: Vector2 = press.call(Vector2(0.5, 10.5))
 	release.call()
 	mines.call()
 	var chest_far: Vector2 = press.call(Vector2(0.5, -12.5))
 	var chest_far_mines: Array = mines.call()
 	release.call()
-	check(chest_near == Vector2(0.5, 11.5) and chest_far == none and chest_far_mines.size() == 1,
-		"issue #24 (test): a chest 11 off swings, one 13 off doesn't but its `mine` goes: %s %s %s" % [chest_near, chest_far, chest_far_mines])
+	check(chest_near == Vector2(0.5, 10.5) and chest_far == none and chest_far_mines.size() == 1,
+		"issue #24 (test): a chest 9.65 off swings, one 13 off doesn't but its `mine` goes: %s %s %s" % [chest_near, chest_far, chest_far_mines])
+	_hand_reach_edges(input, hud, world, body)
 	# A vehicle (a mover, picked before the world's records): by its own middle.
 	var cars := MoverLayer.new()
 	input.movers = cars
-	input.hovered_mover = [9401, 8, Vector2i(13 * 256 + 128, 128), Vector2(13.5, 0.5)]
+	input.hovered_mover = [9401, 8, Vector2i(13 * 256 + 128, 128), Vector2(13.5, 0.5), Vector2(0.7, 1.0), 0.0]
 	mines.call()
 	var car_far: Vector2 = press.call(Vector2(13.5, 0.5))
 	var car_mines: Array = mines.call()
 	release.call()
-	input.hovered_mover = [9402, 8, Vector2i(6 * 256 + 128, 6 * 256 + 128), Vector2(6.5, 6.5)]
+	input.hovered_mover = [9402, 8, Vector2i(6 * 256 + 128, 6 * 256 + 128), Vector2(6.5, 6.5), Vector2(0.7, 1.0), 0.0]
 	var car_near: Vector2 = press.call(Vector2(6.5, 6.5))
 	release.call()
 	input.hovered_mover = []
@@ -2684,22 +3165,22 @@ func _mine_reach_more(hud: Hud) -> void:
 	body.position = Vector3(0.8, 0.0, 0.5)
 	input._update_mining(0.2)
 	var stepped := body.mining_for_sound()
-	body.position = Vector3(2.0, 0.0, 0.5)
+	body.position = Vector3(3.0, 0.0, 0.5)
 	input._update_mining(0.2)
 	var walked_in := body.mining_for_sound()
 	release.call()
 	check(stepped == none and walked_in == Vector2(5.5, 0.5),
 		"issue #24 (test): held on refused ore, a step still out of reach is silent, walking into reach swings: %s %s" % [stepped, walked_in])
-	# The edge: resource reach 2.5 from `cinfo` + 1.5 = 4.0, the character at 1.5 and the ore at 5.5.
+	# The edge: resource reach 2.5 from `cinfo`, to the ore's collision box 0.1 before its middle at 5.5.
 	m.character_info = {"reach": 100, "rreach": 25}
-	body.position = Vector3(1.5, 0.0, 0.5)
+	body.position = Vector3(2.91, 0.0, 0.5)
 	var edge: Vector2 = press.call(Vector2(5.5, 0.5))
 	release.call()
-	body.position = Vector3(1.5 - 1.0 / 256.0, 0.0, 0.5)
+	body.position = Vector3(2.89, 0.0, 0.5)
 	var past: Vector2 = press.call(Vector2(5.5, 0.5))
 	release.call()
 	check(edge == Vector2(5.5, 0.5) and past == none,
-		"issue #24 (test): ore exactly reach + 1.5 off swings (the bridge mines it), 1/256 further doesn't: %s %s" % [edge, past])
+		"issue #24 (test): ore within the reach to its edge swings (the game mines it), a hair further doesn't: %s %s" % [edge, past])
 	m.character_info = {}
 	body.position = Vector3(0.5, 0.0, 0.5)
 	# The switch off: the same sweep swings throughout (the reported bug).
@@ -2971,7 +3452,7 @@ func _pick_up_stop_edges(hud: Hud, msg: Dictionary) -> void:
 	check(ts.is_empty(), "pickup_stop: and F let go after that sends nothing more: %s" % [ts])
 	# A stop with no pickup sent (F never pressed): nothing.
 	input._update_pickup(0.2)
-	check(sent().is_empty(), "pickup_stop: no F, no stop")
+	check(nothing_sent(), "pickup_stop: no F, no stop")
 	input.pickup_stop = was_stop
 	input.free()
 	# The drawn belt: 801 (gear, lane 9) and 806 (gear, lane 33) taken whole, 805 (copper, lane 25) taken in part
@@ -3481,4 +3962,211 @@ func _quickbar_records(hud: Hud, player: Node) -> void:
 	pl.library.load_file()
 	ui.auto_sort = sorting
 	m.handle({"t": "slots", "l": {"main": [0, 0, 0, 0]}})
+	sent()
+
+
+## "trash" is the character's own trash slots or the open building's: a move or Shift+click says which (`fc`, `tc`), so
+## the stack held is the one that goes. (A stack of the character's trash clicked into a chest did not move, or the
+## requester chest's own trash went instead.)
+func _whose_trash(hud: Hud, player: Node) -> void:
+	var ui = hud.ui
+	var m = ui.model
+	var screen: MachineScreen = hud.screen
+	screen.close()
+	ui.close_all()
+	ui.hand = {}
+	player.cursor_item = ""
+	var sorting: bool = ui.auto_sort
+	ui.auto_sort = false
+	m.handle({"t": "slots", "l": {"main": [0, 0, 0], "trash": [["iron-plate", 20], 0, 0]}})
+	screen.unit = 79
+	screen.target = {}
+	screen.handle({"t": "gui", "u": 79, "p": 0, "kind": "container", "inv": {"chest": [], "trash": [["copper-plate", 7]]},
+		"slots": {"chest": [0, 0, 0, 0], "trash": [0, ["copper-plate", 7]]}, "status": "working"})
+	await get_tree().process_frame
+	var hold_own := func() -> void:
+		ui._spread = {}
+		ui.hand = {}
+		player.cursor_item = ""
+		ui._on_character_slot("trash", 1, MOUSE_BUTTON_LEFT, false, false)
+		sent()
+	hold_own.call()
+	check(ui.hand.get("role") == "trash" and int(ui.hand.get("unit", -1)) == 0 and player.cursor_item == "iron-plate",
+		"a stack picked up from the character's trash slots is held there: %s" % [ui.hand])
+	ui._on_machine_slot("chest", 1, "", 0, MOUSE_BUTTON_LEFT, false, false)
+	var mv := sent_one("move")
+	check(mv.get("from") == "trash" and int(mv.get("fi", 0)) == 1 and mv.get("to") == "chest" and int(mv.get("u", 0)) == 79
+		and int(mv.get("fc", 0)) == 1 and not mv.has("tc"), "into the open building it goes as the character's own (fc): %s" % [mv])
+	# Dragged on over two more slots: between the building's slots nothing is the character's, the rest goes back to its trash.
+	ui._spread_to("chest", 2, 79)
+	var across := sent_one("move")
+	ui._spread_to("chest", 3, 79)
+	var back := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "move" and c.get("to") == "trash")
+	check(across.get("from") == "chest" and not across.has("fc") and not across.has("tc") and back.size() == 1
+		and int(back[0].get("n", 0)) == 2 and int(back[0].get("tc", 0)) == 1 and not back[0].has("fc")
+		and ui.hand.get("role") == "trash" and int(ui.hand.get("unit", -1)) == 0,
+		"a left drag from there: what doesn't divide goes back to the character's trash (tc): %s, %s" % [across, back])
+	hold_own.call()
+	ui._on_machine_slot("chest", 1, "", 0, MOUSE_BUTTON_RIGHT, false, false)
+	ui._spread_to("chest", 2, 79)
+	var ones := sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "move" and int(c.get("fc", 0)) == 1 and int(c.get("n", 0)) == 1)
+	check(ones.size() == 2, "a right click and a right drag put in one each of it: %s" % [ones])
+	hold_own.call()
+	ui._on_machine_slot("trash", 1, "", 0, MOUSE_BUTTON_LEFT, false, false)
+	mv = sent_one("move")
+	check(mv.get("to") == "trash" and int(mv.get("fc", 0)) == 1 and not mv.has("tc"),
+		"the building's trash slot of the same number is another slot: %s" % [mv])
+	check(ui._spread.is_empty() and ui.hand.is_empty(), "and no drag goes on from it, which would split the character's stack: %s" % [ui._spread])
+	# A right drag over the building's slot with the hand's own number puts one in there too, and none into the hand's own.
+	m.handle({"t": "slots", "l": {"main": [0, 0, 0], "trash": [["iron-plate", 20], 0, 0]}})
+	screen.handle({"t": "gui", "u": 79, "p": 0, "kind": "container", "inv": {"chest": [], "trash": []},
+		"slots": {"chest": [0, 0, 0, 0], "trash": [0, 0, 0]}, "status": "working"})
+	hold_own.call()
+	ui._on_machine_slot("trash", 2, "", 0, MOUSE_BUTTON_RIGHT, false, false)
+	ui._spread_to("trash", 1, 79)
+	ui._spread_to("trash", 1, 79)
+	ui._spread_to("trash", 1, 0)
+	ones = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "move")
+	check(ones.size() == 2 and int(ones[1].get("fi", 0)) == 1 and int(ones[1].get("ti", 0)) == 1 and int(ones[1].get("n", 0)) == 1
+		and int(ones[1].get("fc", 0)) == 1 and not ones[1].has("tc"), "a right drag tells the two slots of one number apart: %s" % [ones])
+	screen.handle({"t": "gui", "u": 79, "p": 0, "kind": "container", "inv": {"chest": [], "trash": [["copper-plate", 7]]},
+		"slots": {"chest": [0, 0, 0, 0], "trash": [0, ["copper-plate", 7]]}, "status": "working"})
+	ui.hand = {}
+	player.cursor_item = ""
+	ui._spread = {}
+	ui._on_character_slot("trash", 1, MOUSE_BUTTON_LEFT, true, false)
+	var own_shift := sent_one("xfer")
+	ui._end_shift_drag()
+	ui._on_machine_slot("trash", 2, "copper-plate", 7, MOUSE_BUTTON_LEFT, true, false)
+	var its_shift := sent_one("xfer")
+	ui._end_shift_drag()
+	check(own_shift.get("from") == "trash" and int(own_shift.get("fc", 0)) == 1 and its_shift.get("from") == "trash" and not its_shift.has("fc"),
+		"Shift+click says whose trash too: %s, %s" % [own_shift, its_shift])
+	# With a full inventory the building's stack stays in its slot while held, and goes into the character's trash (tc).
+	m.handle({"t": "slots", "l": {"main": [["coal", 50], ["coal", 50], ["coal", 50]], "trash": [["iron-plate", 20], 0, 0]}})
+	ui.hand = {}
+	player.cursor_item = ""
+	ui._on_machine_slot("trash", 2, "copper-plate", 7, MOUSE_BUTTON_LEFT, false, false)
+	sent()
+	ui._on_character_slot("trash", 2, MOUSE_BUTTON_LEFT, false, false)
+	mv = sent_one("move")
+	check(mv.get("from") == "trash" and mv.get("to") == "trash" and int(mv.get("u", 0)) == 79 and int(mv.get("tc", 0)) == 1 and not mv.has("fc"),
+		"the building's trash into the character's slot of the same number: %s" % [mv])
+	ui._spread = {}
+	ui.hand = {}
+	player.cursor_item = ""
+	screen.close()
+	ui.close_all()
+	ui.auto_sort = sorting
+	sent()
+
+
+## In the remote view an item the character carries asks for a delivery like any other in the cursor, and only a right
+## click with an empty hand orders something taken out. (A carried module was refused, "Hold a module to ask for it
+## here", and a right click with carried coal had the robots empty the fuel slot.)
+func _remote_hands(hud: Hud, player: Node) -> void:
+	var ui = hud.ui
+	var m = ui.model
+	var screen: MachineScreen = hud.screen
+	screen.close()
+	ui.close_all()
+	ui.hand = {}
+	player.cursor_item = ""
+	var sorting: bool = ui.auto_sort
+	ui.auto_sort = false
+	Bridge.role_requests = true  # (a welcome of a test before this one may have been an old bridge's)
+	m.handle({"t": "iuse", "part": 1, "parts": 1, "l": [["speed-module", "m", "speed"]]})
+	m.handle({"t": "slots", "l": {"main": [["speed-module", 5], ["coal", 30], 0, 0]}})
+	screen.unit = 80
+	screen.target = {"u": 80, "rv": 1}
+	screen.handle({"t": "gui", "u": 80, "p": 0, "kind": "furnace", "inv": {"input": [], "fuel": [["coal", 20]], "output": [], "modules": [["speed-module", 1]]},
+		"slots": {"input": [0], "fuel": [["coal", 20]], "output": [0], "modules": [0, ["speed-module", 1]]}, "status": "working", "far": 1, "mrq": ["", ""]})
+	await get_tree().process_frame
+	ui._select_item("speed-module")
+	sent()
+	check(ui.hand.get("role") == "main" and player.cursor_item == "speed-module", "a carried module comes into the hand from its slot: %s" % [ui.hand])
+	ui._on_machine_slot("modules", 1, "", 0, MOUSE_BUTTON_LEFT, false, false)
+	var asked := sent_one("modreq")
+	check(asked.get("item") == "speed-module" and int(asked.get("s", 0)) == 1 and not asked.has("rm") and not asked.has("clr"),
+		"remote view: a carried module clicked into an empty module slot is asked for: %s" % [asked])
+	ui._on_machine_slot("modules", 2, "speed-module", 1, MOUSE_BUTTON_RIGHT, false, false)
+	check(sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "modreq" or c.get("t") == "move").is_empty(),
+		"a right click with a module held has none taken out")
+	ui.hand = {}
+	player.cursor_item = ""
+	ui._select_item("coal")
+	sent()
+	ui._on_machine_slot("fuel", 1, "coal", 20, MOUSE_BUTTON_RIGHT, false, false)
+	asked = sent_one("modreq")
+	check(asked.get("item") == "coal" and asked.get("role") == "fuel" and int(asked.get("n", 0)) == 1 and not asked.has("rm"),
+		"a right click with carried coal on the fuel slot asks for one more: %s" % [asked])
+	ui._on_machine_slot("fuel", 1, "coal", 20, MOUSE_BUTTON_LEFT, false, false)
+	var both := sent()
+	asked = {}
+	for c: Dictionary in both:
+		if c.get("t") == "modreq":
+			asked = c
+	check(asked.get("item") == "coal" and int(asked.get("n", 0)) > 1 and not asked.has("rm")
+		and both.filter(func(c: Dictionary) -> bool: return c.get("t") == "move").is_empty() and player.cursor_item == "coal",
+		"a left click asks for a stack, and nothing leaves the inventory: %s" % [both])
+	ui.hand = {}
+	player.cursor_item = ""
+	ui._on_machine_slot("fuel", 1, "coal", 20, MOUSE_BUTTON_RIGHT, false, false)
+	asked = sent_one("modreq")
+	check(int(asked.get("rm", 0)) == 1 and asked.get("role") == "fuel", "a right click with an empty hand has the stack taken out: %s" % [asked])
+	# A bridge before 0.3.4 reads no role: it would take any slot for a module's. Its welcome has no `wid`.
+	var save_was := [Bridge.cache_id, Bridge.save_id]
+	Bridge._name_save({"t": "welcome", "mod": "0.3.3", "sid": "7-100"})
+	ui._on_machine_slot("fuel", 1, "coal", 20, MOUSE_BUTTON_RIGHT, false, false)
+	m.request_slot({"u": 80}, "input", 1, "coal", "normal", 5)
+	m.request_slot({"u": 80}, "input", 1, "", "normal", 0, true)
+	check(sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "modreq").is_empty(), "a bridge before 0.3.4 is asked nothing about a slot that isn't a module's")
+	ui._on_machine_slot("modules", 2, "speed-module", 1, MOUSE_BUTTON_RIGHT, false, false)
+	asked = sent_one("modreq")
+	check(int(asked.get("s", 0)) == 2 and not asked.has("role"), "and still about a module's: %s" % [asked])
+	Bridge._name_save({"t": "welcome", "mod": "0.3.4", "sid": "7-100", "wid": "7-100"})
+	ui._on_machine_slot("fuel", 1, "coal", 20, MOUSE_BUTTON_RIGHT, false, false)
+	asked = sent_one("modreq")
+	check(asked.get("role") == "fuel", "one that names the save knows roles: %s" % [asked])
+	Bridge.cache_id = save_was[0]
+	Bridge.save_id = save_was[1]
+	# A building in reach opened from the map: a stack taken out of it by hand goes back by hand.
+	screen.handle({"t": "gui", "u": 80, "p": 0, "kind": "container", "inv": {"chest": [["iron-ore", 10]]},
+		"slots": {"chest": [["iron-ore", 10], 0, 0, 0]}, "status": "working", "far": 1})
+	sent()
+	ui._on_machine_slot("chest", 1, "iron-ore", 10, MOUSE_BUTTON_LEFT, false, false)
+	var out := sent_one("move")
+	ui._on_machine_slot("chest", 2, "", 0, MOUSE_BUTTON_LEFT, false, false)
+	both = sent()
+	check(out.get("from") == "chest" and out.get("to") == "main" and both.size() == 1 and both[0].get("t") == "move"
+		and both[0].get("from") == "main" and both[0].get("to") == "chest" and int(both[0].get("ti", 0)) == 2,
+		"a stack taken out of the building by hand goes back by hand, no delivery is ordered: %s, %s" % [out, both])
+	# Still held when that window closes, it is carried like any other: opened again from afar, the click asks for a delivery.
+	ui._spread = {}
+	ui.hand = {}
+	player.cursor_item = ""
+	ui._on_machine_slot("chest", 1, "iron-ore", 10, MOUSE_BUTTON_LEFT, false, false)
+	var took := int(ui.hand.get("took", 0))
+	m.handle({"t": "slots", "l": {"main": [["speed-module", 5], ["coal", 30], ["iron-ore", 10], 0]}})
+	ui._check_hand("iron-ore")
+	var kept := int(ui.hand.get("took", 0))
+	screen.close()
+	ui._check_hand("iron-ore")
+	screen.unit = 80
+	screen.target = {"u": 80, "rv": 1}
+	screen.handle({"t": "gui", "u": 80, "p": 0, "kind": "container", "inv": {"chest": []},
+		"slots": {"chest": [0, 0, 0, 0]}, "status": "working", "far": 1})
+	sent()
+	ui._on_machine_slot("chest", 2, "", 0, MOUSE_BUTTON_LEFT, false, false)
+	both = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "modreq" or c.get("t") == "move")
+	check(took == 80 and kept == 80 and player.cursor_item == "iron-ore" and both.size() == 1 and both[0].get("t") == "modreq"
+		and both[0].get("item") == "iron-ore" and int(both[0].get("s", 0)) == 2,
+		"held past its window's closing, it asks for a delivery there: %d, %d, %s" % [took, kept, both])
+	ui._spread = {}
+	ui.hand = {}
+	player.cursor_item = ""
+	screen.target = {}
+	screen.close()
+	ui.close_all()
+	ui.auto_sort = sorting
 	sent()

@@ -65,6 +65,7 @@ const ModelLods := preload("res://scripts/world/model_lods.gd")
 const BeltLattice := preload("res://scripts/world/belt_lattice.gd")
 const LaneInset := preload("res://scripts/world/belt_lane_inset.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const ReplayHash := preload("res://scripts/debug/replay_hash.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const MainCores := preload("res://scripts/main_cores.gd")
 const PickUp := preload("res://scripts/world/pick_up.gd")
@@ -2827,7 +2828,6 @@ var _far_ver := -3
 ## default): only when they changed.
 static var skip_same := true
 var _ho_last: Array = []  # what lanes.hand_over was last given
-## --belt-v2-gpu-mv-uid=on|off (Experimental, owner belt-v2, grad 0.3.4, default on): UID-stable MultiMesh MV indices.
 static var v2_gpu_mv_uid := true
 var _seam_last_draw: Node = null
 var _seam_last_outer := Vector3(0.0, 0.0, -1.0)
@@ -3049,9 +3049,6 @@ static func read_flags(args: PackedStringArray) -> void:
 			Job.walk_handover = wh_v != "off" and wh_v != "false" and wh_v != "0"
 		elif a.begins_with("--belt-sim-read-skip-same="):
 			Job.read_skip_same = a.substr(26) != "off"
-		elif a.begins_with("--belt-v2-gpu-mv-uid="):
-			var gmu_v := a.substr(21).to_lower()
-			v2_gpu_mv_uid = gmu_v != "off" and gmu_v != "false" and gmu_v != "0"
 		elif a.begins_with("--belt-sim-take-first="):
 			Job.take_first = a.substr(22) != "off"
 		elif a.begins_with("--belt-sim-take-line="):
@@ -3765,6 +3762,7 @@ static func flags_text() -> String:
 func _ready() -> void:
 	_clock.ease = 0.5
 	_cards.name = "Cards"
+	_cards.belt_footprints = true
 	_cards.contact = true  # a soft rim on the belt under each item (item_contact.gdshader)
 	_cards.casts_shadow = false
 	_cards.render_layers = ItemCards.BELT_LAYER
@@ -3773,6 +3771,7 @@ func _ready() -> void:
 	_cards.use_shadow_proxy = true
 	add_child(_cards)
 	_lat_cards.name = "LatticeCards"
+	_lat_cards.belt_footprints = true
 	_lat_cards.contact = true
 	_lat_cards.casts_shadow = false
 	_lat_cards.render_layers = ItemCards.BELT_LAYER
@@ -3792,6 +3791,9 @@ func _ready() -> void:
 	_lockstep_setup(Switches.args())
 	Job.debug = Switches.has("--belt-sim-debug")
 	BeltV2.read_flags(Switches.args())
+	if _lock_on:
+		BeltV2.pump_budget_us = 0  # (slices of wall time: a slow PC's replay handed an update over a frame later than a quick one's)
+		BeltV2.count_budget_us = 0
 	read_flags(Switches.args())
 	BeltLinesDraw.read_flags(Switches.args())
 	for ga in Switches.args():
@@ -4602,6 +4604,7 @@ func handle(msg: Dictionary) -> void:
 		return
 	if _capture != null:
 		_capture_line(msg)
+	without_lone_holds(msg)
 	_clock.heard(float(msg.get("k", 0)), float(msg.get("p", 0)))
 	# What the update cost the server a tick (`w` over `p`): Moving belt items' Automatic keeps it
 	# within its share (belt_lanes.gd).
@@ -4629,6 +4632,25 @@ func handle(msg: Dictionary) -> void:
 	_parts.append(msg)
 	if _parts.size() >= parts:
 		_flush_parts()
+
+
+## A `bs`'s held splitter inputs (`sh`, [lane, tick, ...]) are read on the update's own tick. The bridges 0.3.0 and 0.3.1
+## left the ticks out when they told an update in near and far parts, so a lane's number stood where a tick should: the
+## belts' clock ran to it, millions of ticks ahead, and every belt stood. Such a list is taken out of the message.
+const HOLD_NEAR := 600
+static var _lone_holds_said := false
+
+
+static func without_lone_holds(msg: Dictionary) -> void:
+	var held: Variant = msg.get("sh")
+	if held == null or held.size() == 0:
+		return
+	if held.size() % 2 == 0 and absi(int(held[1]) - int(msg.get("k", 0))) <= HOLD_NEAR:
+		return
+	msg.erase("sh")
+	if not _lone_holds_said:
+		_lone_holds_said = true
+		print("belt-items: the bridge mod tells the splitters' waiting inputs without their ticks (0.3.0 and 0.3.1 do): passed over")
 
 
 ## (removed_now) A belt Zenith takes away (`mnd` with g 1, `del`; x, y its place in 1/256 tile): its lanes and
@@ -4772,10 +4794,17 @@ func _flush_parts() -> void:
 	_parts_tick = -1
 
 
+## (--belt-v2-cross-kept) The newest tick whose picture is out or asked for: the engine takes no crossing back from it.
+func _v2_tell_drawn() -> void:
+	if (BeltV2.cross_kept or BeltV2.cross_date) and _v2.eng.has_method("set_drawn_tick"):
+		_v2.eng.call("set_drawn_tick", ceili(maxf(v2_drawn_now(), v2_drawn_tick())))
+
+
 ## (--belt-engine=v2) An update's parts through v2's router first: v1 gets them without the lanes on v2.
 func _inbox_bs(msgs: Array) -> void:
 	_sync_v2_spoil_protos()
 	var tr := Time.get_ticks_usec()
+	_v2_tell_drawn()
 	# (--belt-v2-hold-busy: a lockstep replay routes at once, as recorded)
 	_inbox.append_array(_v2.route_now(msgs) if _lock_on else _v2.route(msgs))
 	_prof("v2_route", tr)
@@ -4881,6 +4910,7 @@ func _v2_frame_end() -> void:
 
 func _v2_pump() -> void:
 	var tr := Time.get_ticks_usec()
+	_v2_tell_drawn()
 	var out: Array = _v2.pump()
 	if not out.is_empty():
 		_inbox.append_array(out)
@@ -4947,6 +4977,9 @@ func _v2_make_draw() -> void:
 	_v2_draw.set("protos", protos)
 	_v2_draw.set("async_skip", BeltV2.async_on)  # (--belt-v2-async: the engine's worker captures for it)
 	_v2_draw.set("lockfree_status", BeltV2.lockfree_status)
+	var bridge := get_node_or_null("/root/Bridge") if is_inside_tree() else null
+	if bridge != null and bridge.has_method("belt_playback_source"):
+		_v2_draw.call("play_live", bridge.call("belt_playback_source"))  # (--belt-playback=live)
 	add_child(_v2_draw)
 	var v2_nat: Variant = _v2_draw.get("native")
 	if v2_nat != null and v2_nat is Object and (v2_nat as Object).has_method("set_gpu_mv_uid"):
@@ -5182,6 +5215,7 @@ func _v2_frame() -> void:
 		_v2_sync_seam_hold(Vector3(0.0, 0.0, -1.0))
 		_v2_draw.call("clear_draw_square")
 		lines = _v2.lines_drawn()
+	_v2_draw.set("playback_reached", int(_v2.newest))  # (--belt-v2-playback)
 	_prof("v2_lines", tld)
 	var tfr := Time.get_ticks_usec()
 	if bool(_v2_draw.get("frame_thread")) and not _lock_on:
@@ -5721,6 +5755,8 @@ func _process(delta: float) -> void:
 			_truth.frame(log_t, log_t - _clock_base, _sent_view_rect, _last_aabb, _cards, _lat_cards)
 	if _v2 != null:
 		var tvk := Time.get_ticks_usec()
+		if ReplayHash.on:
+			_replay_hash_line()
 		_v2.kick()  # (--belt-v2-async: the updates since the last frame start on the engine's worker now)
 		_prof("v2_kick", tvk)
 	if prof_on:
@@ -5731,6 +5767,17 @@ func _process(delta: float) -> void:
 	if _bench:
 		_bench_usec += spent
 		_bench_report(delta)
+
+
+## (--belt-replay-hash) What this frame's belts stood on: the clocks, the squares, the belts' shape from the models, the engine's lines, and
+## what is drawn of v2 (tools/replay_same.py).
+func _replay_hash_line() -> void:
+	var c: Dictionary = _v2.counters
+	ReplayHash.frame(_frame_line(), {"clock": _clock.tick, "gap": _clock.gap, "rate": _clock.rate, "margin": _margin, "drawn": _drawn,
+		"v2_drawn": v2_drawn_now(), "square": str(_v2.square), "bi_square": str(_square), "height": _state.height,
+		"inset": _state.lane_inset, "newest": _v2.newest, "tick": _v2.tick_nowait(), "lines": int(_v2.eng.call("line_count")), "gen": _v2.generation,
+		"patch": _v2.patch_gen, "lanes": [int(c["lanes_v2"]), int(c["lanes_v1"])], "view": str(_sent_view_rect),
+		"done": [c["events"], c["checks"], c["checks_differ"], c["same"], c["port"], c["shift"], c["whole"], c["stale"], c["fate"], c["hold"], c["relabel"], c["back"], c["unknown"]]})
 
 
 ## Items in the old protocol's way (a client-side flow, a replay): no longer: the simulation is the one
@@ -5890,6 +5937,8 @@ func _start(delta: float) -> void:
 	if vr.size.x > 0.0:
 		job.view = vr
 		job.view_all = false
+		if _v2 != null:
+			_v2.ask_view = vr.grow(VIEW_MARGIN)
 	var fsw := fullsim_window()
 	job.fs_window = fsw
 	_fullsim_tell_window(fsw)

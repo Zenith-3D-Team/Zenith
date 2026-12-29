@@ -13,11 +13,13 @@
 #include <godot_cpp/variant/vector2.hpp>
 #include <godot_cpp/variant/vector3.hpp>
 #include <godot_cpp/variant/vector4.hpp>
+#include <godot_cpp/variant/vector4i.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
 
 using namespace godot;
@@ -197,6 +199,33 @@ inline void fill_mask_box(int32_t *mask_p, const Rect2i &box, const Rect2i &area
 	}
 }
 
+// A cached track stamp stores (dx, dz, proximity) at tile centres. Max is
+// the union of overlapping pieces, including switches and chunk seams.
+static void stamp_track(const PackedInt32Array &stamp, const Vector4i &piece, const Rect2i &area,
+		bool local, PackedByteArray &field, Array &outgoing) {
+	const int32_t *data = stamp.ptr();
+	bool spills = false;
+	uint8_t *pixels = field.is_empty() ? nullptr : field.ptrw();
+	for (int64_t i = 0; i + 2 < stamp.size(); i += 3) {
+		const int x = piece.x + data[i] - area.position.x;
+		const int z = piece.y + data[i + 1] - area.position.y;
+		if ((unsigned)x >= DECOR_CHUNK || (unsigned)z >= DECOR_CHUNK) {
+			spills = true;
+			continue;
+		}
+		if (!pixels) {
+			field.resize(DECOR_CHUNK * DECOR_CHUNK);
+			field.fill(0);
+			pixels = field.ptrw();
+		}
+		uint8_t &sample = pixels[z * DECOR_CHUNK + x];
+		sample = std::max(sample, (uint8_t)data[i + 2]);
+	}
+	if (local && spills) {
+		outgoing.append(piece);
+	}
+}
+
 inline Rect2i building_footprint(const Vector2 &pos, int dir, const Vector4 &f) {
 	int w = (int)f.x;
 	int h = (int)f.y;
@@ -263,10 +292,13 @@ static inline uint32_t h3(int x, int y, int z) {
 	return fmix(h);
 }
 
+// Apart from one another in the hashes of one tile's pieces: more than any single use's number (3 to 41).
+static const int PIECE_SEEDS = 43;
+
 int64_t DecorNative::hash2(int p_x, int p_y) const { return h2(p_x, p_y); }
 int64_t DecorNative::hash3(int p_x, int p_y, int p_z) const { return h3(p_x, p_y, p_z); }
 
-Dictionary DecorNative::place(const PackedInt32Array &p_list, int p_cx, int p_cy, const PackedInt32Array &p_mask, double p_density) const {
+Dictionary DecorNative::place(const PackedInt32Array &p_list, int p_cx, int p_cy, const PackedInt32Array &p_mask, double p_density, int p_pieces) const {
 	std::vector<int32_t> ids;
 	std::vector<std::vector<int32_t>> tiles;
 	const int32_t *l = p_list.ptr();
@@ -275,28 +307,80 @@ Dictionary DecorNative::place(const PackedInt32Array &p_list, int p_cx, int p_cy
 	const bool mask_ok = p_mask.size() >= CHUNK;
 	const int dens = (int)(p_density * 1000.0);
 	const bool thin = p_density < 1.0;
+	const int most = std::min(std::max(p_pieces, 1), 255);
+	auto slot = [&](int id) -> size_t {
+		size_t s = 0;
+		while (s < ids.size() && ids[s] != id) {
+			s++;
+		}
+		return s;
+	};
+	// How many pieces of a tile each kind may have, so that a chunk stays within MAX_PIECES of it: known only for the
+	// kinds that would pass it (ids of their own here, not `ids`, whose order is that of the pieces kept).
+	std::vector<std::pair<int, int>> limits;
+	if ((int64_t)(n / 4) * most > MAX_PIECES) {
+		std::vector<std::pair<int, std::vector<int>>> counts; // per kind, how many tiles want 1, 2 ... 255 pieces
+		for (int i = 0; i + 3 < n; i += 4) {
+			size_t s = 0;
+			while (s < counts.size() && counts[s].first != l[i]) {
+				s++;
+			}
+			if (s == counts.size()) {
+				counts.emplace_back(l[i], std::vector<int>(256, 0));
+			}
+			counts[s].second[std::min(std::max(l[i + 3], 1), most)]++;
+		}
+		for (const auto &c : counts) {
+			int64_t tiles_left = 0, total = 0;
+			for (int a = 1; a <= most; a++) {
+				tiles_left += c.second[a];
+			}
+			int limit = 0;
+			// One piece more for every tile that wants it, as long as they all fit (a first one always).
+			while (limit < most && (limit == 0 || total + tiles_left <= MAX_PIECES)) {
+				limit++;
+				total += tiles_left;
+				tiles_left -= c.second[limit];
+			}
+			if (limit < most) {
+				limits.emplace_back(c.first, limit);
+			}
+		}
+	}
 	for (int i = 0; i + 3 < n; i += 4) {
 		int id = l[i], lx = l[i + 1], ly = l[i + 2];
+		// Factorio's amount is a byte; a list without one means a single piece.
+		int amount = std::min(std::max(l[i + 3], 1), most);
+		for (const auto &m : limits) {
+			if (m.first == id) {
+				amount = std::min(amount, m.second);
+			}
+		}
 		if (lx >= 0 && lx < CHUNK && ly >= 0 && ly < CHUNK && mask_ok && (((uint32_t)mask[ly] >> lx) & 1u) == 1u) {
 			continue;
 		}
 		int x = p_cx * CHUNK + lx;
 		int y = p_cy * CHUNK + ly;
-		if (thin && posmod_i(h2(x, y), 1000) >= dens) {
-			continue;
-		}
-		size_t s = 0;
-		for (; s < ids.size(); s++) {
-			if (ids[s] == id) {
-				break;
+		int kept = 0;
+		int32_t keep[255];
+		for (int k = 0; k < amount; k++) {
+			if (!thin || posmod_i(k == 0 ? h2(x, y) : h3(x, y, 3 + k * PIECE_SEEDS), 1000) < dens) {
+				keep[kept++] = k;
 			}
 		}
+		if (kept == 0) {
+			continue;
+		}
+		const size_t s = slot(id);
 		if (s == ids.size()) {
 			ids.push_back(id);
 			tiles.emplace_back();
 		}
-		tiles[s].push_back(x);
-		tiles[s].push_back(y);
+		for (int k = 0; k < kept; k++) {
+			tiles[s].push_back(x);
+			tiles[s].push_back(y);
+			tiles[s].push_back(keep[k]);
+		}
 	}
 	PackedInt32Array out_ids;
 	Array out_tiles;
@@ -329,7 +413,9 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 	const double model_hs = p_cfg["model_hs"];
 	const Vector2 model_shift = p_cfg["model_shift"];
 	const bool has_models = model_count > 0;
-	const int count = p_tiles.size() / 2;
+	const bool scatter = p_cfg.get("scatter", false);
+	const int seed = ((int)((int64_t)p_cfg.get("seed", 0) & 0xffff)) << 14;
+	const int count = p_tiles.size() / PIECE;
 	const int32_t *tl = p_tiles.ptr();
 	const float *uvs = p_uvs.ptr();
 	const float *sizes = p_sizes.ptr();
@@ -345,8 +431,16 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 	}
 	std::vector<uint32_t> key(count);
 	for (int i = 0; i < count; i++) {
-		key[i] = h3(tl[i * 2], tl[i * 2 + 1], 5);
+		key[i] = h3(tl[i * PIECE], tl[i * PIECE + 1], 5 + tl[i * PIECE + 2] * PIECE_SEEDS);
 	}
+	// Which picture a piece shows, and where on its tile it stands: from its place alone, so every client
+	// and every rebuild draws the same.
+	auto salt = [&](int k, int use) -> int { return seed + use + tl[k * PIECE + 2] * PIECE_SEEDS; };
+	auto variant = [&](int k) -> int { return posmod_i(h3(tl[k * PIECE], tl[k * PIECE + 1], salt(k, 11)), vmod); };
+	const double keep_off = p_cfg.get("keep_off", 0.0);
+	auto along = [&](int k, int use) -> double {
+		return scatter ? ((double)(h3(tl[k * PIECE], tl[k * PIECE + 1], salt(k, use)) & 1023u) + 0.5) / 1024.0 : 0.5;
+	};
 	std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return key[a] < key[b]; });
 
 	// Blocked-tile masks, 9 of them.
@@ -369,12 +463,12 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 		std::vector<int> clear, edge;
 		const double lean = grass_height * 0.9 + 0.1;
 		for (int k : order) {
-			int x = tl[k * 2], y = tl[k * 2 + 1];
-			int v = posmod_i(h3(x, y, 11), vmod);
+			int x = tl[k * PIECE], y = tl[k * PIECE + 1];
+			int v = variant(k);
 			float sx = v < nsize ? sizes[v * 2] : 1.0f, sy = v < nsize ? sizes[v * 2 + 1] : 1.0f;
 			float hx = sx * 0.5f, hy = sy * 0.5f;
 			float shx = v < nshift ? shifts[v * 2] : 0.0f, shy = v < nshift ? shifts[v * 2 + 1] : 0.0f;
-			float ox = (float)(x + 0.5) + shx, oy = (float)(y + 0.5) + shy;
+			float ox = (float)(x + along(k, 37)) + shx, oy = (float)(y + along(k, 41)) + shy;
 			bool hit = false;
 			int ty0 = (int)std::floor((double)oy - (double)hy);
 			int ty1 = (int)std::floor((double)oy + (double)hy + lean);
@@ -415,8 +509,35 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 
 	for (int j = 0; j < count; j++) {
 		const int k = order[j];
-		const int x = tl[k * 2], y = tl[k * 2 + 1];
-		const int v = posmod_i(h3(x, y, 11), vmod);
+		const int x = tl[k * PIECE], y = tl[k * PIECE + 1];
+		const int v = variant(k);
+		double px = x + along(k, 37), py = y + along(k, 41);
+		if (scatter && keep_off > 0.0) {
+			const double was_x = px, was_y = py;
+			int sides = 0;
+			if (blocked(x - 1, y)) {
+				px = std::max(px, x + keep_off);
+				sides |= 1;
+			}
+			if (blocked(x + 1, y)) {
+				px = std::min(px, x + 1.0 - keep_off);
+				sides |= 2;
+			}
+			if (blocked(x, y - 1)) {
+				py = std::max(py, y + keep_off);
+				sides |= 4;
+			}
+			if (blocked(x, y + 1)) {
+				py = std::min(py, y + 1.0 - keep_off);
+				sides |= 8;
+			}
+			if (px != was_x || py != was_y) {
+				edge_tiles.push_back(x);
+				edge_tiles.push_back(y);
+				edge_tiles.push_back(sides);
+				edge_tiles.push_back(tl[k * PIECE + 2]);
+			}
+		}
 		float sizex = 1.0f, sizey = 1.0f;
 		if (v < nsize) {
 			sizex = sizes[v * 2];
@@ -428,12 +549,11 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 			shy = shifts[v * 2 + 1];
 		}
 		double lift = lift0 + 0.0012 * posmod_i(h2(x, y), 4);
-		float ox = (float)(x + 0.5 + (double)shx), oy = (float)lift, oz = (float)(y + 0.5 + (double)shy);
+		float ox = (float)(px + (double)shx), oy = (float)lift, oz = (float)(py + (double)shy);
 		float sx = sizex, sy = 1.0f, sz = sizey;
 		if (upright) {
-			ox = (float)(x + 0.5 + (double)shx);
 			oy = 0.0f;
-			oz = (float)(y + 0.5);
+			oz = (float)py;
 			sx = sizex;
 			sy = sizey;
 			sz = 1.0f;
@@ -457,14 +577,14 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 		o[14] = u2;
 		o[15] = j < rising ? (float)(1.0 + (double)u3) : 0.0f;
 		if (has_models && (upright || j < rising)) {
-			int mv = posmod_i(h3(x, y, 19), model_count);
-			double ang = (double)(h3(x, y, 23) & 0xffff) / 65536.0 * TAU_;
+			int mv = posmod_i(h3(x, y, salt(k, 19)), model_count);
+			double ang = (double)(h3(x, y, salt(k, 23)) & 0xffff) / 65536.0 * TAU_;
 			double cs = std::cos(ang), sn = std::sin(ang);
-			double js = (0.86 + 0.28 * ((double)(h3(x, y, 29) & 0xffff) / 65536.0)) * model_scale;
+			double js = (0.86 + 0.28 * ((double)(h3(x, y, salt(k, 29)) & 0xffff) / 65536.0)) * model_scale;
 			double jy = js * model_hs;
-			double phase = (double)(h3(x, y, 31) & 0xffff) / 65536.0;
-			double mox = (double)x + 0.5 + (double)model_shift.x;
-			double moz = (double)y + 0.5 + (double)model_shift.y;
+			double phase = (double)(h3(x, y, salt(k, 31)) & 0xffff) / 65536.0;
+			double mox = px + (double)model_shift.x;
+			double moz = py + (double)model_shift.y;
 			std::vector<float> &b = buckets[mv];
 			const float vals[16] = { (float)(cs * js), 0.0f, (float)(sn * js), (float)mox,
 				0.0f, (float)jy, 0.0f, 0.0f,
@@ -517,6 +637,61 @@ Dictionary DecorNative::fill_group(const PackedInt32Array &p_tiles, const Dictio
 	return d;
 }
 
+PackedByteArray DecorNative::tint_pixels(const PackedByteArray &p_rgba, const PackedFloat32Array &p_tint, bool p_overlay, int p_from, int p_to) const {
+	PackedByteArray out = p_rgba;
+	if (p_tint.size() < 4) {
+		return out;
+	}
+	uint8_t lut[4][256];
+	for (int c = 0; c < 4; c++) {
+		const double t = p_tint[c];
+		for (int i = 0; i < 256; i++) {
+			const double b = i / 255.0;
+			double v = b * t;
+			if (p_overlay && c < 3) {
+				v = b < 0.5 ? 2.0 * b * t : 1.0 - 2.0 * (1.0 - b) * (1.0 - t);
+			}
+			lut[c][i] = (uint8_t)std::lround(std::min(std::max(v, 0.0), 1.0) * 255.0);
+		}
+	}
+	const int64_t from = std::max(p_from, 0), to = std::min((int64_t)p_to, (int64_t)(p_rgba.size() / 4));
+	uint8_t *p = out.ptrw();
+	for (int64_t i = from; i < to; i++) {
+		for (int c = 0; c < 4; c++) {
+			p[i * 4 + c] = lut[c][p[i * 4 + c]];
+		}
+	}
+	return out;
+}
+
+PackedFloat32Array DecorNative::look_of_pixels(const PackedByteArray &p_rgba, int p_from, int p_to) const {
+	double linear[256];
+	for (int i = 0; i < 256; i++) {
+		const double v = i / 255.0;
+		linear[i] = v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
+	}
+	double sum[6] = { 0, 0, 0, 0, 0, 0 }, weight = 0.0;
+	const uint8_t *p = p_rgba.ptr();
+	const int64_t from = std::max(p_from, 0), to = std::min((int64_t)p_to, (int64_t)(p_rgba.size() / 4));
+	for (int64_t i = from; i < to; i++) {
+		const uint8_t *q = p + i * 4;
+		if (q[3] == 0 || std::max(q[0], std::max(q[1], q[2])) <= 8) {
+			continue; // empty, or the picture's baked shadow
+		}
+		const double a = q[3] / 255.0;
+		for (int c = 0; c < 3; c++) {
+			sum[c] += q[c] / 255.0 * a;
+			sum[c + 3] += linear[q[c]] * a;
+		}
+		weight += a;
+	}
+	PackedFloat32Array out;
+	for (double v : sum) {
+		out.push_back(weight > 0.0 ? (float)(v / weight) : 0.0f);
+	}
+	return out;
+}
+
 Dictionary DecorNative::build_mask(int p_cx, int p_cy, const PackedInt32Array &p_tiles, const PackedByteArray &p_floors,
 		const Array &p_recs, const Dictionary &p_foot, const Dictionary &p_silos,
 		const PackedInt32Array &p_spill_in, bool p_rocket_vfx_enhanced) const {
@@ -544,13 +719,35 @@ Dictionary DecorNative::build_mask(int p_cx, int p_cy, const PackedInt32Array &p
 
 	const Rect2i area(p_cx * CHUNK, p_cy * CHUNK, CHUNK, CHUNK);
 	std::vector<int32_t> spill_vec;
+	auto stamp = [&](const Rect2i &box) {
+		fill_mask_box(mask_p, box, area);
+		if (!area.encloses(box)) {
+			const Vector2i end = box.get_end();
+			spill_vec.insert(spill_vec.end(), { box.position.x, box.position.y, end.x, end.y });
+		}
+	};
 	const StringName sn_proto_id("proto_id");
 	const StringName sn_pos("pos");
 	const StringName sn_dir("dir");
 	const int64_t rn = p_recs.size();
+	PackedByteArray track;
+	Array track_spill;
 
 	for (int64_t i = 0; i < rn; i++) {
 		const Variant &rv = p_recs[i];
+		// Neighbouring pieces arrive as immutable (x, z, prototype, orientation)
+		// records. Never forward them a second time.
+		if (rv.get_type() == Variant::VECTOR4I) {
+			const Vector4i piece = rv;
+			const Variant f = p_foot.get(piece.z, Variant());
+			if (f.get_type() == Variant::ARRAY) {
+				const Array directions = f;
+				if (piece.w >= 0 && piece.w < directions.size() && directions[piece.w].get_type() == Variant::PACKED_INT32_ARRAY) {
+					stamp_track(directions[piece.w], piece, area, false, track, track_spill);
+				}
+			}
+			continue;
+		}
 		if (rv.get_type() != Variant::OBJECT) {
 			continue;
 		}
@@ -569,31 +766,33 @@ Dictionary DecorNative::build_mask(int p_cx, int p_cy, const PackedInt32Array &p
 				Rect2i(sx - 3, sy - 3, 7, 6),
 				Rect2i(sx - 4, sy - 2, 9, 4)
 			};
-			for (int k = 0; k < 3; k++) {
-				const Rect2i &oct = octs[k];
-				fill_mask_box(mask_p, oct, area);
-				if (!area.encloses(oct)) {
-					const Vector2i end = oct.get_end();
-					spill_vec.push_back(oct.position.x);
-					spill_vec.push_back(oct.position.y);
-					spill_vec.push_back(end.x);
-					spill_vec.push_back(end.y);
-				}
+			for (const Rect2i &oct : octs) {
+				stamp(oct);
 			}
 			continue;
 		}
 		const Variant fv = p_foot.get(pid_v, Variant());
-		if (fv.get_type() != Variant::VECTOR4) {
-			continue;
-		}
-		const Rect2i box = building_footprint(pos, dir, (Vector4)fv);
-		fill_mask_box(mask_p, box, area);
-		if (!area.encloses(box)) {
-			const Vector2i end = box.get_end();
-			spill_vec.push_back(box.position.x);
-			spill_vec.push_back(box.position.y);
-			spill_vec.push_back(end.x);
-			spill_vec.push_back(end.y);
+		if (fv.get_type() == Variant::VECTOR4) {
+			stamp(building_footprint(pos, dir, (Vector4)fv));
+		} else if (fv.get_type() == Variant::ARRAY) {
+			// Ground rails use the same eight orientations as the model library.
+			const Array directions = fv;
+			if (directions.size() != 8) {
+				continue;
+			}
+			const int facing = posmod_i(dir, 16) / 2;
+			const Vector2i origin((int)std::llround(pos.x), (int)std::llround(pos.y));
+			if (directions[facing].get_type() == Variant::PACKED_INT32_ARRAY) {
+				const Vector4i piece(origin.x, origin.y, (int)(int64_t)pid_v, facing);
+				stamp_track(directions[facing], piece, area, true, track, track_spill);
+				continue;
+			}
+			const Array runs = directions[facing];
+			for (int64_t k = 0; k < runs.size(); ++k) {
+				Rect2i box = runs[k];
+				box.position += origin;
+				stamp(box);
+			}
 		}
 	}
 
@@ -610,6 +809,25 @@ Dictionary DecorNative::build_mask(int p_cx, int p_cy, const PackedInt32Array &p
 	}
 
 	Dictionary out;
+	if (!track.is_empty()) {
+		// Keep the hard-edged building/floor mask for the GPU. Suppress
+		// individual decorations at track centres, but let the shader trim
+		// neighbouring grass patches at the interpolated ballast edge.
+		out["solid"] = mask;
+		mask_p = mask.ptrw();
+		const uint8_t *pixels = track.ptr();
+		for (int z = 0; z < CHUNK; ++z) {
+			uint32_t row = (uint32_t)mask_p[z];
+			for (int x = 0; x < CHUNK; ++x) {
+				if (pixels[z * CHUNK + x] >= 128) {
+					row |= 1u << x;
+				}
+			}
+			mask_p[z] = (int32_t)row;
+		}
+	}
+	out["track"] = track;
+	out["track_spill"] = track_spill;
 	out["mask"] = mask;
 	out["spill"] = spill;
 	return out;
@@ -930,7 +1148,7 @@ void DecorNative::cull_grass(const Dictionary &p_grass, const Vector2 &p_at, dou
 }
 
 void DecorNative::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("place", "list", "cx", "cy", "mask", "density"), &DecorNative::place);
+	ClassDB::bind_method(D_METHOD("place", "list", "cx", "cy", "mask", "density", "pieces"), &DecorNative::place);
 	ClassDB::bind_method(D_METHOD("fill_group", "tiles", "cfg", "uvs", "sizes", "shifts", "blocks"), &DecorNative::fill_group);
 	ClassDB::bind_method(D_METHOD("build_mask", "cx", "cy", "tiles", "floors", "recs", "foot", "silos", "spill_in", "rocket_vfx_enhanced"),
 			&DecorNative::build_mask);
@@ -942,6 +1160,8 @@ void DecorNative::_bind_methods() {
 			&DecorNative::cull_one);
 	ClassDB::bind_method(D_METHOD("cull_grass", "grass", "at", "grass_range", "planes", "behind_cull", "tight_cull", "gh", "margin"),
 			&DecorNative::cull_grass, DEFVAL(0.0));
+	ClassDB::bind_method(D_METHOD("tint_pixels", "rgba", "tint", "overlay", "from", "to"), &DecorNative::tint_pixels);
+	ClassDB::bind_method(D_METHOD("look_of_pixels", "rgba", "from", "to"), &DecorNative::look_of_pixels);
 	ClassDB::bind_method(D_METHOD("hash2", "x", "y"), &DecorNative::hash2);
 	ClassDB::bind_method(D_METHOD("hash3", "x", "y", "z"), &DecorNative::hash3);
 }

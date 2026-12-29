@@ -101,7 +101,13 @@ def main():
     ap.add_argument("--against", action="append", default=[], metavar="SWITCH",
                     help="instead of --collect-cache on/off: --collect-cache on as it is ('new') against it with these "
                          "switches added ('old'), e.g. --against=--resolve-memo=off --against=--native-collect=off")
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    if not a.record_only:
+        test_telemetry.refuse_if_locked()
+        test_telemetry.perf_turn("Chunk streaming", "world_stream", now=a.now, turn_wait=a.turn_wait)
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, "busy.jsonl")
     record(path)
@@ -141,4 +147,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import test_telemetry
+    sys.exit(test_telemetry.run_main(main))

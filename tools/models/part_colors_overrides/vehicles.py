@@ -208,6 +208,6 @@ OVERRIDES = {
         },
     },
     # Wagons: Factorio's are darker and browner than the sampled roof and tanks read lit.
-    "cargo-wagon": {"exposure": 0.78},
+    "cargo-wagon": {"exposure": 0.78, "colors": {"soot_hold": "#1c1512"}},
     "fluid-wagon": {"exposure": 0.82},
 }

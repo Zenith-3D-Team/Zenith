@@ -64,7 +64,7 @@ vec3 star_layer(vec3 d, float scale, float threshold, float size, float salt) {
 		return vec3(0.0);
 	}
 	vec3 offset = vec3(hash13(cell + salt + 1.7), hash13(cell + salt + 3.1), hash13(cell + salt + 5.3)) - 0.5;
-	float b = smoothstep(size, 0.0, length(f - offset * 0.6)) * (0.4 + 0.6 * (h - threshold) / (1.0 - threshold));
+	float b = (1.0 - smoothstep(0.0, size, length(f - offset * 0.6))) * (0.4 + 0.6 * (h - threshold) / (1.0 - threshold));
 	return mix(vec3(0.75, 0.82, 1.0), vec3(1.0, 0.88, 0.72), hash13(cell + salt + 7.9)) * b;
 }
 
@@ -90,7 +90,7 @@ void sky() {
 			col = mix(col, belt_color, belt * away * 0.75 * smoothstep(0.03, 0.09, up) * (1.0 - smoothstep(0.1, 0.3, up)));
 			col = mix(col, zenith_color * 0.8, belt * away * 0.65 * (1.0 - smoothstep(0.0, 0.06, up)));
 		}
-		col = mix(col, ground_color, smoothstep(0.0, -0.12, up));
+		col = mix(col, ground_color, 1.0 - smoothstep(-0.12, 0.0, up));
 		col *= scene_light.x;
 		float s = max(dot(d, sd), 0.0);
 		// The glow around the sun warms the horizon on its side, wider as it sinks; the ground hides what

@@ -5,6 +5,7 @@
 
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
+local machine_state = require("scripts.machine_state")
 local world = require("scripts.world")
 local puppet = require("scripts.puppet")
 local screens = require("scripts.screens")
@@ -23,15 +24,22 @@ local crafting = require("scripts.crafting")
 local research = require("scripts.research")
 local map = require("scripts.map")
 local map_search = require("scripts.map_search")
+local area_jobs = require("scripts.area_jobs")
+local teams = require("scripts.map_teams")
 local lod = require("scripts.lod")
 local pollution = require("scripts.pollution")
+local tree_looks = require("scripts.tree_looks")
 local trains = require("scripts.trains")
 local logistics = require("scripts.logistics")
 local planets = require("scripts.planets")
 local platforms = require("scripts.platforms")
+local platform_edit = require("scripts.platform_edit")
+local hull = require("scripts.hull")
 local selftest = require("scripts.selftest")
 local ui_actions = require("scripts.ui_actions")
 local step_sounds = require("scripts.step_sounds")
+local smoke_data = require("scripts.smoke_data")
+smoke_data.use(transport, world, require("scripts.rate"), require("scripts.budget"), require("scripts.map_teams"))
 local equipment = require("scripts.equipment")
 local wiring = require("scripts.wiring")
 local players = require("scripts.players")
@@ -43,6 +51,7 @@ local space = require("scripts.space")
 local alerts = require("scripts.alerts")
 local pedia = require("scripts.pedia")
 local force_info = require("scripts.force_info")
+local world_facts = require("scripts.world_facts")
 local resource_patch = require("scripts.resource_patch")
 local spiders = require("scripts.spiders")
 local pins = require("scripts.pins")
@@ -59,14 +68,21 @@ local mp = require("scripts.mp")
 local gov = require("scripts.gov")
 local requests = require("scripts.requests")
 local gfx = require("scripts.gfx")
+local name_tag = require("scripts.name_tag")
+local intro = require("scripts.intro")
 local mod_gui = require("scripts.mod_gui")
+local mod_shortcuts = require("scripts.mod_shortcuts")
 local belt_sim = require("scripts.belt_sim")
+local tracker = require("scripts.tracker")
 local perf = require("scripts.perf")
 local gc_pace = require("scripts.gc_pace")
 local barrier = require("scripts.barrier")
 local alt_mode = require("scripts.alt_mode")
 local link = require("scripts.link")
 local mod_owners = require("scripts.mod_owners")
+local permissions = require("scripts.permissions")
+local chat_lines = require("scripts.chat_lines")
+local depleted = require("scripts.depleted_drills")
 
 local M = {}
 
@@ -108,6 +124,10 @@ function M.init_storage()
   s.handshake_tick = s.handshake_tick or 0
   s.resync_tick = s.resync_tick or 0
   s.damaged = s.damaged or {}
+  storage.f3d_revs = storage.f3d_revs or {}
+  if perf.on("shared_revs") and next(storage.f3d_revs) == nil then
+    world.seed_shared_revs()
+  end
 end
 
 local function send_records(kind, records)
@@ -121,6 +141,15 @@ local function send_records(kind, records)
   end
 end
 
+-- The save's own name, the same for every client and kept when the bridge's version changes: what a
+-- player makes in Zenith alone (pins, look-only turns, models chosen for buildings) is kept under it.
+-- It is the first name the save's first client had, under which older versions kept those things. What a
+-- further client made before 0.3.4 lies under a name of its own visit and isn't found again: only the map
+-- seed would tie it to this save, and another save of the same seed has that too.
+function M.name_save()
+  storage.f3d_save_name = storage.f3d_save_name or M.first_state().save_id or storage.f3d.save_id
+end
+
 -- Starts the stream over: welcome, prototype dictionaries, then the client subscribes to chunks.
 -- A full resync keeps the remote view of another surface (`keep_view`): clearing it there sent the
 -- client back to the character's planet whenever packets were lost (H25: zooming into a planet
@@ -131,6 +160,7 @@ function M.handshake(keep_view)
     s.view_si, s.view_at, s.view_from = nil, nil, nil
   end
   s.remote_view = nil
+  s.draw = nil  -- (drawings.lua: a new or restarted stream gets them again)
   belt_items.far_reset()
   movers.reset()
   robots.reset()
@@ -138,6 +168,7 @@ function M.handshake(keep_view)
   photo.reset()
   transport.reset()
   world.clear()
+  hull.reset()
   puppet.reset()
   screens.reset()
   combat.reset()
@@ -148,10 +179,15 @@ function M.handshake(keep_view)
   driving.reset()
   map.reset()
   lod.reset()
+  -- The far chunks said to be cached: not on a peer that has loaded since. Counted again, a joiner makes them in
+  -- slices like the others, instead of each whole.
+  storage.f3d_lod = nil
   pollution.reset()
+  tree_looks.reset()
   ui_actions.reset()
   alerts.reset()
   requests.reset()
+  world_facts.reset()
   alt_mode.contents_cmd({ on = 0 }) -- a client in Alt-mode says so again after the welcome
   s.working, s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = {}, nil, nil, nil, nil, nil
   s.belt_refresh = {}
@@ -162,17 +198,21 @@ function M.handshake(keep_view)
   s.tr_idle, s.tr_active_tick = nil, nil
   s.handshake_tick = game.tick
   local c = puppet.get()
+  name_tag.update(s)
   local surface = world.surface()
   s.surface_index = surface.index
   local p = c and c.position or { x = 0, y = 0 }
   s.focus = { x = p.x, y = p.y, r = 32 }
   s.puppet_unit = c and c.unit_number or 0
-  -- A name for this save that stays with it (its map seed and the tick the bridge first met a
-  -- client): the client keeps its look-only turns of buildings per save (I9).
+  -- A name for this client's stay in this save (the map seed and the tick it was first met): the
+  -- client keeps its copies of chunks, the map and the far view under it. A new version of the bridge
+  -- and a further client that comes back get a new one, as the counts those copies are checked
+  -- against (`revs`) start over then too.
   if not s.save_id then
     local ok, seed = pcall(function() return game.surfaces[1].map_gen_settings.seed end)
     s.save_id = string.format("%s-%d", ok and tostring(seed) or "0", game.tick)
   end
+  M.name_save()
   gfx.reset()
   transport.send_reliable(gfx.welcome_fields(M.surface_fields(surface, {
     t = "welcome",
@@ -185,6 +225,11 @@ function M.handshake(keep_view)
     -- Square subscriptions (`sub` o, r, w) out to world.MAX_RADIUS: a client asks older bridges for a list.
     sq = world.MAX_RADIUS,
     sid = s.save_id,
+    -- The planning commands take a surface of their own (`si`, MAP_OK).
+    psi = 1,
+    -- Factoriopedia's pages as this bridge makes them: the client keeps them on its disk by this number too.
+    pv = pedia.VERSION,
+    wid = storage.f3d_save_name,
     -- The link between add-ons and their mods (link.lua), its version.
     ext = link.VERSION,
     -- A filmed scene's cue tick set by remote.call("zenith", "set_cue", tick) (link.lua), if any.
@@ -193,7 +238,17 @@ function M.handshake(keep_view)
     bin = s.client and s.client.bin or nil,
     -- Distant Horizon LOD support (lod.lua), present when the client's hello asked for `lod`.
     lod = s.client and s.client.lod and 1 or nil,
-  })))
+    -- Trees' records say how each looks (tree_looks.lua), for a hello with `tv`: the client keeps such copies apart.
+    tv = s.client and s.client.tv and 1 or nil,
+    -- Freeplay's first words, for a person new to a new world (intro.lua).
+    intro = intro.field(s, c),
+    -- `chat` with `to` is understood (chat_lines.lua): without it a whisper would be said to everybody.
+    ct = 1,
+    -- The qualities by level, for a client with `sf`: an exact splitter filter's mask counts in this order.
+    sfq = s.client and s.client.sf and registry.qualities() or nil,
+    -- `throw` takes `si` for the artillery remote (capsules.lua M.afar).
+    ra = perf.on("remote_artillery") and 1 or nil,
+  }, c)))
   -- The rest a stage a tick (handshake_tick): together they took 35 ms in one tick on the owner's
   -- save. Meanwhile only the transport and the stages run (control.lua), as before for one tick.
   s.hs_stage = 1
@@ -220,10 +275,21 @@ local HANDSHAKE_STAGES = {
     for _, msg in ipairs(step_sounds.messages(registry)) do
       transport.send_reliable(msg)
     end
+    smoke_data.send(registry) -- `smk`, for a client that says so
   end },
   { 100, function() tiles.item_uses() end },
   -- Where each prototype comes from (`phist`, mod_owners.lua), for tooltips' mod owners.
   { 100, function() mod_owners.send() end },
+  -- Things' own names (`names`), where the locale's text for their inner name isn't it. (Made while loading, only sent
+  -- here: with the shortcuts below they fit the tick of the two before.)
+  { 80, function()
+    local parts = registry.name_parts()
+    for i, l in ipairs(parts) do
+      transport.send_reliable({ t = "names", part = i, parts = #parts, l = l })
+    end
+  end },
+  -- (Before the state's stage, whose cost ends its tick: after it, the handshake took a tick more.)
+  { 20, mod_shortcuts.send },
   { 400, function(s)
     puppet.send_initial()
     inventory.send_initial()
@@ -235,9 +301,14 @@ local HANDSHAKE_STAGES = {
     planets.send_initial()
     equipment.send_initial()
     players.send_initial()
-    ui_actions.send_initial_clip()
+    ui_actions.clip_get({}) -- (an empty one too: the client may still draw another save's copy)
     mod_gui.reset() -- the new client gets every mod window on mod_gui's next round
     s.plat_sent = nil -- platforms.tick sends the panel's data within a second
+    s.goal = nil -- and goal.tick the scenario's goal
+    if s.client and s.client.tell_old then
+      s.client.tell_old = nil
+      puppet.message("This Zenith is older than the Zenith Bridge mod in this game: update Zenith.")
+    end
   end },
 }
 
@@ -267,7 +338,7 @@ function M.handshake_tick()
 end
 
 -- The surface's name and index, and on a platform its index (pf), else the planet's name.
-function M.surface_fields(surface, msg)
+function M.surface_fields(surface, msg, character)
   msg.surface = surface.name
   msg.si = surface.index
   local p = platforms.of_surface(surface)
@@ -275,6 +346,10 @@ function M.surface_fields(surface, msg)
     msg.pf = p.index
   else
     msg.planet = platforms.planet_of(surface)
+    local client = storage.f3d.client
+    if client and client.lod and client.fc and character and character.surface == surface then
+      msg.fog = lod.arrival_chart(surface, character.force, math.floor(msg.x / 8192), math.floor(msg.y / 8192))
+    end
   end
   return msg
 end
@@ -284,6 +359,8 @@ end
 -- the prototypes stay, and so do the inventory, the quickbar and research; the world is dropped
 -- and the client subscribes again. Everything reliable from the old surface was queued before the
 -- `surface` message, so the client can drop the old world when it arrives.
+local retire_outbox_for_surface
+
 function M.change_surface(c)
   local s = storage.f3d
   local surface = world.surface()
@@ -295,6 +372,7 @@ function M.change_surface(c)
   movers.reset()
   robots.reset()
   world.clear()
+  hull.reset()
   screens.reset()
   combat.reset()
   repair.reset()
@@ -305,6 +383,7 @@ function M.change_surface(c)
   map.reset()
   lod.reset()
   pollution.reset()
+  tree_looks.reset()
   puppet.reset()
   s.working, s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = {}, nil, nil, nil, nil, nil
   s.belt_refresh = {}
@@ -313,13 +392,18 @@ function M.change_surface(c)
   s.wire_sigs, s.wire_at, s.wire_in = {}, nil, nil
   s.gi_scan_tick = nil
   s.tr_idle, s.tr_active_tick = nil, nil
+  local prev_si = s.surface_index
+  if prev_si and prev_si ~= surface.index then
+    retire_outbox_for_surface(s, prev_si)
+  end
   s.surface_index = surface.index
   s.focus = { x = p.x, y = p.y, r = 32 }
-  local msg = M.surface_fields(surface, { t = "surface", x = world.fixed(p.x), y = world.fixed(p.y) })
+  local msg = M.surface_fields(surface, { t = "surface", x = world.fixed(p.x), y = world.fixed(p.y) }, c)
   if surface ~= c.surface then
     msg.view = 1
   end
-  transport.send_reliable(msg)
+  transport.send_reliable_priority(msg)
+  name_tag.update(s) -- (the game took it away as the character left the other surface)
   puppet.send_initial()
   platforms.send()
   planets.send_planet()
@@ -361,6 +445,8 @@ end
 function M.first_state()
   return first or storage.f3d
 end
+teams.init({ first_state = M.first_state, serve = M.serve })
+platform_edit.first_state = M.first_state
 
 local each_depth = 0
 
@@ -370,9 +456,16 @@ function M.in_each_client()
 end
 
 belt_sim.set_session(M.first_state, M.serve, M.in_each_client)
+world.set_session(M.first_state, M.in_each_client)
 
 local function each_client_body(fn, ...)
-  fn(...)
+  if first and storage.f3d ~= first then
+    -- An event the bridge raised itself while it serves another client (what that player builds or mines is an event at
+    -- once): the first client hears of it too, and the one being served once, in the loop.
+    M.serve(first, fn, ...)
+  else
+    fn(...)
+  end
   for _, state in pairs(extras()) do
     M.serve(state, fn, ...)
   end
@@ -388,6 +481,12 @@ function M.each_client(fn, ...)
     error(err, 0)
   end
 end
+
+-- (From the first client's state: each_client goes on from it to the others, and another may be served now.)
+tracker.everyone = function(fn, ...)
+  M.serve(M.first_state(), M.each_client, fn, ...)
+end
+world.everyone = tracker.everyone
 
 -- {player_index}: the player pressed "Show in Zenith" in the real game; the client playing their
 -- character (single-player: the one client) is told to come to the front. True when one was.
@@ -434,8 +533,6 @@ M.LAUNCH_PORT = 34209
 -- is also how a game started without the launch options is found out.
 M.LAUNCH_WAIT = 45
 M.LAUNCH_HELP = "f3d-launch-help"
--- Zenith keeps the launcher in C:\ProgramData\Zenith on every PC (game_swap.gd), so the line is whole.
-M.LAUNCH_LINE = 'powershell -ExecutionPolicy Bypass -WindowStyle Hidden -File "C:\\ProgramData\\Zenith\\factorio-with-zenith.ps1" %command%'
 
 M.DOWNLOAD_URL = "https://github.com/Zenith-3D-Team/Zenith/releases"
 
@@ -480,7 +577,6 @@ function M.launch_help(index, why, moved)
     text("f3d-launch.step1", true)
     copy_box(M.DOWNLOAD_URL)
     text("f3d-launch.step2", true)
-    copy_box(M.LAUNCH_LINE)
   end
   text("f3d-launch.copy")
   text("f3d-launch.then")
@@ -501,6 +597,7 @@ function M.ask_launch(event)
   local s = storage.f3d
   s.launch_wait = s.launch_wait or {}
   s.launch_wait[event.player_index] = game.tick + M.LAUNCH_WAIT
+  s.launch_gate = game.tick + M.LAUNCH_WAIT
 end
 
 -- The launcher answered: it is there, and starts (or brings forward) Zenith itself, or says it has
@@ -564,19 +661,153 @@ function M.on_gui_click(event)
   end
 end
 
+-- What a further client's player made and is in the middle of, beside the character: it waits with it
+-- (`storage.f3d_parked_rest`, by the same key as f3d_parked) and is theirs again when they are back. The first client's
+-- stays in its state. (Kept over a new version of the bridge as well: KEPT_ACROSS_VERSIONS.)
+local RESTS = { "quickbar", "hist", "hist_scratch", "clipboard", "lib_cursor", "clip_history", "clip_head", "clip_count",
+  "clip_at", "death", "dead_requests", "respawn", "trip", "own_color" }
+-- Of those, what goes with the player, whichever character they play; the quickbar, a death and the colour chosen for the
+-- bridge's own character stay with the character.
+local MADE = { "hist", "hist_scratch", "clipboard", "lib_cursor", "clip_history", "clip_head", "clip_count", "clip_at" }
+local WITH_CHARACTER = { "quickbar", "death", "dead_requests", "respawn", "trip", "own_color" }
+
+-- Takes these out of a state (or a rest): a table of them, nil when there is nothing.
+local function take_out(s, names)
+  local out = {}
+  for _, name in ipairs(names) do
+    out[name], s[name] = s[name], nil
+  end
+  return next(out) ~= nil and out or nil
+end
+
+-- The script inventories among them would stay in the save for good once nobody comes back for them.
+local function forget_rest(rest)
+  if not rest then
+    return
+  end
+  if history.release then
+    history.release(rest)
+  end
+  for _, name in ipairs({ "hist_scratch", "clipboard", "lib_cursor", "clip_history" }) do
+    local inventory = rest[name]
+    if inventory and inventory.valid then
+      inventory.destroy()
+    end
+  end
+end
+
+-- Several players may have the first place one after the other (cid_rank): what each made waits for them, by lasting id (or
+-- session, for one that says none), in `storage.f3d_made`: {tick, made}. `s.made_by`: {key, cid, pn}, whose is in `s`.
+local MAX_MADE = 16
+local function keep_made(key, made)
+  if not made then
+    return
+  end
+  local all = storage.f3d_made or {}
+  storage.f3d_made = all
+  if all[key] then
+    forget_rest(all[key].made)
+  end
+  all[key] = { tick = game.tick, made = made }
+  local n, oldest = 0, nil
+  for k, e in pairs(all) do
+    n = n + 1
+    if k ~= key and (not oldest or e.tick < all[oldest].tick or (e.tick == all[oldest].tick and k < oldest)) then
+      oldest = k
+    end
+  end
+  if n > MAX_MADE then
+    forget_rest(all[oldest].made)
+    all[oldest] = nil
+  end
+end
+
+-- (hello) The first place has a new client: another player than the last starts with what is theirs.
+local function change_hands(s)
+  local c, was = s.client, s.made_by
+  if not was and s.cids then
+    was = { key = s.cids[1], cid = s.cids[1] }
+  end
+  local key = c.cid or c.sid
+  local same = not was or was.key == key
+  if not same and not was.cid then
+    -- (An older Zenith has a new session each time, and says an id once it is updated.)
+    same = not (was.pn and c.pn and was.pn ~= c.pn) and (not c.cid or not s.cids)
+  end
+  if not same then
+    keep_made(was.key, take_out(s, MADE))
+    local all = storage.f3d_made
+    for name, v in pairs(all and all[key] and all[key].made or {}) do
+      s[name] = v
+    end
+    if all then
+      all[key] = nil
+    end
+  end
+  s.made_by = { key = key, cid = c.cid, pn = c.pn }
+end
+
+-- What a client that goes on beside the first made while it had the first place, or nil.
+local function take_made(s, key)
+  local by, c = s.made_by, s.client
+  if by and by.key == key and not (c and (c.cid or c.sid) == key) then
+    s.made_by = nil
+    return take_out(s, MADE)
+  end
+  local all = storage.f3d_made
+  local e = all and all[key]
+  if e then
+    all[key] = nil
+  end
+  return e and e.made or nil
+end
+
+-- A character (nil: dead) and what goes with it wait for a client (`who`: cid, pn) to come back: by its lasting id (hello
+-- `cid`), or for one that says none by its session id, the `key`. Returns the key, nil when there is nothing.
+local function park(who, c, rest, key)
+  storage.f3d_parked = storage.f3d_parked or {}
+  storage.f3d_parked_at = storage.f3d_parked_at or {}
+  storage.f3d_parked_cid = storage.f3d_parked_cid or {}
+  storage.f3d_parked_pn = storage.f3d_parked_pn or {}
+  storage.f3d_parked_rest = storage.f3d_parked_rest or {}
+  local parked, cids, rests = storage.f3d_parked, storage.f3d_parked_cid, storage.f3d_parked_rest
+  if not c and not rest then  -- (dead, there is no character, but a quickbar and the way to respawn)
+    return nil
+  end
+  while (cids[key] and cids[key] ~= who.cid) or (parked[key] and parked[key].valid and parked[key] ~= c) do
+    key = key .. "+"  -- (never over a character that waits, for another id or this one)
+  end
+  forget_rest(rests[key])
+  parked[key], rests[key], cids[key] = c, rest, who.cid
+  storage.f3d_parked_at[key] = game.tick
+  -- (One that says no id: its Factorio's account, by which a Zenith with an id finds it once, own_parked.)
+  storage.f3d_parked_pn[key] = not who.cid and who.pn or nil
+  return key
+end
+
+-- The character (nil: dead) and the rest that wait under a key, which are somebody's again, and since when they waited and
+-- for which lasting id.
+local function unpark(key)
+  local out = {}
+  for i, name in ipairs({ "f3d_parked", "f3d_parked_rest", "f3d_parked_at", "f3d_parked_cid", "f3d_parked_pn" }) do
+    local all = storage[name]  -- (an older bridge kept fewer of them)
+    if all then
+      out[i], all[key] = all[key], nil
+    end
+  end
+  return out[1], out[2], out[3], out[4]
+end
+
+-- Returns the key under which its character waits, for a client beside the first.
 local function drop_client()
   local s = storage.f3d
+  local waits
   local port = s.client and s.client.port
   transport.forget_mux(port)
   link.client_changed(port, false)
+  name_tag.remove(s) -- (a second client's state is forgotten below, and what drew the name with it)
   if s.extra and port then
-    -- Its character waits for the same client (session id) to come back.
-    storage.f3d_parked = storage.f3d_parked or {}
-    storage.f3d_parked_at = storage.f3d_parked_at or {}
-    if s.puppet and s.puppet.valid then
-      storage.f3d_parked[s.client.sid] = s.puppet
-      storage.f3d_parked_at[s.client.sid] = game.tick
-    end
+    waits = park(s.client, s.puppet and s.puppet.valid and s.puppet or nil, take_out(s, RESTS), s.client.sid)
     extras()[port] = nil
   end
   if not rate.held() then
@@ -592,22 +823,32 @@ local function drop_client()
   shots.reset()
   driving.reset()
   map.reset()
+  area_jobs.reset()
   lod.reset()
   pollution.reset()
+  tree_looks.reset()
   world.clear()
+  hull.reset()
   transport.reset()
   belt_items.far_reset()
   movers.reset()
   robots.reset()
   -- (The belt simulation's loaded belts and lanes: not kept in the save for a client that left.)
   belt_sim.drop()
+  s.spks, s.spks_wait = nil, nil  -- (nor its speakers, speakers.lua)
   s.working, s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = {}, nil, nil, nil, nil, nil
   s.wire_sigs, s.wire_at, s.wire_in = {}, nil, nil
   s.hs_stage = nil
   s.belt_refresh = {}
   s.pipe_refresh = {}
   s.evq = nil
+  s.bp_up = nil  -- a blueprint string half arrived (planners.lua)
   s.client = nil
+  -- (The surfaces' chunks, lod.lua, are listed for all clients: kept while one is left.)
+  if not M.first_state().client and next(extras()) == nil then
+    storage.f3d_chunks = nil
+  end
+  return waits
 end
 
 -- What outlives a client when the bridge's version changes: the character and whose it is, what
@@ -618,23 +859,33 @@ end
 -- starts with only `extra`, its character and what init_storage makes (add_client).
 local KEPT_ACROSS_VERSIONS = {
   extra = true, puppet = true, own_character = true, held_for = true, owner_index = true, owner_checked = true,
-  owner_pick = true, recheck = true, was_mp = true, death = true, respawn = true, trip = true,
-  zenith_owner = true, played_for = true,
-  quickbar = true, hist = true, explored = true, hist_scratch = true, clipboard = true, lib_cursor = true,
+  owner_pick = true, client_pick = true, recheck = true, was_mp = true,
+  zenith_owner = true, played_for = true, handed = true, cids = true, cid_pn = true, cid_sure = true, owed = true, unnamed = true,
+  tag = true, explored = true, explored_forces = true,
 }
--- The clipboard history (ui_actions.lua, B3): its script inventory and where in it the clipboard is.
-for _, key in ipairs({ "clip_history", "clip_head", "clip_count", "clip_at" }) do
+-- The quickbar, the undo history, the clipboard and its history (ui_actions.lua, B3), a death.
+for _, key in ipairs(RESTS) do
   KEPT_ACROSS_VERSIONS[key] = true
 end
+-- Who played the world in single-player, and the players the client was told of (puppet.lua played_alone, tell_split).
+KEPT_ACROSS_VERSIONS.alone, KEPT_ACROSS_VERSIONS.split_told = true, true
+-- The visitor in the first place (guest_out), and whose undo and clipboard are in it (change_hands).
+KEPT_ACROSS_VERSIONS.guest, KEPT_ACROSS_VERSIONS.made_by = true, true
 
 local function start_clean()
+  depleted.take_over()  -- the planners with the depleted-drill filter
   -- (The resets stop the character walking, shooting and riding. An old state may not have what
   -- they read, and failing here would refuse the save.)
+  local s = storage.f3d
+  if not s.extra and not s.cids and s.client and s.client.pn then
+    s.cid_pn = s.client.pn  -- (a bridge before the ids: whose the first character is, by name; named_first)
+  end
   local ok, err = pcall(drop_client)
   if not ok then
     log("[Zenith] dropping a client from an older bridge: " .. tostring(err))
   end
   local s = storage.f3d
+  world.seed_shared_revs(s.revs, s.revs_floor)
   for key in pairs(s) do
     if not KEPT_ACROSS_VERSIONS[key] then
       s[key] = nil
@@ -648,12 +899,25 @@ end
 -- the save holds, so every peer ends up the same.
 function M.on_configuration_changed(data)
   M.each_client(M.init_storage)
+  M.name_save()  -- before start_clean forgets the name an older version gave it
+  map.share_explored()
   local change = data and data.mod_changes and data.mod_changes["factorio-3d-bridge"]
   if change and change.old_version and change.old_version ~= change.new_version then
     log("[Zenith] the bridge went from " .. tostring(change.old_version) .. " to " .. tostring(change.new_version)
       .. ": this save's clients and their unfinished work are dropped")
+    -- A world an older bridge played isn't new, whatever freeplay says (bridges up to 0.2.1 told it nothing):
+    -- no crash site there (takeover.lua). Asked before start_clean, which forgets `save_id`.
+    M.each_client(function()
+      local s = storage.f3d
+      if storage.f3d_crash_site == nil and (s.own_character or s.puppet or s.save_id) then
+        storage.f3d_crash_site = false
+      end
+    end)
     M.each_client(start_clean)
+    -- A bridge without name tags (an older one in between) forgets them in storage and leaves their texts.
+    rendering.clear("factorio-3d-bridge")
     storage.f3d_extra = {}
+    storage.f3d_chunks = nil
   end
   storage.f3d_cd_sigs = nil
 end
@@ -662,6 +926,8 @@ end
 -- Commands from the client
 
 local handlers = {}
+-- (Within one packet, M.on_packet) The port of a client of the relay whose place this hello, another Zenith's, took.
+local came_over
 
 -- A hello's `dd` (tiles out to which the client draws decoratives), or nil: a whole number 0-4096.
 -- The binary wire version this bridge sends a client whose hello says `bin` (the highest it reads),
@@ -682,6 +948,15 @@ local function decorative_distance(v)
   return nil
 end
 
+-- A hello's `chr`: how many chunks round the character it wants charted (map.lua chart_reach), or nil: as Factorio.
+local function chart_chunks(v)
+  v = tonumber(v)
+  if v and v >= 3 then
+    return math.min(5, math.floor(v))
+  end
+  return nil
+end
+
 -- A hello's `pn` (the Factorio account the client's PC plays under, L13), or nil.
 local function player_name(v)
   if type(v) == "string" and v ~= "" and #v <= 100 then
@@ -690,33 +965,126 @@ local function player_name(v)
   return nil
 end
 
+-- A hello's `cid` (the client's lasting id: random, one per Zenith user folder), or nil. It alone says whose a
+-- character is, so one short enough to guess isn't taken.
+local function client_id(v)
+  if type(v) == "string" and #v >= 32 and #v <= 64 and not v:find("[^%w]") then
+    return v
+  end
+  return nil
+end
+
+-- The ids that have played the first client's character, in the order they came (`s.cids`): the first is whose it
+-- is, a later one only plays it while those before it are away. nil when `cid` never did.
+local MAX_CIDS = 16
+local function cid_rank(s, cid)
+  for i, id in ipairs(cid and s.cids or {}) do
+    if id == cid then
+      return i
+    end
+  end
+  return nil
+end
+
+-- `cid` plays the first client's character now: those who came after it have no part in it any more. In single-player
+-- too: the world may be hosted later. `s.cid_pn` is the name (`pn`) of the one it belongs to; a save from before the
+-- ids may hold only that, and then nobody else's id is written down as the owner's.
+local function note_cid(s, cid, pn)
+  if s.extra or not cid or (not s.cids and s.cid_pn and pn ~= s.cid_pn) then
+    return
+  end
+  s.cids = s.cids or {}
+  local keep = cid_rank(s, cid) or math.min(#s.cids, MAX_CIDS - 1)
+  for i = #s.cids, keep + 1, -1 do
+    s.cids[i] = nil
+  end
+  if s.cids[keep] ~= cid then
+    s.cids[keep + 1] = cid
+  end
+  if s.cids[1] == cid then
+    s.cid_pn = pn or s.cid_pn
+  end
+end
+
+-- A save from before the ids doesn't say which id its first character belongs to, and whoever said hello first got it.
+-- The one whose name (`pn`) is the save's player's, or its last first client's, is the owner, also after somebody else
+-- came first. Once only (`s.cid_sure`): from then on the id alone says it.
+local function named_first(s, cid, pn)
+  if cid and pn and not s.cid_sure and (pn == puppet.owner_name() or (not s.cids and pn == s.cid_pn)) then
+    if cid_rank(s, cid) ~= 1 then
+      s.cids = { cid }
+    end
+    s.cid_pn, s.cid_sure = pn, true
+  end
+end
+
 function handlers.hello(msg, port)
   local s = storage.f3d
   local sid = tostring(msg.sid or "")
   if not s.client or s.client.sid ~= sid or s.client.port ~= port then
     heard_since_load = true
+    local was = s.client
+    local came_by_relay = came_over == port
+      or (was ~= nil and was.rl == true and was.port == port and was.pm == console.from_player)
+    s.bp_up = nil  -- the last client's half string: 0.3.3 and older count their ids from 1, so the next one's may be the same
     if s.client then
       link.client_changed(s.client.port, false)  -- another Zenith takes its place
     end
-    s.client = { sid = sid, port = port, last_seen = game.tick, z = msg.z == 1, dc = msg.dc == 1, b = msg.b == 1,
+    s.client = { sid = sid, cid = client_id(msg.cid), port = port, last_seen = game.tick, z = msg.z == 1, dc = msg.dc == 1, b = msg.b == 1,
       bl = msg.bl == 1, bs = msg.bs == 1, bg = msg.bl == 1 and msg.bg == 1, br = msg.bl == 1 and msg.br == 1,
       ie = msg.ie == 1 or msg.ie == 2, ih_too = msg.ie == 2, ho = msg.ho == 1, rb = msg.rb == 1, rci = msg.rci == 1, v = tonumber(msg.v) or 0, mg = msg.mg ~= 0,
-      dq = msg.dq == 1, lv = msg.lv == 1, dd = decorative_distance(msg.dd), pn = player_name(msg.pn),
-      bin = binary_version(msg.bin), lod = msg.lod == 1 or msg.lod == true, lg = msg.lg == 1, sxp = msg.sxp == 1, ss = msg.ss == 1,
+      dq = msg.dq == 1, lv = msg.lv == 1, dd = decorative_distance(msg.dd), pn = player_name(msg.pn), chr = chart_chunks(msg.chr),
+      bin = binary_version(msg.bin), lod = msg.lod == 1 or msg.lod == true, fc = msg.fc == 1, lg = msg.lg == 1, sxp = msg.sxp == 1, ss = msg.ss == 1, sf = msg.sf == 1,
       gs = msg.gs == 1, gr = msg.gr == 1, vl = msg.vl == 1, sp = msg.sp == 1, spm = msg.spm == 1, spl = msg.spl == 1,
-      wlp = msg.wlp == 1, hp = msg.hp == 1, sq = msg.sq == 1, cr = msg.cr == 1, ef = msg.ef == 1, gh = msg.gh == 1 }
+      wlp = msg.wlp == 1, hp = msg.hp == 1, sq = msg.sq == 1, cr = msg.cr == 1, ef = msg.ef == 1, gh = msg.gh == 1, pb = msg.pb == 1, sk = msg.sk == 1, skn = msg.skn == 1,
+      smk = msg.smk == 1,
+      dr = msg.dr == 1,
+      cx = msg.cx == 1,
+      spks = msg.spks == 1,
+      calerts = msg.calerts == 1,
+      tv = msg.tv == 1,
+      ha = msg.ha == 1,
+      mst = msg.mst == 1,
+      mt = msg.mt == 1,
+      fzc = msg.fzc == 1,
+      -- (chat_lines.lua) The player whose machine it came in on, and whether it came through the relay: that never ends
+      -- for a port, whatever session it says next.
+      pm = console.from_player, rl = msg.rl == 1 or came_by_relay }
     if not rate.held() then
       s.rate = nil -- a new client starts at full rate; it sends `rate` if it wants another
     end
     s.bud = nil -- and with the default work budget, not one the last client set
+    s.client.clp = msg.clp == 1
+    if not s.extra and game.is_multiplayer() then
+      change_hands(s)
+    end
+    note_cid(s, s.client.cid, s.client.pn)
+    if storage.f3d_asked then
+      storage.f3d_asked[sid] = nil  -- (it has its place: asked_at)
+    end
     -- Its Factorio's player, already in the game, takes over the client's character (L13).
     puppet.claim_named()
     M.handshake()
+    -- A Zenith older than this bridge (0.3.3 says `sxp` but no `clp`) can't say so itself: once per player.
+    if msg.sxp == 1 and msg.clp ~= 1 and perf.on("old_client_note") then
+      local player = console.from_player > 0 and game.get_player(console.from_player)
+        or s.client.pn and game.get_player(s.client.pn) or nil
+      local who = player and player.name or s.client.pn or s.client.cid or ""
+      storage.f3d_old_told = storage.f3d_old_told or {}
+      if not storage.f3d_old_told[who] then
+        storage.f3d_old_told[who] = true
+        if player then
+          player.print({ "f3d-launch.old-client" })
+        end
+        s.client.tell_old = true  -- in the Zenith too, at the handshake's end: that is where its person looks
+      end
+    end
     link.client_changed(port, true)
     return
   end
   s.client.last_seen = game.tick
   heard_since_load = true
+  s.client.rl = s.client.rl or msg.rl == 1
   s.client.v = tonumber(msg.v) or 0
   s.client.z = msg.z == 1
   s.client.b = msg.b == 1
@@ -763,6 +1131,34 @@ function handlers.hello(msg, port)
   s.client.ef = msg.ef == 1
   -- And with `gh` 1 compressed homogeneous full belt runs (`bs.gh`; belt_sim_group_sum.lua, `/f3d-bs hrun_compress`).
   s.client.gh = msg.gh == 1
+  -- And with `pb` 1 the belts near its camera read whole all the time (`pb`; belt_playback.lua, `/f3d-bs playback`).
+  s.client.pb = msg.pb == 1
+  -- And with `tv` 1 each tree's own look (tree_looks.lua): `tv` in its record.
+  s.client.tv = msg.tv == 1
+  -- And with `sk` 1 what sticks to creatures: flames, slowdown, acid (stickers.lua, `/f3d-perf stickers`).
+  -- (`skn` 1: their names as numbers in a list.)
+  s.client.sk = msg.sk == 1
+  s.client.skn = msg.skn == 1
+  -- And with `ha` 1 an undo entry told again for its count alone (`hist` `again`; history.lua).
+  s.client.ha = msg.ha == 1
+  -- And with `smk` 1 the prototypes' smoke (smoke_data.lua); a client kept in a save from before it gets the list now.
+  if msg.smk == 1 and not s.client.smk then
+    s.client.smk = true
+    if not M.handshaking() then
+      smoke_data.send(registry)
+    end
+  end
+  -- And with `dr` 1 mods' drawings in the world (drawings.lua, `/f3d-perf drawings`).
+  s.client.dr = msg.dr == 1
+  -- And with `spks` 1 what the programmable speakers play and their alerts (`spks`, `al` custom; speakers.lua).
+  s.client.spks = msg.spks == 1
+  -- And with `calerts` 1 mods' custom alerts in `al` (mod_alerts.lua, `/f3d-perf custom_alerts`).
+  s.client.calerts = msg.calerts == 1
+  -- And with `mst` 1 what each machine near is doing and how fast (machine_state.lua, `/f3d-perf machine_state`).
+  s.client.mst = msg.mst == 1
+  s.client.mt = msg.mt == 1
+  -- And with `fzc` 1 frozen machines cell by cell (frozen_cells.lua: `fz` with cx, cy).
+  s.client.fzc = msg.fzc == 1
   -- Worker robot flight simulation (robots.lua `rb`) and carried-item streaming (`rci`).
   s.client.rb = msg.rb == 1
   s.client.rci = msg.rci == 1
@@ -777,8 +1173,13 @@ function handlers.hello(msg, port)
   -- Chunks it keeps after they leave its square (world.lua `kept`): told the counts its copy matches.
   s.client.lv = msg.lv == 1
   s.client.lod = msg.lod == 1 or msg.lod == true
+  s.client.fc = msg.fc == 1
   -- (sx_packed, belt_sim.lua) A client that reads packed splitter rows in `bs.sx` (out0 -1) says `sxp`.
   s.client.sxp = msg.sxp == 1
+  -- (belt_sim_read.lua) A client that predicts splitter filters with a quality rule says `sf`.
+  s.client.sf = msg.sf == 1
+  -- And with `clp` 1 it joins a copy that comes in parts (`clip`; ui_actions.lua send_clip_texts).
+  s.client.clp = msg.clp == 1
   -- Binary frames (transport.lua): every hello says it again, so the map setting turned off takes
   -- effect at the next one (the client reads both kinds of datagram whatever the welcome said).
   local bin = binary_version(msg.bin)
@@ -791,8 +1192,13 @@ function handlers.hello(msg, port)
   local pn = player_name(msg.pn)
   if pn ~= s.client.pn then
     s.client.pn = pn
+    note_cid(s, s.client.cid, pn)
     puppet.claim_named()
+    name_tag.update(s)
+    intro.named(s)
   end
+  s.client.chr = chart_chunks(msg.chr)
+  s.client.cx = msg.cx == 1
   -- How far it draws decoratives (world.lua dec_distance): further now, the chunks held come.
   local dd = decorative_distance(msg.dd)
   local grew = dd ~= s.client.dd and (dd == nil or (s.client.dd ~= nil and dd > s.client.dd))
@@ -819,9 +1225,11 @@ function handlers.bye()
 end
 
 -- (relay_mux) The relay says the one UDP port it reads every client's datagrams from (server/relay.py, once a second
--- per client): `p`, 1-65535. Only a connected client's port gets here (dispatch). Not stored: transport.lua keeps it
--- module-local, deciding only which socket the bytes leave by.
+-- per client): `p`, 1-65535. Only a connected client's port gets here (dispatch). The port isn't stored: transport.lua
+-- keeps it module-local, deciding only which socket the bytes leave by. That the client came through the relay is
+-- (`rl`, as in the hello: an older relay says it by `mux` alone).
 function handlers.mux(msg, port)
+  storage.f3d.client.rl = true
   local p = msg.p
   if type(p) == "number" and p >= 1 and p <= 65535 and p % 1 == 0 then
     transport.set_mux(port, p)
@@ -885,7 +1293,12 @@ end
 function handlers.resync(msg)
   local s = storage.f3d
   if msg.full ~= 1 and type(msg.c) == "table" then
+    if msg.full == 0 then
+      machine_state.say_again(s) -- (reliable messages were lost; without `full` only a kept chunk is out of date)
+    end
     world.resend(msg.c)
+    alerts.again()
+    smoke_data.again()
     return
   end
   if game.tick - s.resync_tick < RESYNC_COOLDOWN then
@@ -899,6 +1312,8 @@ function handlers.resync(msg)
     belt_items.far_reset()
     movers.reset()
     robots.reset()
+    alerts.again()
+    smoke_data.again()
   end
 end
 
@@ -915,6 +1330,7 @@ function handlers.nack(msg)
     return
   end
   if type(msg.c) == "table" then
+    machine_state.say_again(storage.f3d)
     world.resend(msg.c)
   end
 end
@@ -991,7 +1407,7 @@ handlers.xfer = inventory.xfer
 handlers.sort = inventory.sort
 handlers.inv_filter = function(cmd)
   if cmd.u then
-    return screens.set_wagon_filter(cmd)
+    return screens.set_open_filter(cmd)
   end
   return inventory.set_filter(cmd)
 end
@@ -1003,6 +1419,7 @@ handlers.qb_page = inventory.qb_page
 handlers.cancel_craft = crafting.cancel_craft
 handlers.research = research.research
 handlers.research_cancel = research.research_cancel
+handlers.research_move = research.research_move
 handlers.map = map.request
 handlers.tag_add = map.add_tag
 handlers.tag_del = map.remove_tag
@@ -1028,6 +1445,13 @@ budget.wb_extra = function()
 end
 handlers.photo = photo.set
 
+-- Whether the character's force may look at (and plan on) a surface: a planet, or one of its own platforms.
+local function may_view(c, surface)
+  local okp, platform = pcall(function() return surface.platform end)
+  local okq, planet = pcall(function() return surface.planet end)
+  return (okp and platform ~= nil and platform.valid and platform.force == c.force) or (okq and planet ~= nil)
+end
+
 -- {si, x, y}: the remote view looks at another surface (a planet or one of the force's
 -- platforms), so the world streamed is that surface's, round (x, y); si 0 (or the character's)
 -- goes back. The tick sees the change and sends `surface` with `view` set.
@@ -1036,13 +1460,7 @@ function handlers.view(cmd)
   local c = puppet.get()
   local si = math.floor(tonumber(cmd.si) or 0)
   local surface = si > 0 and game.get_surface(si) or nil
-  local allowed = false
-  if surface and c and surface ~= c.surface then
-    local okp, platform = pcall(function() return surface.platform end)
-    local okq, planet = pcall(function() return surface.planet end)
-    allowed = (okp and platform ~= nil and platform.valid and platform.force == c.force) or (okq and planet ~= nil)
-  end
-  if allowed then
+  if surface and c and surface ~= c.surface and may_view(c, surface) then
     s.view_si, s.view_from = si, c.surface.index
     s.view_at = { x = (world.fixed_in(cmd.x) or 0) / 256, y = (world.fixed_in(cmd.y) or 0) / 256 }
   else
@@ -1064,17 +1482,25 @@ for _, t in ipairs({ "build", "blueprint", "decon", "upgrade", "rotate", "undo",
   REMOTE_OK[t] = true
 end
 local GHOST_ONLY = { build = true, tile = true, rails = true }
+-- Those with a surface of their own (`si`): planning on the 2D map, which shows any surface while the world streamed
+-- stays the character's (the welcome's `psi` says this bridge takes it). As from the remote view: ghosts, no reach.
+local MAP_OK = {}
+for _, t in ipairs({ "build", "blueprint", "decon", "upgrade", "copy", "paste", "tile", "rails" }) do
+  MAP_OK[t] = true
+end
 -- Also refused while riding a rocket or pod, or sitting in a hub (dispatch).
 local RIDE_BLOCKED = {}
 for _, t in ipairs({ "walk", "enter", "ride", "plat_board" }) do
   RIDE_BLOCKED[t] = true
 end
-handlers.plat_go = platforms.go
-handlers.plat_sched = platforms.set_schedule
 handlers.plat_pause = platforms.pause
+handlers.plat_del = platform_edit.delete
+handlers.plat_name = platform_edit.rename
 handlers.plat_board = platforms.board_command
 handlers.set_inserter = screens.set_inserter
 handlers.set_splitter = screens.set_splitter
+handlers.set_loader = screens.set_loader
+handlers.set_editor_entity = screens.set_editor_entity
 handlers.set_switch = screens.set_switch
 handlers.set_panel = screens.set_panel
 handlers.set_bar = screens.set_bar
@@ -1102,9 +1528,10 @@ handlers.toggle_entity = ui_actions.toggle_entity
 handlers.copy = ui_actions.copy
 handlers.paste = ui_actions.paste
 handlers.clip_cycle = ui_actions.clip_cycle
+handlers.clip_get = ui_actions.clip_get
 handlers.alt = ui_actions.alt
 handlers.altc = alt_mode.contents_cmd
-handlers.chat = ui_actions.chat
+handlers.chat = chat_lines.say
 requests.add("stats", ui_actions.stats, 300)
 handlers.stats = requests.handler("stats")
 handlers.eq_put = equipment.put
@@ -1127,16 +1554,27 @@ handlers.set_section = function(cmd)
   return entity_section(cmd)
 end
 handlers.set_char_color = logistics.set_char_color
+handlers.lg_info = logistics.lg_info
 handlers.gfx = gfx.ask
 -- An add-on's message for its own Factorio mod (link.lua): raised as an event after the packet.
 handlers.ext = link.receive
 link.attach(M)
+chat_lines.attach(M)
 requests.add("pedia_index", pedia.index, 300)
 handlers.pedia_index = requests.handler("pedia_index")
 requests.add("pedia", pedia.page, 150)
-handlers.pedia = requests.handler("pedia")
+-- (`live`, asked every two seconds while a planet's page is open: two reads, not a page's price, and no player's input, mp.lua.)
+requests.add("pedia_live", pedia.live, 1)
+do
+  local page, live = requests.handler("pedia"), requests.handler("pedia_live")
+  handlers.pedia = function(msg)
+    return (msg.live == 1 and live or page)(msg)
+  end
+end
 requests.add("pedia_locked", pedia.locked, 200)
 handlers.pedia_locked = requests.handler("pedia_locked")
+requests.add("sig_index", pedia.signals, 300)
+handlers.sig_index = requests.handler("sig_index")
 requests.add("lnets", logistics.networks, 300)
 handlers.lnets = requests.handler("lnets")
 requests.add("lnet", logistics.network, 150)
@@ -1146,8 +1584,10 @@ requests.add("lnet_find", logistics.find_in_network, 150)
 handlers.lnet_find = requests.handler("lnet_find")
 requests.add("bonuses", force_info.bonuses, 300)
 handlers.bonuses = requests.handler("bonuses")
+handlers.alov = function() alerts.overview() end
 requests.add("perms", force_info.permissions, 100)
 handlers.perms = requests.handler("perms")
+handlers.wfacts = world_facts.ask
 handlers.cmd = console.run
 handlers.mpress = mod_gui.press
 handlers.mset = mod_gui.set
@@ -1169,6 +1609,44 @@ for _, t in ipairs({ "take", "put", "move", "xfer", "fast", "drop" }) do
   end
 end
 
+-- (Bridge test 99_permissions: each has a rule in permissions.lua.)
+function M.handler_names()
+  local names = {}
+  for name in pairs(handlers) do
+    names[#names + 1] = name
+  end
+  table.sort(names)
+  return names
+end
+
+-- The held buttons' commands only set a timer the tick works by, and a remote view lasts until the next `view`: one no
+-- longer allowed ends it.
+permissions.ends = {
+  walk = function() puppet.walk({ d = -1 }) end,
+  mine = puppet.mine_stop,
+  pickup = function() storage.f3d.pickup = nil end,
+  shoot = function() combat.shoot({ m = -1 }) end,
+  repair = function() repair.cmd({}) end,
+  drive = function(msg)
+    driving.drive({ rd = 0 })
+    driving.drive({ a = 0, s = 0 })
+    if msg.rd ~= nil then
+      transport.send_now({ t = "rd", u = 0 })  -- (also when none had started: the client shows it already)
+    end
+  end,
+  view = function()
+    local s = storage.f3d
+    s.view_si, s.view_at, s.view_from = nil, nil, nil
+  end,
+  open = function()
+    local sc = storage.f3d.screen
+    if sc then
+      transport.send_now({ t = "gui", u = sc.unit, closed = true })
+      screens.close()
+    end
+  end,
+}
+
 local function dispatch(handler, msg, port)
   local s = storage.f3d
   if msg.t ~= "hello" and not (s.client and s.client.port == port) then
@@ -1177,22 +1655,38 @@ local function dispatch(handler, msg, port)
   if msg.t ~= "mux" then
     mp.input(msg)  -- (mp_idle) a player's input brings an idle client back to its speed (the relay's `mux` is not)
   end
-  if s.view_si and VIEW_BLOCKED[msg.t] then
+  -- (Before the remote view and the hub: what is done from there is asked about too.)
+  local no = permissions.refused(msg, console.from_player)
+  if no then
+    return permissions.denied(msg, no)
+  end
+  local afar = msg.t == "throw" and capsules.afar(msg)
+  if s.view_si and VIEW_BLOCKED[msg.t] and not afar then
     transport.send_now({ t = "msg", text = "Not from another surface: that works where the character is", s = "cannot_build", rf = 1 })
     return
   end
-  if s.view_si and REMOTE_OK[msg.t] then
-    s.act_si = s.view_si
-    if GHOST_ONLY[msg.t] then
-      msg.ghost = 1
+  if MAP_OK[msg.t] and msg.si ~= nil then
+    local me = puppet.get()
+    local si = math.floor(world.fixed_in(msg.si) or 0)
+    local surface = me and si > 0 and game.get_surface(si)
+    if not surface or (surface ~= me.surface and not may_view(me, surface)) then
+      transport.send_now({ t = "msg", text = "You can't build on that surface", s = "cannot_build", rf = 1 })
+      return
     end
+    s.act_si = surface.index
+  elseif s.view_si and REMOTE_OK[msg.t] then
+    s.act_si = s.view_si
+  end
+  if s.act_si and GHOST_ONLY[msg.t] then
+    msg.ghost = 1
   end
   -- Riding a rocket or cargo pod nothing acts on the world; inside a platform's hub the platform
   -- is worked as from the remote view, as a player in a hub does: ghosts, not hands.
   local c = (RIDE_BLOCKED[msg.t] or VIEW_BLOCKED[msg.t] or REMOTE_OK[msg.t]) and puppet.get()
   if c then
     local pod, hub = puppet.pod(c), puppet.hub(c)
-    if pod or (hub and (RIDE_BLOCKED[msg.t] or VIEW_BLOCKED[msg.t])) then
+    if pod or (hub and not afar and (RIDE_BLOCKED[msg.t] or VIEW_BLOCKED[msg.t])) then
+      s.act_si = nil
       if msg.t ~= "walk" then
         transport.send_now({ t = "msg", text = pod and "Not while flying" or "Not from inside the hub", s = "cannot_build", rf = 1 })
       end
@@ -1202,29 +1696,112 @@ local function dispatch(handler, msg, port)
       msg.ghost = 1
     end
   end
+  -- What the character crafted is counted before a command moves items or changes the queue, and looked at afresh
+  -- after it (crafting.lua). `walk` does neither, and comes every frame.
+  local bag = msg.t ~= "walk"
+  if bag then
+    barrier.call("crafts", crafting.settle)
+  end
+  puppet.acts_at(msg.dk)
   local ok, err = pcall(handler, msg, port)
+  puppet.acts_at(nil)
   s.act_si = nil
+  if bag then
+    barrier.call("crafts", crafting.look)
+  end
   if not ok then
     log("[factorio-3d-bridge] error handling '" .. msg.t .. "': " .. tostring(err))
     transport.send_now({ t = "msg", text = "Bridge error: " .. tostring(err) })
   end
 end
 
--- At most this many characters wait for their clients. The client makes a new session id each
--- time it starts, so a restarted client never takes its old character back; and a hello and a
--- bye from a new id each time made a character (with the starter kit) and a storage entry per
--- pair, forever. Past the cap a new client takes over the character that has waited longest.
+-- At most this many characters wait for clients that say no lasting id (hello `cid`). Those make a new
+-- session id each time they start, so a restarted one never takes its old character back; and a
+-- hello and a bye from a new id each time made a character (with the starter kit) and a storage entry
+-- per pair, forever. Past the cap a new client takes over the character that has waited longest.
 local MAX_PARKED = 16
+-- And for clients with one, apart from those, so that nobody gets a character that waits for its owner: only past
+-- this many (ids made up one after the other) does the one that waited longest go to a new client.
+local MAX_PARKED_CID = 64
 
-local function oldest_parked(parked, at)
+-- What waits: keys of f3d_parked and f3d_parked_rest whose character stands or that have something beside one. (In the
+-- order pairs gives them, the same on every peer; whoever picks one picks by its tick and key.)
+local function waiting()
+  local keys, seen = {}, {}
+  for key, c in pairs(storage.f3d_parked or {}) do
+    if c.valid then
+      keys[#keys + 1], seen[key] = key, true
+    end
+  end
+  for key in pairs(storage.f3d_parked_rest or {}) do
+    if not seen[key] then
+      keys[#keys + 1] = key
+    end
+  end
+  return keys
+end
+
+-- The character waiting longest among those with a lasting id (`owned`) or those without, once `cap` of them wait.
+local function oldest_parked(owned, cap)
+  local at, cids = storage.f3d_parked_at, storage.f3d_parked_cid
   local best, best_tick
-  for sid, c in pairs(parked) do
-    local t = at[sid] or 0
-    if c.valid and (not best or t < best_tick or (t == best_tick and sid < best)) then
-      best, best_tick = sid, t
+  local n = 0
+  for _, sid in ipairs(waiting()) do
+    if (cids[sid] ~= nil) == owned then
+      n = n + 1
+      local t = at[sid] or 0
+      if not best or t < best_tick or (t == best_tick and sid < best) then
+        best, best_tick = sid, t
+      end
+    end
+  end
+  return n >= cap and best or nil
+end
+
+-- Which waiting character is this client's: its own session's, else the last one its lasting id left (two Zeniths
+-- with one user folder leave two), else the last one left without an id by a client of the same name (`pn`: from
+-- before the ids; it waits under the id from then on). nil when none is. One that waits for another id is never given.
+local function own_parked(sid, cid, pn)
+  local parked, at, cids = storage.f3d_parked or {}, storage.f3d_parked_at or {}, storage.f3d_parked_cid or {}
+  local rests = storage.f3d_parked_rest or {}
+  if (parked[sid] and parked[sid].valid or rests[sid]) and (cids[sid] == nil or cids[sid] == cid) then
+    return sid
+  end
+  if not cid then
+    return nil
+  end
+  local pns = storage.f3d_parked_pn or {}
+  local best, best_tick, best_own
+  for _, key in ipairs(waiting()) do
+    local own = cids[key] == cid
+    if own or (pn and not cids[key] and pns[key] == pn) then
+      local t = at[key] or 0
+      if not best or (own and not best_own) or (own == best_own and (t > best_tick or (t == best_tick and key < best))) then
+        best, best_tick, best_own = key, t, own
+      end
     end
   end
   return best
+end
+
+-- The state of the client with this lasting id, or nil; with `sid`, only that very session (its link made again from
+-- another port), also one that says no id.
+local function client_of(s, cid, sid)
+  local function is(state)
+    local c = state.client
+    return c and c.cid == cid and (not sid or c.sid == sid)
+  end
+  if not cid and (sid or "") == "" then
+    return nil
+  elseif is(s) then
+    return s
+  end
+  for _, state in pairs(extras()) do
+    if is(state) then
+      return state
+    end
+  end
+  return nil
 end
 
 -- A Zenith that quits without a goodbye (a crash, killed) and starts again comes back with a new
@@ -1240,31 +1817,58 @@ end
 local LIVE = 90
 local STALE = 240
 
+-- The tick this session (a new one of a lasting id that a client here has) first asked for a place. A client heard
+-- since is alive, and the new one another Zenith with the same user folder; one heard only before may be this very
+-- player's last session, gone without a goodbye, or from before the save was loaded (its ticks go on from there).
+local function asked_at(sid)
+  local asked = storage.f3d_asked or {}
+  storage.f3d_asked = asked
+  for id, tick in pairs(asked) do
+    if game.tick - tick > TIMEOUT then
+      asked[id] = nil
+    end
+  end
+  asked[sid] = asked[sid] or game.tick
+  return asked[sid]
+end
+
 -- The client a hello from a new port takes the place of: the first client's state (`s`) if it is
 -- gone, else the other client silent longest (lowest port first on a tie), nil if none. Second,
--- true when one is neither heard lately nor gone yet.
-local function gone_client(s)
+-- true when one is neither heard lately nor gone yet. Only clients of the same lasting id count (or, for a
+-- hello without one, those without one): anybody else's silence is not this client's restart. One without an id may
+-- also be the asker's, from before its Zenith had one: in the first place with `may_first`, beside it with `may_extra`.
+-- Two without an id are told apart by their names (`pn`), when both say one. `named`: the asker is one of the save's own
+-- players, whom the first place would play: anybody's client there may be only the one the save was made with, so it is
+-- waited for, and replaced once it is gone.
+local function gone_client(s, sid, cid, pn, may_first, may_extra, named)
   local per = math.max(1, game.speed)
   local live, stale = LIVE * per, STALE * per
-  local function silent(state)
-    return game.tick - (state.client.last_seen or 0)
+  local unsure = false
+  local function silent(state, may)
+    local c = state.client
+    if not c then
+      return -1
+    end
+    local its = cid and c.cid == cid
+      or not c.cid and (not cid or may) and not (pn and c.pn and c.pn ~= pn)
+    if not its and not (named and state == s) then
+      return -1
+    end
+    local seen = c.last_seen or 0
+    local q = game.tick - seen
+    if q < stale and (q > live or ((cid or named) and seen <= asked_at(sid))) then
+      unsure = true
+    end
+    return q
   end
-  local quiet = silent(s)
-  if quiet >= stale then
+  if silent(s, may_first) >= stale then
     return s, false
   end
-  local unsure = quiet > live
   local best, best_quiet, best_port
   for port, state in pairs(extras()) do
-    if state.client then
-      local q = silent(state)
-      if q >= stale then
-        if not best or q > best_quiet or (q == best_quiet and port < best_port) then
-          best, best_quiet, best_port = state, q, port
-        end
-      elseif q > live then
-        unsure = true
-      end
+    local q = silent(state, may_extra)
+    if q >= stale and (not best or q > best_quiet or (q == best_quiet and port < best_port)) then
+      best, best_quiet, best_port = state, q, port
     end
   end
   if best then
@@ -1274,22 +1878,33 @@ local function gone_client(s)
 end
 
 -- A new client next to the first: a fresh state, with its old character if it was here before.
-local function add_client(msg, port)
+local function add_client(msg, port, cid)
   local state = { extra = true }
   storage.f3d_parked = storage.f3d_parked or {}
   storage.f3d_parked_at = storage.f3d_parked_at or {}
-  local parked, at = storage.f3d_parked, storage.f3d_parked_at
+  storage.f3d_parked_cid = storage.f3d_parked_cid or {}
+  storage.f3d_parked_pn = storage.f3d_parked_pn or {}
+  storage.f3d_parked_rest = storage.f3d_parked_rest or {}
+  local parked, at, cids, pns = storage.f3d_parked, storage.f3d_parked_at, storage.f3d_parked_cid, storage.f3d_parked_pn
+  local rests = storage.f3d_parked_rest
   for sid, c in pairs(parked) do
     if not c.valid then
-      parked[sid], at[sid] = nil, nil
+      parked[sid] = nil
+      if not rests[sid] then
+        at[sid], cids[sid], pns[sid] = nil, nil, nil
+      end
     end
   end
-  local sid = tostring(msg.sid or "")
-  if not parked[sid] and table_size(parked) >= MAX_PARKED then
-    sid = oldest_parked(parked, at) or sid
+  local own = own_parked(tostring(msg.sid or ""), cid, player_name(msg.pn))
+  local key = own or oldest_parked(false, MAX_PARKED) or oldest_parked(true, MAX_PARKED_CID)
+  local c, rest = nil, nil
+  if key then
+    c, rest = unpark(key)
+    if not own then
+      forget_rest(rest)  -- (somebody else's quickbar and blueprints: the character alone goes to a new client)
+      rest = nil
+    end
   end
-  local c = parked[sid]
-  parked[sid], at[sid] = nil, nil
   local base_lod_revs = storage.f3d and storage.f3d.lod_revs
   local copied_lod_revs
   if base_lod_revs then
@@ -1303,6 +1918,16 @@ local function add_client(msg, port)
     end
   end
   extras()[port] = state
+  for _, name in ipairs(rest and RESTS or {}) do
+    state[name] = rest[name]
+  end
+  local has_made = false
+  for _, name in ipairs(MADE) do
+    has_made = has_made or state[name] ~= nil
+  end
+  for name, v in pairs(not has_made and take_made(storage.f3d, cid or tostring(msg.sid or "")) or {}) do
+    state[name] = v  -- (undo and clipboard from when it had the first place)
+  end
   M.serve(state, function()
     M.init_storage()
     if copied_lod_revs then
@@ -1312,7 +1937,213 @@ local function add_client(msg, port)
       state.puppet = c
     end
     dispatch(handlers.hello, msg, port)
+    -- (Another force's far view starts from its own chart.)
+    if perf.on("chart_gate") and teams.own_force(state) ~= teams.own_force(M.first_state()) then
+      state.lod_revs = nil
+    end
   end)
+end
+
+local TAKES_CLIENT = { hello = true, bye = true, mux = true }
+
+-- The first client goes, somebody else plays the first character: it is told why, and its next hello, in a second, gets
+-- it a character of its own.
+local function drop_visitor(why)
+  puppet.message((why or "The player whose character this is came back: you get one of your own")
+    .. (table_size(extras()) >= MAX_EXTRA and ", as soon as somebody leaves: the server is full" or ""))
+  drop_client()
+end
+
+-- Whether that client is the visitor in the first place (takeover.lua rule 6).
+local function is_guest(s, sid, cid)
+  local guest = s.guest
+  return guest ~= nil and (guest.sid == sid or (cid ~= nil and guest.cid == cid))
+end
+
+-- One of the save's own players comes, and the first place is theirs: the visitor who had it (here or not) goes on beside
+-- it, with the same character, quickbar, undo and clipboard at their next hello.
+local function guest_out(s)
+  local who, c = s.guest, s.client
+  if c then
+    who = is_guest(s, c.sid, c.cid) and c or who
+    drop_visitor("One of this world's players came, and this place is theirs: you go on with your character")
+  end
+  local body = s.own_character
+  body = body and body.valid and body or nil
+  local rest = take_out(s, WITH_CHARACTER)
+  if not (s.made_by and s.made_by.key ~= (who.cid or who.sid)) then
+    for name, v in pairs(take_out(s, MADE) or {}) do
+      rest = rest or {}
+      rest[name] = v
+    end
+    s.made_by = nil
+  end
+  park(who, body, rest, who.sid)
+  s.puppet, s.own_character, s.guest = nil, nil, nil
+  s.owner_checked, s.unnamed, s.cids, s.cid_pn, s.cid_sure = nil, nil, nil, nil, nil
+end
+
+-- (puppet.lua, for a player the bridge plays from now on) Its own character waits for the client whose it is, with its
+-- quickbar. `gone`: that one has no part in the first place any more, else only when another client has it now.
+local function own_aside(s, gone)
+  local c, first = s.client, s.cids and s.cids[1]
+  local who = s.guest or { sid = "own", cid = first, pn = not first and s.cid_pn or nil }
+  local stays = not gone and c and (c.sid == who.sid or (c.cid ~= nil and c.cid == who.cid))
+  if stays then
+    who = c
+    puppet.message("Your own character waits here for you: /f3d-player none plays it again")
+  else
+    s.cids = not gone and c and c.cid and { c.cid } or nil
+    s.cid_pn, s.cid_sure = not gone and c and c.pn or nil, nil
+  end
+  -- (Not under a session's own key: after a dropout that one goes on with whom it played.)
+  park(who, s.own_character, take_out(s, WITH_CHARACTER), who.sid .. "+")
+  if s.puppet == s.own_character then
+    s.puppet = nil
+  end
+  s.own_character, s.guest = nil, nil
+end
+
+-- (puppet.lua, with nobody to play for) The first client's own character, when one waits for it.
+local function own_back(s)
+  local c = s.client
+  local key = not s.extra and c and own_parked(c.sid .. "+", c.cid, c.pn)
+  local body = key and storage.f3d_parked and storage.f3d_parked[key]
+  if not (body and body.valid) then
+    return nil
+  end
+  local _, rest = unpark(key)
+  local made = rest and take_out(rest, MADE)
+  keep_made(c.cid or c.sid, made)  -- (from beside the first place; it has what it made here)
+  for name, v in pairs(rest or {}) do
+    s[name] = v
+  end
+  return body
+end
+puppet.bind_parking(own_aside, own_back, M.first_state)
+
+-- An extra client whose link comes from another port now, or its Zenith's next session.
+local function move_client(state, msg, port)
+  local extra_list = extras()
+  extra_list[state.client.port] = nil
+  extra_list[port] = state
+  M.serve(state, dispatch, handlers.hello, msg, port)
+end
+
+-- (/f3d-first) The character of the client chosen for the first one, which waits under `key` (nil: it had none), goes to
+-- the one that played the first (`s.first_from`: its session and id, as far as known). `made_key`: the chosen one's own id,
+-- or session, whose undo and clipboard stay theirs.
+local function hand_on(s, key, made_key)
+  local from = s.first_from or {}
+  s.first_from = nil
+  if not key then
+    return
+  end
+  local c, rest, tick, cid = unpark(key)
+  cid = from.cid or (not from.sid and cid) or nil
+  if rest then
+    keep_made(made_key, take_out(rest, MADE))
+    rest = next(rest) ~= nil and rest or nil  -- (the quickbar stays with its character, as the first one's does)
+  end
+  -- (Not under the chosen one's session: it would be that one's again.)
+  local to = park({ cid = cid, pn = from.pn }, c, rest, from.sid or key .. "+")
+  if to then
+    storage.f3d_parked_at[to] = tick
+  end
+end
+
+local function leave_own(s, state)
+  local c = state.client
+  hand_on(s, M.serve(state, drop_client), c.cid or c.sid)
+end
+
+-- `cid` played the first character while its player was away, and has no part in it any more: `name`, that player, is in
+-- the game themselves (puppet.somebody_elses).
+local function no_part(s, cid, name)
+  local rank = cid_rank(s, cid)
+  if rank then
+    table.remove(s.cids, rank)
+    if not s.cids[1] then
+      s.cids, s.cid_pn, s.cid_sure = nil, name, nil
+    end
+  end
+end
+
+-- On a server: where a hello that isn't from a client's own port belongs. True when it is dealt with here (another
+-- client's state, a new one, or not answered yet), false when it takes the first client's place, and the character
+-- that goes with it.
+local function place_client(s, msg, port, cid)
+  if s.client and s.client.port == port then
+    return false
+  end
+  local sid, pn = tostring(msg.sid or ""), player_name(msg.pn)
+  local here = client_of(s, cid, sid)
+  if here == s then
+    return false
+  elseif here then
+    move_client(here, msg, port)
+    return true
+  end
+  if s.first_sid == sid then
+    s.first_sid = nil
+    if s.first_from then
+      hand_on(s, own_parked(sid, cid, pn), cid or sid)  -- (it was dropped since the command: its character waits already)
+    end
+    if s.client then
+      drop_visitor()
+    end
+    return false
+  end
+  local taken = not s.client and not puppet.plays_named(pn) and puppet.somebody_elses(pn) or nil
+  if taken then
+    no_part(s, cid, taken)
+  end
+  named_first(s, cid, pn)
+  local rank = cid_rank(s, cid)
+  local parked = own_parked(sid, cid, pn)
+  local named = puppet.plays_named(pn)
+  if s.guest and named and not parked and not is_guest(s, sid, cid)
+      and (not s.client or table_size(extras()) < MAX_EXTRA) then
+    guest_out(s)
+    return false
+  end
+  -- Known by its name to be somebody else than the first character's owner: never that one, also while it is free.
+  -- (But the save may have a player of its name, who is played then: takeover.choose.)
+  local stranger = taken or (not rank and pn and s.cid_pn and pn ~= s.cid_pn and not named)
+  -- (This very session's own character waits: a player who lost the network for a while, whoever else did. It never gets
+  -- the first one's, though that place is free: its player comes back too, perhaps a second later.)
+  if not (parked == sid and (storage.f3d_parked_cid or {})[sid] == cid) then
+    if s.client and rank and s.client.cid and rank < (cid_rank(s, s.client.cid) or math.huge) then
+      drop_visitor()  -- somebody new was given this one's character while it was away: its own again
+    end
+    if not s.client and not taken and (rank or (not cid and not stranger)) then
+      return false
+    end
+    local new = not (parked or client_of(s, cid))
+    local gone, unsure = gone_client(s, sid, cid, pn, rank or (new and not stranger), new and not rank, new and named)
+    if unsure then
+      return true  -- it says hello again in a second, by when the silent one has answered or is gone
+    elseif gone == s then
+      local c = s.client
+      if (c.cid and c.cid ~= cid) or (pn and c.pn and c.pn ~= pn) then
+        drop_client()  -- (somebody else's, in the save: `named`)
+      end
+      return false  -- the first client's Zenith started again: it takes its place and character
+    elseif gone then
+      move_client(gone, msg, port)
+      return true
+    elseif not s.client and not parked and not stranger then
+      return false  -- nobody is in the first place, and it has no character of its own: as ever, the first one's
+    end
+  end
+  if table_size(extras()) < MAX_EXTRA then
+    add_client(msg, port, cid)
+    if stranger and not parked and not s.client and extras()[port] then
+      M.serve(extras()[port], puppet.message, "The first character here is " .. (taken or s.cid_pn)
+        .. "'s: you have one of your own (/f3d-first hands the first one over)")
+    end
+  end
+  return true
 end
 
 function M.on_packet(event)
@@ -1326,6 +2157,11 @@ function M.on_packet(event)
     end
     return
   end
+  -- While a player's own machine is read for the launcher's answer (launch_tick), nothing else that waits in its port is
+  -- for this server: a Zenith there would play here as the client on the same port.
+  if (tonumber(event.player_index) or 0) > 0 and game.tick <= (storage.f3d.launch_gate or -1) and game.is_multiplayer() then
+    return
+  end
   local handler = handlers[msg.t]
   if not handler then
     return
@@ -1333,29 +2169,42 @@ function M.on_packet(event)
   local port = event.source_port
   console.from_player = tonumber(event.player_index) or 0
   link.from_packet(event)
+  chat_lines.from_packet(event)
+  came_over = nil
+  -- (A table's text is its address, another on each peer.)
+  if msg.t == "hello" and type(msg.sid) == "table" then
+    return
+  end
   local extra = extras()[port]
+  if TAKES_CLIENT[msg.t] then
+    -- A port is a machine's: another player's PC can send from the same number, and may not take over a live client.
+    local held = (extra or storage.f3d).client
+    if held and held.port == port and held.pm and held.pm ~= console.from_player
+        and (msg.t ~= "hello" or game.tick - held.last_seen <= LIVE * math.max(1, game.speed)) then
+      return
+    end
+  end
+  local s = storage.f3d
+  local hello = msg.t == "hello" and game.is_multiplayer()
+  local cid = hello and client_id(msg.cid) or nil
+  local there = (extra or s).client
+  if hello and there and there.port == port and there.cid and there.cid ~= cid
+      and (cid or there.sid ~= tostring(msg.sid or "")) then
+    -- Another player's Zenith (or an older one, that says no id) on a port that one left without a goodbye: not its
+    -- character's.
+    came_over = there.rl == true and there.pm == console.from_player and port or nil -- (the relay's port stays the relay's)
+    M.serve(extra or s, drop_client)
+    extra = nil
+  elseif hello and extra and there and s.first_sid and there.sid == s.first_sid and there.sid == msg.sid then
+    leave_own(s, extra)
+    extra = nil
+  end
   if extra then
     return M.serve(extra, dispatch, handler, msg, port)
   end
-  local s = storage.f3d
   -- In single-player the game plays one character, so a new port takes over, as before.
-  if msg.t == "hello" and s.client and s.client.port ~= port and game.is_multiplayer() then
-    local gone, unsure = gone_client(s)
-    if unsure then
-      return  -- it says hello again in a second, by when the silent one has answered or is gone
-    elseif gone == s then
-      -- The first client's Zenith started again: falls through to take its place and character.
-    elseif gone then
-      local extra_list = extras()
-      extra_list[gone.client.port] = nil
-      extra_list[port] = gone
-      return M.serve(gone, dispatch, handler, msg, port)
-    else
-      if table_size(extras()) < MAX_EXTRA then
-        add_client(msg, port)
-      end
-      return
-    end
+  if hello and place_client(s, msg, port, cid) then
+    return
   end
   profile.run("pkt:" .. msg.t, dispatch, handler, msg, port)
 end
@@ -1381,16 +2230,32 @@ function M.tick()
       end
     end
   end
+  permissions.tick()
   -- A new character (a respawn after death) starts over, so the client's avatar is the new one.
   -- The same character on another surface (a space platform, or in single-player wherever the
   -- player went) only changes the world.
   local c = puppet.get()
+  local theirs = not s.held_for and puppet.somebody_elses(s.client.pn)
+  if theirs then
+    no_part(s, s.client.cid, theirs)
+    drop_visitor()  -- the character's player joined: it is theirs again, with everything
+    return false
+  end
+  puppet.tell_shared()
+  local landed = false  -- on the surface the remote view was showing: its index is s.surface_index already
   if c and s.view_si and c.surface.index ~= s.view_from then
-    s.view_si, s.view_at, s.view_from = nil, nil, nil  -- the character went somewhere itself
+    landed = c.surface.index == s.view_si
+    -- As Factorio's remote view, it stays while the character travels (a rocket, a pod), unless the character has
+    -- come to the surface watched. (A deleted surface's view is dropped by retire_surface_state.)
+    if landed or not game.get_surface(s.view_si) then
+      s.view_si, s.view_at, s.view_from = nil, nil, nil
+    else
+      s.view_from = c.surface.index
+    end
   end
   if c and c.unit_number ~= s.puppet_unit then
     M.handshake()
-  elseif c and world.surface().index ~= s.surface_index then
+  elseif c and (landed or world.surface().index ~= s.surface_index) then
     M.change_surface(c)
   end
   return true
@@ -1437,8 +2302,8 @@ function M.status_command(cmd)
   else
     lines[#lines + 1] = "[Zenith] no client connected. Is Factorio running with --enable-lua-udp <port>?"
   end
-  local c = puppet.get()
-  if c then
+  local c = s.client and puppet.get() or s.puppet  -- (nobody there: asking makes no character and decides nothing)
+  if c and c.valid then
     lines[#lines + 1] = string.format("[Zenith] character at %.1f, %.1f on %s", c.position.x, c.position.y, c.surface.name)
     local held = puppet.held_for()
     local player = held or puppet.player_of(c)
@@ -1514,7 +2379,57 @@ function M.platform_command(cmd)
 end
 
 function M.player_command(cmd)
-  M.reply(cmd, puppet.player_command(cmd))
+  M.reply(cmd, puppet.player_command(cmd, console.capture ~= nil))
+end
+
+-- /f3d-first [number | name]: lists the Zeniths on the server, or says whose the first client's character is from now
+-- on. For a save that doesn't tell (from before the ids) or an owner who lost theirs. The chosen one and the one who
+-- plays the first character change characters at the chosen one's next hello, within a second (place_client).
+function M.first_command(cmd)
+  if not game.is_multiplayer() then
+    return M.reply(cmd, { "[Zenith] in single-player there is one character" })
+  end
+  local s = M.first_state()
+  local states, ports = {}, {}
+  if s.client then
+    states[1] = s
+  end
+  for port, state in pairs(extras()) do
+    if state.client then
+      ports[#ports + 1] = port
+    end
+  end
+  table.sort(ports)
+  for _, port in ipairs(ports) do
+    states[#states + 1] = extras()[port]
+  end
+  local arg = tostring(cmd.parameter or ""):match("^%s*(.-)%s*$")
+  local lines, chosen = {}, nil
+  for i, state in ipairs(states) do
+    local c = state.client
+    lines[i] = string.format("[Zenith] %d %s, port %d%s", i, c.pn or "(no account name)", c.port,
+      state == s and ": plays the first character" or "")
+    if arg ~= "" and not chosen and (arg == c.pn or tonumber(arg) == i) then
+      chosen = state
+    end
+  end
+  if chosen then
+    local c = chosen.client
+    local was = s.client or {}
+    s.first_from = { sid = was.sid, pn = was.pn, cid = was.cid or (not s.client and s.cids and s.cids[1]) or nil }
+    s.first_sid = chosen ~= s and c.sid or nil
+    s.cids = c.cid and { c.cid } or nil
+    s.cid_pn, s.cid_sure = c.pn, true
+    if s.guest then
+      s.guest = { sid = c.sid, cid = c.cid, pn = c.pn }  -- (the visitor's character is this one's now)
+    end
+    lines = { "[Zenith] the first character is " .. (c.pn or ("the one's on port " .. c.port)) .. " from now on" }
+  elseif arg ~= "" then
+    table.insert(lines, 1, "[Zenith] no Zenith " .. arg .. " here")
+  elseif #lines == 0 then
+    lines[1] = "[Zenith] no Zenith is connected"
+  end
+  M.reply(cmd, lines)
 end
 
 -- /f3d-rate <0-3> [hold] | free: every client's slow-down level, as its `rate` command would set it
@@ -1545,7 +2460,23 @@ end
 
 -- /f3d-perf [name on|off|default]: the performance switches (perf.lua); with no arguments it says them.
 function M.perf_command(cmd)
+  local before_shared = perf.on("shared_revs")
+  -- In a multiplayer game the switches that show what Factorio hides (or let the relay's clients in) are set by an admin in Factorio, its console or
+  -- RCON: a Zenith's own console message that comes in on the server's machine, or over the relay, names no player to
+  -- ask about.
+  local hidden = perf.sets_hidden(cmd.parameter)
+  if hidden and console.capture and game.is_multiplayer()
+      and ((console.from_player or 0) == 0 or chat_lines.over_relay()) then
+    M.reply(cmd, { "[Zenith] " .. hidden .. " is switched from Factorio's console or RCON in a multiplayer game" })
+    return
+  end
   M.reply(cmd, perf.command(cmd.parameter))
+  local after_shared = perf.on("shared_revs")
+  if after_shared and not before_shared then
+    world.seed_shared_revs()
+  elseif before_shared and not after_shared then
+    world.sync_shared_to_clients()
+  end
 end
 
 -- /f3d-ih trace [ticks] [radius] | off: the inserter hands' debug trace (inserters.lua).
@@ -1571,7 +2502,19 @@ function M.profile_command(cmd)
     or "[Zenith] profiling off" })
 end
 
-local SURFACE_OUTBOX_MSG = { chunk = true, ents = true, dec = true, kept = true }
+-- Every kind of message that goes through the bulk outbox (transport.send_reliable and its likes, not `_priority`). `surface`
+-- goes out before what waits there, so what waits of the surface left behind (true: it names a chunk or things by place or
+-- number, and is told anew once the client looks there again) must not arrive after it. false: it holds on any surface, or
+-- (`planet`) the new surface's own follows it, or (`smk`) the bridge counts on its arrival and takes it back later.
+-- tools/mod_tests/bridge_world/94_surface_outbox.py finds every kind in the sources and fails for one that isn't here.
+M.BULK_KINDS = {
+  chunk = true, ents = true, dec = true, kept = true, crp = true, tv = true, ac = true, am = true, aiu = true, st = true,
+  mst = true, rdr = true,
+  welcome = false, ready = false, protos = false, tprotos = false, iprotos = false, fprotos = false, dprotos = false,
+  eprops = false, steps = false, smk = false, iuse = false, phist = false, names = false, recipes = false, rdet = false, rmap = false,
+  techs = false, rdone = false, clog = false, ccol = false, surfs = false, planet = false, pidx = false, plock = false,
+  bp = false, bpl = false, quals = false, cue = false, sigx = false, mshort = false, lgd = false,
+}
 
 local function read_entity_surface_index(e)
   return e.surface.index
@@ -1618,7 +2561,7 @@ local function outbox_msg_rs(msg)
   return nil
 end
 
-local function retire_outbox_for_surface(s, si)
+retire_outbox_for_surface = function(s, si)
   local head = s.outbox_head or 1
   local tail = s.outbox_tail or 0
   local kept_ckeys = {}
@@ -1643,7 +2586,7 @@ local function retire_outbox_for_surface(s, si)
           cur_si = msg.si or (i == last_marker and s.surface_index or nil)
           ckey_si = {}
           kept_msgs[#kept_msgs + 1] = msg
-        elseif SURFACE_OUTBOX_MSG[t] then
+        elseif M.BULK_KINDS[t] then
           local ckey = msg.__ckey
           local rs = outbox_msg_rs(msg)
           local msg_si = rs or (ckey and ckey_si[ckey]) or cur_si
@@ -1739,16 +2682,20 @@ function M.retire_surface_state(s, si, is_delete)
     if s.order then s.order = {} end
     if s.counted then s.counted = {} end
     if s.sent then s.sent = {} end
+    s.hull, s.hull_at, s.hull_said = nil, nil, nil
     if s.working then s.working = {} end
+    machine_state.reset(s)
     if s.wire_sigs then s.wire_sigs = {} end
     s.sub_o, s.sub_r, s.sub_rows, s.sub_n, s.sub_f = nil, nil, nil, nil, nil
     s.refresh_cursor, s.snap, s.count_cursor, s.rq = nil, nil, nil, nil
     s.count_bo, s.count_iv, s.count_next, s.count_qstreak = nil, nil, nil, nil
+    s.tv, s.tv_at, s.unc, s.unc_at = nil, nil, nil, nil
     s.dec_held, s.dec_sent, s.dec_queue, s.dec_queued, s.dec_next_tick = nil, nil, nil, nil, nil
     s.st_at, s.st_in, s.split_sig, s.lamp_col, s.lamp_ao = nil, nil, nil, nil, nil
     s.wire_at, s.wire_in, s.gi_scan_tick, s.tr_idle, s.tr_active_tick = nil, nil, nil, nil, nil
     s.alt = nil
   end
+  tree_looks.forget(s, si)
   if s.kept then
     local q = s.kept
     local kept = {}
@@ -1811,6 +2758,9 @@ function M.retire_surface_state(s, si, is_delete)
   end
   if is_delete and s.view_si == si then
     s.view_si, s.view_at, s.view_from = nil, nil, nil
+  end
+  if perf.on("rev_extra_events") then
+    world.invalidate_surface_revs(si, s)
   end
   M.counts.surface_retired = M.counts.surface_retired + 1
   if is_delete then
@@ -1924,6 +2874,7 @@ console.extra["f3d-status"] = M.status_command
 console.extra["f3d-selftest"] = M.selftest_command
 console.extra["f3d-platform"] = M.platform_command
 console.extra["f3d-player"] = M.player_command
+console.extra["f3d-first"] = M.first_command
 console.extra["f3d-profile"] = M.profile_command
 console.extra["f3d-rate"] = M.rate_command
 console.extra["f3d-bs"] = M.bs_command

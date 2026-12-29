@@ -1,7 +1,7 @@
 # Trains: what Zenith still does differently from Factorio 2.1
 
-Branch `audit/trains`, off `qol/batch1`. [UI-PARITY.md](UI-PARITY.md) and [UI-DIFFERENCES.md](UI-DIFFERENCES.md)
-cover the train windows' look; [QOL-GAPS.md](QOL-GAPS.md) has T1-T3. This report checks every train system the
+Branch `audit/trains`, off `qol/batch1`. Separate working notes
+(`UI-PARITY.md`, `UI-DIFFERENCES.md`, not published) cover the train windows' look; [QOL-GAPS.md](QOL-GAPS.md) has T1-T3. This report checks every train system the
 player touches, as of Factorio 2.1.24 (Space Age).
 
 ## How it was checked
@@ -118,8 +118,8 @@ Use and size as in QOL-GAPS (Use: how often a player would notice; Size: S a day
 
 ## The batch built
 
-X1, S1-S8, P1-P4, G1-G2, O1-O4 and R1-R3 are built on `trains/batch1` (detail in
-[PROGRESS.md](progress/archive-0.3.x.md#trains-batch1)), each behind a switch, tested headless, none checked in a window or
+X1, S1-S8, P1-P4, G1-G2, O1-O4 and R1-R3 are built on `trains/batch1` (working
+notes: `trains-batch1`), each behind a switch, tested headless, none checked in a window or
 against Factorio 2.1 with the client yet. R3 needed nothing: 2.1 opens no fluid wagon window. G2 is Factorio's
 setting (on by default, gating the block colours of a held signal or stop), not an always-on view. Left for later:
 R4, R5, R6 and L1.

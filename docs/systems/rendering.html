@@ -1,175 +1,175 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en">
+<head>
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Rendering and frame time</title>
-<meta name="zenith-doc" content="group=World &amp; rendering; order=3; summary=What a frame is made of, how the spike log and benches measure it, and the graphics pieces (render thread, upscalers, shadows) that decide how heavy it is.">
+<title>Frame rate and smoothness</title>
+<meta name="zenith-doc" content="group=World and graphics; order=505; summary=What makes Zenith fast or slow, and what to change first.">
 <style>
-:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
-h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
-p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
-.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
-.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
-.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
-table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
-svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
-.controls button,.controls select{min-height:32px}.controls input[type=range]{min-height:32px}
-.fig .wide{min-width:760px}
-.fig pre{background:var(--code);padding:8px;overflow-x:auto;font-size:12px;margin:8px 0}
-/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+#tip{font-size:15px}
 </style>
-</head><body><main>
-<h1>Rendering and frame time</h1>
-<p class="lead">A smooth game is a frame that always finishes on time. This page shows what a frame is made of, how the spike log and the benches read it, and the graphics pieces (render thread, upscalers, shadows) that decide how heavy it is.</p>
+</head>
+<body>
+<main>
+<h1>Frame rate and smoothness</h1>
+<p class="lead">If Zenith feels slow or jerky, start here. Most problems are fixed by one button and one or two settings.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
 
-<h2>What it does and why</h2>
-<p>Godot's main thread runs the game's scripts, then deferred calls and frees, then hands the frame to the <strong>render thread</strong>, which talks to the graphics driver. The Settings option "Render on a separate thread" is on by default, so drawing overlaps the next frame's scripts. The danger is the main thread <em>waiting</em> for the renderer (for example by reading something back from it), which turns a small cost into a visible stutter. Much of Zenith's performance work is keeping those waits out, and having tools that prove it. The owner's goal is <strong>60 frames a second with a stable 99th-percentile frame time</strong> (the slowest 1 frame in 100), judged on walking at 4K with DLSS and checked on the second test PC, not a particular millisecond figure.</p>
+<div class="short"><h2>In short</h2><ul>
+<li>Press <strong>Recommended</strong> first, in a running game.</li>
+<li><strong>FPS</strong> is how smoothly the picture draws. <strong>UPS</strong> is how fast Factorio runs your factory. Both aim for 60.</li>
+<li>Low FPS: lower the picture settings. Low UPS: lower the distances, such as <strong>Entity distance</strong>.</li>
+<li>Leave <strong>Hold the game at 60 UPS</strong> on.</li>
+</ul></div>
 
-<h2>Diagram</h2>
-<figure class="fig">
-<svg class="wide" viewBox="0 0 1040 230" role="img" aria-label="Frame pipeline">
-<text x="10" y="30">Main thread</text><text x="10" y="120">Render thread</text><text x="10" y="180">Job pool</text>
-<rect class="box" x="110" y="12" width="230" height="30" rx="4"/><text x="120" y="32">scripts (_process, FrameBudget slices)</text>
-<rect class="box" x="350" y="12" width="120" height="30" rx="4"/><text x="360" y="32">deferred + frees</text>
-<rect class="box" x="480" y="12" width="150" height="30" rx="4"/><text x="490" y="32">wait for renderer?</text>
-<rect class="box" x="640" y="12" width="100" height="30" rx="4"/><text x="650" y="32">rest: present</text>
-<rect class="box" x="360" y="102" width="330" height="30" rx="4"/><text x="370" y="122">previous frame: shadows, scene, post, upscaler</text>
-<rect class="box" x="110" y="162" width="640" height="30" rx="4"/><text x="120" y="182">model and item reads, far gather, far merges (job_pool.gd / JobPoolNative)</text>
-<path class="a" d="M470 42V102M630 42V60"/>
-<text x="760" y="40" style="font-size:11px">debug/debug_overlay.gd: spike log buckets</text>
-<text x="760" y="120" style="font-size:11px">world/render_reads.gd: copies, no readbacks</text>
-<text x="110" y="215" style="font-size:11px">Distant Horizon baking and the disk cache run on Godot's own worker pool, not this one.</text>
-</svg>
-<figcaption>The "wait for renderer" box is the thing to keep near zero. With the render thread off, the draw happens on the main thread and appears as a "draw" bucket instead.</figcaption></figure>
+<h2>Do this first</h2>
+<ol>
+<li>Turn on <strong>Settings &gt; Interface &gt; 3D client &gt; Show FPS/UPS</strong>. The numbers appear at the top of the screen, left of the research box.</li>
+<li>In your game, open <strong>Settings &gt; Graphics</strong> and press <strong>Recommended</strong>. It measures for about 6 seconds and picks a preset for your PC.</li>
+<li>Walk around your factory and watch the two numbers. If one stays below 60, lower settings in the order below, one at a time.</li>
+</ol>
 
-<h2>Try it: a frame timeline with spikes</h2>
-<p>Pick a scenario. The bar is one frame against the 16.7 ms line (60 fps). The line beneath is in the real spike log's format (<code>debug_overlay.gd</code> <code>spike_line</code>), but <strong>the numbers are an illustration</strong>, not a recording. Switch the render thread off to see the draw bucket that replaces "wait for renderer".</p>
-<figure class="fig">
-<div class="controls">
-<button data-s="0">Smooth walk</button><button data-s="1">Build burst</button><button data-s="2">Renderer wait</button><button data-s="3">Unload of a big chunk</button><button data-s="4">Camera cut</button>
-<button id="rt">Render thread: on</button><button id="rnd">Random frames: off</button>
+<h3>Which number is low?</h3>
+<figure class="fig" data-web>
+<div class="controls" role="group" aria-label="Which number is low">
+<button data-t="fps">FPS is low</button><button data-t="ups">UPS is low</button><button data-t="hitch">Numbers fine, but it stutters</button>
 </div>
-<canvas id="tl" width="1000" height="140" aria-label="Frame timeline"></canvas>
-<pre id="line"></pre>
-<div id="expl" style="font-size:14px"></div>
-<figcaption>Buckets: <b>scripts</b> (every <code>_process</code>), <b>deferred+frees</b>, <b>wait for renderer</b> (render thread on) or <b>draw</b> (off), <b>rest</b> (present, input, physics).</figcaption></figure>
+<div id="tip" aria-live="polite"></div>
+</figure>
+<template data-launcher id="tips">
+<p><strong>FPS is low.</strong> Your PC is struggling to draw. Lower these in order:</p>
+<ol>
+<li><strong>Game render scaling</strong> (try 67%).</li>
+<li><strong>Shadows</strong>, one step down.</li>
+<li><strong>Ambient occlusion</strong>, <strong>God rays</strong>, <strong>Clouds</strong> and <strong>3D grass</strong>: off or lower.</li>
+<li><strong>Distant horizon</strong>, then <strong>View distance (full)</strong>.</li>
+<li><strong>Level of detail</strong>. If that is not enough, set <strong>Items in 3D</strong> to 0: every item becomes a flat icon.</li>
+</ol>
+<p><strong>UPS is low.</strong> Factorio is struggling to keep up. Check that <strong>Hold the game at 60 UPS</strong> is on, then lower these in order:</p>
+<ol>
+<li><strong>Entity distance</strong> (how far moving things update).</li>
+<li><strong>Belt item distance</strong>. Changing it turns off <strong>Automatic belt distance</strong>.</li>
+<li><strong>View distance (full)</strong>.</li>
+<li>Turn on <strong>Give the server the CPU first</strong> (in Performance) if the game runs on this PC.</li>
+</ol>
+<p><strong>Both numbers are fine, but it stutters.</strong> Short freezes usually come from something new being prepared:</p>
+<ol>
+<li>Just after installing or updating: let the loading screen finish, without Skip.</li>
+<li>While walking into new areas: leave <strong>Chunk disk cache</strong> on. Places you have seen load faster.</li>
+<li>Check that <strong>Render on a separate thread</strong> (Performance, under More) is on.</li>
+<li>Still there? Use <strong>Report a bug</strong> in the main menu.</li>
+</ol>
+</template>
+<p><strong>FPS</strong> (frames a second) is how often your PC draws a new picture. <strong>UPS</strong> (updates a second) is how often Factorio moves your factory forward; under 60 the whole game runs in slow motion.</p>
 
-<h2>The pieces</h2>
+<h2>How it works</h2>
+<ul>
+<li><strong>Two programs share your PC.</strong> Factorio runs the factory and Zenith draws it. A very large factory can slow Factorio, and asking it to report more over a longer distance slows it further.</li>
+<li><strong>Hold the game at 60 UPS</strong> watches for this. When UPS stays below about 57, Zenith steps things down for the moment: updates come less often, then distances shrink, and the frame rate may be capped. It gives them back when the game recovers. Your saved settings are not changed. A warning icon at the top left shows while anything is held back; click it for the list.</li>
+<li><strong>Hold the game at 60 UPS</strong> takes little for a short dip and gives it back within seconds. It keeps belts loaded as far as you can see. An autosave no longer counts as a slow game.</li>
+<li><strong>Upscaling</strong> draws the 3D world smaller and then enlarges it, which is much less work. Menus and text stay sharp. <strong>FSR 2.2</strong> works on any PC and is the default. <strong>Game render scaling</strong> sets how small: 80% by default, lower is faster and softer.</li>
+<li><strong>Newer upscalers</strong> (AMD FSR 3.1 and 4.1, NVIDIA DLSS) need Windows with Direct3D 12. FSR 4.1 needs a Radeon RX 6000 or newer. DLSS needs an RTX card and three files you download from NVIDIA, and Zenith asks before using it. A greyed-out entry tells you why. <strong>Automatic</strong> picks the best one your PC can run.</li>
+</ul>
+
+<h2>Settings you can change</h2>
+<p>All of these are under <strong>Settings &gt; Graphics</strong>. Some are behind the <strong>More</strong> button of their box. Graphics settings are sorted into pages: Display, World &amp; models, Lighting &amp; effects, Performance.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Where</th><th>What it does</th></tr>
+<tr><td><strong>Preset</strong></td><td>top of the page</td><td>Low to Ultra: shadows, distances, level of detail, grass, clouds and more, together. It does not change upscaling. It does change View distance (Low uses 5, more than High's 4).</td></tr>
+<tr><td><strong>Game render scaling</strong></td><td>Display</td><td>The size the 3D world is drawn at. Default 80%.</td></tr>
+<tr><td><strong>Upscaling</strong></td><td>Display</td><td>How the smaller picture is enlarged. Default FSR 2.2.</td></tr>
+<tr><td><strong>Upscaling quality</strong></td><td>Display</td><td>Ready-made scaling steps for FSR 3.1, FSR 4.1 and DLSS.</td></tr>
+<tr><td><strong>Wait for VSync</strong> and <strong>FPS limit</strong></td><td>Display</td><td>Cap the frame rate. VSync is on and there is no limit by default.</td></tr>
+<tr><td><strong>Hold the game at 60 UPS</strong></td><td>Performance</td><td>Protects Factorio's speed, as above. On by default.</td></tr>
+<tr><td><strong>Shadows</strong></td><td>Lighting &amp; effects</td><td>A large graphics cost. Default High.</td></tr>
+</table></div>
+<p>Distances are explained in <a href="streaming.html">Loading the world</a>, and simpler far-away models in <a href="lod.html">Detail at a distance</a>.</p>
+
+<h2>If something looks wrong</h2>
+<div class="tablewrap"><table>
+<tr><th>What you see</th><th>Why, and what to do</th></tr>
+<tr><td>The picture is soft or shimmers</td><td>Raise <strong>Game render scaling</strong>, or try another <strong>Upscaling</strong> choice.</td></tr>
+<tr><td>Distances or items shrank on their own</td><td><strong>Hold the game at 60 UPS</strong> is holding them back. Click the warning icon to see what.</td></tr>
+<tr><td>A newer upscaler is greyed out</td><td>Hold the mouse over it to read why: wrong graphics card, Vulkan instead of Direct3D 12, or missing files. For DLSS see <a href="play.html">Set up and play</a>.</td></tr>
+<tr><td>Laptop or older graphics card struggles</td><td>Use the <strong>Low</strong> preset. It also sets <strong>Geometry detail</strong> to Light.</td></tr>
+<tr><td>UPS is low on a big base, on a PC with big and small cores</td><td>Keep <strong>Settings &gt; Other &gt; Split CPU cores between Factorio and Zenith</strong> on Auto. It applies to games started from the menu.</td></tr>
+</table></div>
+
+<details class="tech"><summary>Technical details<span>Frame structure, upscalers, spike log, benches and switches, for people working on Zenith</span></summary>
+<h3>A frame</h3>
+<p>The main thread runs scripts, then deferred calls and frees, then hands the frame to Godot's render thread. Sliced world work shares one time allowance (<code>frame_budget.gd</code>, see <a href="streaming.html">Loading the world</a>). The goal is 60 fps with a steady 99th-percentile frame time.</p>
 <h3>Render thread and reads</h3>
-<p>With the render thread on, any call that returns something from the renderer (a mesh's arrays, a texture's image, a MultiMesh buffer or a shader parameter) makes the main thread wait for the render thread's whole frame, 10-15 ms. The walk-stutter work removed per-frame and occasional readbacks: copies are kept on the script side (<code>render_reads.gd</code>, <code>--render-reads=old</code> restores the reads); chunk MultiMeshes that change how they are filled or swap mesh are re-allocated or re-sent instead of read back (<code>--mm-writes=instance</code> restores the old way); robots, creatures and glow MultiMeshes get their own bounding box (<code>--mm-bounds=engine</code> restores the engine's per-upload work); the stutter probe reads the renderer's copy on the render thread (<code>--probe-render-reads=old</code>). <code>tools/render_sync_check.py</code> proves it: <code>--static</code> (in the fast checks) fails on a new direct read, <code>--run</code> starts the client headless with the render thread, Alt-mode, a belt in hand and a machine window open, and fails on any "causing RenderingServer synchronizations" line. It catches repeated reads, not one now and then.</p>
-<p>The job pool exists for the same reason: Godot 4.7.2's render thread, while waiting for commands, takes the next ordinary task from Godot's worker pool, so a 50-300 ms model read picked up that way held every draw. Zenith's own job threads (<code>job_pool.gd</code>) can never be picked up by it.</p>
+<ul>
+<li>With "Render on a separate thread" on, any call that reads something back from the renderer makes the main thread wait for a whole frame. Copies are kept on the script side (<code>render_reads.gd</code>; <code>--render-reads=old</code>).</li>
+<li><code>tools/render_sync_check.py</code>: <code>--static</code> fails on a new direct read, <code>--run</code> fails on a "causing RenderingServer synchronizations" line. It catches repeated reads, not occasional ones.</li>
+<li>Model reads and far merges run on Zenith's own job threads (<code>job_pool.gd</code>, <code>JobPoolNative</code>), because the render thread can pick up ordinary tasks from Godot's own thread pool while it waits.</li>
+</ul>
+<h3>UPS governor</h3>
+<p><code>ups_governor.gd</code> never writes settings. It also sets the bridge's work budget per tick. <code>--bridge-governor=off</code> stops it reporting UPS to the bridge.</p>
+<p>A cheap step follows 8 s under 57 UPS; deeper steps need about 40 s under 57, or about 7 s under 45. A step that buys no UPS is taken back. After 5 s at 58.5 or more, half of what is held comes back. The belt distances are cut near the end, with only update rate levels 2 and 3 after them, and never below the view plus 20 tiles (<code>--governor-recover=old</code>, <code>--governor-belt-floor=off</code>).</p>
 <h3>Upscalers</h3>
-<p>The 3D view renders at a lower scale and an upscaler restores it (Settings, Graphics, Upscaling, or <code>--upscaler=bilinear|fsr1|fsr2|fsr3|fsr4|dlss|auto</code> for one run). FSR 2.2 (the default) is built into Godot and is every other choice's fallback. <strong>AMD FSR 3.1 and 4.1</strong> are dispatched by <code>ZenithFsrUpscaler</code> through an engine hook in our own patched Godot template, with AMD's signed DLLs loaded at run time from <code>vendor/amd</code>; FSR 4.1 needs a Radeon RX 6000 or newer, FSR 3.1 any GPU, both need Direct3D 12, the Windows default renderer (Vulkan is one setting away). <strong>NVIDIA DLSS</strong> uses our own Streamline build and <strong>waits for the player's explicit yes</strong> before anything of NVIDIA's is loaded (prompt in Upscaling, saved as <code>[graphics] dlss_consent</code>, <code>--dlss-consent=yes|no</code>) because NVIDIA's driver starts an updater once DLSS asks it anything; Automatic skips DLSS until the yes. Motion vectors Godot leaves unwritten are derived from depth before AMD or NVIDIA see them (<code>--upscaler-mv=raw</code> disables); DLSS's render size is fitted to its mode's size (<code>--dlss-fit=off</code> disables). If anything fails at run time the run goes back to FSR 2.2 and the log says why. The public build is on stock Godot, so the vendor entries are greyed there with a reason; see the limits below. Try the decision rules:</p>
-<figure class="fig">
-<div class="controls">
-<label>Chosen <select id="uc"><option>fsr2</option><option>fsr3</option><option>fsr4</option><option>dlss</option><option>auto</option></select></label>
-<label>Graphics card <select id="ug"><option>NVIDIA RTX</option><option>AMD RX 6000 or newer</option><option>AMD older / Intel / other</option></select></label>
-<label>Renderer <select id="ur"><option>Direct3D 12</option><option>Vulkan</option></select></label>
-<label><input id="ub" type="checkbox" checked> build with engine hook and vendor files</label>
-<label><input id="uk" type="checkbox"> player said yes to NVIDIA's updater</label>
-</div>
-<div id="uout" style="font-size:14px"></div>
-<figcaption>The rules as written in <code>docs/RUNNING.md</code> (Upscaling); an illustration of them, not the code. "Greyed" entries stay in the list with their reason.</figcaption></figure>
+<p>FSR 3.1 / 4.1 use an engine hook in Zenith's own Godot build (<code>tools/godot-patches/4.8/</code>) with AMD's signed libraries from <code>vendor/amd</code>; DLSS uses Zenith's own <code>sl.interposer.dll</code> and the player's three files from NVIDIA in <code>vendor/nvidia/</code>. The consent is saved as <code>dlss_consent</code>. Anything that fails falls back to FSR 3.1 or 2.2 and says why in the log. Hosts: <code>menu/fsr_host.gd</code>, <code>menu/dlss_host.gd</code>.</p>
 <h3>Shadows</h3>
-<p>Sun shadows use cascaded splits. Under an orthographic camera (Factorio's view F6, F7 and the map) Godot sizes the splits from the camera's far plane (2,000 tiles, 4,710 with Distant Horizon's 96 chunks), not the shadow distance, so every shadow but the trees' vanished. The fix (<code>sun_shadows.gd</code> <code>_fit_ortho</code>) sets the split fractions so the first three splits end just past the ground in view; <code>--ortho-shadows=old</code> restores the fixed 0.1 / 0.2 / 0.5. Other shadow work: models under a set height cast nothing, and nothing in far chunks if small (<code>--shadow-small=old</code> back), inserter shadows culled beyond near rings only on lower presets (<code>--inserter-shadows=old</code> culls on High and Ultra too), trees get crown stand-ins and shadow hulls (<code>--near-tree-real-shadows=off</code>, <code>--tree-impostor=off</code>); chunks beyond where shadows could fall on covered ground cast none (the shadow tiers).</p>
-<h3>Spike log and stutter probe</h3>
-<p><code>-- --spike-log[=ms]</code> (or the debug menu, Tests, Spike log; off by default) appends one line per frame slower than the threshold (33 ms unless given) to <code>user://debug/spikes.log</code> on this PC, stopping at 8 MB. A line starts <code>t &lt;seconds&gt;s frame &lt;ms&gt; ms: scripts, deferred+frees, wait for renderer (or draw), rest</code>, then <code>top</code> (the 5 slowest scripts), <code>addons</code>, <code>parts</code> (world and bridge parts over 1 ms, six at most), <code>counts</code>, the slowest message, a <code>render</code> part (draw calls, viewport CPU and GPU ms; stages need Godot's <code>--gpu-profile</code>) and a <code>cam</code> part (view, speed, cut, pipelines compiled, main-thread CPU of the wall time). Nothing leaves the PC. <code>--stutter-probe=&lt;out.json&gt;@&lt;route&gt;</code> measures the same headless against the mock's busy base (routes in <code>stutter_probe.gd</code>: <code>busy</code>, <code>short</code>, <code>fast</code>, <code>stand</code>, <code>join</code>, <code>fly</code>...). Details: <code>docs/PROFILING-NOTES.md</code>.</p>
-<h3>Walk and fly benches</h3>
-<p><code>tools/bench/walk_bench.py</code> runs the client over a route and reports frame percentiles: against a real Factorio server (the bus save) in a window, or with <code>--mock --headless</code> against the mock's busy base (main-thread numbers only, no GPU). <code>--route fly</code> flies the camera as the Cinematic camera's free camera does. <code>--render-thread separate|safe</code> and <code>--driver d3d12|vulkan</code> pin what is measured. Reference numbers (4K DLSS, before wave 2 of the walk-stutter work): frame p99 15.5-16.7 ms, about 100 frames a walk over 16.7 ms. The new main has not been measured at 4K yet.</p>
-<h3>Flight fixes</h3>
-<p>Flying fast used to cut and re-settle the whole world. Now a <strong>cut</strong> is detected only where the camera leaves the line its velocity predicts (<code>--cut-detect=old</code>: any move over 32 tiles in a frame; blend-and-glide cuts 18-21 to 0, headless); a cut settles only the chunks in view and round the camera first (<code>--cut-settle=whole</code>; a cut frame's level switches 74-82 to 5-6); and no LOD cross-fades run in climbs and zooms, at most 4 a frame otherwise (<code>--lod-snap-motion=flat</code>; climb 15-18 fades a second to 0). The code is in <code>view_ahead.gd</code> (cut detection, announced viewpoints) and <code>world.gd</code>.</p>
-
-<h2>How it stays in step with Factorio</h2>
-<p>Rendering never feeds back into the game: Factorio keeps simulating whatever frame rate the client gets. The bridge keeps sending state; if a frame is late, the client's budgets (see World streaming) let the queues drain over the following frames rather than dropping data. Belt work is the last thing to be cut for performance: the frame budget ranks the far belt icons' slice with the messages (<code>--frame-budget-belts=first</code>).</p>
-
-<h2>Switches and key numbers</h2>
-<div class="tablewrap"><table><tr><th>Switch</th><th>Default</th><th>Effect</th></tr>
-<tr><td>Settings, Graphics, "Render on a separate thread"</td><td>on</td><td>off: the main thread draws (restart needed)</td></tr>
-<tr><td><code>--upscaler=...</code></td><td>the setting (<code>fsr2</code>)</td><td>upscaler for one run</td></tr>
-<tr><td><code>--dlss-consent=yes|no</code></td><td>the saved answer (no)</td><td>DLSS permission for this run only</td></tr>
-<tr><td><code>--upscaler-mv=raw</code>, <code>--dlss-fit=off</code></td><td>derived / fitted</td><td>undo the motion-vector derivation / the DLSS size fit</td></tr>
-<tr><td><code>--ortho-shadows=old</code></td><td>fitted</td><td>old fixed cascades under orthographic cameras</td></tr>
-<tr><td><code>--render-reads=old</code>, <code>--probe-render-reads=old</code></td><td>no readbacks</td><td>old renderer reads</td></tr>
-<tr><td><code>--mm-writes=instance</code>, <code>--mm-bounds=engine</code></td><td>new</td><td>old MultiMesh handling</td></tr>
-<tr><td><code>--spike-log[=ms]</code>, <code>--spike-render=off</code>, <code>--spike-cam=off</code></td><td>log off; parts on</td><td>the log, and without its render / camera parts</td></tr>
-<tr><td><code>--stutter-probe=&lt;file&gt;@&lt;route&gt;</code>, <code>--probe-lines=&lt;n&gt;</code></td><td>off</td><td>headless frame probe; counts the window as n lines</td></tr>
-<tr><td><code>--cut-detect=old</code>, <code>--cut-settle=whole</code>, <code>--lod-snap-motion=flat</code></td><td>new</td><td>flight fixes undone</td></tr>
-<tr><td><code>--rendering-driver vulkan</code></td><td>Direct3D 12 on Windows</td><td>Vulkan for one start (Settings, Graphics, Renderer saves it)</td></tr></table></div>
-<p>Numbers: frame target 16,667 µs; spike threshold 33 ms; spike log capped at 8 MB (constants in <code>debug_overlay.gd</code>). Flight constants in the code: a cut is a jump over 32 tiles, a re-cut is ignored for 0.5 s, 4 cross-fades start a frame at most. Windowed soak (4.25 h, D3D12, 12 sessions): 170-240 fps in play with p99 up to 7.5 ms, UPS 60, no client leak (<code>perf-soak</code>, a harness run).</p>
-
-<h2>Known limits and open items</h2>
+<p><code>sun_shadows.gd</code> fits one sun shadow map to the ground in view, and uses cascades when the view reaches far. Under an orthographic camera it fits them its own way (<code>--ortho-shadows=old</code>). Very low models cast none (<code>--shadow-small=old</code>).</p>
+<h3>Spike log and benches</h3>
 <ul>
-<li>Most render-thread work (<code>perf-w3-render</code>) is headless: <code>render_sync_check.py --run</code> was not yet run <span class="tag">per STATUS.md</span>, and the dummy renderer cannot show GPU or driver waits.</li>
-<li>The vendor upscalers' window tests have not been run (FSR 3.1 / 4.1 hook, DLSS); DLSS drawing black in a window may or may not be cured by the size fit. The public build is on stock Godot, where FSR 3.1 / 4.1 and DLSS are greyed out and FSR 2.2 draws. <span class="tag">per STATUS.md</span></li>
-<li>Direct3D 12 as the default renderer: its look, memory and warm-up were seen headless first; on a tiny world Vulkan uses about twice the RAM (8.2 GB) in the soak.</li>
-<li>Walk numbers at 4K after wave 2 and on the second PC are still to be measured; forests and long view distances cost the GPU most.</li>
-<li>The ortho-shadows fix has mock window shots only, not real Factorio.</li>
+<li><code>-- --spike-log[=ms]</code> writes one line per slow frame (33 ms unless given) to <code>user://debug/spikes.log</code>, up to 8 MB. Nothing leaves the PC. See <code>docs/PROFILING-NOTES.md</code>.</li>
+<li><code>--stutter-probe=&lt;file&gt;@&lt;route&gt;</code> (<code>stutter_probe.gd</code>) walks a route and writes every frame's time. Without a window it can't show the graphics card's part.</li>
+<li><code>tools/bench/walk_bench.py</code> reports frame percentiles on a route, in a window against a real server or with <code>--mock --headless</code> (no GPU numbers). <code>--route fly</code> flies the camera.</li>
 </ul>
+<h3>Switches worth knowing</h3>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Default</th><th>Effect</th></tr>
+<tr><td><code>--upscaler=bilinear|fsr1|fsr2|fsr3|fsr4|dlss|auto</code></td><td>the setting</td><td>Upscaler for one run</td></tr>
+<tr><td><code>--geometry-detail=full|balanced|light</code></td><td>the setting</td><td>For one run</td></tr>
+<tr><td><code>--render-thread safe</code></td><td>the setting</td><td>Main thread draws (before the <code>--</code>)</td></tr>
+<tr><td><code>--perf-warning=off</code></td><td>on</td><td>No warning icon</td></tr>
+<tr><td><code>--cut-detect=old</code>, <code>--cut-settle=whole</code></td><td>new</td><td>Older handling of fast camera jumps (<code>view_ahead.gd</code>)</td></tr>
+</table></div>
+<p>All switches are in <code>docs/SWITCHES.md</code>.</p>
+</details>
 
-<h2>Where to look</h2>
-<ul>
-<li><code>client/scripts/debug/debug_overlay.gd</code> - the spike log (<code>spike_line</code>). <code>client/scripts/world/render_reads.gd</code> - readback-free copies.</li>
-<li><code>client/scripts/debug/stutter_probe.gd</code> - the probe and its routes.</li>
-<li><code>client/scripts/world/view_ahead.gd</code> - cut detection and settle. <code>sun_shadows.gd</code> - cascades.</li>
-<li><code>client/scripts/menu/fsr_host.gd</code>, <code>dlss_host.gd</code>, <code>client/native/upscalers/</code> - the upscalers.</li>
-<li><code>tools/bench/walk_bench.py</code>, <code>tools/render_sync_check.py</code> - benches and the sync check.</li>
-<li><code>docs/PROFILING-NOTES.md</code> - the spike log in full. <code>docs/RUNNING.md</code> - Upscaling.</li>
-<li>PROGRESS.md: walk-stutter, perf-w3-render, fly-a, fly-b, v032-ortho-shadows, upscaler-fix, fsr4, perf-soak.</li>
-</ul>
-
+<p class="next"><strong>Read next:</strong> <a href="settings.html">Settings</a> · <a href="streaming.html">Loading the world</a> · <a href="lod.html">Detail at a distance</a></p>
+</main>
+<script>
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
 <script>
 (function(){
-function $(i){return document.getElementById(i);}
-function css(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim();}
-var S=[
- {b:{scripts:6.1,deferred:0.6,wait:0.2,rest:1.4},p:'',e:'Everything fits well inside 16.7 ms. The render thread draws the previous frame in parallel, so there is almost no wait. (With the log threshold at 33 ms this frame would not be logged at all.)'},
- {b:{scripts:30,deferred:2.4,wait:0.4,rest:1.5},p:'build 18.0, models 6.2',e:'Too much work ran in one frame. The frame budget normally caps this; a burst like this is what its slices and floors are meant to prevent.'},
- {b:{scripts:7,deferred:0.8,wait:41,rest:1.4},p:'',e:'The scripts are cheap; the main thread waited for the render thread (a blocking readback or a very heavy GPU frame). This is what render_reads.gd removed.'},
- {b:{scripts:9,deferred:36,wait:0.3,rest:1.2},p:'unload 34.0',e:'A whole chunk freed in one go lands in the deferred+frees bucket; --unload-shed and free_later.gd spread it over frames.'},
- {b:{scripts:44,deferred:3,wait:0.3,rest:1.4},p:'lods 31.0, far_decide 8.0',cam:'cam view 60.0 tiles/s cut',e:'A cut re-picked every chunk\'s model level and merge; cut settle limits this to chunks in view.'}
-];
-var cv=$('tl'),g=cv.getContext('2d'),cur=0,rnd=false,thr=true;
-function show(i){
- cur=i;var s=S[i],b=s.b,tot=b.scripts+b.deferred+b.wait+b.rest;
- g.clearRect(0,0,1000,140);var scale=900/Math.max(50,tot+5),x=10;
- var w2=thr?'wait':'wait',cols=[['scripts','--accent2','scripts'],['deferred','--ok','deferred+frees'],['wait','--warn',thr?'wait for renderer':'draw'],['rest','--muted','rest']];
- cols.forEach(function(c){var w=b[c[0]]*scale;g.fillStyle=css(c[1]);g.fillRect(x,30,w,40);g.fillStyle=css('--bg');g.font='11px system-ui';if(w>34)g.fillText(c[2].split(' ')[0]+' '+b[c[0]].toFixed(1),x+3,54);x+=w;});
- g.strokeStyle=css('--warn');g.beginPath();g.moveTo(10+16.7*scale,20);g.lineTo(10+16.7*scale,85);g.stroke();
- g.fillStyle=css('--fg');g.font='12px system-ui';g.fillText('16.7 ms (60 fps)',Math.max(4,16.7*scale-30),98);g.fillText('Frame total '+tot.toFixed(1)+' ms',10,16);
- g.fillText(tot>16.7?'over the line: a visible stutter':'on time',10,122);
- var l='t 312.4s frame '+tot.toFixed(1)+' ms: scripts '+b.scripts.toFixed(1)+', deferred+frees '+b.deferred.toFixed(1)+', '+(thr?'wait for renderer ':'draw ')+b.wait.toFixed(1)+', rest '+b.rest.toFixed(1);
- l+=' | top '+(i===1?'world 21.0, bridge 6.5':i===3?'world 8.5':i===4?'world 38.0':'world 4.0');
- if(s.p)l+=' | parts '+s.p;
- l+=' | counts nodes +0';
- if(s.cam)l+=' | '+s.cam;
- $('line').textContent=l+'   [illustration]';
- $('expl').textContent=s.e+(thr?'':' (Render thread off: the wait bucket is the main thread drawing.)');
-}
-Array.prototype.forEach.call(document.querySelectorAll('button[data-s]'),function(el){el.onclick=function(){show(+el.getAttribute('data-s'));};});
-$('rt').onclick=function(){thr=!thr;$('rt').textContent='Render thread: '+(thr?'on':'off');show(cur);};
-$('rnd').onclick=function(){rnd=!rnd;$('rnd').textContent='Random frames: '+(rnd?'on':'off');};
-setInterval(function(){if(rnd)show(Math.random()<0.6?0:1+Math.floor(Math.random()*4));},1200);
-show(0);
-
-// the upscaler decision rules, as documented in docs/RUNNING.md
-function upscale(){
- var c=$('uc').value,gpu=$('ug').selectedIndex,d3=$('ur').selectedIndex===0,build=$('ub').checked,ok=$('uk').checked;
- var rtx=gpu===0,rx6=gpu===1,out=[],res='FSR 2.2 (Godot, fallback)';
- var can3=build&&d3,can4=build&&d3&&rx6,canD=build&&d3&&rtx&&ok;
- function why(){var r=[];if(!build)r.push('Not in this build');if(!d3)r.push('Needs Direct3D 12');return r;}
- if(c==='fsr2'){res='FSR 2.2 (the default, built into Godot)';}
- else if(c==='fsr3'){if(can3)res='AMD FSR 3.1 (any GPU)';else out=why();}
- else if(c==='fsr4'){if(can4)res='AMD FSR 4.1';else{out=why();if(build&&d3&&!rx6)out.push('Needs an AMD Radeon RX 6000 or newer');if(can3)res='AMD FSR 3.1 (a saved fsr4 draws FSR 3.1 when that can run)';}}
- else if(c==='dlss'){if(canD)res='NVIDIA DLSS';else{out=why();if(!rtx)out.push('Needs an NVIDIA RTX graphics card');if(build&&d3&&rtx&&!ok)out.push('Needs your OK for NVIDIA\'s updater');if(can3)res='AMD FSR 3.1 (nothing of NVIDIA\'s loaded)';}}
- else if(c==='auto'){if(canD)res='NVIDIA DLSS';else if(can4)res='AMD FSR 4.1';else if(can3)res='AMD FSR 3.1';else res='FSR 2.2';
-  if(rtx&&build&&d3&&!ok)out.push('DLSS skipped until the player says yes');}
- $('uout').innerHTML='<b>Draws with: '+res+'</b>'+(out.length?'<br>Greyed or skipped because: '+out.join('; '):'');
-}
-['uc','ug','ur','ub','uk'].forEach(function(i){$(i).onchange=upscale;});
-upscale();
+var T={},parts=document.getElementById('tips').content.children;
+['fps','ups','hitch'].forEach(function(k,i){var p=parts[i*2].cloneNode(true);p.removeChild(p.firstChild);T[k]=[p.innerHTML.trim(),parts[i*2+1].innerHTML]});
+var bs=document.querySelectorAll('button[data-t]'),out=document.getElementById('tip');
+function show(k){var a=T[k];out.innerHTML='<p>'+a[0]+'</p><ol>'+a[1]+'</ol>';
+Array.prototype.forEach.call(bs,function(b){var on=b.getAttribute('data-t')===k;b.setAttribute('aria-pressed',on);b.style.borderColor=on?'var(--accent)':'';b.style.background=on?'var(--tint)':''})}
+Array.prototype.forEach.call(bs,function(b){b.onclick=function(){show(b.getAttribute('data-t'))}});
+show('fps');
 })();
 </script>
-</main></body></html>
+</body>
+</html>

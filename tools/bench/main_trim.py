@@ -39,7 +39,11 @@ def main():
     ap.add_argument("--spike-ms", type=float, default=10000, help="the spike log's threshold (default: no lines)")
     ap.add_argument("--engine", default="v1", help="the client's --belt-engine (v1 or v2)")
     ap.add_argument("--bridge", action="append", default=[], help="\"<key> <value>\" sent as /f3d-bs after the join (repeatable)")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Main thread time by part", "main_trim", now=a.now, turn_wait=a.turn_wait)
     import belt_truth_run as R
     import scratch_server as ss
     import test_profile
@@ -104,4 +108,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

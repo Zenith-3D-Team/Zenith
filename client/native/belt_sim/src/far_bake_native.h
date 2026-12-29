@@ -8,6 +8,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_color_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/vector2.hpp>
@@ -29,6 +30,14 @@ public:
 	Dictionary bake(const Array &p_surfaces, const Array &p_crown_surfaces,
 			double p_simplify_error, double p_cell, double p_crown_cell,
 			double p_cell_coarse = 0.8, int p_min_triangles = 200) const;
+
+	// Tree impostors (--tree-impostor-atlas): pictures of one model from `views` sides ->
+	// {color, normal: RGBA8 of views * tile * tile * 4 bytes, center_y, half}, or {} with no triangles.
+	Dictionary impostor(const Array &p_surfaces, const Array &p_crown_surfaces, int p_views, int p_tile) const;
+	// The baker's build, for the pictures' cache key.
+	String impostor_version() const;
+	// The quads standing for trees in a far merge -> {v, uv, uv2, c, custom, i, rest, half}.
+	Dictionary impostor_quads(const Array &p_trees) const;
 
 	// Clusters vertices by `p_cell` and drops degenerate/duplicate triangles -> [verts, colors, indices].
 	Array cluster_into(const PackedVector3Array &p_verts, const PackedColorArray &p_colors,

@@ -27,6 +27,72 @@ send({"t": "research_cancel", "name": "logistics"})
 tick(2)
 rs = of_type(take(), "rs")
 check(rs and rs[-1]["q"] == ["automation"] and rs[-1]["pr"] == 400, f"research_cancel takes it off the queue: {rs[-1:]}")
+# research_move: the queue in another order (Factorio's drag); `to` 1 is the research in progress.
+lua.execute("""
+local f = game.forces.player
+for _, n in ipairs({ "rm-a", "rm-b" }) do
+  f.technologies[n] = F.make_tech(n, {})
+  rawset(f.technologies[n], "force", f)
+end
+""")
+send({"t": "research", "name": "logistics"})
+send({"t": "research", "name": "rm-a"})
+send({"t": "research", "name": "rm-b"})
+tick(2)
+take()
+
+
+def rm_move(name, to):
+    send({"t": "research_move", "name": name, "to": to})
+    tick(4)
+    msgs = take()
+    rs = of_type(msgs, "rs")
+    return rs[-1] if rs else {}, [m["text"] for m in of_type(msgs, "msg")], {r[0]: r[12] for m in of_type(msgs, "techs") for r in m["l"]}
+
+
+rm_rs, rm_said, rm_techs = rm_move("rm-b", 2)
+check(rm_rs.get("q") == ["automation", "rm-b", "logistics", "rm-a"] and rm_rs["pr"] == 400 and not rm_said and not rm_techs,
+      f"research_move puts the last one second, the research in progress goes on: {rm_rs} {rm_said}")
+rm_rs, rm_said, rm_techs = rm_move("rm-b", 1)
+check(rm_rs.get("q") == ["rm-b", "automation", "logistics", "rm-a"] and rm_rs["cur"] == "rm-b" and rm_rs["pr"] == 0
+      and rm_techs.get("automation") == 400, f"moved to the front it is researched, the other's progress is kept (techs): {rm_rs} {rm_techs}")
+rm_rs, rm_said, rm_techs = rm_move("logistics", 1)
+check(rm_rs.get("q") == ["rm-b", "automation", "logistics", "rm-a"] and rm_said == ["Can't move logistics there: logistics needs automation first"]
+      and not rm_techs, f"not before one it needs: the queue stays, and why: {rm_rs} {rm_said}")
+rm_rs, rm_said, _ = rm_move("automation", 4)
+check(rm_rs.get("q") == ["rm-b", "automation", "logistics", "rm-a"] and rm_said == ["Can't move automation there: logistics needs automation first"],
+      f"nor the needed one behind it: {rm_rs} {rm_said}")
+for rm_bad in (("rm-none", 1), ("rm-a", 0), ("rm-a", 9), ("rm-a", 1.5), ("rm-a", "x"), ("rm-a", None), (7, 1), ("rm-a", 4)):
+    rm_rs, rm_said, rm_techs = rm_move(*rm_bad)
+    check(rm_rs.get("q") == ["rm-b", "automation", "logistics", "rm-a"] and not rm_said and not rm_techs,
+          f"research_move {rm_bad} changes nothing and says nothing: {rm_rs} {rm_said}")
+rm_rs, _, rm_techs = rm_move("rm-b", 2)
+check(rm_rs.get("q") == ["automation", "rm-b", "logistics", "rm-a"] and rm_rs["cur"] == "automation" and rm_rs["pr"] == 400,
+      f"the research in progress moved back: the next one goes on from its own progress: {rm_rs}")
+# A Factorio that drops one all the same: the old order comes back, with a word.
+lua.execute("""
+local f, mt = game.forces.player, getmetatable(game.forces.player)
+local write = mt.__newindex
+F.rm_restore = function() mt.__newindex = write end
+mt.__newindex = function(t, k, v)
+  if k == "research_queue" and v[1] == "rm-a" then v = { v[1], v[2] } end
+  return write(t, k, v)
+end
+""")
+rm_rs, rm_said, _ = rm_move("rm-a", 1)
+F.rm_restore()
+check(rm_rs.get("q") == ["automation", "rm-b", "logistics", "rm-a"] and rm_rs["pr"] == 400 and rm_said == ["Can't move rm-a there"],
+      f"a queue Factorio didn't take whole is put back: {rm_rs} {rm_said}")
+# A newer client's command this bridge doesn't know (as research_move for an older one) is left alone: no error, no answer.
+send({"t": "research_move_later", "name": "rm-a", "to": 1})
+tick(4)
+msgs = take()
+check(not of_type(msgs, "msg") and all(m["q"] == ["automation", "rm-b", "logistics", "rm-a"] for m in of_type(msgs, "rs")),
+      f"an unknown command changes nothing: {[m['t'] for m in msgs]}")
+for rm_name in ("logistics", "rm-a", "rm-b"):
+    send({"t": "research_cancel", "name": rm_name})
+tick(2)
+take()
 send({"t": "research_cancel", "name": "automation"})
 tick(4)
 msgs = take()
@@ -366,15 +432,16 @@ F.inventory_space = float("inf")
 check(all(not b.valid for b in row[1:5]) and len(F.spilled) > spilled0,
       f"M2: a full inventory still mines the run, the rest spilled: {len(F.spilled) - spilled0} stacks")
 
-# /f3d-perf under_clear off: as before (the run stays, an end's items deleted with its belt).
+# /f3d-perf under_clear off: the run stays; the two belts the ends replace still hand over their plates.
 m2_clear()
 row = m2_row(0, items=True)
 g.storage.f3d_perf = lua.table_from({"under_clear": False})  # (set_perf, below)
 plates0 = inv.get_item_count("iron-plate")
 msgs = m2_pair(0)
 g.storage.f3d_perf = None
-check(all(b.valid for b in row[1:5]) and not of_type(msgs, "mnd") and inv.get_item_count("iron-plate") == plates0,
-      f"M2: under_clear off: the belts between stay and no `mnd`, as before: {[b.valid for b in row]}")
+check(all(b.valid for b in row[1:5]) and not of_type(msgs, "mnd") and inv.get_item_count("iron-plate") == plates0 + 2,
+      f"M2: under_clear off: the belts between stay and no `mnd`, as before: {[b.valid for b in row]}, "
+      f"the ends' plates come: +{inv.get_item_count('iron-plate') - plates0}")
 m2_clear()
 
 puppet.insert(lua.table_from({"name": "rail", "count": 3}))
@@ -391,7 +458,7 @@ msgs = take()
 locos = [e for e in F.surface.entities.values() if e.name == "locomotive"]
 check(len(locos) == 1 and (locos[0].position.x, locos[0].position.y, locos[0].direction) == (5, 3, 0),
       "rolling stock goes onto the nearest rail, along it")
-check(any(m["text"] == "Rolling stock goes on rails" for m in of_type(msgs, "msg")), "and not where there is no rail")
+check(any(m["text"] == "Locomotive must be built on rails" for m in of_type(msgs, "msg")), "and not where there is no rail")
 # Issue #13: a rolling stock ghost is sent facing its way (its orientation: its direction reads
 # north), and when it goes (robots build the train, which is a mover and never `add`ed) its del.
 locos[0].destroy()
@@ -582,8 +649,7 @@ take()
 belt_ghost = next(g for g in ghosts if g[5]["gh"] == eid["transport-belt"])
 puppet.insert(lua.table_from({"name": "transport-belt", "count": 1}))
 belts = inv.get_item_count("transport-belt")
-# Plates lying where the belt goes: 2.1's revive picks them up and returns them as
-# array[ItemWithQualityCount], which the bridge read as name -> count and threw on.
+# Plates lying where the belt goes end up on its lanes (under_buildings.lua).
 spawn("item-on-ground", belt_ghost[2] / 256, belt_ghost[3] / 256, stack={"name": "iron-plate", "count": 3})
 plates = inv.get_item_count("iron-plate")
 send({"t": "build", "item": "transport-belt", "x": belt_ghost[2], "y": belt_ghost[3], "d": 0})
@@ -591,9 +657,10 @@ tick(2)
 msgs = take()
 check(any(d["u"] == belt_ghost[0] for d in of_type(msgs, "del")) and any(a["e"][1] == eid["transport-belt"] and a["e"][2:4] == belt_ghost[2:4] for a in of_type(msgs, "add"))
       and inv.get_item_count("transport-belt") == belts - 1, "building over a ghost revives it: the ghost's del, the belt's add")
-check(inv.get_item_count("iron-plate") == plates + 3 and not any("Bridge error" in m["text"] for m in of_type(msgs, "msg")),
-      f"what the revived belt collided with (2.1: an array of ItemWithQualityCount) goes to the character: "
-      f"{inv.get_item_count('iron-plate') - plates} plates, {[m['text'] for m in of_type(msgs, 'msg')]}")
+on_lanes = sum(b.get_transport_line(i).get_item_count("iron-plate") for b in F.surface.entities.values()
+               if b.name == "transport-belt" and (b.position.x, b.position.y) == (belt_ghost[2] / 256, belt_ghost[3] / 256) for i in (1, 2))
+check(on_lanes == 3 and inv.get_item_count("iron-plate") == plates and not any("Bridge error" in m["text"] for m in of_type(msgs, "msg")),
+      f"what lay under the revived belt is on its lanes: {on_lanes} plates, {inv.get_item_count('iron-plate') - plates} in the bag, {[m['text'] for m in of_type(msgs, 'msg')]}")
 belt_real = next(e for e in F.surface.entities.values() if e.name == "transport-belt" and e.position.y == 8.5)
 area = {"x1": 0, "y1": 8 * 256, "x2": 3 * 256, "y2": 9 * 256}
 chest_ghost = next(g for g in ghosts if g[5]["gh"] == eid["wooden-chest"])
@@ -613,12 +680,21 @@ send({"t": "upgrade", "i": slot["upgrade-planner"], **area})
 tick(2)
 upd = [m["e"] for m in of_type(take(), "upd") if m["e"][0] == belt_real.unit_number]
 check(upd and upd[-1][5].get("up") == eid["fast-transport-belt"], f"upgrade marks it with its target: {upd[-1:]}")
+check(upd and "upq" not in upd[-1][5], f"normal-quality upgrade omits upq: {upd[-1:]}")
 send({"t": "upgrade", "i": slot["upgrade-planner"], "cancel": 1, **area})
 send({"t": "upgrade", "i": slot["wood"], **area})
 tick(2)
 msgs = take()
 check(any("up" not in m["e"][5] for m in of_type(msgs, "upd") if m["e"][0] == belt_real.unit_number), "cancelling the upgrade unmarks it")
 check(any(m["text"] == "That isn't an upgrade planner" for m in of_type(msgs, "msg")), "a slot without an upgrade planner is refused")
+# Quality upgrade target sends extra.upq.
+belt_real.order_upgrade(lua.table_from({"force": belt_real.force, "target": lua.table_from({"name": "fast-transport-belt", "quality": "uncommon"})}))
+tick(2)
+upd_q = [m["e"] for m in of_type(take(), "upd") if m["e"][0] == belt_real.unit_number]
+check(upd_q and upd_q[-1][5].get("upq") == "uncommon", f"non-normal upgrade target includes upq: {upd_q[-1:]}")
+send({"t": "upgrade", "i": slot["upgrade-planner"], "cancel": 1, **area})
+tick(2)
+take()
 # Downgrade (right-drag): the planner's mappings the other way round.
 up = inv[slot["upgrade-planner"]]
 up.set_mapper(1, "from", lua.table_from({"type": "entity", "name": "transport-belt"}))
@@ -729,6 +805,28 @@ belt_b, asm_b2 = built.get("transport-belt"), built.get("assembling-machine-1")
 check(belt_b and belt_b.position.x == 1.5 and belt_b.direction == 12 and asm_b2 and asm_b2.position.x == -2.5 and asm_b2.mirror is True,
       "m: 1 places the blueprint mirrored: x negated, east becomes west, the assembler's mirror flag set")
 check(lib.get_blueprint_entities()[1].position.x == -1.5, "and the held blueprint itself is unchanged")
+# Rolling stock flips by its orientation; signals and train stops are still refused.
+lib.set_blueprint_entities(lua.table_from([
+    {"entity_number": 1, "name": "locomotive", "position": {"x": 1, "y": 0}, "orientation": 0.25},
+], recursive=True))
+send({"t": "blueprint", "i": -1, "x": fixed(60.5), "y": fixed(60.5), "d": 0, "m": 1})
+tick(2)
+take()
+loco = {b.name: b for b in F.last_built.values()}.get("locomotive")
+check(loco is not None and loco.orientation == 0.75, f"m: 1 mirrors a locomotive's orientation: {loco and loco.orientation}")
+for e in list(F.surface.entities.values()):
+    if e.position.y == 40.5:
+        e.destroy()
+take()
+# A flipped storage tank's corner connections move to the other two corners.
+lib.set_blueprint_entities(lua.table_from([
+    {"entity_number": 1, "name": "storage-tank", "position": {"x": 0.5, "y": 0.5}},
+], recursive=True))
+send({"t": "blueprint", "i": -1, "x": fixed(40.5), "y": fixed(40.5), "d": 0, "m": 1})
+tick(2)
+take()
+tank_b = {b.name: b for b in F.last_built.values()}.get("storage-tank")
+check(tank_b and tank_b.direction == 4, f"m: 1 turns a storage tank a quarter: {tank_b and tank_b.direction}")
 for e in list(F.surface.entities.values()):
     if e.position.y == 40.5 or e.position.y == 41.5 or e.position.y == 39.5:
         e.destroy()
@@ -1035,8 +1133,14 @@ send({"t": "close"})
 send({"t": "spider_go", "l": [spider.unit_number, 999999], "x": fixed(20), "y": fixed(-5)})
 tick(1)
 spd = of_type(take(), "spd")
-check(spd and spd[-1]["l"] == [[spider.unit_number, [[fixed(20), fixed(-5)]], 0, 0, 0, 0, [0, 0, 255]]],
+check(spd and spd[-1]["l"][:1] == [[spider.unit_number, [[fixed(20), fixed(-5)]], 0, 0, 0, 0, [0, 0, 255]]],
       f"spider_go sends it there (autopilot_destination); spd says no patrol, no follow, its colour: {spd[-1:]}")
+# (One asked about that is gone answers with an empty queue, so the client drops its marks.)
+send({"t": "spider_q", "l": [999999]})
+tick(1)
+gone_spd = of_type(take(), "spd")
+check(gone_spd and [r[0] for r in gone_spd[-1]["l"]] == [999999] and not gone_spd[-1]["l"][0][1],
+      f"spider_q of a spidertron that is gone: no waypoints: {gone_spd[-1:]}")
 send({"t": "spider_go", "l": [spider.unit_number], "x": fixed(25), "y": fixed(-5), "q": 1})
 send({"t": "spider_q", "l": [spider.unit_number]})
 tick(1)
@@ -1342,6 +1446,28 @@ tick(2)
 redone = [m for m in of_type(take(), "chart") if (m["cx"], m["cy"]) == (0, 0)]
 check(redone and redone[0]["pal"][redone[0]["px"][14 * 16 + 14]] != [204, 217, 204],
       "... and charted again once something is built in it")
+# map_decon_tint: what is marked for deconstruction is drawn tinted; off (the default), as before.
+F.planet_data["decon_tint"] = lua.table_from([0.5, 0.5, 0.5, 1])
+
+
+def marked_colour():
+    F["raise"]("script_raised_built", lua.table_from({"entity": chest}))
+    take()
+    send({"t": "map", "cx1": 0, "cy1": 0, "cx2": 0, "cy2": 0, "res": 2})
+    tick(2)
+    got = [m for m in of_type(take(), "chart") if (m["cx"], m["cy"]) == (0, 0)]
+    return got[0]["pal"][got[0]["px"][14 * 16 + 14]] if got else None
+
+
+decon_plain = marked_colour()
+F.decon_marks[chest] = True
+check(marked_colour() == decon_plain, f"map_decon_tint off: a marked chest looks as before: {decon_plain}")
+lua.execute("storage.f3d_perf = storage.f3d_perf or {}; storage.f3d_perf.map_decon_tint = true")
+decon_tinted = marked_colour()
+check(decon_plain and decon_tinted == [int(c * 0.5 + 0.5) for c in decon_plain],
+      f"map_decon_tint: a marked chest is tinted: {decon_plain} -> {decon_tinted}")
+lua.execute("storage.f3d_perf.map_decon_tint = nil")
+F.decon_marks[chest] = None
 chest.destroy()
 # perfbridge2: a chart younger than map.chart_trust ticks of a chunk nothing was built, mined or destroyed in
 # since (an event) is trusted: its entities aren't counted again (the count was most of a minimap refresh's
@@ -1475,16 +1601,25 @@ check(pol and pol[-1]["w"] == 0 and "l" not in pol[-1], f"pol: none left round t
 # 1. hello / welcome capability negotiation.
 dh_old_subs = [[int(c[1]), int(c[2])] for c in g.storage.f3d.subs.values()]
 lua.execute("F_dh_orig_c = {}; for k, v in pairs(F.charted) do F_dh_orig_c[k] = v end")
+F.charted["0,0"] = True
 send({"t": "hello", "v": 1, "sid": "dh-nolod", "w": 0})
 tick(1)
 wel_nolod = of_type(take(), "welcome")
 check(wel_nolod and "lod" not in wel_nolod[-1] and not g.storage.f3d.client.lod,
       f"dh: welcome omits lod when hello didn't ask: {wel_nolod[-1:]}")
-send({"t": "hello", "v": 1, "sid": "s1", "w": 0, "lod": 1})
+send({"t": "hello", "v": 1, "sid": "dh-uncached", "w": 0, "lod": 1})
+tick(10)
+wel_uncached = of_type(take(), "welcome")
+check(wel_uncached and "fog" not in wel_uncached[-1], "dh: old clients keep the ordinary full chart request")
+send({"t": "hello", "v": 1, "sid": "s1", "w": 0, "lod": 1, "fc": 1})
 tick(10)
 wel_lod = of_type(take(), "welcome")
 check(wel_lod and wel_lod[-1].get("lod") == 1 and g.storage.f3d.client.lod == True,
       f"dh: welcome carries lod=1 when hello asked: {wel_lod[-1:]}")
+_fog = wel_lod[-1].get("fog", []) if wel_lod else []
+check(wel_nolod and "fog" not in wel_nolod[-1] and _fog and len(_fog) % 3 == 0
+      and any(y == 0 and x <= 0 < x + n for y, x, n in zip(_fog[::3], _fog[1::3], _fog[2::3])),
+      "dh: the reliable welcome carries verified chart runs only when requested")
 send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "lod": "bad"})
 tick(1)
 check(not g.storage.f3d.client.lod, "dh: bad hello.lod does not enable lod")
@@ -1492,6 +1627,38 @@ send({"t": "hello", "v": 1, "sid": "s1", "w": 1, "lod": 1})
 tick(60)
 wb_lod = of_type(take(), "wb")
 check(wb_lod and "lod" in wb_lod[-1]["q"], f"dh: budget queue 'lod' reported in wb: {wb_lod[-1:]}")
+
+
+# How long the map's and the far tiles' queues are, all the way down to empty: Lua's `#` says 0 for a list with its
+# front taken out (from the 65th of 77 on), and the client adds the numbers up to tell whether the bridge has work (`wb`).
+def _queue_said(name, of, ask):
+    B.set(lua.table_from({"u": 300}))
+    send(ask)
+    said, wrong, first = g.package.loaded[f"scripts.{of}"], [], 0
+    for _ in range(600):
+        tick(1)
+        q = g.storage.f3d[name]
+        if q is None or q.queue is None:
+            left = 0
+            break
+        i, left = int(q.head), 1 if q.job else 0
+        while q.queue[i] is not None:
+            i, left = i + 1, left + 1
+        first = max(first, left)
+        got = int(said.chart_queue() if name == "map" else said.queue_length())
+        if got != left:
+            wrong.append((int(q.head), got, left))
+        if left == 0:
+            break
+    take()
+    return first, left, wrong
+
+
+for _name, _of, _ask in (("map", "map", {"t": "map", "cx1": 60, "cy1": 60, "cx2": 70, "cy2": 66, "res": 2}),
+                         ("lod", "lod", {"t": "lod_sub", "q": 77, "act": "want", "res": 8, "c": [[60 + i % 11, 60 + i // 11] for i in range(77)]})):
+    _first, _left, _wrong = _queue_said(_name, _of, _ask)
+    check(_first > 60 and _left == 0 and not _wrong,
+          f"the {_name} queue says how many wait until it is empty (began with {_first}; wrong: next one, said, waiting: {_wrong[:3]})")
 
 # 2. world.lua region revision bumps & REGION = 16.
 W_MOD = g.package.loaded["scripts.world"]
@@ -1572,13 +1739,12 @@ tick(2)
 fallback_m = of_type(take(), "lodm")
 check(fallback_m and fallback_m[-1]["si"] == 1 and fallback_m[-1]["q"] == 43, "dh: missing si falls back to world.surface()")
 
-# A save loaded (or a peer joining) mid-scan has the job in storage but no module-local iterator. The scan
-# must not reset storage from that module state: rows already in `storage` stay, the new iterator skips the
-# `job.scanned` chunks they cover, and the lodm that follows is the same on every peer. (-3,-3) is uncharted, so
-# only the stored partial row can put it in the answer; the old code wiped the rows and lost it.
+# A save loaded (or a peer joining) mid-scan has the job in storage, and all it needs with it: its place in the
+# list of chunks (storage.f3d_chunks) and the rows found so far. (-3,-3) is uncharted, so only the stored partial
+# row can put it in the answer.
 take()
 lua.execute("""
-  storage.f3d.lod.map_job = { si = 1, q = 45, rows = { [-3] = { -3 } }, scanned = 3, pages = nil, rev_pages = nil, idx = 1, rev_idx = 1 }
+  storage.f3d.lod.map_job = { si = 1, q = 45, rows = { [-3] = { -3 } }, at = 1, lt = storage.f3d_chunks[1].tick, pages = nil, rev_pages = nil, idx = 1, rev_idx = 1 }
 """)
 tick(2)
 resumed = of_type(take(), "lodm")
@@ -1587,34 +1753,225 @@ resumed_got = {(int(r[0]) + i, int(r[1])) for m in resumed for row in m["w"]
                for r in [(row[j], row[0])]}
 check(resumed and resumed[0]["q"] == 45 and (-3, -3) in resumed_got and {(0, 0), (1, 0), (-1, 0)} <= resumed_got
       and g.storage.f3d.lod.map_job is None,
-      f"dh: a map scan resumed without its module iterator keeps the rows in storage (save/load mid-scan): {sorted(resumed_got)[:6]}")
+      f"dh: a map scan goes on from the place and the rows in storage (save/load mid-scan): {sorted(resumed_got)[:6]}")
 
-# A resume with a large `scanned` skips its covered chunks a slice a tick: no tick makes more iterator
-# calls than the scan budget (MAP_SCAN_PER_TICK, 1024), and the job still finishes with the same lodm.
+# Asking for the chart of a big surface lists its chunks once, in the first tick (LuaChunkIterator can't be kept in
+# storage, so it isn't kept over a tick at all); which of them are charted is asked in slices (MAP_SCAN_PER_TICK, 1024).
+# The next chart asks for no list, and has the chunks generated meanwhile, not the deleted ones.
 take()
 lua.execute("""
-  F_skip_calls, F_skip_max = 0, 0
-  F_skip_orig = game.get_surface(1).get_chunks
+  F_list_calls, F_list_asks = 0, 0
+  F_list_orig, F_list_charted = game.get_surface(1).get_chunks, F.charted
+  storage.f3d_chunks = nil
+  F.charted = setmetatable({}, { __index = function(_, k)
+    F_list_asks = F_list_asks + 1
+    return k == "250,205" or k == "250,206" or k == "-700,-900" or nil
+  end })
   game.get_surface(1).get_chunks = function()
-    local i = 0
+    local i = -1
     return function()
       i = i + 1
-      F_skip_calls = F_skip_calls + 1
-      if i > 5000 then return nil end
+      F_list_calls = F_list_calls + 1
+      if i >= 5000 then return nil end
       return { x = 200 + i % 100, y = 200 + math.floor(i / 100) }
     end
   end
-  storage.f3d.lod.map_job = { si = 1, q = 46, rows = {}, scanned = 3500, pages = nil, rev_pages = nil, idx = 1, rev_idx = 1 }
 """)
-skip_max = 0
-for _ in range(12):
-    lua.execute("F_skip_calls = 0")
-    tick(1)
-    skip_max = max(skip_max, int(lua.eval("F_skip_calls")))
-skip_done = of_type(take(), "lodm")
-lua.execute("game.get_surface(1).get_chunks = F_skip_orig; F_skip_orig = nil")
-check(skip_max <= 1024 and skip_done and skip_done[0]["q"] == 46 and g.storage.f3d.lod.map_job is None,
-      f"dh: a resumed scan with scanned=3500 skips in slices (max iterator calls per tick {skip_max} <= 1024) and finishes")
+
+
+def _list_scan(q):
+    """One chart asked for: the iterator's and the charted calls of each tick, and the chunks that came."""
+    send({"t": "lod_sub", "si": 1, "q": q, "act": "map"})
+    calls, asks = [], []
+    for _ in range(12):
+        lua.execute("F_list_calls, F_list_asks = 0, 0")
+        tick(1)
+        calls.append(int(g.F_list_calls))
+        asks.append(int(g.F_list_asks))
+    return calls, asks, {(row[j] + i, row[0]) for m in of_type(take(), "lodm") if m["q"] == q for row in m["w"]
+                         for j in range(1, len(row), 2) for i in range(row[j + 1])}
+
+
+list_calls, list_asks, list_got = _list_scan(46)
+check(list_calls == [5001] + [0] * 11 and 0 < max(list_asks) <= 1024 + 64 and sum(list_asks) >= 5000
+      and {(250, 205), (250, 206)} <= list_got and (-700, -900) not in list_got and g.storage.f3d.lod.map_job is None,
+      f"dh: a surface's chunks are listed once, their charts asked for in slices: {list_calls} {list_asks} {list_got}")
+F["raise"]("on_chunk_generated", lua.table_from({"surface": g.game.surfaces[1], "position": {"x": -700, "y": -900}}, recursive=True))
+F["raise"]("on_chunk_deleted", lua.table_from({"surface_index": 1, "positions": [{"x": 250, "y": 205}]}, recursive=True))
+list_calls, list_asks, list_got = _list_scan(47)
+check(not any(list_calls) and {(250, 206), (-700, -900)} <= list_got and (250, 205) not in list_got,
+      f"dh: the next chart needs no new list and has what was generated and not what was deleted: {list_calls} {list_got}")
+lua.execute("""
+  game.get_surface(1).get_chunks, F.charted, storage.f3d_chunks = F_list_orig, F_list_charted, nil
+  F_list_orig, F_list_charted, F_list_calls, F_list_asks = nil, nil, nil, nil
+""")
+
+# A large factory can fill every tick's work budget while the client is waiting for its first fog map.
+# Exercise just the LOD module so other scheduled work can't drain the fake backlog or chart extra chunks.
+_fog_chart = lua.eval("""
+function(mode, after_reset)
+  local modules = package.loaded
+  local lod, budget, transport = modules["scripts.lod"], modules["scripts.budget"], modules["scripts.transport"]
+  local s, surface = storage.f3d, game.get_surface(1)
+  local old_lod, old_bud, old_revs, old_exp = s.lod, s.bud, s.lod_revs, s.explored
+  local old_tick, old_chunks, old_chart = game.tick, surface.get_chunks, F.charted
+  local old_cache, old_focus, old_fc, old_list = s.lod_chart_cache, s.focus, s.client.fc, storage.f3d_chunks
+  storage.f3d_chunks = nil
+  s.client.fc = true
+  s.lod_chart_cache = nil
+  local old_backlog, old_send = transport.backlog, transport.send_text
+  s.lod, s.bud, s.lod_revs, s.explored = nil, nil, {}, { [1] = { [1002] = { [-7] = true } } }
+  F.charted = { ["1001,-7"] = true, ["1004,-7"] = true, ["3500,-7"] = true }
+  local calls, deleted, busy = 0, false, mode == "busy"
+  local result = { peak = 0, pages = {}, added = 0, burst = 0 }
+  -- A diagonal of charted chunks occupies two lodm packets instead of a single compressed row.
+  local diagonal = mode == "backlog"
+  if diagonal then
+    for x = 1001, 3500 do F.charted[x .. "," .. -x] = true end
+  elseif after_reset then
+    -- A compact run spanning the arrival point and points on both sides of each radius.
+    s.focus = { x = 0, y = 0 }
+    s.explored = { [1] = { [-14] = { [0] = true }, [-8] = { [0] = true } } }
+    F.charted = {}
+    for _, x in ipairs({ -16, -15, -12, -10, -1, 0, 1, 10, 11, 15, 16, 99 }) do
+      F.charted[x .. ",0"] = true
+    end
+  end
+  -- (calls: how many chunks were asked about in a tick)
+  local marks = F.charted
+  F.charted = setmetatable({}, { __newindex = marks, __index = function(_, k)
+    calls = calls + 1
+    return marks[k]
+  end })
+  surface.get_chunks = function()
+    local x = after_reset and -17 or deleted and 1001 or 1000
+    return function()
+      x = x + 1
+      if x <= 3500 then return { x = x, y = after_reset and 0 or diagonal and -x or -7 } end
+    end
+  end
+  transport.backlog = function() return (busy or diagonal) and 48 or 0 end
+  transport.send_text = function(t, fields)
+    if t == "lodm" then
+      result.pages[#result.pages + 1] = "{" .. fields:sub(2) .. "}"
+    end
+  end
+  for i = 1, 24 do
+    game.tick = old_tick + i
+    calls = 0
+    budget.begin()
+    if busy or mode == "spent" then budget.spend(budget.limit(), "world") end
+    if i == 1 or mode == "retry" or diagonal then
+      -- Coalesce retries until part 1. A retry between parts must preserve that same reply ID.
+      if #result.pages == 0 then result.q = 100 + i end
+      lod.handle({ act = "map", si = 1, q = 100 + i })
+    elseif mode == "chart" then
+      -- Chart one chunk behind the iterator and one ahead. The enemy-only chunk must stay hidden.
+      result.added = result.added + 1
+      for _, x in ipairs({ 1003 + i, 3501 - i }) do
+        F.charted[x .. ",-7"] = true
+        lod.on_chunk_charted({ surface_index = 1, position = { x = x, y = -7 }, force = game.forces.player })
+      end
+      lod.on_chunk_charted({ surface_index = 1, position = { x = 1003, y = -7 }, force = game.forces.enemy })
+    elseif mode == "delete" and i == 2 then
+      deleted, F.charted["1001,-7"] = true, nil
+      lod.on_chunk_deleted({ surface_index = 1, positions = { { x = 1001, y = -7 } } })
+    end
+    local before = #result.pages
+    lod.tick()
+    if i == 1 then result.partial = s.lod_chart_cache and s.lod_chart_cache[1] end
+    result.peak = math.max(result.peak, calls)
+    result.burst = math.max(result.burst, #result.pages - before)
+    if #result.pages >= (diagonal and 2 or 1) then break end
+  end
+  lod.reset()
+  if after_reset then after_reset(lod, surface, result) end
+  s.lod_chart_cache, s.focus, s.client.fc, storage.f3d_chunks = old_cache, old_focus, old_fc, old_list
+  s.lod, s.bud, s.lod_revs, s.explored = old_lod, old_bud, old_revs, old_exp
+  game.tick, surface.get_chunks, F.charted = old_tick, old_chunks, old_chart
+  transport.backlog, transport.send_text = old_backlog, old_send
+  return result
+end
+""")
+for _mode in ("spent", "backlog", "busy", "retry", "chart", "delete"):
+    _result = _fog_chart(_mode)
+    _pages = [json.loads(_result.pages[i + 1]) for i in range(len(_result.pages))]
+    _coords = {(row[j] + i, row[0]) for page in _pages for row in page["w"]
+               for j in range(1, len(row), 2) for i in range(row[j + 1])}
+    _expected = {(1002, -7), (1004, -7), (3500, -7)}
+    if _mode != "delete":
+        _expected.add((1001, -7))
+    for _i in range(1, _result.added + 1):
+        _expected.update({(1004 + _i, -7), (3500 - _i, -7)})
+    if _mode == "backlog":
+        _expected = {(x, -x) for x in range(1001, 3501)}
+    _parts = 2 if _mode == "backlog" else 1
+    check(_result.burst == 1 and len(_pages) == _parts and _coords == _expected
+          and sum(sum(row[2::2]) for page in _pages for row in page["w"]) == len(_expected)
+          and all(page["q"] == _result.q and page["parts"] == _parts and page["part"] == i
+                  for i, page in enumerate(_pages, 1))
+          and (_mode not in ("busy", "spent") or 0 < _result.peak <= 256),
+          f"dh: {_mode} mid-scan delivers the player's chart and explored chunks (peak {_result.peak}, "
+          f"pages {len(_pages)}, chunks {len(_coords)})")
+
+# A handshake after respawning clears the streaming job. Only completed, matching charts can
+# extend the initial radius. Even those are candidates and must pass live visibility checks.
+_arrival = _fog_chart("arrival", lua.eval("""
+function(lod, surface, result)
+  local s, player = storage.f3d, game.forces.player
+  local old_generated, probes = surface.is_chunk_generated, 0
+  local old_forces = s.explored_forces
+  s.explored_forces = { ally = { [1] = { [5] = { [0] = true } } } }
+  local removed = {}
+  surface.is_chunk_generated = function(p)
+    probes = probes + 1
+    local x, y = p.x or p[1], p.y or p[2]
+    return y == 0 and x >= -16 and x <= 3500 and not removed[x]
+  end
+  result.saved = s.lod_chart_cache and s.lod_chart_cache[1] ~= nil
+  s.explored[1][7] = { [0] = true } -- a headless visit after the scan, without a chart event
+  result.warm = lod.arrival_chart(surface, player, 0, 0)
+  result.probes = probes
+  F.charted["0,0"] = nil  -- a silent unchart splits the middle run
+  removed[15] = true       -- a stale chart entry cannot disclose an ungenerated chunk
+  result.changed = lod.arrival_chart(surface, player, 0, 0)
+  local other = { name = "ally", index = 4, valid = true, is_chunk_charted = function(_, p)
+    local x = p.x or p[1]
+    return x == -1 or x == 11
+  end }
+  result.other_force = lod.arrival_chart(surface, other, 0, 0)
+  local remote = { index = 97, valid = true, is_chunk_generated = surface.is_chunk_generated }
+  result.other_surface = lod.arrival_chart(remote, player, 0, 0)
+  result.far = lod.arrival_chart(surface, player, 99, 0)
+  removed[1] = true
+  lod.on_chunk_deleted({ surface_index = 1, positions = { { x = 1, y = 0 } } })
+  result.deleted = lod.arrival_chart(surface, player, 0, 0)
+  result.invalidated = s.lod_chart_cache[1] == nil
+  result.empty = lod.arrival_chart(surface, player, -500, 500)
+  surface.is_chunk_generated, s.explored_forces = old_generated, old_forces
+end
+"""))
+
+
+def _arrival_coords(runs):
+    if runs is None:
+        return set()
+    return {(runs[j + 1] + i, runs[j]) for j in range(1, len(runs) + 1, 3) for i in range(runs[j + 2])}
+
+
+_warm = {(x, 0) for x in (-15, -14, -12, -10, -8, -1, 0, 1, 7, 10, 11, 15)}
+_cold = {(x, 0) for x in (-10, -1, 1, 10)}
+check(_arrival.partial is None and _arrival.saved and _arrival_coords(_arrival.warm) == _warm
+      and 0 < _arrival.probes <= 31 * 31,
+      "dh: only completed charts survive reset and seed a bounded 15-chunk arrival area")
+check(_arrival_coords(_arrival.changed) == _warm - {(0, 0), (15, 0)},
+      "dh: cached runs exclude silently uncharted and ungenerated chunks")
+check(_arrival_coords(_arrival.other_force) == {(-1, 0), (5, 0)}
+      and _arrival_coords(_arrival.other_surface) == _cold,
+      "dh: the cold chart limits headless visits to the matching force and surface")
+check(_arrival.invalidated and _arrival_coords(_arrival.deleted) == (_cold - {(1, 0)}) | {(-8, 0), (7, 0)}
+      and _arrival_coords(_arrival.far) == {(99, 0)} and _arrival.empty is None,
+      "dh: deleted chunks stay hidden, uncached arrivals still check nearby chunks and empty areas return nil")
 
 # Empty charted set produces 1 part with w == [].
 lua.execute("F_dh_saved_c, F_dh_saved_e = F.charted, storage.f3d.explored; F.charted = {}; storage.f3d.explored = nil")
@@ -1840,6 +2197,7 @@ check(int(F.chunk_generate_requests or 0) == 0, f"dh: request_to_generate_chunks
 # 7. Multi-page lodm pagination (>30 KB row-runs), res=4 strip slicing, low-budget non-starvation, and bye reset:
 lua.execute("""
 F_dh_saved_get_chunks = game.surfaces[1].get_chunks
+storage.f3d_chunks = nil  -- (another surface's chunks, with no event: listed anew)
 F_dh_saved_charted = F.charted
 local big_chunks = {}
 local big_charted = {}
@@ -1869,7 +2227,7 @@ check(len(paged_lodms) >= 2 and paged_lodms[0]["parts"] >= 2
       and all(len(json.dumps(m, separators=(",", ":"))) < 30000 for m in paged_lodms)
       and sorted(m["part"] for m in paged_lodms) == list(range(1, paged_lodms[0]["parts"] + 1)),
       f"dh: large lodm paginates cleanly across {len(paged_lodms)} parts under 30 KB")
-lua.execute("game.surfaces[1].get_chunks = F_dh_saved_get_chunks; F.charted = F_dh_saved_charted; F_dh_saved_get_chunks = nil; F_dh_saved_charted = nil")
+lua.execute("storage.f3d_chunks = nil; game.surfaces[1].get_chunks = F_dh_saved_get_chunks; F.charted = F_dh_saved_charted; F_dh_saved_get_chunks = nil; F_dh_saved_charted = nil")
 
 # res=4 multi-strip slicing + determinism check across repeated wants + low-budget non-starvation:
 F.charted["-2,0"] = True
@@ -1944,6 +2302,7 @@ game.surfaces[1].get_chunks = function()
     return c_list[i]
   end
 end
+storage.f3d_chunks = nil  -- (another map: the list the bridge keeps, lod.lua chunk_list, is of the one before)
 package.loaded["scripts.pollution"].reset()
 """)
 F.pollution["0,0"] = 100.0
@@ -1970,7 +2329,7 @@ for i_pol in range(250):
 check(pols_clear and pols_clear[-1].get("l") == [30, 0, 0],
       f"pols: background sweep sends explicit 0 when distant chunk clears: {pols_clear}")
 F.pollution = lua.eval("{}")
-lua.execute("game.surfaces[1].get_chunks = F_pol_saved_chunks; F.charted = F_pol_saved_charted; F_pol_saved_chunks = nil; F_pol_saved_charted = nil")
+lua.execute("storage.f3d_chunks = nil; game.surfaces[1].get_chunks = F_pol_saved_chunks; F.charted = F_pol_saved_charted; F_pol_saved_chunks = nil; F_pol_saved_charted = nil")
 
 for e in dh_ents + dense_lod:
     e.destroy()
@@ -2046,7 +2405,7 @@ F.chart_requests = lua.table_from([])
 tick(121)
 take()
 reqs = list(F.chart_requests.values())
-check(reqs and reqs[0][1][1] + 96 == px and reqs[0][2][2] - 96 == py,
+check(reqs and reqs[0][1][1] + 64 == px and reqs[0][2][2] - 64 == py,
       "the force charts around a player-less character every 2 seconds")
 # A headless server with nobody connected never carries those requests out: the chunks the
 # character was near count as charted anyway.
@@ -2130,6 +2489,12 @@ check(mtr and mtr[-1]["parts"] == 1 and len(cars) == 12 and cars[0] == fixed(px 
 send({"t": "mtr"})
 tick(1)
 check(not of_type(take(), "mtr"), "mtr: asks closer together than a third of a second are ignored")
+# Another surface is answered at once; which one was asked last is in storage, so a peer that joined just now decides the same.
+check(g.storage.f3d.mtr_si == puppet.surface.index, f"mtr: the surface asked last is kept in storage: {g.storage.f3d.mtr_si}")
+g.storage.f3d.mtr_si = puppet.surface.index + 1000
+send({"t": "mtr"})
+tick(1)
+check(of_type(take(), "mtr"), "mtr: an ask for another surface than the last is answered at once")
 # Map vehicles: each carriage's prototype id (`lp`, its minimap_representation) and the other vehicles
 # the map sees (`v`: cars, tanks, spidertrons) with their place, turn, size and prototype id.
 lp = mtr[-1].get("lp") if mtr else None
@@ -2171,6 +2536,16 @@ check(m1 and fx_far not in m1[-1]["l"][0::6] and m1[-1].get("cov") in ([], {}),
 rcx, rcy = math.floor((px + 420) / 32), math.floor((py + 20) / 32)
 check(m2 and fx_far in m2[-1]["l"][0::6] and m2[-1].get("cov") == [rcx, rcy, 3],
       f"mtr: a working radar's chunks show their trains, and cov lists it: {m2[-1:]}")
+# Until the surface has been looked through once, no list is sent: an empty one refused the map's 3D view.
+tick(25)
+rad_reg = g.storage.f3d_radars[1]
+rad_done = rad_reg.done_tick
+rad_reg.done_tick = None
+send({"t": "mtr"})
+tick(1)
+m3 = of_type(take(), "mtr")
+rad_reg.done_tick = rad_done
+check(rad_done is not None and m3 and "cov" not in m3[0], f"mtr: no cov before the radars were looked for: {m3[:1]}")
 # H13: the map's logistic layer shows every roboport on the surface (`mrp`), read from the force's
 # logistic networks' cells rather than the charts the client loaded; a personal roboport's cell isn't one.
 rp_near = spawn("roboport", px + 30, py + 30, force="player")

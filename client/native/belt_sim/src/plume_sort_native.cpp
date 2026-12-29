@@ -18,6 +18,15 @@ inline double maxd(double a, double b) { return a > b ? a : b; }
 inline float clampf_val(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline float lerpf_val(float a, float b, float t) { return a + (b - a) * t; }
 
+// A puff of a prototype's smoke source (machine_plumes.gd STYLE_SOURCE): it moves and ends by the prototype's numbers.
+inline bool is_source_style(double p_style) { return p_style > 0.39 && p_style < 0.46; }
+// Puffs of one source alive at once; past it they are fewer and denser (a power plant's engines at full load: 187 each).
+constexpr float kSourceAlive = 48.0f;
+// Whatever the budget says, a source keeps this many, or as many as it has; and at this distance (tiles) it is thinned
+// twice as hard as one beside the player.
+constexpr float kSourceLeast = 5.0f;
+constexpr float kSourceNear = 24.0f;
+
 inline int64_t pack_handle(int32_t slot, uint32_t gen) {
 	return (static_cast<int64_t>(slot) << 32) | static_cast<int64_t>(gen);
 }
@@ -78,12 +87,13 @@ int PlumeSortNative::sort(const PackedFloat32Array &p_slots, const PackedInt32Ar
 		}
 		const double age_raw = sim_time - (double)s[16];
 		const bool is_dust = (double)s[17] >= 0.85;
+		const bool is_source = is_source_style((double)s[17]);
 		// Longest life any setting gives (height 2.5 over rise speed 0.3), so a puff dropped here is gone for good.
-		if (age_raw >= (is_dust ? life : life * 8.4)) {
+		if (age_raw >= (is_dust || is_source ? life : life * 8.4)) {
 			continue;
 		}
 		keep.push_back(i);
-		const double eff_life = is_dust ? life : ((life * clampd(h_s * pol_mult, 0.40, 2.50)) / spd_s);
+		const double eff_life = is_dust || is_source ? life : ((life * clampd(h_s * pol_mult, 0.40, 2.50)) / spd_s);
 		if (age_raw < -0.05 || age_raw >= eff_life) {
 			continue;
 		}
@@ -100,6 +110,14 @@ int PlumeSortNative::sort(const PackedFloat32Array &p_slots, const PackedInt32Ar
 			px = s[3] + (float)(vx * drag_t + (double)wxz_x * wind_d);
 			py = s[7] + (float)y_off;
 			pz = s[11] + (float)(vz * drag_t + (double)wxz_y * wind_d);
+		} else if (is_source) {
+			// accel_y holds what a tick leaves of the rise (vertical_speed_slowdown).
+			const double k = clampd(accel_y, 0.0, 1.0);
+			const double rise = k < 0.99999 ? (1.0 - std::pow(k, age * 60.0)) / (60.0 * (1.0 - k)) : age;
+			const double w_d = wind_s * wind_b * age;
+			px = s[3] + (float)((double)wxz_x * w_d + vx * age);
+			py = s[7] + (float)(vy * spd_s * rise);
+			pz = s[11] + (float)((double)wxz_y * w_d + vz * age);
 		} else {
 			const double eff_pos = (life * clampd(h_s, 0.40, 2.50)) / spd_s;
 			const double t = clampd(age / maxd(eff_pos, 0.001), 0.0, 1.0);
@@ -309,6 +327,62 @@ void PlumeSortNative::emitter_set_activity(int64_t p_handle, float p_activity) {
 	}
 }
 
+void PlumeSortNative::set_source_budget(float p_x, float p_z, float p_tiles2) {
+	budget_x_ = p_x;
+	budget_z_ = p_z;
+	budget_ = p_tiles2;
+}
+
+// Shares the budget out: every source its own puffs while they fit; past it the far ones lose theirs first, by one factor
+// for all that falls off with distance. Leaves how many each may have alive in its `alive`.
+void PlumeSortNative::share_budget(float p_rate_scale) {
+	struct Want {
+		PlumeEmitter *e;
+		float n, area, weight;
+	};
+	std::vector<Want> wants;
+	double whole = 0.0;
+	float farthest = 1.0f;
+	for (int32_t slot : emitter_active_) {
+		PlumeEmitter &e = emitters_[static_cast<size_t>(slot)];
+		if (e.kind != 2 || !e.working || e.vents.empty()) {
+			continue;
+		}
+		Want w;
+		w.e = &e;
+		w.n = std::min(e.rate * p_rate_scale * e.life, kSourceAlive);
+		// The mean area of a puff's quad over its life: it grows for `ember` of it, then stays.
+		const float grown = 4.0f * e.r1 * e.r1;
+		const float growing = 4.0f * (e.r0 * e.r0 + e.r0 * e.r1 + e.r1 * e.r1) / 3.0f;
+		w.area = grown + (growing - grown) * clampf_val(e.ember, 0.0f, 1.0f);
+		const float dx = (e.vents[0].x - budget_x_) / kSourceNear;
+		const float dz = (e.vents[0].z - budget_z_) / kSourceNear;
+		w.weight = 1.0f / (1.0f + dx * dx + dz * dz);
+		farthest = std::max(farthest, 1.0f / w.weight);
+		e.alive = w.n;
+		whole += static_cast<double>(w.n) * w.area;
+		wants.push_back(w);
+	}
+	if (budget_ <= 0.0f || whole <= budget_) {
+		return;
+	}
+	const auto left = [](const Want &p_w, float p_k) {
+		return std::max(std::min(p_w.n, kSourceLeast), p_w.n * std::min(1.0f, p_k * p_w.weight));
+	};
+	float lo = 0.0f, hi = farthest;
+	for (int i = 0; i < 16; i++) {
+		const float k = 0.5f * (lo + hi);
+		double sum = 0.0;
+		for (const Want &w : wants) {
+			sum += static_cast<double>(left(w, k)) * w.area;
+		}
+		(sum > budget_ ? hi : lo) = k;
+	}
+	for (const Want &w : wants) {
+		w.e->alive = left(w, lo);
+	}
+}
+
 int PlumeSortNative::step_emitters(float p_delta, float p_sim_time, bool p_cfg_enabled,
 		float p_cfg_opacity_scale, float p_cfg_rate_scale, float p_cfg_drill_dust_scale,
 		const PackedInt64Array &p_plunge_handles, const PackedFloat32Array &p_plunge_vals) {
@@ -323,9 +397,61 @@ int PlumeSortNative::step_emitters(float p_delta, float p_sim_time, bool p_cfg_e
 	std::vector<int32_t> to_erase;
 	int emitted_count = 0;
 	constexpr int PUFF_STRIDE = 21;
+	share_budget(p_cfg_rate_scale);
 
 	for (int32_t slot : emitter_active_) {
 		PlumeEmitter &e = emitters_[static_cast<size_t>(slot)];
+		if (e.kind == 2) {
+			// A prototype's smoke source: starts and stops with its machine, every puff by the prototype's numbers.
+			if (!e.working || !p_cfg_enabled || p_cfg_opacity_scale <= 0.01f) {
+				to_erase.push_back(slot);
+				continue;
+			}
+			e.activity = 1.0f;
+			const float want = e.rate * p_cfg_rate_scale;
+			if (want <= 0.0f || e.life <= 0.0f || e.vents.empty()) {
+				continue;
+			}
+			// Fewer puffs are denser. In full for those that would lie on each other anyway; what the budget takes is
+			// made up for by half only, or a long trail became a row of balls.
+			const float most = kSourceAlive / e.life;
+			const float rate = std::min(want, std::max(e.alive, 0.01f) / e.life);
+			const float stacked = std::max(1.0f, want / most) * std::sqrt(std::max(1.0f, std::min(want, most) / rate));
+			const float alpha = stacked > 1.0f ? 1.0f - std::pow(1.0f - clampf_val(e.ta, 0.0f, 0.98f), stacked) : e.ta;
+			cap_need_ += static_cast<int>(std::ceil(rate * e.life));
+			e.due -= p_delta * rate;
+			while (e.due <= 0.0f) {
+				e.due += randf_range(0.82f, 1.18f);
+				const Vector3 vent = e.vents[static_cast<size_t>(e.vent_idx % static_cast<int32_t>(e.vents.size()))];
+				e.vent_idx += 1;
+				const int64_t off = static_cast<int64_t>(emitted_count) * PUFF_STRIDE;
+				emitted_puffs_.resize(off + PUFF_STRIDE);
+				float *dst = emitted_puffs_.ptrw() + off;
+				dst[0] = e.r0;
+				dst[1] = randf_range(-0.06f, 0.06f);
+				dst[2] = e.wind_scale;
+				dst[3] = vent.x + randf_range(-e.spread, e.spread);
+				dst[4] = e.r1;
+				dst[5] = std::max(0.0f, e.vy + randf_range(-e.radial_kick, e.radial_kick));
+				dst[6] = e.rise_accel;
+				dst[7] = vent.y;
+				dst[8] = e.life;
+				dst[9] = randf_range(-0.06f, 0.06f);
+				dst[10] = e.swirl_amp;
+				dst[11] = vent.z + randf_range(-e.spread, e.spread);
+				dst[12] = e.tr;
+				dst[13] = e.tg;
+				dst[14] = e.tb;
+				dst[15] = alpha;
+				dst[16] = p_sim_time;
+				dst[17] = e.style_kind;
+				dst[18] = e.ember;
+				dst[19] = randf_unit();
+				dst[20] = e.life;
+				emitted_count += 1;
+			}
+			continue;
+		}
 		const float target = e.working ? 1.0f : e.idle_target;
 		if (e.activity < target) {
 			e.activity = std::min(target, e.activity + p_delta / std::max(e.ramp_up, 0.05f));
@@ -572,6 +698,8 @@ PackedInt32Array PlumeSortNative::scan_select_arrays(const PackedInt32Array &p_p
 }
 
 void PlumeSortNative::_bind_methods() {
+	ClassDB::bind_method(D_METHOD("has_sources"), &PlumeSortNative::has_sources);
+	ClassDB::bind_method(D_METHOD("set_source_budget", "x", "z", "tiles2"), &PlumeSortNative::set_source_budget);
 	ClassDB::bind_method(D_METHOD("sort", "slots", "live", "params", "out_slots"), &PlumeSortNative::sort);
 	ClassDB::bind_method(D_METHOD("get_out"), &PlumeSortNative::get_out);
 	ClassDB::bind_method(D_METHOD("get_live"), &PlumeSortNative::get_live);

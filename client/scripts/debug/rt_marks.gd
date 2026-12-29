@@ -10,6 +10,8 @@ extends RefCounted
 ## (frame_post_draw can't time it: with the render thread on its own Godot emits it deferred, on the main thread).
 ## Nothing is kept unless `on` (set by the stutter probe).
 
+const Workers := preload("res://scripts/world/workers.gd")
+
 static var on := false
 ## A frame whose biggest mark cost is at least this keeps its whole sequence (`rtm_seq`).
 const SEQ_MS := 20.0
@@ -91,10 +93,11 @@ static func phase(out: Dictionary) -> void:
 static var _rt_jobs: Array = []
 
 
-## WorkerThreadPool.add_task, and while `on` the task notes when it ran on the render thread and for how long.
+## workers.gd add_droppable (what comes through here is of no use to a closing program), and while `on` the task notes
+## when it ran on the render thread and for how long.
 static func add_task(fn: Callable, high := false, label := "") -> int:
 	if not on:
-		return WorkerThreadPool.add_task(fn, high, label)
+		return Workers.add_droppable(fn, high, label)
 	var mutex := _mutex
 	var jobs := _rt_jobs
 	var name := label if label != "" else "?"
@@ -106,7 +109,7 @@ static func add_task(fn: Callable, high := false, label := "") -> int:
 			mutex.lock()
 			jobs.append([name, Time.get_ticks_usec() - t])
 			mutex.unlock()
-	return WorkerThreadPool.add_task(wrapped, high, label)
+	return Workers.add_droppable(wrapped, high, label)
 
 
 ## The frame's `rt_jobs` {label: ms} (tasks that finished on the render thread since the last call) and `rt_jobs_n`.

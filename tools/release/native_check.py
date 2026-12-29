@@ -1,20 +1,25 @@
 """Reads a built native library's file format and exported symbols without running it, for the
 libraries this PC can build but not load (client/native/belt_sim/build_cross.py: Linux .so, macOS
-.dylib, Windows ARM64 .dll). ELF (.dynsym, DT_NEEDED, the highest GLIBC_ version needed), Mach-O
-(thin or universal: the export trie, minimum macOS, code signature per slice) and PE (export table,
+.dylib, Windows ARM64 .dll). ELF (.dynsym, DT_NEEDED, the highest GLIBC_ version needed, whether it stays
+loaded to the program's end), Mach-O (thin or universal: the export trie, minimum macOS, code signature per slice) and PE (export table,
 imported DLLs).
 
-    python tools/release/native_check.py <library>... [--symbol belt_sim_library_init]
+    python tools/release/native_check.py <library>... [--symbol belt_sim_library_init] [--sources <folder>]
 
-Prints one line per library (per slice for a universal Mach-O); exit 1 if one is unreadable or lacks
-the symbol.
+Prints one line per library (per slice for a universal Mach-O); exit 1 if one is unreadable, lacks the
+symbol, is a Linux one that can be unloaded or was not built from the sources beside it (problem()): a library somebody
+forgot to build again loads as ever, without every repair made since. So each build puts the sources' mark into the
+library (source_mark(), client/native/belt_sim/SConstruct), and it must be the mark of the sources here.
 """
 import argparse
+import hashlib
 import pathlib
+import re
 import struct
 import sys
 
 ENTRY = "belt_sim_library_init"
+SOURCES = pathlib.Path(__file__).resolve().parents[2] / "client" / "native" / "belt_sim" / "src"
 
 ELF_MACHINES = {0x3E: "x86_64", 0xB7: "arm64"}
 MACHO_CPUS = {0x01000007: "x86_64", 0x0100000C: "arm64"}
@@ -50,7 +55,7 @@ def read_elf(data):
         name, stype, _flags, _addr, off, size, link, _info, _align, entsize = struct.unpack_from(
             "<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
         sections.append((stype, off, size, link, entsize))
-    exports, needed, glibc = [], [], []
+    exports, needed, glibc, flags_1 = [], [], [], 0
     for stype, off, size, link, entsize in sections:
         if stype == 11:  # SHT_DYNSYM
             strtab = sections[link][1]
@@ -64,6 +69,8 @@ def read_elf(data):
                 tag, val = struct.unpack_from("<qQ", data, off + j * 16)
                 if tag == 1:  # DT_NEEDED
                     needed.append(_cstr(data, strtab + val))
+                elif tag == 0x6FFFFFFB:  # DT_FLAGS_1
+                    flags_1 = val
         elif stype == 0x6FFFFFFE:  # SHT_GNU_verneed
             strtab = sections[link][1]
             pos = off
@@ -79,7 +86,8 @@ def read_elf(data):
                 pos += nxt
     versions = [tuple(int(x) for x in v[6:].split(".")) for v in glibc if v.startswith("GLIBC_") and v[6:7].isdigit()]
     info = {"format": "ELF shared object" if e_type == 3 else f"ELF type {e_type}",
-            "arch": ELF_MACHINES.get(e_machine, hex(e_machine)), "exports": exports, "needs": needed}
+            "arch": ELF_MACHINES.get(e_machine, hex(e_machine)), "exports": exports, "needs": needed,
+            "stays": bool(flags_1 & 0x8)}  # DF_1_NODELETE
     if versions:
         info["glibc"] = ".".join(str(x) for x in max(versions))
     return [info]
@@ -148,6 +156,7 @@ def read_macho(data):
             _cpu, _sub, off, size, _align = struct.unpack_from(">iiIII", data, 8 + i * 20)
             info = _thin_macho(data[off:off + size])
             info["format"] = "universal " + info["format"]
+            info["bytes"] = data[off:off + size]
             out.append(info)
         return out
     return [_thin_macho(data)]
@@ -195,18 +204,60 @@ def read_pe(data):
 
 
 def read(path):
-    """[info per slice]: format, arch, exports, needs, and glibc / macos / signed where they apply."""
+    """[info per slice]: format, arch, exports, needs, bytes, and glibc / stays / macos / signed where they apply."""
     data = pathlib.Path(path).read_bytes()
     if data[:4] == b"\x7fELF":
-        return read_elf(data)
-    if data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
-        return read_macho(data)
-    if data[:2] == b"MZ":
-        return read_pe(data)
-    raise ValueError("not ELF, Mach-O or PE")
+        infos = read_elf(data)
+    elif data[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+        infos = read_macho(data)
+    elif data[:2] == b"MZ":
+        infos = read_pe(data)
+    else:
+        raise ValueError("not ELF, Mach-O or PE")
+    for info in infos:
+        info.setdefault("bytes", data)
+    return infos
 
 
-def describe(path, symbol=ENTRY):
+# The mark of the sources a library was built from --------------------------------------------------
+
+MARK = "zenith-src:"
+
+
+def source_mark(sources=SOURCES):
+    """"zenith-src:<sha256>" of the C++ sources: every source and header's path inside `sources` and its text, line ends
+    read as LF, so it is the same on every machine and checkout. "" without sources. The build puts it into the library
+    (client/native/belt_sim/SConstruct)."""
+    sources = pathlib.Path(sources)
+    if not (sources / "register_types.cpp").is_file():
+        return ""
+    files = {p.relative_to(sources).as_posix(): p for p in sources.rglob("*") if p.suffix in (".c", ".cpp", ".h", ".hpp", ".inc")}
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        data = files[name].read_bytes().replace(b"\r\n", b"\n")
+        digest.update(f"{name}\0{len(data)}\0".encode() + data)
+    return MARK + digest.hexdigest()
+
+
+def problem(info, symbol=ENTRY, sources=SOURCES):
+    """Why a slice can't ship, or "". Without `sources` (None) its mark isn't compared."""
+    if symbol not in info["exports"]:
+        return f"does not export {symbol}"
+    if not info.get("stays", True):
+        return "can be unloaded, and Zenith then dies with signal 11 at its end (client/native/belt_sim/SConstruct: -z nodelete)"
+    if sources is None:
+        return ""
+    mark = source_mark(sources)
+    if not mark:
+        return f"cannot be checked: no sources in {pathlib.Path(sources).name}"
+    if mark.encode() in info["bytes"]:
+        return ""
+    found = re.search(MARK.encode() + rb"([0-9a-f]{64})", info["bytes"])
+    had = f"its mark is {found.group(1).decode()[:12]}" if found else "it has no mark"
+    return f"was not built from these sources: {had}, the sources' is {mark[len(MARK):][:12]}. Build it again"
+
+
+def describe(path, symbol=ENTRY, sources=SOURCES):
     """(ok, [line per slice])."""
     path = pathlib.Path(path)
     try:
@@ -217,10 +268,13 @@ def describe(path, symbol=ENTRY):
     size = path.stat().st_size
     for info in infos:
         has = symbol in info["exports"]
-        ok = ok and has
-        extra = []
+        why = problem(info, symbol, sources)
+        ok = ok and not why
+        extra = [f"OLD: it {why}"] if why.startswith(("was not built", "cannot be checked")) else []
         if "glibc" in info:
             extra.append(f"needs GLIBC {info['glibc']}")
+        if "stays" in info:
+            extra.append("stays loaded" if info["stays"] else "CAN BE UNLOADED (-z nodelete is missing)")
         if info.get("macos"):
             extra.append(f"macOS {info['macos']}+")
         if "signed" in info:
@@ -236,10 +290,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("libraries", nargs="+")
     parser.add_argument("--symbol", default=ENTRY)
+    parser.add_argument("--sources", type=pathlib.Path, default=SOURCES, help="the C++ sources it must be built from")
     args = parser.parse_args()
     bad = False
     for lib in args.libraries:
-        ok, lines = describe(lib, args.symbol)
+        ok, lines = describe(lib, args.symbol, args.sources)
         bad = bad or not ok
         for line in lines:
             print(line)

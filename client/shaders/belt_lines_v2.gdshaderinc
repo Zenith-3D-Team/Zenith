@@ -10,7 +10,11 @@
 //                    empty:   t3.x == 0.0
 //   f3d_v2_blocks  Texture2DArray (256 x 1 = 64 blocks/layer, 4 texels/block, 4 KB/layer):
 //                    t0 [line, n_kf, 0, 0], t1..t3: up to 4 keyframes (t_rel, p, v) x 4
-//   f3d_v2_lines   Texture2D (width 1024, 1 texel/line): [first_piece, piece_count, length, drawn]
+//   f3d_v2_lines   Texture2D (width 1024, 1 texel/line): [first_piece, piece_count, length, blend]: blend 0 = line not drawn,
+//                    else how far (1/256 tile) an item may get on along the line in the clock's tick and be blended
+//                    (BeltLinesDrawNative::blend_limit_for(), --belt-blend-limit; 128 = every line's limit before, and
+//                    so is 1, a library's from before the switch); backward at most 40 (BLEND_BACK), no belt moves so;
+//                    a longer step on the line stands at the first tick's place till the next tick
 //   f3d_v2_geo     Texture2D (width 1024): pieces [off, length, first_pt_texel, n_pts (+1024 hidden)]
 //                    followed by even-aligned points, 2 points per texel [x0, z0, x1, z1]
 //   f3d_v2_params  vec4(clock_rel, height, pts_start_texel, line_count)
@@ -393,8 +397,13 @@ bool v2_place_slot_fast(int slot, float item_yaw, float pile_turn, bool skip_pil
 			}
 			if (line1 >= 0 && line1 < n_lines) {
 				float p1 = bp1_y + e1.y;
-				if (line1 == line0 && abs(p1 - p0) <= 128.0) {
+				float gap = abs(p1 - p0);
+				float limit = L0.w < 2.0 ? 128.0 : L0.w;
+				float blend_reach = p1 > p0 && limit < 128.0 ? min(limit, 40.0) : limit;
+				if (line1 == line0 && gap <= blend_reach) {
 					w = v2_line_point_Lp(line0, L0, p0 + (p1 - p0) * frac, ppos);
+				} else if (line1 == line0 && gap <= 128.0) {
+					w = v2_line_point_Lp(line0, L0, p0, ppos);
 				} else {
 					vec2 ppos_a;
 					vec2 ppos_b;
@@ -403,6 +412,9 @@ bool v2_place_slot_fast(int slot, float item_yaw, float pile_turn, bool skip_pil
 					vec4 wb = v2_line_point_Lp(line1, L1, p1, ppos_b);
 					vec2 dj = wb.xz - wa.xz;
 					float jlim = abs(f3d_v2_jump);
+					if (line1 == line0 && limit < 128.0) {
+						jlim = jlim > 0.0 ? min(jlim, limit / 256.0) : limit / 256.0;
+					}
 					if (jlim > 0.0 && dot(dj, dj) > jlim * jlim) {
 						bool pick_b = (f3d_v2_jump > 0.0 && frac >= 0.5);
 						w = pick_b ? wb : wa;
@@ -482,7 +494,8 @@ bool v2_place_slot(int slot, float item_yaw, float pile_turn, out vec3 out_pos, 
 	if (line0 < 0 || line0 >= n_lines) {
 		return false;
 	}
-	if (v2_texel(f3d_v2_lines, line0).w < 0.5) {
+	vec4 L0 = v2_texel(f3d_v2_lines, line0);
+	if (L0.w < 0.5) {
 		return false;
 	}
 	float p0 = bp0.y + e0.y;
@@ -496,8 +509,13 @@ bool v2_place_slot(int slot, float item_yaw, float pile_turn, out vec3 out_pos, 
 			int line1 = int(bp1.x + 0.5);
 			if (line1 >= 0 && line1 < n_lines) {
 				float p1 = bp1.y + e1.y;
-				if (line1 == line0 && abs(p1 - p0) <= 128.0) {
+				float gap = abs(p1 - p0);
+				float limit = L0.w < 2.0 ? 128.0 : L0.w;
+				float blend_reach = p1 > p0 && limit < 128.0 ? min(limit, 40.0) : limit;
+				if (line1 == line0 && gap <= blend_reach) {
 					w = v2_line_point_p(line0, p0 + (p1 - p0) * frac, ppos);
+				} else if (line1 == line0 && gap <= 128.0) {
+					w = v2_line_point_p(line0, p0, ppos);
 				} else {
 					vec2 ppos_a;
 					vec2 ppos_b;
@@ -505,6 +523,9 @@ bool v2_place_slot(int slot, float item_yaw, float pile_turn, out vec3 out_pos, 
 					vec4 wb = v2_line_point_p(line1, p1, ppos_b);
 					vec2 dj = wb.xz - wa.xz;
 					float jlim = abs(f3d_v2_jump);
+					if (line1 == line0 && limit < 128.0) {
+						jlim = jlim > 0.0 ? min(jlim, limit / 256.0) : limit / 256.0;
+					}
 					if (jlim > 0.0 && dot(dj, dj) > jlim * jlim) {
 						bool pick_b = (f3d_v2_jump > 0.0 && frac >= 0.5);
 						w = pick_b ? wb : wa;

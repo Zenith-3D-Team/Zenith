@@ -81,6 +81,8 @@ def main() -> int:
         base = pathlib.Path(tmp).resolve()
         main_repo, wt = make_world(base)
         env: dict = {}
+        for name in (tp.ENV_MODELS, tp.ENV_CACHE, tp.ENV_ADDONS, tp.ENV_EXTRA_PACKS):  # tp.main() below reads the real environment
+            os.environ.pop(name, None)
 
         # Main checkout found from the worktree.
         check("main checkout found from a worktree", same(tp.main_checkout(wt), main_repo), str(tp.main_checkout(wt)))
@@ -155,7 +157,7 @@ def main() -> int:
         # Extra packs in main/models: isolated into art-src/test-profile/models-zenith/ via hard link.
         zenith_only = main_repo.joinpath(*tp.ZENITH_ONLY_REL)
         (main_repo / "models" / "Cozy").mkdir()
-        (main_repo / "models" / "GrimIndustrial.zip").write_bytes(b"PK")
+        (main_repo / "models" / "Rustic.zip").write_bytes(b"PK")
         p = tp.resolve("shipped", wt, env={})
         check("extra packs in main/models: --models-dir uses models-zenith/",
               same(arg(p, "--models-dir="), zenith_only), str(p["args"]))
@@ -166,8 +168,8 @@ def main() -> int:
               and os.path.samefile(main_repo / "models" / "Zenith.zip", zenith_only / "Zenith.zip")
               and [x.name for x in zenith_only.iterdir()] == ["Zenith.zip"])
         check("extra packs recorded sorted in models_excluded and named on line",
-              p.get("models_excluded") == ["Cozy", "GrimIndustrial.zip"]
-              and "excluded packs: Cozy, GrimIndustrial.zip" in p["line"], p["line"])
+              p.get("models_excluded") == ["Cozy", "Rustic.zip"]
+              and "excluded packs: Cozy, Rustic.zip" in p["line"], p["line"])
         p_main = tp.resolve("shipped", main_repo, env={})
         check("extra packs when run from main checkout: also uses models-zenith/ + shared cache",
               same(arg(p_main, "--models-dir="), zenith_only)
@@ -179,7 +181,7 @@ def main() -> int:
         check("ZENITH_TEST_EXTRA_PACKS=1 keeps full main/models folder",
               same(arg(p, "--models-dir="), main_repo / "models") and not zenith_only.exists(), str(p["args"]))
         check("ZENITH_TEST_EXTRA_PACKS=1 keeps models_extra and no models_excluded",
-              "models_excluded" not in p and p.get("models_extra") == ["Cozy", "GrimIndustrial.zip"]
+              "models_excluded" not in p and p.get("models_extra") == ["Cozy", "Rustic.zip"]
               and "+2 other file(s) in the models folder" in p["line"], p["line"])
 
         # Explicit ZENITH_MODELS_DIR and config["models_dir"] win unchanged even with extra packs.
@@ -328,7 +330,7 @@ def main() -> int:
         except SystemExit as e:
             check("extra files without Zenith.zip: for_tool stops cleanly", "Zenith" in str(e), str(e))
         (main_repo / "models" / "Cozy").rmdir()
-        (main_repo / "models" / "GrimIndustrial.zip").unlink()
+        (main_repo / "models" / "Rustic.zip").unlink()
 
         # Missing parts: incomplete, never raises.
         (main_repo / "models").rmdir()
@@ -446,10 +448,12 @@ def main() -> int:
     # The real package.py's lists parse (the release stays the only list).
     in_repo, bundled = tp.release_addons(TOOLS.parent)
     bundled_ids = [tp.bundled_id(e["repo"]) for e in bundled]
-    check("the repo's package.py lists read", in_repo == {"tooltips": {"path": "addons/tooltips", "default_on": False}}
-          and "cinematic-shaders" in bundled_ids and "terrain-elevation" in bundled_ids, f"{in_repo} {bundled}")
+    check("the repo's package.py lists read", in_repo == {}
+          and "tooltips" in bundled_ids and "cinematic-shaders" in bundled_ids and "terrain-elevation" in bundled_ids, f"{in_repo} {bundled}")
     known = [tp.bundled_id(e["repo"]) for e in tp.known_repos(TOOLS.parent)]
-    check("OTHER_ADDONS empty at present: known repos are the bundled ones", sorted(known) == sorted(bundled_ids), str(known))
+    looks = ["cozy-shaders", "grim-industrial", "cell-shaded-shaders"]
+    check("known repos: the bundled ones, then the three looks, which aren't in the downloads",
+          sorted(known) == sorted(bundled_ids + looks) and not set(looks) & set(bundled_ids), str(known))
     check("repo_name_for: from the lists and by the convention",
           tp.repo_name_for("terrain-elevation", TOOLS.parent) == "Zenith-3D-Team/Terrain-Elevation"
           and tp.repo_name_for("new-thing", TOOLS.parent) == "Zenith-New-Thing")

@@ -27,6 +27,7 @@ const DepthIcon := preload("res://shaders/billboard_icon_depth.gdshader")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const Settings := preload("res://scripts/menu/settings.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const GpuShader := preload("res://shaders/alt_icons.gdshader")
 const Switches := preload("res://scripts/switches.gd")
@@ -147,7 +148,7 @@ var _quads_used := 0
 ## First person, this frame: each machine's (its icons' point across the ground) [distance its
 ## cells sort at, cells placed so far].
 var _quad_machines := {}
-## The remote view's fog (the player's remote_fog): no icons for what no radar sees (G18).
+## The player's remote_fog supplies both radar coverage and the normal exploration mask.
 var _fog: Node = null
 
 
@@ -366,6 +367,35 @@ var _in_view_chunks: Array[Vector2i] = []
 var _in_view_dict := {}  # Vector2i -> bool (for uncached fallback path)
 
 
+## Factorio's "Show combinator settings in Alt-mode": constant combinators' signals are drawn.
+var _combinators := false
+
+
+func _enter_tree() -> void:
+	_combinators = bool(Settings.get_value("interface", "alt_combinators"))
+	Settings.listen(_on_setting)
+
+
+func _on_setting(section: String, key: String) -> void:
+	if section != "interface" or key != "alt_combinators":
+		return
+	_combinators = bool(Settings.get_value("interface", "alt_combinators"))
+	if is_instance_valid(_wired_world):
+		for c: Vector2i in _wired_world.chunks:
+			if not _wired_world.chunks[c].alt.is_empty():
+				_on_world_alt_changed(c)
+
+
+## The record's icon (WorldMirror.alt_icon), [] for a constant combinator while the setting is off.
+func _icon_shown(world, r: WorldMirror.Rec) -> Array:
+	var icon := WorldMirror.alt_icon(r)
+	if not _combinators and not icon.is_empty():
+		var proto = world.protos.entity(_shown_proto_id(world, r))
+		if proto != null and proto.type == "constant-combinator":
+			return []
+	return icon
+
+
 func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -387,6 +417,7 @@ func _ready() -> void:
 
 
 func _exit_tree() -> void:
+	Settings.unlisten(_on_setting)
 	if _bridge_connected and Bridge != null and Bridge.message_received.is_connected(_on_bridge_message):
 		Bridge.message_received.disconnect(_on_bridge_message)
 	_bridge_connected = false
@@ -626,7 +657,18 @@ static func _is_hover_only(world, hovered: Variant) -> Variant:
 	return null
 
 
+static func _exploring(fog: Node) -> bool:
+	return fog != null and fog.has_method("exploring") and bool(fog.exploring())
+
+
+static func _mist_visible(mist: Node, c: Vector2i) -> bool:
+	return mist == null or bool(mist.seen(Vector2(c) * 32.0 + Vector2(16, 16)))
+
+
 static func _fog_state_key(fog: Node) -> Array:
+	# Only remote radar fog needs CPU projection. Exploration masks the GPU batches by chunk.
+	if _exploring(fog):
+		return [false, int(fog.exploration_revision)]
 	if fog == null or not fog.has_method("hiding") or not bool(fog.hiding()):
 		return [false]
 	return [true, fog.get("_origin"), fog.get("_drawn"), fog.get("_roboports_drawn"),
@@ -867,9 +909,10 @@ func collect() -> void:
 	var eprops_size: int = (model.eprops as Dictionary).size() if ("eprops" in model and model.eprops is Dictionary) else 0
 	var lift := GroundHeight.lift_range()
 	_in_view_chunks.clear()
+	var mist: Node = _fog if _exploring(_fog) else null
 	if not _gpu_live:
 		for c: Vector2i in world.chunks:
-			if _chunk_in_view_lift(c, planes, lift):
+			if _chunk_in_view_lift(c, planes, lift) and _mist_visible(mist, c):
 				_in_view_chunks.append(c)
 	_resolve_pending_aiu(world)
 	var parent: Node = world.get_parent()
@@ -889,7 +932,7 @@ func collect() -> void:
 	var cam_fwd := -camera.global_basis.z
 	var min_px := float(Kit.px(4))
 	var max_px := float(Kit.px(40))
-	if _gpu_live and hovered_beacon != null:
+	if _gpu_live and hovered_beacon != null and _mist_visible(mist, hovered_beacon.chunk):
 		# On the card everything but the hovered beacon's modules (and the movers below).
 		var hb: WorldMirror.Rec = hovered_beacon
 		if incremental and _inc_chunk_needs(world, hb.chunk):
@@ -959,6 +1002,9 @@ func collect() -> void:
 		for c_old in _inc_stamp.keys():
 			if not world.chunks.has(c_old):
 				_inc_build_chunk(world, c_old, fluids_layer)
+	# Static caches were checked once per chunk. Moving anchors need their current tile.
+	if mist != null:
+		fog_node = mist
 	_emit_moving_machines(world, camera, planes, lift, fog_node, cam_pos, cam_right, cam_fwd, min_px, max_px, vp_w, vp_h, gfx_gen, icons_ver)
 	_emit_robot_cargo(world, camera, planes, lift, fog_node, cam_pos, cam_right, cam_fwd, min_px, max_px, vp_w, vp_h)
 	if icon_order and not _in_3d:
@@ -1000,7 +1046,11 @@ func collect() -> void:
 
 func _collect_uncached(world, camera: Camera3D, planes: Array[Plane]) -> void:
 	_in_view_dict.clear()
+	var mist: Node = _fog if _exploring(_fog) else null
 	for c in world.chunks:
+		if not _mist_visible(mist, c):
+			_in_view_dict[c] = false
+			continue
 		var cv = world.chunks[c]
 		if cv.alt.is_empty():
 			continue
@@ -1010,7 +1060,7 @@ func _collect_uncached(world, camera: Camera3D, planes: Array[Plane]) -> void:
 			continue
 		for key in cv.alt:
 			var r: WorldMirror.Rec = cv.alt[key]
-			var icon := WorldMirror.alt_icon(r)
+			var icon := _icon_shown(world, r)
 			if icon.is_empty():
 				continue
 			var textures: Array[Texture2D] = []
@@ -1027,7 +1077,7 @@ func _collect_uncached(world, camera: Camera3D, planes: Array[Plane]) -> void:
 		_draw_fluids(world, camera, fluids_layer, planes, _in_view_dict)
 	var vp_rect := get_viewport_rect() if is_inside_tree() else Rect2()
 	var fog_node: Node = _fog if (_fog != null and _fog.has_method("hiding") and bool(_fog.hiding())) else null
-	_emit_robot_cargo(world, camera, planes, GroundHeight.lift_range(), fog_node,
+	_emit_robot_cargo(world, camera, planes, GroundHeight.lift_range(), mist if mist != null else fog_node,
 		camera.global_position, camera.global_basis.x, -camera.global_basis.z,
 		float(Kit.px(4)), float(Kit.px(40)), vp_rect.size.x, vp_rect.size.y)
 	if icon_order and not _in_3d:
@@ -1499,7 +1549,7 @@ func _build_chunk_alt_cache(world, c: Vector2i, cv, gh_ver: int, eprops_size: in
 	cc.use_spec = use_spec
 	for key in cv.alt:
 		var r: WorldMirror.Rec = cv.alt[key]
-		var icon := WorldMirror.alt_icon(r)
+		var icon := _icon_shown(world, r)
 		if icon.is_empty():
 			continue
 		var proto = world.protos.entity(_shown_proto_id(world, r))
@@ -2999,6 +3049,8 @@ var _gpu_images: Array[Image] = []
 var _gpu_tex_from := 0  # the first layer not yet on the card
 var _gpu_blank: Image = null
 var _gpu_chunks := {}  # Vector2i -> GpuChunk
+var _gpu_masked := {}  # Suppressed icon batches only, so an exploration update skips empty terrain.
+var _gpu_exploration_rev := -1
 var _gpu_order_dirty := true
 var _gpu_buffer_dirty := true
 var _gpu_alloc := -1
@@ -3140,6 +3192,7 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 			_gpu_reset_layers()
 		if _gpu_global_key.is_empty() or _gpu_global_key[0] != world:
 			_gpu_chunks.clear()
+			_gpu_masked.clear()
 			if _gpu_nat != null:
 				_gpu_nat.call("clear")
 			_gpu_order_dirty = true
@@ -3173,6 +3226,8 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 			for c in _gpu_chunks:
 				if not world.chunks.has(c):
 					_gpu_check[c] = true
+	var mist: Node = fog_node if _exploring(fog_node) else null
+	_gpu_sync_exploration(mist)
 	# The view turned: sort again.
 	var turned := _gpu_fwd == Vector3.ZERO or fwd.angle_to(_gpu_fwd) > deg_to_rad(GPU_RESORT_DEG) \
 		or (fwd == _gpu_prev_fwd and fwd.angle_to(_gpu_fwd) > 0.0001)
@@ -3192,7 +3247,7 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 				if incremental and Time.get_ticks_usec() - t0 > ALT_VIEW_BUDGET_USEC and (_inc_has_dirty(c) or _gh_dirty.has(c)):
 					continue
 				_gpu_check.erase(c)
-				_gpu_update_chunk(world, c, fluids_layer, gh_ver, eprops_size, gfx_gen, icons_ver)
+				_gpu_update_chunk(world, c, fluids_layer, gh_ver, eprops_size, gfx_gen, icons_ver, mist)
 		var t_far := Time.get_ticks_usec()
 		Probing.add("alt_view", t0)
 		for c: Vector2i in keys:
@@ -3200,7 +3255,7 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 				break
 			if _gpu_check.has(c):
 				_gpu_check.erase(c)
-				_gpu_update_chunk(world, c, fluids_layer, gh_ver, eprops_size, gfx_gen, icons_ver)
+				_gpu_update_chunk(world, c, fluids_layer, gh_ver, eprops_size, gfx_gen, icons_ver, mist)
 		Probing.add("alt_far", t_far)
 	_gpu_sync_movers(world, fog_node, gfx_gen, icons_ver, gh_ver)
 	var t_layers := Time.get_ticks_usec()
@@ -3214,6 +3269,26 @@ func _gpu_sync(world, camera: Camera3D, fluids_layer, gh_ver: int, gfx_gen: int,
 		var t_up := Time.get_ticks_usec()
 		_gpu_upload()
 		Probing.add("alt_upload", t_up)
+
+
+## Remove newly hidden icons immediately, even when the incremental rebuild budget is exhausted.
+## Revealed batches rejoin the regular queue, using the cached icon data.
+func _gpu_sync_exploration(mist: Node) -> void:
+	var revision := int(mist.exploration_revision) if mist != null else -1
+	if revision == _gpu_exploration_rev:
+		return
+	_gpu_exploration_rev = revision
+	for c: Vector2i in _gpu_masked.keys():
+		if _mist_visible(mist, c):
+			_gpu_masked.erase(c)
+			_gpu_check[c] = true
+	if mist != null:
+		for c: Vector2i in _gpu_chunks.keys():
+			if not _mist_visible(mist, c):
+				_gpu_masked[c] = true
+				_gpu_chunks.erase(c)
+				_gpu_nat.call("erase_chunk", c)
+				_gpu_order_dirty = true
 
 
 ## --alt-quiet-builds: chunks changed under their stamps (the recipes' cache's, the kinds') or gone looked at again,
@@ -3281,7 +3356,8 @@ func _gpu_ensure(world, fluids_layer, gh_ver: int, eprops_size: int, gfx_gen: in
 
 ## One chunk's instances, from its four caches (the alt cache rebuilt here when out of date, as collect()
 ## does for a chunk in view), rebuilt only when what they hold changed or the view turned.
-func _gpu_update_chunk(world, c: Vector2i, fluids_layer, gh_ver: int, eprops_size: int, gfx_gen: int, icons_ver: int) -> void:
+func _gpu_update_chunk(world, c: Vector2i, fluids_layer, gh_ver: int, eprops_size: int, gfx_gen: int, icons_ver: int,
+		mist: Node = null) -> void:
 	var cv = world.chunks.get(c)
 	var caches: Array = []
 	var rl := _relift_on()
@@ -3311,6 +3387,13 @@ func _gpu_update_chunk(world, c: Vector2i, fluids_layer, gh_ver: int, eprops_siz
 		_dirty_alt_chunks.erase(c)
 		if incremental:
 			_inc_build_chunk(world, c, fluids_layer)
+	_gpu_masked.erase(c)
+	if not _mist_visible(mist, c):
+		for cc: ChunkCache in caches:
+			if cc != null and not cc.ent_anchor.is_empty():
+				_gpu_masked[c] = true
+				break
+		return
 	var gc: GpuChunk = _gpu_chunks.get(c)
 	# --alt-relift: the same caches as when this chunk was last sent (none built again, none lifted to anywhere
 	# new) and the same pictures' layers or view: nothing to hash.
@@ -3418,7 +3501,7 @@ func _gpu_sync_movers(world, fog_node: Node, gfx_gen: int, icons_ver: int, gh_ve
 	var movers = player.get("movers") if player != null else null
 	if movers == null:
 		return
-	var has_fog := fog_node != null and fog_node.has_method("hiding") and bool(fog_node.hiding())
+	var has_fog := _exploring(fog_node) or (fog_node != null and fog_node.has_method("hiding") and bool(fog_node.hiding()))
 	var anc := PackedVector3Array()
 	var rf := PackedFloat32Array()
 	var st := PackedInt32Array()

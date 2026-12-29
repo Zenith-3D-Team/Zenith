@@ -263,6 +263,26 @@ func _test_mipmaps_and_sizes(comp: Object) -> void:
 	var out3: Image = comp.call(&"compress_image", src_img, true, true) as Image
 	check(out1 != null and out1.get_format() == Image.FORMAT_DXT1 and out1.has_mipmaps(), "compress_image(false) returns mipmapped DXT1")
 	check(out3 != null and out3.get_format() == Image.FORMAT_DXT5 and out3.has_mipmaps(), "compress_image(true) returns mipmapped DXT5")
+	# compress_cutout: the same where the picture is, one mean colour where it is empty.
+	var cut_fill := func(x: int, y: int) -> Color:
+		return Color8(40 + x * 6, 90 + y * 4, 30, 255 if x < 14 else 0)
+	var cut_img := Image.create_from_data(32, 16, false, Image.FORMAT_RGBA8, _rgba_bytes(32, 16, cut_fill))
+	var cut: Image = comp.call(&"compress_cutout", cut_img, false) as Image
+	var whole: Image = comp.call(&"compress_image", cut_img, true, false) as Image
+	check(cut != null and cut.get_format() == Image.FORMAT_DXT5 and not cut.has_mipmaps() and cut.get_data_size() == 32 * 16, "compress_cutout returns DXT5")
+	if cut != null and cut.decompress() == OK and whole.decompress() == OK:
+		var same := true
+		var clear := true
+		for y in 16:
+			for x in 32:
+				if x < 16:
+					same = same and cut.get_pixel(x, y) == whole.get_pixel(x, y)
+				else:
+					var p := cut.get_pixel(x, y)
+					var mean := Color8(40 + (x / 4 * 4) * 6 + 9, 90 + (y / 4 * 4) * 4 + 6, 30)
+					clear = clear and p.a == 0.0 and absf(p.r - mean.r) < 0.03 and absf(p.g - mean.g) < 0.03 and absf(p.b - mean.b) < 0.03
+		check(same, "compress_cutout: blocks with something in them as compress_image")
+		check(clear, "compress_cutout: empty blocks stay empty, in the mean of their colours")
 	src_img.generate_mipmaps()
 	var out_premips: Image = comp.call(&"compress_image", src_img, false, true) as Image
 	check(out_premips != null and out_premips.get_format() == Image.FORMAT_DXT1 and out_premips.has_mipmaps() and out_premips.decompress() == OK,

@@ -44,4 +44,8 @@ static func _exists(path: String) -> bool:
 static func is_link(path: String) -> bool:
 	path = path.replace("\\", "/").trim_suffix("/")
 	var parent := DirAccess.open(path.get_base_dir())
-	return parent != null and parent.is_link(path.get_file())
+	if parent != null:
+		return parent.is_link(path.get_file())
+	# Windows may not open a folder with a very long path, yet can tell what is in it.
+	var any := DirAccess.open("user://")
+	return any != null and any.is_link(path)

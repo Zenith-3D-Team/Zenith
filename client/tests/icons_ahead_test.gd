@@ -113,8 +113,12 @@ func _run() -> void:
 		_check((ahead == null) == (main_read == null), "%s: worker and main thread agree on having an icon" % t)
 		_check(_pixels(ahead) == _pixels(main_read), "%s: the same picture" % t)
 		_check(GuiAssets.tech_icon(t) == ahead if ahead != null else true, "%s: tech_icon draws the read-ahead texture" % t)
+	# (Without an install there is no picture to compare: Kit draws a colour swatch where _main_item has none.)
+	if not have_install:
+		print("skip: no Factorio install: the worker's item icons against the main thread's not checked")
 	for n in ["iron-plate", "iron-gear-wheel", "basic-oil-processing"]:
-		_check(_pixels(Kit.item_icon(n)) == _pixels(_main_item(n)), "%s: the worker's item icon is the main thread's" % n)
+		if have_install:
+			_check(_pixels(Kit.item_icon(n)) == _pixels(_main_item(n)), "%s: the worker's item icon is the main thread's" % n)
 	if have_install:
 		_check(ItemIcons.texture_for_kind("technology", "automation") != null, "the install's automation icon")
 		_check(ItemIcons.texture_for_kind("technology", "mining-productivity-1") != null, "a composed (badged) icon")

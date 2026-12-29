@@ -1564,7 +1564,7 @@ func _performance() -> void:
 		"leaf cards' roughness skips the weathering, so the SSAO prepass stays cheap in forests")
 	# D6: a model's first appearance is made on a worker thread. Its chunk leaves it out meanwhile
 	# (nothing blocks the frame), and draws it when built again once the model is ready.
-	var fresh := "cryogenic-plant"
+	var fresh := "biochamber"  # (on neither built-in menu backdrop, which other sections draw)
 	if ModelLibrary._cache.has(fresh):
 		check(false, "the test needs %s not made yet" % fresh)
 	var lprotos := ProtoDB.new()

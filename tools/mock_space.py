@@ -61,12 +61,34 @@ def section(filters, i=1):
     return {"i": i, "g": "", "on": 1, "m": 1, "man": 1, "f": filters}
 
 
+def counted(secs):
+    """Logistic sections as they are sent: each with `n`, how many requests it holds."""
+    return [{**sec, "n": len(sec["f"])} for sec in secs]
+
+
+def as_list(secs, msg):
+    """A set_section with one request changed (`was`, `now`) as the same with the section's whole list `f`."""
+    was, now, i = msg.get("was"), msg.get("now"), int(msg.get("i", 0))
+    if not (isinstance(was, list) or isinstance(now, list)) or not 1 <= i <= len(secs):
+        return msg
+    out = [list(f) for f in secs[i - 1]["f"]]
+    if isinstance(was, list):
+        at = next((k for k, f in enumerate(out) if f[:2] + f[6:] == was[:2] + was[6:]), None)
+        if at is None:
+            return msg
+        out[at:at + 1] = [now] if isinstance(now, list) else []
+    else:
+        out.append(now)
+    return {**msg, "f": out}
+
+
 class Space:
     def __init__(self, server, destinations, planets):
         self.s = server
         self._destinations, self.planets = destinations, planets
         self.silo = None
         self.pad = None
+        self.rocket_wins = False  # the first rocket to leave wins the game (--first-rocket-wins)
         self.launches = []   # [{"at": tick, "x", "y", "rocket": mover unit, "pod": mover unit}]
         self.sent_chunks = False
         self.sent_quality = False
@@ -108,6 +130,7 @@ class Space:
         elif kind == "collector":
             m["inv"] = {"output": {"metallic-asteroid-chunk": 3, "carbonic-asteroid-chunk": 1}}
             m["col"] = {"n": 3, "f": ["metallic-asteroid-chunk", "", ""]}
+            m["bar"] = 39
         return m
 
     def destinations(self):
@@ -128,7 +151,7 @@ class Space:
                      "fuel": [["thruster-fuel", 1600, 2000], ["thruster-oxidizer", 1400, 2000]],
                      "sched": {"current": pf["sched"]["c"] if pf["sched"] else 0, "records": records, "group": "",
                                "interrupts": m["interrupts"]},
-                     "sec": m["sec"], "prov": m["prov"], "reqc": m.get("reqc", 1), "dest": self.destinations()})
+                     "sec": counted(m["sec"]), "prov": m["prov"], "reqc": m.get("reqc", 1), "dest": self.destinations()})
         return info
 
     def gui_fields(self, entity, m, kind):
@@ -139,7 +162,7 @@ class Space:
             # The hub's first stack is rare, to show quality in slots.
             out["quality_slot"] = ("chest", 0, "rare")
         elif kind == "pad":
-            out["pad"] = {"sec": m["sec"]}
+            out["pad"] = {"sec": counted(m["sec"])}
             if m["pcb"] is not None:
                 out["pad"]["cb"] = m["pcb"]
             out["ql"] = QUALITIES
@@ -149,7 +172,7 @@ class Space:
             out["rk"] = {"parts": m.get("parts", 0), "need": PARTS_NEEDED, "st": m.get("st", "building_rocket"),
                          "auto": m["auto"], "tr": m.get("tr", 0),
                          "sp": 1 if m.get("inv", {}).get("rocket", {}).get("space-platform-starter-pack", 0) > 0 else 0,
-                         "to": self.launch_targets()}
+                         "pf": 1, "to": self.launch_targets(), "pl": 1, **({"tl": 1} if self.s.travel_locked else {})}
         elif kind == "crafter":
             out["ql"] = QUALITIES
             if m.get("q") and m["q"] != "normal":
@@ -193,7 +216,8 @@ class Space:
             silo_e, silo_m, silo_kind = (self.open_entity(msg) if msg.get("u") is not None else (None, None, None))
             in_silo = silo_kind == "silo" and silo_m.get("inv", {}).get("rocket", {}).get("space-platform-starter-pack", 0) > 0
             inv = s.player["inventory"]
-            if not in_silo and inv.get("space-platform-starter-pack", 0) < 1:
+            requested = silo_kind == "silo" and silo_m.get("tr", 0) == 1
+            if not in_silo and not requested and inv.get("space-platform-starter-pack", 0) < 1:
                 s.message("You need a space platform starter pack")
             else:
                 i = 2 + len(self.new_platforms)
@@ -223,7 +247,8 @@ class Space:
             pf = s.platform
             if t == "set_schedule" and isinstance(msg.get("records"), list):
                 recs = [r for r in msg["records"] if isinstance(r, dict) and r.get("station") in self.destinations()]
-                pf["sched"] = {"c": 1, "l": [r["station"] for r in recs]} if recs else None
+                current = pf["sched"]["c"] if pf["sched"] else 1  # it goes on to the stop it was going to
+                pf["sched"] = {"c": min(current, len(recs)), "l": [r["station"] for r in recs]} if recs else None
                 m["waits"] = {r["station"]: r.get("wait_conditions", []) for r in recs}
             elif t == "train_go" and pf["sched"]:
                 i = int(msg.get("i", 1))
@@ -239,6 +264,7 @@ class Space:
             s.message("That can't be set here")
             return True
         if t == "set_section":
+            msg = as_list(m["sec"], msg)
             i = int(msg.get("i", 0))
             if msg.get("del") == 1:
                 if 1 <= i <= len(m["sec"]):
@@ -329,6 +355,9 @@ class Space:
                                      "y": self.silo.y, "o": 0.0, "speed": 0.0})
             elif m.get("st") == "launch_started" and not any(x.get("name") == "rocket-silo-rocket" for x in s.movers):
                 m["st"], m["step"] = "doors_closing", s.tick
+                if self.rocket_wins:
+                    self.rocket_wins = False
+                    s.finish_game()
             elif m.get("st") == "doors_closing" and s.tick - m["step"] >= DOORS_CLOSE:
                 m["st"] = "building_rocket"
             for i, (status, ticks, _) in enumerate(SILO_STEPS):

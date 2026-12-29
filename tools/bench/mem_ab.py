@@ -35,6 +35,9 @@ import time
 TOOLS = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import scratch_server  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import run_folder  # noqa: E402
 import test_profile  # noqa: E402
 
 import check  # noqa: E402
@@ -114,7 +117,10 @@ def run_variant(label, tree, switches, out_dir, args, port) -> dict:
     try:
         srv.start(wait_timeout=120)
         cmd = client_cmd(tree, switches, out_dir, args, port, profile)
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        if args.window:
+            cap = frame_cap.choose("soak", args.fps_cap)
+            cmd = cap.apply(cmd)
+        proc = owner_game.open_window(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         t0 = time.time()
         while proc.poll() is None:
@@ -129,7 +135,7 @@ def run_variant(label, tree, switches, out_dir, args, port) -> dict:
     finally:
         if proc is not None and proc.poll() is None:
             gpid, _, _ = godot_memory(proc.pid)
-            if gpid and gpid != proc.pid:
+            if gpid and gpid > 0 and gpid != proc.pid:
                 subprocess.run(["taskkill", "/PID", str(gpid), "/F"], capture_output=True)
             proc.kill()
         srv.stop()
@@ -138,6 +144,8 @@ def run_variant(label, tree, switches, out_dir, args, port) -> dict:
     (out_dir / "rss.tsv").write_text("t_s\tws_mb\tpriv_mb\n" + "".join(f"{a}\t{b}\t{c}\n" for a, b, c in rows))
     mem = None
     log = out_dir / "godot.log"
+    if args.window:
+        print("  " + cap.result(log=log), flush=True)
     if log.exists():
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
             m = MEM_RE.search(line)
@@ -167,8 +175,13 @@ def main():
                     help="each variant's client as shipped (the Zenith pack, the release's add-ons from that checkout; the "
                          "default), bare (built-in packs, no add-ons), or old (three in-repo add-ons, no pack: as before)")
     ap.add_argument("--bare", action="store_true", help="the same as --profile bare")
+    frame_cap.add_argument(ap, "soak", "with --window; before, no cap with V-Sync on")
     args = ap.parse_args()
-    out = pathlib.Path(args.out)
+    with run_folder.fast(args.out) as out:
+        run_all(args, out)
+
+
+def run_all(args, out):
     results = []
     for i, spec in enumerate(args.variant):
         label, tree, switches = parse_variant(spec)

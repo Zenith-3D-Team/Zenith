@@ -14,9 +14,10 @@ extends Node
 ## (in memory, saved once all are taken), so a flicker that flips each frame isn't sampled away
 ## (the modes above keep every other frame, two after each camera step). @still-90 takes 90.
 ## @drift: the same, the angled view turning 0.02 degrees a frame; @walk: the angled view moving
-## east 0.05 tiles a frame, as when following the character. A third part sets the
-## pixels of error the levels of detail (and the viewport's mesh LODs) allow for the run
-## (@still-60@0: every model whole), to tell LOD changes apart.
+## east 0.05 tiles a frame, as when following the character (@walk-60 captures 60 walking frames;
+## @walk-60-0.15 sets the step to 0.15 tiles a frame, for `tools/flicker_count.py --horizon-steps`).
+## A third part sets the pixels of error the levels of detail (and the viewport's mesh LODs) allow
+## for the run (@still-60@0: every model whole), to tell LOD changes apart.
 
 const FRAMES := 40
 const SETTLE := 25.0  # seconds after the world is ready, so models and LODs are in
@@ -33,6 +34,7 @@ var every_frame := false
 var frames := FRAMES
 var _images: Array[Image] = []
 var walk := false
+var walk_step := 0.05
 var lod_threshold := -1.0
 ## Started from the debug menu in a game already loaded: a shorter wait, and the game goes on after.
 var settle := SETTLE
@@ -51,6 +53,8 @@ func _ready() -> void:
 		var mode := spec[1].get_slice("-", 0)
 		if spec[1].contains("-"):
 			frames = int(spec[1].get_slice("-", 1))
+			if mode == "walk" and spec[1].get_slice_count("-") >= 3:
+				walk_step = maxf(float(spec[1].get_slice("-", 2)), 0.001)
 		pan = mode == "pan"
 		if mode == "still" or mode == "drift" or mode == "walk":
 			every_frame = true
@@ -114,7 +118,7 @@ func _capture_every_frame(rig) -> void:
 	rig.yaw_degrees += step
 	rig._yaw_goal = rig.yaw_degrees
 	if walk:
-		_at.x += 0.05
+		_at.x += walk_step
 		rig.global_position = _at
 	await RenderingServer.frame_post_draw
 	_images.append(get_viewport().get_texture().get_image())

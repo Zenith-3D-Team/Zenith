@@ -157,6 +157,93 @@ func _run() -> void:
 	before = GroundHeight.uploads
 	GroundHeight.set_field(fields[1], origins[1], STEP)
 	check(GroundHeight.uploads - before == 2, "a fade in the old way uploads two (%d)" % (GroundHeight.uploads - before))
+	# --gh-native-apply parity: skips GDScript _floats copy while matching at()/at3() bit-for-bit (including fades).
+	var was_native_apply := GroundHeight.native_apply
+	GroundHeight.set_mode = "new"
+	var na_res := {}
+	for na_on: bool in [false, true]:
+		GroundHeight.native_apply = na_on
+		var na_times := {}
+		var na_samples: Array = await _play(fields.slice(0, 4), origins.slice(0, 4), na_times)
+		na_res[na_on] = [na_samples, GroundHeight._floats.is_empty()]
+	GroundHeight.native_apply = was_native_apply
+	var na_off_samples: Array = na_res[false][0]
+	var na_on_samples: Array = na_res[true][0]
+	var na_same := na_off_samples.size() == na_on_samples.size()
+	for i in mini(na_off_samples.size(), na_on_samples.size()):
+		if typeof(na_off_samples[i]) != typeof(na_on_samples[i]) or na_off_samples[i] != na_on_samples[i]:
+			na_same = false
+			break
+	check(na_same, "--gh-native-apply on vs off: at()/at3() & block grid bit-for-bit identical across fades")
+	check(bool(na_res[true][1]) and not bool(na_res[false][1]),
+		"--gh-native-apply=on skips GDScript _floats copy (empty=%s vs off empty=%s)" % [na_res[true][1], na_res[false][1]])
+	# Boundary cases for --gh-native-apply on vs off: before apply, RF/RGF/RGBF, OOB, empty image, _prev_raw_data blend (new & old set_mode).
+	var was_na_b := GroundHeight.native_apply
+	var was_sm_b := GroundHeight.set_mode
+	var img_rf := Image.create(8, 8, false, Image.FORMAT_RF)
+	var img_rgf := Image.create(8, 8, false, Image.FORMAT_RGF)
+	var img_rgbf := Image.create(8, 8, false, Image.FORMAT_RGBF)
+	for j in 8:
+		for i in 8:
+			img_rf.set_pixel(i, j, Color(float(i) * 0.5 - float(j) * 0.25, 0.0, 0.0, 1.0))
+			img_rgf.set_pixel(i, j, Color(float(i + j) * 0.4, float(i) * 0.2, 0.0, 1.0))
+			img_rgbf.set_pixel(i, j, Color(float(i * 2 + j) * 0.3, float(j) * 0.4, clampf(float(i) / 7.0, 0.0, 1.0), 1.0))
+	img_rf.set_meta(&"lift_range", Vector2(-2.0, 4.0))
+	img_rgf.set_meta(&"lift_range", Vector2(0.0, 6.0))
+	img_rgbf.set_meta(&"lift_range", Vector2(0.0, 8.0))
+	img_rgbf.set_meta(&"fade_in", 1.0)
+	var probe_pts: Array[Vector2] = [
+		Vector2(-10000.0, -10000.0),  # far OOB negative
+		Vector2(-16.0, -16.0),        # exact origin corner
+		Vector2(-15.0, -15.0),        # first texel center
+		Vector2(-8.3, -4.7),          # interior fractional
+		Vector2(0.0, 0.0),            # exact far corner
+		Vector2(10000.0, 10000.0),    # far OOB positive
+	]
+	for sm: String in ["new", "old"]:
+		GroundHeight.set_mode = sm
+		var edge_res := {}
+		for na_on: bool in [false, true]:
+			GroundHeight.native_apply = na_on
+			var rec: Array = []
+			GroundHeight.clear()
+			GroundHeight._prev_origin = Vector2.ZERO
+			GroundHeight._prev_size = Vector2i.ZERO
+			for pt: Vector2 in probe_pts:
+				rec.append(GroundHeight.at(pt.x, pt.y))
+				rec.append(GroundHeight.at3(pt.x, pt.y))
+			for f_img: Image in [img_rf, img_rgf]:
+				GroundHeight.set_field(f_img, Vector2(-16.0, -16.0), 2.0)
+				rec.append(GroundHeight.sample_state())
+				for pt: Vector2 in probe_pts:
+					rec.append(GroundHeight.at(pt.x, pt.y))
+					rec.append(GroundHeight.at3(pt.x, pt.y))
+			# Fade from img_rgf -> img_rgbf and probe _prev_raw_data blend at multiple _mix values
+			GroundHeight.set_field(img_rgbf, Vector2(-16.0, -16.0), 2.0)
+			rec.append(GroundHeight.sample_state())
+			for mix_v: float in [0.0, 0.25, 0.5, 0.75, 1.0]:
+				GroundHeight._mix = mix_v
+				for pt: Vector2 in probe_pts:
+					rec.append(GroundHeight.at(pt.x, pt.y))
+					rec.append(GroundHeight.at3(pt.x, pt.y))
+			# Empty image clears cleanly
+			GroundHeight.set_field(Image.new(), Vector2.ZERO, 2.0)
+			rec.append(GroundHeight.is_on())
+			for pt: Vector2 in probe_pts:
+				rec.append(GroundHeight.at(pt.x, pt.y))
+				rec.append(GroundHeight.at3(pt.x, pt.y))
+			edge_res[na_on] = rec
+		var r_off: Array = edge_res[false]
+		var r_on: Array = edge_res[true]
+		var edge_same := r_off.size() == r_on.size()
+		for i in mini(r_off.size(), r_on.size()):
+			if typeof(r_off[i]) != typeof(r_on[i]) or r_off[i] != r_on[i]:
+				edge_same = false
+				print("  boundary diff (set_mode=%s) at %d: off=%s on=%s" % [sm, i, str(r_off[i]).left(80), str(r_on[i]).left(80)])
+				break
+		check(edge_same, "--gh-native-apply boundary parity (set_mode=%s: before/RF/RGF/RGBF/OOB/blend/empty)" % sm)
+	GroundHeight.native_apply = was_na_b
+	GroundHeight.set_mode = was_sm_b
 	GroundHeight.clear()
 	print("ground_set_test: ", "PASS" if fails == 0 else "%d FAIL" % fails)
 	quit(1 if fails > 0 else 0)

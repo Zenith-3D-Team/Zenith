@@ -4,11 +4,15 @@ extends SceneTree
 ##      dropped) and maps a job started on line L to the recorded job that started last at or before L;
 ##   2. --belt-replay-lockstep=off, a missing `.jobs` file or --belt-items-sync leave it off (as live);
 ##   3. a recording (--belt-record) opens `<stream>.jobs` for writing;
+##   5. in a replay every system does all it has each frame, whatever the wall clock says, and a slow frame is no lost connection;
+##      --belt-replay-jitter=<seed> hands the same frames over late each time.
 ##   4. Bridge.frame_line() is -1 with neither a recording nor a replay.
 ##
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/belt_replay_lockstep_test.gd
 
 const BeltItems := preload("res://scripts/world/belt_items.gd")
+const BridgeScript := preload("res://scripts/net/bridge.gd")
+const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 
 var fails := 0
 
@@ -71,6 +75,53 @@ func _init() -> void:
 	var bridge: Node = root.get_node_or_null("Bridge")
 	if bridge != null:
 		check(int(bridge.call("frame_line")) == -1, "Bridge.frame_line() is -1 with no recording or replay")
+
+	# a recording of 40 frames, a datagram each
+	var data := StreamPeerBuffer.new()
+	var frames := StreamPeerBuffer.new()
+	frames.put_data("F3DF".to_ascii_buffer())
+	frames.put_u32(1)
+	for i in 40:
+		var body := JSON.stringify({"t": "nothing", "k": i}).to_utf8_buffer()
+		data.put_u32(body.size())
+		data.put_data(PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+		data.put_data(body)
+		frames.put_u32(i)
+		frames.put_double(0.016)
+		frames.put_u32(1)
+	for f: Array in [[stream, data], [stream + ".frames", frames]]:
+		var out := FileAccess.open(f[0], FileAccess.WRITE)
+		out.store_buffer((f[1] as StreamPeerBuffer).data_array)
+		out.close()
+	var handed: Array = []
+	for seed_: int in [0, 7, 7, 8]:
+		var br: Node = BridgeScript.new()
+		br._replay_load(stream)
+		check(br.replay_on and FrameBudget.whole, "a replay does all of every frame's work")
+		check(FrameBudget.grant(&"messages") > 1000000 and FrameBudget.fits(0, 1, 5, 1000000), "nothing is left for the next frame")
+		if seed_ > 0:
+			br._replay_jitter = RandomNumberGenerator.new()
+			br._replay_jitter.seed = seed_
+		br.connected = true
+		br._last_packet_msec = Time.get_ticks_msec() - BridgeScript.TIMEOUT_MSEC - 1000
+		br._quiet_by.clear()
+		br._check_timeout()
+		check(br.connected, "a slow frame in a replay is no lost connection")
+		var by_frame := PackedInt32Array()
+		for i in 60:
+			br._replay_step()
+			by_frame.append(br._replay_dg)
+		check(br._replay_done and br._replay_dg == 40, "the recording is played to its end")
+		br._last_packet_msec = Time.get_ticks_msec() - BridgeScript.TIMEOUT_MSEC - 1000
+		br._check_timeout()
+		check(not br.connected, "after its end a silence is one again")
+		handed.append(by_frame)
+		br.free()
+	check(handed[1] == handed[2], "a jitter seed hands the same frames over late every time")
+	check(handed[1] != handed[0] and handed[3] != handed[1], "and another seed other ones")
+	FrameBudget.whole = false
+	Engine.time_scale = 1.0
+	check(FrameBudget.grant(&"messages") < 1000000, "live: a slice of the frame")
 
 	print("belt_replay_lockstep_test: %s (%d failed)" % ["PASS" if fails == 0 else "FAIL", fails])
 	quit(1 if fails > 0 else 0)

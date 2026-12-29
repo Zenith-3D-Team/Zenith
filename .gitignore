@@ -1,5 +1,6 @@
 __pycache__/
 .venv/
+/.zenith-local/
 
 # Downloaded source art (Wube's printable STLs); the converted .glb files are committed
 art-src/
@@ -22,6 +23,7 @@ client/native/godot-cpp/
 client/native/belt_sim/**/*.obj
 client/native/belt_sim/**/*.o
 client/native/belt_sim/**/__pycache__/
+client/native/belt_sim/source_mark.gen.cpp
 # build_cross.py's per-architecture macOS dylibs (--keep-thin); the universal one is committed
 client/native/bin/libbelt_sim.macos.template_release.arm64.dylib
 client/native/bin/libbelt_sim.macos.template_release.x86_64.dylib

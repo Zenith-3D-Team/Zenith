@@ -1,7 +1,7 @@
 extends Node
 ## One quit through one path per run; tools/test_quit_trace.py starts this once for each and checks the "[quit] ..." line.
 ## Run headless: godot --headless --audio-driver Dummy --path client --log-file <abs> res://tests/quit_trace_case.tscn -- <path>
-## Paths: note (QuitTrace.note then quit), unrecorded (a bare get_tree().quit(), as a test's own), boot-close (a close request
+## Paths: note (QuitTrace.note then quit), killed (the same, then ended by force), unrecorded (a bare get_tree().quit(), as a test's own), boot-close (a close request
 ## on the boot screen), menu-close (a close request on the front end), boot-cancel (the boot screen's Cancel).
 
 const Boot := preload("res://scripts/menu/boot.gd")
@@ -16,6 +16,10 @@ func _ready() -> void:
 		"note":
 			QuitTrace.note("test note")
 			get_tree().quit()
+		"killed":  # as exit_guard.gd ends a Zenith that hangs, and as a crash does
+			print("what print() says")
+			QuitTrace.note("test note, then killed")
+			OS.kill(OS.get_process_id())
 		"unrecorded":
 			get_tree().quit()
 		"boot-close", "boot-cancel":

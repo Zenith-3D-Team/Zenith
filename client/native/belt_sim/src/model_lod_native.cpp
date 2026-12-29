@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -461,6 +462,240 @@ void cluster_and_emit_puffs(const std::vector<PuffItem> &items, int target, floa
 	}
 }
 
+// A swept tube: its rings from one open end to the other, each ring's corners in order round it, corner j
+// of one ring beside corner j of the next. The last ring may be a single point.
+using TubeRings = std::vector<std::vector<int32_t>>;
+
+inline uint64_t edge_key(int32_t a, int32_t b) {
+	return ((uint64_t)(uint32_t)a << 32) | (uint64_t)(uint32_t)b;
+}
+
+inline float segment_distance(const Vector3 &p, const Vector3 &a, const Vector3 &b) {
+	const Vector3 d = b - a;
+	const float len2 = d.length_squared();
+	const float t = len2 > 1e-12f ? std::clamp((p - a).dot(d) / len2, 0.0f, 1.0f) : 0.0f;
+	return (p - (a + d * t)).length();
+}
+
+// `ring` in the order its own edges run, or empty when they are not one plain loop.
+std::vector<int32_t> loop_order(const std::vector<int32_t> &ring, const std::unordered_map<int32_t, std::vector<int32_t>> &near) {
+	const std::unordered_set<int32_t> in_ring(ring.begin(), ring.end());
+	std::vector<int32_t> out;
+	int32_t before = -1;
+	int32_t at = ring[0];
+	do {
+		int32_t next = -1;
+		int count = 0;
+		for (const int32_t n : near.at(at)) {
+			if (in_ring.count(n) > 0) {
+				count++;
+				if (n != before && (next < 0 || n < next)) {
+					next = n;
+				}
+			}
+		}
+		if (count != 2 || next < 0 || out.size() >= ring.size()) {
+			return {};
+		}
+		out.push_back(at);
+		before = at;
+		at = next;
+	} while (at != ring[0]);
+	return out.size() == ring.size() ? out : std::vector<int32_t>();
+}
+
+// The rings of one connected part, or empty when it is no plain tube.
+TubeRings tube_rings(const Vector3 *verts, const std::vector<int32_t> &tris) {
+	std::unordered_set<uint64_t> edges;
+	std::unordered_map<int32_t, std::vector<int32_t>> near;
+	for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+		for (int e = 0; e < 3; e++) {
+			const int32_t a = tris[t + e];
+			const int32_t b = tris[t + (e + 1) % 3];
+			if (a == b || !edges.insert(edge_key(a, b)).second) {
+				return {}; // a degenerate face, or two faces on one side of an edge
+			}
+			for (const auto &[from, to] : { std::pair(a, b), std::pair(b, a) }) {
+				std::vector<int32_t> &list = near[from];
+				if (std::find(list.begin(), list.end(), to) == list.end()) {
+					list.push_back(to);
+				}
+			}
+		}
+	}
+	// The first open end, in the direction its faces run.
+	std::unordered_map<int32_t, int32_t> open_next;
+	int32_t start = std::numeric_limits<int32_t>::max();
+	for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+		for (int e = 0; e < 3; e++) {
+			const int32_t a = tris[t + e];
+			const int32_t b = tris[t + (e + 1) % 3];
+			if (edges.count(edge_key(b, a)) == 0) {
+				if (!open_next.emplace(a, b).second) {
+					return {};
+				}
+				start = std::min(start, a);
+			}
+		}
+	}
+	if (open_next.empty()) {
+		return {};
+	}
+	TubeRings rings(1);
+	int32_t at = start;
+	do {
+		rings[0].push_back(at);
+		const auto it = open_next.find(at);
+		if (it == open_next.end() || rings[0].size() > open_next.size()) {
+			return {};
+		}
+		at = it->second;
+	} while (at != start);
+	const size_t sides = rings[0].size();
+	if (sides < 3) {
+		return {};
+	}
+
+	std::unordered_set<int32_t> used(rings[0].begin(), rings[0].end());
+	size_t faces = 0;
+	while (used.size() < near.size()) {
+		const std::vector<int32_t> &last = rings.back();
+		std::vector<int32_t> found;
+		for (const int32_t k : last) {
+			for (const int32_t n : near[k]) {
+				if (used.insert(n).second) {
+					found.push_back(n);
+				}
+			}
+		}
+		if (found.size() == 1 && used.size() == near.size()) {
+			faces += sides;
+			rings.push_back(found);
+			break;
+		}
+		if (found.size() != sides) {
+			return {};
+		}
+		const std::vector<int32_t> loop = loop_order(found, near);
+		if (loop.empty()) {
+			return {};
+		}
+		// The turn and direction that lay each corner beside the last ring's.
+		float best = std::numeric_limits<float>::infinity();
+		std::vector<int32_t> aligned(sides);
+		for (size_t turn = 0; turn < sides; turn++) {
+			for (const size_t step : { (size_t)1, sides - 1 }) {
+				float sum = 0.0f;
+				for (size_t j = 0; j < sides; j++) {
+					sum += (verts[loop[(turn + j * step) % sides]] - verts[last[j]]).length_squared();
+				}
+				if (sum < best) {
+					best = sum;
+					for (size_t j = 0; j < sides; j++) {
+						aligned[j] = loop[(turn + j * step) % sides];
+					}
+				}
+			}
+		}
+		faces += sides * 2;
+		rings.push_back(aligned);
+	}
+	if (rings.size() < 2 || faces * 3 != tris.size()) {
+		return {};
+	}
+	return rings;
+}
+
+// The fewest triangles found for a tube, between corners of its own, with none of its vertices more than
+// `error` from them. Empty: not even all its sides will do.
+std::vector<int32_t> thin_tube(const Vector3 *verts, const TubeRings &rings, float error) {
+	const size_t count = rings.size();
+	const size_t around = rings[0].size();
+	std::vector<Vector3> centre;
+	std::vector<float> radius;
+	for (const std::vector<int32_t> &ring : rings) {
+		Vector3 mid;
+		for (const int32_t k : ring) {
+			mid += verts[k];
+		}
+		mid /= (float)ring.size();
+		float widest = 0.0f;
+		for (const int32_t k : ring) {
+			widest = std::max(widest, (verts[k] - mid).length());
+		}
+		centre.push_back(mid);
+		radius.push_back(widest);
+	}
+	// The thinner end is drawn to one of its corners when it is thin enough: the others lie up to twice its
+	// radius from that one.
+	const size_t thin_end = radius.back() <= radius.front() ? count - 1 : 0;
+	const bool pointed = rings[thin_end].size() == 1 || radius[thin_end] * 2.0f <= error;
+	const auto is_point = [&](size_t r) { return pointed && r == thin_end; };
+
+	std::vector<int32_t> best;
+	for (size_t sides = 3; sides <= around; sides++) {
+		const auto corner = [&](size_t r, size_t i) {
+			return is_point(r) ? rings[r][0] : rings[r][((i % sides) * around + sides / 2) / sides];
+		};
+		// Whether ring m lies within `error` of the sides drawn from ring a to ring b.
+		std::vector<Vector3> outline(sides);
+		const auto fits = [&](size_t a, size_t b, size_t m) {
+			const Vector3 along = centre[b] - centre[a];
+			const float len2 = along.length_squared();
+			const float t = m == a ? 0.0f : (m == b ? 1.0f : (len2 > 1e-12f ? std::clamp((centre[m] - centre[a]).dot(along) / len2, 0.0f, 1.0f) : 0.0f));
+			for (size_t i = 0; i < sides; i++) {
+				outline[i] = verts[corner(a, i)].lerp(verts[corner(b, i)], t);
+			}
+			for (const int32_t k : rings[m]) {
+				float nearest = std::numeric_limits<float>::infinity();
+				for (size_t i = 0; i < sides && nearest > error; i++) {
+					nearest = std::min(nearest, segment_distance(verts[k], outline[i], outline[(i + 1) % sides]));
+				}
+				if (nearest > error) {
+					return false;
+				}
+			}
+			return true;
+		};
+		std::vector<size_t> kept = { 0 };
+		while (kept.back() + 1 < count) {
+			const size_t a = kept.back();
+			size_t next = 0;
+			for (size_t b = count - 1; b > a && next == 0; b--) {
+				bool all = true;
+				for (size_t m = a; m <= b && all; m++) {
+					all = fits(a, b, m);
+				}
+				next = all ? b : 0;
+			}
+			if (next == 0) {
+				break;
+			}
+			kept.push_back(next);
+		}
+		if (kept.back() + 1 < count) {
+			continue; // too few sides for this error
+		}
+		std::vector<int32_t> out;
+		for (size_t s = 0; s + 1 < kept.size(); s++) {
+			const size_t a = kept[s];
+			const size_t b = kept[s + 1];
+			for (size_t i = 0; i < sides; i++) {
+				if (!is_point(a)) {
+					out.insert(out.end(), { corner(a, i), corner(a, i + 1), corner(b, i + 1) });
+				}
+				if (!is_point(b)) {
+					out.insert(out.end(), { corner(a, i), corner(b, i + 1), corner(b, i) });
+				}
+			}
+		}
+		if (best.empty() || out.size() < best.size()) {
+			best = std::move(out);
+		}
+	}
+	return best;
+}
+
 struct SortedCard {
 	Vector3 center;
 	int32_t layer;
@@ -845,6 +1080,54 @@ bool ModelLodNative::parts_kept_by(const PackedVector3Array &p_verts, const Pack
 		}
 	}
 	return true;
+}
+
+PackedInt32Array ModelLodNative::simplify_tubes(const PackedVector3Array &p_verts, const PackedInt32Array &p_idx, double p_error) const {
+	const int64_t vn = p_verts.size();
+	const int64_t tn = p_idx.size() / 3;
+	const Vector3 *vp = p_verts.ptr();
+	const int32_t *ip = p_idx.ptr();
+	for (int64_t i = 0; i < tn * 3; i++) {
+		if (ip[i] < 0 || ip[i] >= vn) {
+			return p_idx;
+		}
+	}
+
+	std::vector<int32_t> up((size_t)vn);
+	for (int64_t k = 0; k < vn; k++) {
+		up[(size_t)k] = (int32_t)k;
+	}
+	for (int64_t t = 0; t < tn; t++) {
+		for (int k = 1; k < 3; k++) {
+			const int32_t a = uf_root(up, ip[t * 3]);
+			const int32_t b = uf_root(up, ip[t * 3 + k]);
+			if (a != b) {
+				up[(size_t)std::max(a, b)] = std::min(a, b);
+			}
+		}
+	}
+	std::vector<std::vector<int32_t>> parts; // in the order their first faces come
+	std::unordered_map<int32_t, size_t> part_at;
+	for (int64_t t = 0; t < tn; t++) {
+		const size_t p = part_at.emplace(uf_root(up, ip[t * 3]), parts.size()).first->second;
+		if (p == parts.size()) {
+			parts.emplace_back();
+		}
+		parts[p].insert(parts[p].end(), ip + t * 3, ip + t * 3 + 3);
+	}
+
+	std::vector<int32_t> out;
+	out.reserve((size_t)tn * 3);
+	for (const std::vector<int32_t> &part : parts) {
+		const TubeRings rings = tube_rings(vp, part);
+		const std::vector<int32_t> thin = rings.empty() ? std::vector<int32_t>() : thin_tube(vp, rings, (float)p_error);
+		const std::vector<int32_t> &use = thin.empty() || thin.size() >= part.size() ? part : thin;
+		out.insert(out.end(), use.begin(), use.end());
+	}
+	PackedInt32Array res;
+	res.resize((int64_t)out.size());
+	std::copy(out.begin(), out.end(), res.ptrw());
+	return res;
 }
 
 Array ModelLodNative::fights(const Array &p_surfaces, const Array &p_indices) const {
@@ -1401,6 +1684,9 @@ Dictionary ModelLodNative::parse_tree_cards(const Array &p_arrays, const PackedI
 	float ymin = std::numeric_limits<float>::infinity();
 	for (CardGroup &g : groups) {
 		g.mid_sum = g.mid_sum / (float)g.count;
+		if (!g.mid_sum.is_finite()) {
+			g.mid_sum = Vector3(); // (the cards are sorted by their middles, so each has to be a number)
+		}
 		ymin = std::min(ymin, g.mid_sum.y);
 	}
 
@@ -1605,6 +1891,7 @@ void ModelLodNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("analyze_parts", "verts", "idx"), &ModelLodNative::analyze_parts);
 	ClassDB::bind_method(D_METHOD("parts_kept_by", "verts", "part_of", "boxes", "whole", "lod", "error", "remap"),
 			&ModelLodNative::parts_kept_by, DEFVAL(PackedInt32Array()));
+	ClassDB::bind_method(D_METHOD("simplify_tubes", "verts", "idx", "error"), &ModelLodNative::simplify_tubes);
 	ClassDB::bind_method(D_METHOD("fights", "surfaces", "indices"), &ModelLodNative::fights);
 	ClassDB::bind_method(D_METHOD("without_covered", "surfaces", "indices"), &ModelLodNative::without_covered);
 	ClassDB::bind_method(D_METHOD("surface_area", "surfaces", "indices"), &ModelLodNative::surface_area);

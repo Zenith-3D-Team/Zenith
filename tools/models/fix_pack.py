@@ -68,7 +68,7 @@ same picture comes again. The new picture is an RGBA8 PNG (filter 0), the old on
 
 `"pack_json"`: keys written into the copy's top `pack.json` (the source's, copied, with these over it; a
 new one when the source has none), for example `{"shading": "pbr"}` (Zenith draws the pack's textured models
-as their files say: docs/MODELLERS.md). A `"note"` in it is text, not written.
+as their files say: docs/MODEL-PACK-STANDARD.md 4.3). A `"note"` in it is text, not written.
 
 Anything else (`pack.json`, a README, icons, a model nothing changes) is copied unchanged. Plain
 Python, no dependencies.

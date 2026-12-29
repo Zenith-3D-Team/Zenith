@@ -176,7 +176,7 @@ F.surface.planet.prototype.entities_require_heating = True  # (fz is scanned onl
 
 
 def bc_capture_life(spread_on):
-    bc_set_perf(spread_bursts=spread_on)
+    bc_set_perf(spread_bursts=spread_on, life_sp=True)  # (`sp` is sent only when asked for)
     bc_rate.reset()
     g.storage.f3d.planets_life = None
     g.storage.f3d.planets_sent = None

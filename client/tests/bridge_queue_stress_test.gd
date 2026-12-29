@@ -104,6 +104,7 @@ func _test_priority_commands_and_flags() -> void:
 		"copy", "paste", "paste_settings", "undo", "redo",
 		"qb_set", "qb_sel", "qb_page",
 		"set_recipe", "set_bar", "set_inserter", "set_splitter", "set_switch",
+		"set_loader", "set_editor_entity",
 		"set_panel", "set_cb", "set_cc", "set_color", "set_lamp",
 		"set_desc", "set_speaker", "set_pump", "set_targets", "set_vehicle",
 		"set_artillery", "set_requests", "set_storage_filter", "set_chest_logistics",
@@ -604,6 +605,8 @@ func _test_world_dirty_live_and_states_slicing() -> void:
 		">128 near-first _apply_states_waiting applies near (<=2) first (%s), preserves arrival order (7018=%s), defers outer (6000=%s)"
 		% [near_all_applied, w.working.get(7018, -1), w.working.get(6000, -1)])
 
+	_test_packed_states(w)
+
 	# --fast-edit-rebuild=off disables _dirty_live marking and >128 state reordering:
 	WorldMirror.fast_edit_rebuild = false
 	w._dirty_live.clear()
@@ -625,6 +628,97 @@ func _test_world_dirty_live_and_states_slicing() -> void:
 	FrameBudget.test_no_deadline = no_dead_was
 	FrameBudget.shared = shared_was
 	FrameBudget.reset()
+
+
+## (F130) The game sends `st` packed (binary kind 21): with more than 128 states waiting the near-first sorting
+## takes PackedInt32Array and PackedInt64Array lists as it does plain ones, and drops none.
+func _test_packed_states(w: WorldMirror) -> void:
+	var units: Array[int] = []
+	for i in 200:
+		var uid := 8000 + i
+		units.append(uid)
+		w._add([uid, 1, ((0 if i < 50 else 5) * 32 + 3) * 256, 3 * 256, 0])
+	var ones: Array = []
+	for uid in units:
+		ones.append(uid)
+		ones.append(1)
+	for packed: Variant in [PackedInt32Array(ones), PackedInt64Array(ones)]:
+		var kind := type_string(typeof(packed))
+		_reset_states(w)
+		w.handle({"t": "st", "l": packed})
+		w._apply_states_waiting(20)
+		check(w.states_waiting() == 180, "%s: 200 states sent, 20 applied, 180 still waiting (%d)" % [kind, w.states_waiting()])
+		var near := 0
+		for uid in units.slice(0, 50):
+			near += int(w.working.has(uid))
+		check(near == 20 and w.working.size() == 20, "%s: the 20 applied first are near ones (%d near of %d)" % [kind, near, w.working.size()])
+		w.flush_states()
+		var kept := 0
+		for uid in units:
+			kept += int(int(w.working.get(uid, -1)) == 1)
+		check(kept == 200, "%s: 200 packed states, %d kept" % [kind, kept])
+
+	# Packed and plain lists waiting together: the newest state of a unit is the one it ends with.
+	_reset_states(w)
+	w.handle({"t": "st", "l": PackedInt32Array(ones)})
+	var plain: Array = []
+	for uid in units.slice(0, 50):
+		plain.append(uid)
+		plain.append(2)
+	w.handle({"t": "st", "l": plain})
+	w.handle({"t": "st", "l": PackedInt64Array([8100, 3, 8000, 4])})
+	w._apply_states_waiting(10)
+	w.flush_states()
+	var wrong := 0
+	for uid in units:
+		var want := 4 if uid == 8000 else (3 if uid == 8100 else (2 if uid < 8050 else 1))
+		wrong += int(int(w.working.get(uid, -1)) != want)
+	check(wrong == 0, "mixed packed and plain lists: %d of 200 units without their newest state" % wrong)
+
+	# A packed list that ends in half a pair: the whole pairs are kept, the odd number is left.
+	_reset_states(w)
+	var odd := PackedInt32Array(ones)
+	odd.append(8000)
+	w._st_lists.append(odd)
+	w._apply_states_waiting(1)
+	w.flush_states()
+	check(w.working.size() == 200 and int(w.working.get(8000, -1)) == 1,
+		"a packed list cut after a unit: 200 pairs kept (%d)" % w.working.size())
+
+	# A cut-off `st` datagram (binary kind 21), at every length: no message, nothing read past its end.
+	if ClassDB.class_exists(&"WireDecodeNative"):
+		var dec: RefCounted = ClassDB.instantiate(&"WireDecodeNative")
+		var body := PackedByteArray()
+		body.resize(4)  # k
+		for block: Array in [ones, [], []]:
+			var head := PackedByteArray([4, 0, 0, 0, 0])
+			head.encode_u32(1, block.size())
+			body.append_array(head)
+			body.append_array(PackedInt32Array(block).to_byte_array())
+		var data := PackedByteArray([0xF3, 12, 21, 0, 0, 0, 0, 0])
+		data.encode_u32(4, body.size())
+		data.append_array(body)
+		var whole: Array = dec.read(data, 12)
+		check(int(whole[3]) == 0 and whole[0].size() == 1 and typeof(whole[0][0]["l"]) == TYPE_PACKED_INT32_ARRAY,
+			"a whole `st` datagram decodes to a packed list")
+		var bad := 0
+		for n in body.size():
+			var short := data.slice(0, 8 + n)
+			short.encode_u32(4, n)
+			for packet: PackedByteArray in [short, data.slice(0, 8 + n)]:
+				var read: Array = dec.read(packet, 12)
+				bad += int(int(read[3]) != 1 or not read[0].is_empty())
+		check(bad == 0, "a cut-off `st` datagram gives no message at any length (%d did)" % bad)
+	else:
+		check(false, "WireDecodeNative is not loaded")
+
+
+func _reset_states(w: WorldMirror) -> void:
+	w.working.clear()
+	w._st_lists.clear()
+	w._st_at = 0
+	w._st_i = 0
+	w._st_prio_lists = 0
 
 
 func _bs_lane(key: int, kind: int, length: int, step: int, ex: float, ey: float, nx: float, ny: float, nxt := 0) -> Array:
@@ -969,6 +1063,20 @@ func _test_resync_guard() -> void:
 			w6 = int((m as Dictionary).get("w", -1))
 	check(not b6.connected and w6 == 0, "hello w 0 again after the client's timeout (connected %s, w %d)" % [b6.connected, w6])
 	b6.queue_free()
+	# A frame of the client's own of 10 to 40 s while the game runs on: what came meanwhile waits, nothing of it is handled yet.
+	var kept: Array = []
+	for mode: Array in [[true, 100], [true, 6000], [false, 100]]:  # [--silent-resume, ms since the last datagram came]
+		for frame: int in [10000, 22000, 40000]:
+			var b7: Node = _make_bridge()
+			b7.silent_resume = mode[0]
+			b7._quiet_by.clear()
+			b7._last_packet_msec = Time.get_ticks_msec() - frame
+			b7.set("_arrived_msec", Time.get_ticks_msec() - int(mode[1]))
+			b7._check_timeout()
+			kept.append(b7.connected)
+			b7.queue_free()
+	check(kept == [true, true, true, false, false, false, false, false, false],
+		"a long frame isn't a silence of the game: only 5 s without a datagram are (%s)" % [kept])
 
 
 ## (--replay-kinds) The same stream (fast lanes, bulk, kept messages put in front, more put in front by a message,

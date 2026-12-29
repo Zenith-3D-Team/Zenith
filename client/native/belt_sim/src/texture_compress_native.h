@@ -44,6 +44,11 @@ public:
 	// Preserves existing mipmaps if present, or generates box-filtered mipmaps if generate_mipmaps is true.
 	Ref<Image> compress_image(const Ref<Image> &p_img, bool p_alpha = false, bool p_generate_mipmaps = true) const;
 
+	// compress_image with alpha, for pictures whose alpha is how solid they are (sprites; not a map that keeps other
+	// numbers there): a block with nothing in it gets one colour, the mean of its own, in place of the search for the
+	// best two. Two thirds to four fifths of an atlas of small plants is such blocks.
+	Ref<Image> compress_cutout(const Ref<Image> &p_img, bool p_generate_mipmaps = true) const;
+
 	// Compresses an Image to Image.FORMAT_RGTC_RG (BC5, R and G channels).
 	Ref<Image> compress_image_bc5(const Ref<Image> &p_img, bool p_generate_mipmaps = true) const;
 

@@ -71,15 +71,25 @@ func cancel() -> bool:
 
 
 ## Whether an entity takes this kind of wire: copper on poles and power switches, circuit wires on
-## anything with a circuit wire reach (or a pole). Unknown prototypes are let through: the mod
-## decides.
+## anything with a circuit wire reach (or a pole), a wall only beside a gate. Unknown prototypes are let through:
+## the mod decides.
 func takes(rec: WorldMirror.Rec, kind: String) -> bool:
 	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id) if rec != null else null
 	if rec == null or rec.unit == 0 or proto == null:
 		return false
 	if kind == "w":
 		return COPPER_TYPES.has(proto.type)
+	if proto.type == "wall" and not _beside_gate(rec):
+		return false
 	return reach(rec, kind) > 0.0 or proto.type == "electric-pole" or model == null or model.eprops.is_empty()
+
+
+func _beside_gate(rec: WorldMirror.Rec) -> bool:
+	for step: Vector2i in [Vector2i.UP, Vector2i.RIGHT, Vector2i.DOWN, Vector2i.LEFT]:
+		var other: WorldMirror.Rec = world.wall_at(Vector2i(rec.pos.floor()) + step)
+		if other != null and world.protos.entity(other.proto_id).type == "gate":
+			return true
+	return false
 
 
 ## How far a wire of `kind` reaches from the entity, in tiles (0: unknown or none).
@@ -121,9 +131,10 @@ static func end_of(rec: WorldMirror.Rec, at: Vector2) -> Dictionary:
 		"mx": int(roundf(at.x * 256.0)), "my": int(roundf(at.y * 256.0))}
 
 
-func _attach(rec: WorldMirror.Rec, kind: String) -> Vector3:
+## Where the wire meets the entity when it is clicked at ground point `at`.
+func _attach(rec: WorldMirror.Rec, kind: String, at: Vector2) -> Vector3:
 	if wires != null:
-		return wires.attach_point(rec, kind)
+		return wires.attach_point(rec, kind, wires.second_side(rec, kind, at))
 	return Vector3(rec.pos.x, 1.0, rec.pos.y)
 
 
@@ -136,7 +147,7 @@ func click(tool: String, rec: WorldMirror.Rec, at: Vector2) -> String:
 	if not takes(rec, kind):
 		return "Copper wire connects electric poles and power switches" if kind == "w" else "That can't take a circuit wire"
 	if from.is_empty():
-		from = {"rec": rec, "end": end_of(rec, at), "at": _attach(rec, kind)}
+		from = {"rec": rec, "end": end_of(rec, at), "at": _attach(rec, kind, at)}
 		return ""
 	var a: WorldMirror.Rec = from["rec"]
 	if a.unit == rec.unit and not _sides_differ(rec, from["end"], at):
@@ -148,7 +159,7 @@ func click(tool: String, rec: WorldMirror.Rec, at: Vector2) -> String:
 	if not reach_ok:
 		return "Wire can't reach that far"
 	model.wire(kind, from["end"], end_of(rec, at))
-	from = {"rec": rec, "end": end_of(rec, at), "at": _attach(rec, kind)}
+	from = {"rec": rec, "end": end_of(rec, at), "at": _attach(rec, kind, at)}
 	return ""
 
 
@@ -168,7 +179,7 @@ func _sides_differ(rec: WorldMirror.Rec, first: Dictionary, at: Vector2) -> bool
 	return (a > 0.0) != (b > 0.0)
 
 
-## Shift+click on a pole: removes its copper cables.
+## Shift+click on a pole: removes its copper cables, or its circuit wires when it has none (the bridge decides).
 func clear_cables(rec: WorldMirror.Rec) -> bool:
 	var proto: ProtoDB.EntityProto = world.protos.entity(rec.proto_id) if rec != null else null
 	if proto == null or proto.type != "electric-pole" or rec.unit == 0:
@@ -192,7 +203,7 @@ func update(tool: String, hovered: WorldMirror.Rec, at: Vector2, has_ground: boo
 		return
 	var start: Vector3 = from["at"]
 	var target: WorldMirror.Rec = hovered if hovered != null and hovered.unit != 0 and takes(hovered, kind) else null
-	var end: Vector3 = _attach(target, kind) if target != null else Vector3(at.x, 0.15, at.y)
+	var end: Vector3 = _attach(target, kind, at) if target != null else Vector3(at.x, 0.15, at.y)
 	var limit := _limit(a, target, kind)
 	var dist := a.pos.distance_to(target.pos if target != null else at)
 	var color: Color = COLORS[kind] if limit <= 0.0 or dist <= limit + 0.01 + (_slack(a, target, kind) if target != null else 0.0) else TOO_FAR

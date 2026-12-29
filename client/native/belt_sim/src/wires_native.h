@@ -27,6 +27,8 @@ public:
 	// Wires: builds a single merged 3-sided tube ArrayMesh surface array for all spans.
 	// kinds[i]: 0 = copper ("w"), 1 = red ("r"), 2 = green ("g").
 	Array build_wires(const PackedVector3Array &starts, const PackedVector3Array &ends, const PackedInt32Array &kinds) const;
+	// The circuit connector boxes: one surface array of a small yellow box on a dark foot at each point.
+	Array build_connectors(const PackedVector3Array &points) const;
 	Array build_line(const PackedVector3Array &points, double radius, const Color &color) const;
 
 	// BeltLanes Job helpers (worker-thread safe).

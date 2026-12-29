@@ -34,7 +34,10 @@ static var enabled := {}
 ## Machine and vehicle loops playing at once; one-shot sounds have their own pool.
 static var max_voices := 32
 static var log_sounds := false
-static var effects_enabled := true
+static var effects_enabled := true:
+	set(value):
+		effects_enabled = value
+		RenderingServer.global_shader_parameter_set(&"f3d_thruster_smoke", value)
 ## Spatial 3D sound (Settings > Sound, [sound] spatial_audio; on by default; off: Factorio's sound).
 static var spatial := true
 static var _loaded := false

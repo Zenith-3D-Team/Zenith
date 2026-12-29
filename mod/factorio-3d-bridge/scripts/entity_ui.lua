@@ -4,8 +4,9 @@
 -- the kinds that only show their status, energy or circuit signals (accumulators, radars, lamps,
 -- pumps, tanks, poles). Also the settings Factorio's windows have for lamps (colour), train stops
 -- (colour), programmable speakers (sound and alert), pumps (fluid filter), turrets (priority
--- targets) and display panels (messages with conditions). The setters act on the open screen
--- only, like screens.lua's.
+-- targets) and display panels (messages with conditions), loaders (filters) and the map editor's
+-- infinity chest, infinity pipe, linked chest and electric energy interface. The setters act on the
+-- open screen only, like screens.lua's.
 
 local circuit_settings = require("scripts.circuit_settings")
 
@@ -24,6 +25,7 @@ local STATUS_ONLY = {
   ["rail-signal"] = true, ["rail-chain-signal"] = true,
   -- 2.1.23 opens these too, unwired (tools/ui_reference rules_openable): their fluid, heat or status.
   pipe = true, ["pipe-to-ground"] = true, ["heat-pipe"] = true, ["land-mine"] = true, ["transport-belt"] = true,
+  ["infinity-pipe"] = true,
 }
 -- Entity types Factorio 2.1.23 opens no window for (clicking them does nothing; every buildable
 -- type was opened by tools/ui_reference's rules_openable and these left `player.opened` empty).
@@ -61,8 +63,23 @@ function M.kind(e)
     return "silo"
   elseif t == "display-panel" then
     return "panel"
+  elseif t == "loader" or t == "loader-1x1" then
+    -- (One of a mod without filters has nothing to set.)
+    local ok, n = pcall(function() return e.filter_slot_count end)
+    return ok and n > 0 and "loader" or nil
   end
   return nil
+end
+
+-- Who may open an entity's window: "all", "admins" or "none" (the prototype's gui_mode; types without one: all). An
+-- electric energy interface's comes from the data stage's list (data-final-fixes.lua).
+function M.gui_mode(proto)
+  if proto.type == "electric-energy-interface" then
+    local ok, mode = pcall(function() return prototypes.mod_data["zenith-gui-modes"].get("eei")[proto.name] end)
+    return ok and mode or "none"
+  end
+  local ok, mode = pcall(function() return proto.gui_mode end)
+  return ok and mode or "all"
 end
 
 -- Kinds that open even without inventories or circuit signals.
@@ -73,7 +90,7 @@ end
 -- Kinds whose get_output_inventory shouldn't be shown as "output" (a car's trunk would be twice).
 function M.no_output(kind)
   return kind == "turret" or kind == "vehicle" or kind == "inserter" or kind == "splitter" or kind == "switch"
-    or kind == "pole" or kind == "panel"
+    or kind == "pole" or kind == "panel" or kind == "loader"
 end
 
 -- Adds this module's inventories through add(role, inventory).
@@ -89,6 +106,9 @@ function M.add_inventories(e, kind, add)
     add("car_ammo", ammo and e.get_inventory(ammo))
     if e.type == "spider-vehicle" then
       local trash = define_index("spider_trash")
+      add("trash", trash and e.get_inventory(trash))
+    elseif e.type == "car" then
+      local trash = define_index("car_trash")
       add("trash", trash and e.get_inventory(trash))
     end
   elseif kind == "silo" then
@@ -114,13 +134,34 @@ local function filter_name(f)
   return name or ""
 end
 
+-- An item filter's name, quality and comparison: "" for the name of a filter for a quality alone, "" for the quality
+-- of one that takes any quality; all three "" without a filter. A name alone is normal quality, "=".
+local function filter_parts(f)
+  if not f then
+    return "", "", ""
+  end
+  if type(f) == "string" then
+    return f, "normal", "="
+  end
+  local q = f.quality
+  if type(q) ~= "string" then
+    q = q and q.name or ""
+  end
+  return filter_name(f), q, f.comparator or "="
+end
+
 local function inserter_info(e)
   local n = e.filter_slot_count
-  local filters = {}
+  local filters, qualities, comparators, special = {}, {}, {}, false
   for i = 1, n do
-    filters[i] = filter_name(e.get_filter(i))
+    local f = e.get_filter(i)
+    filters[i], qualities[i], comparators[i] = filter_parts(f)
+    special = special or (f ~= nil and (qualities[i] ~= "normal" or comparators[i] ~= "="))
   end
   local info = { n = n, f = filters, st = e.inserter_stack_size_override }
+  -- Only when some filter is more than a name (of normal quality): q and qc by slot.
+  info.q = special and qualities or nil
+  info.qc = special and comparators or nil
   -- What the hand holds: [item, count], or nothing.
   local okh, held = pcall(function() return e.held_stack end)
   if okh and held and held.valid_for_read then
@@ -146,6 +187,59 @@ local function inserter_info(e)
   info.max = math.max(info.st, ok and info.st == 0 and target or 0, ok2 and bonus or 1)
   return info
 end
+
+-- A filter's quality, "" for none said.
+local function filter_quality(f)
+  local q = type(f) == "table" and f.quality or nil
+  return type(q) == "string" and q or ""
+end
+
+-- gui.ldr: {n, f = [item or "", ...] by slot, q? = [quality or "", ...] when one isn't normal,
+-- m ("none": filters off, "whitelist", "blacklist")}.
+local function loader_info(e)
+  local info = { n = e.filter_slot_count, f = {}, m = e.loader_filter_mode or "none" }
+  local qualities, special = {}, false
+  for i = 1, info.n do
+    local f = e.get_filter(i)
+    info.f[i] = filter_name(f)
+    qualities[i] = filter_quality(f)
+    special = special or (qualities[i] ~= "" and qualities[i] ~= "normal")
+  end
+  info.q = special and qualities or nil
+  return info
+end
+
+-- gui.inf: {f = [[slot, item, count, mode, quality], ...], rm (0/1: items without a filter are removed)}.
+local function infinity_info(e)
+  local list = {}
+  for i, f in ipairs(e.infinity_container_filters) do
+    list[#list + 1] = { f.index or i, filter_name(f), f.count or 0, f.mode or "at-least", filter_quality(f) }
+  end
+  return { f = list, rm = e.remove_unfiltered_items and 1 or 0 }
+end
+
+-- gui.ipf: [fluid, percent, mode, temperature], {} without a filter.
+local function infinity_pipe_info(e)
+  local f = e.get_infinity_pipe_filter()
+  if not f then
+    return {}
+  end
+  return { filter_name(f), math.floor((f.percentage or 0) * 10000 + 0.5) / 100, f.mode or "at-least", f.temperature or 15 }
+end
+
+-- gui.eei: {prod, use (joules a tick), buf (joules)}.
+local function energy_info(e)
+  local function number(v)
+    return math.min(math.max(v or 0, 0), 1e30) -- (JSON has no infinity)
+  end
+  return { prod = number(e.power_production), use = number(e.power_usage), buf = number(e.electric_buffer_size) }
+end
+
+-- The editor entities' own fields of a `gui` message, by entity type: {field, how it is read}.
+local EDITOR_INFO = {
+  ["infinity-container"] = { "inf", infinity_info }, ["infinity-pipe"] = { "ipf", infinity_pipe_info },
+  ["linked-container"] = { "link", function(e) return e.link_id end }, ["electric-energy-interface"] = { "eei", energy_info },
+}
 
 -- Colours are [r, g, b] in 0-255 on the wire; the game gives 0-1 (or 0-255 when written so).
 function M.color_out(c)
@@ -301,7 +395,13 @@ function M.fill(msg, e, kind, inventories)
     msg.ins = ok and info or nil
   elseif kind == "splitter" then
     local ok, info = pcall(function()
-      return { i = e.splitter_input_priority, o = e.splitter_output_priority, f = filter_name(e.splitter_filter) }
+      local name, q, qc = filter_parts(e.splitter_filter)
+      local info = { i = e.splitter_input_priority, o = e.splitter_output_priority, f = name }
+      -- q and qc when the filter says more than normal quality (a name alone, any quality, says nothing here).
+      if (q ~= "" and q ~= "normal") or (qc ~= "" and qc ~= "=") then
+        info.q, info.qc = q, qc
+      end
+      return info
     end)
     msg.spl = ok and info or nil
   elseif kind == "switch" then
@@ -316,6 +416,14 @@ function M.fill(msg, e, kind, inventories)
   elseif kind == "turret" then
     local ok, info = pcall(M.targets_info, e)
     msg.tgt = ok and info or nil
+  elseif kind == "loader" then
+    local ok, info = pcall(loader_info, e)
+    msg.ldr = ok and info or nil
+  end
+  local editor = EDITOR_INFO[e.type]
+  if editor then
+    local ok, info = pcall(editor[2], e)
+    msg[editor[1]] = ok and info or nil
   end
   if kind == "vehicle" then
     -- The guns, in their slots' order (each over its ammo slot).
@@ -359,10 +467,10 @@ function M.fill(msg, e, kind, inventories)
     local ok2, l2 = pcall(belt_lane, e, 2)
     msg.bl = { ok1 and l1 or {}, ok2 and l2 or {} }
   end
-  -- A chest's or cargo wagon's limit bar: how many slots machines may use.
-  if kind == "container" or kind == "train" then
+  -- A chest's, cargo wagon's or asteroid collector's limit bar: how many slots machines may use.
+  if kind == "container" or kind == "train" or kind == "collector" then
     for _, pair in ipairs(inventories) do
-      if pair[1] == "chest" or pair[1] == "cargo" then
+      if pair[1] == "chest" or pair[1] == "cargo" or (kind == "collector" and pair[1] == "output") then
         local ok, bar = pcall(function()
           return pair[2].supports_bar() and pair[2].get_bar() - 1 or nil
         end)
@@ -377,15 +485,46 @@ end
 ---------------------------------------------------------------------------------------------
 -- Commands on the open screen (screens.lua checks it is open and in reach)
 
--- {u, f?: [item or "", ...] (filters by slot), m?: "whitelist"|"blacklist", use?: 0/1, st?: stack size (0 default)}
+local COMPARATORS = { ["="] = true, [">"] = true, ["<"] = true, ["\226\137\165"] = true, ["\226\137\164"] = true,
+  ["\226\137\160"] = true, [">="] = true, ["<="] = true, ["!="] = true }
+
+-- The ItemFilter a client's name, quality and comparison say (unknown ones are left out), nil for none.
+local function wanted_filter(name, q, qc)
+  name = type(name) == "string" and prototypes.item[name] and name or nil
+  q = type(q) == "string" and q ~= "" and prototypes.quality[q] and q or nil
+  qc = COMPARATORS[qc] and qc or "="
+  if name and q == "normal" and qc == "=" then
+    return name
+  end
+  if not name and not q then
+    return nil
+  end
+  return { name = name, quality = q, comparator = qc }
+end
+
+-- {u, f?: [item or "", ...] (filters by slot), q?: [quality or "" (any), ...], qc?: [comparison, ...], m?:
+-- "whitelist"|"blacklist", use?: 0/1, st?: stack size (0 default)}. A slot that already is as said stays as it is;
+-- without q (a client before it) that is one with the same item, whatever its quality.
 function M.set_inserter(e, cmd)
   if type(cmd.f) == "table" then
+    local with_q = type(cmd.q) == "table"
     for i = 1, e.filter_slot_count do
       local name = cmd.f[i]
-      if type(name) == "string" and name ~= "" and prototypes.item[name] then
-        e.set_filter(i, name)
-      else
-        e.set_filter(i, nil)
+      name = type(name) == "string" and prototypes.item[name] and name or ""
+      local ok, now = pcall(function() return e.get_filter(i) end)
+      local was, q, qc = filter_parts(ok and now or nil)
+      if with_q then
+        local nq, nqc = cmd.q[i], type(cmd.qc) == "table" and cmd.qc[i] or nil
+        nq = type(nq) == "string" and nq or ""
+        nqc = COMPARATORS[nqc] and nqc or "="
+        local empty = name == "" and nq == ""
+        if empty and (was ~= "" or q ~= "") then
+          e.set_filter(i, nil)
+        elseif not empty and (name ~= was or nq ~= q or nqc ~= qc) then
+          e.set_filter(i, wanted_filter(name, nq, nqc))
+        end
+      elseif name ~= was then
+        e.set_filter(i, name ~= "" and name or nil)
       end
     end
   end
@@ -403,9 +542,100 @@ function M.set_inserter(e, cmd)
   end
 end
 
+local LOADER_MODES = { none = true, whitelist = true, blacklist = true }
+
+-- {u, i? (slot), f? (that slot's item, "" none), q? (its quality), m? (LOADER_MODES)}: one slot at a time, so no
+-- message can clear a loader's other filters.
+function M.set_loader(e, cmd)
+  local i = math.floor(tonumber(cmd.i) or 0)
+  if type(cmd.f) == "string" and i >= 1 and i <= e.filter_slot_count then
+    if cmd.f == "" then
+      e.set_filter(i, nil)
+    elseif prototypes.item[cmd.f] then
+      local q = type(cmd.q) == "string" and cmd.q ~= "normal" and prototypes.quality[cmd.q] and cmd.q or nil
+      e.set_filter(i, q and { name = cmd.f, quality = q, comparator = "=" } or cmd.f)
+    end
+  end
+  if LOADER_MODES[cmd.m] then
+    e.loader_filter_mode = cmd.m
+  end
+end
+
+local CHEST_MODES = { ["at-least"] = true, ["at-most"] = true, exactly = true }
+local PIPE_MODES = { ["at-least"] = true, ["at-most"] = true, exactly = true, add = true, remove = true }
+local INFINITY_SLOTS = 1000
+local UINT_MAX = 4294967295
+
+local function whole(v, most)
+  return math.floor(math.max(0, math.min(most, tonumber(v) or 0)))
+end
+
+-- A number from 0 up, or nil.
+local function amount(v)
+  v = tonumber(v)
+  return v and v >= 0 and v < math.huge and v or nil
+end
+
+local EDITOR_SET = {
+  -- inf? = [slot, item or "" (none), count, mode, quality?], one filter at a time; rm? (0/1)
+  ["infinity-container"] = function(e, cmd)
+    local f = cmd.inf
+    if type(f) == "table" then
+      local i, name = whole(f[1], INFINITY_SLOTS), f[2]
+      if i >= 1 and name == "" then
+        e.set_infinity_container_filter(i, nil)
+      elseif i >= 1 and type(name) == "string" and prototypes.item[name] then
+        local q = type(f[5]) == "string" and prototypes.quality[f[5]] and f[5] or "normal"
+        e.set_infinity_container_filter(i, { name = name, quality = q, count = whole(f[3], UINT_MAX),
+          mode = CHEST_MODES[f[4]] and f[4] or "at-least" })
+      end
+    end
+    if cmd.rm == 0 or cmd.rm == 1 then
+      e.remove_unfiltered_items = cmd.rm == 1
+    end
+  end,
+  -- ipf = [fluid or "" (none), percent, mode, temperature? (the fluid's own without it)]
+  ["infinity-pipe"] = function(e, cmd)
+    local f = cmd.ipf
+    if type(f) ~= "table" then
+      return
+    end
+    if f[1] == "" then
+      e.set_infinity_pipe_filter(nil)
+    elseif type(f[1]) == "string" and prototypes.fluid[f[1]] then
+      e.set_infinity_pipe_filter({ name = f[1], percentage = math.min(100, amount(f[2]) or 0) / 100,
+        mode = PIPE_MODES[f[3]] and f[3] or "at-least", temperature = tonumber(f[4]) })
+    end
+  end,
+  -- link: the chests with the same number share one inventory
+  ["linked-container"] = function(e, cmd)
+    if amount(cmd.link) then
+      e.link_id = whole(cmd.link, UINT_MAX)
+    end
+  end,
+  -- prod?, use? (joules a tick), buf? (joules)
+  ["electric-energy-interface"] = function(e, cmd)
+    e.power_production = amount(cmd.prod) or e.power_production
+    e.power_usage = amount(cmd.use) or e.power_usage
+    e.electric_buffer_size = amount(cmd.buf) or e.electric_buffer_size
+  end,
+}
+M.EDITOR_TYPES = {}
+for t in pairs(EDITOR_SET) do
+  M.EDITOR_TYPES[t] = true
+end
+
+-- {u, ...}: the open editor entity's settings, by its type (EDITOR_SET).
+function M.set_editor(e, cmd)
+  local set = EDITOR_SET[e.type]
+  if set then -- (a ghost's window shows none)
+    set(e, cmd)
+  end
+end
+
 local PRIORITIES = { left = true, none = true, right = true }
 
--- {u, i?, o?: "left"|"none"|"right", f?: item or "" (no filter)}
+-- {u, i?, o?: "left"|"none"|"right", f?: item or "" (no filter), q?: its quality, qc?: its comparison}
 function M.set_splitter(e, cmd)
   if PRIORITIES[cmd.i] then
     e.splitter_input_priority = cmd.i
@@ -414,7 +644,14 @@ function M.set_splitter(e, cmd)
     e.splitter_output_priority = cmd.o
   end
   if type(cmd.f) == "string" then
-    if cmd.f ~= "" and prototypes.item[cmd.f] then
+    if type(cmd.q) == "string" and (cmd.f ~= "" or cmd.q ~= "") then
+      local f = wanted_filter(cmd.f, cmd.q, cmd.qc)
+      -- (A splitter given a name alone matches any quality: the quality is always said.)
+      if type(f) == "string" then
+        f = { name = f, quality = "normal", comparator = "=" }
+      end
+      e.splitter_filter = f
+    elseif cmd.f ~= "" and prototypes.item[cmd.f] then
       e.splitter_filter = { name = cmd.f }
     else
       e.splitter_filter = nil

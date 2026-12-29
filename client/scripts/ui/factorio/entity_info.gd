@@ -25,6 +25,7 @@ extends PanelContainer
 ## it (HOLD_MSEC at most from leaving the entity), as a menu holds a submenu the mouse crosses to.
 ## `--entity-info-pack=off`: no symbol, the panel as before.
 
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
@@ -33,6 +34,7 @@ const AddonUi := preload("res://scripts/addons/addon_ui.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
+const MachineScreen := preload("res://scripts/ui/factorio/machine_screen.gd")
 const SmoothBar := preload("res://scripts/ui/factorio/smooth_bar.gd")
 const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 const ModelLibrary := preload("res://scripts/world/model_library.gd")
@@ -42,6 +44,9 @@ const ModelPreview := preload("res://scripts/ui/factorio/model_preview.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
+## With nothing hovered and a building in the hand, its stats, as Factorio's panel under the minimap does.
+## `--held-info=off`: nothing then, as before.
+static var held_info := Switches.on("--held-info")
 ## The pack symbol (N8); --entity-info-pack=off leaves it out.
 static var show_pack := Switches.on("--entity-info-pack")
 ## Q7: `--entity-tooltip=full` lists health and resistances on non-combat buildings too, as before.
@@ -85,6 +90,28 @@ const HEADING := Color(1.0, 211 / 255.0, 73 / 255.0)
 const BAR := Color(40 / 255.0, 209 / 255.0, 36 / 255.0)
 ## fluids_power.gd's power states (`pw`) as Factorio's status line words them.
 const POWER_STATUS := {0: ["No power", "red"], 1: ["Low power", "yellow"], 2: ["Not plugged in electric network", "red"]}
+## The state line says what the entity's window says, in Factorio's words and lamp colour, from the `reason`
+## (LuaEntity.status) in the bridge's answer, for everything the game gives a state (a gate has none: no line);
+## and a heat pipe, reactor or heat exchanger shows its temperature. `--entity-status=old`: Working / Not working
+## from the machine states alone, no temperature, as before.
+static var status_words := not (Switches.has("--entity-status=old"))
+## Asked about for their state besides those asked for their contents, effects or power, and any with a machine state.
+const STATUS_TYPES := ["rail-signal", "rail-chain-signal", "gate", "heat-pipe", "heat-interface", "power-switch",
+	"train-stop", "land-mine", "cargo-bay", "thruster", "solar-panel", "fluid-turret", "constant-combinator",
+	"lightning-attractor"]
+## "Normal" says nothing on any card (chests, wagons, locomotives, landing pads have it all the time) and "Working"
+## nothing on these: left out (whether Factorio's card shows them is not known). Any other state is shown.
+const QUIET_TYPES := ["pipe", "pipe-to-ground", "storage-tank", "infinity-pipe", "transport-belt", "underground-belt", "splitter",
+	"lane-splitter", "loader", "loader-1x1", "linked-belt", "wall", "electric-pole", "electric-energy-interface"]
+## What `st` says of these is a light's colour or a door's phase, not whether they work.
+const SIGNAL_TYPES := ["rail-signal", "rail-chain-signal"]
+## A machine that stops or starts while pointed at is asked about again at once, at most this often.
+const STATE_AGAIN_MSEC := 250
+var _asked_state: Object = null
+var _asked_working := -2
+var _asked_state_msec := -1000000
+## The reason shown in the state line now ("": none, or not from the bridge).
+var _state_reason := ""
 
 var model
 var player: Node = null
@@ -128,6 +155,7 @@ const LOOK_AHEAD := 24
 var _seen_extra := 0
 var _seen_health := -2.0
 var _seen_working := -2
+const FROZEN := 100  ## `working` of a frozen entity (ui_model.gd frozen), over any state the bridge sends
 var _seen_power := -2
 var _seen_fluids := 0
 var _seen_info: Dictionary = {}
@@ -313,6 +341,11 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	if r == null and player != null and model != null and not (model.map_patch as Dictionary).is_empty():
 		_show_patch(model.map_patch)
 		return
+	if r == null and not _dry:
+		var held = _held_proto()
+		if held != null:
+			_show_held(held)
+			return
 	if r == null or player == null:
 		visible = false
 		_key = ""
@@ -336,6 +369,18 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 		return
 	var health := _health_of(r)
 	var working := int(world.working.get(r.unit, -1)) if r.unit > 0 else -1
+	if proto.type == "train-stop":
+		working = -1  # (its lights, signal_lights.gd: no work to speak of)
+	if model != null and "frozen" in model and model.frozen.has(r.unit):
+		working = FROZEN
+	if status_words and model != null and not _dry and model.has_method("invalidate_hover_info"):
+		if not is_same(r, _asked_state):
+			_asked_state = r
+			_asked_working = working
+		elif working != _asked_working and Time.get_ticks_msec() - _asked_state_msec >= STATE_AGAIN_MSEC * _again_factor():
+			_asked_working = working
+			_asked_state_msec = Time.get_ticks_msec()
+			model.invalidate_hover_info(r.unit)  # its answer is about the state before
 	var icon: Array = WorldMirror.alt_icon(r)
 	var inner_name: String = proto.name
 	var inner_type: String = proto.type
@@ -344,6 +389,8 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 		if gp != null:
 			inner_name = gp.name
 			inner_type = gp.type
+	if inner_type == "constant-combinator":
+		icon = []  # (the signals it sends, no filter)
 	var extra_hash: int = r.extra.hash()
 	var stats: Dictionary = model.pedia_data("entity", inner_name) if model != null else {}
 	var electric: bool = str(stats.get("etype", "")) == "electric" and proto.type != "entity-ghost"
@@ -353,7 +400,8 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	var ask_provider: bool = is_instance_valid(provider) and not full_tooltip and provider.handles_entity(proto.type, _no_info)
 	if model != null and r.unit > 0 and (proto.type in EFFECT_TYPES or electric or burner or proto.type in CONTENT_TYPES
 			or proto.type in PIPE_TYPES or proto.type in THERMAL_FLUID_TYPES or inner_type in ["roboport", "logistic-container"]
-			or (ghost_requests and proto.type == "entity-ghost") or ask_provider):
+			or (ghost_requests and proto.type == "entity-ghost") or ask_provider
+			or (status_words and (working >= 0 or proto.type in STATUS_TYPES))):
 		if not fast and not _dry:
 			if model.has_method("ask_hover_info_ex"):
 				model.ask_hover_info_ex(r.unit, r.proto_id, r.fixed, running, extra_hash)
@@ -378,7 +426,7 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	if not detail:
 		StallWatchdog.crumb = "in_panel: update_pack"
 		_update_pack(r, world, proto, inner_name)
-	_report_bars(r.unit, effects, working)
+	_report_bars(r.unit, effects, 0 if working == FROZEN else working)
 	var power := _power_state(r)
 	var want_fluids: bool = proto.type in ROLLING_STOCK or proto.type in PIPE_TYPES or proto.type in THERMAL_FLUID_TYPES or effects.has("fseg")
 	var fboxes: Array = _fluid_boxes(r, effects) if want_fluids else []
@@ -438,8 +486,9 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	var owners: String = preload("res://scripts/ui/factorio/mod_owners.gd").text("entity", shown_name)
 	_custom_header(detail)
 	_title.text = Kit.entity_name(shown_name)
+	_state_reason = ""
 	if detail:
-		provider.draw_entity(self, stats, effects, owners, power, working, health)
+		provider.draw_entity(self, stats, effects, owners, power, 0 if working == FROZEN else working, health)
 		_marks(r, world)
 		_request_lines(effects)
 		_finish_panel()
@@ -457,16 +506,11 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	if r.extra.has("q"):
 		_line("Quality: %s" % str(r.extra["q"]).capitalize(), Kit.YELLOW_TEXT)
 	# Factorio's status: a coloured dot and the word; short of power says so, as Factorio's does
-	_status.get_parent().visible = working >= 0 or power >= 0 or effects.has("ox")
-	if effects.has("ox"):
-		_status.text = "Pipeline overextended"
-		_dot.texture = GuiAssets.status_dot("red")
-	elif power >= 0:
-		_status.text = POWER_STATUS[power][0]
-		_dot.texture = GuiAssets.status_dot(POWER_STATUS[power][1])
-	elif working >= 0:
-		_status.text = "Working" if working == 1 else "Not working"
-		_dot.texture = GuiAssets.status_dot("green" if working == 1 else "yellow")
+	var state := _state_line(proto.type, effects, 0 if working == FROZEN else working, power)
+	_status.get_parent().visible = not state.is_empty()
+	if not state.is_empty():
+		_status.text = state[0]
+		_dot.texture = GuiAssets.status_dot(state[1]) if state[1] != "" else null
 	if icon.size() >= 2:
 		_line(("Recipe: " if icon[0] == "recipe" else "Filter: ") + (Kit.recipe_name(str(icon[1])) if icon[0] == "recipe" else Kit.pretty(str(icon[1]))))
 	if effects.get("io") is Dictionary:
@@ -483,10 +527,12 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 		station.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		_add(station, "S|" + str(r.extra["n"]))
 	_marks(r, world)
+	if status_words and effects.get("temp") is Array and not (effects["temp"] as Array).is_empty():
+		_line(ProductionPanels.temperature_text(int(effects["tc"]) / 100.0 if effects.has("tc") else float(effects["temp"][0])))
 	_effect_lines(effects, proto.type == "beacon")
 	_bar_lines(effects)
 	var health_shown := false
-	for line in Info.entity_lines(stats, not full_tooltip):
+	for line in Info.entity_lines(stats, not full_tooltip, false):
 		if str(line[0]).begins_with("Size"):
 			continue
 		if electric and (str(line[0]).begins_with("Energy consumption") or str(line[0]).begins_with("Drain")):
@@ -514,12 +560,45 @@ func show_entity(r, mouse := Vector2.INF, fast := false, running := false) -> vo
 	_finish_panel()
 
 
+## The state line: [text, the dot's colour], [] for none. `info` is the bridge's answer for it, empty until it comes.
+func _state_line(type: String, info: Dictionary, working: int, power: int) -> Array:
+	if info.has("ox"):
+		return [MachineScreen.status_text("pipeline_overextended"), "red"]
+	if status_words:
+		var reason := str(info.get("reason", ""))
+		if reason != "":
+			if reason == "normal" or (reason == "working" and type in QUIET_TYPES):
+				return []
+			_state_reason = reason
+			return [MachineScreen.status_text(reason), MachineScreen.status_color(reason)]
+		if info.has("maxhp"):
+			return []  # the bridge looked: the game has no state for it (a gate)
+		if info.is_empty():
+			if type == "gate":
+				return []
+			if power >= 0:  # the game calls a consumer away from every pole "No power" too
+				return [MachineScreen.status_text("low_power" if power == 1 else "no_power"), "yellow" if power == 1 else "red"]
+			if working == 1 and not (type in SIGNAL_TYPES):
+				return [MachineScreen.status_text("working"), "green"]
+			return ["", ""] if working >= 0 else []  # the line's room, until the answer says why
+	if power >= 0:
+		return POWER_STATUS[power]
+	if working >= 0:
+		return ["Working", "green"] if working == 1 else ["Not working", "yellow"]
+	return []
+
+
 func _marks(r, world) -> void:
-	if r.extra.has("d"):
+	if r.extra.has("d") and _state_reason != "marked_for_deconstruction":
 		_line("Marked for deconstruction", Kit.RED_TEXT)
 	if r.extra.has("up"):
 		var target = world.protos.entity(int(r.extra["up"]))
-		_line("To be upgraded to %s" % (Kit.entity_name(target.name) if target != null else "?"), Kit.GREEN_TEXT)
+		var upq := str(r.extra.get("upq", ""))
+		var tname: String = Kit.entity_name(target.name) if target != null else "?"
+		if upq != "" and upq != "normal":
+			_line("To be upgraded to %s (%s)" % [tname, upq.capitalize()], Kit.GREEN_TEXT)
+		else:
+			_line("To be upgraded to %s" % tname, Kit.GREEN_TEXT)
 
 
 func _custom_header(detail: bool) -> void:
@@ -875,7 +954,7 @@ func _resource_lines(r, stats: Dictionary, info: Dictionary) -> void:
 	var row := HBoxContainer.new()
 	row.add_theme_constant_override("separation", Kit.px(4))
 	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var head := Kit.label("Mined by:")
+	var head := Kit.label(LocaleNames.words("description.mined-by", "Mined by") + ":")
 	head.add_theme_font_override("font", Kit.font("bold"))
 	row.add_child(head)
 	for drill in by:
@@ -902,6 +981,74 @@ static func thousands(n: int) -> String:
 
 ## The map view's resource patch under the mouse (L6): its picture and name, then the amounts summed (an
 ## infinite resource's yields: Factorio's "Crude oil combined yield 345%").
+## The prototype the held item builds, or null (nothing held, not a building, the panel switched off).
+func _held_proto():
+	if not held_info or player == null or model == null or not bool(get_meta("enabled", true)):
+		return null
+	var item = player.get("cursor_item")
+	var world = player.get("world")
+	if not (item is String) or str(item) == "" or world == null:
+		return null
+	return world.protos.placed_entity(str(item))
+
+
+## The held building's name, quality, owners and Factoriopedia stats (no health or state: it isn't in the world).
+func _show_held(proto) -> void:
+	var stats: Dictionary = model.pedia_data("entity", proto.name)
+	var held_q = player.get("cursor_quality")
+	var quality := str(held_q) if held_q is String and str(held_q) != "normal" else ""
+	var key := "held|%s|%d|%s|%s" % [proto.name, stats.size(), full_tooltip, quality]
+	visible = true
+	_seen_rec = null
+	if key == _key:
+		return
+	_key = key
+	_craft_bar = null
+	_fuel_bar = null
+	_state_reason = ""
+	_scroll_for = null
+	_scroll.scroll_vertical = 0
+	_begin_lines()
+	_custom_header(false)
+	_title.text = Kit.entity_name(proto.name)
+	Kit.icon_into(_icon, proto.name)
+	_status.get_parent().visible = false
+	_pack_button.visible = false
+	_hide_pack_visuals()
+	_pack_seen = ""
+	pack_id = ""
+	var owners: String = preload("res://scripts/ui/factorio/mod_owners.gd").text("entity", proto.name)
+	if owners != "":
+		_line(owners, preload("res://scripts/ui/factorio/mod_owners.gd").COLOR)
+	if quality != "" and _keep("Q|" + quality) == null:
+		_add(_quality_row(quality), "Q|" + quality)
+	var electric: bool = str(stats.get("etype", "")) == "electric"
+	for line in Info.entity_lines(stats, not full_tooltip, false):
+		var text := str(line[0])
+		if text.begins_with("Size") or (electric and (text.begins_with("Energy consumption") or text.begins_with("Drain"))):
+			continue
+		_line(text, line[2] if line.size() > 2 else Kit.WHITE)
+	if electric:
+		_electricity(stats, {})
+	_finish_panel()
+
+
+## Factorio's quality marker (the quality's diamonds) before its name.
+func _quality_row(quality: String) -> Control:
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", Kit.px(4))
+	row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var mark := TextureRect.new()
+	mark.name = "QualityMark"
+	mark.texture = Slot.quality_icon(quality)
+	mark.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	mark.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	mark.custom_minimum_size = Kit.pxv(16, 16)
+	row.add_child(mark)
+	row.add_child(Kit.label("Quality: %s" % quality.capitalize()))
+	return row
+
+
 func _show_patch(patch: Dictionary) -> void:
 	var name := str(patch.get("n", ""))
 	var key := "patch|%s|%s|%s|%s" % [name, patch.get("a", 0), patch.get("y", -1), patch.get("q", 0)]
@@ -943,7 +1090,8 @@ func _report_bars(unit: int, info: Dictionary, working: int) -> void:
 	if at < 0 or at == _bars_at:
 		return
 	_bars_at = at
-	var running := working != 0  # -1: the mod hasn't said; it runs until told otherwise
+	# -1: the mod hasn't said; it runs until told otherwise. One with its output full stands.
+	var running := working != 0 and str(info.get("st", "")) != "full"
 	if info.has("pr"):
 		_craft.report(int(info["pr"]) / 1000.0, int(info["ps"]) / 1000.0 if info.has("ps") else -1.0, running)
 	if info.has("bn"):
@@ -1008,7 +1156,9 @@ func _rates(io: Dictionary) -> void:
 		for rec in rows:
 			if not (rec is Array and rec.size() >= 3):
 				continue
-			var sig := "R|" + str(rec[1])
+			# A product that comes with a chance says it, as the recipe does: "0.7% × Uranium-235".
+			var chance := Info.amount_text(1.0, [rec[3], 1, 1]) if rec.size() > 3 else ""
+			var sig := "R|" + chance + str(rec[1])
 			var kept := _keep(sig)
 			if kept != null:  # the rate set in place
 				var rate := kept.get_child(2) as Label
@@ -1025,7 +1175,7 @@ func _rates(io: Dictionary) -> void:
 			t.custom_minimum_size = Kit.pxv(20, 20)
 			t.texture_filter = Kit.ICON_FILTER
 			row.add_child(t)
-			var label := Kit.label(Kit.pretty(str(rec[1])))
+			var label := Kit.label(chance + Kit.pretty(str(rec[1])))
 			label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 			label.clip_text = true
 			row.add_child(label)
@@ -1049,7 +1199,8 @@ static func rate_text(thousandths: int) -> String:
 func _logistic_lines(ln: Dictionary, icon: Array) -> void:
 	var nid := int(ln.get("id", 0))
 	if nid == 0:
-		_line("Not connected to a logistic network", Kit.RED_TEXT)
+		if _state_reason != "out_of_logistic_network":
+			_line(LocaleNames.words("gui.not-in-logistic-network", "Not in logistic network"), Kit.RED_TEXT)
 	else:
 		var nname := str(ln.get("name", ""))
 		var label_name := RichText.plain(nname) if nname != "" else "#%d" % nid
@@ -1200,7 +1351,7 @@ func _electricity_bar(el: Dictionary, detail := false) -> void:
 		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		if detail:
 			row.add_theme_constant_override("separation", Kit.px(3))
-		var label := Kit.label("Electricity:", "FHeading" if detail else "")
+		var label := Kit.label(LocaleNames.words("description.electricity", "Electricity") + ":", "FHeading" if detail else "")
 		label.add_theme_font_override("font", Kit.font("bold"))
 		row.add_child(label)
 		var bar := Kit.progress_bar(BAR)
@@ -1229,7 +1380,8 @@ func _electric_head() -> void:
 	bolt.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bolt.texture_filter = Kit.ICON_FILTER
 	head.add_child(bolt)
-	var title := Kit.label("Consumes electricity", "FHeading")
+	var title := Kit.label("%s %s" % [LocaleNames.words("tooltip-category.consumes", "Consumes"),
+		LocaleNames.words("tooltip-category.electricity", "electricity")], "FHeading")
 	title.add_theme_color_override("font_color", HEADING)
 	head.add_child(title)
 	_add(head, sig)
@@ -1368,7 +1520,7 @@ func _effect_lines(info: Dictionary, beacon: bool) -> void:
 		var row := HBoxContainer.new()
 		row.add_theme_constant_override("separation", Kit.px(4))
 		row.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		var head := Kit.label("Modules:")
+		var head := Kit.label(LocaleNames.words("gui-upgrade.modules", "Modules") + ":")
 		head.add_theme_font_override("font", Kit.font("bold"))
 		row.add_child(head)
 		for m in mods:
@@ -1392,10 +1544,16 @@ func _effect_lines(info: Dictionary, beacon: bool) -> void:
 	var eff: Dictionary = info.get("eff", {})
 	if eff.is_empty():
 		return
-	_line("Module effects:" if beacon else "Effects:")
+	_line("Module effects:" if beacon else LocaleNames.words("gui-technology-preview.effects", "Effects") + ":")
 	for e in EFFECT_NAMES:
 		if eff.has(e[0]):
 			_line("%s: %s" % [e[1], effect_text(int(eff[e[0]]))], Kit.GREEN_TEXT if effect_helps(e[0], int(eff[e[0]])) else Kit.RED_TEXT)
+
+
+## How much longer to wait between two questions about a machine whose state changes, while the bridge is short of time
+## (ui_model.gd's own factor for its hover questions).
+func _again_factor() -> int:
+	return model._hinfo_ups_mult() if model.has_method("_hinfo_ups_mult") else 1
 
 
 ## An effect in thousandths as Factorio writes it: +150%, -15%, +2.5%.

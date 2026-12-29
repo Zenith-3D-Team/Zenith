@@ -986,6 +986,35 @@ check(res_catch_on[0] == 0 and res_catch_on[1] >= 2,
       f"lane_wake_034=on preserves full read when cause=='catch': {res_catch_on}")
 
 
+# 3g. Real gaps and material changes on a standing splitter are not hidden (belt-v2 plan: verify exceptions):
+# one plate removed, one plate turned copper at equal count, an output lane drained, then refilled.
+exc_sp = spawn("splitter", B034_X + 8, B034_Y + 44, force="player", direction=4, lines=8)
+F["raise"]("script_raised_built", lua.table_from({"entity": exc_sp}))
+exc_lines = (1, 2, 3, 4, 5, 6, 7, 8)
+b034_populate_packed(exc_sp, exc_lines, "iron-plate", 0.0, 76000)
+b034_step(56)
+b034_assert_lanes_match_truth(exc_sp, range(1, 9), "3g_packed", check_fu=False)
+exc_rows = b034_lane_truth(exc_sp, (5,))[5]
+
+
+def b034_set_line(ent, li, rows):
+    """Lays line `li` again from (pos, uid, name, count) rows, front first (the fake lists items in that order)."""
+    b034_clear_ent(ent, (li,))
+    for pos, uid, name, count in rows:
+        F.put_on_belt(ent, li, name, pos / 256.0, uid, None, None, count if count != 1 else None)
+
+
+exc_mid = len(exc_rows) // 2
+for exc_label, exc_new in (
+    ("3g_real_gap", exc_rows[:exc_mid] + exc_rows[exc_mid + 1:]),
+    ("3g_material", [(r[0], r[1], "copper-plate" if i == exc_mid else r[2], r[3]) for i, r in enumerate(exc_rows)]),
+    ("3g_drained", []),
+    ("3g_refilled", exc_rows),
+):
+    b034_set_line(exc_sp, 5, exc_new)
+    b034_step(60)
+    b034_assert_lanes_match_truth(exc_sp, range(1, 9), exc_label, check_fu=False)
+
 # =============================================================================================
 # 4. C1 measurement checks (`prof_034`): reset, `[t0..t1]`, C1 counters, viewer zero-cost
 # =============================================================================================

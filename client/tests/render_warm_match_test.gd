@@ -5,11 +5,21 @@ extends SceneTree
 ##   (add `-- --render-warm-match=off --item-pipeline-warm=off` for the off paths)
 ## Prints "RENDER WARM MATCH FAILS: 0" when all pass.
 
+const ModelLibrary := preload("res://scripts/world/model_library.gd")
 const RenderWarm := preload("res://scripts/world/render_warm.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
 const ModelLods := preload("res://scripts/world/model_lods.gd")
 const RenderStats := preload("res://scripts/debug/render_stats.gd")
+const Switches := preload("res://scripts/switches.gd")
+const FreeLater := preload("res://scripts/world/free_later.gd")
+const RenderReads := preload("res://scripts/world/render_reads.gd")
+const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
+const Avatar := preload("res://scripts/player/avatar.gd")
+const BeltV2Adapter := preload("res://scripts/world/belt_v2_adapter.gd")
+const InserterArms := preload("res://scripts/world/inserter_arms.gd")
+const ProtoDB := preload("res://scripts/world/protos.gd")
+const Probing := preload("res://scripts/debug/probing.gd")
 var StutterProbe: Script
 
 var _fails := 0
@@ -44,11 +54,87 @@ func _initialize() -> void:
 	var fail_fast := func() -> void:
 		print("FAIL: render_warm_match_test timed out")
 		quit(1)
-	create_timer(25.0).timeout.connect(fail_fast)
+	create_timer(90.0).timeout.connect(fail_fast)
 	_run.call_deferred()
 
 
+## What a first minute shows, by model name: ground, the starting machines, belts and pipes, and what walks about.
+const FIRST_MINUTE: Array[String] = ["tree-01", "tree-05", "dead-grey-trunk", "big-rock", "huge-rock", "transport-belt",
+	"splitter", "inserter", "burner-inserter", "pipe", "pipe-to-ground", "small-electric-pole", "stone-furnace",
+	"burner-mining-drill", "electric-mining-drill", "wooden-chest", "iron-chest", "assembling-machine-1", "boiler",
+	"steam-engine", "offshore-pump", "lab", "small-lamp", "small-biter", "small-spitter", "biter-spawner",
+	"small-worm-turret", "fish", "construction-robot", "logistic-robot", "car", "crash-site-spaceship", "character"]
+## Known not to be drawn by the warm-up (PipelineWarm still holds these back when first seen). Only shrink this.
+const NOT_WARMED: Array[String] = []
+
+
+## Every surface of those models, its moving parts too, is drawn by the warm-up with the same shader and vertex format:
+## a new material or layout that nothing warms fails here by name.
+func _check_first_minute() -> void:
+	var node := RenderWarm.new()
+	node._staged = true
+	root.add_child(node)
+	var warmed := {}
+	for i in 40:
+		if node._vp == null:
+			break
+		node._process(0.0)
+		if node._vp == null:
+			break
+		for mmi: MultiMeshInstance3D in node._vp.find_children("*", "MultiMeshInstance3D", true, false):
+			var drawn := mmi.multimesh.mesh as ArrayMesh
+			if drawn == null:
+				continue
+			for s in drawn.get_surface_count():
+				var mat := (mmi.material_override if mmi.material_override != null else drawn.surface_get_material(s)) as ShaderMaterial
+				if mat != null and mat.shader != null:
+					warmed[[mat.shader.get_instance_id(), drawn.surface_get_format(s)]] = true
+	node.free()
+	var seen := 0
+	for model_name in FIRST_MINUTE:
+		var mesh: Mesh = ModelLibrary.mesh_for(model_name)
+		if mesh == null:
+			continue
+		var meshes: Array = [mesh]
+		for part in ModelLibrary.parts_for(model_name):
+			if part.mesh != null:
+				meshes.append(part.mesh)
+		var missed := {}
+		for m: ArrayMesh in meshes:
+			for s in m.get_surface_count():
+				var mat := m.surface_get_material(s) as ShaderMaterial
+				if mat == null or mat.shader == null:
+					continue
+				seen += 1
+				if not warmed.has([mat.shader.get_instance_id(), m.surface_get_format(s)]):
+					missed[m.surface_get_format(s)] = true
+		if model_name not in NOT_WARMED:
+			_check(missed.is_empty(), "the warm-up draws %s (formats not drawn: %s)" % [model_name, missed.keys()])
+	_check(seen >= 30, "the first-minute models were made (%d surfaces)" % seen)
+
+
+## The warm-up draws the grass carpet in its own vertex layout, under the carpet's shader.
+func _check_ground_cover() -> void:
+	var node := RenderWarm.new()
+	node._staged = true
+	root.add_child(node)
+	for i in 3:  # post effects, hover marks, then Alt-mode's icons and the ground cover
+		node._process(0.0)
+	var carpet: ArrayMesh = load("res://scripts/world/decoratives.gd")._carpet_mesh(1)
+	var found := false
+	for mmi: MultiMeshInstance3D in node._vp.find_children("*", "MultiMeshInstance3D", false, false):
+		var mesh := mmi.multimesh.mesh as ArrayMesh
+		var mat := mmi.material_override as ShaderMaterial
+		if mesh != null and mat != null and mat.shader.resource_path.begins_with("res://shaders/decorative_carpet"):
+			found = mesh.surface_get_format(0) == carpet.surface_get_format(0) \
+				and mmi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_check(found, "the warm-up draws the grass carpet in its vertex format")
+	node.free()
+
+
 func _run() -> void:
+	_check_ground_cover()
+	_check_first_minute()
 	var on := RenderWarm.match_on()
 	var items_on := RenderWarm.item_warm_on()
 	var n := 0
@@ -105,6 +191,7 @@ func _run() -> void:
 	_check(uv2_seen, "entity UV2+CUSTOM vertex format is warmed")
 	_check(holder.get_child_count() >= 9, "specialized warmup MultiMeshInstance3Ds (items, Belt V2 GPU, shadow-only, entities), got %d" % holder.get_child_count())
 	_verify_warm_batches(holder)
+	_check_timed_shaders(holder)
 	holder.free()
 	_check(RenderWarm.FORMAT_COLOR != RenderWarm.FORMAT_PBR and RenderWarm.FORMAT_PBR != RenderWarm.FORMAT_PICTURE, "format ids differ")
 	_check(items_on or "--item-pipeline-warm=off" in OS.get_cmdline_user_args(), "item stage switch reads")
@@ -146,9 +233,40 @@ func _run() -> void:
 	await _test_pipeline_warm()
 	_test_stutter_probe()
 	_test_fsr2_min_size_and_opaque_fade()
+	await _test_pipe_warm_complete()
+	FreeLater.flush()
 
 	print("RENDER WARM MATCH FAILS: ", _fails)
 	quit(1 if _fails > 0 else 0)
+
+
+## Worms and idle spawners sway by TIME: the warm-up draws the variant they are drawn with and the one a cross-fade
+## gives them, and nothing more is built ahead in the game unless --timed-shaders-ahead=on.
+func _check_timed_shaders(holder: SubViewport) -> void:
+	var looks: GDScript = load("res://scripts/world/looks.gd")
+	var switches: GDScript = load("res://scripts/switches.gd")
+	var drawn := {}
+	for child in holder.get_children():
+		var mesh := (child as MultiMeshInstance3D).multimesh.mesh
+		for si in mesh.get_surface_count():
+			var mat := mesh.surface_get_material(si) as ShaderMaterial
+			if mat != null:
+				drawn[mat.shader] = true
+	var worm := ShaderMaterial.new()
+	worm.shader = looks.timed_shader(looks.shader_for(RenderWarm.OpaqueFade.opaque(RenderWarm.FactorioShader)))
+	_check(drawn.has(worm.shader), "the warm-up draws the swaying creatures' shader")
+	var twin: ShaderMaterial = RenderWarm.OpaqueFade.twin(worm)
+	_check(twin == null or drawn.has(twin.shader), "the warm-up draws its cross-fade shader too")
+
+	for c: Array in [[[], false], [["--timed-shaders-ahead=off"], false], [["--timed-shaders-ahead=on"], true]]:
+		switches.set_test_args(PackedStringArray(c[0]))
+		looks.set("_ahead_asked", false)
+		looks.timed_ahead()
+		var started := int(looks.get("_ahead_job")) >= 0
+		_check(started == c[1], "%s: built ahead in the game %s" % [str(c[0]), str(started)])
+		if started:
+			looks._adopt_ahead()
+	switches.reset_cache()
 
 
 func _verify_warm_batches(holder: SubViewport) -> void:
@@ -377,6 +495,9 @@ func _test_stutter_probe() -> void:
 	var diag2: Dictionary = phases2.get("pso_diag", {})
 	_check((diag2.get("new_sigs", []) as Array).is_empty(), "unchanged scene reports 0 new_sigs on repeat spike")
 	scene.free()
+	var p_start: Variant = probe.get("_start")
+	if p_start is Node and is_instance_valid(p_start):
+		(p_start as Node).free()
 	probe.free()
 
 
@@ -405,3 +526,438 @@ func _test_fsr2_min_size_and_opaque_fade() -> void:
 	_check(op_clone != null and op_clone != RenderWarm.FactorioShader,
 		"OpaqueFade.opaque(FactorioShader) returns distinct opaque clone")
 	RenderWarm.OpaqueFade.set_enabled(was_of)
+
+
+func _test_pipe_warm_complete() -> void:
+	# 1. Switch default and on/off behaviour.
+	Switches.set_test_args(PackedStringArray())
+	_check(Switches.is_known("--pipe-warm-complete"), "--pipe-warm-complete is registered in Switches")
+	_check(Switches.pipe_warm_complete() and RenderWarm.complete_on(), "--pipe-warm-complete defaults to on")
+	var specs_on: Array[Dictionary] = RenderWarm.complete_warm_specs()
+	_check(specs_on.size() >= 35, "complete_warm_specs lists full FX/world coverage when on (%d)" % specs_on.size())
+
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	_check(not Switches.pipe_warm_complete() and not RenderWarm.complete_on(), "--pipe-warm-complete=off disables complete warm-up")
+	_check(RenderWarm.complete_warm_specs().is_empty(), "complete_warm_specs is empty when --pipe-warm-complete=off")
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	_check(Switches.pipe_warm_complete(), "Switches.pipe_warm_complete cache invalidates immediately on set_test_args")
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	_check(not Switches.pipe_warm_complete(), "Switches.pipe_warm_complete cache invalidates back to off")
+
+	# 2. PipelineWarm._key() distinguishes use_colors, mi vs mm vs mmc, and cast_shadow when on; legacy aliasing when off.
+	var key_mesh := ArrayMesh.new()
+	var key_mat := ShaderMaterial.new()
+	key_mat.shader = RenderWarm.FactorioShader
+	var key_fmts := {}
+	RenderWarm._add_fmt_surface(key_mesh, RenderWarm.FORMAT_COLOR, key_mat, key_fmts, false)
+	var sh_on := GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var sh_off := GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var sh_only := GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+	var sh_dbl := GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED
+
+	# Legacy off path: aliases use_colors, mi, and sh0 with sh1.
+	var leg_mm := PipelineWarm._key(key_mesh, 0, null, sh_on, false, false)
+	var leg_mmc := PipelineWarm._key(key_mesh, 0, null, sh_on, true, false)
+	var leg_sh0 := PipelineWarm._key(key_mesh, 0, null, sh_off, false, false)
+	var leg_mi := PipelineWarm._key(key_mesh, 0, null, sh_on, false, true)
+	var leg_sho := PipelineWarm._key(key_mesh, 0, null, sh_only, false, false)
+	_check(leg_mm == leg_mmc and leg_mm == leg_sh0 and leg_mm == leg_mi and leg_sho.begins_with("s:"),
+		"legacy PipelineWarm._key preserves exact off-mode behaviour")
+
+	# Complete on path: every (cast_shadow, mode) combination has a distinct key (including sh2).
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var k_sh1_mm := PipelineWarm._key(key_mesh, 0, null, sh_on, false, false)
+	var k_sh1_mmc := PipelineWarm._key(key_mesh, 0, null, sh_on, true, false)
+	var k_sh0_mm := PipelineWarm._key(key_mesh, 0, null, sh_off, false, false)
+	var k_sh0_mmc := PipelineWarm._key(key_mesh, 0, null, sh_off, true, false)
+	var k_sh1_mi := PipelineWarm._key(key_mesh, 0, null, sh_on, false, true)
+	var k_sh0_mi := PipelineWarm._key(key_mesh, 0, null, sh_off, false, true)
+	var k_sho_mm := PipelineWarm._key(key_mesh, 0, null, sh_only, false, false)
+	var k_sh2_mm := PipelineWarm._key(key_mesh, 0, null, sh_dbl, false, false)
+	var distinct := {}
+	for k: String in [k_sh1_mm, k_sh1_mmc, k_sh0_mm, k_sh0_mmc, k_sh1_mi, k_sh0_mi, k_sho_mm, k_sh2_mm]:
+		distinct[k] = true
+	_check(distinct.size() == 8, "PipelineWarm._key differentiates sh0/sh1/sh2/shO and mi/mm/mmc (%d/8 distinct)" % distinct.size())
+
+	# 3. PipelineWarm warms MeshInstance3D, use_colors=true, deduplicates without dropping variants, respects enabled=false, and routes finished nodes through FreeLater.
+	var was_en := PipelineWarm.enabled
+	var was_hold := PipelineWarm.hold_msec
+	var known_was := PipelineWarm._known.duplicate()
+	var ready_was := PipelineWarm._ready.duplicate()
+	var rv_was := PipelineWarm._ready_variants.duplicate()
+	var seen_was := PipelineWarm._seen_mesh.duplicate()
+	var whole_was := PipelineWarm._whole_done.duplicate()
+	var fl_was := FreeLater.on
+	FreeLater.flush()
+	FreeLater.on = true
+	var pw_holder := Node3D.new()
+	root.add_child(pw_holder)
+	PipelineWarm._known.clear()
+	PipelineWarm._ready.clear()
+	PipelineWarm._ready_variants.clear()
+	PipelineWarm._seen_mesh.clear()
+	PipelineWarm._whole_done.clear()
+	PipelineWarm.enabled = true
+	PipelineWarm.hold_msec = 0
+	PipelineWarm.attach(pw_holder)
+
+	# Distinct mesh with identical shader & vertex format (must deduplicate, never double-warm).
+	var key_mesh_dup := ArrayMesh.new()
+	RenderWarm._add_fmt_surface(key_mesh_dup, RenderWarm.FORMAT_COLOR, key_mat, key_fmts, false)
+	var was_of_pw: bool = RenderWarm.OpaqueFade.enabled()
+	RenderWarm.OpaqueFade.set_enabled(false)
+
+	var inst0 := PipelineWarm.instances_made
+	_check(not PipelineWarm.mesh_ready(key_mesh, false, false, sh_on), "mesh_ready(mm, sh1) queues default warming node")
+	_check(not PipelineWarm.mesh_ready(key_mesh_dup, false, false, sh_on) and PipelineWarm.instances_made == inst0 + 1,
+		"mesh_ready(mm, sh1) deduplicates identical shader/format without double-warming")
+	_check(not PipelineWarm.mesh_ready(key_mesh, true, false, sh_on) and PipelineWarm.instances_made == inst0 + 2,
+		"mesh_ready(use_colors=true) queues distinct mmc warming node")
+	_check(not PipelineWarm.mesh_ready(key_mesh_dup, true, false, sh_on) and PipelineWarm.instances_made == inst0 + 2,
+		"mesh_ready(use_colors=true) deduplicates mmc without double-warming")
+	_check(not PipelineWarm.mesh_ready(key_mesh, false, true, sh_off) and PipelineWarm.instances_made == inst0 + 3,
+		"mesh_ready(as_mesh_instance=true, sh0) queues distinct mi warming node")
+	_check(not PipelineWarm.mesh_ready(key_mesh_dup, false, true, sh_off) and PipelineWarm.instances_made == inst0 + 3,
+		"mesh_ready(as_mesh_instance=true, sh0) deduplicates mi without double-warming")
+	_check(not PipelineWarm.mesh_ready(key_mesh, false, false, sh_only) and PipelineWarm.instances_made == inst0 + 4,
+		"mesh_ready(SHADOWS_ONLY) queues distinct shO warming node")
+	_check(not PipelineWarm.mesh_ready(key_mesh_dup, false, false, sh_only) and PipelineWarm.instances_made == inst0 + 4,
+		"mesh_ready(SHADOWS_ONLY) deduplicates shO without double-warming")
+	_check(not PipelineWarm.mesh_ready(key_mesh, false, false, sh_off) and PipelineWarm.instances_made == inst0 + 5,
+		"mesh_ready(SHADOW_CASTING_SETTING_OFF) queues distinct sh0 warming node")
+	var saw_mmc_node := false
+	var saw_mi_sh0_node := false
+	var saw_sho_node := false
+	for ch: Node in PipelineWarm._root.get_children():
+		if ch is MultiMeshInstance3D:
+			var mmi := ch as MultiMeshInstance3D
+			var mm := mmi.multimesh
+			if mm != null and mm.use_colors:
+				saw_mmc_node = true
+			if mmi.cast_shadow == sh_only:
+				saw_sho_node = true
+		elif ch is MeshInstance3D and (ch as MeshInstance3D).cast_shadow == sh_off:
+			saw_mi_sh0_node = true
+	_check(saw_mmc_node, "PipelineWarm._instance builds MultiMeshInstance3D with use_colors=true")
+	_check(saw_mi_sh0_node, "PipelineWarm._instance builds MeshInstance3D with cast_shadow=OFF")
+	_check(saw_sho_node, "PipelineWarm._instance builds MultiMeshInstance3D with cast_shadow=SHADOWS_ONLY")
+
+	# Age entries past safety ceiling so poll() retires them into FreeLater.
+	for k: String in PipelineWarm._pending.keys():
+		var e: Array = PipelineWarm._pending[k]
+		e[1] = Engine.get_process_frames() - 10
+		e[2] = Time.get_ticks_msec() - (PipelineWarm.MAX_HOLD_MSEC + 50)
+	var fl_before := FreeLater.waiting()
+	_check(PipelineWarm.poll() and PipelineWarm.pending_count() == 0, "PipelineWarm.poll retires mm, mmc, mi, sh0, shO entries")
+	_check(FreeLater.waiting() >= fl_before + 5, "PipelineWarm.poll routes finished in-tree warming nodes through FreeLater (%d -> %d)" % [fl_before, FreeLater.waiting()])
+	# Once warmed, every variant passes immediately with 0 extra warming nodes.
+	var inst_warm := PipelineWarm.instances_made
+	_check(PipelineWarm.mesh_ready(key_mesh, false, false, sh_on)
+		and PipelineWarm.mesh_ready(key_mesh, true, false, sh_on)
+		and PipelineWarm.mesh_ready(key_mesh, false, true, sh_off)
+		and PipelineWarm.mesh_ready(key_mesh, false, false, sh_only)
+		and PipelineWarm.mesh_ready(key_mesh, false, false, sh_off)
+		and PipelineWarm.instances_made == inst_warm,
+		"warmed mesh_ready variants return true with 0 extra warming instances")
+	# Replacing PipelineWarm._root BEFORE FreeLater.step() frees queued children cleanly with 0 orphans or errors.
+	PipelineWarm.attach(pw_holder)
+	await process_frame
+	var drain_guard := 0
+	while FreeLater.waiting() > 0 and drain_guard < 64:
+		FreeLater.step()
+		drain_guard += 1
+	_check(FreeLater.waiting() == 0, "FreeLater.step drains cleanly after PipelineWarm.attach freed _root before step")
+
+	# Warming mmc variant first must NOT drop default mm variant on the same mesh.
+	var v_mesh := ArrayMesh.new()
+	RenderWarm._add_fmt_surface(v_mesh, RenderWarm.FORMAT_PICTURE, key_mat, key_fmts, false)
+	_check(not PipelineWarm.mesh_ready(v_mesh, true, false, sh_on), "fresh mesh held for mmc first")
+	for k: String in PipelineWarm._pending.keys():
+		var e: Array = PipelineWarm._pending[k]
+		e[2] = Time.get_ticks_msec() - (PipelineWarm.MAX_HOLD_MSEC + 50)
+	PipelineWarm.poll()
+	_check(PipelineWarm.mesh_ready(v_mesh, true, false, sh_on), "mmc variant now ready")
+	_check(not PipelineWarm.mesh_ready(v_mesh, false, false, sh_on), "warming mmc first does NOT drop default mm variant")
+	for k: String in PipelineWarm._pending.keys():
+		var e: Array = PipelineWarm._pending[k]
+		e[2] = Time.get_ticks_msec() - (PipelineWarm.MAX_HOLD_MSEC + 50)
+	PipelineWarm.poll()
+	FreeLater.flush()
+
+	# PipelineWarm.enabled == false (--pipeline-warm=off) passes immediately with 0 pending & 0 instances.
+	var off_mesh := ArrayMesh.new()
+	RenderWarm._add_fmt_surface(off_mesh, RenderWarm.FORMAT_ENTITY_UV2, key_mat, key_fmts, true)
+	PipelineWarm.enabled = false
+	var inst_dis := PipelineWarm.instances_made
+	_check(PipelineWarm.mesh_ready(off_mesh, true, false, sh_on)
+		and PipelineWarm.mesh_ready(off_mesh, false, true, sh_off)
+		and PipelineWarm.model_ready(off_mesh, "zz-disabled-test", "turret", {"col": [255, 0, 0]}, 0)
+		and PipelineWarm.pending_count() == 0 and PipelineWarm.instances_made == inst_dis,
+		"PipelineWarm.enabled=false returns true immediately for all variants with 0 instances")
+	PipelineWarm.enabled = true
+
+	# Painted entity models use f3d_paint (mm.use_colors = false), so model_ready() must not trigger a bogus mmc warm pass.
+	var p_mesh := ArrayMesh.new()
+	RenderWarm._add_fmt_surface(p_mesh, RenderWarm.FORMAT_PBR, key_mat, key_fmts, false)
+	PipelineWarm._ready[p_mesh] = true
+	PipelineWarm._seen_mesh[p_mesh] = true
+	var inst_before_painted := PipelineWarm.instances_made
+	_check(PipelineWarm.model_ready(p_mesh, "zz-painted-test", "turret", {"col": [255, 80, 0]}, 0)
+		and PipelineWarm.instances_made == inst_before_painted,
+		"model_ready does not queue bogus mmc pass for f3d_paint entity with extra.col")
+	# Genuine use_colors=true callers (e.g. sprite cards via mesh_ready) still warm mmc cleanly.
+	_check(not PipelineWarm.mesh_ready(p_mesh, true, false, sh_on),
+		"mesh_ready(use_colors=true) queues mmc pass for sprite-card callers")
+	var mmc_key := PipelineWarm._key(p_mesh, 0, null, sh_on, true, false)
+	_check(PipelineWarm._pending.has(mmc_key), "mesh_ready(use_colors=true) queued under mmc pipeline key")
+
+	# Legacy off mode uses queue_free (not FreeLater) and warms legacy MultiMeshInstance3D.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	for k: String in PipelineWarm._pending.keys():
+		var e: Array = PipelineWarm._pending[k]
+		e[2] = Time.get_ticks_msec() - (PipelineWarm.MAX_HOLD_MSEC + 50)
+	var fl_off_before := FreeLater.waiting()
+	PipelineWarm.poll()
+	_check(FreeLater.waiting() == fl_off_before, "--pipe-warm-complete=off uses legacy queue_free instead of FreeLater")
+	_check(PipelineWarm.model_ready(p_mesh, "zz-painted-test", "turret", {"col": [255, 80, 0]}, 0),
+		"--pipe-warm-complete=off returns true for already-seen model")
+	var leg_mesh := ArrayMesh.new()
+	RenderWarm._add_fmt_surface(leg_mesh, RenderWarm.FORMAT_PBR, key_mat, key_fmts, true)
+	_check(not PipelineWarm.mesh_ready(leg_mesh, true, true, sh_off), "--pipe-warm-complete=off queues legacy warming node")
+	var leg_mmi_ok := false
+	for ch: Node in PipelineWarm._root.get_children():
+		if ch is MultiMeshInstance3D and not ch.is_queued_for_deletion():
+			var lmm := (ch as MultiMeshInstance3D).multimesh
+			if lmm != null and not lmm.use_colors and (ch as MultiMeshInstance3D).cast_shadow == sh_on:
+				leg_mmi_ok = true
+	_check(leg_mmi_ok, "--pipe-warm-complete=off builds legacy MultiMeshInstance3D (use_colors=false, sh1)")
+	for k: String in PipelineWarm._pending.keys():
+		var e: Array = PipelineWarm._pending[k]
+		e[2] = Time.get_ticks_msec() - (PipelineWarm.MAX_HOLD_MSEC + 50)
+	PipelineWarm.poll()
+	await process_frame
+
+	RenderWarm.OpaqueFade.set_enabled(was_of_pw)
+	PipelineWarm.attach(pw_holder)
+	pw_holder.free()
+	FreeLater.flush()
+	PipelineWarm._known = known_was
+	PipelineWarm._ready = ready_was
+	PipelineWarm._ready_variants = rv_was
+	PipelineWarm._seen_mesh = seen_was
+	PipelineWarm._whole_done = whole_was
+	PipelineWarm.enabled = was_en
+	PipelineWarm.hold_msec = was_hold
+
+	# 4. DistantHorizon._clear_sections/reset_surface and Avatar._rebuild_body route in-tree frees through FreeLater when on, skip when exiting or off, with 0 orphans.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var dh := DistantHorizon.new()
+	root.add_child(dh)
+	var sec_mi := MeshInstance3D.new()
+	dh.add_child(sec_mi)
+	var st := DistantHorizon.SectionState.new()
+	st.key = Vector3i.ZERO
+	st.node = sec_mi
+	dh._sections[Vector3i.ZERO] = st
+	var ret_mi := MeshInstance3D.new()
+	dh.add_child(ret_mi)
+	dh._retiring.append({"node": ret_mi, "key": Vector3i(1, 0, 0)})
+	FreeLater.flush()
+	dh._clear_sections(false)
+	_check(FreeLater.waiting() == 2 and not sec_mi.visible and not ret_mi.visible,
+		"DistantHorizon._clear_sections(false) routes in-tree section & retiring nodes through FreeLater (%d)" % FreeLater.waiting())
+	FreeLater.flush()
+	# reset_surface() routes through FreeLater; parent exit before FreeLater.step() must free cleanly with 0 orphans.
+	var rst_mi := MeshInstance3D.new()
+	dh.add_child(rst_mi)
+	var st_r := DistantHorizon.SectionState.new()
+	st_r.key = Vector3i(3, 0, 0)
+	st_r.node = rst_mi
+	dh._sections[Vector3i(3, 0, 0)] = st_r
+	dh.reset_surface(2)
+	_check(FreeLater.waiting() == 1 and not rst_mi.visible,
+		"DistantHorizon.reset_surface() routes in-tree section through FreeLater")
+	# Legacy off path uses queue_free instead of FreeLater.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	var off_mi := MeshInstance3D.new()
+	dh.add_child(off_mi)
+	var st_o := DistantHorizon.SectionState.new()
+	st_o.key = Vector3i(4, 0, 0)
+	st_o.node = off_mi
+	dh._sections[Vector3i(4, 0, 0)] = st_o
+	var fl_dh_off := FreeLater.waiting()
+	dh._clear_sections(false)
+	_check(FreeLater.waiting() == fl_dh_off, "DistantHorizon._clear_sections(false) with complete=off uses queue_free")
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var exit_mi := MeshInstance3D.new()
+	dh.add_child(exit_mi)
+	var st2 := DistantHorizon.SectionState.new()
+	st2.key = Vector3i(2, 0, 0)
+	st2.node = exit_mi
+	dh._sections[Vector3i(2, 0, 0)] = st2
+	var fl_pre_exit := FreeLater.waiting()
+	dh.queue_free()
+	await process_frame
+	_check(FreeLater.waiting() == fl_pre_exit and not is_instance_valid(rst_mi) and not is_instance_valid(exit_mi),
+		"DistantHorizon._exit_tree() uses queue_free and frees FreeLater-queued children cleanly with 0 orphans")
+	FreeLater.step()
+	_check(FreeLater.waiting() == 0, "FreeLater.step() skips already-freed DistantHorizon children cleanly")
+
+	var av := Avatar.new()
+	root.add_child(av)
+	FreeLater.flush()
+	var av_before := FreeLater.waiting()
+	av._rebuild_body()
+	_check(FreeLater.waiting() > av_before, "Avatar._rebuild_body routes in-tree old body nodes through FreeLater (%d -> %d)" % [av_before, FreeLater.waiting()])
+	# Legacy off path uses queue_free instead of FreeLater.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	var av_off_before := FreeLater.waiting()
+	av._rebuild_body()
+	_check(FreeLater.waiting() == av_off_before, "Avatar._rebuild_body with complete=off uses queue_free")
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	# Removing Avatar from tree sets _exiting=true; rebuilding while exiting or queued_for_deletion must not queue into FreeLater.
+	root.remove_child(av)
+	var av_ex_before := FreeLater.waiting()
+	av._rebuild_body()
+	_check(FreeLater.waiting() == av_ex_before, "Avatar._rebuild_body after _exit_tree() does not queue into FreeLater")
+	root.add_child(av)
+	av.queue_free()
+	var av_qf_before := FreeLater.waiting()
+	av._rebuild_body()
+	_check(FreeLater.waiting() == av_qf_before, "Avatar._rebuild_body while is_queued_for_deletion() does not queue into FreeLater")
+	await process_frame
+	FreeLater.step()
+	_check(FreeLater.waiting() == 0, "FreeLater.step() drains Avatar children cleanly after Avatar.queue_free()")
+	FreeLater.on = fl_was
+
+	# 5. RenderWarm complete FX/UI/rocket + world/terrain passes build exact live PSO signatures with 0 RenderReads fallbacks.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var fb_arr_before := int(RenderReads.fallbacks.get("arrays", 0))
+	var fb_img_before := int(RenderReads.fallbacks.get("image", 0))
+	var fb_uni_before := int(RenderReads.fallbacks.get("uniforms", 0))
+	var full_vp := SubViewport.new()
+	var full_ctx := RenderWarm._new_item_ctx()
+	var fx_n := RenderWarm._setup_complete_fx_ui_rocket(full_vp, full_ctx)
+	var world_n := RenderWarm._setup_complete_world_terrain(full_vp, full_ctx)
+	_check(fx_n >= 20 and world_n >= 18, "RenderWarm complete passes built FX (%d) and world (%d) surfaces" % [fx_n, world_n])
+	_check(int(RenderReads.fallbacks.get("arrays", 0)) == fb_arr_before
+		and int(RenderReads.fallbacks.get("image", 0)) == fb_img_before
+		and int(RenderReads.fallbacks.get("uniforms", 0)) == fb_uni_before,
+		"RenderWarm complete passes trigger 0 RenderReads sync fallbacks")
+	var has_skel := false
+	for ch: Node in full_vp.get_children():
+		if ch is Skeleton3D:
+			has_skel = true
+	_check(has_skel, "RenderWarm complete world pass warms skinned Skeleton3D character_rig")
+
+	# Scan the warmed SubViewport with StutterProbe._pipeline_spike_diag to prove every captured outback new_sig is present.
+	if StutterProbe != null:
+		var sp_probe: Node = StutterProbe.new()
+		var sp_phases := {"pl_draw": 1}
+		sp_probe.call("_pipeline_spike_diag", 1, sp_phases, full_vp)
+		var seen_sigs: Dictionary = sp_probe.get("_seen_pipe_sigs") as Dictionary
+		var required_sigs: Array[String] = [
+			"billboard_icon_cut.gdshader|fmt0|sh0|mm",
+			"billboard_icon_depth.gdshader|fmt0|sh0|mi",
+			"machine_plumes.gdshader|fmt0|sh0|mmc",
+			"fx_sprite_add.gdshader|fmt0|sh0|mmc",
+			"fx_sprite.gdshader|fmt0|sh0|mmc",
+			"StandardMaterial3D|fmt0|sh0|mmc",
+			"rocket_sparks.gdshader|fmt0|sh0|mmc",
+			"rocket_smoke.gdshader|fmt0|sh0|mmc",
+			"plain_lit.gdshader|VNT|sh0|mi",
+			"silo_shaft.gdshader|VNT|sh0|mi",
+			"contact_shade.gdshader|VU+I|sh0|mmc",
+			"contact_shade.gdshader|V+I|sh0|mmc",
+			"robot_shadow.gdshader|VNTCUU2+CS+I+COMP|sh0|mm",
+			"robot_shadow.gdshader|VNTCUU2+CS+I|sh0|mm",
+			"robot_shadow.gdshader|VNTCU+I+COMP|sh0|mm",
+			"robot_shadow.gdshader|VNTCU+I|sh0|mm",
+			"robot_shadow.gdshader|VNTC+I|sh0|mm",
+			"far_merged.gdshader|VC+I+COMP|sh1|mi",
+			"far_merged.gdshader|VC+I+COMP|sh0|mi",
+			"far_tree_crown.gdshader|VCU+I|sh1|mi",
+			"far_tree_crown.gdshader|VCU+I|sh0|mi",
+			"lod_solid.gdshader|VCU+I+COMP|sh0|mi",
+			"lod_solid_masked.gdshader|VCU+I+COMP|sh0|mi",
+			"lod_water.gdshader|VC+I+COMP|sh0|mi",
+			"lod_water_masked.gdshader|VC+I+COMP|sh0|mi",
+			"wire.gdshader|VNTC+I|sh1|mi",
+		]
+		for req: String in required_sigs:
+			_check(seen_sigs.has(req), "RenderWarm complete SubViewport warms exact signature: %s" % req)
+		var required_shaders: Array[String] = [
+			"character_rig.gdshader",
+			"terrain.gdshader",
+			"terrain_shore.gdshader",
+			"water.gdshader",
+			"decorative.gdshader",
+			"decorative_flat.gdshader",
+			"decorative_sheet.gdshader",
+			"decorative_grass.gdshader",
+			"decorative_carpet.gdshader",
+			"decorative_model.gdshader",
+		]
+		var all_sig_keys := "\n".join(PackedStringArray(seen_sigs.keys()))
+		for rsh: String in required_shaders:
+			_check(all_sig_keys.contains(rsh), "RenderWarm complete SubViewport warms omitted world shader: %s" % rsh)
+		var sp_start: Variant = sp_probe.get("_start")
+		if sp_start is Node and is_instance_valid(sp_start):
+			(sp_start as Node).free()
+		sp_probe.free()
+	full_vp.free()
+
+	# 6. Hot-path diagnostic & Probing counters stay accurate while suppressing mid-walk prints under --pipe-warm-complete=on;
+	# legacy prints are restored when --pipe-warm-complete=off (exercised when --verify-legacy-prints is passed).
+	var probe_was := Probing.on
+	var ef_msgs_before := int(Probing.counts.get("v2_ef_msgs", 0))
+	var dh_pal_before := int(Probing.counts.get("dh_palette", 0))
+	Probing.on = true
+	var ad := BeltV2Adapter.new()
+	ad._ef_wait_note(250)
+	ad._ef_wait_print = Time.get_ticks_msec() - 20000
+	ad._ef_wait_note(350)
+	_check(ad._ef_wait_n == 2 and ad.ef_wait_line().begins_with("[v2-efwait]")
+		and int(Probing.counts.get("v2_ef_msgs", 0)) == ef_msgs_before + 2
+		and int(Probing.prof.get("v2_ef_wait", 0)) >= 0,
+		"BeltV2Adapter._ef_wait_note still records stats & Probing counters quietly when complete=on")
+	# Exercise log_summary_once() shutdown summary path (quiet while empty; emits once when updates > 0).
+	var ad_sum := BeltV2Adapter.new()
+	ad_sum._ef_wait_note(180)
+	ad_sum.counters["updates"] = 1
+	_check(ad_sum.log_summary_once() and not ad_sum.log_summary_once(),
+		"BeltV2Adapter.log_summary_once emits shutdown summary (including deferred [v2-efwait]) exactly once")
+	var ia := InserterArms.new()
+	ia._say_stretched("zz-test-ins", {"lengths": [0.5, 0.5]}, 1.25)
+	_check(ia._stretched.has("zz-test-ins"), "InserterArms._say_stretched still tracks stretched prototype quietly when complete=on")
+	ModelLibrary._note_step("zz-test.glb", "stage", Time.get_ticks_usec() - 25000)
+	var dh_pal := DistantHorizon.new()
+	var pal_protos := ProtoDB.new()
+	dh_pal.enabled = true
+	dh_pal.radius_chunks = 16
+	dh_pal.palette_old = true
+	dh_pal._build_palette(pal_protos, {})
+	dh_pal._pal_timer = 99.0
+	dh_pal._pal_tex_gen = -999
+	dh_pal.refresh_palette_if_needed(pal_protos, {}, 1.0)
+	_check(int(dh_pal.palette_stats[0]) == 1 and int(Probing.counts.get("dh_palette", 0)) == dh_pal_before + 1,
+		"DistantHorizon.refresh_palette_if_needed still rebuilds palette & updates stats/Probing quietly when complete=on")
+
+	if "--verify-legacy-prints" in OS.get_cmdline_user_args():
+		Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+		ad._ef_wait_print = Time.get_ticks_msec() - 20000
+		ad._ef_wait_note(450)
+		ia._say_stretched("zz-test-ins-off", {"lengths": [0.5, 0.5]}, 1.35)
+		ModelLibrary._note_step("zz-test-off.glb", "stage", Time.get_ticks_usec() - 25000)
+		dh_pal._pal_timer = 99.0
+		dh_pal._pal_tex_gen = -998
+		dh_pal.refresh_palette_if_needed(pal_protos, {}, 1.0)
+		_check(ad._ef_wait_n == 3 and ia._stretched.has("zz-test-ins-off") and int(dh_pal.palette_stats[0]) == 2,
+			"legacy complete=off path records stats AND restores legacy prints")
+
+	if ia._cards != null and is_instance_valid(ia._cards):
+		ia._cards.free()
+	ia.free()
+	dh_pal.free()
+	Probing.on = probe_was
+	Switches.reset_cache()

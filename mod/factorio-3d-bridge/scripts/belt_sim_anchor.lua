@@ -14,6 +14,8 @@ local profile = require("scripts.profile")
 local write = require("scripts.belt_sim_write")
 local perf = require("scripts.perf")
 local obs_cache = require("scripts.obs_cache")
+local loaded = require("scripts.loaded")
+local requeue = require("scripts.belt_sim_requeue")
 local ok_cd, change_detect_req = pcall(require, "scripts.change_detect")
 local change_detect_loaded = (ok_cd and type(change_detect_req) == "table") and change_detect_req or nil
 
@@ -60,7 +62,7 @@ local function circ034()
 end
 
 local function get_change_detect()
-  return (H and H.change_detect) or change_detect_loaded or package.loaded["scripts.change_detect"]
+  return (H and H.change_detect) or change_detect_loaded
 end
 
 local function prof034_on()
@@ -118,6 +120,7 @@ local CONF_CB_CAP = 200
 local PNET_POLL_TICKS = 6
 local PNET_CLEAR_TICKS = 18
 local PNET_BROWN_POLL = 12
+local PNET_QUICK = 8
 local LOGISTIC_CAP = 60
 local CHEST_EXT_AUDIT_TICKS = 12
 local CHEST_PROBE_TICKS = 300
@@ -227,7 +230,15 @@ local function get_drop_target(e) return e.drop_target end
 local function get_loader_container(e) return e.loader_container end
 local function get_bbox(e) return e.bounding_box end
 local function get_pos(e) return e.position end
-local function get_opened(pl) return pl.opened end
+-- The unit number of the entity a player has open, nil for none. Only an entity has one: asked of an armour's or
+-- vehicle's equipment grid, an item or an inventory it throws (checked in 2.1.28).
+local function opened_unit(pl)
+  local op = pl.opened
+  if op and op.object_name == "LuaEntity" and op.valid then
+    return op.unit_number
+  end
+  return nil
+end
 local function get_decon(e) return e.to_be_deconstructed end
 local function get_decon_val(e) return e.to_be_deconstructed() end
 local function get_upgr(e) return e.to_be_upgraded end
@@ -366,7 +377,7 @@ local function due_at(b, anc, t)
   if anc.due == t then
     return
   end
-  anc.due = t
+  anc.due, anc.asleep = t, nil
   local q = b.anchor_q
   local bucket = q[t]
   if not bucket then
@@ -547,6 +558,7 @@ function M.clear(b)
     b.anchor_bi, b.anchor_scan_done, b.anchor_rn = nil, nil, nil
     b.chest_audit_tick, b.chest_audit_n = nil, nil
     b.pnet, b.pnet_ids, b.pnet_t = nil, nil, nil
+    b.pnet_ou, b.pnet_left, b.pnet_g, b.anchor_li = nil, nil, nil, nil
   end
 end
 
@@ -601,11 +613,12 @@ function PNET.brownout(b, obj)
   if not (O.anchor_pnet == true and b and b.pnet and obj) then
     return false
   end
+  -- (A hand's id is read again after the networks changed, pnet_g; an anchor's by PNET.renew.)
   local nid = obj.net_id
-  if not nid and obj[1] and obj[1].valid then
+  if obj[1] and (not nid or obj.net_g ~= b.pnet_g) and obj[1].valid then
     local ok, n = pcall(get_net_id, obj[1])
     nid = ok and n or nil
-    obj.net_id = nid
+    obj.net_id, obj.net_g = nid, b.pnet_g
   end
   local pn = nid and b.pnet[nid]
   return pn ~= nil and pn.brownout == true
@@ -644,10 +657,10 @@ function PNET.wake_network(b, nid, epoch, now)
       local a = b.actors[u]
       if a and not a[4] then
         local anid = a.net_id
-        if anid == nil and a[1] and a[1].valid then
+        if (anid == nil or a.net_g ~= b.pnet_g) and a[1] and a[1].valid then
           local ok, n = pcall(get_net_id, a[1])
           anid = ok and n or false
-          a.net_id = anid
+          a.net_id, a.net_g = anid, b.pnet_g
         end
         if anid == nid then
           a.conf = 0
@@ -661,6 +674,60 @@ function PNET.wake_network(b, nid, epoch, now)
       end
     end
   end
+end
+
+-- A pole built or removed gives machines another network id. The networks changed (a probe with another id, a network
+-- without a machine, a pole's event): the hands' ids are read again when next asked for, the anchors' soon.
+function PNET.changed(b)
+  b.pnet_g = (b.pnet_g or 0) + 1
+  b.pnet_left = b.anchor_list and #b.anchor_list or nil
+end
+
+-- The anchors' network ids read again in the order of their numbers: one a tick, PNET_QUICK a tick for a round after
+-- PNET.changed. One that has another id is registered with it and looked at anew.
+function PNET.renew(b, now)
+  local list = b.anchor_list
+  local n = list and #list or 0
+  if n == 0 or not (O.anchor_pnet == true) then
+    return 0
+  end
+  local left = b.pnet_left
+  local k = math.min(n, left and PNET_QUICK or 1)
+  if left then
+    b.pnet_left = left > k and left - k or nil
+  end
+  local lo, hi, last = 1, n + 1, b.pnet_ou or 0
+  while lo < hi do
+    local mid = floor((lo + hi) / 2)
+    if list[mid] > last then
+      hi = mid
+    else
+      lo = mid + 1
+    end
+  end
+  for _ = 1, k do
+    if lo > n then
+      lo = 1
+    end
+    local anc = b.anchors[list[lo]]
+    b.pnet_ou = list[lo]
+    lo = lo + 1
+    if anc and anc.m and anc.m.valid then
+      local ok, nid = pcall(get_net_id, anc.m)
+      nid = ok and nid and nid > 0 and nid or nil
+      if nid ~= anc.net_id or (nid and not (b.pnet and b.pnet[nid])) then
+        if nid ~= anc.net_id then
+          b.pnet_g = (b.pnet_g or 0) + 1
+        end
+        anc.net_id, anc.pnet_epoch = PNET.register(b, anc.m)
+        anc.conf, anc.safety_step = 0, 0
+        anc.bo, anc.r_energy, anc.spd, anc.craft_covered, anc.craft_audit_t = nil, nil, nil, nil, nil
+        due_at(b, anc, now + 1)
+        BS.counts.anchor_pnet_moved = (BS.counts.anchor_pnet_moved or 0) + 1
+      end
+    end
+  end
+  return k
 end
 
 function PNET.probe_dip(e, smap)
@@ -693,7 +760,7 @@ function PNET.tick(b, now)
   b.pnet_t = now
   local smap = st_map()
   local units = 0
-  local drop_ids = nil
+  local drop_ids, moved = nil, false
   for _, nid in ipairs(b.pnet_ids) do
     local pn = b.pnet[nid]
     if pn then
@@ -703,13 +770,21 @@ function PNET.tick(b, now)
           local ok, enid = pcall(get_net_id, e)
           if ok and enid == nid then
             valid_probes[#valid_probes + 1] = e
+          else
+            moved = true
           end
         end
       end
       if #valid_probes == 0 and b.anchors and b.anchor_list then
+        -- (A few: a network dropped though one has the id still is made again when that one's id is read, renew.)
+        local tries = 0
         for _, ou in ipairs(b.anchor_list) do
           local anc = b.anchors[ou]
           if anc and anc.net_id == nid and anc.m and anc.m.valid then
+            tries = tries + 1
+            if tries > 16 then
+              break
+            end
             local ok, enid = pcall(get_net_id, anc.m)
             if ok and enid == nid then
               valid_probes[#valid_probes + 1] = anc.m
@@ -759,6 +834,9 @@ function PNET.tick(b, now)
       b.pnet[nid] = nil
       remove_sorted(b.pnet_ids, nid)
     end
+  end
+  if moved or drop_ids then
+    PNET.changed(b)
   end
   return units
 end
@@ -984,13 +1062,55 @@ function M.on_bre(b, belt_u)
   end
 end
 
+-- (anchor_view) Machines and chests out of the client's view aren't followed at the rate levels that say so: one that
+-- falls due then waits AWAY_TICKS and a little (spread by its number) and is looked at again, by its place only. Where
+-- the client isn't told when a hand puts or takes, its own rules move the belts; nobody sees them. Room beyond the view
+-- for a character running there in the meantime.
+local AWAY_TICKS, AWAY_SPREAD, AWAY_ROOM = 45, 30, 24
+
+local function view_box()
+  local lv = tonumber(O.anchor_view) or 0
+  local f = storage.f3d and storage.f3d.focus
+  if lv <= 0 or not f or options.pace_level() < lv then
+    return nil
+  end
+  return f.x, f.y, options.screen_ring() + AWAY_ROOM
+end
+
+-- Puts `anc` off when it is out of view (true); one that is back starts anew, as after its registration.
+local function put_off(b, anc, fx, fy, r, now)
+  if fx then
+    if not anc.vx then
+      local p = get_pos(anc.m)
+      anc.vx, anc.vy = p.x, p.y
+    end
+    if math.abs(anc.vx - fx) > r or math.abs(anc.vy - fy) > r then
+      if not anc.away then
+        anc.away = true
+        BS.counts.anchor_away = (BS.counts.anchor_away or 0) + 1
+      end
+      anc.due = nil
+      due_at(b, anc, now + AWAY_TICKS + anc.ou % AWAY_SPREAD)
+      return true
+    end
+  end
+  if anc.away then
+    anc.away = nil
+    anc.conf, anc.safety_step = 0, 0
+    anc.pred_tick, anc.craft_covered, anc.craft_audit_t, anc.bo = nil, nil, nil, nil
+    anc.wake_in, anc.wake_out = true, true
+    BS.counts.anchor_back = (BS.counts.anchor_back or 0) + 1
+  end
+  return false
+end
+
 function M.covered(b, actor_u)
   if not (O.mach_anchor == true and b and b.anchor_actor and b.anchors) then
     return false
   end
   local ou = b.anchor_actor[actor_u]
   local anc = ou and b.anchors[ou]
-  if not anc or anc.has_cb or anc.uncertain or PNET.brownout(b, anc) then
+  if not anc or anc.away or anc.has_cb or anc.uncertain or PNET.brownout(b, anc) then
     return false
   end
   return (anc.conf or 0) >= CONF_HIGH
@@ -1026,6 +1146,9 @@ function M.on_world_mutated_client(b, ent, reason, receivers, target, meta)
   end
   if not ent then
     return
+  end
+  if b.pnet and ent.valid and (ent.type == "electric-pole" or ent.type == "power-switch") then
+    PNET.changed(b)
   end
   if target and target.valid and target.unit_number then
     local tu = target.unit_number
@@ -1199,7 +1322,7 @@ function M.wake_belt(b, belt_u, lane_i, flags, reason, iv_lo, iv_hi)
   for idx = 1, n_ous do
     local ou = wake_ous[idx]
     local anc = b.anchors[ou]
-    if anc then
+    if anc and not anc.away then
       local wake_in, wake_out = false, false
       local raw_in, raw_out = false, false
       local is_run = anc.st == "working" or anc.st == "low_power"
@@ -1412,7 +1535,7 @@ local function check_actor(b, anc, u, p, now)
     a[17], a[18] = 0, now
   end
   BS.counts.acted = (BS.counts.acted or 0) + 1
-  local u1, x1 = H.acted(b, a, v > was, v < was, now - prev, p)
+  local u1, x1 = H.acted(b, a, v > was, v < was, now - prev, p, was)
   if v > was and not a.hs and not a.hp and O.anchor_swing_sleep then
     local lt = H.hand.predict_land(b, a, now)
     if lt and lt > now then
@@ -1574,16 +1697,11 @@ local function refresh_opened_units(now)
   end
   for _, pl in pairs(game.players) do
     if pl and pl.valid and pl.connected then
-      local ok_o, op = pcall(get_opened, pl)
+      local ok_o, u = pcall(opened_unit, pl)
       if not ok_o then
         opened_units._unknown = true
-      elseif op and op.valid then
-        local u = op.unit_number
-        if u then
-          opened_units[u] = true
-        else
-          opened_units[op] = true
-        end
+      elseif u then
+        opened_units[u] = true
       end
     end
   end
@@ -1596,7 +1714,7 @@ local function is_player_opened(m)
     return true
   end
   local u = m and m.unit_number
-  return (u and opened_units[u] == true) or (m and opened_units[m] == true) or false
+  return u ~= nil and opened_units[u] == true
 end
 
 local function chest_marked_for_bots(m)
@@ -2033,7 +2151,7 @@ function PLAN.is_craft_subscribed(r_name)
   if not (craft034() and r_name) then
     return false
   end
-  local re = package.loaded["scripts.recipe_events"]
+  local re = loaded.get("recipe_events")
   return re ~= nil and re.is_recipe_subscribed ~= nil and re.is_recipe_subscribed(r_name) == true
 end
 
@@ -2309,7 +2427,7 @@ function BQ.rearm_belt(b, bu, skip_ou)
   for i = 1, n do
     local ou = rearm_ous[i]
     local anc = b.anchors and b.anchors[ou]
-    if anc and BQ.has_waiter(b, anc, bu) then
+    if anc and not anc.away and BQ.has_waiter(b, anc, bu) then
       local t = anc.bq_due and anc.bq_due[bu]
       if not t or t <= now then
         t = now + math.max(1, BQ.period(anc))
@@ -2740,7 +2858,11 @@ function BQ.drain(b, p, now, period)
         if bu ~= last_bu then
           last_bu = bu
           local entry = b.anchor_bdue[bu]
-          if entry and entry.t == bt then
+          local anc_e = entry and entry.ou and b.anchors and b.anchors[entry.ou]
+          if anc_e and anc_e.away and entry.t == bt then
+            b.anchor_bdue[bu] = nil
+            BQ.rearm_belt(b, bu, entry.ou)
+          elseif entry and entry.t == bt then
             b.anchor_bdue[bu] = nil
             local bq_age = math.max(0, now - bt)
             BS.counts.anchor_bq_age_sum = (BS.counts.anchor_bq_age_sum or 0) + bq_age
@@ -2755,7 +2877,14 @@ function BQ.drain(b, p, now, period)
               bname = (banc and banc.is_chest) and "bs.anchor.chest" or "bs.anchor.mach"
               tbq = profile.accum_start(bname)
             end
-            units = units + BQ.poll_belt(b, p, bu, entry, now, period)
+            local ok, u = requeue.run(b, "belt", bu, BQ.poll_belt, b, p, bu, entry, now, period)
+            if ok then
+              units = units + u
+            else
+              b.anchor_bdue[bu] = nil
+              BQ.watch(b, bu, entry.ou, now, u)
+              requeue.say()
+            end
             if profile.active and tbq then
               profile.accum_stop(bname, tbq)
             end
@@ -2868,14 +2997,12 @@ function ACT.schedule_next(b, anc, u, now, period, from_wrap)
         elseif from_wrap then
           ac.out_retry_n = nil
           H.schedule_actor(b, u, now + 1, nil, "anchor")
-        elseif O.anchor_retry_backoff then
+        else
           local rn = (ac.out_retry_n or 0) + 1
           ac.out_retry_n = rn
           local cap = PLAN.safety_cap(b, anc)
           local wait = math.min(cap, per * (2 ^ math.min(8, rn - 1)))
           H.schedule_actor(b, u, now + wait, nil, "anchor")
-        else
-          H.schedule_actor(b, u, now + per, nil, "anchor")
         end
       end
     else
@@ -2981,6 +3108,7 @@ function ACT.step(b, u, p, period)
       return cu
     end
     local dt = math.max(1, now - op_t)
+    local was = a[5]
     a[5], a[6], a[7], a[8] = v, 0, nil, now
     a[21] = nil
     a.swing_t = nil
@@ -2991,7 +3119,7 @@ function ACT.step(b, u, p, period)
     BS.counts.actors = (BS.counts.actors or 0) + 1
     BS.counts.acted = (BS.counts.acted or 0) + 1
     if v == 0 then
-      local u1, x1 = H.acted(b, a, false, true, dt, p)
+      local u1, x1 = H.acted(b, a, false, true, dt, p, was)
       if O.anchor_swing_sleep and not a.ret_t and H.hand and H.hand.leg_full then
         local lf = H.hand.leg_full(a)
         if lf > 1 then
@@ -3009,7 +3137,7 @@ function ACT.step(b, u, p, period)
       end
       return units
     end
-    local u1, x1 = H.acted(b, a, true, false, dt, p)
+    local u1, x1 = H.acted(b, a, true, false, dt, p, was)
     local units = (u1 or 0) + (x1 or 0)
     return units + ACT.schedule_next(b, anc, u, now, per, false)
   end
@@ -3677,7 +3805,7 @@ local function check_anchor_mach(b, anc, p, now, period)
   units = units + pu
   if dt_wake == "indefinite" and not any_swing and not any_acted then
     anc.bo = nil
-    anc.due = nil
+    anc.due, anc.asleep = nil, true  -- (asleep: in no queue on purpose, look_lost)
     anc.pred_tick = nil
     BS.counts.anchor_sleeps = (BS.counts.anchor_sleeps or 0) + 1
     BS.counts.anchor_sleep_lab_idle = (BS.counts.anchor_sleep_lab_idle or 0) + 1
@@ -3768,6 +3896,56 @@ local function check_anchor(b, anc, p, now, period)
   return u
 end
 
+-- An anchor's check that is due (since tick t). One that fails is tried again later, everything it knew read anew; it
+-- stays in its queue whatever happens.
+local function look_at(b, anc, t, p, now, period)
+  anc.due = nil
+  anc.ran = now
+  local q_age = math.max(0, now - t)
+  BS.counts.anchor_q_age_sum = (BS.counts.anchor_q_age_sum or 0) + q_age
+  if q_age > (BS.counts.anchor_q_age_max or 0) then
+    BS.counts.anchor_q_age_max = q_age
+  end
+  if q_age > 0 then
+    BS.counts.anchor_q_lagged = (BS.counts.anchor_q_lagged or 0) + 1
+  end
+  local ok, r = requeue.run(b, "anchor", anc.ou, check_anchor, b, anc, p, now, period)
+  if ok then
+    return r
+  end
+  M.on_touched(b, anc.ou)
+  due_at(b, anc, now + r)
+  requeue.say()
+  return 1
+end
+
+-- (requeue.look) An anchor due but in no queue (not asleep, and past due though not carried over, `car`) looked at as one
+-- just touched, next tick; the belts polled for it likewise.
+local function look_lost(b, ou, now)
+  local anc = b.anchors[ou]
+  if not anc then
+    return false
+  end
+  local found = false
+  local due = anc.due
+  if (due == nil and not anc.asleep) or (due and due <= now and anc.car ~= now) then
+    M.on_touched(b, ou)
+    found = true
+  end
+  local bdue = b.anchor_bdue
+  if bdue then
+    for _, bu in ipairs(anc.belts) do
+      local e = bdue[bu]
+      if e and e.t <= now then
+        bdue[bu] = nil
+        BQ.watch(b, bu, e.ou, now)
+        found = true
+      end
+    end
+  end
+  return found
+end
+
 function M.tick(b, p, period)
   if not O.mach_anchor then
     M.clear(b)
@@ -3779,7 +3957,7 @@ function M.tick(b, p, period)
   if profile.active then
     tpnet = profile.accum_start("bs.anchor.mach")
   end
-  local units = PNET.tick(b, now)
+  local units = PNET.tick(b, now) + PNET.renew(b, now)
   if profile.active and tpnet then
     profile.accum_stop("bs.anchor.mach", tpnet)
   end
@@ -3834,27 +4012,22 @@ function M.tick(b, p, period)
   local cap = options.anchor_cap(O.anchor_cap)
   local done = 0
   local new_carry = {}
+  local fx, fy, fr = view_box()
+  local away = 0
   local carry = b.anchor_qc
   for x = 1, #carry, 2 do
     local ou, t = carry[x], carry[x + 1]
     local anc = b.anchors[ou]
     if anc and anc.due == t and anc.ran ~= now then
-      if done >= cap then
+      if (fx or anc.away) and anc.m and anc.m.valid and put_off(b, anc, fx, fy, fr, now) then
+        away = away + 1
+      elseif done >= cap then
         new_carry[#new_carry + 1] = ou
         new_carry[#new_carry + 1] = t
+        anc.car = now
       else
         done = done + 1
-        anc.due = nil
-        anc.ran = now
-        local q_age = math.max(0, now - t)
-        BS.counts.anchor_q_age_sum = (BS.counts.anchor_q_age_sum or 0) + q_age
-        if q_age > (BS.counts.anchor_q_age_max or 0) then
-          BS.counts.anchor_q_age_max = q_age
-        end
-        if q_age > 0 then
-          BS.counts.anchor_q_lagged = (BS.counts.anchor_q_lagged or 0) + 1
-        end
-        units = units + check_anchor(b, anc, p, now, period)
+        units = units + look_at(b, anc, t, p, now, period)
       end
     elseif track_stale then
       note_c1("q_anchor_stale", 1)
@@ -3869,22 +4042,15 @@ function M.tick(b, p, period)
         local ou = bucket[x]
         local anc = b.anchors[ou]
         if anc and anc.due == t and anc.ran ~= now then
-          if done >= cap then
+          if (fx or anc.away) and anc.m and anc.m.valid and put_off(b, anc, fx, fy, fr, now) then
+            away = away + 1
+          elseif done >= cap then
             new_carry[#new_carry + 1] = ou
             new_carry[#new_carry + 1] = t
+            anc.car = now
           else
             done = done + 1
-            anc.due = nil
-            anc.ran = now
-            local q_age = math.max(0, now - t)
-            BS.counts.anchor_q_age_sum = (BS.counts.anchor_q_age_sum or 0) + q_age
-            if q_age > (BS.counts.anchor_q_age_max or 0) then
-              BS.counts.anchor_q_age_max = q_age
-            end
-            if q_age > 0 then
-              BS.counts.anchor_q_lagged = (BS.counts.anchor_q_lagged or 0) + 1
-            end
-            units = units + check_anchor(b, anc, p, now, period)
+            units = units + look_at(b, anc, t, p, now, period)
           end
         elseif track_stale then
           note_c1("q_anchor_stale", 1)
@@ -3894,11 +4060,15 @@ function M.tick(b, p, period)
   end
   b.anchor_qt = now + 1
   b.anchor_qc = new_carry
+  if away > 0 then
+    BS.counts.anchor_away_looks = (BS.counts.anchor_away_looks or 0) + away
+  end
   local cdepth = floor(#new_carry / 2)
   if cdepth > (BS.counts.anchor_carry_depth or 0) then
     BS.counts.anchor_carry_depth = cdepth
   end
   units = units + BQ.drain(b, p, now, period)
+  requeue.look(b, "anchor_li", b.anchor_list, look_lost, now)
   BS.counts.anchor_units = (BS.counts.anchor_units or 0) + units
   return units
 end
@@ -3908,7 +4078,7 @@ function M.on_craft_event(b, unit, payload)
     return
   end
   local anc = b.anchors[unit]
-  if not anc or anc.is_chest or anc.is_lab or not (anc.m and anc.m.valid) then
+  if not anc or anc.away or anc.is_chest or anc.is_lab or not (anc.m and anc.m.valid) then
     return
   end
   local now = (game and game.tick) or (payload and payload.tick) or 0
@@ -4204,11 +4374,12 @@ function M.report(b)
     c.anchor_checks or 0, c.anchor_sleeps or 0, c.anchor_sleep_craft or 0, c.anchor_sleep_full or 0,
     c.anchor_sleep_starved or 0, c.anchor_sleep_stopped or 0, c.anchor_wakes or 0,
     c.anchor_polls_skipped or 0, c.anchor_craft_poll_skipped or 0, c.anchor_craft_direct_ins_wakes or 0,
-    c.anchor_chest_skipped or 0, c.anchor_chest_audits or 0, c.anchor_units or 0)
+    c.anchor_chest_skipped or 0, c.anchor_chest_audits or 0, c.anchor_units or 0) .. requeue.report()
 end
 
 function M.init(h, bs)
   H, BS = h, bs
+  requeue.init(bs)
 end
 
 return M

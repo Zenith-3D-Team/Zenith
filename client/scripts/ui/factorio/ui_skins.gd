@@ -393,6 +393,8 @@ static func style_layers(skin_id: String, style_name: String, scale: float) -> A
 			out.append(_flat(hover_bg, frame_bd, 1, [sr, sr, sr, sr]))
 		"fulfilled_draggable":
 			out.append(_flat(s["green_pressed"], Color8(24, 72, 36), 1, [sr, sr, sr, sr]))
+		"tinted_draggable":
+			out.append(_flat(Color8(200, 200, 200), Color8(110, 110, 110), 1, [sr, sr, sr, sr]))
 		"fulfilled_delete":
 			out.append(_flat(s["green_bg"], Color8(24, 72, 36), 1, [br, br, br, br]))
 		"dark_button", "frame_action", "side_button":

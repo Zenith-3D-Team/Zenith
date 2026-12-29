@@ -128,13 +128,13 @@ FAMILIES = [
     (r"^boiler", "power.py"),
     (r"^pipe-|^offshore-pump", "fluids.py"),
     (r"^heat-pipe-", "nuclear.py"),
-    (r"(pentapod|stomper-shell)$", "gleba.py"),
+    (r"(pentapod|stomper-shell)$|^gleba-spawner", "gleba_pentapods_old.py"),  # (the present ones name gleba_pentapods.py themselves)
+    (r"^demolisher-corpse-", "model_art/demolisher_remains.py"),
     (r"^vulcanus-chimney|^fulgoran-ruin-", "space_nature.py"),
 ]
 PACK_SOURCE = {
     "Zenith.zip": "Vasillo / artist export, permission only",
     "Cozy": "stylized/build_cozy_pack.py",
-    "GrimIndustrial": "stylized/build_grim_pack.py",
     "fue5": "fue5.py / adapted FUE5",
     "wube3dp": "wube.py / adapted print",
 }
@@ -325,7 +325,7 @@ def summary(rows, ranked, samples):
         "## Ownership and runtime",
         "",
         "- The built-in Placeholders pack contains procedural GLBs. The source column points to family generators in tools/models using registration names, generator tags and variant rules. build.py and noblender.py generate meshes, then bake_pbr.py makes atlases. Preserve any Wube-tagged files even inside Placeholders.",
-        "- FUE5 and Wube3DP are separate adaptations. Zenith.zip is the artist's protected pack, including both electric drill versions and the inserter family. Preserve these files. The optional Cozy and GrimIndustrial packs have separate generators. No source .blend files are tracked for the five baseline machines.",
+        "- FUE5 and Wube3DP are separate adaptations. Zenith.zip is the artist's protected pack, including both electric drill versions and the inserter family. Preserve these files. The optional Cozy pack has a separate generator. No source .blend files are tracked for the five baseline machines.",
         "- model_packs.gd normally prioritises the placeholder assemblers and resolves other built-ins FUE5, Wube3DP, Placeholders, then Factorio. Installed packs, family choices, disabled entries and overrides change this. AM1 also exists in Wube3DP. Always use explicit paths when rebuilding. The study compares the placeholder GLBs only.",
         "- model_library.gd binds base colour, occlusion, metallic-roughness, normal and activity emission. The five baselines already use albedo, packed ORM and normal maps. Focus on correct surface response and location of wear. Check shell rims, bearing grease, thermal zones and moving rods at rest and at full speed.",
         "- anim.gd drives named parts. model_skin.gd bakes supported skeletal clips for shader playback. model_lods.gd simplifies bodies and shadow casters while animated parts retain their resolution. inserter_arms.gd follows hand samples. sprite_standins.gd provides runtime cards before the box fallback. These runtime paths have no one-to-one GLB count.",

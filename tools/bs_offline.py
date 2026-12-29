@@ -114,6 +114,17 @@ def world_from_truth(truth):
     return {"belts": belts, "actors": [], "targets": [], "windows": []}
 
 
+CHUNK = 32 * 256  # a chunk's side in the recordings' 1/256 tiles
+BASES = ("transport-belt", "underground-belt", "splitter", "lane-splitter", "linked-belt")
+
+# What the belt files ask for in a pcall that Factorio 2.1 refuses too (checked against 2.1.28's runtime-api.json).
+FACTORIO_REFUSES = ("defines.events doesn't contain key on_entity_upgraded",)
+
+
+class Refused(SystemExit):
+    """The stand-in refused calls that Factorio answers: what was played isn't what the bridge does in the game."""
+
+
 class Harness:
     def __init__(self, mod, fake=None):
         self.mod = pathlib.Path(mod)
@@ -149,8 +160,13 @@ class Harness:
             return int(value)
         return value
 
-    def protos(self, world):
+    watch = True
+
+    def protos(self, world, truth=None):
         H = self.H
+        H.add_items(self.lua.table_from(list(truth["names"] if truth else ()) + as_list(world.get("names"))))
+        for name, typ in sorted({(b["n"], b["t"]) for b in world["belts"]}):
+            H.add_proto(name, typ if typ in BASES else "transport-belt", typ, None, None)
         for a in world["actors"]:
             if a["t"] == "inserter":
                 H.add_proto(a["n"], "inserter", "inserter", None, None)
@@ -160,6 +176,8 @@ class Harness:
 
     def load_mod(self):
         self.g.package.path = str(self.mod / "?.lua") + ";" + self.g.package.path
+        if self.watch:
+            self.H.watch()
         self.lua.execute((self.mod / "control.lua").read_text(encoding="utf-8"))
         self.lua.execute('require = function(name) error("Require can not be used outside of control.lua parsing: " .. tostring(name)) end')
         self.bs = self.lua.eval('package.loaded["scripts.belt_sim"]')
@@ -187,8 +205,18 @@ class Harness:
             recorded = {m[0] for m in truth["lanes"]}
             H.hide(lua.table_from([b["u"] for b in world["belts"] if b["u"] not in recorded]))
         H.index_surface(self.g.game.get_surface("nauvis"))
+        self.explored({(int(b["p"][0] // CHUNK), int(b["p"][1] // CHUNK)) for b in world["belts"]})
         keys = [m[0] * 8 + m[5] for m in truth["lanes"]]
         H.set_lanes(lua.table_from(keys), lua.table_from(truth["names"]))
+
+    def explored(self, chunks):
+        """The chunks with belts and those next to them are on the map: a player stood by them when they were recorded (the bridge
+        leaves out what stands on ground nobody has explored)."""
+        charted = self.F.charted
+        for cx, cy in chunks if charted is not None else ():
+            for x in range(cx - 1, cx + 2):
+                for y in range(cy - 1, cy + 2):
+                    charted["%d,%d" % (x, y)] = True
 
     def _has_surface_index(self):
         try:
@@ -260,20 +288,32 @@ def main(argv=None):
             window = win
     acts = {r[0]: r for r in as_list(window["acts"])} if window else {}
     bst = {r[0]: r for r in as_list(window["bst"])} if window else {}
+    # (tools/belt_works_track.py's: what each hand holds and where it is, the inserters' and drills' status)
+    hands, working = ({r[0]: r for r in as_list(window.get(k))} if window else {} for k in ("hands", "sts"))
+
+    def actors_at(t):
+        if t in hands:
+            H.set_hands(h.lua.table_from(hands[t]), hand_names)
+        if t in working:
+            H.set_working(h.lua.table_from(working[t]), status_names)
+        if t in acts:
+            H.set_actors(h.lua.table_from(acts[t]))
 
     h = Harness(a.mod, a.fake or None)
     h.clip = not a.no_clip
-    h.protos(world)
+    h.protos(world, truth)
     h.load_mod()
     h.build(world, truth)
     t_built = time.time()
     g, F, H, bs = h.g, h.F, h.H, h.bs
 
     # The recorded world as it stood before the first tick played: hands and statuses up to t0.
+    hand_names = h.lua.table_from(as_list(world.get("names")))
+    status_names = h.lua.table_from(world.get("status") or {})
     if window:
-        for t in sorted(acts):
+        for t in sorted({*acts, *hands, *working}):
             if t < t0:
-                H.set_actors(h.lua.table_from(acts[t]))
+                actors_at(t)
         for t in sorted(bst):
             if t < t0:
                 H.set_status(h.lua.table_from(bst[t]))
@@ -345,8 +385,11 @@ def main(argv=None):
     client_setup()
     for _ in range(5):
         F.tick()
+    # (Tick by tick up to the recording: a clock that jumps leaves everything due in between undone for good. Every inserter's hand was
+    # seen once and never again, since its next look was due in a tick that never came.)
+    while g.game.tick < t0 - 1:
+        F.tick()
     h.take()
-    g.game.tick = t0 - 1
     h.send(hello)
     client_setup()
     fast = not a.no_fast_load
@@ -367,8 +410,7 @@ def main(argv=None):
     for r in rows:
         t = r[0]
         H.set_row(h.lua.table_from(r))
-        if t in acts:
-            H.set_actors(h.lua.table_from(acts[t]))
+        actors_at(t)
         if t in bst:
             H.set_status(h.lua.table_from(bst[t]))
         # (F.tick moves game.tick on to t, then raises on_tick: the bridge reads this row.)
@@ -450,6 +492,10 @@ def main(argv=None):
     out.close()
     t_end = time.time()
     counts = h.to_py(bs.counts)
+    refused = {k: v for k, v in H.refused.items() if not k.endswith(FACTORIO_REFUSES)}
+    if refused:
+        raise Refused("NOT A RESULT: tools/mod_tests/bs_world.lua or fake_factorio.lua refuses what a belt file asks for in a pcall, which switches "
+                      "that path off: " + "; ".join("%s (%d times)" % (k, v) for k, v in sorted(refused.items())))
     summary = {
         "mod": str(a.mod), "truth": str(a.truth), "world": str(a.world or "(from the recording)"),
         "ticks": len(rows), "first": t0, "last": rows[-1][0], "updates": len(ups), "messages": n_msgs,

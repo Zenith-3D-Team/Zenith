@@ -67,6 +67,7 @@ local function count(name, n)
 end
 
 local function emit_sxp_row(p, unit, side, now, since, f0, f1)
+  H.let_note(unit, side, since or now, f0, f1)
   count("sxp_rows")
   if not p then
     return
@@ -1443,7 +1444,8 @@ function M.tick(b, p)
     else
       local lines = H.lines_of(belt, unit)
       local sides = lines.input == 2 and 1 or 2
-      local filter = floor((rec[20] or H.splitter_extra(belt)) / 9) > 0
+      local ex = rec[20] or H.splitter_extra(belt)
+      local filter = ex >= 9 or ex <= -10 -- (<= -10: an exact quality filter, belt_sim_read.lua)
       local live = false
       for side = 0, sides - 1 do
         local v = w[side + 1]

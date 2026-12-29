@@ -122,7 +122,7 @@ var _pole_last_wire := 0.0
 ## Q12: original clicked tile so footprint drags anchored on an existing entity lock axis cleanly.
 var _click_tile := Vector2i.ZERO
 ## Q10: monotonically increasing stroke id sent on real builds for grouped fast-replace undo.
-var _stroke_id: int = 0
+var _stroke_id: int = randi() % 1000000000  # (from anywhere: not the last run's, which the bridge may remember)
 ## Walls following the cursor: the tiles this drag already built on (going back sends nothing).
 var _walled := {}
 ## Out of items during a real drag: said once.
@@ -555,7 +555,7 @@ func _can_place_pole(p: Vector2i, size: Vector2i) -> bool:
 		return false
 	if pi._on_void(pos, size):
 		return false
-	if not _ghost and not pi._bridge_reach(pos):
+	if not _ghost and not pi._in_reach(pos, size):
 		return false
 	return true
 
@@ -976,7 +976,7 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 			_ran_out = true
 			ActionSounds.refuse(pi.hud, "You have no %s" % item)
 		return
-	if not _ghost and undo_fast_replace:
+	if _ghost or undo_fast_replace:  # (a drag of ghosts is one undo entry on the bridge)
 		cmd["st"] = _stroke_id
 	if pi._lmb_super:
 		cmd["sf"] = 1  # Ctrl+Shift: super-forced, what's in the way is marked for deconstruction
@@ -990,7 +990,7 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 		var hs: int = pi.hud.ui.build_slot()
 		if hs > 0:
 			cmd["hs"] = hs
-	Bridge.send(cmd)
+	Bridge.send(pi.avatar.with_tick(cmd) if pi.avatar != null else cmd)
 	sent.append(cmd)
 	var proto: ProtoDB.EntityProto = pi.world.protos.placed_entity(item)
 	var is_under := proto != null and UndergroundPairs.is_underground(proto.type)
@@ -999,12 +999,16 @@ func _send_at(item: String, at: Vector2, dir: int) -> void:
 	var will_place_under := is_under and _can_place_under(proto, under_pos, _ghost, check_cache)
 	var look := _look_turned(item, dir)
 	if not cmd.has("ghost"):
-		if not (undo_fast_replace and _is_fast_replace(proto, at, dir)):
+		# A fast replace is the bridge's to remember (undo_fast_replace); else only what is really new, as the
+		# client's world has it before this build's own prediction: undo takes a remembered build down.
+		var replaces := _is_fast_replace(proto, at, dir)
+		if (not undo_fast_replace) if replaces else _puts_down_new(proto, at, dir, check_cache):
 			pi._remember({"do": "build", "item": item, "x": at.x, "y": at.y, "d": dir})
 		_spend(item, at, dir, check_cache)
 		_predict_clear(item, at, dir, check_cache)
 		_predict(item, at, dir, look != null, check_cache)
-	if look != null:
+	var on_map = pi.get("map_plan")
+	if look != null and not (on_map != null and bool(on_map.elsewhere)):  # (this surface's buildings turn for the look only)
 		# K21: the game puts it down unturned (real or ghost); it keeps the cursor's turn once its `add` comes.
 		VisualTurns.expect(look.id, Vector2(pi._snap(at.x, look.tile_size.x), pi._snap(at.y, look.tile_size.y)), dir)
 	if will_place_under and pi.predicted != null:
@@ -1070,6 +1074,28 @@ func _is_fast_replace(proto: ProtoDB.EntityProto, at: Vector2, dir: int) -> bool
 	return false
 
 
+## Whether a real build of `proto` puts something down where nothing stood: not out of reach or in empty space, no
+## entity of its type on that spot (the same one again only turns it, if anything), and nothing in its way. Crossing
+## rails are new, and what rails and rolling stock stand on is not in their way. It errs towards false (an entry
+## less), as for a build over remains whose box the client takes as solid.
+func _puts_down_new(proto: ProtoDB.EntityProto, at: Vector2, dir: int, check_cache := {}) -> bool:
+	if proto == null:
+		return true
+	var size := _snapped_size(proto, dir)
+	var pos := Vector2(pi._snap(at.x, size.x), pi._snap(at.y, size.y))
+	if not pi._in_reach(pos, size) or _cached_void(check_cache, pos, size):
+		return false
+	var rail: bool = pi.RAIL_TYPES.has(proto.type)
+	var area := Rect2(pos - Vector2(size) * 0.5, Vector2(size)).grow(-0.05)
+	for r: WorldMirror.Rec in pi.world.entities_overlapping(area):
+		var other: ProtoDB.EntityProto = pi.world.protos.entity(r.proto_id)
+		if r.extra.has("gh") or r.extra.has("hid") or other == null or other.type != proto.type:
+			continue
+		if r.pos.distance_to(pos) < 0.75 and (not rail or r.dir == dir):
+			return false
+	return rail or pi.ROLLING_STOCK.has(proto.type) or not _cached_blocked(check_cache, proto, pos, size, false)
+
+
 func _cached_blocked(cache: Dictionary, proto: ProtoDB.EntityProto, pos: Vector2, size: Vector2i, replacing: bool, mode := 0) -> bool:
 	var key := [proto.id, pos, size, replacing, mode]
 	if not cache.has(key):
@@ -1109,7 +1135,7 @@ func _spend(item: String, at: Vector2, dir: int, check_cache := {}) -> void:
 		return
 	var size := _snapped_size(proto, dir)
 	at = Vector2(pi._snap(at.x, size.x), pi._snap(at.y, size.y))
-	var reach: bool = pi._bridge_reach(at) if Predicted.spend_bridge_reach else pi._in_reach(at, size)
+	var reach: bool = pi._in_reach(at, size)
 	if not reach or _cached_blocked(check_cache, proto, at, size, false) or _cached_void(check_cache, at, size):
 		return
 	pi.predicted.spend(item, proto, at)
@@ -1129,7 +1155,7 @@ func _can_place_under(proto: ProtoDB.EntityProto, pos: Vector2, ghost: bool, che
 		return false
 	if _cached_void(check_cache, pos, Vector2i.ONE):
 		return false
-	if not ghost and not pi._bridge_reach(pos):
+	if not ghost and not pi._in_reach(pos, Vector2i.ONE):
 		return false
 	var bm := 2 if (ghost and pi._lmb_super) else (1 if (ghost and pi._lmb_shift and shift_ghost_decon) else 0)
 	if bm < 2 and _cached_blocked(check_cache, proto, pos, Vector2i.ONE, true, bm):
@@ -1176,7 +1202,7 @@ func _predict_clear(item: String, at: Vector2, dir: int, check_cache := {}) -> v
 ## Shows what was just built at once (the latency layer, FFF #83), where the client's own check
 ## says it can go: within reach and not in the way. The mod's answer replaces or drops it.
 func _predict(item: String, at: Vector2, dir: int, look_turned := false, check_cache := {}) -> void:
-	if pi.predicted == null or pi._lmb_super or pi.build_mirror or pi.hud.ui.remote:
+	if pi.predicted == null or pi._lmb_super or pi.hud.ui.remote:
 		return
 	var proto: ProtoDB.EntityProto = pi.world.protos.placed_entity(item)
 	if proto == null:
@@ -1191,4 +1217,4 @@ func _predict(item: String, at: Vector2, dir: int, look_turned := false, check_c
 	# L2: with the spends counted, only what the hand could pay for was sent (see _send_at).
 	if not Predicted.spend_fix and pi.hud.count_of(item) <= pi.predicted.pending_of(proto):
 		return  # the inventory hasn't caught up: the last ones may be refused for want of items
-	pi.predicted.build(proto, at, dir, look_turned)
+	pi.predicted.build(proto, at, dir, look_turned, pi.build_mirror)

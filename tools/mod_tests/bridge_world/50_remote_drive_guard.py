@@ -2,6 +2,10 @@
 # locomotive another driver sits in; no heading mode for a locomotive. (A slice of its own: spawning here
 # in slice 02 moved the unit numbers the belt slices' drift timing depends on.)
 
+def same(a, b):  # as slice 08's: Lua objects through lupa compare as Python objects
+    return a is not None and b is not None and a.valid and b.valid and a.unit_number == b.unit_number
+
+
 fresh_world()
 send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
 tick(4)

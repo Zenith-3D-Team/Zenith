@@ -37,6 +37,21 @@ def run_case(godot: str, name: str, tmp: pathlib.Path) -> str:
     return out
 
 
+def killed(godot: str, tmp: pathlib.Path) -> tuple[bool, str]:
+    """The line is in the log of a client ended by force right after it. A download keeps what print() writes in memory
+    (flush_stdout_on_print is on in debug builds only), so that is switched off here."""
+    user = tmp / "Godot" / "app_userdata" / "Zenith"
+    for folder in (user, tmp / "godot" / "app_userdata" / "Zenith", tmp / "Library" / "Application Support" / "Godot" / "app_userdata" / "Zenith"):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "engine.cfg").write_text("[application]\n\nrun/flush_stdout_on_print=false\nrun/flush_stdout_on_print.debug=false\n", encoding="utf-8")
+    log = tmp / "killed.log"
+    subprocess.run([godot, "--headless", "--audio-driver", "Dummy", "--path", str(ROOT / "client"), "--log-file", str(log),
+                    "res://tests/quit_trace_case.tscn", "--", "killed"], stdin=subprocess.DEVNULL, capture_output=True, timeout=90,
+                   env={**os.environ, "APPDATA": str(tmp), "XDG_DATA_HOME": str(tmp), "HOME": str(tmp)})
+    text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+    return re.search(r"^" + LINE, text, re.M) is not None, text
+
+
 def main() -> int:
     godot = check.godot_path()
     if not godot:
@@ -52,6 +67,11 @@ def main() -> int:
         if not ok:
             failures.append(name)
             print(out[-600:])
+    ok, text = killed(godot, tmp)
+    print(("ok   " if ok else "FAIL ") + "ended by force right after it: the [quit] line is in the log")
+    if not ok:
+        failures.append("killed")
+        print(text[-600:])
     print("all passed" if not failures else "%d failed: %s" % (len(failures), ", ".join(failures)))
     return 1 if failures else 0
 

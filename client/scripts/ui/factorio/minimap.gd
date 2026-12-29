@@ -58,10 +58,12 @@ var alerts = null:
 		alerts = a
 		if a != null and not a.shown_changed.is_connected(_queue):
 			a.shown_changed.connect(_queue)
-## The alerts drawn last, [[kind, screen point], ...] (tests).
+## The alerts drawn last, [[kind, screen point, side], ...] (tests).
 var alerts_placed: Array = []
 ## How many other players the last draw showed (tests).
 var others_drawn := 0
+## How many artillery flares the last draw marked (tests).
+var flares_drawn := 0
 ## O3: the open locomotive's train path, as on the map view (`--train-paths=map`: the map view
 ## only, `off`: neither). `open_train` (factorio_ui.gd) returns the open window's train id, 0 none.
 static var train_paths_on := Switches.value("--train-paths", "on") == "on"
@@ -97,6 +99,7 @@ func _ready() -> void:
 	model.tags_changed.connect(_queue)
 	model.pinged.connect(_queue)
 	model.others_moved.connect(_queue)
+	model.flares_changed.connect(_queue)
 	model.map_trains_changed.connect(_queue)
 	model.train_paths_changed.connect(_queue)
 	model.territories_changed.connect(_queue)
@@ -185,7 +188,7 @@ func _process(_delta: float) -> void:
 		model.ask_train_path(train)  # (the map view asks while it is open)
 	cache.flush()
 	_area.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if scale >= 0.5 else CanvasItem.TEXTURE_FILTER_LINEAR
-	if not model.live_pings().is_empty():
+	if not model.live_pings(model.shown_surface()).is_empty():
 		_redraw = true
 	if _alerts_blinked():
 		_redraw = true
@@ -260,7 +263,8 @@ func _draw_area() -> void:
 				MapCache.draw_tag(_area, p, tag, icon, false, null, 0)
 	var to_screen := func(t: Vector2) -> Vector2: return middle + (t - _drawn_at) * scale
 	alerts_placed = MapCache.draw_alerts(_area, alerts.map_marks(), to_screen, icon, area, model.shown_surface()) if alerts != null else []
-	MapCache.draw_pings(_area, model.live_pings(), to_screen, float(Kit.px(14)))
+	MapCache.draw_pings(_area, model.live_pings(model.shown_surface()), to_screen, float(Kit.px(14)))
+	flares_drawn = MapCache.draw_flares(_area, model.flares_on(model.shown_surface()), to_screen, scale, float(Kit.px(3)), area)
 	# The other players' arrows in their colours, on the shown surface (Factorio's minimap: no names).
 	others_drawn = MapCache.draw_others(_area, model.others_on(model.shown_surface()), to_screen, float(Kit.px(12)), area)
 	# The character's arrow where it is (the middle unless the minimap follows a view), on its surface.

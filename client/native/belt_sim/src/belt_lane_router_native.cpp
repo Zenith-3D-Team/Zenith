@@ -1,6 +1,8 @@
 // BeltLaneRouterNative: belt v2's lane table, links and router in C++ (see the header). GPL-3.0 like the rest of Zenith.
 
 #include "belt_lane_router_native.h"
+#include "lines_v2.h"
+#include "wire_count.h"
 
 #include <algorithm>
 #include <chrono>
@@ -34,6 +36,8 @@ constexpr int64_t SHAPE_OTHER = 5;
 constexpr int64_t MODE_RULE = 0;
 constexpr int64_t MODE_UNSURE = 1;
 constexpr int64_t MODE_OBSERVED = 2;
+constexpr int64_t MODE_UG_IN = 3;
+constexpr int64_t MODE_UG_OUT = 4;
 
 // The numbers of a wire list (PackedInt64Array or Array), false when it is neither.
 bool lr_list(const Variant &v, std::vector<int64_t> &out) {
@@ -196,6 +200,7 @@ void BeltLaneRouterNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("stop_ops"), &BeltLaneRouterNative::stop_ops);
 	ClassDB::bind_method(D_METHOD("set_stopped_v2", "v"), &BeltLaneRouterNative::set_stopped_v2);
 	ClassDB::bind_method(D_METHOD("set_lane_splitter_v2", "v"), &BeltLaneRouterNative::set_lane_splitter_v2);
+	ClassDB::bind_method(D_METHOD("set_ug_join", "v"), &BeltLaneRouterNative::set_ug_join);
 	ClassDB::bind_method(D_METHOD("set_linked_belt_v2", "v"), &BeltLaneRouterNative::set_linked_belt_v2);
 	ClassDB::bind_method(D_METHOD("has_unread", "key"), &BeltLaneRouterNative::has_unread);
 	ClassDB::bind_method(D_METHOD("unread_count"), &BeltLaneRouterNative::unread_count);
@@ -1210,7 +1215,7 @@ bool BeltLaneRouterNative::needs_idle(const Array &parts) const {
 					return true;
 				}
 				const int64_t cnt = lst[i + 2];
-				if (cnt < 0) {
+				if (!wirecount::fits(cnt, int64_t(i + 3), int64_t(lst.size()), 4)) {
 					break;
 				}
 				i += 3 + size_t(cnt) * 4;
@@ -1473,7 +1478,14 @@ Array BeltLaneRouterNative::build_junctions(bool jn, bool outprio_observed) {
 			}
 			int64_t ip, op, flt;
 			int64_t mode = MODE_RULE;
-			if (extra < 0) {
+			if (extra <= -10) {
+				// An exact quality / comparator filter (hello `sf`): -(1 + inp + 3 * out + 9 * (mask + 256 * item id)).
+				const int64_t v = -extra - 1;
+				ip = v % 3 - 1;
+				op = (v / 3) % 3 - 1;
+				const int64_t f = v / 9;
+				flt = ((f / 256) & lines_v2::FILTER_ID_MASK) | ((f % 256) << lines_v2::FILTER_QUALITY_SHIFT);
+			} else if (extra < 0) {
 				// Complex quality/comparator filter sentinel: extra = -(1 + inp + 3 * out).
 				const int64_t v = -extra - 1;
 				ip = v % 3 - 1;
@@ -1544,10 +1556,16 @@ Array BeltLaneRouterNative::build_junctions(bool jn, bool outprio_observed) {
 			auto &lst = by_main[tgt];
 			std::sort(lst.begin(), lst.end());
 			const Rec *tr = lanes_.get(tgt);
-			const int64_t mode = (tr != nullptr && (*tr)[1] == UG_VISIBLE) ? MODE_OBSERVED : MODE_RULE;
+			const bool on_ug = tr != nullptr && (*tr)[1] == UG_VISIBLE;
 			for (size_t i = 0; i < lst.size(); ++i) {
 				int64_t n = lst[i].first;
-				if (lst.size() > 1 && i == 0) {
+				int64_t mode = on_ug ? MODE_OBSERVED : MODE_RULE;
+				if (on_ug && ug_join_) {
+					// The visible half is 128 long and only one lane of a side belt meets it: at 60 on an entrance (the
+					// belt's back half), at 68 on an exit (its front half), where it lands as from 67 (measured, alone or not)
+					mode = n < 64 ? MODE_UG_IN : MODE_UG_OUT;
+					n -= mode == MODE_UG_OUT ? 1 : 0;
+				} else if (lst.size() > 1 && i == 0) {
 					n -= 1;
 				}
 				const int64_t row[6] = { 2, lst[i].second, tgt, n, 63, mode };

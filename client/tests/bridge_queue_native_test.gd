@@ -43,7 +43,7 @@ func _test_constants_and_classification(qnat: RefCounted) -> void:
 	# Message types & flags parity
 	var all_types := [
 		"me", "gui", "slots", "inv", "qb", "cq", "mnd", "pku", "msg", "shot", "guns", "bp_ok",
-		"clip", "eq", "hist", "craftable", "cmdr", "ie", "mv", "rb", "pj", "afx", "hp",
+		"clip", "eq", "hist", "craftable", "cmdr", "spks", "ie", "mv", "rb", "pj", "afx", "hp",
 		"al", "sky", "ih", "gi", "en", "add", "upd", "del", "welcome", "ready", "surface",
 		"bs", "hsw", "chunk", "ents", "lod", "dg", "unknown_type"
 	]

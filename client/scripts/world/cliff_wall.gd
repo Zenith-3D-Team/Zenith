@@ -1,11 +1,11 @@
 extends RefCounted
-## Nauvis's cliffs as one generated wall a chunk (cliff plan step 4; on by default, `--cliff-wall=off`
-## or Settings > Graphics > "Cliffs as one wall" off for the pack's pieces).
+## Nauvis's cliffs as one generated wall a chunk (off by default: Placeholders' cliff models
+## are drawn; Settings > Graphics > "Cliffs as one wall" or `--cliff-wall=on` for the wall).
 ##
 ## A Factorio cliff is a chain of entities on a 4x4-tile grid, each running from the middle of one edge of
 ## its cell to another (model_library.gd CLIFF_PIECES), the high ground on its left. The Placeholders
-## pack draws each with one of five pieces and their variants (tools/models/nature/cliffs.py, the fused
-## `wall` style); here the same look is generated per cell instead: the shared body (WALL_PROFILE swept
+## pack draws each with one of five pieces and their variants (tools/models/nature/build_nauvis.py); here a
+## wall (the look of the older pieces, tools/models/nature/cliffs.py) is generated per cell instead: the shared body (WALL_PROFILE swept
 ## along the cell's line), blocks of uneven width standing shoulder to shoulder with a ragged top line,
 ## shorter blocks in front, pale crest stones and a scree apron. Each cell is seeded by its position and
 ## each joint (the block standing across a cell's edge, and the body's cross-section there) by the edge's
@@ -48,11 +48,11 @@ static func _native() -> Object:
 	_nat_lock.unlock()
 	return _nat
 
-## The wall instead of the pieces: on by default (the setting, set_on()); `--cliff-wall=off` gives the
+## The wall instead of the pieces: off by default (the setting, set_on()); `--cliff-wall=off` gives the
 ## pieces whatever the setting says, `--cliff-wall=on` the wall.
 static var arg_on := Switches.has("--cliff-wall=on")
 static var arg_off := not Switches.on("--cliff-wall")
-static var on := not arg_off
+static var on := arg_on
 
 ## The prototype the wall draws (Nauvis's cliffs).
 const PROTO := "cliff"

@@ -1,6 +1,6 @@
 extends CanvasLayer
 ## On-screen info around the Factorio-style UI (scripts/ui/factorio/): the connection and debug
-## line (F4), help (F1), messages from the server, the mining progress and the character's health
+## line (F4), help, messages from the server, the mining progress and the character's health
 ## over the quickbar, and what the character is driving. All text is Factorio's font, white with
 ## a dark border like Factorio's in-game text.
 ##
@@ -12,6 +12,7 @@ extends CanvasLayer
 const MachineScreen := preload("res://scripts/ui/factorio/machine_screen.gd")
 const FactorioUi := preload("res://scripts/ui/factorio/factorio_ui.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const DamageOverlay := preload("res://scripts/ui/damage_overlay.gd")
@@ -58,6 +59,19 @@ var selected_gun := 1
 var screen := MachineScreen.new()
 
 var _messages := VBoxContainer.new()
+## Factorio's short refusals are flying text where the pointer is (its published
+## create_local_flying_text with create_at_cursor); in first person the crosshair is that place. It
+## stands there a moment, then rises and fades. There is only ever one: a repeat moves it back to the
+## pointer (a held command is refused again every 0.15 s), another refusal takes its place.
+## Settings → Interface "Refusals at the pointer" off: at the top with the other messages, as before.
+const REFUSAL_HOLD := 0.25  # longer than the resend, so a held refusal stands still
+const REFUSAL_RISE_TIME := 1.75
+const REFUSAL_RISE := 40.0
+const REFUSAL_GAP := 16.0  # above the pointer, clear of the crosshair's dot
+## Where a refusal is written, in the viewport (camera_rig.gd pointer_position); the mouse without one.
+var pointer := Callable()
+var _refusal: Label
+var _refusal_tween: Tween
 var _health_color := -1.0
 ## The Factorio-style inventory, crafting, machine screens and quickbar (scripts/ui/factorio/).
 var ui := FactorioUi.new()
@@ -156,7 +170,8 @@ func _exit_tree() -> void:
 func _on_setting(section: String, key: String) -> void:
 	# Rebound in Settings → Controls, an add-on's controls added or taken away, or Factorio's own
 	# keys or Zenith 0.2.2's switched on or off (read after this). An add-on adds its controls one by one: once for all.
-	if section == "controls" or (section == "factorio" and key in ["use_factorio_keys", Controls.OLD_KEYS_SETTING]):
+	if section == "controls" or (section == "factorio" and key in ["use_factorio_keys", Controls.OLD_KEYS_SETTING]) \
+			or (section == "interface" and key == "quality_wheel"):
 		if not _help_queued:
 			_help_queued = true
 			refresh_help.call_deferred()
@@ -178,7 +193,7 @@ func refresh_help() -> void:
 	help.text = bbcode
 
 
-## What F1 shows: [[heading, [item, ...]], ...]. An item is {a: its actions, w: what it does}, its
+## What the help shows: [[heading, [item, ...]], ...]. An item is {a: its actions, w: what it does}, its
 ## keys the ones bound to them now (Settings → Controls, or Factorio's own keys) and left out when
 ## none of them has one; {k: fixed keys, w: ...} for the mouse and keys that can't be rebound.
 ## `r` shows the actions' keys as a range (1-0), `j` joins them otherwise (" / " by default), `all`
@@ -187,6 +202,7 @@ func refresh_help() -> void:
 static func help_sections() -> Array:
 	var quickbar: Array = range(1, 11).map(func(i: int) -> String: return "quickbar_%d" % i)
 	var pages: Array = range(1, 11).map(func(i: int) -> String: return "quickbar_page_%d" % i)
+	var second: Array = range(1, 11).map(func(i: int) -> String: return "quickbar_secondary_%d" % i)
 	var out: Array = [
 		["", [
 			{"a": ["toggle_help"], "w": "hide help"},
@@ -200,8 +216,7 @@ static func help_sections() -> Array:
 			{"a": ["camera_left", "camera_right"], "w": "turn"},
 			{"a": ["camera_tilt_up", "camera_tilt_down"], "w": "tilt"},
 			{"a": ["first_person"], "w": "first person"},
-			{"a": ["factorio_view"], "w": "Factorio's view"},
-			{"a": ["toggle_projection"], "w": "perspective or orthographic"}]],
+			{"a": ["factorio_view"], "w": "orthographic, from Factorio's angle"}]],
 		["Fighting", [
 			{"a": ["shoot_enemies"], "w": "shoot nearby enemies"},
 			{"a": ["shoot_cursor"], "w": "shoot at the cursor"},
@@ -218,13 +233,14 @@ static func help_sections() -> Array:
 			{"a": ["pick_up"], "w": "pick up from the ground and belts"},
 			{"k": "Shift+right / Shift+left", "w": "copy / paste settings"},
 			{"k": "Ctrl+left / right", "w": "fast transfer / half"},
-			{"k": "Ctrl+wheel", "w": "quality"},
+			{"k": "%s+wheel" % Settings.quality_wheel().capitalize(), "w": "quality"},
 			{"a": ["cycle_quality_up", "cycle_quality_down"], "w": "quality"},
 			{"a": ["larger_tile_area", "smaller_tile_area"], "w": "tile area"}]],
 		["Blueprints, planners and wires", [
 			{"a": ["copy", "cut", "paste"], "w": "copy, cut, paste"},
 			{"a": ["undo", "redo"], "w": "undo, redo"},
 			{"a": ["give_blueprint"], "w": "blueprint"},
+			{"a": ["give_blueprint_book"], "w": "blueprint book"},
 			{"a": ["blueprint_library"], "w": "blueprint library"},
 			{"k": "Shift+wheel", "w": "book page (pasting: the copies before)"},
 			{"a": ["cycle_blueprint_forwards", "cycle_blueprint_backwards"], "w": "book page"},
@@ -238,6 +254,8 @@ static func help_sections() -> Array:
 			{"a": ["give_upgrade_planner"], "w": "upgrade planner"},
 			{"k": "Shift+drag", "w": "cancel marks"},
 			{"a": ["give_red_wire", "give_green_wire", "give_copper_wire"], "w": "red, green, copper wire"},
+			{"a": ["give_artillery_remote", "give_discharge_remote", "give_spidertron_remote"],
+				"w": "artillery, discharge, spidertron remote"},
 			{"a": ["toggle_rail_layer"], "w": "rail layer (rails in hand)"}]],
 		["Inventory and crafting", [
 			{"a": ["open_screen"], "w": "inventory, or close windows"},
@@ -245,6 +263,8 @@ static func help_sections() -> Array:
 			{"a": quickbar, "r": true, "w": "quickbar (again: put it back)"},
 			{"a": pages, "r": true, "w": "quickbar page"},
 			{"a": ["rotate_quickbars"], "w": "swap the quickbars"},
+			{"a": ["next_quickbar", "previous_quickbar"], "w": "next, previous quickbar"},
+			{"a": second, "r": true, "w": "the second quickbar"},
 			{"k": "Click a recipe", "w": "craft 1 (right: 5, Shift: all)"},
 			{"k": "Shift / Ctrl+click a stack", "w": "move it / all of the kind"},
 			{"k": "Middle click a slot", "w": "filter"},
@@ -255,7 +275,9 @@ static func help_sections() -> Array:
 			{"a": ["toggle_map"], "w": "map"},
 			{"a": ["production_statistics", "kill_statistics"], "w": "production, kill statistics"},
 			{"a": ["logistic_networks"], "w": "logistic networks"},
+			{"a": ["toggle_trains"], "w": "trains"},
 			{"a": ["toggle_factoriopedia"], "w": "Factoriopedia"},
+			{"a": ["open_logistics", "open_character_info", "open_crafting"], "w": "your logistics, character, crafting"},
 			{"k": "Alt+click", "w": "its page"},
 			{"a": ["toggle_console"], "all": true, "j": " or ", "w": "chat and console"},
 			{"a": ["toggle_players"], "w": "players"},
@@ -372,6 +394,8 @@ func set_night_vision(level: float) -> void:
 
 
 func reset() -> void:
+	if _refusal != null:
+		_refusal.hide()
 	set_inventory([])
 	set_recipes([])
 	set_guns(1, [])
@@ -420,7 +444,40 @@ func show_message(text: String) -> void:
 		if old != null:
 			old.queue_free()
 	# Factorio's "Chat message delay" (Settings → Interface).
-	get_tree().create_timer(clampf(float(Settings.get_value("interface", "message_delay")), 1.0, 60.0)).timeout.connect(expire)
+	# (By the wall clock: a paused game's engine clock stands, menu_pause.gd.)
+	get_tree().create_timer(clampf(float(Settings.get_value("interface", "message_delay")), 1.0, 60.0), true, false, true).timeout.connect(expire)
+
+
+## A refused action ("Out of reach", "Can't build here"): see REFUSAL_HOLD above.
+func show_refusal(text: String) -> void:
+	if text == "":
+		return
+	text = LocaleNames.refusal(text)  # the client's own are written in English; what arrives localised stays
+	var root := _messages.get_parent()
+	if root == null or not bool(Settings.get_value("interface", "refusal_at_pointer")):
+		show_message(text)
+		return
+	if _refusal == null:
+		_refusal = Label.new()
+		_refusal.theme_type_variation = "FGameLabel"
+		_refusal.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		root.add_child(_refusal)  # after _messages: over the windows too
+	_refusal.text = text
+	_refusal.size = _refusal.get_combined_minimum_size()
+	var at: Vector2 = pointer.call() if pointer.is_valid() else get_viewport().get_mouse_position()
+	var room := get_viewport().get_visible_rect().size - _refusal.size
+	var top := at - Vector2(_refusal.size.x * 0.5, _refusal.size.y + float(Kit.px(REFUSAL_GAP)))
+	_refusal.position = top.clamp(Vector2.ZERO, room.max(Vector2.ZERO))
+	_refusal.modulate.a = 1.0
+	_refusal.visible = true
+	if _refusal_tween != null:
+		_refusal_tween.kill()
+	_refusal_tween = _refusal.create_tween()
+	_refusal_tween.set_ignore_time_scale(true)  # (as show_message: a paused game's clock stands)
+	_refusal_tween.tween_interval(REFUSAL_HOLD)
+	_refusal_tween.tween_property(_refusal, "position:y", _refusal.position.y - float(Kit.px(REFUSAL_RISE)), REFUSAL_RISE_TIME)
+	_refusal_tween.parallel().tween_property(_refusal, "modulate:a", 0.0, REFUSAL_RISE_TIME * 0.4).set_delay(REFUSAL_RISE_TIME * 0.6)
+	_refusal_tween.tween_callback(_refusal.hide)
 
 
 static func _power_bar_middle() -> bool:

@@ -261,6 +261,9 @@ static var native_loop := not Switches.has("--native-inserter-loop=off")
 ## --inserter-loop-lean=on (the default) | off: the native loop's frame does not copy the pose's flags, angles, reaches,
 ## items and counts out of InserterPoseNative (only the GDScript loop below reads them). Off: copied every frame as before.
 static var loop_lean := not Switches.has("--inserter-loop-lean=off")
+## Main-thread trim step 2 (`--native-main-trim=on|off`, default on): zero-boxing pack_held_flat + draw_flat
+## and batched C++ fill_native_mmis in _process_native_loop. Off restores legacy GDScript paths.
+static var native_main_trim := Switches.on("--native-main-trim")
 const REST_SHADOW_CHUNKS := 32
 const REST_REGION_DEFAULT := 2
 const REST_USEC := 300
@@ -498,8 +501,16 @@ var steered := 0  # (handoff, probes) hands steered onto a belt item, frames x a
 ## (--inserter-arms-trace with --inserter-handoff) Each meeting as it comes: {"meet": [inserter, tick, uid,
 ## x, z, why]} (tools/inserter_check.py).
 var trace_meets := true
-var _scratch_held := {}
-var _scratch_held_yaws := {}
+var _scratch_held := {}:
+	get:
+		if _scratch_held_dirty:
+			_sync_scratch_held()
+		return _scratch_held
+var _scratch_held_yaws := {}:
+	get:
+		if _scratch_held_dirty:
+			_sync_scratch_held()
+		return _scratch_held_yaws
 var _scratch_live := {}
 const NativeLibrary := preload("res://scripts/native_library.gd")
 static var _static_native: RefCounted = null
@@ -554,6 +565,14 @@ var _ord_wrist := PackedVector3Array()
 var _ord_grip := PackedVector3Array()
 var _ord_gripped := PackedByteArray()
 var _nres: Array = [{}, {}, {}, null]  # per mode: key -> the native result
+var _fill_key_mmis: Array = []
+var _fill_key_strides := PackedInt32Array()
+var _fill_all_mmis: Array = []
+var _fill_stamp: Array = []
+var _fill_dirty := true
+var _last_flat_held: Array = []
+var _scratch_held_dirty := false
+var _scratch_held_syncs := 0
 
 
 static func read_flags(args: PackedStringArray) -> void:
@@ -598,6 +617,8 @@ static func read_flags(args: PackedStringArray) -> void:
 			loop_lean = a.substr(21) != "off"
 		elif a.begins_with("--inserter-items-dress-async="):
 			dress_async = a.substr(29) != "off"
+		elif a.begins_with("--native-main-trim="):
+			native_main_trim = a.substr(19) != "off"
 	if handoff and not events:
 		# (The hand-off needs the events: the pose stays the samples', the held item follows the events.)
 		events = true
@@ -681,6 +702,11 @@ func reset() -> void:
 	_loop_cache_pack_ver = -1
 	_loop_cache_model_ver = -1
 	_loop_caps_dirty = false
+	_fill_key_mmis.clear()
+	_fill_key_strides.clear()
+	_fill_all_mmis.clear()
+	_fill_stamp.clear()
+	_fill_dirty = true
 	_held_cards_epoch = -1
 	_held_packs_ver = -1
 	_held_loading_keys.clear()
@@ -698,6 +724,8 @@ func reset() -> void:
 	_newest_event = -1.0
 	_swept = -1.0
 	_events_heard = false
+	_scratch_held_dirty = false
+	_last_flat_held = []
 	_scratch_held.clear()
 	_scratch_held_yaws.clear()
 	_scratch_live.clear()
@@ -1161,6 +1189,11 @@ func _bind(arm: Arm, rec) -> void:
 			_learn_ends(arm, rec, protos.entity(rec.proto_id) if protos != null else null)
 		return
 	var proto: ProtoDB.EntityProto = protos.entity(rec.proto_id) if protos != null else null
+	# Turned, replaced or moved under the same unit: its ends are learnt again, the side it swept is the old one's.
+	if arm.bound and (arm.dir != rec.dir or arm.base != rec.pos or (arm.bound_proto >= 0 and arm.bound_proto != rec.proto_id)):
+		arm.ends_tried = false
+		arm.side = NAN
+		arm.eplan_i = -1
 	arm.color = proto.color if proto != null else Color.GOLDENROD
 	arm.proto_name = proto.name if proto != null else ""
 	arm.base = rec.pos
@@ -1240,7 +1273,8 @@ func handle_events(msg: Dictionary) -> void:
 		if arm == null:
 			arm = _new_arm(unit, true)
 		var rec = world.entities.get(unit) if world != null else null
-		if rec != null and not arm.bound:
+		# (A record replaced, as by a rotation, is bound again: InserterIngestNative gives its events back.)
+		if rec != null and (not arm.bound or arm.bound_rec != rec):
 			_bind(arm, rec)
 		var x: float = v[6] / 256.0
 		var y: float = v[7] / 256.0
@@ -1570,6 +1604,8 @@ func _process(delta: float) -> void:
 			_pn.preplan_some(Swing.reach_slack)
 		if handoff and belts != null and belts.has_method("take_hands"):
 			_take_meets(belts.take_hands())
+	_scratch_held_dirty = false
+	_last_flat_held = []
 	_scratch_held.clear()
 	_scratch_held_yaws.clear()
 	_scratch_live.clear()
@@ -1801,6 +1837,7 @@ func _push_draw(arm: Arm) -> void:
 			_loop_key_index[ik] = k
 			_loop_keys.append(e)
 		_loop_caps_dirty = true
+		_fill_dirty = true
 	var p := arm.placed
 	_loop_chunk_set(arm, arm.bound)
 	_pn.set_draw(arm.slot, arm.unit, arm.chunk, arm.bound, m, k, PackedFloat32Array([p.basis.x.x, p.basis.x.y, p.basis.x.z,
@@ -1847,14 +1884,16 @@ func _batch_caps(m: int, key: String) -> PackedInt32Array:
 func _say_stretched(key: String, rig: Dictionary, stretch: float) -> void:
 	if stretch > 1.0 and not _stretched.has(key):
 		_stretched[key] = true
-		var lengths: Array = rig["lengths"]
-		print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach: stretched to reach (x%.3f)" % [
-			key, float(lengths[0]) + float(lengths[1]), stretch])
+		if not Switches.pipe_warm_complete():
+			var lengths: Array = rig["lengths"]
+			print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach: stretched to reach (x%.3f)" % [
+				key, float(lengths[0]) + float(lengths[1]), stretch])
 
 
 ## (--native-inserter-loop) Every slotted arm's state copied back from InserterPoseNative onto its Arm (the pose drawn,
 ## pincers, moving state, grabs), as the loop below would have left it: before that loop runs again, and for the tests.
 func sync_arms() -> void:
+	_sync_scratch_held()
 	if not _loop_was or _pn == null:
 		return
 	for unit in _arms:
@@ -1965,24 +2004,39 @@ func _process_native_loop(delta: float, now: float, animator, bc: Variant, check
 		Probing.add("ia_loop", tp)
 		tp = Time.get_ticks_usec()
 	var results: Array = out[0]
-	for m in 3:
-		(_nres[m] as Dictionary).clear()
-	_nres[3] = null
-	for k in results.size():
-		var r: Variant = results[k]
-		if r == null:
-			continue
-		var e: Array = _loop_keys[k]
-		var m: int = e[0]
-		if m == 3:
-			_nres[3] = r
-		else:
-			(_nres[m] as Dictionary)[e[1]] = r
-			if m == 1:
-				_say_stretched(e[1], e[4], float(r[5]))
 	var hold: PackedFloat64Array = out[1]
-	_pack_held_native(hold, held, held_yaws)
-	_native_fill()
+	var use_trim := native_main_trim and ItemCards.native_main_trim and _pn_counts
+	var flat_held: Array = []
+	if use_trim:
+		for k in results.size():
+			var r: Variant = results[k]
+			if r != null:
+				var e: Array = _loop_keys[k]
+				if int(e[0]) == 1 and float((r as Array)[5]) > 1.0:
+					_say_stretched(e[1], e[4], float((r as Array)[5]))
+		flat_held = _pack_held_flat(hold)
+		_last_flat_held = flat_held
+		_scratch_held_dirty = true
+		_native_fill_fast(results, pack_ver, model_ver)
+	else:
+		_scratch_held_dirty = false
+		for m in 3:
+			(_nres[m] as Dictionary).clear()
+		_nres[3] = null
+		for k in results.size():
+			var r: Variant = results[k]
+			if r == null:
+				continue
+			var e: Array = _loop_keys[k]
+			var m: int = e[0]
+			if m == 3:
+				_nres[3] = r
+			else:
+				(_nres[m] as Dictionary)[e[1]] = r
+				if m == 1:
+					_say_stretched(e[1], e[4], float(r[5]))
+		_pack_held_native(hold, held, held_yaws)
+		_native_fill()
 	if Probing.on:
 		Probing.add("ia_batches", tp)
 		tp = Time.get_ticks_usec()
@@ -2001,7 +2055,14 @@ func _process_native_loop(delta: float, now: float, animator, bc: Variant, check
 		if _rest_live.has(arm.unit):
 			_rest_now[_rest_live[arm.unit]] = true
 			_rest_live.erase(arm.unit)
-	_cards.draw(held, held_yaws)
+	if use_trim:
+		if flat_held.is_empty():
+			_cards.draw_flat(PackedInt64Array(), PackedInt32Array(), PackedVector3Array(), PackedFloat32Array())
+		else:
+			_cards.draw_flat(flat_held[2] as PackedInt64Array, flat_held[3] as PackedInt32Array,
+				flat_held[4] as PackedVector3Array, flat_held[5] as PackedFloat32Array)
+	else:
+		_cards.draw(held, held_yaws)
 	if Probing.on:
 		Probing.add("ia_cards", tp)
 		tp = Time.get_ticks_usec()
@@ -2060,6 +2121,144 @@ func _pack_held_native(hold: PackedFloat64Array, held: Dictionary, held_yaws: Di
 			_pn.set_held_key(k, _cards.pile_step(k), _cards.turns(k))
 			if not _cards.dressed(k):
 				_held_loading_keys[k] = true
+
+
+func _sync_scratch_held() -> void:
+	if not _scratch_held_dirty:
+		return
+	_scratch_held_syncs += 1
+	_scratch_held_dirty = false
+	_scratch_held.clear()
+	_scratch_held_yaws.clear()
+	if _last_flat_held.size() < 6:
+		return
+	var keys: PackedInt64Array = _last_flat_held[2]
+	var counts: PackedInt32Array = _last_flat_held[3]
+	var positions: PackedVector3Array = _last_flat_held[4]
+	var yaws: PackedFloat32Array = _last_flat_held[5]
+	var off := 0
+	for ki in keys.size():
+		var key := int(keys[ki])
+		var cnt := int(counts[ki])
+		var pa: Array = []
+		var ya: Array = []
+		pa.resize(cnt)
+		ya.resize(cnt)
+		for j in cnt:
+			pa[j] = positions[off + j]
+			ya[j] = float(yaws[off + j])
+		_scratch_held[key] = pa
+		_scratch_held_yaws[key] = ya
+		off += cnt
+
+
+## Zero-boxing held-item packer (--native-main-trim) for ItemCards.draw_flat.
+func _pack_held_flat(hold: PackedFloat64Array) -> Array:
+	if hold.is_empty():
+		return []
+	var last := hold.size() - 12
+	if last >= 0:
+		_gripped = hold[last + 10] == 1.0
+		_grip_at = Vector3(hold[last + 7], hold[last + 8], hold[last + 9])
+	_cards.begin()
+	var cards_epoch: int = _cards.epoch
+	var cards_models: bool = _cards.use_models
+	var packs_ver: int = ModelLibrary.ModelPacks.version
+	if cards_epoch != _held_cards_epoch or cards_models != _held_use_models:
+		_held_cards_epoch = cards_epoch
+		_pn.clear_held_keys()
+		_held_loading_keys.clear()
+	if packs_ver != _held_packs_ver or cards_models != _held_use_models:
+		_held_packs_ver = packs_ver
+		_held_use_models = cards_models
+		_pn.clear_held_variants()
+	if not _held_loading_keys.is_empty():
+		for k: int in _held_loading_keys.keys():
+			if _cards.dressed(k):
+				_pn.set_held_key(k, _cards.pile_step(k), _cards.turns(k))
+				_held_loading_keys.erase(k)
+	var out: Array = []
+	for _pass in 3:
+		out = _pn.pack_held_flat(hold, hand_stack, MAX_HELD_STACK, ITEM_DROP, ItemCards.PILE_TURN, ItemCards.max_yaw)
+		var miss_items: PackedInt32Array = out[0]
+		var miss_keys: PackedInt32Array = out[1]
+		if miss_items.is_empty() and miss_keys.is_empty():
+			return out
+		for item_id in miss_items:
+			_pn.set_held_variant(item_id, _cards.variant_count(item_id))
+		for k in miss_keys:
+			_cards.prepare(k)
+			_pn.set_held_key(k, _cards.pile_step(k), _cards.turns(k))
+			if not _cards.dressed(k):
+				_held_loading_keys[k] = true
+	return out
+
+
+func _rebuild_fill_cache(pack_ver: int, model_ver: int) -> void:
+	_fill_dirty = false
+	_fill_stamp = [_loop_keys.size(), _parts.size(), _model_parts.size(), _rigs.size(), _sprite_mmis.size(), pack_ver, model_ver]
+	var nk := _loop_keys.size()
+	_fill_key_mmis.resize(nk)
+	_fill_key_strides.resize(nk)
+	for k in nk:
+		var e: Array = _loop_keys[k]
+		var m := int(e[0])
+		var key := str(e[1])
+		_fill_key_strides[k] = 16 if m == 3 else 12
+		var mms: Array = []
+		match m:
+			0:
+				var sm: Variant = _sprite_mmis.get(key)
+				if sm is Array:
+					for mmi in (sm as Array):
+						mms.append((mmi as MultiMeshInstance3D).multimesh if mmi != null else null)
+			1:
+				var re: Variant = _rigs.get(key)
+				if re is Dictionary:
+					var rm: Array = (re as Dictionary).get("mmis", [])
+					for mmi in rm:
+						mms.append((mmi as MultiMeshInstance3D).multimesh if mmi != null else null)
+			2:
+				var mp: Variant = _model_parts.get(key)
+				if mp is Array:
+					for mmi in (mp as Array):
+						mms.append((mmi as MultiMeshInstance3D).multimesh if mmi != null else null)
+			_:
+				for mmi in _parts:
+					mms.append((mmi as MultiMeshInstance3D).multimesh if mmi != null else null)
+		_fill_key_mmis[k] = mms
+	_fill_all_mmis.clear()
+	for mmi in _parts:
+		if mmi != null:
+			_fill_all_mmis.append((mmi as MultiMeshInstance3D).multimesh)
+	for proto_name in _model_parts:
+		var pieces: Variant = _model_parts[proto_name]
+		if pieces is Array:
+			for mmi in (pieces as Array):
+				if mmi != null:
+					_fill_all_mmis.append((mmi as MultiMeshInstance3D).multimesh)
+	for proto_name in _rigs:
+		var re2: Variant = _rigs[proto_name]
+		if re2 is Dictionary:
+			for mmi in ((re2 as Dictionary).get("mmis", []) as Array):
+				if mmi != null:
+					_fill_all_mmis.append((mmi as MultiMeshInstance3D).multimesh)
+	for model in _sprite_mmis:
+		var sm2: Variant = _sprite_mmis[model]
+		if sm2 is Array:
+			for mmi in (sm2 as Array):
+				if mmi != null:
+					_fill_all_mmis.append((mmi as MultiMeshInstance3D).multimesh)
+
+
+func _native_fill_fast(results: Array, pack_ver: int, model_ver: int) -> void:
+	if _fill_dirty or _fill_stamp.size() != 7 or int(_fill_stamp[0]) != _loop_keys.size() \
+			or int(_fill_stamp[1]) != _parts.size() or int(_fill_stamp[2]) != _model_parts.size() \
+			or int(_fill_stamp[3]) != _rigs.size() or int(_fill_stamp[4]) != _sprite_mmis.size() \
+			or int(_fill_stamp[5]) != pack_ver or int(_fill_stamp[6]) != model_ver:
+		_rebuild_fill_cache(pack_ver, model_ver)
+	if _pn.fill_native_mmis(results, _fill_key_mmis, _fill_key_strides, _fill_all_mmis):
+		_loop_caps_dirty = true
 
 
 ## What an arm holds, queued for ItemCards.draw: the kind it is drawn as, where it hangs (held_at, with the
@@ -3391,11 +3590,7 @@ func _rest_pieces(b: Array, r: Array) -> Array:
 	var mode := int(b[0])
 	if mode == 1:
 		var proto_name: String = b[1]
-		if float(r[5]) > 1.0 and not _stretched.has(proto_name):
-			_stretched[proto_name] = true
-			var rl: Array = (b[2] as Dictionary)["lengths"]
-			print("[inserters] %s: the model's arm (%.3f) is shorter than the hand's reach: stretched to reach (x%.3f)" % [
-				proto_name, float(rl[0]) + float(rl[1]), float(r[5])])
+		_say_stretched(proto_name, b[2] as Dictionary, float(r[5]))
 	var bufs: Array = r[0]
 	var counts: PackedInt32Array = r[1]
 	var stride := 16 if mode == 3 else 12

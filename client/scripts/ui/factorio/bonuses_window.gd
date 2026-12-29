@@ -5,6 +5,8 @@ extends "res://scripts/ui/factorio/global_window.gd"
 ## +1", "Damage: +80%"); empty cells fill the last row. From the mod's `bonus` (asked for when it
 ## opens).
 
+const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
+
 const COLUMNS := 4
 const CELL := Vector2(200, 112)
 
@@ -69,27 +71,59 @@ static func line_of(kind: String, value: float) -> String:
 		label = "Shooting speed"
 	elif kind.begins_with("turret_attack:"):
 		return "Damage: +%d%%\n(Stacks with ammo bonuses)" % roundi(value * 100.0)
+	elif kind.begins_with("recipe_productivity:"):
+		label = "Productivity"
 	if how == "+n":
 		return "%s: +%d" % [label, roundi(value)]
 	return "%s: %s%d%%" % [label, "+" if value >= 0.0 else "", roundi(value * 100.0)]
 
 
 ## Cells: bonuses of the same things together (robot speed and cargo, an ammo's damage and speed);
-## the character's in one.
+## the character's in one; recipe productivity bonuses with the same percentage merged together
+## ordered by value descending, as in Factorio 2.1.
 func cells() -> Array:
 	var order: Array = []
 	var by := {}
+	var prod_by := {}  # pct -> {"icons": [], "lines": [line], "pct": pct, "recipes": true}
 	for r in model.bonuses:
 		var kind := str(r[0])
 		var icons: Array = r[2]
+		if kind.begins_with("recipe_productivity:"):
+			var pct := roundi(float(r[1]) * 100.0)
+			if not prod_by.has(pct):
+				prod_by[pct] = {"icons": [], "lines": [line_of(kind, float(r[1]))], "pct": pct, "recipes": true}
+			var rname := kind.substr("recipe_productivity:".length())
+			var list: Array = prod_by[pct]["icons"]
+			if rname != "" and not list.has(rname):
+				list.append(rname)
+			continue
 		var key := "character" if kind.begins_with("character_") or kind.begins_with("manual_") else ",".join(PackedStringArray(icons))
 		if key == "":
 			key = kind
 		if not by.has(key):
-			by[key] = {"icons": ["character"] if key == "character" else icons, "lines": []}
+			by[key] = {"icons": ["character"] if key == "character" else icons, "lines": [], "recipes": false}
 			order.append(key)
 		(by[key]["lines"] as Array).append(line_of(kind, float(r[1])))
-	return order.map(func(k: String) -> Dictionary: return by[k])
+	var out: Array = order.map(func(k: String) -> Dictionary: return by[k])
+	var pcts: Array = prod_by.keys()
+	pcts.sort_custom(func(a: int, b: int) -> bool: return a > b)
+	for pct in pcts:
+		var cell: Dictionary = prod_by[pct]
+		(cell["icons"] as Array).sort()
+		out.append(cell)
+	return out
+
+
+func _cell_matches(cell: Dictionary, text: String) -> bool:
+	if search == "" or text.to_lower().contains(search):
+		return true
+	var is_recipe := bool(cell.get("recipes", false))
+	for icon in cell["icons"]:
+		var n := str(icon)
+		var disp := Kit.recipe_name(n) if is_recipe else Kit.pretty(n)
+		if n.to_lower().contains(search) or disp.to_lower().contains(search):
+			return true
+	return false
 
 
 func rebuild() -> void:
@@ -97,9 +131,9 @@ func rebuild() -> void:
 	var shown := 0
 	for cell in cells():
 		var text := "\n".join(PackedStringArray(cell["lines"]))
-		if search != "" and not text.to_lower().contains(search):
+		if not _cell_matches(cell, text):
 			continue
-		_grid.add_child(_cell(cell["icons"], text))
+		_grid.add_child(_cell(cell["icons"], text, bool(cell.get("recipes", false))))
 		shown += 1
 	if shown == 0 and search == "" and model.bonuses.is_empty():
 		_grid.add_child(_cell([], "No bonuses researched yet."))
@@ -108,7 +142,7 @@ func rebuild() -> void:
 		_grid.add_child(_cell([], ""))
 
 
-func _cell(icons: Array, text: String) -> Control:
+func _cell(icons: Array, text: String, is_recipe := false) -> Control:
 	var p := PanelContainer.new()
 	var s := StyleBoxFlat.new()
 	s.bg_color = Color8(62, 62, 62) if text != "" else Color8(40, 40, 40)
@@ -118,15 +152,26 @@ func _cell(icons: Array, text: String) -> Control:
 	var v := VBoxContainer.new()
 	v.add_theme_constant_override("separation", Kit.px(6))
 	p.add_child(v)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", Kit.px(2))
+	var row := HFlowContainer.new()
+	row.add_theme_constant_override("h_separation", Kit.px(2))
+	row.add_theme_constant_override("v_separation", Kit.px(2))
 	for icon in icons:
+		var name := str(icon)
 		var t := TextureRect.new()
-		t.texture = GuiAssets.core_sprite("icons/entity/character.png") if str(icon) == "character" else Kit.item_icon(str(icon))
+		if name == "character":
+			t.texture = GuiAssets.core_sprite("icons/entity/character.png")
+			t.tooltip_text = "Character"
+		elif is_recipe:
+			t.texture = RichText.icon("recipe", name)
+			t.tooltip_text = Kit.recipe_name(name)
+		else:
+			t.texture = Kit.item_icon(name)
+			t.tooltip_text = Kit.pretty(name)
 		t.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 		t.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 		t.custom_minimum_size = Kit.pxv(32, 32)
 		t.texture_filter = Kit.ICON_FILTER
+		t.mouse_filter = Control.MOUSE_FILTER_PASS
 		row.add_child(t)
 	v.add_child(row)
 	if text != "":

@@ -400,7 +400,8 @@ func _test_te_ground_lift_masking() -> void:
 
 
 func _test_shader_and_switches_wiring() -> void:
-	var ter := FileAccess.get_file_as_string("res://shaders/terrain_common.gdshaderinc").replace("\r", "")
+	var ter := (FileAccess.get_file_as_string("res://shaders/terrain_common.gdshaderinc")
+		+ FileAccess.get_file_as_string("res://shaders/shore_bank.gdshaderinc")).replace("\r", "")
 	check(ter.contains("uniform bool shore_bank_old = false;"), "terrain_common: shore_bank_old uniform present")
 	check(ter.contains("float smooth_distance_bank(int mask, vec2 f)"), "terrain_common: smooth_distance_bank defined")
 	check(ter.contains("else if (!shore_bank_old && wet_mask != 0 && (vkind == 0 || vkind == 1))"),
@@ -420,6 +421,7 @@ func _initialize() -> void:
 		print("FAIL: TerrainMesherNative not loaded")
 		quit(1)
 		return
+	TerrainMesher.shore_fill = false  # --shore-line=old: the coast in the land tiles (shore_line_test.gd has the new one)
 	_test_south_shore_and_bays()
 	_test_peninsula_bridge_and_island()
 	_test_shared_edge_continuity()

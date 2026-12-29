@@ -44,7 +44,7 @@ F.construction_networks = lua.table_from([q_net])
 
 
 def hover(e, q):
-    send({"t": "hinfo", "q": q, "u": e.unit_number or 0, "p": eid[e.name], "x": fixed(e.position.x), "y": fixed(e.position.y)})
+    send({"t": "hinfo", "q": q, **target_of(e), "u": e.unit_number or 0})
     tick(4)
     return {m["q"]: m for m in of_type(take(), "hinfo")}.get(q, {})
 

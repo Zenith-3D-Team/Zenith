@@ -82,5 +82,6 @@ static func sources(rules: SoundBank.Loop, proto: String, unit: int, at: Vector3
 			continue
 		out.append({"key": "v%d:%d" % [unit, i], "pos": at, "path": d.files[f], "volume": minf(vol, MAX_VOLUME),
 			"pitch": clampf(pitch, 0.25, 4.0), "reach": d.reach, "curve": d.attenuation, "group": "%s:%d" % [proto, i],
-			"per_group": rules.max_per_prototype, "own": inside, "fade_in": layer.fade_in, "fade_out": layer.fade_out})
+			"per_group": rules.max_per_prototype, "own": inside, "fade_in": layer.fade_in, "fade_out": layer.fade_out,
+			"doppler": rules.doppler})
 	return out

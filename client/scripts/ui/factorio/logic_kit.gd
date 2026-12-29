@@ -9,7 +9,11 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const Switch := preload("res://scripts/ui/factorio/switch.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
+const Switches := preload("res://scripts/switches.gd")
+const PickerStyle := preload("res://scripts/ui/factorio/color_picker_style.gd")
 const NotchedSlider := preload("res://scripts/ui/factorio/notched_slider.gd")
 
 const RED_WIRE := Color(1, 0.45, 0.45)
@@ -19,6 +23,16 @@ const RED_ID := Color8(255, 88, 88)
 const GREEN_ID := Color8(92, 210, 92)
 ## The orange of a bold active label (switch active_label, "Automatic", "Sort descending").
 const ACTIVE := Color8(241, 190, 100)
+
+## `--rich-text-button=off`: no icon button on the text boxes below.
+static var rich_text_button := Switches.on("--rich-text-button")
+## The text boxes with the icon button (icon_textbox's `box`). Factorio's wiki says "the chat and many other text
+## boxes" and nothing published lists them.
+const ICON_BOXES := ["chat", "map_tag", "train_stop_name", "train_group", "speaker_message", "display_panel",
+	"display_panel_message", "combinator_description", "vehicle_name", "logistic_group", "blueprint_name",
+	"blueprint_description", "book_name", "planner_name", "platform_name"]
+## A see-through picture as wide as the icon button: a LineEdit keeps text off its right_icon.
+static var _icon_room: ImageTexture = null
 
 
 static func switch(left_text: String, right_text: String, current: String, on_switch := Callable()) -> Switch:
@@ -137,6 +151,80 @@ static func tool_button(sprite: String, tip: String, on_press := Callable(), var
 	return b
 
 
+## A signal as the rich text tag a text takes ("[item=iron-plate]", "[virtual-signal=signal-A]").
+static func rich_tag(type_name: String, name: String) -> String:
+	return "[%s=%s]" % [{"virtual": "virtual-signal"}.get(type_name, type_name), name]
+
+
+## A tool button that puts a rich text tag at the caret of `field` (a LineEdit or TextEdit, which share no class
+## with a caret): it opens `holder.picker` (item_picker.gd, read at the click: some windows are made before it) for
+## `kinds`. Its meta "put" is the chooser's callback.
+static func icon_button(field: Control, holder: Object, kinds: Array, sprite: String, tip: String, title: String, variation := "") -> Button:
+	var put := func(type_name: String, name: String) -> void:
+		if name == "" or not is_instance_valid(field) or not field.get("editable"):
+			return
+		var tag := rich_tag(type_name, name)
+		if field is LineEdit and field.max_length > 0 and field.text.length() + tag.length() > field.max_length:
+			return  # half a tag would be left
+		field.call("insert_text_at_caret", tag)
+		if field.is_inside_tree():
+			field.grab_focus()
+	var choose := func() -> void:
+		var picker = holder.get("picker")
+		if picker != null:
+			picker.choose(kinds, put, title)
+			picker.typing_in = field
+	var b := tool_button(sprite, tip, choose, variation)
+	b.set_meta("put", put)
+	return b
+
+
+## Puts Factorio's icon button inside a text box's right edge, if ICON_BOXES has `box` (named "TrainGroupIconButton"
+## for "train_group"); the box keeps that room free of text. `light`: a dark box, with the white icon.
+static func icon_textbox(field: Control, holder: Object, box: String, light := false) -> void:
+	if not rich_text_button or not ICON_BOXES.has(box):
+		return
+	var words := LocaleNames.localise(["?", ["gui.select-icon"], "Select icon"])
+	var b := icon_button(field, holder, SignalKit.kinds("text"), "icons/mip/select-icon.png", words, words)
+	b.name = box.to_pascal_case() + "IconButton"
+	b.flat = true
+	b.mouse_default_cursor_shape = Control.CURSOR_ARROW
+	b.custom_minimum_size = Kit.pxv(24, 24)
+	var icon := b.get_node_or_null("Icon") as TextureRect
+	if icon != null and not light:
+		icon.self_modulate = Kit.BLACK
+	field.add_child(b)
+	b.anchor_left = 1.0
+	b.anchor_right = 1.0
+	b.offset_left = -Kit.px(26)
+	b.offset_right = -Kit.px(2)
+	if field is LineEdit:
+		b.anchor_top = 0.5
+		b.anchor_bottom = 0.5
+		b.offset_top = -Kit.px(12)
+		b.offset_bottom = Kit.px(12)
+		if _icon_room == null or _icon_room.get_width() != Kit.px(24):
+			_icon_room = ImageTexture.create_from_image(Image.create_empty(Kit.px(24), 1, false, Image.FORMAT_RGBA8))
+		(field as LineEdit).right_icon = _icon_room
+		return
+	b.offset_top = Kit.px(2)
+	b.offset_bottom = Kit.px(26)
+	var bar := (field as TextEdit).get_v_scroll_bar()
+	bar.visibility_changed.connect(func() -> void:
+		var beside := bar.get_combined_minimum_size().x if bar.visible else 0.0
+		b.offset_left = -Kit.px(26) - beside
+		b.offset_right = -Kit.px(2) - beside)
+	var keep_room := func() -> void:
+		for state in ["normal", "read_only"]:
+			var style := field.get_theme_stylebox(state).duplicate() as StyleBox
+			style.content_margin_right = Kit.px(28)
+			field.add_theme_stylebox_override(state, style)
+	if field.is_node_ready():
+		keep_room.call()
+	else:
+		field.ready.connect(keep_room, CONNECT_ONE_SHOT)  # its theme's boxes are known then
+
+
 static func _icon_over(icon: Texture2D, pad: int) -> TextureRect:
 	var t := TextureRect.new()
 	t.name = "Icon"
@@ -195,7 +283,9 @@ static func frame_button(sprite: String, tip: String, on: bool) -> Button:
 static func wire_checks(sel, on_change := Callable(), vertical := true) -> BoxContainer:
 	var box: BoxContainer = VBoxContainer.new() if vertical else HBoxContainer.new()
 	box.add_theme_constant_override("separation", 0)
-	var s: Dictionary = sel if sel is Dictionary else {}
+	var s: Dictionary = {"red": true, "green": true}  # (as ticked now: unticking both keeps the first)
+	if sel is Dictionary:
+		s.merge(sel, true)
 	for wire in [["red", "R"], ["green", "G"]]:
 		var key: String = wire[0]
 		var on := bool(s.get(key, true))
@@ -208,9 +298,8 @@ static func wire_checks(sel, on_change := Callable(), vertical := true) -> BoxCo
 		c.tooltip_text = "Read the %s network" % key
 		if on_change.is_valid():
 			var flip := func(v: bool) -> void:
-				var n := {"red": bool(s.get("red", true)), "green": bool(s.get("green", true))}
-				n[key] = v
-				on_change.call(n)
+				s[key] = v
+				on_change.call({"red": bool(s["red"]), "green": bool(s["green"])})
 			c.toggled.connect(flip)
 		else:
 			c.disabled = true
@@ -247,7 +336,7 @@ static func connected_line(prefix: String, nets) -> HBoxContainer:
 
 
 ## A combinator's signal strip: a deep frame of 10-wide rows, each signal on its wire's colour
-## (green or red slot), the rest empty recesses. list: [[type, name, count, wire?], ...].
+## (green or red slot), the rest empty recesses. list: [[type, name, count, wire?, quality?], ...].
 static func signal_strip(list: Array, columns := 10, rows := 1, name := "") -> Control:
 	var frame := Kit.panel("FDeepFrame")
 	frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -262,8 +351,11 @@ static func signal_strip(list: Array, columns := 10, rows := 1, name := "") -> C
 		var slot := Slot.new()
 		slot.mouse_filter = Control.MOUSE_FILTER_PASS
 		slot.theme_type_variation = "FRedSlotButton" if s.size() >= 4 and str(s[3]) == "r" else "FGreenSlot"
-		slot.set_stack(str(s[1]), -1)
-		slot.set_tip(Kit.pretty(str(s[1])), [["%d" % int(s[2])]])
+		var sig := SignalKit.id(str(s[0]), str(s[1]), str(s[4]) if s.size() >= 5 else "")
+		slot.set_signal(sig)
+		var lines: Array = Slot.extra_lines({"quality": sig["quality"]}) if sig.has("quality") else []
+		lines.append(["%d" % int(s[2])])
+		slot.set_tip(SignalKit.label(str(s[0]), str(s[1])), lines)
 		slot.add_child(_count_label(int(s[2])))
 		grid.add_child(slot)
 		cells += 1
@@ -383,6 +475,7 @@ static func color_buttons(screen, col) -> HBoxContainer:
 	picker.focus_mode = Control.FOCUS_NONE
 	picker.custom_minimum_size = Kit.pxv(28, 28)
 	picker.tooltip_text = "Color"
+	picker.picker_created.connect(func() -> void: PickerStyle.style(picker.get_picker(), PickerStyle.presets()))
 	var flat := StyleBoxFlat.new()
 	flat.bg_color = Color(0, 0, 0, 0)
 	flat.set_border_width_all(Kit.px(1))

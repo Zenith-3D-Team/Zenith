@@ -108,6 +108,112 @@ local function same(a, b)
 end
 M.same = same
 
+-- Where new[from..to] has the stop old[i]. A route may have the same stop twice: the one of as many before it,
+-- counted from `from`, or the last there is.
+local function place_of(old, i, new, from, to, equal)
+  local nth, last = 0, nil
+  for k = from, i do
+    nth = nth + (equal(old[i], old[k]) and 1 or 0)
+  end
+  for k = from, to do
+    if equal(old[i], new[k]) then
+      last, nth = k, nth - 1
+      if nth <= 0 then
+        break
+      end
+    end
+  end
+  return last
+end
+
+-- Where a train was going (record `current` of `old`) in the records it gets, `new` (compared by `equal`), or nil when
+-- it was going nowhere. The player changes one thing at a time: what is the same before
+-- and after it tells which record is which. A record that moved is followed; past one that was removed it goes to
+-- the next, after the last to the first, as the game's own remove_record does.
+function M.still_going_to(old, current, new, equal)
+  local n, m = #old, #new
+  if m == 0 or not current or current < 1 or current > n then
+    return nil
+  end
+  local head = 0
+  while head < math.min(n, m) and equal(old[head + 1], new[head + 1]) do
+    head = head + 1
+  end
+  if current <= head then
+    return current
+  end
+  -- One stop fewer, and where the stop before it was is now one just like it: one before it was removed, or of two
+  -- equal ones next to each other either was (which can't be told): it goes to the one left.
+  if m < n and current > 1 and current - 1 <= m and equal(old[current], new[current - 1]) then
+    return current - 1
+  end
+  local tail = 0
+  while tail < math.min(n, m) - head and equal(old[n - tail], new[m - tail]) do
+    tail = tail + 1
+  end
+  if current > n - tail then
+    return current + m - n
+  end
+  return place_of(old, current, new, head + 1, m - tail, equal) or (current <= m and current or 1)
+end
+
+-- Whether two records are the same stop, one as a window sends it back, the other as the game gives it, with every field.
+local function same_stop(a, b)
+  return a.station == b.station and same(a.rail, b.rail) and (a.allows_unloading ~= false) == (b.allows_unloading ~= false)
+    and (a.temporary == true) == (b.temporary == true) and same(a.wait_conditions or {}, b.wait_conditions or {})
+end
+
+-- Whether `list` is `old` with one stop taken out, or one changed where it is.
+local function one_change(old, list)
+  local fewer = #old - #list
+  if fewer ~= 0 and fewer ~= 1 then
+    return false
+  end
+  local i = 1
+  while i <= #list and same_stop(old[i], list[i]) do
+    i = i + 1
+  end
+  if fewer == 0 and i <= #list and (old[i].temporary == true) ~= (list[i].temporary == true) then
+    return false
+  end
+  for k = i + 1, #old do
+    if not same_stop(old[k], list[k - fewer]) then
+      return false
+    end
+  end
+  return true
+end
+
+-- `list`, the records a window sends back with one thing changed, made right for the temporary stops that came or went
+-- since it was drawn: they are the game's (an interrupt's come and go by themselves). One that is over goes out, or the
+-- train would go there again; one the window didn't know yet stays where it is in the schedule, `old`.
+function M.with_temporary(old, list)
+  if one_change(old, list) then
+    return
+  end
+  local known = {}
+  for i = 1, #list do
+    local at = list[i].temporary and place_of(list, i, old, 1, #old, same_stop)
+    if at and not known[at] then
+      known[at] = true
+    elseif list[i].temporary then
+      known[-i] = true
+    end
+  end
+  for i = #list, 1, -1 do
+    if known[-i] then
+      table.remove(list, i)
+    end
+  end
+  for i, rec in ipairs(old) do
+    if rec.temporary and not known[i] then
+      local before = i > 1 and place_of(old, i - 1, list, 1, #list, same_stop)
+      local after = i < #old and place_of(old, i + 1, list, 1, #list, same_stop)
+      table.insert(list, i == 1 and 1 or before and before + 1 or after or math.min(i, #list + 1), rec)
+    end
+  end
+end
+
 -- The schedule's interrupts become `list` (ScheduleInterrupts), as the game's window sets them:
 -- a name new to this schedule that the force already has comes as the force has it, and one whose
 -- contents changed is changed for every schedule that has it.

@@ -45,7 +45,7 @@ for _name in ["tree-0%d" % i for i in range(1, 10)] + [
         "tree-02-red", "tree-06-brown", "tree-08-brown", "tree-08-red", "tree-09-brown", "tree-09-red",
         "dead-dry-hairy-tree", "dead-grey-trunk", "dead-tree-desert", "dry-hairy-tree", "dry-tree"]:
     SPECS[_name] = dict(_LOOSE, size=(1, 1))
-for _name, _size in (("big-rock", (2, 2)), ("huge-rock", (3, 3)), ("big-sand-rock", (2, 2))):
+for _name, _size in (("big-rock", (2, 2)), ("huge-rock", (3, 3)), ("big-sand-rock", (2, 2)), ("big-fulgora-rock", (2, 2))):
     SPECS[_name] = dict(_LOOSE, size=_size, overhang=0.6)
 for _name in ("iron-ore", "copper-ore", "coal", "stone"):
     SPECS[_name] = dict(_LOOSE, size=(1, 1), overhang=0.8, centre=0.15)
@@ -167,6 +167,11 @@ for _family, _reach in (("basic", 1.0), ("long", 1.5), ("bulk", 0.9), ("stack", 
 # posts reach a little past the selection box, as in the sprites.
 for _name in ("arithmetic-combinator", "decider-combinator", "selector-combinator"):
     SPECS[_name] = {"size": (1, 2), "budget": MACHINE, "fill": (0.6, 0.6)}
+# A pump's arm to a fluid wagon (building_ends.py), put together by wagon_arms.gd: the post stands on the pump's end, the
+# hose reaches a tile north from its hinge and the claw hangs from it, so their origins are those joints.
+SPECS["pump-wagon-arm-mast"] = {"size": (0.6, 0.6), "budget": LOGISTICS, "lift": 0.65, "base": "pump"}
+SPECS["pump-wagon-arm-boom"] = {"size": (0.4, 1.0), "budget": LOGISTICS, "sink": 0.1, "centre": 0.55, "base": "pump"}
+SPECS["pump-wagon-arm-clamp"] = {"size": (0.5, 0.5), "budget": LOGISTICS, "sink": 0.38, "base": "pump"}
 SPECS["constant-combinator"] = {"size": (1, 1), "budget": MACHINE}
 SPECS["power-switch"] = {"size": (2, 2), "budget": MACHINE, "fill": (0.5, 0.6)}
 SPECS["programmable-speaker"] = {"size": (1, 1), "budget": MACHINE, "fill": (0.4, 0.4), "overhang": 0.4}
@@ -192,8 +197,8 @@ SPECS["crude-oil"] = {"size": (3, 3), "budget": LOGISTICS * 2, "fill": (0.5, 0.5
 # Space Age, Gleba and Aquilo (gleba.py, aquilo.py). Their sprites spill a little past the
 # selection box (pipes, hoses), as the base game's do.
 SPECS["biochamber"] = {"size": (3, 3), "budget": MACHINE, "overhang": 0.15}
-# The tower's crane reaches north past the footprint, the hose reel lies south of it.
-SPECS["agricultural-tower"] = {"size": (3, 3), "budget": MACHINE, "overhang": 2.6, "centre": 0.7}
+# The tower's crane rests with its arm out to the west, 5 tiles from the middle, as in Factorio's window.
+SPECS["agricultural-tower"] = {"size": (3, 3), "budget": MACHINE, "overhang": 4.8, "centre": 0.7}
 SPECS["heating-tower"] = {"size": (3, 3), "budget": MACHINE, "overhang": 0.15}
 SPECS["biolab"] = {"size": (5, 5), "budget": MACHINE, "overhang": 0.4}
 SPECS["captive-biter-spawner"] = {"size": (5, 5), "budget": MACHINE, "overhang": 1.0}  # its claws spill a tile south in the sprite
@@ -211,6 +216,10 @@ SPECS["lithium-iceberg-huge"] = {"size": (3.7, 2.5), "budget": NATURE, "overhang
 for _name in ("yumako-tree", "jellystem", "cuttlepop", "slipstack", "funneltrunk", "hairyclubnub", "teflilly", "lickmaw",
               "stingfrond", "boompuff", "sunnycomb", "water-cane"):
     SPECS[_name] = dict(_LOOSE, size=(1, 1), budget=5000)
+# The models these had before gleba_plants.py, kept for --gleba-plants=old. (The numbered shapes beside the plain ones,
+# `yumako-tree-1`, need no row: check.py holds them to their plain model's.)
+for _name in ("yumako-tree", "jellystem", "boompuff", "sunnycomb", "hairyclubnub", "slipstack", "stingfrond"):
+    SPECS[_name + "-old"] = dict(SPECS[_name], base=_name)
 # Pentapods (gleba.py): the selection box, and the five legs in their rest pose reaching far past
 # it (a big stomper's feet stand 11.2 tiles out). Wrigglers: the big tier (the client scales the
 # others), its tentacle legs splayed two tiles round it.
@@ -237,6 +246,20 @@ SPECS["gleba-spawner-small"] = {"size": (3, 3), "budget": MACHINE, "fill": (0.4,
                                 "sink": 0.15}
 SPECS["gleba-spawner-corpse"] = {"size": (5, 5), "budget": MACHINE, "fill": (0.0, 0.0), "overhang": 6.5, "centre": 1.5,
                                  "lift": 0.07, "base": "gleba-spawner"}
+# What strafers and stompers leave (gleba_pentapods.py): a flat body with its legs out round it.
+for _prefix, _k in (("small-", 0.5625), ("medium-", 0.75), ("big-", 1.0)):
+    SPECS[_prefix + "stomper-pentapod-corpse"] = {"size": (16 * _k, 16 * _k), "budget": 3000, "fill": (0.5, 0.5),
+                                                  "overhang": 3.5 * _k, "centre": 1.0 * _k, "base": _prefix + "stomper-pentapod"}
+    SPECS[_prefix + "strafer-pentapod-corpse"] = {"size": (8 * _k, 8 * _k), "budget": 3000, "fill": (0.5, 0.5),
+                                                  "overhang": 2.0 * _k, "centre": 1.0 * _k, "base": _prefix + "strafer-pentapod"}
+# The models before gleba_pentapods.py's (gleba_pentapods_old.py, --pentapod-models=old).
+for _name in [_p + _kind for _p in ("small-", "medium-", "big-") for _kind in ("stomper-pentapod", "strafer-pentapod", "stomper-shell")] \
+        + ["gleba-spawner", "gleba-spawner-small"]:
+    SPECS[_name + "-old"] = dict(SPECS[_name], base=_name)
+# A dead demolisher's remains at the big one's size (model_art/demolisher_remains.py): its box, with the plates that stand
+# against the mound's foot past it.
+for _n in range(1, 6):
+    SPECS["demolisher-corpse-%d" % _n] = {"size": (7, 7), "budget": 1700, "fill": (0.5, 0.5), "overhang": 3.0, "centre": 0.8, "sink": 0.15}
 SPECS["capture-robot"] = {"size": (2.0, 2.0), "budget": LOGISTICS * 3, "overhang": 0.8, "centre": 0.4}
 # Its capture cables hang to the ground from its flying height (gleba.py CAPTURE_HEIGHT).
 SPECS["capture-robot"]["sink"] = 1.6
@@ -259,6 +282,11 @@ for _proto, _size in (("straight-rail", (2.4, 2.1)), ("half-diagonal-rail", (4.1
     SPECS[_proto + "-ne"] = dict(_RAIL, size=_size if _proto != "straight-rail" else (3.7, 3.7), base=_proto)
     SPECS["elevated-" + _proto] = dict(SPECS[_proto], budget=9000, lift=4.2)
     SPECS["elevated-" + _proto + "-ne"] = dict(SPECS[_proto + "-ne"], budget=9000, lift=4.2, base="elevated-" + _proto)
+# The buffer stops at a track's open ends (tools/model_art/building_ends.py), the origin the rail's end point: they lie on
+# its last half tile, the elevated one at that track's height.
+SPECS["rail-ending"] = {"size": (2.1, 1.0), "budget": LOGISTICS, "base": "straight-rail"}
+SPECS["elevated-rail-ending"] = {"size": (2.2, 0.7), "budget": LOGISTICS, "centre": 0.3, "lift": 4.55,
+                                 "base": "elevated-straight-rail"}
 # Railway buildings (railway.py). The train stop's arm reaches over the track two tiles west of
 # its 2x2 footprint, and the ramp is 16 tiles long; signals are small on their tile.
 SPECS["rail-support"] = {"size": (3, 3), "budget": MACHINE, "fill": (0.6, 0.6), "overhang": 1.0}  # its stone mound, as the sprite
@@ -288,12 +316,12 @@ CREATURE = 9000
 _CREATURE = {"budget": CREATURE, "fill": (0.0, 0.0), "centre": 0.5}
 SPECS["big-biter"] = dict(_CREATURE, size=(1.4, 1.8), overhang=1.7)
 SPECS["big-biter-attack"] = dict(SPECS["big-biter"], base="big-biter", overhang=2.6)
-SPECS["big-biter-corpse"] = dict(SPECS["big-biter"], base="big-biter", centre=1.2, overhang=2.4)
+SPECS["big-biter-corpse"] = dict(SPECS["big-biter"], base="big-biter", centre=1.2, overhang=2.4, budget=10500)  # (creature_corpses.py)
 for _v in (1, 2, 3):
     SPECS["big-biter-corpse-%d" % _v] = SPECS["big-biter-corpse"]
 SPECS["big-spitter"] = dict(_CREATURE, size=(1.4, 2.0), overhang=1.4)
 SPECS["big-spitter-attack"] = dict(SPECS["big-spitter"], base="big-spitter", overhang=2.4)
-SPECS["big-spitter-corpse"] = dict(SPECS["big-spitter"], base="big-spitter", centre=1.2, overhang=2.0)
+SPECS["big-spitter-corpse"] = dict(SPECS["big-spitter"], base="big-spitter", centre=1.2, overhang=2.4, budget=10500)
 for _v in (1, 2, 3):
     SPECS["big-spitter-corpse-%d" % _v] = SPECS["big-spitter-corpse"]
 SPECS["big-worm-turret"] = dict(_CREATURE, size=(2.8, 2.8), overhang=2.7)
@@ -370,7 +398,7 @@ for _piece in ("wall-n", "wall-e", "wall-s", "wall-w", "corner-nw", "corner-ne",
     SPECS["cargo-bay-" + _piece] = {"size": (2, 2), "budget": 3000, "fill": (0.0, 0.0), "overhang": 0.1, "centre": 0.6}
 # The thruster's bell hangs off the deck's south edge (its selection box reaches 5.5 tiles south of
 # its position), below the deck: nothing is drawn under a platform's edge. Its exhaust plume
-# (anim_glow_plume) streams 5 tiles further south.
+# (anim_glow_orbital) has a separate exhaust envelope checked by measure().
 SPECS["thruster"] = {"size": (4, 8), "budget": 16000,  # tangled pipework, ribbed bell and hoses
                       "overhang": 4.0, "centre": 0.45, "sink": 2.9}
 # The collector stands on the deck's edge, its chute hanging off it below the deck.
@@ -406,13 +434,18 @@ for _kind in ("metallic", "carbonic", "oxide", "promethium"):
     for _size, _d in (("small", 1.6), ("medium", 3.0), ("big", 4.6), ("huge", 9.5)):
         SPECS["%s-%s-asteroid" % (_size, _kind)] = {"size": (_d, _d), "budget": 6000, "sink": _d * 0.7,
                                                      "overhang": _d * 0.4, "fill": (0.5, 0.5), "centre": 0.2}
+    # The chunks drift and sit in collector claws: centred too, as wide as the small asteroid.
+    SPECS["%s-asteroid-chunk" % _kind] = {"size": (1.6, 1.6), "budget": 1000, "sink": 1.12, "overhang": 0.64,
+                                          "fill": (0.5, 0.5), "centre": 0.2}
 # Demolishers at the big one's scale (selection boxes: head and tail 6x6, a segment 6x2); their
 # sprites are wider than the boxes.
 SPECS["demolisher-head"] = {"size": (6, 6), "budget": MACHINE, "overhang": 3.5, "fill": (0.5, 0.5), "centre": 0.35, "sink": 0.45}
 # The segment is a crescent: its sides sweep back far behind its 9 x 3 box (creature_profiles.py).
 SPECS["demolisher-segment"] = {"size": (9.12, 3.04), "budget": MACHINE, "overhang": 4.5, "fill": (0.5, 0.5), "centre": 0.6,
-                               "sink": 0.1}
-SPECS["demolisher-tail"] = {"size": (6, 6), "budget": MACHINE, "overhang": 3.0, "fill": (0.5, 0.5), "centre": 1.6, "sink": 0.1}
+                               "sink": 0.4}
+SPECS["demolisher-tail"] = {"size": (6, 6), "budget": MACHINE, "overhang": 3.0, "fill": (0.5, 0.5), "centre": 1.6, "sink": 0.4}
+for _part in ("head", "segment", "tail"):  # the models before model_art/demolisher.py's (--demolisher-model=old)
+    SPECS["demolisher-%s-old" % _part] = dict(SPECS["demolisher-%s" % _part], base="demolisher-%s" % _part)
 SPECS["fulgoran-ruin-vault"]["budget"] = 20000
 SPECS["vulcanus-chimney-short"]["centre"] = 0.9  # its sprite stands over a tile north of its position
 # Cliffs (nature/cliffs.py): one 4x4 cell of a cliff chain each, the high ground's slope reaching
@@ -421,10 +454,21 @@ for _planet in ("", "vulcanus-", "gleba-", "fulgora-"):
     for _kind in ("sides", "outer", "inner", "exit", "entrance"):
         SPECS["cliff-%s%s" % (_planet, _kind)] = {"size": (4, 4), "budget": NATURE, "sink": 0.2, "overhang": 1.5,
                                                    "fill": (0.0, 0.0), "centre": 0.6, "base": "cliff"}
-# Nauvis's variants (`cliff-sides-1`...) and its old pieces kept for --cliff-pieces=old (cliffs.py).
+        if _planet:  # the walls before them, for hills and --cliff-pieces=old and =wide (tools/model_art/planet_cliffs.py)
+            SPECS["cliff-%s%s-old" % (_planet, _kind)] = dict(SPECS["cliff-%s%s" % (_planet, _kind)])
+for _kind in ("sides", "outer", "inner", "exit", "entrance"):
+    SPECS["cliff-gleba-" + _kind]["budget"] = 5000  # hung with roots, a thin tube each
+# Four of the eight parts of a crater's ring, centred on its line and almost two eighths long, so they bend past their
+# middle (tools/model_art/planet_cliffs.py RING_PARTS): (east-west, north-south).
+for _part, _size in (("", (9.4, 4.4)), ("-ne", (7.8, 6.4)), ("-e", (4.8, 7.2)), ("-nw", (7.8, 6.4))):
+    SPECS["crater-cliff-sides" + _part] = {"size": _size, "budget": NATURE, "sink": 0.2, "overhang": 2.0,
+                                           "fill": (0.8, 0.8), "centre": 0.3, "base": "crater-cliff"}
+# Nauvis's variants (`cliff-sides-1`...) its old pieces kept for --cliff-pieces=old (cliffs.py), and
+# the thin ones (tools/model_art/nauvis_cliffs_thin.py), whose shelf lies a tile deep until hills lift it.
 for _kind, _count in (("sides", 3), ("outer", 2), ("inner", 2), ("exit", 1), ("entrance", 1)):
-    for _name in ["cliff-%s-%d" % (_kind, _i) for _i in range(1, _count + 1)] + ["cliff-%s-old" % _kind]:
-        SPECS[_name] = dict(SPECS["cliff-" + _kind])
+    for _name in ["cliff-%s-%d" % (_kind, _i) for _i in range(1, _count + 1)] + ["cliff-%s-old" % _kind] \
+            + ["cliff-%s-thin%s" % (_kind, "-%d" % _i if _i else "") for _i in range(_count + 1)]:
+        SPECS[_name] = dict(SPECS["cliff-" + _kind], sink=1.0 if "-thin" in _name else 0.2)
 
 # The placeholder audit (placeholders.py, nature/rocks.py).
 SPECS["lane-splitter"] = {"size": (1, 1), "budget": LOGISTICS * 2}

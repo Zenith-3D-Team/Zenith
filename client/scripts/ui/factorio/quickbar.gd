@@ -229,8 +229,10 @@ func _refresh_chooser() -> void:
 			if item == "":
 				s.set_stack("", -1)
 			else:
-				var n := model.shown_count_of(item)  # less the builds sent (L2)
+				var q := model.quickbar_quality(page, i)
+				var n := model.shown_pin_count(item, q)  # less the builds sent (L2)
 				s.set_stack(item, n, n == 0)
+				s.set_extra({"quality": q})
 			s.set_tip(Kit.pretty(item) if item != "" else "Quickbar page %d, slot %d" % [page, i + 1], [])
 		var b: Button = _chooser_pages[page]
 		b.set_pressed_no_signal(page == shown)
@@ -254,9 +256,13 @@ func set_two_rows(on: bool) -> void:
 	reset_size()
 
 
-func set_held(item: String) -> void:
-	if item != held_item:
+var held_quality := "normal"
+
+
+func set_held(item: String, quality := "normal") -> void:
+	if item != held_item or quality != held_quality:
 		held_item = item
+		held_quality = quality
 		refresh()
 
 
@@ -275,13 +281,14 @@ func refresh() -> void:
 	_pages[1].text = str(model.quickbar_page % 10)
 	_pages[1].tooltip_text = "Quickbar page %d (click: choose another page; Shift+1-0 or X)" % model.quickbar_page
 	for i in _slots.size():
-		_show(_slots[i], str(model.quickbar[i]), str((i + 1) % 10), model.quickbar_record_at(i))
+		_show(_slots[i], str(model.quickbar[i]), str((i + 1) % 10), model.quickbar_record_at(i),
+			model.quickbar_quality(model.quickbar_page, i))
 	var names := model.quickbar_page_items(upper_page)
 	for i in _second.size():
-		_show(_second[i], str(names[i]), "", model.quickbar_record(upper_page, i))
+		_show(_second[i], str(names[i]), "", model.quickbar_record(upper_page, i), model.quickbar_quality(upper_page, i))
 
 
-func _show(s: Slot, item: String, key: String, rec := {}) -> void:
+func _show(s: Slot, item: String, key: String, rec := {}, q := "") -> void:
 	if s.has_meta("pin_rec"):
 		s.remove_meta("pin_rec")
 	if not rec.is_empty():
@@ -296,16 +303,16 @@ func _show(s: Slot, item: String, key: String, rec := {}) -> void:
 				s.set_extra({})
 		s.set_tip("", [])
 	else:
-		var n := model.shown_count_of(item)  # less the builds sent (L2)
+		var n := model.shown_pin_count(item, q)  # less the builds sent (L2)
 		s.set_stack(item, n, n == 0)
 		if UiModel.slots_refresh_lean:
 			var ic := model.icons_of(item)
-			if not ic.is_empty() or not s.record_icons.is_empty() or s.quality != "" or s.freshness >= 0.0 or s.durability >= 0.0:
-				s.set_extra({"icons": ic})
+			if q != "" or not ic.is_empty() or not s.record_icons.is_empty() or s.quality != "" or s.freshness >= 0.0 or s.durability >= 0.0:
+				s.set_extra({"icons": ic, "quality": q})
 		else:
-			s.set_extra({"icons": model.icons_of(item)})
+			s.set_extra({"icons": model.icons_of(item), "quality": q})
 		s.set_tip(Kit.pretty(item), [["Middle-click| to clear shortcut.", "", null, "keys"]])
-	s.set_pressed_no_signal(item != "" and item == held_item and held_record.is_empty())
+	s.set_pressed_no_signal(item != "" and item == held_item and (q == "" or q == held_quality) and held_record.is_empty())
 
 
 ## I3: a slot holding a blueprint-library record: the record's item with its icons and no count (it

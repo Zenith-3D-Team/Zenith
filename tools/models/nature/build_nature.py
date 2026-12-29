@@ -131,7 +131,9 @@ def main():
     unknown = [n for n in names if n not in registry_]
     if unknown:
         raise SystemExit("unknown model(s): %s (known: %s)" % (", ".join(unknown), ", ".join(registry_)))
-    names = names or list(registry_)
+    asked, names = bool(names), names or list(registry_)
+    if not out:
+        names = packs.not_wilds(names, asked)  # never over build_nauvis.py's models
     if out:
         os.makedirs(out, exist_ok=True)
     clear_scene()

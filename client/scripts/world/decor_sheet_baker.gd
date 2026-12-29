@@ -5,6 +5,7 @@ extends Node
 ## stalling the frame, and builds mipmaps / optional S3TC compression on a WorkerThreadPool task.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const OwnWorld := preload("res://scripts/world/own_world.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const SHADER_BAKE := preload("res://shaders/decorative_bake.gdshader")
 const SHADER_UNPREMUL := preload("res://shaders/decorative_sheet_unpremul.gdshader")
@@ -33,6 +34,12 @@ const READBACK_TIMEOUT_FRAMES := 180
 
 ## --decor-baker-pool=off: restore per-bake MultiMeshInstance3D alloc/free and 4 <-> 1024 idle shrink.
 static var baker_pool := Switches.on("--decor-baker-pool")
+
+## --decor-bake-overlap=on (off): a readback takes two or three frames, and the next chunk's bake waits for it.
+## On, the baker goes on once the readback is asked for (the GPU's copy is recorded then, so a later draw
+## into the same viewport doesn't reach it), with at most MAX_FLYING readbacks on their way.
+static var overlap := Switches.on("--decor-bake-overlap", false)
+const MAX_FLYING := 2
 
 const STATE_IDLE := 0
 const STATE_WAIT_BAKE := 1
@@ -95,6 +102,7 @@ var _probe_result := PROBE_NONE
 
 var _inbox := ReadbackInbox.new()
 var _post_jobs: Array = []  # [task_id, PostJob]
+var _flying: Array = []  # readbacks on their way (overlap): {token, chunk, gen, size, compress, native, upload, frames}
 var _warned_timeout := false
 
 
@@ -111,8 +119,9 @@ static func gpu_available() -> bool:
 	return DisplayServer.get_name() != "headless" and RenderingServer.get_rendering_device() != null
 
 
+## Whether start_bake may be called.
 func is_idle() -> bool:
-	return _state == STATE_IDLE
+	return _state == STATE_IDLE and _flying.size() < MAX_FLYING
 
 
 func current_size() -> int:
@@ -120,12 +129,15 @@ func current_size() -> int:
 
 
 func busy() -> bool:
-	return _state != STATE_IDLE or not _post_jobs.is_empty()
+	return _state != STATE_IDLE or not _post_jobs.is_empty() or not _flying.is_empty()
 
 
 func has_pending(c: Vector2i) -> bool:
 	if _state != STATE_IDLE and _active_chunk == c:
 		return true
+	for rec: Dictionary in _flying:
+		if rec["chunk"] == c:
+			return true
 	for entry: Array in _post_jobs:
 		var job: PostJob = entry[1]
 		if job.chunk == c:
@@ -134,7 +146,7 @@ func has_pending(c: Vector2i) -> bool:
 
 
 func start_bake(c: Vector2i, gen: int, size: int, sources: Array, compress: bool, upload_on_worker: bool, native_compressor: Object = null) -> bool:
-	if _state != STATE_IDLE or not gpu_available() or not is_inside_tree():
+	if not is_idle() or not gpu_available() or not is_inside_tree():
 		return false
 	_ensure_viewports(size)
 	_clear_bake_root()
@@ -206,6 +218,7 @@ func start_bake(c: Vector2i, gen: int, size: int, sources: Array, compress: bool
 
 func step(delta: float, on_finished: Callable) -> void:
 	_poll_post_jobs(on_finished)
+	_poll_flying(on_finished)
 	match _state:
 		STATE_WAIT_BAKE:
 			_clear_bake_root()
@@ -237,31 +250,13 @@ func step(delta: float, on_finished: Callable) -> void:
 			_wait_frames = 0
 			_state = STATE_WAIT_READBACK
 			RenderingServer.call_on_render_thread(_request_readback.bind(vp_rid, _token, _inbox, _active_swapped_rb))
+			if overlap:
+				_fly()
 		STATE_WAIT_READBACK:
 			var got: Variant = _take_inbox(_token)
 			if got is Dictionary:
-				var rec: Dictionary = got
-				var bytes: PackedByteArray = rec.get("bytes", PackedByteArray())
-				var w := int(rec.get("width", 0))
-				var h := int(rec.get("height", 0))
-				var bgra := bool(rec.get("bgra", false))
-				if bytes.is_empty() or w <= 0 or h <= 0 or bytes.size() != w * h * 4:
-					on_finished.call(_active_chunk, _active_gen, _active_size, null, true)
-				else:
-					var job := PostJob.new()
-					job.chunk = _active_chunk
-					job.gen = _active_gen
-					job.size = _active_size
-					job.bytes = bytes
-					job.width = w
-					job.height = h
-					job.bgra = bgra
-					job.gpu_dilated = true
-					job.compress = _active_compress
-					job.native_compressor = _active_native_compressor
-					job.upload_on_worker = _active_upload
-					var tid := JobPool.task(post_process.bind(job), JobPool.FAR, "decor_sheet", job, "decor")
-					_post_jobs.append([tid, job])
+				_post_readback(got, _active_chunk, _active_gen, _active_size, _active_compress,
+						_active_native_compressor, _active_upload, on_finished)
 				_state = STATE_IDLE
 			else:
 				_wait_frames += 1
@@ -272,7 +267,7 @@ func step(delta: float, on_finished: Callable) -> void:
 					on_finished.call(_active_chunk, _active_gen, _active_size, null, true)
 					_state = STATE_IDLE
 		STATE_IDLE:
-			if not baker_pool and _post_jobs.is_empty() and _cur_size > 4:
+			if not baker_pool and _post_jobs.is_empty() and _flying.is_empty() and _cur_size > 4:
 				_idle_sec += delta
 				if _idle_sec >= IDLE_SHRINK_SEC:
 					_ensure_viewports(4)
@@ -284,6 +279,7 @@ func reset() -> void:
 	_inbox.results.clear()
 	_inbox.mutex.unlock()
 	_inbox = ReadbackInbox.new()
+	_flying.clear()
 	_token += 1
 	_state = STATE_IDLE
 	_wait_frames = 0
@@ -302,6 +298,74 @@ func shutdown() -> void:
 
 func _exit_tree() -> void:
 	shutdown()
+
+
+## Read-back pixels on to the worker, or the sheet given up when there are none.
+func _post_readback(rec: Dictionary, chunk: Vector2i, gen: int, size: int, compress: bool,
+		native_compressor: Object, upload_on_worker: bool, on_finished: Callable) -> void:
+	var bytes: PackedByteArray = rec.get("bytes", PackedByteArray())
+	var w := int(rec.get("width", 0))
+	var h := int(rec.get("height", 0))
+	var bgra := bool(rec.get("bgra", false))
+	if bytes.is_empty() or w <= 0 or h <= 0 or bytes.size() != w * h * 4:
+		on_finished.call(chunk, gen, size, null, true)
+		return
+	var job := PostJob.new()
+	job.chunk = chunk
+	job.gen = gen
+	job.size = size
+	job.bytes = bytes
+	job.width = w
+	job.height = h
+	job.bgra = bgra
+	job.gpu_dilated = true
+	job.compress = compress
+	job.native_compressor = native_compressor
+	job.upload_on_worker = upload_on_worker
+	var tid := JobPool.task(post_process.bind(job), JobPool.FAR, "decor_sheet", job, "decor")
+	_post_jobs.append([tid, job])
+
+
+## The bake just asked back is set aside and the baker is free for the next (overlap).
+func _fly() -> void:
+	_flying.append({"token": _token, "chunk": _active_chunk, "gen": _active_gen, "size": _active_size,
+		"compress": _active_compress, "native": _active_native_compressor, "upload": _active_upload, "frames": 0})
+	_state = STATE_IDLE
+
+
+func _poll_flying(on_finished: Callable) -> void:
+	if _flying.is_empty():
+		return
+	var kept: Array = []
+	for rec: Dictionary in _flying:
+		var got: Variant = _take_exact(int(rec["token"]))
+		if got is Dictionary:
+			_post_readback(got, rec["chunk"], rec["gen"], rec["size"], rec["compress"], rec["native"],
+					rec["upload"], on_finished)
+			continue
+		rec["frames"] = int(rec["frames"]) + 1
+		if int(rec["frames"]) > READBACK_TIMEOUT_FRAMES:
+			if not _warned_timeout:
+				_warned_timeout = true
+				push_warning("DecorSheetBaker: async readback timed out for chunk %s" % [rec["chunk"]])
+			on_finished.call(rec["chunk"], rec["gen"], rec["size"], null, true)
+			continue
+		kept.append(rec)
+	_flying = kept
+
+
+## This token's result alone: with several on their way, the others' must stay (_take_inbox drops older ones).
+func _take_exact(token: int) -> Variant:
+	_inbox.mutex.lock()
+	var found: Variant = null
+	for i in _inbox.results.size():
+		var item: Variant = _inbox.results[i]
+		if item is Dictionary and int((item as Dictionary).get("token", -1)) == token:
+			found = item
+			_inbox.results.remove_at(i)
+			break
+	_inbox.mutex.unlock()
+	return found
 
 
 ## Worker-safe processing of raw RGBA8/BGRA8 readback pixels: swaps channels if BGRA, checks for
@@ -394,12 +458,12 @@ func _ensure_viewports(size: int) -> void:
 		env.tonemap_exposure = 1.0
 		env.glow_enabled = false
 
-		var w3d := World3D.new()
+		var w3d := OwnWorld.make()
 		w3d.environment = env
 
 		_bake_vp = SubViewport.new()
 		_bake_vp.name = "BakeVP"
-		_bake_vp.own_world_3d = true
+		OwnWorld.give(_bake_vp)
 		_bake_vp.world_3d = w3d
 		_bake_vp.transparent_bg = true
 		_bake_vp.use_hdr_2d = true

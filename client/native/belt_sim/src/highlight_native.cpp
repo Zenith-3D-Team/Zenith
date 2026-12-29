@@ -76,37 +76,39 @@ struct PendingAreaRect {
 	Color color;
 };
 
-static bool area_rect_grid(const Rect2 &p_r, bool p_hills_on, float p_tile_step, int &r_nx, int &r_ny) {
+static bool area_rect_grid(const Rect2 &p_r, bool p_hills_on, float p_tile_step, int &r_nx, int &r_ny,
+		int p_max_cells = kHillMaxCells, bool p_clamp_base = true) {
 	if (p_r.size.x <= 0.0f || p_r.size.y <= 0.0f) {
 		return false;
 	}
 	int nx = 1;
 	int ny = 1;
-	if (p_hills_on) {
-		const float base = std::clamp(p_tile_step, 1.0f, 2.0f);
-		const float step = std::max(base, std::max(p_r.size.x, p_r.size.y) / static_cast<float>(kHillMaxCells));
-		nx = std::clamp(static_cast<int>(std::ceil(p_r.size.x / step)), 1, kHillMaxCells);
-		ny = std::clamp(static_cast<int>(std::ceil(p_r.size.y / step)), 1, kHillMaxCells);
+	if (p_hills_on && p_max_cells > 1) {
+		const float base = p_clamp_base ? std::clamp(p_tile_step, 1.0f, 2.0f) : std::max(p_tile_step, 1.0f);
+		const float step = std::max(base, std::max(p_r.size.x, p_r.size.y) / static_cast<float>(p_max_cells));
+		nx = std::clamp(static_cast<int>(std::ceil(p_r.size.x / step)), 1, p_max_cells);
+		ny = std::clamp(static_cast<int>(std::ceil(p_r.size.y / step)), 1, p_max_cells);
 	}
 	r_nx = nx;
 	r_ny = ny;
 	return true;
 }
 
-static size_t count_area_rect_verts(const Rect2 &p_r, bool p_hills_on, float p_tile_step) {
+static size_t count_area_rect_verts(const Rect2 &p_r, bool p_hills_on, float p_tile_step,
+		int p_max_cells = kHillMaxCells, bool p_clamp_base = true) {
 	int nx = 1;
 	int ny = 1;
-	if (!area_rect_grid(p_r, p_hills_on, p_tile_step, nx, ny)) {
+	if (!area_rect_grid(p_r, p_hills_on, p_tile_step, nx, ny, p_max_cells, p_clamp_base)) {
 		return 0u;
 	}
 	return static_cast<size_t>(nx) * static_cast<size_t>(ny) * 6u;
 }
 
 static void emit_area_rect(const Rect2 &p_r, const Color &p_color, float p_lift, bool p_hills_on, float p_tile_step,
-		Vector3 *&p_v_out, Color *&p_c_out) {
+		Vector3 *&p_v_out, Color *&p_c_out, int p_max_cells = kHillMaxCells, bool p_clamp_base = true) {
 	int nx = 1;
 	int ny = 1;
-	if (!area_rect_grid(p_r, p_hills_on, p_tile_step, nx, ny)) {
+	if (!area_rect_grid(p_r, p_hills_on, p_tile_step, nx, ny, p_max_cells, p_clamp_base)) {
 		return;
 	}
 	const float rx = p_r.position.x;
@@ -937,6 +939,16 @@ Dictionary HighlightNative::roboport_network(const PackedVector2Array &p_all_pos
 }
 
 Array HighlightNative::build_area_mesh(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step) const {
+	return _build_area_mesh_impl(p_area_marks, p_lift, p_hills_on, p_tile_step, 0);
+}
+
+Array HighlightNative::build_area_mesh_capped(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step,
+		int64_t p_max_quads) const {
+	return _build_area_mesh_impl(p_area_marks, p_lift, p_hills_on, p_tile_step, p_max_quads);
+}
+
+Array HighlightNative::_build_area_mesh_impl(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step,
+		int64_t p_max_quads) const {
 	std::vector<PendingAreaRect> jobs;
 	size_t total_verts = 0u;
 
@@ -998,6 +1010,38 @@ Array HighlightNative::build_area_mesh(const Array &p_area_marks, float p_lift, 
 		return Array();
 	}
 
+	float eff_step = p_tile_step;
+	int eff_max_cells = kHillMaxCells;
+	bool clamp_base = true;
+	const size_t cap_verts = (p_max_quads > 0) ? (static_cast<size_t>(p_max_quads) * 6u) : 0u;
+	if (p_hills_on && cap_verts > 0u && total_verts > cap_verts) {
+		clamp_base = false;
+		if (jobs.size() * 6u >= cap_verts) {
+			eff_max_cells = 1;
+			total_verts = jobs.size() * 6u;
+		} else {
+			const float base = std::clamp(p_tile_step, 1.0f, 2.0f);
+			const double ratio = static_cast<double>(total_verts) / static_cast<double>(cap_verts);
+			eff_step = std::max(base, static_cast<float>(base * std::sqrt(ratio)));
+			for (int attempt = 0; attempt < 8; ++attempt) {
+				size_t recount = 0u;
+				for (const PendingAreaRect &job : jobs) {
+					recount += count_area_rect_verts(job.r, true, eff_step, eff_max_cells, false);
+				}
+				total_verts = recount;
+				if (total_verts <= cap_verts || eff_max_cells <= 1) {
+					break;
+				}
+				eff_step *= 1.5f;
+				eff_max_cells = std::max(1, eff_max_cells / 2);
+			}
+			if (total_verts > cap_verts) {
+				eff_max_cells = 1;
+				total_verts = jobs.size() * 6u;
+			}
+		}
+	}
+
 	PackedVector3Array v_arr;
 	PackedColorArray c_arr;
 	v_arr.resize(static_cast<int64_t>(total_verts));
@@ -1005,7 +1049,7 @@ Array HighlightNative::build_area_mesh(const Array &p_area_marks, float p_lift, 
 	Vector3 *v_out = v_arr.ptrw();
 	Color *c_out = c_arr.ptrw();
 	for (const PendingAreaRect &job : jobs) {
-		emit_area_rect(job.r, job.color, p_lift, p_hills_on, p_tile_step, v_out, c_out);
+		emit_area_rect(job.r, job.color, p_lift, p_hills_on, eff_step, v_out, c_out, eff_max_cells, clamp_base);
 	}
 
 	Array arrays;
@@ -1327,40 +1371,55 @@ void HighlightNative::_sync_world_protos(WorldPipeCache &p_cache, Object *p_worl
 }
 
 bool HighlightNative::_extract_pipe_entity(const WorldPipeCache &p_cache, const Variant &p_rec_var, PipeEntity &r_out) const {
+	static const StringName sn_proto_id("proto_id");
+	static const StringName sn_extra("extra");
+	static const StringName sn_key("key");
+	static const StringName sn_unit("unit");
+	static const StringName sn_dir("dir");
+	static const StringName sn_pos("pos");
+	static const String s_gh("gh");
+	static const String s_pc("pc");
+	static const String s_pc_mod("pc_mod");
+
 	Object *rec_obj = Object::cast_to<Object>(p_rec_var);
 	if (rec_obj == nullptr) {
 		return false;
 	}
-	const Variant extra_var = rec_obj->get("extra");
-	if (extra_var.get_type() != Variant::DICTIONARY) {
-		return false;
-	}
-	const Dictionary extra = extra_var;
-	if (extra.has("gh")) {
-		return false;
-	}
-	const int32_t pid = static_cast<int32_t>(rec_obj->get("proto_id"));
+	// Check proto_id before extra: ~99% of factory chunk entities are not pipes, skipping Dictionary lookup & refcount.
+	const int32_t pid = static_cast<int32_t>(rec_obj->get(sn_proto_id));
 	auto it = p_cache.protos.find(pid);
 	if (it == p_cache.protos.end() || it->second.kind == PK_NONE) {
 		return false;
 	}
+	const Variant extra_var = rec_obj->get(sn_extra);
+	if (extra_var.get_type() != Variant::DICTIONARY) {
+		return false;
+	}
+	const Dictionary extra = extra_var;
+	if (extra.has(s_gh)) {
+		return false;
+	}
 	r_out.rec = p_rec_var;
-	r_out.key_var = rec_obj->get("key");
+	r_out.key_var = rec_obj->get(sn_key);
 	r_out.key = _make_key(r_out.key_var);
-	r_out.unit = static_cast<int64_t>(rec_obj->get("unit"));
+	r_out.unit = static_cast<int64_t>(rec_obj->get(sn_unit));
 	r_out.proto_id = pid;
 	r_out.kind = it->second.kind;
-	r_out.dir = static_cast<int32_t>(rec_obj->get("dir"));
-	r_out.pc = static_cast<int32_t>(extra.get("pc", 0));
-	r_out.pc_mod = extra.has("pc_mod");
-	r_out.pos = rec_obj->get("pos");
+	r_out.dir = static_cast<int32_t>(rec_obj->get(sn_dir));
+	r_out.pc = static_cast<int32_t>(extra.get(s_pc, 0));
+	r_out.pc_mod = extra.has(s_pc_mod);
+	r_out.mirrored = extra.has("mi");
+	r_out.pos = rec_obj->get(sn_pos);
 	r_out.tx = static_cast<int32_t>(std::floor(r_out.pos.x));
 	r_out.ty = static_cast<int32_t>(std::floor(r_out.pos.y));
 	return true;
 }
 
 const HighlightNative::PipeChunkCache *HighlightNative::_ensure_chunk(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-		int32_t p_cx, int32_t p_cy) {
+		int32_t p_cx, int32_t p_cy, bool *r_rebuilt) {
+	static const StringName sn_content_rev("content_rev");
+	static const StringName sn_entities("entities");
+
 	const int64_t ckey = pack_i32_pair(p_cx, p_cy);
 	const Variant cv_var = p_chunks.get(Vector2i(p_cx, p_cy), Variant());
 	Object *cv_obj = Object::cast_to<Object>(cv_var);
@@ -1369,10 +1428,13 @@ const HighlightNative::PipeChunkCache *HighlightNative::_ensure_chunk(WorldPipeC
 		return nullptr;
 	}
 	const int64_t inst_id = static_cast<int64_t>(cv_obj->get_instance_id());
-	const int64_t rev = static_cast<int64_t>(cv_obj->get("content_rev"));
+	const int64_t rev = static_cast<int64_t>(cv_obj->get(sn_content_rev));
 	auto it = p_cache.chunks.find(ckey);
 	if (it != p_cache.chunks.end() && it->second.inst_id == inst_id && it->second.content_rev == rev) {
 		return &it->second;
+	}
+	if (r_rebuilt != nullptr) {
+		*r_rebuilt = true;
 	}
 	if (p_cache.chunks.size() > 8192) {
 		p_cache.chunks.clear();
@@ -1385,7 +1447,7 @@ const HighlightNative::PipeChunkCache *HighlightNative::_ensure_chunk(WorldPipeC
 	cc.pipe_tile.fill(-1);
 	cc.tank_tiles.clear();
 
-	const Variant ents_var = cv_obj->get("entities");
+	const Variant ents_var = cv_obj->get(sn_entities);
 	if (ents_var.get_type() == Variant::DICTIONARY) {
 		const Dictionary ents = ents_var;
 		const Array vals = ents.values();
@@ -1451,10 +1513,10 @@ void HighlightNative::_note_chunk(PipelineJob &p_job, const Dictionary &p_chunks
 }
 
 const HighlightNative::PipeEntity *HighlightNative::_pipe_at_tile(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-		int32_t p_tx, int32_t p_ty) {
+		int32_t p_tx, int32_t p_ty, bool *r_rebuilt) {
 	const int32_t cx = floor_div32(p_tx);
 	const int32_t cy = floor_div32(p_ty);
-	const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx, cy);
+	const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx, cy, r_rebuilt);
 	if (cc == nullptr) {
 		return nullptr;
 	}
@@ -1471,7 +1533,7 @@ const HighlightNative::PipeEntity *HighlightNative::_pipe_at_tile(WorldPipeCache
 }
 
 bool HighlightNative::_tanks_round(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-		int32_t p_tx, int32_t p_ty) {
+		int32_t p_tx, int32_t p_ty, bool *r_rebuilt) {
 	const int32_t cx = floor_div32(p_tx);
 	const int32_t cy = floor_div32(p_ty);
 	const int32_t ix = posmod_i(p_tx, 32);
@@ -1482,7 +1544,7 @@ bool HighlightNative::_tanks_round(WorldPipeCache &p_cache, const Dictionary &p_
 	const int32_t dx1 = (ix > 29) ? 1 : 0;
 	for (int32_t dy = dy0; dy <= dy1; ++dy) {
 		for (int32_t dx = dx0; dx <= dx1; ++dx) {
-			const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx + dx, cy + dy);
+			const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx + dx, cy + dy, r_rebuilt);
 			if (cc != nullptr && cc->has_tank) {
 				return true;
 			}
@@ -1492,17 +1554,17 @@ bool HighlightNative::_tanks_round(WorldPipeCache &p_cache, const Dictionary &p_
 }
 
 const HighlightNative::PipeEntity *HighlightNative::_at_tile(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-		int32_t p_tx, int32_t p_ty, bool p_tank_only) {
+		int32_t p_tx, int32_t p_ty, bool p_tank_only, bool *r_rebuilt) {
 	if (!p_tank_only) {
-		const PipeEntity *p = _pipe_at_tile(p_cache, p_chunks, p_tx, p_ty);
+		const PipeEntity *p = _pipe_at_tile(p_cache, p_chunks, p_tx, p_ty, r_rebuilt);
 		if (p != nullptr) {
 			return p;
 		}
 	} else {
-		if (!_tanks_round(p_cache, p_chunks, p_tx, p_ty)) {
+		if (!_tanks_round(p_cache, p_chunks, p_tx, p_ty, r_rebuilt)) {
 			return nullptr;
 		}
-		if (_pipe_at_tile(p_cache, p_chunks, p_tx, p_ty) != nullptr) {
+		if (_pipe_at_tile(p_cache, p_chunks, p_tx, p_ty, r_rebuilt) != nullptr) {
 			return nullptr;
 		}
 	}
@@ -1517,7 +1579,7 @@ const HighlightNative::PipeEntity *HighlightNative::_at_tile(WorldPipeCache &p_c
 	const int64_t tkey = pack_i32_pair(p_tx, p_ty);
 	for (int32_t dy = dy0; dy <= dy1; ++dy) {
 		for (int32_t dx = dx0; dx <= dx1; ++dx) {
-			const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx + dx, cy + dy);
+			const PipeChunkCache *cc = _ensure_chunk(p_cache, p_chunks, cx + dx, cy + dy, r_rebuilt);
 			if (cc == nullptr || !cc->has_tank) {
 				continue;
 			}
@@ -1538,8 +1600,10 @@ void HighlightNative::_tank_ports_for(const PipelineJob &p_job, const PipeEntity
 		return;
 	}
 	for (const TankPortDef &def : it->second) {
-		const Vector2 own = p_tank.pos + turn_dir_vec(Vector2(def.dx, def.dy), p_tank.dir);
-		const Vector2 way = dir_unit_vec(def.way + p_tank.dir).round();
+		const float dx = p_tank.mirrored ? -def.dx : def.dx;
+		const int32_t facing = p_tank.mirrored ? 16 - def.way : def.way;
+		const Vector2 own = p_tank.pos + turn_dir_vec(Vector2(dx, def.dy), p_tank.dir);
+		const Vector2 way = dir_unit_vec(facing + p_tank.dir).round();
 		const Vector2i own_t(static_cast<int32_t>(std::floor(own.x)), static_cast<int32_t>(std::floor(own.y)));
 		const Vector2 next_p = own + way;
 		const Vector2i next_t(static_cast<int32_t>(std::floor(next_p.x)), static_cast<int32_t>(std::floor(next_p.y)));
@@ -1578,44 +1642,54 @@ int64_t HighlightNative::pipeline_begin(Object *p_world, const Dictionary &p_epr
 	job.show_joints = p_show_joints;
 	job.collect_lists = p_collect_lists;
 
-	const Array ep_keys = p_eprops.keys();
-	for (int64_t i = 0; i < ep_keys.size(); ++i) {
-		const int32_t pid = static_cast<int32_t>(ep_keys[i]);
-		const Variant ep_var = p_eprops[ep_keys[i]];
+	// Only inspect eprops for pipe-to-ground / storage-tank prototypes (typically 2-6 entries, not 500+).
+	static const String s_under("under");
+	static const String s_x("x");
+	static const String s_fb("fb");
+	static const String s_fj("fj");
+	for (const auto &kv : wcache.protos) {
+		const PipeKind pkind = kv.second.kind;
+		if (pkind != PK_PIPE_TO_GROUND && pkind != PK_STORAGE_TANK) {
+			continue;
+		}
+		const int32_t pid = kv.first;
+		const Variant ep_var = p_eprops.get(pid, Variant());
 		if (ep_var.get_type() != Variant::DICTIONARY) {
 			continue;
 		}
 		const Dictionary ep = ep_var;
-		if (ep.has("under")) {
-			job.under_reach[pid] = static_cast<int32_t>(ep.get("under", 10.0));
+		if (pkind == PK_PIPE_TO_GROUND && ep.has(s_under)) {
+			job.under_reach[pid] = static_cast<int32_t>(ep.get(s_under, 10.0));
 		}
-		const Variant x_var = ep.get("x", Variant());
-		if (x_var.get_type() == Variant::DICTIONARY) {
-			const Dictionary x = x_var;
-			Variant fb = x.get("fb", Variant());
-			if (fb.get_type() != Variant::ARRAY) {
-				fb = x.get("fj", Variant());
-			}
-			if (fb.get_type() == Variant::ARRAY) {
-				const Array fb_arr = fb;
-				std::vector<TankPortDef> defs;
-				defs.reserve(static_cast<size_t>(fb_arr.size()));
-				for (int64_t j = 0; j < fb_arr.size(); ++j) {
-					if (fb_arr[j].get_type() != Variant::ARRAY) {
-						continue;
-					}
-					const Array c = fb_arr[j];
-					if (c.size() < 3) {
-						continue;
-					}
-					TankPortDef d;
-					d.dx = static_cast<float>(c[0]);
-					d.dy = static_cast<float>(c[1]);
-					d.way = static_cast<int32_t>(c[2]);
-					defs.push_back(d);
+		if (pkind == PK_STORAGE_TANK) {
+			const Variant x_var = ep.get(s_x, Variant());
+			if (x_var.get_type() == Variant::DICTIONARY) {
+				const Dictionary x = x_var;
+				Variant fb = x.get(s_fb, Variant());
+				if (fb.get_type() != Variant::ARRAY) {
+					fb = x.get(s_fj, Variant());
 				}
-				if (!defs.empty()) {
-					job.tank_ports[pid] = std::move(defs);
+				if (fb.get_type() == Variant::ARRAY) {
+					const Array fb_arr = fb;
+					std::vector<TankPortDef> defs;
+					defs.reserve(static_cast<size_t>(fb_arr.size()));
+					for (int64_t j = 0; j < fb_arr.size(); ++j) {
+						if (fb_arr[j].get_type() != Variant::ARRAY) {
+							continue;
+						}
+						const Array c = fb_arr[j];
+						if (c.size() < 3) {
+							continue;
+						}
+						TankPortDef d;
+						d.dx = static_cast<float>(c[0]);
+						d.dy = static_cast<float>(c[1]);
+						d.way = static_cast<int32_t>(c[2]);
+						defs.push_back(d);
+					}
+					if (!defs.empty()) {
+						job.tank_ports[pid] = std::move(defs);
+					}
 				}
 			}
 		}
@@ -1628,6 +1702,16 @@ int64_t HighlightNative::pipeline_begin(Object *p_world, const Dictionary &p_epr
 
 Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
 		int64_t p_deadline_usec, int64_t p_max_step) {
+	return _pipeline_step_impl(p_job_id, p_owner_dict, p_flood_ref, p_deadline_usec, p_max_step, false);
+}
+
+Dictionary HighlightNative::pipeline_step_capped(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
+		int64_t p_deadline_usec, int64_t p_max_step, bool p_strict_deadline) {
+	return _pipeline_step_impl(p_job_id, p_owner_dict, p_flood_ref, p_deadline_usec, p_max_step, p_strict_deadline);
+}
+
+Dictionary HighlightNative::_pipeline_step_impl(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
+		int64_t p_deadline_usec, int64_t p_max_step, bool p_strict_deadline) {
 	Dictionary res;
 	auto jit = _jobs.find(p_job_id);
 	if (jit == _jobs.end()) {
@@ -1706,6 +1790,7 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 		}
 		_note_chunk(job, chunks, r.pos, new_chunks);
 
+		bool step_rebuilt = false;
 		nbs.clear();
 		if (r.kind == PK_PIPE || r.kind == PK_INFINITY_PIPE) {
 			const bool own_mask = !r.pc_mod;
@@ -1720,7 +1805,7 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 				if (!tank_only) {
 					_note_chunk(job, chunks, Vector2(static_cast<float>(nx), static_cast<float>(ny)), new_chunks);
 				}
-				const PipeEntity *o = _at_tile(wcache, chunks, nx, ny, tank_only);
+				const PipeEntity *o = _at_tile(wcache, chunks, nx, ny, tank_only, &step_rebuilt);
 				if (o == nullptr) {
 					continue;
 				}
@@ -1755,7 +1840,7 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 				const int32_t nx = r.tx + kPipeStepsX[open];
 				const int32_t ny = r.ty + kPipeStepsY[open];
 				_note_chunk(job, chunks, Vector2(static_cast<float>(nx), static_cast<float>(ny)), new_chunks);
-				const PipeEntity *o = _at_tile(wcache, chunks, nx, ny, false);
+				const PipeEntity *o = _at_tile(wcache, chunks, nx, ny, false, &step_rebuilt);
 				if (o != nullptr) {
 					const int32_t back = (open + 2) % 4;
 					const Vector2 at(static_cast<float>(r.tx) + 0.5f + static_cast<float>(kPipeStepsX[open]) * 0.5f,
@@ -1794,7 +1879,7 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 				const Vector2 probe = r.pos + back_step * static_cast<float>(k);
 				const int32_t ptx = static_cast<int32_t>(std::floor(probe.x));
 				const int32_t pty = static_cast<int32_t>(std::floor(probe.y));
-				const PipeEntity *cand = _pipe_at_tile(wcache, chunks, ptx, pty);
+				const PipeEntity *cand = _pipe_at_tile(wcache, chunks, ptx, pty, &step_rebuilt);
 				if (cand != nullptr && cand->proto_id == r.proto_id && (cand->dir == r.dir || cand->dir == back_dir)) {
 					if (cand->dir == back_dir) {
 						const Vector2 diff = cand->pos - r.pos;
@@ -1815,7 +1900,7 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 						static_cast<float>(own.y + next.y) * 0.5f + 0.5f);
 				const Vector2 axis(static_cast<float>(dx), static_cast<float>(dy));
 				_note_chunk(job, chunks, Vector2(static_cast<float>(next.x), static_cast<float>(next.y)), new_chunks);
-				const PipeEntity *o = _at_tile(wcache, chunks, next.x, next.y, false);
+				const PipeEntity *o = _at_tile(wcache, chunks, next.x, next.y, false, &step_rebuilt);
 				if (o == nullptr) {
 					continue;
 				}
@@ -1889,7 +1974,15 @@ Dictionary HighlightNative::pipeline_step(int64_t p_job_id, const Variant &p_own
 		}
 
 		step_count += 1;
-		if ((step_count & 7) == 0 && step_count >= 32) {
+		if (p_strict_deadline) {
+			if (step_rebuilt || (step_count & 7) == 0) {
+				if ((p_max_step > 0 && step_count >= p_max_step)
+						|| (static_cast<int64_t>(time_sing->get_ticks_usec()) > p_deadline_usec)) {
+					paused = true;
+					break;
+				}
+			}
+		} else if ((step_count & 7) == 0 && step_count >= 32) {
 			if ((p_max_step > 0 && step_count >= p_max_step)
 					|| (static_cast<int64_t>(time_sing->get_ticks_usec()) > p_deadline_usec)) {
 				paused = true;
@@ -1955,11 +2048,13 @@ void HighlightNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("roboport_coverage", "positions", "lrs", "crs", "edge", "edge_w"), &HighlightNative::roboport_coverage);
 	ClassDB::bind_method(D_METHOD("roboport_network", "all_pos", "all_lr", "all_cr", "all_units", "start_unit", "start_pos", "start_lr", "start_cr", "default_cr", "from_game"), &HighlightNative::roboport_network);
 	ClassDB::bind_method(D_METHOD("build_area_mesh", "area_marks", "lift", "hills_on", "tile_step"), &HighlightNative::build_area_mesh);
+	ClassDB::bind_method(D_METHOD("build_area_mesh_capped", "area_marks", "lift", "hills_on", "tile_step", "max_quads"), &HighlightNative::build_area_mesh_capped);
 	ClassDB::bind_method(D_METHOD("union_rows", "list", "band_max"), &HighlightNative::union_rows);
 	ClassDB::bind_method(D_METHOD("build_trapezoid_mesh", "quads", "lift", "step", "color"), &HighlightNative::build_trapezoid_mesh);
 	ClassDB::bind_method(D_METHOD("build_pipeline_quads", "centers_axes", "half_size", "lift"), &HighlightNative::build_pipeline_quads);
 	ClassDB::bind_method(D_METHOD("pipeline_begin", "world", "eprops", "root", "cap", "show_joints", "collect_lists"), &HighlightNative::pipeline_begin);
 	ClassDB::bind_method(D_METHOD("pipeline_step", "job_id", "owner_dict", "flood_ref", "deadline_usec", "max_step"), &HighlightNative::pipeline_step);
+	ClassDB::bind_method(D_METHOD("pipeline_step_capped", "job_id", "owner_dict", "flood_ref", "deadline_usec", "max_step", "strict_deadline"), &HighlightNative::pipeline_step_capped);
 	ClassDB::bind_method(D_METHOD("pipeline_drop", "job_id"), &HighlightNative::pipeline_drop);
 	ClassDB::bind_method(D_METHOD("pipeline_clear_cache"), &HighlightNative::pipeline_clear_cache);
 }

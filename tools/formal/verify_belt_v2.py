@@ -832,6 +832,39 @@ def reproduce_historical_bugs() -> list[VerifyResult]:
     return out
 
 
+def temp_uid_sites(text: str) -> tuple[list[int], list[int], list[int]]:
+    """Line numbers of the mentions of temp_uid() in C++ text: (sites, relabels, declarations).
+
+    The cap guards new items made under a provisional id, so two kinds are counted apart: a pure declaration, and a
+    call that is the last argument of JunctionCalls::relabel(...), which names an item that already exists. Everything
+    else (the definition and mentions in comments too) is a site.
+    """
+    skip: dict[int, str] = {}
+    for m in re.finditer(r"\buint64_t\s+(temp_uid)\s*\(\s*(?:void\s*)?\)\s*;", text):
+        skip[m.start(1)] = "declaration"
+    for m in re.finditer(r"\bJunctionCalls::relabel\s*\(", text):
+        depth, i, last = 1, m.end(), m.end()
+        while i < len(text) and depth:
+            c = text[i]
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            elif c == "," and depth == 1:
+                last = i + 1
+            i += 1
+        arg = re.fullmatch(r"\s*(temp_uid)\s*\(\s*\)\s*", text[last:i - 1])
+        if depth == 0 and arg:
+            skip[last + arg.start(1)] = "relabel"
+    out: dict[str, list[int]] = {"site": [], "relabel": [], "declaration": []}
+    for m in re.finditer(r"\btemp_uid\s*\(", text):
+        out[skip.get(m.start(), "site")].append(text.count("\n", 0, m.start()) + 1)
+    return out["site"], out["relabel"], out["declaration"]
+
+
+TEMP_UID_CAP = 8  # the definition and 7 places that make an item under a provisional id
+
+
 def probe_production_code() -> VerifyResult:
     """Read-only structural source inspection of lines_v2_wire.cpp and lines_v2.cpp.
 
@@ -854,7 +887,8 @@ def probe_production_code() -> VerifyResult:
             source_lines_scanned=0,
         )
 
-    wire_lines = wire_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    wire_text = wire_path.read_text(encoding="utf-8", errors="replace")
+    wire_lines = wire_text.splitlines()
     eng_lines = eng_path.read_text(encoding="utf-8", errors="replace").splitlines()
     wire_patterns = {
         "temp_uid_def": re.compile(r"\buint64_t\s+temp_uid\s*\("),
@@ -905,7 +939,9 @@ def probe_production_code() -> VerifyResult:
     ):
         if hits[key]:
             notes.append(f"[{key}] {hits[key][0]} (+{len(hits[key]) - 1} more)" if len(hits[key]) > 1 else f"[{key}] {hits[key][0]}")
-    notes.append(f"[temp_uid_calls] total={len(hits['temp_uid_call'])} sites")
+    sites, relabels, declarations = temp_uid_sites(wire_text)
+    notes.append(f"[temp_uid_calls] sites={len(sites)} (cap {TEMP_UID_CAP}); apart: "
+                 f"{len(relabels)} relabels of items that exist, {len(declarations)} declarations")
     notes.append(f"[end_sink_exclusion_guards] total={len(hits['end_sink_packed_guard'])} sites (interior-only END_SINK cap with sink_interior_overflow guard)")
     notes.append(f"[multi_item_thresholds] total={len(hits['size_ge_2_guard'])} sites")
 
@@ -915,12 +951,12 @@ def probe_production_code() -> VerifyResult:
         "obs_check_ex", "pf_check_matches", "can_return", "evf_wire", "patch_prune", "side_idx_key", "strict_owner",
     )
     missing = [r for r in required if not hits[r]]
-    temp_uid_ok = len(hits["temp_uid_call"]) <= 8  # 1 def + <=7 call sites (no new temp_uid() sites)
+    temp_uid_ok = len(sites) <= TEMP_UID_CAP
     status = "FAIL" if (missing or not temp_uid_ok) else "PASS"
     if missing:
         notes.append(f"Missing expected C++ anchors: {missing}")
     if not temp_uid_ok:
-        notes.append(f"temp_uid() site count grew above cap: {len(hits['temp_uid_call'])} > 8")
+        notes.append(f"temp_uid() site count grew above cap: {len(sites)} > {TEMP_UID_CAP} (lines {sites})")
 
     notes.append("Structural source anchor check only; executable verification runs in PRODUCTION_DIFFERENTIAL.")
     return VerifyResult(

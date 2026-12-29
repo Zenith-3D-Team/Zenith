@@ -28,7 +28,7 @@ wins over both.
 Where the parts come from (first hit wins; no machine path is in this file):
   models folder   <checkout>/models if it holds anything, ZENITH_MODELS_DIR, the config's "models_dir",
                   <main checkout>/models. When found in the main checkout's own models/ and it
-                  holds Zenith.zip plus any other entry (e.g. Cozy, GrimIndustrial, other zips), test_profile
+                  holds Zenith.zip plus any other entry (e.g. Cozy, other zips), test_profile
                   isolates Zenith.zip into <main checkout>/art-src/test-profile/models-zenith/ (hard link,
                   falling back to copy; swapped in atomically, refreshed on size/mtime drift; a worktree's own models/ is never isolated) and names the excluded entries on the
                   profile line. Set ZENITH_TEST_EXTRA_PACKS=1 to keep the full models folder; explicit
@@ -454,14 +454,25 @@ def chosen(a) -> str | None:
 
 
 def for_tool(profile: str | None = None, repo=None, extra_addons=(), env: dict | None = None,
-             allow_no_zenith_pack: bool = False) -> dict:
+             allow_no_zenith_pack: bool = False, without=()) -> dict:
     """resolve() for a tool that gives its own --settings-file and may need add-ons of its own (a soak
-    driver): `extra_addons` folders join the profile's in one --addons= (bare then loads only them)."""
+    driver): `extra_addons` folders join the profile's in one --addons= (bare then loads only them). `without`: ids of
+    the profile's add-ons to leave out (the tool also switches them off in the run's own settings file)."""
     p = resolve(profile, repo, env=env)
     if p["profile"] != "builtin" and not p.get("zenith") and not allow_no_zenith_pack:
         raise SystemExit("FAIL: no Zenith model pack for this run (%s). Every measured run needs it (owner); give the "
                          "models folder (ZENITH_MODELS_DIR or art-src/test-profile.json, see tools/test_profile.py) or "
                          "--allow-no-zenith-pack for a packaging test." % ", ".join(p["missing"]) or "not found")
+    if without:
+        ids = [a["id"] for a in p["addons"]]
+        unknown = [x for x in without if x not in ids]
+        if unknown:
+            raise SystemExit("FAIL: no add-on %s in this run's profile (it has: %s)" % (", ".join(unknown), ", ".join(ids) or "none"))
+        p["addons"] = [a for a in p["addons"] if a["id"] not in without]
+        folders = ",".join(pathlib.Path(a["folder"]).as_posix() for a in p["addons"])
+        p["args"] = [x for x in p["args"] if not x.startswith("--addons=")] + (["--addons=" + folders] if folders else ["--no-addons"])
+        p["left_out"] = list(without)
+        p["line"] = describe(p) + "; left out: " + ", ".join(without)
     extra = [pathlib.Path(x).as_posix() for x in extra_addons if x]
     if extra:
         folders: list[str] = []
@@ -485,6 +496,8 @@ def record(p: dict) -> dict:
                       for a in p.get("addons", [])]}
     if p.get("models_excluded"):
         rec["models_excluded"] = list(p["models_excluded"])
+    if p.get("left_out"):
+        rec["left_out"] = list(p["left_out"])
     return rec
 
 

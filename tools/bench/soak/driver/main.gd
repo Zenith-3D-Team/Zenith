@@ -6,10 +6,16 @@ extends Node
 ## Console commands to the server go out through tools/rcon.py in a separate process (never blocking
 ## a frame). Started from tools/bench/soak/soak.py; based on the overnight verify driver's step player.
 ##
+## The renderer's figures (GPU and CPU ms, pipelines, and a mem line's video, draw and object figures) come
+## from render_stats.gd, never from the main thread's own reads: those wait for the renderer every frame,
+## and on a world it draws slowly the whole wait was counted as this add-on's time (0.8 s a frame). With the
+## render thread on its own they are a frame or two old, and the first lines hold 0 or leave them out.
+##
 ## Lines (JSON, one each): {"k":"start"} {"k":"phase","name"} {"k":"spike","ms","phase","step","gpu","cpu"}
 ## {"k":"mem",...} {"k":"sum","phase",...,"frames":[tenths of a ms]} {"k":"note","text"}.
 
 const Probing := preload("res://scripts/debug/probing.gd")
+const RenderStats := preload("res://scripts/debug/render_stats.gd")
 
 var api
 var main: Node
@@ -92,11 +98,12 @@ func _process(delta: float) -> void:
 	var ms := (now - _last_usec) / 1000.0
 	_last_usec = now
 	_frames.append(mini(int(ms * 10.0), 2000000000))
-	var gpu := RenderingServer.viewport_get_measured_render_time_gpu(_vp_rid)
-	var cpu := RenderingServer.viewport_get_measured_render_time_cpu(_vp_rid)
+	var rs := RenderStats.read(_vp_rid)
+	var gpu := float(rs.get("gpu_ms", 0.0))
+	var cpu := float(rs.get("cpu_ms", 0.0))
 	_gpu.append(gpu)
 	_cpu.append(cpu)
-	var pl := _pipelines()
+	var pl := _pipelines(rs)
 	var pl_frame := pl - _pl_prev
 	_pl_prev = pl
 	if ms > SPIKE_MS:
@@ -114,24 +121,27 @@ var _pl_prev := 0
 
 
 ## Pipelines compiled so far (the engine's counters; the frame's own is the difference from the last frame's).
-func _pipelines() -> int:
-	return int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_DRAW)) + int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SPECIALIZATION)) 		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_MESH)) + int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_SURFACE)) 		+ int(Performance.get_monitor(Performance.PIPELINE_COMPILATIONS_CANVAS))
+func _pipelines(rs: Dictionary) -> int:
+	return int(rs.get("pl_draw", 0)) + int(rs.get("pl_spec", 0)) + int(rs.get("pl_mesh", 0)) \
+		+ int(rs.get("pl_surface", 0)) + int(rs.get("pl_canvas", 0))
 
 
 func _mem() -> void:
 	var d := {"k": "mem", "msec": Time.get_ticks_msec(), "unix": Time.get_unix_time_from_system(), "phase": _phase,
 		"static_mb": snappedf(Performance.get_monitor(Performance.MEMORY_STATIC) / 1048576.0, 0.1),
-		"video_mb": snappedf(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED) / 1048576.0, 0.1),
-		"tex_mb": snappedf(Performance.get_monitor(Performance.RENDER_TEXTURE_MEM_USED) / 1048576.0, 0.1),
-		"buf_mb": snappedf(Performance.get_monitor(Performance.RENDER_BUFFER_MEM_USED) / 1048576.0, 0.1),
 		"objects": int(Performance.get_monitor(Performance.OBJECT_COUNT)),
 		"nodes": int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT)),
 		"orphans": int(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)),
 		"resources": int(Performance.get_monitor(Performance.OBJECT_RESOURCE_COUNT)),
-		"draws": int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)),
-		"prims": int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)),
-		"objs_drawn": int(Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)),
 		"fps": Performance.get_monitor(Performance.TIME_FPS)}
+	var rs := RenderStats.read(_vp_rid)
+	if rs.has("vmem"):
+		d["video_mb"] = snappedf(float(rs["vmem"]) / 1048576.0, 0.1)
+		d["tex_mb"] = snappedf(float(rs["tex_mem"]) / 1048576.0, 0.1)
+		d["buf_mb"] = snappedf(float(rs["buf_mem"]) / 1048576.0, 0.1)
+		d["draws"] = int(rs["draws"])
+		d["prims"] = int(rs["prims"])
+		d["objs_drawn"] = int(rs["objects"])
 	if world != null:
 		var ents = world.get("entities")
 		if ents is Dictionary:

@@ -49,7 +49,10 @@ func _run() -> void:
 		_check(mesh != null, "model loaded: %s" % mname)
 
 	_test_anim_state_and_buffer_pack()
+	_test_machine_speed()
+	_test_worms_told()
 	_test_anim_sweep_and_old_switch()
+	_test_gone_units_forgotten()
 	_test_turrets_aim_and_batch()
 	_test_placeholders_baked_models()
 	_test_turret_mask()
@@ -61,6 +64,33 @@ func _run() -> void:
 	TestEnv.clean()
 	print("anim_native_test: %d checks, %d failures" % [_checks, _fails])
 	quit(1 if _fails > 0 else 0)
+
+
+## The inserters and powered combinators noted for their glow: the cleanup drops the gone ones only.
+class _World:
+	extends Node
+	var entities := {}
+	var chunks := {}
+
+	func focus() -> Vector2:
+		return Vector2.ZERO
+
+
+func _test_gone_units_forgotten() -> void:
+	var anim := Anim.new()
+	var world := _World.new()
+	anim.world = world
+	world.entities = {1: true, 3: true}
+	anim._arm_units = {1: true, 2: true}
+	anim._note_power(3)
+	anim._note_power(4)
+	anim._cleanup_timer = Anim.CLEANUP_INTERVAL
+	for _i in 4:
+		anim._process(0.01)
+	_check(anim._arm_units.keys() == [1] and anim._power_units.keys() == [3] and anim.heat_working.keys() == [3],
+		"the cleanup forgets gone inserters and powered units, and keeps the rest (%s, %s, %s)" % [anim._arm_units.keys(), anim._power_units.keys(), anim.heat_working.keys()])
+	anim.free()
+	world.free()
 
 
 func _make_group(part: ModelLibrary.AnimPart, units: Array, bases: Array, mesh: Mesh = null) -> Anim.Group:
@@ -178,6 +208,123 @@ func _test_anim_state_and_buffer_pack() -> void:
 	anim.set_unit_wounds(401, 0.5, 2)
 	_check(anim._wounds.has(401) and float(anim._wounds[401]) < -4.0, "set_unit_wounds records packed negative wound value")
 
+	holder.queue_free()
+
+
+## Loops a part has gone and its speed, by its custom data `c` at the clock's `now`: factorio_material.gdshaderinc's
+## anim_flags(), anim_factor() and anim_loops() written out (headless has no GPU to ask).
+func _shader_loops(c: Color, rate: float, now: float) -> Vector2:
+	var code := -c.b - 1.0
+	var flags := floorf(code)
+	var s0 := (code - flags) * (16.0 if flags >= 16.0 else 1.0)
+	var factor := floorf(flags / 16.0) / 16.0 if flags >= 16.0 else 1.0
+	var on := fmod(flags, 2.0) > 0.5
+	var goal := factor if on else 0.0
+	var tau := 0.35 if on else 0.9
+	var dt := maxf(now - c.r, 0.0)
+	var e := exp(-dt / tau)
+	return Vector2(c.g + rate * (goal * dt + (s0 - goal) * tau * (1.0 - e)), goal + (s0 - goal) * e)
+
+
+## A machine's own speed (`mst`): twice the speed goes twice as far, a change moves nothing at once, the shader's sum is
+## the library's, and a machine at 1.0x has the custom data it always had.
+func _test_machine_speed() -> void:
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var anim := Anim.new()
+	holder.add_child(anim)
+	var nat: RefCounted = anim._ensure_native()
+	var part := ModelLibrary.AnimPart.new()
+	part.kind = "spin_drill"
+	part.model = "electric-mining-drill"
+	part.rate = 0.45
+	part.motion = Anim.MOTION_SPIN
+	var g := _make_group(part, [501, 502], [Transform3D(), Transform3D()], BoxMesh.new())
+	var working := {501: 1, 502: 1}
+	anim.set_speed(502, 32)
+	Anim.place(g, anim, working)
+	_check(-g.customs[0].b - 1.0 < 16.0 and -g.customs[1].b - 1.0 >= 16.0 * 32.0,
+		"a machine at 1.0x has no factor, one at 2x has 32: %s" % [g.customs])
+	anim.set_time(60.0, false)
+	var one: float = nat.anim_dist_at(501, anim._time)
+	var two: float = nat.anim_dist_at(502, anim._time)
+	_check(one > 59.0 and absf(two / one - 2.0) < 0.001, "at 2x a part goes twice as far: %.3f and %.3f" % [one, two])
+
+	# Faster, slower, stopped: each write goes on from where the part was, by the library and by the shader.
+	var worst_jump := 0.0
+	var worst_shader := 0.0
+	for step: Array in [[8, 1], [16, 1], [16, 0], [255, 1], [255, 0], [255, 1], [16, 1]]:
+		var before: float = nat.anim_dist_at(502, anim._time)
+		var drawn := _shader_loops(g.customs[1], part.rate, anim._time)
+		anim.set_speed(502, int(step[0]))
+		working[502] = int(step[1])
+		anim._write(g, 1, working)
+		var after: float = nat.anim_dist_at(502, anim._time)
+		var now := _shader_loops(g.customs[1], part.rate, anim._time)
+		worst_jump = maxf(worst_jump, maxf(absf(after - before), absf(wrapf(now.x - drawn.x, -0.5, 0.5))))
+		_check(absf(now.y - drawn.y) < 0.03, "its speed goes on too at %s: %.3f after %.3f" % [step, now.y, drawn.y])
+		for k in 5:
+			anim.set_time(anim._time + 0.13, false)
+			var lib: float = nat.anim_dist_at(502, anim._time)
+			var gpu := _shader_loops(g.customs[1], part.rate, anim._time)
+			worst_shader = maxf(worst_shader, absf(wrapf(gpu.x - part.rate * lib, -0.5, 0.5)))
+	_check(worst_jump < 0.01, "no jump as the speed changes: %.4f loops" % worst_jump)
+	_check(worst_shader < 0.01, "the shader's sum is the library's: %.4f loops apart" % worst_shader)
+	for on in [0, 1]:
+		anim.set_time(anim._time + 20.0, false)
+		working[502] = on
+		anim._write(g, 1, working)
+	_check(-g.customs[1].b - 1.0 < 16.0, "back at 1.0x from rest the custom data is as it always was: %s" % g.customs[1])
+
+	# A part that always moves keeps its own speed.
+	var always := ModelLibrary.AnimPart.new()
+	always.kind = "tail_fish"
+	always.model = "fish"
+	always.rate = 1.0
+	var ga := _make_group(always, [503], [Transform3D()], BoxMesh.new())
+	ga.kind = Anim.KIND_TIMED
+	anim.set_speed(503, 32)
+	Anim.place(ga, anim, {})
+	_check(-ga.customs[0].b - 1.0 < 16.0, "an always-moving part has no factor: %s" % ga.customs[0])
+
+	# Godot's OpenGL renderer has no room for it in an instance's data (half floats): the model's own speed there.
+	var half := Anim.half_data
+	Anim.half_data = true
+	anim.set_speed(501, 32)
+	anim._write(g, 0, working)
+	_check(-g.customs[0].b - 1.0 < 16.0, "with OpenGL a machine keeps its models' speed: %s" % g.customs[0])
+	Anim.half_data = half
+	holder.queue_free()
+
+
+## Worms told of by `mst`: raised while their own number says so, whoever is near; not told, by the character's distance.
+func _test_worms_told() -> void:
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var anim := Anim.new()
+	holder.add_child(anim)
+	var nat: RefCounted = anim._ensure_native()
+	if not nat.has_method(&"anim_worm_states"):
+		_check(false, "the native library can be told which worms are raised")
+		holder.queue_free()
+		return
+	var keys := [601, 602, 603, 604]
+	var bases := [Transform3D(), Transform3D(), Transform3D(), Transform3D()]
+	var pose := func(states: Dictionary, focus: Vector2, seconds: float) -> Array:
+		var customs := PackedColorArray()
+		customs.resize(4)
+		nat.anim_worm_states(states)
+		for i in int(seconds * 60.0):
+			customs = nat.anim_step_worms(keys, PackedInt64Array(keys), bases, [], customs, null, focus, 25.0, 33.0, -1.0,
+				1.0 / 60.0, true, {}, {})
+		return [customs[0].a, customs[1].a, customs[2].a, customs[3].a]
+	var told := {601: 12, 602: 1, 603: 255}
+	var far: Array = pose.call(told, Vector2(100.0, 0.0), 2.0)
+	_check(far == [1.0, 0.0, 0.0, 0.0], "told: one with an enemy near is up, the character far off: %s" % [far])
+	var near: Array = pose.call(told, Vector2(10.0, 0.0), 2.0)
+	_check(near == [1.0, 0.0, 1.0, 1.0], "one told it has none near stays down, those not told go by the character: %s" % [near])
+	var old: Array = pose.call({}, Vector2(10.0, 0.0), 2.0)
+	_check(old == [1.0, 1.0, 1.0, 1.0], "told nothing (--worm-rise=old): all by the character: %s" % [old])
 	holder.queue_free()
 
 
@@ -439,15 +586,7 @@ func _test_collectors_bezier_and_pack() -> void:
 		and not (g_link.drawn[0] as Transform3D).is_equal_approx(base),
 		"collector step_group packs stretched Bezier link transform")
 
-	# Verify cache_on vs cache_off parity via AnimNative.
-	var c = col._collectors.get(601)
-	var was_cache := Collectors.cache_on
-	Collectors.cache_on = true
-	var xf_cached: Transform3D = col._arm_transform(c, c.list[0], link_a)
-	Collectors.cache_on = false
-	var xf_uncached: Transform3D = col._arm_transform(c, c.list[0], link_a)
-	Collectors.cache_on = was_cache
-	_check(xf_cached.is_equal_approx(xf_uncached), "collector native Bezier cache_on == cache_off")
+	# (Every part against the script's own sums, --collector-cache on and off: collector_arms_native_test.gd.)
 
 	holder.queue_free()
 
@@ -605,11 +744,10 @@ func _run_benchmarks() -> void:
 		var t2 := Time.get_ticks_usec()
 		for _r in creps:
 			col._process(1.0 / 60.0)
-			for cg in cgroups:
-				col.step_group(cg, 1.0 / 60.0)
+			col.step_groups(cgroups, 1.0 / 60.0)
 		var c_avg_us := float(Time.get_ticks_usec() - t2) / float(creps)
-		print("BENCH AnimNative collector_pack_group (64 collectors x %d parts): %.3f ms" % [col_parts.size(), c_avg_us / 1000.0])
-		_check(c_avg_us < 4000.0, "64 collectors x 27 parts under 4 ms (%.3f ms)" % (c_avg_us / 1000.0))
+		print("BENCH CollectorArmsNative step_groups (64 collectors x %d parts): %.3f ms" % [col_parts.size(), c_avg_us / 1000.0])
+		_check(c_avg_us < 1000.0, "64 collectors x 27 parts under 1 ms (%.3f ms)" % (c_avg_us / 1000.0))
 
 	# Bench 4: 50 tank track packs + 20 spidertrons (160 legs) IK.
 	var protos := ProtoDB.new()

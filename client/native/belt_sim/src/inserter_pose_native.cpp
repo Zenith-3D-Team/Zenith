@@ -1,6 +1,8 @@
 #include "inserter_pose_native.h"
 #include "inserter_arms_native.h"
 
+#include <godot_cpp/classes/multi_mesh.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/core/class_db.hpp>
 
 #include <algorithm>
@@ -145,20 +147,44 @@ bool InserterPoseNative::add_event(int slot, double k, int kind, int count, int 
 	if (item != 0 && count > 0) {
 		a.last_item = item;
 	}
-	while (a.ev_ticks.size() > 2 && a.ev_ticks[0] < k - RING_TICKS && a.cycles > KEEP_CYCLES) {
-		a.cycles -= a.ev_start[0];
-		a.ev_start.erase(a.ev_start.begin());
-		a.ev_ticks.erase(a.ev_ticks.begin());
-		a.ev_kind.erase(a.ev_kind.begin());
-		a.ev_count.erase(a.ev_count.begin());
-		a.ev_item.erase(a.ev_item.begin());
-		a.ev_c.erase(a.ev_c.begin());
-		a.ev_x.erase(a.ev_x.begin());
-		a.ev_y.erase(a.ev_y.begin());
-		a.ev_belt.erase(a.ev_belt.begin());
-		a.ev_code.erase(a.ev_code.begin());
+	// A hand that waits is synced again and again with nothing changed: of a run of such syncs older than the
+	// ring, the first and the last say all that the ones between say.
+	size_t m = a.ev_ticks.size();
+	if (m > 2 && a.ev_ticks[m - 2] <= k - RING_TICKS && same_sync(a, m - 3, m - 2) && same_sync(a, m - 2, m - 1)) {
+		erase_events(a, m - 2, 1);
 	}
+	// (Old events go, but the last KEEP_CYCLES cycles stay, up to MAX_EVENTS: all of them in one erase.)
+	size_t gone = 0;
+	while (a.ev_ticks.size() - gone > 2 && a.ev_ticks[gone] < k - RING_TICKS
+			&& (a.cycles > KEEP_CYCLES || a.ev_ticks.size() - gone > (size_t)MAX_EVENTS)) {
+		a.cycles -= a.ev_start[gone];
+		gone++;
+	}
+	erase_events(a, 0, gone);
 	return true;
+}
+
+bool InserterPoseNative::same_sync(const Slot &a, size_t i, size_t j) {
+	return a.ev_kind[i] == zswing::SYNC && a.ev_kind[j] == zswing::SYNC && a.ev_belt[i] == 0 && a.ev_belt[j] == 0
+			&& a.ev_count[i] == a.ev_count[j] && a.ev_item[i] == a.ev_item[j] && a.ev_c[i] == a.ev_c[j]
+			&& a.ev_x[i] == a.ev_x[j] && a.ev_y[i] == a.ev_y[j];
+}
+
+void InserterPoseNative::erase_events(Slot &a, size_t from, size_t n) {
+	if (n == 0) {
+		return;
+	}
+	auto cut = [from, n](auto &v) { v.erase(v.begin() + from, v.begin() + from + n); };
+	cut(a.ev_start);
+	cut(a.ev_ticks);
+	cut(a.ev_kind);
+	cut(a.ev_count);
+	cut(a.ev_item);
+	cut(a.ev_c);
+	cut(a.ev_x);
+	cut(a.ev_y);
+	cut(a.ev_belt);
+	cut(a.ev_code);
 }
 
 void InserterPoseNative::backdate(int slot, double k) {
@@ -788,10 +814,9 @@ void InserterPoseNative::set_held_key(int key, double pile_step, bool turns) {
 	held_keys[key] = { pile_step, turns, idx };
 }
 
-Array InserterPoseNative::pack_held(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
-		double pile_turn, double max_yaw, Dictionary held, Dictionary held_yaws) {
+bool InserterPoseNative::pack_held_core(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack,
+		double item_drop, double pile_turn, double max_yaw, PackedInt32Array &miss_items, PackedInt32Array &miss_keys) {
 	constexpr int VARIANT_STEP = 1 << 20;
-	PackedInt32Array miss_items, miss_keys;
 	for (int idx : held_active_idx) {
 		held_buckets[idx].pos.clear();
 		held_buckets[idx].yaw.clear();
@@ -888,6 +913,21 @@ Array InserterPoseNative::pack_held(const PackedFloat64Array &hold, bool hand_st
 		}
 	}
 
+	if (missing) {
+		for (int idx : held_active_idx) {
+			held_buckets[idx].pos.clear();
+			held_buckets[idx].yaw.clear();
+			held_buckets[idx].active = false;
+		}
+		held_active_idx.clear();
+	}
+	return missing;
+}
+
+Array InserterPoseNative::pack_held(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack, double item_drop,
+		double pile_turn, double max_yaw, Dictionary held, Dictionary held_yaws) {
+	PackedInt32Array miss_items, miss_keys;
+	const bool missing = pack_held_core(hold, hand_stack, max_held_stack, item_drop, pile_turn, max_yaw, miss_items, miss_keys);
 	if (!missing) {
 		for (int idx : held_active_idx) {
 			const HeldBucket &b = held_buckets[idx];
@@ -903,19 +943,152 @@ Array InserterPoseNative::pack_held(const PackedFloat64Array &hold, bool hand_st
 			held[b.key] = pos_arr;
 			held_yaws[b.key] = yaw_arr;
 		}
-	} else {
-		for (int idx : held_active_idx) {
-			held_buckets[idx].pos.clear();
-			held_buckets[idx].yaw.clear();
-			held_buckets[idx].active = false;
-		}
-		held_active_idx.clear();
 	}
-
 	Array out;
 	out.push_back(miss_items);
 	out.push_back(miss_keys);
 	return out;
+}
+
+Array InserterPoseNative::pack_held_flat(const PackedFloat64Array &hold, bool hand_stack, int max_held_stack,
+		double item_drop, double pile_turn, double max_yaw) {
+	PackedInt32Array miss_items, miss_keys;
+	const bool missing = pack_held_core(hold, hand_stack, max_held_stack, item_drop, pile_turn, max_yaw, miss_items, miss_keys);
+	if (!missing) {
+		const int64_t nk = (int64_t)held_active_idx.size();
+		int64_t total_items = 0;
+		for (int idx : held_active_idx) {
+			total_items += (int64_t)held_buckets[idx].pos.size();
+		}
+		if (out_held_keys_.size() != nk) {
+			out_held_keys_.resize(nk);
+		}
+		if (out_held_counts_.size() != nk) {
+			out_held_counts_.resize(nk);
+		}
+		if (out_held_pos_.size() != total_items) {
+			out_held_pos_.resize(total_items);
+		}
+		if (out_held_yaws_.size() != total_items) {
+			out_held_yaws_.resize(total_items);
+		}
+		int64_t *kw = (nk > 0) ? out_held_keys_.ptrw() : nullptr;
+		int32_t *cw = (nk > 0) ? out_held_counts_.ptrw() : nullptr;
+		Vector3 *pw = (total_items > 0) ? out_held_pos_.ptrw() : nullptr;
+		float *yw = (total_items > 0) ? out_held_yaws_.ptrw() : nullptr;
+		int64_t off = 0;
+		for (int64_t ki = 0; ki < nk; ki++) {
+			const HeldBucket &b = held_buckets[held_active_idx[(size_t)ki]];
+			const int64_t m = (int64_t)b.pos.size();
+			kw[ki] = (int64_t)b.key;
+			cw[ki] = (int32_t)m;
+			for (int64_t j = 0; j < m; j++) {
+				pw[off + j] = b.pos[(size_t)j];
+				yw[off + j] = (float)b.yaw[(size_t)j];
+			}
+			off += m;
+		}
+	} else {
+		if (!out_held_keys_.is_empty()) {
+			out_held_keys_.resize(0);
+		}
+		if (!out_held_counts_.is_empty()) {
+			out_held_counts_.resize(0);
+		}
+		if (!out_held_pos_.is_empty()) {
+			out_held_pos_.resize(0);
+		}
+		if (!out_held_yaws_.is_empty()) {
+			out_held_yaws_.resize(0);
+		}
+	}
+	Array out;
+	out.resize(6);
+	out[0] = miss_items;
+	out[1] = miss_keys;
+	out[2] = out_held_keys_;
+	out[3] = out_held_counts_;
+	out[4] = out_held_pos_;
+	out[5] = out_held_yaws_;
+	return out;
+}
+
+bool InserterPoseNative::fill_native_mmis(const Array &results, const Array &key_mmis,
+		const PackedInt32Array &key_strides, const Array &all_mmis) {
+	bool caps_dirty = false;
+	touched_mmis_.clear();
+	RenderingServer *rs = RenderingServer::get_singleton();
+	const int64_t nk = std::min(results.size(), key_mmis.size());
+	const int32_t *strides = key_strides.ptr();
+	const int64_t ns = key_strides.size();
+	for (int64_t k = 0; k < nk; k++) {
+		const Variant rv = results[k];
+		if (rv.get_type() != Variant::ARRAY) {
+			continue;
+		}
+		const Array r = rv;
+		if (r.size() < 2) {
+			continue;
+		}
+		const Variant kv = key_mmis[k];
+		if (kv.get_type() != Variant::ARRAY) {
+			continue;
+		}
+		const Array p_mmis = kv;
+		const Array bufs = r[0];
+		const PackedInt32Array counts = r[1];
+		const int32_t *cptr = counts.ptr();
+		const int stride = (k < ns) ? strides[k] : 12;
+		const int64_t np = std::min({ p_mmis.size(), bufs.size(), counts.size() });
+		for (int64_t p = 0; p < np; p++) {
+			MultiMesh *mm = Object::cast_to<MultiMesh>(p_mmis[p]);
+			if (mm == nullptr) {
+				continue;
+			}
+			const int count = cptr[p];
+			if (mm->get_instance_count() < count) {
+				const int new_cap = std::max(count, std::max(mm->get_instance_count() * 2, 16));
+				mm->set_instance_count(new_cap);
+				caps_dirty = true;
+			}
+			if (mm->get_visible_instance_count() != count) {
+				mm->set_visible_instance_count(count);
+			}
+			touched_mmis_.push_back((uint64_t)mm->get_instance_id());
+			if (count == 0) {
+				continue;
+			}
+			PackedFloat32Array buf = bufs[p];
+			const int64_t needed = (int64_t)mm->get_instance_count() * stride;
+			if (buf.size() != needed) {
+				buf.resize(needed);
+			}
+			if (rs != nullptr) {
+				rs->multimesh_set_buffer(mm->get_rid(), buf);
+			} else {
+				mm->set_buffer(buf);
+			}
+		}
+	}
+	const int64_t na = all_mmis.size();
+	for (int64_t i = 0; i < na; i++) {
+		MultiMesh *mm = Object::cast_to<MultiMesh>(all_mmis[i]);
+		if (mm == nullptr) {
+			continue;
+		}
+		const uint64_t oid = (uint64_t)mm->get_instance_id();
+		bool touched = false;
+		for (uint64_t tid : touched_mmis_) {
+			if (tid == oid) {
+				touched = true;
+				break;
+			}
+		}
+		if (!touched && mm->get_visible_instance_count() != 0) {
+			mm->set_visible_instance_count(0);
+		}
+	}
+	return caps_dirty;
 }
 
 void InserterPoseNative::_bind_methods() {
@@ -956,4 +1129,8 @@ void InserterPoseNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_held_key", "key", "pile_step", "turns"), &InserterPoseNative::set_held_key);
 	ClassDB::bind_method(D_METHOD("pack_held", "hold", "hand_stack", "max_held_stack", "item_drop", "pile_turn", "max_yaw",
 			"held", "held_yaws"), &InserterPoseNative::pack_held);
+	ClassDB::bind_method(D_METHOD("pack_held_flat", "hold", "hand_stack", "max_held_stack", "item_drop", "pile_turn", "max_yaw"),
+			&InserterPoseNative::pack_held_flat);
+	ClassDB::bind_method(D_METHOD("fill_native_mmis", "results", "key_mmis", "key_strides", "all_mmis"),
+			&InserterPoseNative::fill_native_mmis);
 }

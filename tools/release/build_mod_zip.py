@@ -28,6 +28,8 @@ def main():
             z.write(p, f"{folder}/{p.relative_to(MOD).as_posix()}")
         # The GPL travels with every copy.
         z.write(ROOT / "LICENSE", f"{folder}/LICENSE")
+        # graphics/zenith-gear.png is David (Vasillo)'s, not under the GPL: its note travels too.
+        z.write(ROOT / "client" / "assets" / "branding" / "README.md", f"{folder}/LOGO-LICENCE.md")
     print(f"wrote {out} ({len(files)} files, {out.stat().st_size // 1024} KB)")
 
 

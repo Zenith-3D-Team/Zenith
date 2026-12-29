@@ -224,6 +224,7 @@ private:
 	StringName k_s;
 	StringName k_color;
 	StringName k_font;
+	StringName k_tip;
 	StringName k_kind;
 	StringName k_at;
 	StringName k_surface;

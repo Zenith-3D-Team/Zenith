@@ -16,6 +16,15 @@ extends Node3D
 ##                              (absent: sky.gd YAW_NOON, -30, high behind the default view); it still rises
 ##                              in the east and sets in the west
 ##   factorio_lut               true: Factorio's own colour lookup for the planet and time of day
+##   table_light                true, with factorio_lut: day and night are Factorio's tables whole (look_luts.gd). The
+##                              sun and ambient are plain white, as strong as this look's noon on Nauvis on every
+##                              planet (its colours are in its table), times what the table leaves of them at the time
+##                              of day; sun_energy and ambient_energy_lit count at noon, ambient_energy and
+##                              ambient_tint not at all. Needs the lighting environment, a Factorio install and
+##                              the native library; without them, or with --planet-light=old, as without the key
+##   lamp_circle                true: lamps light evenly and softly at the edge, ground and all that stands on it alike,
+##                              each surface as by day (lamp_lights.gd, --lamp-circle=old off); absent: Zenith's own
+##                              lamps, real lights brightest beside them
 ##   model_fill                 light from the camera's side on models only (Factorio's sprites are lit
 ##                              so), faded out by night. Off by default (owner: every model lit by the scene's
 ##                              sun and ambient alone): only drawn with --model-fill=on (the look's) or a number,
@@ -101,6 +110,7 @@ const WeatherState := preload("res://scripts/world/weather_state.gd")
 const REACTIVE_CLEAR_SHADER := preload("res://shaders/look_reactive_clear.gdshader")
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 
 signal look_releasing
 signal look_changed(id: String)
@@ -134,7 +144,7 @@ const FACTORIO := {
 	"ambient_energy_lit": 0.7,
 	"ambient_tint": Color(0.8, 0.8, 0.82), "ambient_tint_amount": 0.5,
 	"sun_angle": Vector2(-42.0, -112.0),
-	"factorio_lut": true,
+	"factorio_lut": true, "table_light": true, "lamp_circle": true,
 	# Factorio draws no sky, so seen from low down the sun may set, restrained, while the light stays.
 	"twilight": 0.0, "sky_twilight": 0.35,
 	"ground_specular": 0.45, "model_fill": 1.1,
@@ -213,6 +223,10 @@ const NIGHT_VISION_COLOR := Color(0.62, 0.86, 0.62)
 ## --tree-sheen=old (or --grass-backlight=old): trees as 0.2.2 drew them, specular 0.5-0.2 with a white sheen at
 ## grazing angles (the shaders' f3d_tree_matte 0).
 static var tree_sheen_old: bool = Switches.has("--tree-sheen=old") or Switches.has("--grass-backlight=old")
+## --tree-far-light=old: the distant crowns lit by their flat faces and a pack's canopy drawn far away in its own
+## darker colour, as before (the shaders' f3d_tree_far_light 0), and the horizon cones not coloured from
+## the leaf cards (lod_data.gd).
+static var tree_far_light_old: bool = Switches.has("--tree-far-light=old")
 const FILL_PITCH := 35.0
 const FILL_YAW := 20.0
 const FILL_SPECULAR := 0.25
@@ -300,6 +314,12 @@ var fill_put := 0.0
 ## The look's fill light (fill_light): a DirectionalLight3D of its own, made in attach(); its energy apply() last put.
 var fill_light: DirectionalLight3D = null
 var fill_light_put := 0.0
+## The last f3d_lamp_day (_put_lamp_day), for lamp_lights.gd and the tests: x, y, z what is left of noon, w noon.
+var lamp_day_put := Vector4(1.0, 1.0, 1.0, 1.0)
+## The colour of that noon, linear, for lamp_lights.gd's f3d_lamp_tint: white but in a look without the tables.
+var lamp_noon_put := Vector3.ONE
+var lamp_shape_put := Vector4(1.0, 1.0, 0.0, 0.0)  # f3d_lamp_shape
+var lamp_lights_put: Array[Vector4] = []  # f3d_lamp_sun, f3d_lamp_fill, f3d_lamp_shine
 ## --fill-light: -1 the look's, else that energy for every look (0: off).
 var _fill_light_arg := -1.0
 var sky_put := Vector2.ONE
@@ -321,6 +341,8 @@ var _sky_rebake_frames := 0
 var _sky_rebake_target: Sky = null
 var _last_night := 0.0
 var _last_space := false
+var _film := PackedFloat64Array()  # the look in use's film (LookLuts.film_of), empty but for one with table_light and AgX
+var _last_gain := Vector3.ZERO  # apply()'s light by Factorio's table (sky.gd state "table_gain"); ZERO: not so
 ## The environment's ambient and reflection sources as the look left them, while put_light_env holds them on the sky.
 var _env_held := {}
 ## The fog's light as the look left it, while apply() scales it by the debug menu's sliders (released with _env_held).
@@ -361,6 +383,7 @@ func _ready() -> void:
 	name = "Looks"
 	active = self
 	put_tree_matte()
+	LookLuts.warm()
 	for arg in Switches.args():
 		if arg.begins_with("--look="):
 			_forced = arg.get_slice("=", 1)
@@ -400,12 +423,12 @@ func _exit_tree() -> void:
 	RenderingServer.global_shader_parameter_set(&"f3d_look_foliage_wilt", Vector4.ZERO)
 	put_tree_matte()
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ao_direct", 1.0)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_model_fill", 0.0)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min", 0.0)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min_pbr", 0.0)
-	RenderingServer.global_shader_parameter_set(&"f3d_light_env", 0.0)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_metal", TEXTURE_METAL)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_light", TEXTURE_LIGHT)
+	_tell(&"f3d_look_model_fill", 0.0)
+	_tell(&"f3d_look_roughness_min", 0.0)
+	_tell(&"f3d_look_roughness_min_pbr", 0.0)
+	_tell(&"f3d_light_env", 0.0)
+	_tell(&"f3d_look_texture_metal", TEXTURE_METAL)
+	_tell(&"f3d_look_texture_light", TEXTURE_LIGHT)
 	apply_pack_shading()
 	_apply_limiter({})
 	_apply_taa({})
@@ -442,6 +465,9 @@ static func register(id: String, spec: Dictionary, owner := "") -> bool:
 		return false
 	var s := spec.duplicate(true)
 	s["owner"] = owner
+	# Preserve saved choices and the published add-on ID on every shader reload.
+	if owner == "cinematic-shaders" and id == Settings.ZENITH_LOOK:
+		s["name"] = "Zenith"
 	var pack_target := str(s.get("model_pack", "")).strip_edges()
 	if pack_target != "":
 		known_packs[pack_target.to_lower()] = true
@@ -529,11 +555,17 @@ static func from_json(v: Variant) -> Variant:
 	return v
 
 
-## [[name, id]...] for the settings' list.
+## [[name, id]...] with the two official looks first, regardless of add-on start order.
 static func choices() -> Array:
 	_builtins()
 	var out: Array = []
+	if looks.has(Settings.ZENITH_LOOK):
+		out.append([display_name(Settings.ZENITH_LOOK), Settings.ZENITH_LOOK])
+	out.append([display_name("factorio"), "factorio"])
 	for id in order:
+		# Classic stays addressable by --look=classic and existing scripts.
+		if id in [Settings.ZENITH_LOOK, "factorio", "classic"]:
+			continue
 		out.append([str(looks[id].get("name", id)), id])
 	return out
 
@@ -575,8 +607,11 @@ func use(id: String, force := false) -> void:
 		if node != null:
 			_pass_nodes.append(node)
 			_key_params(node, L)
+	_film = LookLuts.film_of(L, env, noon_on_ground(L)) if bool(L.get("table_light", false)) else PackedFloat64Array()
+	if not _film.is_empty() and LookLuts.films():
+		LookLuts.warm(_film)
 	if not L.get("factorio_lut", false):
-		_luts.clear(env)
+		_luts.clear(env, false)
 	if look_switch_reset:
 		_sync_look_state(L)
 		_trigger_sky_rebake()
@@ -593,6 +628,7 @@ func _put_on(L: Dictionary) -> void:
 	env.tonemap_mode = int(L.get("tonemap", Environment.TONE_MAPPER_LINEAR))
 	env.tonemap_exposure = float(L.get("exposure", 1.0))
 	env.tonemap_white = float(L.get("white", 1.0))
+	RenderingServer.global_shader_parameter_set(&"f3d_ghost_look", ghost_look_value(Switches.args(), env.tonemap_exposure))
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ground_specular", float(L.get("ground_specular", 1.0)))
 	var fw_v: Variant = L.get("foliage_wilt", Vector4.ZERO)
 	var fw: Vector4 = fw_v if fw_v is Vector4 else Vector4.ZERO
@@ -750,6 +786,84 @@ func sky_twilight() -> float:
 ## Where the look in use wants the sun that crosses the sky at noon (sky.gd noon_yaw), `fallback` if it doesn't say.
 func noon_yaw(fallback: float) -> float:
 	return float(looks.get(current, {}).get("sun_noon_yaw", fallback))
+
+
+## The light of a look with table_light for sky.gd, {} for any other (and in space, where Factorio has no night).
+func table_light(planet: String, daytime: float, space: bool) -> Dictionary:
+	var L: Dictionary = looks.get(current, {})
+	if space or not _light_env_sky or not by_table(L, planet):
+		return {}
+	if not _film.is_empty() and not LookLuts.ready_for(planet, _film):
+		return {}  # a look with a film: worked out by a worker, its own light a moment longer
+	var noon := plain_noon(L)
+	return {"noon_sun": noon.x, "noon_ambient": noon.y, "gain": LookLuts.gain_at(planet, daytime, _film),
+		"daytime": daytime}
+
+
+static func by_table(L: Dictionary, planet: String) -> bool:
+	return bool(L.get("table_light", false)) and bool(L.get("factorio_lut", false)) and LookLuts.usable(planet) \
+		and (int(L.get("tonemap", Environment.TONE_MAPPER_LINEAR)) != Environment.TONE_MAPPER_AGX or LookLuts.films())
+
+
+## Where a look's sun stands at noon (pitch, yaw in degrees): where it holds it, or 60 degrees up as sky.gd's does.
+static func _noon_sun(L: Dictionary) -> Vector2:
+	return L["sun_angle"] if L.get("sun_angle") is Vector2 else Vector2(-60.0, float(L.get("sun_noon_yaw", PlanetSky.YAW_NOON)))
+
+
+## plain_noon()'s light on flat ground.
+static func noon_on_ground(L: Dictionary, planet := "nauvis") -> float:
+	var noon := plain_noon(L, planet)
+	return maxf(noon.x * sin(deg_to_rad(-_noon_sun(L).x)) + noon.y, 1e-3)
+
+
+## The Zenith look (the Cinematic shaders add-on's) for the owner to compare, its add-on untouched: `spec` as it registers
+## it, with what these ask for (addon_shaders.gd add_look; any other look as it is):
+##   --zenith-lamps=circles     Factorio's even lamp circles, on that look's own nights
+##   --zenith-nights=factorio   Factorio's days and nights (table_light) under that look's film: its AgX, grade, bloom, haze and
+##                              clouds. What it did to the night itself goes, or it would be done twice: the sun that sets
+##                              (its light stands at its noon and is dimmed by the table; the sky keeps its sunset), what it
+##                              moves towards at dusk, and the grade's cold blue hour at night. The lookup knows the film
+##                              (look_luts.gd film_of), so exposure, contrast and saturation stay the look's own.
+static func zenith_trial(id: String, spec: Dictionary, args: PackedStringArray) -> Dictionary:
+	if id != Settings.ZENITH_LOOK:
+		return spec
+	if Switches.value_in(args, "--zenith-lamps") == "circles":
+		spec["lamp_circle"] = true
+	if Switches.value_in(args, "--zenith-nights") == "factorio":
+		spec["table_light"] = true
+		spec["sky_twilight"] = float(spec.get("sky_twilight", spec.get("twilight", 0.0)))
+		spec["twilight"] = 0.0
+		spec["sun_angle"] = _noon_sun(spec)
+		for p: Variant in spec.get("passes", []):
+			var params: Variant = (p as Dictionary).get("params") if p is Dictionary else null
+			if params is Dictionary and (params as Dictionary).has("night_cool"):
+				params["night_cool"] = 0.0
+	return spec
+
+
+## A plain white sun (x) and ambient (y) as bright as look `L`'s noon on Nauvis: the light its grounds were matched to
+## Factorio's in. Factorio's pictures have their colours in them, so any colour in the light is one too many.
+## `planet`: as bright as its own noon, for a look without the tables there.
+static func plain_noon(L: Dictionary, planet := "nauvis") -> Vector2:
+	var p: Dictionary = PlanetSky.PLANETS.get(planet, PlanetSky.PLANETS["nauvis"])
+	var s: Color = p["sun"][0]
+	var a: Color = p["ambient"][0]
+	if L.has("ambient_tint"):
+		a = a.lerp(L["ambient_tint"], float(L.get("ambient_tint_amount", 1.0)))
+	return Vector2(s.srgb_to_linear().get_luminance() * float(p["sun_energy"][0]) * float(L.get("sun_energy", 1.0)),
+		a.srgb_to_linear().get_luminance() * float(p["ambient_energy"][0]) * float(L.get("ambient_energy_lit", L.get("ambient_energy", 1.0))))
+
+
+## A planet's own noon on flat ground in a look without the tables, over its brightness: its light's colour, linear.
+static func noon_tint(L: Dictionary, planet: String) -> Vector3:
+	var p: Dictionary = PlanetSky.PLANETS.get(planet, PlanetSky.PLANETS["nauvis"])
+	var s: Color = p["sun"][0]
+	var a: Color = p["ambient"][0]
+	if L.has("ambient_tint"):
+		a = a.lerp(L["ambient_tint"], float(L.get("ambient_tint_amount", 1.0)))
+	s = s.srgb_to_linear() * (float(p["sun_energy"][0]) * float(L.get("sun_energy", 1.0)) * sin(deg_to_rad(-_noon_sun(L).x)))
+	a = a.srgb_to_linear() * (float(p["ambient_energy"][0]) * float(L.get("ambient_energy_lit", L.get("ambient_energy", 1.0))))
+	return Vector3(s.r + a.r, s.g + a.g, s.b + a.b) / noon_on_ground(L, planet)
 
 
 ## Whether Zenith's own clouds are drawn under this look (the Clouds setting decides if they are).
@@ -1016,12 +1130,12 @@ static func apply_pack_shading() -> void:
 	var args := Switches.args()
 	var rest := PBR_ENV_REST
 	rest.w = 1.0 if pbr_env_switch(args) else 0.0
-	RenderingServer.global_shader_parameter_set(&"f3d_pbr_env", rest)
+	_tell(&"f3d_pbr_env", rest)
 	# No sun to light by outside a game: flat, as before (a game's look sets it each frame, apply()).
-	RenderingServer.global_shader_parameter_set(&"f3d_pbr_light", PBR_LIGHT_REST)
-	RenderingServer.global_shader_parameter_set(&"f3d_pbr_tune", Vector4(PBR_SUN_LOBE, PBR_GROUND, 0.0, 0.0))
+	_tell(&"f3d_pbr_light", PBR_LIGHT_REST)
+	_tell(&"f3d_pbr_tune", Vector4(PBR_SUN_LOBE, PBR_GROUND, 0.0, 0.0))
 	var metal := pbr_metal_arg(args)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_pbr_metal", metal if metal >= 0.0 else PBR_METAL)
+	_tell(&"f3d_look_pbr_metal", metal if metal >= 0.0 else PBR_METAL)
 
 
 ## Before Settings writes what a look may also set (ambient occlusion, brightness...): the look's
@@ -1081,15 +1195,15 @@ func _sync_look_state(L: Dictionary) -> void:
 		var a: Vector2 = L["sun_angle"]
 		sun.rotation_degrees = Vector3(a.x, a.y, 0.0)
 	var rough_min := float(L.get("roughness_min", 0.0))
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min", rough_min)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min_pbr", rough_min if _pbr_rough_floor else 0.0)
+	_tell(&"f3d_look_roughness_min", rough_min)
+	_tell(&"f3d_look_roughness_min_pbr", rough_min if _pbr_rough_floor else 0.0)
 	rough_put = Vector2(rough_min, rough_min if _pbr_rough_floor else 0.0)
 	if sun != null and _sun_specular_arg >= 0.0:
 		sun.light_specular = _sun_specular_arg
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_metal", texture_metal(L))
-	RenderingServer.global_shader_parameter_set(&"f3d_look_pbr_metal", pbr_metal(L))
+	_tell(&"f3d_look_texture_metal", texture_metal(L))
+	_tell(&"f3d_look_pbr_metal", pbr_metal(L))
 	light_now = texture_light(L)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_light", light_now)
+	_tell(&"f3d_look_texture_light", light_now)
 	if not light_tune.is_empty():
 		var game_ambient := env.ambient_light_energy
 		var game_sun := sun.light_energy if sun != null else 1.0
@@ -1101,7 +1215,7 @@ func _sync_look_state(L: Dictionary) -> void:
 		_pbr_fill_scene = 1.0
 	_put_pbr_scene(L)
 	fill_put = model_fill(L, _last_night) * _pbr_fill_scene
-	RenderingServer.global_shader_parameter_set(&"f3d_look_model_fill", fill_put)
+	_tell(&"f3d_look_model_fill", fill_put)
 	_put_fill_light(L, _last_night, _last_space)
 	put_light_env(_last_space)
 
@@ -1129,6 +1243,8 @@ func apply(daytime: float, night: float, planet: String, space: bool, state := {
 	_last_night = night
 	_last_space = space
 	var L: Dictionary = looks.get(current, {})
+	_last_gain = state.get("table_gain", Vector3.ZERO)
+	var tabled := _last_gain != Vector3.ZERO  # sky.gd has put this look's own light already
 	sun_state = state
 	var keep_light_env := look_switch_reset and _light_env_sky and env.sky != null and env.sky.sky_material is ShaderMaterial
 	if keep_light_env:
@@ -1136,12 +1252,14 @@ func apply(daytime: float, night: float, planet: String, space: bool, state := {
 	else:
 		_env_release()
 	var low := float(state.get("twilight", 0.0))
-	sun.light_energy *= float(L.get("sun_energy", 1.0))
+	if not tabled:
+		sun.light_energy *= float(L.get("sun_energy", 1.0))
 	var amb_k := float(L.get("ambient_energy", 1.0))
 	if _light_env_sky and L.has("ambient_energy_lit"):
 		amb_k = lerpf(float(L["ambient_energy_lit"]), amb_k, clampf(night, 0.0, 1.0))
-	env.ambient_light_energy *= amb_k
-	if L.has("ambient_tint"):
+	if not tabled:
+		env.ambient_light_energy *= amb_k
+	if L.has("ambient_tint") and not tabled:
 		# A fixed tint would mute the colours of a sunset, which has its own.
 		env.ambient_light_color = env.ambient_light_color.lerp(L["ambient_tint"], float(L.get("ambient_tint_amount", 1.0)) * (1.0 - low))
 	_blend_keyed(L, low, bool(state.get("morning", false)))
@@ -1160,20 +1278,21 @@ func apply(daytime: float, night: float, planet: String, space: bool, state := {
 		var a: Vector2 = L["sun_angle"]
 		sun.rotation_degrees = Vector3(a.x, a.y, 0.0)
 	var rough_min := float(L.get("roughness_min", 0.0))
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min", rough_min)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_roughness_min_pbr", rough_min if _pbr_rough_floor else 0.0)
+	_tell(&"f3d_look_roughness_min", rough_min)
+	_tell(&"f3d_look_roughness_min_pbr", rough_min if _pbr_rough_floor else 0.0)
 	rough_put = Vector2(rough_min, rough_min if _pbr_rough_floor else 0.0)
 	if _sun_specular_arg >= 0.0:
 		sun.light_specular = _sun_specular_arg
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_metal", texture_metal(L))
-	RenderingServer.global_shader_parameter_set(&"f3d_look_pbr_metal", pbr_metal(L))
+	_tell(&"f3d_look_texture_metal", texture_metal(L))
+	_tell(&"f3d_look_pbr_metal", pbr_metal(L))
 	if not _pbr_scene_on:
 		_pbr_fill_scene = 1.0
 		_put_pbr_scene(L)
 	light_now = texture_light(L)
-	RenderingServer.global_shader_parameter_set(&"f3d_look_texture_light", light_now)
+	_tell(&"f3d_look_texture_light", light_now)
 	if L.get("factorio_lut", false):
-		_luts.update(env, "" if space else planet, daytime, night)
+		# (With table_light at the very moment the light is of, or the two halves would not fit.)
+		_luts.update(env, "" if space else planet, float(state.get("table_daytime", daytime)), night, tabled, _film)
 	for n: MeshInstance3D in _pass_nodes + _extra_nodes.values():
 		var m := n.material_override as ShaderMaterial
 		m.set_shader_parameter("look_daytime", daytime)
@@ -1206,9 +1325,86 @@ func apply(daytime: float, night: float, planet: String, space: bool, state := {
 		(n.material_override as ShaderMaterial).set_shader_parameter("look_scene_light", sky_put)
 	# The fill (none by default), as much of it as the scene's ambient allows.
 	fill_put = model_fill(L, night) * _pbr_fill_scene
-	RenderingServer.global_shader_parameter_set(&"f3d_look_model_fill", fill_put)
+	_tell(&"f3d_look_model_fill", fill_put)
 	_put_fill_light(L, night, space)
+	_put_lamp_day(L, "" if space or tabled else planet)
 	put_light_env(space)
+
+
+static var _lamp_day_key := []
+
+
+## What a lamp has to add to bring the ground its day back (lamp_light.gdshaderinc): how much of this look's noon light
+## is left on flat ground, linear, a channel at a time, and that noon's strength. `own`: the planet whose own noon, as
+## bright and in its colour, a lamp circle brings back in a look without the tables there; "" for the plain white one.
+func _put_lamp_day(L: Dictionary, own := "") -> void:
+	if not (lamp_circle() and PlanetSky.PLANETS.has(own)):
+		own = ""
+	# (Asked every frame: all it reads, so nothing is worked out or told while the light stands. One key for every Looks: the
+	# shaders' numbers are there once for all of them.)
+	var sun_basis := sun.global_transform.basis if sun.is_inside_tree() else sun.basis
+	var fill_basis := Basis.IDENTITY if fill_light == null else fill_light.global_transform.basis if fill_light.is_inside_tree() else fill_light.basis
+	var key: Array = [get_instance_id(), own, sun_basis.z, sun.visible, sun.light_color, sun.light_energy, sun.light_specular,
+		env.ambient_light_color, env.ambient_light_energy, fill_light != null, fill_basis.z, _fill_light_arg, L.get("fill_light"),
+		L.get("sun_energy"), L.get("sun_angle"), L.get("sun_noon_yaw"), L.get("ambient_energy"), L.get("ambient_energy_lit"),
+		L.get("ambient_tint"), L.get("ambient_tint_amount"), L.get("env_ground")]
+	if key == _lamp_day_key:
+		return
+	_lamp_day_key = key
+	var like := own if own != "" else "nauvis"
+	var noon := plain_noon(L, like)
+	lamp_noon_put = noon_tint(L, own) if own != "" else Vector3.ONE
+	var up := maxf((sun.global_transform.basis.z if sun.is_inside_tree() else sun.basis.z).normalized().y, 0.0)
+	# (The noon sun stands where the look holds it, or 60 degrees up as sky.gd's does; now it may be low, or a moon.)
+	var held := _noon_sun(L)
+	var full := noon_on_ground(L, like)
+	var s := sun.light_color.srgb_to_linear() * (sun.light_energy * up if sun.visible else 0.0)
+	var a := env.ambient_light_color.srgb_to_linear() * env.ambient_light_energy
+	lamp_day_put = Vector4(clampf((s.r + a.r) / (full * lamp_noon_put.x), 0.0, 1.0),
+		clampf((s.g + a.g) / (full * lamp_noon_put.y), 0.0, 1.0), clampf((s.b + a.b) / (full * lamp_noon_put.z), 0.0, 1.0), full)
+	RenderingServer.global_shader_parameter_set(&"f3d_lamp_day", lamp_day_put)
+	# Noon on what stands there, over flat ground's: an upright side, the sun's light the mean of all the ways it may
+	# face (1 / pi) and the fill light's on one turned to the camera, as those in view are; and a top.
+	var fill := maxf(float(L.get("fill_light", 0.0)) if _fill_light_arg < 0.0 else _fill_light_arg, 0.0)
+	var side := noon.x * cos(deg_to_rad(-held.x)) / PI + noon.y + fill * cos(deg_to_rad(FILL_PITCH)) * cos(deg_to_rad(FILL_YAW))
+	# And its lights one by one, for surfaces with normals of their own and for metal (lamp_day_surface): where the look
+	# holds the sun, the fill from the camera's side, the sky above and the lit ground below, as put_light_env has them.
+	var to_sun := Basis.from_euler(Vector3(deg_to_rad(held.x), deg_to_rad(held.y), 0.0)).z.normalized()
+	var to_fill := (fill_light.global_transform.basis.z if fill_light.is_inside_tree() else fill_light.basis.z).normalized() \
+		if fill_light != null else Vector3.UP
+	var ground: Color = L["env_ground"] if L.get("env_ground") is Color else LIGHT_ENV_GROUND
+	lamp_shape_put = Vector4(side / full, 1.0 + fill * sin(deg_to_rad(FILL_PITCH)) / full, noon.y, ground.get_luminance() * full)
+	lamp_lights_put = [Vector4(to_sun.x, to_sun.y, to_sun.z, noon.x), Vector4(to_fill.x, to_fill.y, to_fill.z, fill),
+		Vector4(sun.light_specular, FILL_SPECULAR, 0.0, 0.0)]
+	RenderingServer.global_shader_parameter_set(&"f3d_lamp_shape", lamp_shape_put)
+	RenderingServer.global_shader_parameter_set(&"f3d_lamp_sun", lamp_lights_put[0])
+	RenderingServer.global_shader_parameter_set(&"f3d_lamp_fill", lamp_lights_put[1])
+	RenderingServer.global_shader_parameter_set(&"f3d_lamp_shine", lamp_lights_put[2])
+
+
+## What the light's per-frame shader globals were last told (name -> value). The renderer keeps them across worlds and
+## Looks, so the same value told again changes nothing. Every set of those names in this file goes through _tell.
+static var _told := {}
+static var told_count := 0  # (for the tests)
+
+
+static func _tell(key: StringName, value: Variant) -> void:
+	var was: Variant = _told.get(key)
+	if typeof(was) == typeof(value) and was == value:
+		return
+	_told[key] = value
+	told_count += 1
+	RenderingServer.global_shader_parameter_set(key, value)
+
+
+## For a test that puts its own values over these globals: the next apply() tells them all again.
+static func forget_told() -> void:
+	_told.clear()
+
+
+## Whether the look in use lights by Factorio's lamp circles (lamp_lights.gd).
+func lamp_circle() -> bool:
+	return bool(looks.get(current, {}).get("lamp_circle", false))
 
 
 ## The look's fill light this frame: its energy (fill_light, or --fill-light's) faded by night, the sun's colour by
@@ -1219,7 +1415,10 @@ func _put_fill_light(L: Dictionary, night: float, space := false) -> void:
 	if fill_light == null:
 		return
 	var base := float(L.get("fill_light", 0.0)) if _fill_light_arg < 0.0 else _fill_light_arg
-	fill_light_put = 0.0 if space else maxf(base, 0.0) * (1.0 - clampf(night, 0.0, 1.0)) * scene_now.y
+	var by_night := 1.0 - clampf(night, 0.0, 1.0)
+	if _last_gain != Vector3.ZERO:
+		by_night = _last_gain[_last_gain.max_axis_index()]  # as the sun, whose colour it has
+	fill_light_put = 0.0 if space else maxf(base, 0.0) * by_night * scene_now.y
 	fill_light.visible = fill_light_put > 0.0
 	fill_light.light_energy = fill_light_put
 	if not fill_light.visible:
@@ -1252,11 +1451,13 @@ static func fill_light_arg(args: PackedStringArray) -> float:
 ## The fog's own light scaled as the debug menu's sliders scale the scene's (scene_now): its colour's energy by the
 ## ambient's, its glow towards the sun by the sun's, so at none of either the haze is no lit veil. Untouched otherwise.
 func _put_scene_fog() -> void:
-	if scene_now == Vector2.ONE and is_equal_approx(fog_distance_scale, 1.0):
+	# A look with a film (_film) has a haze of its own, as dark by night as all it lies on; the Factorio look has none.
+	var left := _last_gain.dot(Vector3(0.2126, 0.7152, 0.0722)) if _last_gain != Vector3.ZERO and not _film.is_empty() else 1.0
+	if scene_now == Vector2.ONE and is_equal_approx(fog_distance_scale, 1.0) and is_equal_approx(left, 1.0):
 		return
 	_scene_held = {"fog_light_energy": env.fog_light_energy, "fog_sun_scatter": env.fog_sun_scatter, "fog_density": env.fog_density}
-	env.fog_light_energy *= scene_now.x
-	env.fog_sun_scatter *= scene_now.y
+	env.fog_light_energy *= scene_now.x * left
+	env.fog_sun_scatter *= scene_now.y  # (Godot takes it times the sun's light, which is the table's already)
 	env.fog_density *= fog_distance_scale
 
 
@@ -1319,10 +1520,10 @@ static func timed_shader(base: Shader) -> Shader:
 	return s
 
 
-## The timed variants of the model shaders (STATIC_MV_SHADERS), made on a worker after the join
-## (--timed-shaders-ahead, on by default): a new Shader's code and its uniform list (a wait on the
-## render thread's compile) cost the main thread 30-140 ms inside the first idle creature's (biter
-## spawner's) or worm's make, mid-flight. `=off`: made where first asked for, as before.
+## `--timed-shaders-ahead=on` (off by default): the timed variants of all the model shaders (STATIC_MV_SHADERS)
+## made on a worker after the join. Nothing draws most of them, so Godot saves them only at a clean exit, and
+## with a shader cache that lacks them the pipelines of the first views waited behind them (11 freezes in 72 s
+## on a GTX 1070). The two worms and spawners need are drawn by the boot's warm-up (render_warm.gd).
 static var _ahead_job := -1
 static var _ahead_made := {}  # base Shader -> its timed variant (the worker's, until timed_shader takes them)
 static var _ahead_asked := false
@@ -1336,7 +1537,7 @@ static func timed_ahead() -> void:
 			_adopt_ahead()
 		return
 	_ahead_asked = true
-	if Switches.value("--timed-shaders-ahead", "on") == "off" or static_mv_old():
+	if Switches.value("--timed-shaders-ahead", "off") != "on" or static_mv_old():
 		return
 	var bases: Array[Shader] = []
 	for path in STATIC_MV_SHADERS:
@@ -1374,6 +1575,8 @@ static func _is_alpha_clip_leaf(base: Shader) -> bool:
 ## thread has compiled it before a material on the main thread asks).
 static func _make_timed(bases: Array[Shader], codes: PackedStringArray, out: Dictionary) -> void:
 	for i in bases.size():
+		if Workers.quitting:
+			return
 		var s := Shader.new()
 		s.code = codes[i]
 		s.get_shader_uniform_list()
@@ -1382,6 +1585,8 @@ static func _make_timed(bases: Array[Shader], codes: PackedStringArray, out: Dic
 	# those: made here too, with their timed variants, so the first idle creature's make doesn't wait on them.
 	OpaqueFade.make_all()
 	for base: Shader in bases:
+		if Workers.quitting:
+			return
 		if _is_alpha_clip_leaf(base):
 			continue
 		var o := OpaqueFade.opaque(base)
@@ -1438,7 +1643,7 @@ func put_light_env(space := false) -> void:
 	if env == null:
 		return
 	var sky_mat := env.sky.sky_material as ShaderMaterial if env.sky != null else null
-	RenderingServer.global_shader_parameter_set(&"f3d_light_env", 1.0 if _light_env_sky and sky_mat != null else 0.0)
+	_tell(&"f3d_light_env", 1.0 if _light_env_sky and sky_mat != null else 0.0)
 	if not _light_env_sky or sky_mat == null:
 		if sky_mat != null:
 			_set_env_param(sky_mat, "env_on", 0.0)
@@ -1513,6 +1718,13 @@ static func noon_rig(id := "factorio", planet := "nauvis") -> Dictionary:
 	var amb_energy := float(p["ambient_energy"][0]) * float(L.get("ambient_energy_lit", L.get("ambient_energy", 1.0)))
 	var sun_color: Color = p["sun"][0]
 	var sun_energy := float(p["sun_energy"][0]) * float(L.get("sun_energy", 1.0))
+	if (planet == "nauvis" or not PlanetSky.PLANETS.has(planet)) and by_table(L, "nauvis"):
+		# On the other planets their own light stands in for the table, which nothing here applies.
+		var plain := plain_noon(L)
+		sun_color = Color.WHITE
+		sun_energy = plain.x
+		amb_color = Color.WHITE
+		amb_energy = plain.y
 	# sky.gd's noon: pitch 60, at the look's noon side.
 	var rot := Vector3(-60.0, float(L.get("sun_noon_yaw", PlanetSky.YAW_NOON)), 0.0)
 	if L.get("sun_angle") is Vector2:
@@ -1572,14 +1784,22 @@ static func put_noon_rig(e: Environment, s: DirectionalLight3D, rig: Dictionary)
 	mat.set_shader_parameter("env_gain", gain)
 
 
-## The trees' matte switch (--tree-sheen=old: 0): set while running, not only on leaving the tree.
+## The trees' matte switch (--tree-sheen=old: 0) and the distant crowns' light (--tree-far-light=old: 0): set
+## while running, not only on leaving the tree.
 static func put_tree_matte() -> void:
 	RenderingServer.global_shader_parameter_set(&"f3d_tree_matte", tree_matte_value())
+	RenderingServer.global_shader_parameter_set(&"f3d_tree_far_light", 0.0 if tree_far_light_old else 1.0)
 
 
 ## What the global is set to (a headless renderer keeps no globals to read back).
 static func tree_matte_value() -> float:
 	return 0.0 if tree_sheen_old else 1.0
+
+
+## What ghost_look.gdshaderinc brightens ghosts by, so that a look's exposure leaves them as measured in Factorio; 0
+## with --ghost-look=old: ghosts in the translucent blue-white from before.
+static func ghost_look_value(args: PackedStringArray, exposure := 1.0) -> float:
+	return 0.0 if Switches.value_in(args, "--ghost-look") == "old" else 1.0 / clampf(exposure, 0.25, 4.0)
 
 
 ## The shader globals a look puts in a game, put with no game on (the menu's backdrop, the Model packs preview):
@@ -1588,7 +1808,7 @@ static func tree_matte_value() -> float:
 static func put_idle_globals(rig: Dictionary) -> void:
 	if active != null:
 		return
-	RenderingServer.global_shader_parameter_set(&"f3d_light_env", 0.0 if rig.is_empty() else 1.0)
+	_tell(&"f3d_light_env", 0.0 if rig.is_empty() else 1.0)
 	put_tree_matte()
 	RenderingServer.global_shader_parameter_set(&"f3d_look_ground_specular", float(rig.get("ground_specular", 1.0)))
 	RenderingServer.global_shader_parameter_set(&"f3d_look_foliage_wilt", Vector4.ZERO)
@@ -1703,7 +1923,7 @@ func _put_pbr_scene(L: Dictionary) -> void:
 	var now := pbr_light_now(L)
 	now[&"f3d_pbr_env"] = pbr_env_now(L)
 	for k: StringName in now:
-		RenderingServer.global_shader_parameter_set(k, now[k])
+		_tell(k, now[k])
 	pbr_put = now
 
 

@@ -11,6 +11,8 @@ extends SceneTree
 ## 2. A run told late (open record first, the lane let go; the closed record after the engine passed it): the engine
 ##    rewinds and ends where the closed run alone puts it.
 ## 3. A hand-back (-2) gives the lane back to the wire (not owned) and a lane not on v2 is skipped.
+##    A closed run told after that hand-back (the bridge's `/f3d-bs edge_flow_end`: where the flow stopped) is read as any
+##    other: the engine, run on meanwhile, goes back to the run's end and holds it there, owned again.
 ## 4. Delta-coded records (`z`) give the same as plain ones; async (the worker) the same as sync.
 ## Skips (exit 0) without the native library. Exit 1 on a failure.
 
@@ -36,6 +38,7 @@ func _init() -> void:
 			_two_runs(asy, false)
 			_two_runs(asy, true)
 			_late(asy)
+			_flow_end(asy)
 		_off()
 		_hand_back()
 	_bridge_ef_lane()
@@ -67,7 +70,7 @@ func _bridge_ef_lane() -> void:
 	_check(lane_off == int(q.LANE_BULK), "w2b1. ef falls back to LANE_BULK when ef_belt_lane=false (lane=%d)" % lane_off)
 	var SwitchesScript := preload("res://scripts/switches.gd")
 	for sw in ["--bridge-ef-belt-lane", "--belt-v2-ef-order-held", "--belt-v2-ef-no-cap",
-			"--belt-v2-ef-hold-obs", "--belt-v2-ef-handback-seed", "--belt-v2-ef-sync-join"]:
+			"--belt-v2-ef-hold-obs", "--belt-v2-ef-sync-join"]:
 		_check(SwitchesScript.is_known(sw), "w2b1. %s registered in switches.gd" % sw)
 
 
@@ -262,7 +265,7 @@ func _ef_handback_seed_and_relabel_defaults() -> void:
 		"ws2. open_hold, relabel_swap, temp_back, ef_handback_seed all default true")
 
 	# 1. -2 FLOW handback (ticks > 0) followed by idle END_SINK holds cleanly via sink_quiet_out=7.
-	for seed_on in [true, false]:
+	for seed_on in [true]:
 		var args := PackedStringArray([
 			"--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off",
 			"--belt-v2-edge-flow=on", "--belt-v2-sink-guess-new=on",
@@ -505,6 +508,33 @@ func _hand_back() -> void:
 	_check(_items(ad, front) == [[5602, 48], [5603, 112], [5604, 176]], "hand-back with no run under way: still held (%s)" % [_items(ad, front)])
 
 
+## (edge_flow_end) A run of 8 ticks from 103 (the front item off, the next one at the end after it) handed back under way at tick
+## 107, its end told on 113, whole or as its last 4 ticks: the items stand where the game's do. Without that record: too far on.
+func _flow_end(asy: String) -> void:
+	var at := 570
+	for told: Array in [[], [103, 65, 8], [107, 32, 4]]:
+		_flags(asy, true)
+		var s := _setup(at, Y + 8192 + (at - 570) * 256)
+		var ad: RefCounted = s[0]
+		var front := int(s[1])
+		ad.route([{"t": "bs", "k": 102}])
+		ad.route_ef({"t": "ef", "k": 107, "part": 1, "parts": 1, "l": [front, 103, -2, 5]})
+		ad.route([{"t": "bs", "k": 112}])
+		_settle(ad, asy)
+		if not told.is_empty():
+			ad.route_ef({"t": "ef", "k": 113, "part": 1, "parts": 1, "l": [front] + told})
+		ad.route([{"t": "bs", "k": 113}])
+		_settle(ad, asy)
+		var got := _items(ad, front)
+		var want := [[at * 10 + 2, 0], [at * 10 + 3, 64], [at * 10 + 4, 128]]
+		var st: PackedInt64Array = ad.eng.call("sink_state", front)
+		if told.is_empty():
+			_check(got != want, "flow end not told (async %s): the lane has run on too far (%s)" % [asy, got])
+		else:
+			_check(got == want and int(st[2]) > 0, "flow end told as %s (async %s): stands where the game's does, owned (%s, %s)" % [told, asy, got, st])
+		at += 1
+
+
 func _whole_preserve_and_switches() -> void:
 	# Track A & B adapter defaults, toggles, drawn_square() history, and OUT_WHOLE whole_preserve.
 	BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off"]))
@@ -518,7 +548,7 @@ func _whole_preserve_and_switches() -> void:
 	_check(ad_sq.drawn_square(12.0, 20) == Vector3(5.0, 6.0, 24.0) and ad_sq.drawn_square(16.0, 20) == Vector3(9.0, 10.0, 24.0),
 		"busfix: BeltV2.drawn_square() tracks historical square for drawn tick")
 
-	for wcg_on: bool in [false, true]:
+	for wcg_on: bool in [true]:
 		for wp_on: bool in [true, false]:
 			var args := PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off",
 				"--belt-v2-whole-preserve=%s" % ("on" if wp_on else "off"),
@@ -597,7 +627,10 @@ func _sink_wall_and_inherit() -> void:
 				"sink_wall=on: survives patch without creeping to 0 (%s)" % [got_patch])
 			# Freeing via moving front clears sink_wall
 			ad.route([{"t": "bs", "k": 160, "sl": PackedInt64Array(sl(kf, 160, [[base_u * 10 + 1, 5, 5, 1], [base_u * 10 + 2, 7, 69, 1]]))}])
-			ad.route([{"t": "bs", "k": 170}])
+			# (one read 8 on after 58 ticks shows a creeping lane as well as one that starts: the creep rule lets it go those 8;
+			# the next, 48 on in 6 ticks, shows it running)
+			ad.route([{"t": "bs", "k": 166, "sl": PackedInt64Array(sl(kf, 166, [[base_u * 10 + 2, 7, 21, 1]]))}])
+			ad.route([{"t": "bs", "k": 176}])
 			var freed := _items(ad, kf)
 			_check(freed.size() <= 1, "sink_wall=on: EV_SINK mode=1 clears wall and drains (%s)" % [freed])
 		else:
@@ -763,7 +796,8 @@ func _shift_no_overlap() -> void:
 		var sw_flag := "--belt-v2-shift-no-overlap=on" if sw_on else "--belt-v2-shift-no-overlap=off"
 		BeltV2.read_flags(PackedStringArray(["--belt-engine=v2", "--belt-v2-log=off", "--belt-v2-async=off",
 			"--belt-v2-shift-packed=off", "--belt-v2-packed-quiet=off", "--belt-v2-shift-front=fill",
-			"--belt-v2-sink-shift-cap=off", sw_flag]))
+			sw_flag]))
+		BeltV2.sink_shift_cap = false  # the old side, kept for this case
 		var ad_f: RefCounted = BeltV2.new()
 		var bu := 1030 if sw_on else 1040
 		var b := bu * 10

@@ -3,11 +3,14 @@ every tick's module and packet times into the log (`/f3d-profile trace N`), and 
 round it is reported with what took the time.
 
     python tools/request_spikes.py --port 35900 --rcon-port 35903 [--only map,join] [--json out.json]
+    python tools/request_spikes.py --read-log path/to/factorio-current.log [--top 20] [--json out.json]
 
 Run it against a headless server (server/run-server.ps1) on a save with a base; it connects like
 the client (hello, the chunks of a 10-chunk view, focus, far belt lanes), waits for the stream to
 settle, then sends one request at a time. Nothing in the game is changed except where the
-`jump` step teleports the bridge's character (and back).
+`jump` step teleports the bridge's character (and back). With `--read-log`, it reads an existing
+Factorio log directly without connecting to a server and lists the top worst ticks with module
+shares and sub-sections.
 """
 
 import argparse
@@ -23,7 +26,19 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import rcon  # noqa: E402
 
 LOG = pathlib.Path(__file__).resolve().parent.parent / "server" / "data" / "factorio-current.log"
-TRACE = re.compile(r"f3dtrace (\d+) (\S+) (?:Duration|Elapsed): ([\d.]+)ms")
+TRACE = re.compile(r"f3dtrace (\d+) (\S+) (?:Duration|Elapsed): ([\d.]+)\s*ms")
+
+# Transport sub-buckets are top-level/step profile.run() timings (added to TOTAL in profile.lua).
+# Every other dotted name (world.*, bs.*, bsc.*, bsq.*, bse.*, map.*, lod.*, mv.*, rb.*, alerts.*,
+# tracker.*, tr.*, belt_sim.*, cb.*) is an excluded sub-section or callback, not added to TOTAL.
+TRANSPORT_MODULES = frozenset({"transport.flush", "transport.flush_priority", "transport.end_tick"})
+TOP_OUTER_MODULES = frozenset({"warm", "poll", "recipe_events", "bridge", "transport", "transport.end_tick", "gc"})
+
+
+def is_section(name):
+    if name in TRANSPORT_MODULES:
+        return False
+    return "." in name
 
 
 class Client:
@@ -101,10 +116,7 @@ def log_size():
     return LOG.stat().st_size if LOG.exists() else 0
 
 
-def read_trace(start):
-    with open(LOG, "rb") as f:
-        f.seek(start)
-        text = f.read().decode(errors="replace")
+def parse_trace_text(text):
     ticks = {}
     for m in TRACE.finditer(text):
         tick, name, ms = int(m.group(1)), m.group(2), float(m.group(3))
@@ -112,27 +124,146 @@ def read_trace(start):
     return ticks
 
 
-def summarise(ticks):
+def read_trace(start=0, path=None):
+    log_path = pathlib.Path(path) if path is not None else LOG
+    with open(log_path, "rb") as f:
+        if start:
+            f.seek(start)
+        text = f.read().decode(errors="replace")
+    return parse_trace_text(text)
+
+
+def _split_tick_rows(rows):
+    has_bridge_children = any(
+        n != "TOTAL"
+        and not is_section(n)
+        and not n.startswith("pkt:")
+        and n not in TOP_OUTER_MODULES
+        for n, _ in rows
+    )
+    total_ms = None
+    mod_sums = {}
+    sec_sums = {}
+    for name, ms in rows:
+        if name == "TOTAL":
+            total_ms = ms
+        elif is_section(name):
+            sec_sums[name] = sec_sums.get(name, 0.0) + ms
+        elif name == "bridge" and has_bridge_children:
+            continue
+        else:
+            mod_sums[name] = mod_sums.get(name, 0.0) + ms
+    if total_ms is None:
+        total_ms = sum(mod_sums.values())
+    return total_ms, mod_sums, sec_sums
+
+
+def _percentile(sorted_values, q):
+    idx = min(len(sorted_values) - 1, max(0, math.ceil(q * len(sorted_values)) - 1))
+    return sorted_values[idx]
+
+
+def top_worst_ticks(ticks, top=20):
+    if not ticks or top <= 0:
+        return []
+    parsed = []
+    for tick, rows in ticks.items():
+        total_ms, mod_sums, sec_sums = _split_tick_rows(rows)
+        parsed.append((total_ms, tick, mod_sums, sec_sums))
+    parsed.sort(key=lambda item: (-item[0], item[1]))
+    out = []
+    for total_ms, tick, mod_sums, sec_sums in parsed[:top]:
+        modules = [
+            {
+                "name": name,
+                "ms": round(ms, 2),
+                "share_pct": round((ms / total_ms) * 100.0, 1) if total_ms > 0.0 else 0.0,
+            }
+            for name, ms in sorted(mod_sums.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        sections = [
+            {
+                "name": name,
+                "ms": round(ms, 2),
+                "share_pct": round((ms / total_ms) * 100.0, 1) if total_ms > 0.0 else 0.0,
+            }
+            for name, ms in sorted(sec_sums.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
+        out.append({
+            "tick": tick,
+            "total_ms": round(total_ms, 2),
+            "modules": modules,
+            "sections": sections,
+        })
+    return out
+
+
+def _fmt_entries(entries, max_items):
+    shown = entries[:max_items]
+    parts = [f"{e['name']} {e['ms']:.2f} ({e['share_pct']:.1f}%)" for e in shown]
+    rest = entries[max_items:]
+    if rest:
+        rest_ms = sum(e["ms"] for e in rest)
+        rest_pct = sum(e["share_pct"] for e in rest)
+        if rest_ms >= 0.01:
+            parts.append(f"+{len(rest)} other {rest_ms:.2f} ({rest_pct:.1f}%)")
+    return ", ".join(parts)
+
+
+def format_top_ticks(summary, source=None, max_items=6):
+    if not summary or summary.get("ticks", 0) == 0:
+        where = f" in {source}" if source else ""
+        return f"No f3dtrace lines found{where}."
+    head = f"Trace: {source}" if source else "Trace"
+    lines = [
+        f"{head} (ticks={summary['ticks']}, p50={summary['p50_ms']:.2f} ms, "
+        f"p95={summary.get('p95_ms', 0.0):.2f} ms, p99={summary.get('p99_ms', 0.0):.2f} ms, "
+        f"worst={summary['worst_ms']:.2f} ms @ tick {summary['worst_tick']}, "
+        f">5ms={summary['over_5ms']}, >16.7ms={summary['over_16ms']})",
+    ]
+    top_ticks = summary.get("top_ticks") or []
+    if not top_ticks:
+        return "\n".join(lines)
+    lines.append("")
+    lines.append(f"Top {len(top_ticks)} worst ticks:")
+    lines.append(f"{'#':>2}  {'Tick':>8}  {'Total ms':>8}  Modules (ms / share)")
+    lines.append(f"{'--':>2}  {'--------':>8}  {'--------':>8}  {'-' * 60}")
+    for rank, entry in enumerate(top_ticks, 1):
+        mods = _fmt_entries(entry.get("modules") or [], max_items)
+        lines.append(f"{rank:>2}  {entry['tick']:>8}  {entry['total_ms']:>8.2f}  {mods}")
+        secs = entry.get("sections") or []
+        if secs:
+            lines.append(f"{'':>2}  {'':>8}  {'':>8}    sections: {_fmt_entries(secs, max_items)}")
+    return "\n".join(lines)
+
+
+def summarise(ticks, top=20):
     if not ticks:
-        return {"ticks": 0}
-    totals = {t: dict(rows).get("TOTAL", 0.0) for t, rows in ticks.items()}
+        return {"ticks": 0, "top_ticks": []}
+    totals = {t: _split_tick_rows(rows)[0] for t, rows in ticks.items()}
     worst = max(totals, key=totals.get)
     rows = sorted((r for r in ticks[worst] if r[0] != "TOTAL"), key=lambda r: -r[1])
     values = sorted(totals.values())
     module_max = {}
     for rows_ in ticks.values():
+        per_tick = {}
         for n, ms in rows_:
             if n != "TOTAL":
-                module_max[n] = max(module_max.get(n, 0.0), ms)
+                per_tick[n] = per_tick.get(n, 0.0) + ms
+        for n, ms in per_tick.items():
+            module_max[n] = max(module_max.get(n, 0.0), ms)
     return {
         "module_max": {n: round(v, 2) for n, v in module_max.items()},
         "ticks": len(totals),
         "worst_ms": round(totals[worst], 2),
         "worst_tick": worst,
         "p50_ms": round(values[len(values) // 2], 2),
+        "p95_ms": round(_percentile(values, 0.95), 2),
+        "p99_ms": round(_percentile(values, 0.99), 2),
         "over_5ms": sum(1 for v in values if v > 5),
         "over_16ms": sum(1 for v in values if v > 16.7),
         "top": [(n, round(ms, 2)) for n, ms in rows[:5]],
+        "top_ticks": top_worst_ticks(ticks, top=top),
     }
 
 
@@ -145,8 +276,21 @@ def main():
     ap.add_argument("--only", help="comma-separated steps")
     ap.add_argument("--settle", type=float, default=20.0, help="seconds for the first snapshots before measuring")
     ap.add_argument("--trace", type=int, default=300, help="ticks traced per step")
+    ap.add_argument("--read-log", help="read an existing factorio-current.log directly without connecting to a server")
+    ap.add_argument("--top", type=int, default=20, help="worst ticks to list when reading a log (default 20)")
     ap.add_argument("--json")
     args = ap.parse_args()
+    if args.read_log:
+        log_path = pathlib.Path(args.read_log)
+        if not log_path.is_file():
+            print(f"log not found: {log_path}", file=sys.stderr)
+            return 1
+        ticks = read_trace(0, path=log_path)
+        res = summarise(ticks, top=args.top)
+        print(format_top_ticks(res, source=str(log_path)))
+        if args.json:
+            pathlib.Path(args.json).write_text(json.dumps(res, indent=1), encoding="utf-8")
+        return 0
     rcon.PORT = args.rcon_port
     port = args.rcon_port
 
@@ -258,7 +402,7 @@ def main():
         c.pump(0.3)
         fn()
         c.pump(args.trace / 60 + 1.5)
-        res = summarise(read_trace(start))
+        res = summarise(read_trace(start), top=args.top)
         results[name] = res
         base = results.get("baseline", {}).get("module_max", {})
         # What this request added: modules (and packets) slower than in the baseline's worst tick.

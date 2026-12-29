@@ -38,6 +38,10 @@ import compare_builds as cb  # noqa: E402
 sys.path.append(str(ROOT / "tools"))
 import factorio_install  # noqa: E402
 import safe_delete  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import own_server  # noqa: E402
+import run_folder  # noqa: E402
 import test_profile  # noqa: E402
 
 FACTORIO_EXE = pathlib.Path(factorio_install.exe())
@@ -57,8 +61,8 @@ def client_cmd(args, log, profile, settings=None):
     return [godot, "--audio-driver", "Dummy", "--path", str(ROOT / "client"), "--log-file", str(log), "--"] + own + args
 
 
-def client(args, out, log, profile, settings=None):
-    return subprocess.Popen(client_cmd(args, log, profile, settings), stdout=out, stderr=subprocess.STDOUT)
+def client(args, out, log, profile, settings, cap):
+    return owner_game.open_window(cap.apply(client_cmd(args, log, profile, settings)), stdout=out, stderr=subprocess.STDOUT)
 
 
 def hybrid_folder(work):
@@ -79,14 +83,12 @@ def hybrid_folder(work):
 
 
 def stop_factorio(h):
-    marker = str(h).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='factorio.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    """Only the game this tool noted it started (tools/own_server.py), never one picked by its folder's name."""
+    own_server.stop(own_server.note_path(h))
     time.sleep(3)
 
 
-def run_hybrid(h, scenario, run_dir, minimise, profile):
+def run_hybrid(h, scenario, run_dir, minimise, profile, fps_cap="auto"):
     run_dir.mkdir(parents=True, exist_ok=True)
     save = run_dir / "save.zip"
     shutil.copyfile(cb.SAVE, save)
@@ -97,6 +99,7 @@ def run_hybrid(h, scenario, run_dir, minimise, profile):
     game = subprocess.Popen([str(FACTORIO_EXE), "--config", str(h / "config.ini"), "--mod-directory", str(h / "mods"),
                              "--load-game", str(save), "--enable-lua-udp", "36130"],
                             cwd=str(FACTORIO_EXE.parent))  # from its bin folder, or Steam's ignores --config
+    own_server.record(own_server.note_path(h), game.pid)
     deadline = time.time() + 240
     while time.time() < deadline and not (log.exists() and "Opening socket" in log.read_text(errors="ignore")):
         time.sleep(2)
@@ -106,7 +109,7 @@ def run_hybrid(h, scenario, run_dir, minimise, profile):
             f"--probe-trace={TRACE[scenario]}"]
     with open(run_dir / "client.log", "w", encoding="utf-8", errors="ignore") as out:
         c = client(args, out, (run_dir / "godot.log").resolve(), profile,
-                   test_profile.fresh_settings((run_dir / "settings.cfg").resolve()))
+                   test_profile.fresh_settings((run_dir / "settings.cfg").resolve()), frame_cap.choose("frames", fps_cap))
         if minimise:
             time.sleep(20)
             subprocess.run(["powershell", "-NoProfile", "-Command", MINIMISE % game.pid], capture_output=True)
@@ -121,7 +124,9 @@ def run_hybrid(h, scenario, run_dir, minimise, profile):
         raise RuntimeError(f"Factorio wrote no log in {log.parent}: it didn't start with this config")
     shutil.copyfile(log, run_dir / "factorio.log")
     save.unlink()
-    return measure(run_dir)
+    r = measure(run_dir)
+    cb.log("  ", cb.cap_line(frame_cap.choose("frames", fps_cap), run_dir, r.get("ups_client")))
+    return r
 
 
 def measure(run_dir):
@@ -140,10 +145,19 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--scenario", default="stand", choices=["stand", "laps"])
+    frame_cap.add_argument(ap, "frames")
     test_profile.add_arguments(ap)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
-    work = ROOT / "art-src" / "bench" / "hybrid"
-    work.mkdir(parents=True, exist_ok=True)
+    test_telemetry.refuse_if_locked()
+    owner_game.refuse()
+    test_telemetry.perf_turn("Factorio window against a headless server", "hybrid_cost", now=a.now, turn_wait=a.turn_wait)
+    with run_folder.fast(ROOT / "art-src" / "bench" / "hybrid") as work:
+        measure_all(a, work)
+
+
+def measure_all(a, work):
     server = cb.Build("checkout", ROOT).set_profile(test_profile.chosen(a))
     profile = server.profile
     cb.log(profile["line"])
@@ -159,10 +173,10 @@ def main():
                 cb.log(f"{a.scenario} run {i + 1}: {way}")
                 d = work / a.scenario / f"{way}-{i + 1}"
                 if way == "server":
-                    r = cb.run_once(server, a.scenario, d, (36146, 36147, 36148, 36149))
+                    r = cb.run_once(server, a.scenario, d, (36146, 36147, 36148, 36149), fps_cap=a.fps_cap)
                     r.update({k: v for k, v in measure(d).items() if k == "ups_client"})
                 else:
-                    r = run_hybrid(h, a.scenario, d, way == "minimised", profile)
+                    r = run_hybrid(h, a.scenario, d, way == "minimised", profile, a.fps_cap)
                 cb.log("  ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in r.items()}))
                 results[way].append(r)
                 (work / f"results-{a.scenario}.json").write_text(json.dumps(dict(results, profile=test_profile.record(profile)), indent=1))
@@ -186,4 +200,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

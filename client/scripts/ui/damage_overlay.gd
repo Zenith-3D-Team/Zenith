@@ -6,6 +6,7 @@ extends ColorRect
 ## Below this share of health the screen turns red.
 const LOW_HEALTH := 0.3
 const FLASH_SECONDS := 0.45
+const ScreenFlash := preload("res://scripts/fx/screen_flash.gd")
 
 const SHADER := """
 shader_type canvas_item;
@@ -47,7 +48,8 @@ func set_health(hp: int, max_hp: int) -> void:
 	_hp = hp
 	var f := clampf(float(hp) / maxi(1, max_hp), 0.0, 1.0)
 	low = clampf((LOW_HEALTH - f) / LOW_HEALTH, 0.0, 1.0) if hp > 0 else 0.0
-	_update()
+	if visible or flash > 0.0 or low > 0.0:  # (`me` says the health every tick: hidden and well, both are 0 already)
+		_update()
 
 
 func set_shield(shield: int, max_shield: int) -> void:
@@ -60,6 +62,8 @@ func set_shield(shield: int, max_shield: int) -> void:
 
 
 func hit() -> void:
+	if not ScreenFlash.on:
+		return  # the setting "Show fullscreen flash" is off
 	flash = 1.0
 	_update()
 

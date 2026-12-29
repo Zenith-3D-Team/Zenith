@@ -19,14 +19,27 @@
 --     a gap in the sampling, a lane no longer sampled (idle, gone, over the cap, the pressure: `ticks` 0). The client
 --     goes by `ew` and the reads for that lane again.
 -- Standing and flowing lanes stay on `ew` as before. Nothing at governor pressure EDGE_P (6) or more: every lane
--- handed back, sampling again below it. `edge_flow_cap` (0: none) caps the lanes sampled a tick.
+-- handed back, sampling again below it. `edge_flow_cap` (0: none) caps the lanes sampled a tick. With `edge_keep` (on:
+-- 128 lanes) neither that pressure nor rate levels 2 and 3 stop it, only the belts' own slow-down (view_level).
 --
 -- A plain client (no `ef`) and the switch off: nothing here runs; its reads and walls are unchanged (this module only
 -- reads the game). Known limits: wired (circuit) belts, and an inserter straddling the edge (a put ahead of the front
 -- counts as the front moving; a take of the front as it leaving).
 --
+-- (edge_flow_list) Most lanes leading out stand, flow or are empty: only those with something to sample are gone over each
+-- tick (e.al, as the last whole pass found them). The whole pass, which reads whether each belt is still there, runs when
+-- the watch noted something (e.dirty: the only way another lane comes to have work) and every ALL_EVERY ticks. The
+-- records sent are the same; a lane without work whose belt went is forgotten up to ALL_EVERY ticks later.
+--
+-- (edge_flow_end, off by default) A lane handed back as a flow is no longer sampled, so the tick it stops on is told by
+-- nobody: the client lets its front go on until a read shows it standing, about two items too many. With the switch
+-- such a lane is sampled on (after the others, under the same cap), and when it stops its last stretch (HEARTBEAT ticks at
+-- most) goes as a closed run: the same record as any other run's end, and the lane is the runs' again from there. One that
+-- runs empty gets none: nothing stopped it. How it began, a gap in its sampling and its end when unloaded: as before.
+--
 -- State: b.ef (storage, per client): lanes by key, each {unit, line, seen, moved, sampled, n, p1, p2, run start,
--- run distance, run ticks, open sent, flowing, owned, watch n, watch p1}; q the records waiting, qt the first's tick.
+-- run distance, run ticks, open sent, flowing, owned, watch n, watch p1, over the cap, heartbeat ticks, the tick a flow's
+-- end was sent on until the watch has looked at the lane once more}; q the records waiting, qt the first's tick.
 -- Changed only from on_tick (M.tick and the watch's note, both inside belt_sim.lua's tick), from game reads: the same
 -- on every peer.
 local transport = require("scripts.transport")
@@ -53,11 +66,14 @@ local HEARTBEAT = 12
 local FLUSH = 4
 -- The governor's pressure at which sampling stops.
 local EDGE_P = 6
+-- Ticks between two whole passes over the lanes when nothing was noted (edge_flow_list).
+local ALL_EVERY = 6
 M.LATE, M.LONG, M.OPEN_AT, M.EDGE_P, M.HEARTBEAT = LATE, LONG, OPEN_AT, EDGE_P, HEARTBEAT
 
 -- rec fields
-local UNIT, LINE, SEEN, MOVED, SAMPLED, N, P1, P2, RS, RD, RT, OPEN, FLOW, OWNED, WN, WP, CAPPED, HB_T = 1, 2, 3, 4, 5, 6, 7, 8, 9,
-  10, 11, 12, 13, 14, 15, 16, 17, 18
+local UNIT, LINE, SEEN, MOVED, SAMPLED, N, P1, P2, RS, RD, RT, OPEN, FLOW, OWNED, WN, WP, CAPPED, HB_T, ENDED = 1, 2, 3, 4, 5, 6, 7, 8, 9,
+  10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+local FRONT, BACK = 20, 21 -- (edge_gap_tick) the ids of the first and last item, belts of one item spacing a tick only
 
 function M.init(h, b)
   H, B = h, b
@@ -109,7 +125,8 @@ function M.owns(b, key)
     return false
   end
   local r = e.lanes[key]
-  if not r or not r[OWNED] or r[FLOW] or r[CAPPED] then
+  if not r or not r[OWNED] or r[FLOW] or r[CAPPED] or r[ENDED] then
+    -- (ENDED: the client let the flow run free; one more look at where the lane stands puts right what it had wrong.)
     return false
   end
   local now = game.tick
@@ -152,6 +169,11 @@ local function hand_back(e, key, r, now)
   count("ef_handbacks")
 end
 
+-- (edge_flow_end) Whether this flow was sampled up to now: its end comes from there, not from the watch.
+local function followed(r, now)
+  return O.edge_flow_end and r[SAMPLED] >= now - 1
+end
+
 -- (The watch, belt_sim_watch.lua watch_lane: a lane leading out checked on `now` with `n` entries, front at `p1`.)
 -- Registers it, and marks it moved when the check differs from its last.
 function M.note(b, key, unit, i, n, p1)
@@ -167,13 +189,18 @@ function M.note(b, key, unit, i, n, p1)
   if not r then
     r = { unit, i, now, now - late + grace, -1, -1, -1, -1, 0, 0, 0, false, false, false, n, p1 }
     e.lanes[key] = r
+    e.dirty = true
     count("ef_lanes")
     return
   end
   r[SEEN] = now
+  if r[ENDED] and now > r[ENDED] then
+    r[ENDED] = nil
+  end
   if n ~= r[WN] or p1 ~= r[WP] then
+    e.dirty = true
     r[MOVED] = math.max(r[MOVED], now)
-    if O.edge_flow_lean and r[FLOW] and n == 0 then
+    if O.edge_flow_lean and r[FLOW] and n == 0 and not followed(r, now) then
       r[RS], r[RD], r[RT], r[OPEN], r[FLOW], r[SAMPLED], r[HB_T] = 0, 0, 0, false, false, -1, 0
     end
   end
@@ -184,7 +211,8 @@ end
 function M.note_still(b, key)
   local e = b.ef
   local r = e and e.lanes[key]
-  if r and r[FLOW] then
+  if r and r[FLOW] and not followed(r, game.tick) then
+    e.dirty = true
     r[RS], r[RD], r[RT], r[OPEN], r[FLOW], r[SAMPLED], r[HB_T] = 0, 0, 0, false, false, -1, 0
     r[MOVED] = game.tick
   end
@@ -196,12 +224,64 @@ function M.note_moved(b, key)
   local e = b.ef
   local r = e and e.lanes[key]
   if r then
+    e.dirty = true
     r[MOVED] = math.max(r[MOVED], game.tick)
   end
 end
 
+-- (edge_gap_tick) On a belt that moves exactly one item spacing a tick (belt_speed 0.25, other mods' belts) a full lane is the
+-- same count at the same places every tick, running or not: only its ids tell. Whether they changed since the last sample.
+local last_ids = {}
+local function ids_moved(r, line, fns)
+  last_ids[1], last_ids[10], last_ids[11] = #line, r[FRONT], r[BACK]
+  local _, fu, bu = H.front_moved(line, last_ids, fns, r[UNIT], r[LINE])
+  local moved = r[FRONT] ~= nil and fu ~= nil and fu ~= r[FRONT]
+  r[FRONT], r[BACK] = fu, bu
+  return moved
+end
+
+-- How far a lane's front went since the tick before (1/256 tile): n0 items then, the first two at a0 and b0; n now, the first
+-- two at p1 and p2. gap: its ids moved on (edge_gap_tick).
+local function gone(n0, a0, b0, n, p1, p2, gap)
+  if n0 <= 0 then
+    return 0
+  elseif n == 0 then
+    return a0 + 1
+  elseif p1 > a0 then
+    -- (the front item left: its place + 1, and the new front's advance from its place the tick before)
+    return a0 + 1 + (b0 >= 0 and math.max(0, b0 - p1) or 0)
+  elseif gap and p1 == a0 and n == n0 and p2 == b0 then
+    count("ef_gap_ticks")
+    return 64
+  end
+  return a0 - p1
+end
+
+-- (edge_flow_end) One tick of a flow the client was handed back: d its front's advance, nil when the lane wasn't sampled the
+-- tick before. Its run fields hold the last stretch. `out`: the lane still leads out.
+local function flow_tick(e, key, r, now, n, d, loader, out)
+  if d == nil then
+    r[RS], r[RD], r[RT] = now, 0, 0
+    return
+  elseif d > 0 then
+    if r[RT] == 0 or r[RT] >= HEARTBEAT then
+      r[RS], r[RD], r[RT] = now, 0, 0
+    end
+    r[RD], r[RT] = r[RD] + d, r[RT] + 1
+    r[MOVED] = now
+    if n > 0 or loader or not O.edge_empty_free then
+      return
+    end
+  elseif r[RT] > 0 and out then
+    push(e, key, r[RS], r[RD], r[RT])
+    r[OWNED], r[ENDED] = true, now
+    count("ef_ends")
+  end
+  r[RS], r[RD], r[RT], r[OPEN], r[FLOW], r[HB_T] = 0, 0, 0, false, false, 0
+end
+
 -- One lane sampled on `now`: three reads, the run bookkeeping.
-local function sample(e, key, r, line, gip, now)
+local function sample(e, key, r, line, gip, now, loader, out, gap)
   local n = #line
   if H.mark then H.mark(key, "edge_sample", n) end
   local p1, p2 = -1, -1
@@ -212,19 +292,14 @@ local function sample(e, key, r, line, gip, now)
     end
   end
   count("ef_samples")
-  if r[SAMPLED] == now - 1 and r[N] >= 0 then
-    local n0, a0, b0 = r[N], r[P1], r[P2]
-    local d = 0
-    if n0 > 0 then
-      if n == 0 then
-        d = a0 + 1
-      elseif p1 > a0 then
-        -- (the front item left: its place + 1, and the new front's advance from its place the tick before)
-        d = a0 + 1 + (b0 >= 0 and math.max(0, b0 - p1) or 0)
-      elseif p1 < a0 then
-        d = a0 - p1
-      end
+  if r[FLOW] and O.edge_flow_end then
+    local d = nil
+    if r[SAMPLED] == now - 1 and r[N] >= 0 then
+      d = gone(r[N], r[P1], r[P2], n, p1, p2, gap)
     end
+    flow_tick(e, key, r, now, n, d, loader, out)
+  elseif r[SAMPLED] == now - 1 and r[N] >= 0 then
+    local d = gone(r[N], r[P1], r[P2], n, p1, p2, gap)
     if d > 0 then
       local hb_on = O.edge_heartbeat
       if r[RS] == 0 then
@@ -236,7 +311,13 @@ local function sample(e, key, r, line, gip, now)
         r[HB_T] = tot_t
       end
       r[MOVED] = now
-      if not r[FLOW] then
+      if n == 0 and not r[FLOW] and not loader and O.edge_empty_free then
+        -- (edge_empty_free) The run's last item left and none stands behind it: the way out is free, nothing stopped. A closed
+        -- run would have the client hold the lane, and with it the next items still belts away.
+        push(e, key, r[RS], -2, r[RT])
+        r[OWNED], r[RS], r[RD], r[RT], r[OPEN], r[HB_T] = false, 0, 0, 0, false, 0
+        count("ef_emptied")
+      elseif not r[FLOW] then
         if tot_t >= LONG then
           push(e, key, r[RS], -2, r[RT])
           r[FLOW], r[OWNED] = true, false
@@ -294,6 +375,18 @@ local function flush(e, force)
   count("ef_msgs")
 end
 
+-- (edge_keep, over the cap) How much a lane leading out matters to the picture, 0 the most: it runs along the view's own rows or
+-- columns, so what it does wrong at its end moves back into view, and it is full, so a hole shows; 1 the first alone; 2 neither.
+local function rank(b, r, f)
+  local belt = b.belts[r[UNIT]][1]
+  local p, d = belt.position, belt.direction
+  local off = (d == defines.direction.east or d == defines.direction.west) and p.y - f.y or p.x - f.x
+  if math.abs(off) > f.vr then
+    return 2
+  end
+  return r[N] >= 3 and 0 or 1
+end
+
 -- Every tick (belt_sim.lua M.tick), this client's lanes leading out that moved lately.
 function M.tick(b)
   local e = b.ef
@@ -313,12 +406,13 @@ function M.tick(b)
     b.ef = nil
     return
   end
-  if pressure() >= EDGE_P or options.edge_shed() then
+  local kept = options.edge_kept() > 0
+  if (pressure() >= EDGE_P and not kept) or options.edge_shed() then
     if not e.shed then
       for _, key in ipairs(sorted_keys(e.lanes)) do
         hand_back(e, key, e.lanes[key], now)
       end
-      e.shed = true
+      e.shed, e.al = true, nil
       count("ef_shed")
     end
     flush(e, true)
@@ -330,22 +424,60 @@ function M.tick(b)
   local lean = O.edge_flow_lean
   -- Only lanes with work need ordering. Classify without emitting anything, then preserve
   -- the original hand-back, sampling and removal order, including ties at the cap.
-  local gone, idle, act = nil, nil, {}
-  for key, r in pairs(e.lanes) do
-    local belt_rec = b.belts[r[UNIT]]
+  local left, idle, act = nil, nil, {}
+  local ends, flows = O.edge_flow_end, {}
+  local some = O.edge_flow_list and not e.dirty and e.al and now - (e.all_t or -1e9) < ALL_EVERY and e.al or nil
+  if not some then
+    e.dirty, e.all_t, e.al = nil, now, nil
+    count("ef_all")
+  end
+  local k, key, r = 0, nil, nil
+  while true do
+    if some then
+      k = k + 1
+      key = some[k]
+      r = key and e.lanes[key]
+    else
+      key, r = next(e.lanes, key)
+    end
+    if not key then
+      break
+    end
+    local belt_rec = r and b.belts[r[UNIT]]
     local belt = belt_rec and belt_rec[1]
-    r[CAPPED] = nil
-    if now - r[SEEN] > SEEN_MAX or not (belt and belt.valid and b.lanes[key]) then
-      gone = gone or {}
-      gone[#gone + 1] = key
+    if r then
+      r[CAPPED] = nil
+      if kept and now - r[SEEN] > SEEN_MAX and belt and belt.valid and b.lanes[key]
+          and H.lane_out(b, belt_rec, r[UNIT], r[LINE], belt) then
+        -- (edge_keep: from level 1 on the watch reaches the belts off screen, the edge's, less often than SEEN_MAX; the
+        -- lane still leads out, so it isn't forgotten for that)
+        r[SEEN] = now
+      end
+    end
+    if not r then
+      -- (Forgotten since the last whole pass.)
+    elseif now - r[SEEN] > SEEN_MAX or not (belt and belt.valid and b.lanes[key]) then
+      left = left or {}
+      left[#left + 1] = key
     elseif now - r[MOVED] <= late then
       -- (edge_flow_lean: lanes skipped as flowing or empty don't consume `edge_flow_cap` slots from active lanes.)
-      if not (lean and (r[FLOW] or (r[N] == 0 and r[WN] == 0 and r[RS] == 0))) then
+      if ends and r[FLOW] then
+        flows[#flows + 1] = key
+      elseif not (lean and (r[FLOW] or (r[N] == 0 and r[WN] == 0 and r[RS] == 0))) then
         act[#act + 1] = key
       end
     elseif r[SAMPLED] >= 0 then
       idle = idle or {}
       idle[#idle + 1] = key
+    end
+  end
+  if O.edge_flow_list and not some then
+    e.al = {}
+    for j = 1, #act do
+      e.al[j] = act[j]
+    end
+    for j = 1, #flows do
+      e.al[#e.al + 1] = flows[j]
     end
   end
   if idle then
@@ -356,9 +488,20 @@ function M.tick(b)
     end
   end
   if cap > 0 and #act > cap then
-    -- (over the cap: the lanes that moved last first; the rest handed back)
+    -- (over the cap: with edge_keep the lanes that show first, then those that moved last; the rest handed back)
     local lanes = e.lanes
+    local f = storage.f3d.focus
+    local ranks = {}
+    if kept and f and tonumber(f.vr) then
+      for _, key in ipairs(act) do
+        ranks[key] = rank(b, lanes[key], f)
+      end
+    end
     table.sort(act, function(x, y)
+      local rx, ry = ranks[x] or 0, ranks[y] or 0
+      if rx ~= ry then
+        return rx < ry
+      end
       local mx, my = lanes[x][MOVED], lanes[y][MOVED]
       if mx ~= my then
         return mx > my
@@ -383,11 +526,28 @@ function M.tick(b)
     local lines = H.lines_of(belt, r[UNIT])
     local line = lines[r[LINE]]
     local f = H.fns(lines, r[LINE])
-    sample(e, key, r, line, f and f[2] or line.get_item_position, now)
+    local gap = O.edge_gap_tick and lines.v == 64 and ids_moved(r, line, f)
+    sample(e, key, r, line, f and f[2] or line.get_item_position, now, b.belts[r[UNIT]][14] == "loader", nil, gap)
   end
-  if gone then
-    table.sort(gone)
-    for _, key in ipairs(gone) do
+  if #flows > 0 then
+    -- (edge_flow_end: in what the cap leaves; one not sampled stays a flow, its end told by the client's reads as before.)
+    table.sort(flows)
+    for j = 1, cap > 0 and math.min(#flows, math.max(0, cap - #act)) or #flows do
+      local key = flows[j]
+      local r = e.lanes[key]
+      local belt_rec = b.belts[r[UNIT]]
+      local belt = belt_rec[1]
+      local lines = H.lines_of(belt, r[UNIT])
+      local line = lines[r[LINE]]
+      local f = H.fns(lines, r[LINE])
+      local gap = O.edge_gap_tick and lines.v == 64 and ids_moved(r, line, f)
+      sample(e, key, r, line, f and f[2] or line.get_item_position, now, belt_rec[14] == "loader",
+        H.lane_out(b, belt_rec, r[UNIT], r[LINE], belt), gap)
+    end
+  end
+  if left then
+    table.sort(left)
+    for _, key in ipairs(left) do
       local r = e.lanes[key]
       hand_back(e, key, r, now)
       e.lanes[key] = nil

@@ -28,6 +28,53 @@ local function data_of(e)
 end
 H.data_of = data_of
 
+-- Every error the mod's belt files catch with a pcall: a call the stand-in lacks is one, and it switches a shortcut or a whole path
+-- off without a word (get_contents and `valid` did: a change that added holes passed). H.refused: "file:line message" -> times;
+-- bs_offline.py ends with an error unless Factorio itself refuses that call too (its FACTORIO_REFUSES).
+H.refused = {}
+local WATCHED = { ["obs_cache.lua"] = true, ["spoilage.lua"] = true, ["registry.lua"] = true }
+function H.watch()
+  local plain, info = pcall, debug.getinfo
+  local function look(ok, ...)
+    if not ok then
+      local at = info(2, "Sl")  -- (look is called last: the pcall is no level of its own)
+      local file = at and at.short_src:match("[^/\\]+$") or "?"
+      if WATCHED[file] or file:find("^belt") then
+        local msg = tostring((...)):gsub("^.*%.lua:%d+: ", "")
+        local key = file .. ":" .. at.currentline .. " " .. msg
+        H.refused[key] = (H.refused[key] or 0) + 1
+      end
+    end
+    return ok, ...
+  end
+  pcall = function(f, ...)
+    local ok_and = table.pack(plain(f, ...))
+    return look(table.unpack(ok_and, 1, ok_and.n))
+  end
+end
+
+-- The recording's items: the fake knows few names, and the bridge gives an unknown one id 0, so lanes of two such kinds
+-- looked like lanes of one. (get_spoil_ticks: a method in 2.1, 0 for what doesn't spoil.)
+function H.add_items(names)
+  local protos = prototypes.item
+  local b = protos["iron-plate"]
+  for _, name in ipairs(names) do
+    if not rawget(protos, name) then
+      local p = {}
+      for k, v in pairs(b) do
+        p[k] = v
+      end
+      p.name = name
+      rawset(protos, name, setmetatable(p, getmetatable(b)))
+    end
+  end
+  for _, p in pairs(protos) do
+    if type(p) == "table" and rawget(p, "get_spoil_ticks") == nil then
+      rawset(p, "get_spoil_ticks", function() return 0 end)
+    end
+  end
+end
+
 -- A prototype named `name` of `base`'s kind (an inserter, a drill: the fake has few names).
 local function scaled_box(w, h, m)
   return { left_top = { x = -w / 2 + m, y = -h / 2 + m }, right_bottom = { x = w / 2 - m, y = h / 2 - m } }
@@ -67,9 +114,20 @@ local function along(m, q)
   return { x = fx(a * p0[1] + b * pm[1] + c * p1[1]), y = fx(a * p0[2] + b * pm[2] + c * p1[2]) }
 end
 
-local STACK_MT = { __index = function(_, k) error("LuaItemStack (bs_world) doesn't contain key " .. tostring(k), 2) end }
-local function stack(name, count)
-  return setmetatable({ valid_for_read = true, name = name, count = count, quality = { name = "normal" }, spoil_percent = 0,
+-- (`valid`, as measured in 2.1: only while the item stands on its line in the same place counted from the front.)
+local sorted_of
+local STACK_MT = { __index = function(t, k)
+  if k == "valid" then
+    if not rawget(t, "_key") then
+      return true  -- (an inserter's hand: valid while the inserter is, also empty)
+    end
+    local it = sorted_of(rawget(t, "_key"))[rawget(t, "_at")]
+    return it ~= nil and it[1] == rawget(t, "_uid")
+  end
+  error("LuaItemStack (bs_world) doesn't contain key " .. tostring(k), 2)
+end }
+local function stack(name, count, key, at, uid)
+  return setmetatable({ _key = key, _at = at, _uid = uid, valid_for_read = true, name = name, count = count, quality = { name = "normal" }, spoil_percent = 0,
     type = "item", health = 1 }, STACK_MT)
 end
 
@@ -79,7 +137,7 @@ local function items_of(key)
 end
 
 -- Contents front first (lowest position first), cached for the tick.
-local function sorted_of(key)
+function sorted_of(key)
   local c = H.cache[key]
   if c then
     return c
@@ -101,14 +159,26 @@ function H.make_line(e, key, m)
   end
   line.get_detailed_contents = function()
     local out = {}
-    for _, it in ipairs(sorted_of(key)) do
-      out[#out + 1] = { stack = stack(H.names[it[4]] or "iron-plate", it[3]), position = it[2] / 256, unique_id = it[1] }
+    for at, it in ipairs(sorted_of(key)) do
+      out[#out + 1] = { stack = stack(H.names[it[4]] or "iron-plate", it[3], key, at, it[1]), position = it[2] / 256, unique_id = it[1] }
     end
     return out
   end
   line.get_item_position = function(k)
     local it = assert(sorted_of(key)[k], "get_item_position: no item " .. tostring(k))
-    return it[2] / 256
+    return it[2] / 256, along(m, it[2] / 256)  -- (as in 2.1: the map position comes second)
+  end
+  line.get_contents = function()
+    local out, at = {}, {}
+    for _, it in ipairs(sorted_of(key)) do
+      local name = H.names[it[4]] or "iron-plate"
+      if not at[name] then
+        at[name] = { name = name, count = 0, quality = "normal" }
+        out[#out + 1] = at[name]
+      end
+      at[name].count = at[name].count + it[3]
+    end
+    return out
   end
   line.get_item_count = function()
     local n = 0
@@ -122,7 +192,7 @@ function H.make_line(e, key, m)
     __index = function(_, k)
       if type(k) == "number" then
         local it = assert(sorted_of(key)[k], "line[k]: no item " .. tostring(k))
-        return stack(H.names[it[4]] or "iron-plate", it[3])
+        return stack(H.names[it[4]] or "iron-plate", it[3], key, k, it[1])
       end
       error("LuaTransportLine (bs_world) doesn't contain key " .. tostring(k), 2)
     end,
@@ -215,6 +285,12 @@ function H.add_actor(a)
     d.mining_progress, d.bonus_mining_progress = 0, 0
   end
   d.drop_target = H.by_unit[a.dr or 0]
+  if a.dp then
+    d.drop_position = { x = a.dp[1] / 256, y = a.dp[2] / 256 }
+  end
+  if a.pp then
+    d.pickup_position = { x = a.pp[1] / 256, y = a.pp[2] / 256 }
+  end
   H.actors[#H.actors + 1] = e
   return e
 end
@@ -227,13 +303,32 @@ function H.set_actor(j, v)
   end
   local d = data_of(e)
   if d.type == "inserter" then
-    if v > 0 then
-      d.held_stack = stack("iron-plate", v)
-    else
-      d.held_stack = setmetatable({ valid_for_read = false }, STACK_MT)
+    -- (As measured in 2.1: a stack kept from held_stack goes on showing what the hand holds.)
+    local h, now = d.held_stack, v > 0 and stack(H.hand[j] or "iron-plate", v) or {}
+    h.valid_for_read = v > 0
+    for _, k in ipairs({ "name", "count", "quality", "spoil_percent", "type", "health" }) do
+      h[k] = rawget(now, k)
     end
   else
     d.mining_progress, d.bonus_mining_progress = v / 10000, 0
+  end
+end
+
+-- What the hands hold and where they are: {tick, actor, item (index into the recording's hand names, 0: empty), x, y, ...}; before set_actors.
+H.hand = {}
+function H.set_hands(row, names)
+  for i = 2, #row, 4 do
+    local j = row[i]
+    H.hand[j] = names[row[i + 1]] or H.hand[j]
+    data_of(H.actors[j]).held_stack_position = { x = row[i + 2] / 256, y = row[i + 3] / 256 }
+  end
+end
+
+-- The inserters' and drills' status: {tick, actor, status, ...}; `names`: the game's number (as text) -> name, the fake numbers them its own way.
+function H.set_working(row, names)
+  for i = 2, #row, 2 do
+    local name = names[tostring(row[i + 1])]
+    data_of(H.actors[row[i]]).status = name and rawget(defines.entity_status, name) or defines.entity_status.working
   end
 end
 

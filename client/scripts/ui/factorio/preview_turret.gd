@@ -196,6 +196,7 @@ func build(world: Node, holder: Node3D, model: String, play: bool) -> void:
 	speaker.name = "Speaker"
 	speaker.on = sound_on
 	sprites = SpriteFx.new()
+	sprites.in_scene = false  # the preview's own light, not the game's night
 	sprites.name = "Sprites"
 	weapons = WeaponFx.new()
 	weapons.name = "Weapons"

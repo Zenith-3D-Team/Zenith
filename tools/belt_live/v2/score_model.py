@@ -28,28 +28,7 @@ import topo  # noqa: E402
 SCORABLE_CATEGORIES = {"straight_packed", "stop_go", "curves", "undergrounds", "curve_ug_mix"}
 
 
-class V2Topo(topo.Topo):
-    """Topo subclass that properly joins underground-belt surface (#1/#2) to underground (#3/#4)."""
-
-    @staticmethod
-    def _joins(a: list[Any], b: list[Any]) -> bool:
-        if a[2] == "underground-belt" and a[3] == "output" and a[5] in (3, 4):
-            return False
-        if b[2] == "underground-belt" and b[3] == "output" and b[5] in (3, 4):
-            return False
-        if a[0] == b[0]:
-            return (
-                a[2] == "underground-belt"
-                and a[3] == "input"
-                and b[2] == "underground-belt"
-                and b[3] == "input"
-                and (a[5] + 2 == b[5])
-            )
-        if a[2] == "splitter" and a[5] <= 4:
-            return False
-        if b[2] == "splitter" and b[5] > 4:
-            return False
-        return True
+V2Topo = topo.V2Topo
 
 
 @dataclass

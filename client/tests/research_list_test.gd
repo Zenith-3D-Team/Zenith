@@ -214,10 +214,10 @@ func _ready() -> void:
 		w._refresh_tree()
 	_same(old, now, "search cleared")
 
-	# 7. Tooltips: worked out on hover, the same lines as the old build's.
+	# 7. Tooltips: worked out on hover, the same lines as the old list's (its costs worked out at build).
 	var s_old: TechSlot = old._slots["mining-productivity-3"]
 	var s_now: TechSlot = now._slots["mining-productivity-3"]
-	check(s_now.tip_lines.is_empty() and s_now.tip_fn.is_valid() and str(s_now.tip_fn.call()) == str(s_old.tip_lines),
+	check(s_now.tip_lines.is_empty() and s_now.tip_fn.is_valid() and str(s_now.tip_fn.call()) == str(s_old.tip_fn.call()),
 		"the tooltip worked out on hover equals the one made at build: %s" % [s_now.tip_fn.call()])
 	var tip: Control = s_now._make_custom_tooltip("")
 	check(tip != null, "and the slot's tooltip is made from it")

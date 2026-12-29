@@ -13,16 +13,23 @@ extends Node
 ##
 ## Command-line options (after `--`): --factorio-port=34200 --port=34201 --update-rate=0..3
 ## --factorio-host=<host> (a server on another PC, through its relay) --relay (the relay even on this PC)
+## --relay-password-file=<file> (that relay's password, one line)
 
 const Switches := preload("res://scripts/switches.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
+const ClientId := preload("res://scripts/net/client_id.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
+const ExitGuard := preload("res://scripts/menu/exit_guard.gd")
 ## (--belt-verify-summary) Whether the hello asks for the lane groups' summaries (belt_groups.gd's sum_on, live).
 const BeltGroupsSum := preload("res://scripts/world/belt_groups.gd")
 const BeltV2 := preload("res://scripts/world/belt_v2_adapter.gd")
+const ReplayHash := preload("res://scripts/debug/replay_hash.gd")
 
 signal welcomed(msg: Dictionary)
 signal message_received(msg: Dictionary)
 signal connection_lost
+## Resumed seamlessly after a silence timeout (TIMEOUT_MSEC) without a new `welcome` (`--silent-resume`).
+signal connection_resumed
 ## A console command's answer (`cmdr`), as soon as its datagram is read: ahead of the messages
 ## waiting for their turn (_drain hands out a few milliseconds of them a frame, so at a low frame
 ## rate a busy base's messages queue up for seconds, and the debug menu and a screenshot's pause
@@ -67,11 +74,16 @@ var decoratives := true
 ## How far (tiles) decoratives are drawn (main.gd, Graphics > Decorative distance): the hello's `dd`, so the
 ## bridge sends a chunk's decoratives only within it (and a margin), the rest as the view comes near. 0: not said.
 var decorative_distance := 0
+## How many chunks round the character are explored as it goes (main.gd, Graphics > Explored around you): the hello's
+## `chr`, said when it is more than the 2 that Factorio explores round a player.
+var reveal_radius := 2
 ## Ask for mods' windows in the hello (main.gd, from the Interface settings).
 var mod_windows := false
 ## The account this PC's Factorio plays under (main.gd, Paths.factorio_player_name), "" unknown: the
 ## hello's `pn`, so the player who joins with it takes over this client's character (L13).
 var factorio_player := ""
+## This Zenith's lasting id (client_id.gd), the hello's `cid`: the bridge gives its character back by it. "": not said.
+var client_id := ""
 ## Ask for inserter events (`ie`) in the hello (main.gd, from inserter_arms.gd's flags): 0 no, 1
 ## instead of the samples, 2 as well as them.
 var inserter_events := 0
@@ -105,6 +117,11 @@ var belt_verify_hand := false:
 			_send_hello()
 
 
+## (--belt-playback=live) The bridge's belt readings for the drawing (belt_items.gd), null without the switch.
+func belt_playback_source() -> RefCounted:
+	return _playback.source if BeltPlayback.wanted() else null
+
+
 func effective_verify_hand() -> bool:
 	return BeltV2.effective_verify_hand(Switches.args(), peer_hand_supported, _belt_verify_hand_override)
 ## (hello wlp) With --belt-walk-handover (belt_items.gd Job.walk_handover, live in the debug menu): while this
@@ -132,22 +149,47 @@ var bind_error := OK
 var connected := false
 ## True once the prototype dictionaries are complete ("ready" arrived).
 var world_ready := false
+## The bridge takes `throw` `si`: the artillery remote may aim at another surface (welcome `ra`).
+var remote_artillery := false
 ## The bridge mod's version from the last welcome ("" before one): a bug report lists it.
 var mod_version := ""
-## The save's name from the last welcome (`sid`; "" from a bridge without one): what the client
-## keeps per save, the look-only turns of buildings (visual_turns.gd, I9).
+## The save's name from the last welcome (`wid`, else `sid`; "" from a bridge without one): what the player
+## made in Zenith alone is kept under it: look-only turns (visual_turns.gd, I9), building models, pins.
 var save_id := ""
+## Whether the bridge takes requests for other slots than a module's (`modreq` with `role`), new in 0.3.4 like the welcome's
+## `wid`: one from before reads no role and would put them on the module slot of that number.
+var role_requests := true
+## The surface the 2D map plans on while map_planner.gd acts for it (its index; 0: the world's, nothing said), put into
+## the commands the bridge takes one with (the welcome's `psi`).
+var plan_si := 0
+## Whether the bridge takes that `si` (welcome `psi`): undo and redo send it for what was done on another surface.
+var surface_plans := false
+## Whether the last welcome's tick was behind the newest heard before it: a save was loaded, whose world is not
+## the one this client acted on (the same `sid` survives a load).
+var world_rewound := false
+var _high_tick := 0
+## The planning commands map_planner.gd sends a few a frame instead of all at once: put here while it is an Array.
+var plan_queue = null
+const PLAN_KINDS := {"build": true, "blueprint": true, "decon": true, "upgrade": true, "copy": true, "paste": true, "tile": true, "rails": true}
+## The name for this client's copies of the save's chunks and far view (welcome `sid`): a new one when the
+## bridge's version changes, as the counts those copies are checked against start over then.
+var cache_id := ""
 ## The furthest square subscription the bridge takes (welcome `sq`, chunks; world.gd's `sub`); 0: a
 ## bridge from before them, which takes a list of at most 625 chunks.
 var square_subs := 0
+## Trees' records say how each looks (welcome `tv`); false: an older bridge, or --tree-state=old.
+var tree_looks := false
 ## The add-on link's version from the last welcome (`ext`; 0: the bridge carries no add-on messages).
 var link_version := 0
+## Whether the bridge takes `chat` with `to` (`ct` in `welcome`): an older one would say a whisper to everybody.
+var chat_to := false
 ## The cue set from the game (`cue`, link.lua set_cue): -1 none.
 var cue_tick := -1
 ## Whether the bridge mod supports distant horizon `lod_sub` streams (`lod` in `welcome`).
 var lod_supported := false
-## `--distant-horizon=off` (`=0` / `=false`) stops the handshake from asking for `lod_sub` streams.
-var distant_horizon_enabled := _distant_horizon_arg()
+## The exploration mask needs the same handshake even when distant meshes are off.
+## In that case only the compact chart is requested, never terrain or entity detail.
+var distant_horizon_enabled := _distant_horizon_arg() or Switches.value("--uncharted-fog") not in ["old", "black"]
 
 
 static func _distant_horizon_arg() -> bool:
@@ -210,7 +252,14 @@ var _replay_virtual_usec := 0.0
 var _replay_wall0 := 0
 ## --belt-replay-pace=fast skips the hold to the recorded pace below (tools/belt_truth.py --replay-pace fast); recorded (default) holds.
 var _replay_hold := true
+## --belt-replay-jitter=<seed>: one frame in eight hands its datagrams over with the next frame's, as a live client's slow frames do; the
+## same seed gives the same replay.
+var _replay_jitter: RandomNumberGenerator = null
+var _replay_late := 0
 var _replay_done := false
+## (--belt-replay-end=<s>) A replay with no datagram handed over for this long ends the client; 0 = never.
+var _replay_end_sec := 0
+var _replay_told_msec := 0  # (when the last one was)
 var _replay_first := -1  # (the frame line the recording starts on: replay_restart's)
 ## (replay_restart) Set for the main scene's next welcome: a whole new world as a fresh client's first, not a same-save reconnect.
 var replay_fresh_welcome := false
@@ -322,6 +371,19 @@ var budget_fast_drain := Switches.on("--budget-fast-drain")
 ## says the welcome came (`w`) once it is read, not only once it is handled.
 ## off: as before.
 var resync_guard := true
+## --silent-resume=on|off (on): after TIMEOUT_MSEC without a packet (a long autosave or a slow PC
+## standing still), keep the world and keep saying `w` 1 until the next datagram comes. If its
+## datagram number (`dg`) carries on from the last (within NACK_MAX_GAP) and its tick isn't older
+## (and it isn't a new `welcome`), resume in place and recover any lost reliable messages by NACK
+## instead of dropping the world; otherwise fall back to `w` 0 as before. Off (or without datagram
+## numbers, or through the relay): always ask for a fresh welcome (`w` 0) on timeout.
+var silent_resume := true
+var _silent_resuming := false
+var _silent_tick := 0
+## A first datagram more ticks on than this after the silence is no standstill of the same game: the
+## bridge drops a client it has not heard for this long (session.lua TIMEOUT).
+const SILENT_MAX_TICKS := 600
+var silent_resumes := 0
 ## --belt-messages-first=on|off (on; the owner: belt logic is the last thing culled for performance): the belt
 ## simulation's updates (`bs`) are handled as they are read, before the other messages waiting, outside the
 ## messages' slice of the frame (handing one to belt_items.gd costs a few µs: it queues it for the belt job).
@@ -378,6 +440,7 @@ const PRIORITY_COMMANDS := {
 	"copy": true, "paste": true, "paste_settings": true, "undo": true, "redo": true,
 	"qb_set": true, "qb_sel": true, "qb_page": true,
 	"set_recipe": true, "set_bar": true, "set_inserter": true, "set_splitter": true, "set_switch": true,
+	"set_loader": true, "set_editor_entity": true,
 	"set_panel": true, "set_cb": true, "set_cc": true, "set_color": true, "set_lamp": true,
 	"set_desc": true, "set_speaker": true, "set_pump": true, "set_targets": true, "set_vehicle": true,
 	"set_artillery": true, "set_requests": true, "set_storage_filter": true, "set_chest_logistics": true,
@@ -389,16 +452,17 @@ const PRIORITY_COMMANDS := {
 	"repair": true, "pause": true, "focus": true, "sub": true, "bre": true, "nack": true,
 	"modreq": true, "unghost": true, "respawn": true, "flush": true, "spider_go": true,
 	"set_hub": true, "set_pad": true, "set_silo": true, "silo_launch": true, "set_collector": true,
-	"ride": true, "land": true, "plat_new": true, "plat_board": true, "plat_pause": true, "plat_go": true, "plat_sched": true,
-	"view": true, "research": true, "research_cancel": true, "bp_page": true, "bp_del": true, "bp_set": true,
+	"ride": true, "land": true, "plat_new": true, "plat_board": true, "plat_pause": true, "plat_del": true, "plat_name": true,
+	"view": true, "research": true, "research_cancel": true, "research_move": true, "bp_page": true, "bp_del": true, "bp_set": true,
 	"tag_add": true, "tag_del": true, "mpress": true, "mset": true,
 	"filter_copy": true, "filter_paste": true,
 	"toggle_entity": true,
 }
 const ME_MESSAGES := {"me": true}
 const PRIO_MESSAGES := {
-	"gui": true, "slots": true, "inv": true, "qb": true, "cq": true, "mnd": true, "pku": true, "msg": true,
+	"gl": true, "gui": true, "slots": true, "inv": true, "qb": true, "cq": true, "mnd": true, "pku": true, "msg": true,
 	"shot": true, "guns": true, "bp_ok": true, "clip": true, "eq": true, "hist": true, "craftable": true, "cmdr": true,
+	"won": true, "spks": true,
 }
 const LIVE_FAST_MESSAGES := {"ie": true, "mv": true, "rb": true, "pj": true, "afx": true, "hp": true}
 const SINGLE_SNAPSHOT_MESSAGES := {"cq": true, "al": true, "sky": true}
@@ -523,9 +587,14 @@ var _keepalive := PackedByteArray()
 var _keepalive_msec := 0
 var _last_packet_msec := 0  # the last message handled
 var _last_read_msec := 0  # the last datagram read
+var _arrived_msec := 0  # (under _io_mutex) the last datagram the I/O thread took from the socket
 ## Reasons the game was paused on purpose (a screenshot's pause): a tick-paused game runs no on_tick,
 ## so the bridge sends nothing until it resumes, and that silence isn't a lost connection.
 var _quiet_by := {}
+## (hold_sends, under _io_mutex) The game is paused for the Esc menu: what the client says by itself again and again isn't
+## sent. A paused bridge reads nothing, and it would all be handled in the first tick after.
+var _sends_held := false
+const HELD_SENDS := {"hello": true, "ups": true, "bre": true, "gre": true}
 var _last_resync_msec := -100000
 ## 0 none, 1 chunks, 2 full. Sent after the frame's packets are handled, so the chunk list
 ## sees what arrived after the gap, and kept through the cooldown, so packets lost in the middle
@@ -552,18 +621,21 @@ var keepalives := 0
 ## each as a frame: 4 bytes of length (big-endian), then the datagram as it was; commands go back the
 ## same way (docs/PROTOCOL.md, "Over the network"). TCP, not UDP: the bridge's datagrams are up to 60 KB,
 ## some 40 IP fragments each across a network, and a lost fragment loses the whole datagram. The client
-## says RELAY_GAME first; the relay answers the same, or RELAY_REFUSED and a frame saying why. Everything
+## says what it is first (relay_door.gd); the relay answers the same, or a refusal saying why. Everything
 ## above the transport (hello, sequencing, resyncs) is as over UDP. A dropped connection is made again
 ## (at once, then every RELAY_RETRY_MSEC), the last hello first: the relay finds the session's port to
 ## the bridge by its sid and gives it back, so the bridge sees nothing change.
-const RELAY_GAME := "ZRL1"
-const RELAY_REFUSED := "ZRL!"
+const NetAddress := preload("res://scripts/net/net_address.gd")
+const RelayDoor := preload("res://scripts/net/relay_door.gd")
 const RELAY_RETRY_MSEC := 2000
 const RELAY_BACK_MSEC := 250
 const RELAY_CONNECT_MSEC := 5000
 const RELAY_MAX_FRAME := 1 << 20
-## Addresses of this PC: the bridge is reached over UDP. Any other host is a server on another PC.
-const THIS_PC := ["127.0.0.1", "localhost", "::1"]
+## The relay's password (front_end.gd asks for it, --relay-password-file= reads it), "": none.
+var relay_password := ""
+## The public address the player has just agreed to (front_end.gd); any other public one is refused.
+var public_ok := ""
+var _relay_door: RelayDoor = null
 ## --relay: through a relay even at an address on this PC (tests, trying the relay on one PC).
 var relay_forced := false
 ## True while connected through a relay (connect_to decides).
@@ -573,6 +645,8 @@ var _relay_open := false  # between connect_to and disconnect_from
 var _relay_in := PackedByteArray()
 var _relay_out := PackedByteArray()
 var _relay_greeted := false
+## The relay hasn't asked for the password's proof yet: nothing may go before it.
+var _relay_shut := false
 var _relay_tuned := false
 var _relay_started := 0
 var _relay_retry_at := 0
@@ -583,6 +657,7 @@ var _relay_state := ""
 
 
 func _ready() -> void:
+	ExitGuard.watch_tree(get_tree())
 	NativeLibrary.ensure()  # early, on the main thread, for whatever looks for its classes later
 	MainCores.start()  # --main-cores: this (main) thread and the render thread onto the big cores
 	for arg in Switches.args():
@@ -592,6 +667,12 @@ func _ready() -> void:
 			factorio_host = arg.get_slice("=", 1).strip_edges()
 		elif arg == "--relay":
 			relay_forced = true
+		elif arg.begins_with("--relay-password-file="):
+			relay_password = FileAccess.get_file_as_string(arg.get_slice("=", 1)).strip_edges()
+			if relay_password.contains("\n"):
+				relay_password = ""
+			if relay_password == "":
+				push_warning("bridge: no relay password in the file of --relay-password-file")
 		elif arg.begins_with("--port="):
 			listen_port = int(arg.get_slice("=", 1))
 		elif arg.begins_with("--update-rate="):
@@ -608,6 +689,8 @@ func _ready() -> void:
 				_sends_log = FileAccess.open(arg.get_slice("=", 1) + ".sends.jsonl", FileAccess.WRITE)
 		elif arg.begins_with("--belt-replay="):
 			_replay_load(arg.get_slice("=", 1))
+		elif arg.begins_with("--belt-replay-end="):
+			_replay_end_sec = maxi(0, int(arg.get_slice("=", 1)))
 		elif arg.begins_with("--belt-replay-log="):
 			_sends_log = FileAccess.open(arg.get_slice("=", 1), FileAccess.WRITE)
 		elif arg.begins_with("--udp-trace="):
@@ -628,6 +711,8 @@ func _ready() -> void:
 			drain_head_again = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--resync-guard="):
 			resync_guard = arg.get_slice("=", 1) != "off"
+		elif arg.begins_with("--silent-resume="):
+			silent_resume = arg.get_slice("=", 1) != "off"
 		elif arg.begins_with("--message-catchup-msec="):
 			catchup_usec = maxi(0, int(arg.get_slice("=", 1))) * 1000
 		elif arg.begins_with("--belt-messages-first="):
@@ -733,6 +818,8 @@ func connect_to(host: String, port: int, listen: int) -> void:
 	factorio_port = port
 	listen_port = listen
 	_session = "%d-%d" % [int(Time.get_unix_time_from_system()), randi() % 1000000]
+	if client_id == "":
+		client_id = ClientId.mine()
 	via_relay = through_relay(host)
 	if via_relay:
 		# Nothing to bind: the I/O thread connects to the relay (and again whenever the link drops).
@@ -765,7 +852,7 @@ func connect_to(host: String, port: int, listen: int) -> void:
 
 ## Whether `host` is this PC, where the bridge's own UDP port is reached directly.
 static func is_this_pc(host: String) -> bool:
-	return host.strip_edges().to_lower() in THIS_PC or host.begins_with("127.")
+	return host.strip_edges().to_lower() == "localhost" or NetAddress.kind(host.strip_edges()) == "pc"
 
 
 ## Whether connect_to(host, ...) goes through a relay: a host other than this PC, or --relay.
@@ -824,11 +911,14 @@ func disconnect_from() -> void:
 	connected = false
 	world_ready = false
 	link_version = 0
+	chat_to = false
 	cue_tick = -1
 	lod_supported = false
 	bind_error = OK
 	server_tick = 0
 	newest_tick = 0
+	work_budget = {}  # the last world's load report (`wb`): the next one isn't busy until it says so
+	work_budget_msec = 0
 	_io_mutex.lock()
 	_outbox.clear()
 	_outbox_prio.clear()
@@ -868,11 +958,15 @@ func disconnect_from() -> void:
 	_full_wait = false
 	_full_welcome_read = false
 	_welcome_read = false
+	_silent_resuming = false
+	_silent_tick = 0
 	_stale_until = 0
 	_last_packet_msec = 0
 	_last_read_msec = 0
+	_arrived_msec = 0
 	last_reliable_msec = 0
 	_quiet_by.clear()
+	_sends_held = false
 	_holding = false
 	_clear_held()
 	_eprops_join = PartsJoin.new()
@@ -888,7 +982,7 @@ func _io_loop() -> void:
 		_outbox_prio = []
 		_outbox = []
 		var again := PackedByteArray()
-		if not _keepalive.is_empty() and Time.get_ticks_msec() - _keepalive_msec >= KEEPALIVE_MSEC:
+		if not _keepalive.is_empty() and not _sends_held and Time.get_ticks_msec() - _keepalive_msec >= KEEPALIVE_MSEC:
 			again = _keepalive  # the main thread is in a long frame: the bridge mustn't drop this client
 			_keepalive_msec = Time.get_ticks_msec()
 			keepalives += 1
@@ -928,6 +1022,7 @@ func _io_loop() -> void:
 				_record_flush_usec = Time.get_ticks_usec()
 		if not got.is_empty():
 			_io_mutex.lock()
+			_arrived_msec = Time.get_ticks_msec()
 			_inbox.append_array(got)
 			_inbox_usec.append_array(when)
 			_io_mutex.unlock()
@@ -946,22 +1041,30 @@ func _relay_poll(got: Array[PackedByteArray], when: PackedInt64Array) -> void:
 	if _relay == null:
 		if now < _relay_retry_at:
 			return
+		# A name is looked up anew each time, and what is connected to is the address that was checked.
+		var ip := NetAddress.look_up(factorio_host)
+		var where := NetAddress.kind(ip)
+		if where == "":
+			_relay_lost("can't find %s" % factorio_host)
+			return
+		if where == "public" and ip != public_ok:
+			_relay_lost("refused: " + NetAddress.REFUSED % factorio_host, 5000)
+			return
 		_relay = StreamPeerTCP.new()
 		_relay_in = PackedByteArray()
 		_relay_greeted = false
 		_relay_tuned = false
-		_relay_started = now
-		var err := _relay.connect_to_host(factorio_host, factorio_port)
+		_relay_started = Time.get_ticks_msec()
+		var err := _relay.connect_to_host(ip, factorio_port)
 		if err != OK:
 			_relay_lost("can't reach %s:%d (error %d)" % [factorio_host, factorio_port, err])
 			return
 		# Said first, so the relay knows this is Zenith; then the last hello, so it picks this session's port.
-		_relay_out = RELAY_GAME.to_ascii_buffer()
-		_io_mutex.lock()
-		var last_hello := _relay_hello
-		_io_mutex.unlock()
-		if not last_hello.is_empty():
-			_relay_out.append_array(_relay_frame(last_hello))
+		_relay_door = RelayDoor.new(RelayDoor.GAME, relay_password)
+		_relay_out = _relay_door.first()
+		_relay_shut = relay_password != ""
+		if not _relay_shut:
+			_relay_say_hello()
 	_relay.poll()
 	var status := _relay.get_status()
 	if status == StreamPeerTCP.STATUS_CONNECTING:
@@ -969,7 +1072,9 @@ func _relay_poll(got: Array[PackedByteArray], when: PackedInt64Array) -> void:
 			_relay_lost("no answer from %s:%d" % [factorio_host, factorio_port])
 		return
 	if status != StreamPeerTCP.STATUS_CONNECTED:
-		_relay_lost("connection closed" if _relay_greeted else "can't connect to %s:%d" % [factorio_host, factorio_port])
+		_relay_lost("connection closed" if _relay_greeted
+			else "refused: " + RelayDoor.OLD_RELAY if _relay_tuned and relay_password != ""
+			else "can't connect to %s:%d" % [factorio_host, factorio_port])
 		return
 	if not _relay_tuned:
 		_relay_tuned = true
@@ -992,20 +1097,25 @@ func _relay_poll(got: Array[PackedByteArray], when: PackedInt64Array) -> void:
 		return
 	var at := 0
 	if not _relay_greeted:
-		if _relay_in.size() < 4:
-			return
-		var said := _relay_in.slice(0, 4).get_string_from_ascii()
-		if said == RELAY_REFUSED:
-			if _relay_in.size() < 8 or _relay_in.size() < 8 + _frame_size(_relay_in, 4):
+		var said := _relay_door.read(_relay_in)
+		match str(said[0]):
+			"prove":
+				_relay_in = _relay_in.slice(int(said[1]))
+				_relay_out.append_array(said[2])
+				_relay_shut = false
+				_relay_say_hello()
 				return
-			var why := _relay_in.slice(8, 8 + _frame_size(_relay_in, 4)).get_string_from_utf8()
-			_relay_lost("refused: " + why, 5000)
-			return
-		if said != RELAY_GAME:
-			_relay_lost("refused: %s:%d isn't a Zenith relay" % [factorio_host, factorio_port], 5000)
-			return
+			"refused":
+				# (Said again too often, a wrong password shuts this computer out for a minute: server/relay.py TRIES.)
+				_relay_lost("refused: " + str(said[2]), 30000 if RelayDoor.asks_password(str(said[2])) else 5000)
+				return
+			"not":
+				_relay_lost("refused: %s:%d isn't a Zenith relay" % [factorio_host, factorio_port], 5000)
+				return
+			"wait":
+				return
 		_relay_greeted = true
-		at = 4
+		at = int(said[1])
 		_set_relay_state("connected")
 	while _relay_in.size() - at >= 4:
 		var size := _frame_size(_relay_in, at)
@@ -1025,6 +1135,14 @@ func _relay_poll(got: Array[PackedByteArray], when: PackedInt64Array) -> void:
 ## The big-endian length at `at`.
 static func _frame_size(buf: PackedByteArray, at: int) -> int:
 	return (buf[at] << 24) | (buf[at + 1] << 16) | (buf[at + 2] << 8) | buf[at + 3]
+
+
+func _relay_say_hello() -> void:
+	_io_mutex.lock()
+	var last_hello := _relay_hello
+	_io_mutex.unlock()
+	if not last_hello.is_empty():
+		_relay_out.append_array(_relay_frame(last_hello))
 
 
 static func _relay_frame(data: PackedByteArray) -> PackedByteArray:
@@ -1053,7 +1171,7 @@ func _relay_lost(why: String, retry := RELAY_RETRY_MSEC) -> void:
 ## (the goodbye in disconnect_from), if the link is up. Commands may follow the greeting before the
 ## relay answers it: it reads them in order.
 func _relay_put(data: PackedByteArray) -> void:
-	if _relay == null:
+	if _relay == null or _relay_shut:
 		return  # not connected: lost, as a datagram would be (the relay is greeted first, so it may follow)
 	_relay_out.append_array(_relay_frame(data))
 	if _io_thread == null:
@@ -1136,6 +1254,7 @@ func _stop_io() -> void:
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	ModGraphics.poll()
 	if _alt_off_remaining > 0.0:
 		_alt_off_remaining -= delta
@@ -1172,6 +1291,10 @@ func _process(delta: float) -> void:
 			_frame_line += 1
 	if replay_on:
 		_replay_step()
+		if _replay_end_sec > 0 and _replay_told_msec > 0 and Time.get_ticks_msec() - _replay_told_msec > _replay_end_sec * 1000:
+			print("[belt-replay] no datagram for %d s: the client ends" % _replay_end_sec)
+			_replay_told_msec = 0
+			get_tree().quit(3)
 	if _sends_log != null:
 		_sends_flush(_replay_line - 1 if replay_on else _frame_line - 1)
 	if not _holding and not _hold_kinds.is_empty():
@@ -1180,12 +1303,14 @@ func _process(delta: float) -> void:
 	# A new session's mod starts at 0, and keeps the level through a resync: sent after each
 	# handshake unless it is 0 and was never anything else.
 	if not world_ready:
-		_rate_sent = -1 if _rate_sent > 0 or update_rate > 0 else 0
+		if not _silent_resuming:
+			_rate_sent = -1 if _rate_sent > 0 or update_rate > 0 else 0
 	elif _rate_sent != update_rate:
 		_rate_sent = update_rate
 		send({"t": "rate", "l": update_rate})
 	if not world_ready:
-		_alt_sent = 0
+		if not _silent_resuming:
+			_alt_sent = 0
 	elif _alt_sent != alt_contents:
 		_alt_sent = alt_contents
 		var altc := {"t": "altc", "on": 1 if alt_contents > 0 else 0, "g": alt_contents}
@@ -1228,6 +1353,16 @@ func _route_parsed(parsed: Array) -> void:
 func _route_entry(entry: Array) -> void:
 	stats["packets"] += 1
 	stats["bytes"] += int(entry[0])
+	var k := int(entry[4])
+	var dg := int(entry[6])
+	if _silent_resuming:
+		if not _resolve_silent_resume(entry[1] as Array, dg, k):
+			if int(entry[3]) > 0:
+				stats["bad_json"] = int(stats.get("bad_json", 0)) + int(entry[3])
+			if int(entry[9]) > 0:
+				stats["bad_frames"] = int(stats.get("bad_frames", 0)) + int(entry[9])
+			_count_datagram(dg, int(entry[0]), k, int(entry[7]), entry[8])
+			return
 	var read_at := int(entry[7]) if int(entry[7]) > 0 else Time.get_ticks_usec()
 	if belt_messages_first or priority_queue:
 		_route(entry[1], entry[2], read_at)
@@ -1242,28 +1377,128 @@ func _route_entry(entry: Array) -> void:
 		stats["bad_json"] = int(stats.get("bad_json", 0)) + int(entry[3])
 	if int(entry[9]) > 0:
 		stats["bad_frames"] = int(stats.get("bad_frames", 0)) + int(entry[9])
-	var k := int(entry[4])
 	# A tick far behind the newest is a save loaded (or a new session): start from it.
 	if k > newest_tick or (k >= 0 and k < newest_tick - 3600):
 		newest_tick = k
 	for answer: Dictionary in entry[5]:
 		answer_read.emit(answer)
-	_count_datagram(int(entry[6]), int(entry[0]), k, int(entry[7]), entry[8])
+	_count_datagram(dg, int(entry[0]), k, int(entry[7]), entry[8])
 
 
 ## Nothing handled for TIMEOUT_MSEC (and no pause on purpose): the connection is lost.
 func _check_timeout() -> void:
-	if connected and _quiet_by.is_empty() and Time.get_ticks_msec() - _last_packet_msec > TIMEOUT_MSEC:
+	if replay_on and not _replay_done:
+		return  # (the recording is handed over on this thread: a slow frame is not a silence)
+	if connected and _quiet_by.is_empty() and Time.get_ticks_msec() - _last_packet_msec > TIMEOUT_MSEC and not _arrived_lately():
+		var can_resume := silent_resume and not via_relay and world_ready and _dg_expected >= 1
 		connected = false
 		world_ready = false
-		_welcome_read = false  # the hello asks for the welcome again (w 0)
-		_nack_pending.clear()
-		_nack_expired.clear()
-		_reorder_clear()
+		if can_resume:
+			_silent_resuming = true
+			_silent_tick = maxi(newest_tick, server_tick)
+			_welcome_read = true
+		else:
+			_silent_resuming = false
+			_silent_tick = 0
+			_welcome_read = false  # the hello asks for the welcome again (w 0)
+		if silent_resume and not can_resume:
+			_seq_connected = false
+			_seq_world_ready = false
+			_hello_msec = -100000
+			_hello_timer = HELLO_INTERVAL
+			_io_mutex.lock()
+			_keepalive = PackedByteArray()
+			_relay_hello = PackedByteArray()
+			_io_mutex.unlock()
+		# (--silent-resume) A resume keeps the lost packets' books: one asked for before the silence
+		# and sent again after it would else pass for a reloaded game.
+		if not _silent_resuming:
+			_drop_loss_books()
 		_live_waiting.clear()
 		_lod_waiting.clear()
 		_lod_at = 0
 		connection_lost.emit()
+
+
+## (--silent-resume) Whether a datagram came within TIMEOUT_MSEC although nothing was handled: after a long frame of the
+## client's own (a first start's shaders) the game's messages may still wait to be read, and that is no silence of the game.
+func _arrived_lately() -> bool:
+	_io_mutex.lock()
+	var at := _arrived_msec
+	_io_mutex.unlock()
+	return silent_resume and at > 0 and Time.get_ticks_msec() - at <= TIMEOUT_MSEC
+
+
+## (--silent-resume) First datagram after a silence timeout: if it carries a fresh `welcome`, let the
+## normal handshake run; if its datagram number `dg` carries on from `_dg_expected` (within NACK_MAX_GAP),
+## its tick `k` is not older than `_silent_tick` nor over SILENT_MAX_TICKS past it, and any reliable `r` stays within NACK recovery,
+## resume in place without dropping the world; otherwise fall back to `w` 0 immediately.
+func _resolve_silent_resume(msgs: Array, dg: int, k: int) -> bool:
+	if msgs.is_empty() and dg < 0:
+		return false
+	for msg: Variant in msgs:
+		if msg is Dictionary and str((msg as Dictionary).get("t", "")) == "welcome":
+			_silent_resuming = false
+			_silent_tick = 0
+			_drop_loss_books()
+			return true
+	var ok := dg >= 1 and _dg_expected >= 1 and dg >= _dg_expected and dg - _dg_expected <= NACK_MAX_GAP
+	if ok and (k < 0 or k < _silent_tick or k - _silent_tick > SILENT_MAX_TICKS):
+		ok = false
+	if ok:
+		var min_r := -1
+		for msg: Variant in msgs:
+			if msg is Dictionary and (msg as Dictionary).has("r"):
+				var r := _int_or((msg as Dictionary)["r"], -1)
+				if r < _expected_r:
+					if _nack_pending.has(r) or _nack_expired.has(r):
+						continue  # (asked for before the silence)
+					ok = false
+					break
+				if min_r < 0 or r < min_r:
+					min_r = r
+		if ok and min_r >= 0 and min_r - _expected_r > NACK_MAX_GAP:
+			ok = false
+	if not ok:
+		_abort_silent_resume()
+		return false
+	_silent_resuming = false
+	_silent_tick = 0
+	connected = true
+	world_ready = true
+	_seq_connected = true
+	_seq_world_ready = true
+	_welcome_read = true
+	_last_packet_msec = Time.get_ticks_msec()
+	last_reliable_msec = _last_packet_msec
+	# What was asked for before the silence has its wait from now, not from before it.
+	for r: int in _nack_pending:
+		_nack_pending[r] = _last_packet_msec
+	for r: int in _nack_expired:
+		_nack_expired[r] = _last_packet_msec
+	_reorder_since = _last_packet_msec
+	silent_resumes += 1
+	connection_resumed.emit()
+	return true
+
+
+func _abort_silent_resume() -> void:
+	_silent_resuming = false
+	_silent_tick = 0
+	_welcome_read = false
+	_seq_connected = false
+	_seq_world_ready = false
+	_dg_expected = -1
+	_drop_loss_books()
+	_hello_msec = Time.get_ticks_msec()
+	_hello_timer = 0.0
+	_send_hello()
+
+
+func _drop_loss_books() -> void:
+	_nack_pending.clear()
+	_nack_expired.clear()
+	_reorder_clear()
 
 
 ## The handshake's end lost: prototypes still incomplete and nothing reliable read for
@@ -1278,7 +1513,7 @@ func _check_handshake_stall(now: int) -> void:
 
 
 func _check_nack_timeouts() -> void:
-	if not nack_enabled or not connected:
+	if not nack_enabled or not connected or _sends_held:
 		return
 	if _reorder.is_empty() and _nack_expired.is_empty() and _nack_pending.is_empty():
 		return
@@ -1336,6 +1571,9 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const MessageDecode := preload("res://scripts/net/message_decode.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
+const BeltPlayback := preload("res://scripts/net/belt_playback.gd")
+const MachineState := preload("res://scripts/net/machine_state.gd")
+var _playback := BeltPlayback.new()
 const BACKLOG_MESSAGES := 300
 ## This frame's message handling, in µs, for world.gd's share of the frame.
 var frame_handle_usec := 0
@@ -1503,6 +1741,8 @@ func _check_reliable_seq(msg: Dictionary, t: String) -> bool:
 				return false
 	var arr: Array = res as Array
 	if bool(arr[4]):
+		_silent_resuming = false
+		_silent_tick = 0
 		if resync_guard:
 			_full_welcome_read = _full_wait
 			_stale_until = _waiting.size()
@@ -1641,6 +1881,21 @@ func _waiting_kind_append(msg: Variant, _t: String) -> void:
 func _waiting_kind_out(idx: int) -> void:
 	if idx < _waiting_kind.size() and _waiting_kind[idx] == WK_SNAPSHOT:
 		_waiting_snaps = maxi(0, _waiting_snaps - 1)
+
+
+func _note_welcome_tick(k: int) -> void:
+	world_rewound = k >= 0 and k < _high_tick
+	if k >= 0:
+		_high_tick = k
+
+
+## The welcome's two names for the save. A bridge from before 0.3.4 sends only `sid`, and `wid` starts out as the
+## `sid` the save's first client had then, so what that client kept under it is found again (a further one's isn't).
+func _name_save(msg: Dictionary) -> void:
+	cache_id = str(msg.get("sid", ""))
+	save_id = str(msg.get("wid", cache_id))
+	role_requests = msg.has("wid")
+	surface_plans = int(msg.get("psi", 0)) == 1
 
 
 ## The cue from the game (welcome `cue`, message `cue`): kept, and told when it changed.
@@ -2141,13 +2396,24 @@ func receive(packet: PackedByteArray) -> void:
 	stats["bytes"] += packet.size()
 	var read := _read_datagram(null, null, packet)
 	_count_bad(read)
-	for msg: Dictionary in read[0]:
+	var msgs: Array = read[0]
+	var dg := int(read[3])
+	var k := -1
+	for msg: Dictionary in msgs:
+		k = maxi(k, _int_or(msg.get("k"), -1))
+	if _silent_resuming:
+		if not _resolve_silent_resume(msgs, dg, k):
+			_count_datagram(dg, packet.size(), k, 0, {})
+			return
+	for msg: Dictionary in msgs:
 		var mt := str(msg.get("t", ""))
 		if reorder_direct_on and _reorder_direct(msg, mt):
 			_handle(msg)
 			continue
 		for e: Array in _reorder_in(msg, mt, 0, 0):
 			_handle(e[0])
+	if silent_resume:
+		_count_datagram(dg, packet.size(), k, 0, {})
 
 
 ## A JSON number as an int, or `default` for anything else. Packets come from a local port any
@@ -2227,8 +2493,13 @@ func _replay_load(path: String) -> void:
 			_replay_fps = int(arg.get_slice("=", 1))
 		elif arg == "--belt-replay-pace=fast":
 			_replay_hold = false
+		elif arg.begins_with("--belt-replay-jitter="):
+			_replay_jitter = RandomNumberGenerator.new()
+			_replay_jitter.seed = int(arg.get_slice("=", 1))
+	FrameBudget.whole = not Switches.args().has("--belt-replay-lockstep=off")
 	route_budget_usec = 0  # (the recorded routing is handed over as it was: nothing deferred by this frame's time)
 	replay_on = true
+	ReplayHash.setup()
 	print("[belt-replay] %d datagrams, %d frames from frame line %d, fixed fps %d%s" % [_replay_offs.size() / 2,
 		_replay_routes.size(), first, _replay_fps, "" if _replay_fps > 0 else " (none: deltas are this PC's, not the recording's)"])
 
@@ -2270,6 +2541,8 @@ func _clear_session_state() -> void:
 	_full_wait = false
 	_full_welcome_read = false
 	_welcome_read = false
+	_silent_resuming = false
+	_silent_tick = 0
 	_stale_until = 0
 	_dg_expected = -1
 	peer_hand_supported = true
@@ -2301,6 +2574,7 @@ func replay_restart(sends_path := "") -> bool:
 	_clear_session_state()
 	_replay_line = _replay_first
 	_replay_dg = 0
+	_replay_late = 0
 	_replay_virtual_usec = 0.0
 	_replay_wall0 = 0
 	_replay_done = false
@@ -2329,7 +2603,11 @@ func _replay_step() -> void:
 		return
 	if _replay_wall0 == 0:
 		_replay_wall0 = Time.get_ticks_usec()
-	var n := _replay_routes[_replay_line]
+	var n := _replay_late + _replay_routes[_replay_line]
+	_replay_late = 0
+	if _replay_jitter != null and _replay_line + 1 < _replay_routes.size() and _replay_jitter.randi_range(0, 7) == 0:
+		_replay_late = n
+		n = 0
 	var parsed: Array = []
 	var now := Time.get_ticks_usec()
 	for i in n:
@@ -2341,6 +2619,7 @@ func _replay_step() -> void:
 		parsed.append(_parse_entry(null, null, packet, now))
 	if not parsed.is_empty():
 		_last_read_msec = Time.get_ticks_msec()
+		_replay_told_msec = _last_read_msec
 		_route_parsed(parsed)
 	_replay_virtual_usec += _replay_deltas[_replay_line] * 1000000.0
 	_replay_line += 1
@@ -2418,6 +2697,13 @@ func send_bre(keys: Variant, levels: Variant = null) -> void:
 
 
 func send(cmd: Dictionary) -> void:
+	if _sends_held and HELD_SENDS.has(str(cmd.get("t", ""))):
+		return
+	if plan_si > 0 and PLAN_KINDS.has(str(cmd.get("t", ""))) and not cmd.has("si"):  # (an undo names its own)
+		cmd["si"] = plan_si
+	if plan_queue is Array and PLAN_KINDS.has(str(cmd.get("t", ""))):
+		(plan_queue as Array).append(cmd)
+		return
 	if OS.get_thread_caller_id() == OS.get_main_thread_id():
 		command_sent.emit(cmd)  # the parse thread's nacks go unseen (handlers touch nodes)
 	if capture != null:
@@ -2430,7 +2716,9 @@ func send(cmd: Dictionary) -> void:
 		_sends_mutex.lock()
 		_sends_count[st] = int(_sends_count.get(st, 0)) + 1
 		if SENDS_KEPT_WHOLE.has(st):
-			_sends_whole.append(cmd.duplicate(true))
+			var kept := cmd.duplicate(true)
+			kept.erase("cid")  # (whoever has it gets this player's character: client_id.gd)
+			_sends_whole.append(kept)
 		_sends_mutex.unlock()
 	var data := JSON.stringify(cmd).to_utf8_buffer()
 	var is_prio := priority_queue and bool(_queue_native().is_priority_command(str(cmd.get("t", ""))))
@@ -2467,6 +2755,35 @@ func expect_quiet(reason: String, on: bool) -> void:
 		_quiet_by[reason] = true
 	elif _quiet_by.erase(reason):
 		_last_packet_msec = Time.get_ticks_msec()
+
+
+## For `reason`, or for any.
+func quiet_expected(reason := "") -> bool:
+	return not _quiet_by.is_empty() if reason == "" else _quiet_by.has(reason)
+
+
+## Whether a datagram has come after `msec` (Time.get_ticks_msec()).
+func heard_since(msec: int) -> bool:
+	return _last_read_msec > msec
+
+
+## See _sends_held. Let go: one hello at once, and what was asked for again just before the pause gets its whole wait anew.
+func hold_sends(on: bool) -> void:
+	if on == _sends_held:
+		return
+	_io_mutex.lock()
+	_sends_held = on
+	_io_mutex.unlock()
+	if on:
+		return
+	var now := Time.get_ticks_msec()
+	_reorder_since = now
+	for waiting: Dictionary in [_nack_pending, _nack_expired]:
+		for r: int in waiting:
+			waiting[r] = now
+	if connected:
+		_hello_msec = now
+		_send_hello()
 
 
 ## The wait before the next full resync: FULL_RESYNC_COOLDOWN_MSEC, doubled for each one already asked
@@ -2516,7 +2833,7 @@ func _send_hello() -> void:
 	# sxp: reads packed splitter rows in `bs.sx` (out0 -1, belt_items.gd's split_packed; it leaves them out when off).
 	# ie: inserter hands as events (inserter_arms.gd, --inserter-events): 1 instead of the samples
 	# (`ih`), 2 as well as them.
-	var welcomed_now := connected or (resync_guard and _welcome_read)
+	var welcomed_now := connected or (resync_guard and _welcome_read) or _silent_resuming
 	var hello := {"t": "hello", "v": PROTOCOL, "sid": _session, "w": 1 if welcomed_now else 0, "z": 1, "b": 1, "bs": 1,
 		"mg": 1 if mod_windows else 0, "dq": 1, "lv": 1, "sxp": 1}
 	if decoratives:
@@ -2524,10 +2841,17 @@ func _send_hello() -> void:
 		# dd: how far they are drawn; a bridge before it sends every chunk's, as it always did.
 		if decorative_distance > 0:
 			hello["dd"] = decorative_distance
+	# cx: the stumps and corpses that lie in a chunk (`crp`, creatures.gd handle_remains).
+	if Switches.value("--corpses") != "old":
+		hello["cx"] = 1
+	if reveal_radius > 2:
+		hello["chr"] = reveal_radius
 	if inserter_events > 0:
 		hello["ie"] = inserter_events
 	if inserter_handoff:
 		hello["ho"] = 1
+	# clp: a copy too big for one datagram may come in parts (`clip`; clip_inbox.gd joins them).
+	hello["clp"] = 1
 	# lg: the bridge's lane groups (`bs` lg, only with its `/f3d-bs grp` on) read and kept (belt_groups.gd).
 	hello["lg"] = 1
 	# ss: the bridge's sources' schedule (`bs` ss / sv / sb, only with its `/f3d-bs sched_send` on) read and kept
@@ -2549,6 +2873,10 @@ func _send_hello() -> void:
 		# V2 decodes Wire v10 gh, verifies HRUN O(#blocks), and requests lossless gr via gre on mismatch.
 		hello["gh"] = 1
 		hello["gr"] = 1
+		# sf: splitter filters with a quality or comparator rule sent exact and predicted (`lm` extra, the welcome's
+		# `sfq`); --split-filters=old: the bridge's sentinel, those splitters only as their reads say.
+		if Switches.value("--split-filters") != "old" and ClassDB.class_has_method(&"BeltLinesNative", &"set_quality_names"):
+			hello["sf"] = 1
 	if belt_verify_cert or (v2 and not Switches.args().has("--belt-verify-cert=off")):
 		hello["cr"] = 1
 		if not v2:
@@ -2580,6 +2908,39 @@ func _send_hello() -> void:
 	# hp: inserters by the hand (--belt-verify-hand, G4a; on by default for V2 unless --belt-verify-hand=off).
 	if effective_verify_hand():
 		hello["hp"] = 1
+	# ha: an undo entry told again for its count alone (`hist` `again`; planner_model.gd).
+	hello["ha"] = 1
+	# sk: what sticks to creatures, flames, slowdown and acid (stickers.gd; the bridge's `/f3d-perf stickers`), skn: with
+	# their names in a list of their own.
+	# dr: mods' drawings in the world (mod_drawings.gd; the bridge's `/f3d-perf drawings`).
+	if load("res://scripts/world/mod_drawings.gd").wanted():  # (no preload: the autoload stays light)
+		hello["dr"] = 1
+	if not Switches.args().has("--stickers=off"):
+		hello["sk"] = 1
+		hello["skn"] = 1
+	# pb: (--belt-playback=live) the lanes near the camera read whole, some every tick (the bridge's `/f3d-bs playback`,
+	# belt_playback.lua), drawn between two readings (belt_playback.gd, belt_lines_draw.gd).
+	if BeltPlayback.wanted():
+		hello["pb"] = 1
+	# smk: the prototypes' smoke sources and standing effects, generators' load and the wind (`smk`, smoke_store.gd).
+	if Switches.value("--smoke-data") != "old":
+		hello["smk"] = 1
+	# spks: what the programmable speakers play, and their alerts (`spks`, `al` custom; speaker_sounds.gd, --speakers).
+	if Switches.on("--speakers"):
+		hello["spks"] = 1
+	# calerts: mods' custom alerts in `al`, their messages LocalisedStrings (`--mod-alerts`).
+	if Switches.on("--mod-alerts"):
+		hello["calerts"] = 1
+	# tv: each tree's own picture, colour, leaves and grey in its record (nature_looks.gd).
+	if Switches.value("--tree-state") != "old":
+		hello["tv"] = 1
+	# mst: what each machine near is doing and how fast (world.gd machine_state).
+	if MachineState.wanted():
+		hello["mst"] = 1
+		# mt: beacons' two module tiers above the second byte (a client without it gets the 16 bits alone).
+		hello["mt"] = 1
+	# fzc: frozen machines by cells of 32 x 32 tiles, only those that changed (`fz` with cx, cy; ui_model.gd).
+	hello["fzc"] = 1
 	# wlp: its square's new lanes loaded first while it walks (the bridge's `/f3d-bs walk_load_prio`).
 	if belt_walk_prio:
 		hello["wlp"] = 1
@@ -2589,6 +2950,9 @@ func _send_hello() -> void:
 	# pn: the player this PC's Factorio joins as (Ctrl+F9's), who plays this client's character there.
 	if factorio_player != "":
 		hello["pn"] = factorio_player
+	# cid: this Zenith's lasting id, by which a server gives its character back after it quit.
+	if client_id != "":
+		hello["cid"] = client_id
 	# bin: binary frames up to this wire version (wire_decode.gd); a bridge before them sends JSON as ever.
 	if binary_messages:
 		hello["bin"] = WireDecode.WIRE_VERSION
@@ -2599,7 +2963,16 @@ func _send_hello() -> void:
 		hello["rci"] = 1
 	if distant_horizon_enabled:
 		hello["lod"] = 1
+		if Switches.value("--uncharted-fog") not in ["old", "black", "uncached"]:
+			hello["fc"] = 1
 	send(hello)
+
+
+## The welcome's `sfq` (quality names by level, only for a hello with `sf`): splitter filters' masks count in it.
+func _take_qualities(msg: Dictionary) -> void:
+	var names: Variant = msg.get("sfq")
+	if names is Array and ClassDB.class_has_method(&"BeltLinesNative", &"set_quality_names"):
+		ClassDB.class_call_static(&"BeltLinesNative", &"set_quality_names", PackedStringArray(names))
 
 
 func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> void:
@@ -2608,9 +2981,15 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 	if not seq_checked or advance_tick:
 		server_tick = msg_k if msg_k >= 0 else server_tick
 	newest_tick = maxi(newest_tick, msg_k if msg_k >= 0 else server_tick)  # (the UI test's messages come without the threads)
+	_high_tick = maxi(_high_tick, msg_k)
 	var t := str(msg.get("t", ""))
 	if t == "dg":
 		return  # a datagram's number (the parsing thread counts them; this is the tests' path)
+	if ReplayHash.on:
+		ReplayHash.handled(t, msg)
+	if t == "pb":
+		_playback.take(msg, stats)
+		return
 	if not seq_checked:
 		if msg.has("r"):
 			last_reliable_msec = _last_packet_msec
@@ -2619,13 +2998,20 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 			if r < 1 or (connected and r - _expected_r > 1000000):
 				return
 			if t == "welcome":
+				_silent_resuming = false
+				_silent_tick = 0
 				newest_tick = server_tick  # a save loaded a little earlier in its game counts from here
+				_note_welcome_tick(msg_k)
 				mod_version = str(msg.get("mod", ""))
-				save_id = str(msg.get("sid", ""))
+				_name_save(msg)
+				_take_qualities(msg)
 				square_subs = _int_or(msg.get("sq"), 0)
+				tree_looks = _int_or(msg.get("tv"), 0) == 1
 				link_version = _int_or(msg.get("ext"), 0)
+				chat_to = _int_or(msg.get("ct"), 0) == 1
 				_set_cue(_int_or(msg.get("cue"), -1))
 				lod_supported = _int_or(msg.get("lod"), 0) == 1
+				remote_artillery = _int_or(msg.get("ra"), 0) == 1
 				peer_hand_supported = (not msg.has("hp")) or _int_or(msg.get("hp"), 1) != 0
 				if _int_or(msg.get("v"), 0) != PROTOCOL:
 					push_warning("Bridge mod %s speaks protocol %s, this client %d" % [mod_version, str(msg.get("v")), PROTOCOL])
@@ -2688,15 +3074,22 @@ func _handle(msg: Dictionary, seq_checked := false, advance_tick := true) -> voi
 			return
 	else:
 		if t == "welcome":
+			_silent_resuming = false
+			_silent_tick = 0
 			if msg_k >= 0:
 				server_tick = msg_k
 			newest_tick = server_tick
+			_note_welcome_tick(msg_k)
 			mod_version = str(msg.get("mod", ""))
-			save_id = str(msg.get("sid", ""))
+			_name_save(msg)
+			_take_qualities(msg)
 			square_subs = _int_or(msg.get("sq"), 0)
+			tree_looks = _int_or(msg.get("tv"), 0) == 1
 			link_version = _int_or(msg.get("ext"), 0)
+			chat_to = _int_or(msg.get("ct"), 0) == 1
 			_set_cue(_int_or(msg.get("cue"), -1))
 			lod_supported = _int_or(msg.get("lod"), 0) == 1
+			remote_artillery = _int_or(msg.get("ra"), 0) == 1
 			peer_hand_supported = (not msg.has("hp")) or _int_or(msg.get("hp"), 1) != 0
 			if _int_or(msg.get("v"), 0) != PROTOCOL:
 				push_warning("Bridge mod %s speaks protocol %s, this client %d" % [mod_version, str(msg.get("v")), PROTOCOL])

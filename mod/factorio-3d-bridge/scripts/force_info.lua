@@ -4,6 +4,7 @@
 
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
+local permissions = require("scripts.permissions")
 
 local M = {}
 
@@ -120,11 +121,31 @@ function M.bonuses(_cmd)
       end
     end
   end
+  local rnames = {}
+  local recipes = get(force, "recipes") or {}
+  for rname, recipe in pairs(recipes) do
+    local v = tonumber(get(recipe, "productivity_bonus"))
+    if v and math.abs(v) > 1e-9 then
+      local proto = get(recipe, "prototype")
+      if not (proto and get(proto, "hidden") == true) then
+        rnames[#rnames + 1] = { rname, math.floor(v * 1000 + 0.5) / 1000 }
+      end
+    end
+  end
+  table.sort(rnames, function(a, b)
+    if a[2] ~= b[2] then
+      return a[2] > b[2]
+    end
+    return a[1] < b[1]
+  end)
+  for _, rp in ipairs(rnames) do
+    list[#list + 1] = { "recipe_productivity:" .. rp[1], rp[2], { rp[1] } }
+  end
   transport.send_now({ t = "bonus", l = list })
 end
 
 -- {}: `perms` with l = [[group name, [player names]], ...] (Factorio's permission groups) and
--- `me` the group of the client's player ("" for the bridge's own character).
+-- `me` the group that counts for the client's character, `on` whether the bridge enforces it (permissions.lua).
 function M.permissions(_cmd)
   local list = {}
   local ok, groups = pcall(function() return game.permissions.groups end)
@@ -134,12 +155,13 @@ function M.permissions(_cmd)
       members[#members + 1] = p.name
     end
     table.sort(members)
-    list[#list + 1] = { g.name, members }
+    -- (At most 500 a row: a public server's thousands of names are split over rows of the same group.)
+    for first = 1, math.max(1, #members), 500 do
+      list[#list + 1] = { g.name, { table.unpack(members, first, math.min(first + 499, #members)) } }
+    end
   end
-  local c = puppet.get()
-  local p = c and puppet.player_of(c)
-  local group = p and get(p, "permission_group")
-  transport.send_now({ t = "perms", l = list, me = group and group.name or "" })
+  local mine, on = permissions.mine()
+  transport.send_list(transport.send_now, { t = "perms", me = mine, on = on }, list)
 end
 
 return M

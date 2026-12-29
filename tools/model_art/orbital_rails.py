@@ -155,29 +155,28 @@ def _add_pod_panel_geom(part, hinge_pt, ang, open_angle=0.0, panel_len=0.92, wid
 
     At open_angle=0, the panel hangs downward from `hinge_pt` flush with the hull,
     with its ribbed dark-olive thermal armor facing outward and blue solar cell inward.
-    When open_angle > 0, it swings outward and upward (or downward for landed pod).
+    The deployed landed variant uses a blue outer face in the same local frame.
     """
     out = (cos(ang), sin(ang), 0.0)
     tang = (-sin(ang), cos(ang), 0.0)
     down = (0.0, 0.0, -1.0)
     # Direction along panel length after swinging outward by open_angle.
     len_dir = add(mul(down, cos(open_angle)), mul(out, sin(open_angle)))
-    out_dir = unit(cross(tang, len_dir))
-    if dot(out_dir, out) < 0:
-        out_dir = mul(out_dir, -1.0)
+    # Keep one right-handed frame as the panel goes through horizontal.
+    out_dir = unit(cross(len_dir, tang))
 
     def pt(dl, dt, dn):
         return add(hinge_pt, add(add(mul(len_dir, dl), mul(tang, dt)), mul(out_dir, dn)))
 
     def slab(mat, l0, l1, t0, t1, n0, n1):
-        # cross(len_dir, tang) == -out_dir; cross(tang, len_dir) == +out_dir.
+        # The order below leaves both surfaces visible with back-face culling.
         c = [pt(l0, t0, n0), pt(l1, t0, n0), pt(l1, t1, n0), pt(l0, t1, n0)]
         d = [pt(l0, t0, n1), pt(l1, t0, n1), pt(l1, t1, n1), pt(l0, t1, n1)]
-        part.face(mat, c)
-        part.face(mat, [d[0], d[3], d[2], d[1]])
+        part.face(mat, c[::-1])
+        part.face(mat, d)
         for i in range(4):
             j = (i + 1) % 4
-            part.face(mat, [c[i], d[i], d[j], c[j]])
+            part.face(mat, [c[i], c[j], d[j], d[i]])
 
     hw = width * 0.5
     # Perimeter structural frame slab + solid inset thermal & solar slabs (0.01m proud, zero z-fight!).
@@ -186,14 +185,8 @@ def _add_pod_panel_geom(part, hinge_pt, ang, open_angle=0.0, panel_len=0.92, wid
     slab(mat_outer, 0.075, panel_len - 0.095, -hw + 0.045, hw - 0.045, thick * 0.34, thick * 0.56)
     for k in (1, 2):
         lk = _lerp(0.14, panel_len - 0.16, k / 3.0)
-        # Note: cross(tang, len_dir) == +out_dir, so walk +tang then +len_dir.
-        part.face("charcoal", [
-            pt(lk - 0.015, -hw + 0.05, thick * 0.62),
-            pt(lk - 0.015, hw - 0.05, thick * 0.62),
-            pt(lk + 0.015, hw - 0.05, thick * 0.62),
-            pt(lk + 0.015, -hw + 0.05, thick * 0.62),
-        ])
-    # Inner steel-blue solar cell wafer plate (exposed when unfolded, proud slab avoids z-fight).
+        slab("charcoal", lk-.011, lk+.011, -hw+.045, hw-.045, thick*.52, thick*.65)
+    # Inset backing plate on the reverse side.
     slab(mat_inner, 0.075, panel_len - 0.095, -hw + 0.045, hw - 0.045, -thick * 0.56, -thick * 0.34)
     # Tip bumper accent cap matching Factorio sprite notch.
     slab("rustic_enamel", panel_len - 0.08, panel_len + 0.012, -hw * 0.38, hw * 0.38, -thick * 0.60, thick * 0.60)
@@ -233,7 +226,8 @@ def _add_pod_core(b, open_details=False):
     b.ring("rustic_steel", (0, 0, 1.66), (0, 0, 1.72), 0.470, 0.380, 10)
 
     # 3. Three chunky ribbed canister columns placed BETWEEN the 3 panels (panel_ang + 60 deg).
-    for _, pang in _POD_PANEL_ANGLES:
+    for _, angle in _POD_PANEL_ANGLES:
+        pang = angle - radians(44) if open_details else angle
         cang = pang + pi / 3.0
         cx, cy = 0.44 * cos(cang), 0.44 * sin(cang)
         out = (cos(cang), sin(cang), 0.0)
@@ -277,7 +271,25 @@ def _add_pod_core(b, open_details=False):
             b.cyl("rustic_blue", add((bcx, bcy, 0.68), add(mul(pout, 0.06), mul(ptang, 0.10))),
                   add((bcx, bcy, 1.30), add(mul(pout, 0.07), mul(ptang, 0.02))), 0.017, 4)
 
-    # 4. Diagonal wire-truss struts bridging shoulder collar to domed nose cap (z = 1.68..1.90).
+    # Taller neck on the in-flight capsule. Keep the client panel hinge heights.
+    neck = 0.0 if open_details else .32
+    if neck:
+        b.cyl("iron", (0, 0, 1.65), (0, 0, 1.68+neck), .445, 12)
+        for _, angle in _POD_PANEL_ANGLES:
+            out = (cos(angle), sin(angle), 0)
+            b.box("gunmetal", add((0, 0, 1.79), mul(out, .446)),
+                  (.085, .318, .215), .027, rot=(0, 0, angle))
+            for z in (1.74, 1.81, 1.88):
+                b.box("black", add((0, 0, z), mul(out, .49)),
+                      (.018, .246, .026), rot=(0, 0, angle))
+    _pod_crown(b, neck)
+
+
+def _pod_crown(b, height):
+    # The crown is a self-contained assembly above the canister collar.
+    def raised(pt):
+        return add(pt, (0, 0, height))
+
     n_struts = 6
     for k in range(n_struts):
         a0 = k * tau / n_struts
@@ -286,9 +298,9 @@ def _add_pod_core(b, open_details=False):
         p0 = (0.455 * cos(a0), 0.455 * sin(a0), 1.67)
         p1 = (0.430 * cos(a1), 0.430 * sin(a1), 1.88)
         p2 = (0.455 * cos(a2), 0.455 * sin(a2), 1.67)
-        b.cyl("rustic_steel", p0, p1, 0.018, 4)
-        b.cyl("rustic_steel", p1, p2, 0.018, 4)
-    b.cyl("iron", (0, 0, 1.68), (0, 0, 1.86), 0.34, 8)
+        b.cyl("rustic_steel", raised(p0), raised(p1), 0.018, 4)
+        b.cyl("rustic_steel", raised(p1), raised(p2), 0.018, 4)
+    b.cyl("iron", raised((0, 0, 1.68)), raised((0, 0, 1.86)), 0.34, 8)
 
     # 5. Domed riveted light-grey steel nose cap (z = 1.82 .. 2.32).
     dome_rings = (
@@ -299,21 +311,19 @@ def _add_pod_core(b, open_details=False):
         (2.23, 0.275, "charcoal"),
     )
     for (z0, r0, mat), (z1, r1, _) in zip(dome_rings, dome_rings[1:]):
-        b.cyl(mat, (0, 0, z0), (0, 0, z1), r0, 12, r2=r1, caps=False)
+        b.cyl(mat, raised((0, 0, z0)), raised((0, 0, z1)), r0, 12, r2=r1, caps=False)
     # Top light-grey crown collar with dark center recessed antenna hatch port.
-    b.ring("rustic_enamel", (0, 0, 2.21), (0, 0, 2.285), 0.270, 0.115, 10)
-    b.ring("charcoal", (0, 0, 2.24), (0, 0, 2.295), 0.205, 0.115, 10)
-    b.cyl("black", (0, 0, 2.16), (0, 0, 2.245), 0.118, 8)
-    # Side bolted hatch plates & recessed dark ports on the nose dome.
+    b.ring("rustic_enamel", raised((0, 0, 2.21)), raised((0, 0, 2.285)), .278, .115, 12)
+    b.ring("iron", raised((0, 0, 2.24)), raised((0, 0, 2.295)), .143, .115, 12)
+    b.cyl("black", raised((0, 0, 2.16)), raised((0, 0, 2.245)), .118, 8)
     for a in (radians(20), radians(140), radians(260)):
-        px, py = 0.435 * cos(a), 0.435 * sin(a)
-        b.box("gunmetal", (px, py, 2.02), (0.065, 0.18, 0.14), rot=(0, 0, a))
-        b.cyl("black", (0.41 * cos(a + 0.35), 0.41 * sin(a + 0.35), 2.06),
-              (0.48 * cos(a + 0.35), 0.48 * sin(a + 0.35), 2.06), 0.036, 5)
+        b.box("gunmetal", raised((.435*cos(a), .435*sin(a), 2.02)), (.065, .18, .14), rot=(0, 0, a))
+        b.cyl("black", raised((.41*cos(a+.35), .41*sin(a+.35), 2.06)),
+              raised((.48*cos(a+.35), .48*sin(a+.35), 2.06)), .036, 5)
     for k in range(6):
-        a = k * tau / 6.0 + 0.3
-        b.cyl("rustic_steel", (0.45 * cos(a), 0.45 * sin(a), 1.94),
-              (0.49 * cos(a), 0.49 * sin(a), 1.94), 0.017, 4)
+        a = k*tau/6+.3
+        b.cyl("rustic_steel", raised((.45*cos(a), .45*sin(a), 1.94)),
+              raised((.49*cos(a), .49*sin(a), 1.94)), .017, 4)
 
 
 # ---------------------------------------------------------------------------
@@ -327,12 +337,9 @@ def build_cargo_pod(profile="zenith"):
 
     # Exact animated antenna pivot (0, 2.2, 0) in Godot -> (0, 0, 2.2) in forge.
     p_ant = m.part("anim_antenna", pivot=_to_forge(CARGO_POD_PIVOTS_GODOT["anim_antenna"]))
-    p_ant.cyl("rustic_steel", (0, 0, 1.90), (0, 0, 2.31), 0.030, 8)
-    p_ant.cyl("iron", (0, 0, 2.26), (0, 0, 2.32), 0.055, 8)
-    p_ant.cyl("signal_red", (0, 0, 2.30), (0, 0, 2.35), 0.026, 6)
-    # Compact stowed dipole fins matching placeholder antenna footprint inside dome hatch.
-    for a in (radians(45), radians(225)):
-        p_ant.cyl("rustic_steel", (0, 0, 2.24), (0.105 * cos(a), 0.105 * sin(a), 2.31), 0.012, 4)
+    # At rest the client lowers this by 0.30 into the crown's 0.115 guide.
+    p_ant.cyl("rustic_steel", (0, 0, 2.41), (0, 0, 2.804), .021, 8)
+    p_ant.cyl("rustic_enamel", (0, 0, 2.792), (0, 0, 2.85), .053, 8, r2=.082)
 
     # Exact animated thruster flame pivot (0, 0, 0).
     p_flame = m.part("anim_flame", pivot=_to_forge(CARGO_POD_PIVOTS_GODOT["anim_flame"]))
@@ -344,11 +351,11 @@ def build_cargo_pod(profile="zenith"):
     for name, ang in _POD_PANEL_ANGLES:
         pivot = _to_forge(CARGO_POD_PIVOTS_GODOT[name])
         part = m.part(name, pivot=pivot)
-        # Anchor hinge slightly inside radius 0.66 so closed panel outer skin stays <= 1.44 wide.
-        hinge = (0.585 * cos(ang), 0.585 * sin(ang), pivot[2])
-        _add_pod_panel_geom(part, hinge, ang, open_angle=0.0, panel_len=0.92,
-                            width=0.44, thick=0.052, mat_outer="moss",
-                            mat_inner="rustic_blue", mat_frame="rustic_steel")
+        out, tang = (cos(ang), sin(ang), 0), (-sin(ang), cos(ang), 0)
+        m.body.beam("iron", sub(pivot, mul(out, .24)), pivot, .15, .08)
+        part.cyl("rustic_steel", sub(pivot, mul(tang, .185)), add(pivot, mul(tang, .185)), .044, 8)
+        _add_pod_panel_geom(part, pivot, ang, panel_len=1.045, width=.441,
+                            mat_outer="rustic_green", mat_inner="rustic_blue", mat_frame="iron")
 
     return m
 
@@ -364,17 +371,24 @@ def build_cargo_pod_container(profile="zenith"):
     b = m.body
     _add_pod_core(b, open_details=True)
 
-    # Three steel-blue solar/petal panels swung open radially from the lower body hinge (z=0.69).
-    # In pod-landing.png they flare wide horizontally-slightly-downward above ground level.
-    for _, ang in _POD_PANEL_ANGLES:
-        hinge = (0.50 * cos(ang), 0.50 * sin(ang), 0.69)
-        _add_pod_panel_geom(b, hinge, ang, open_angle=radians(98.0), panel_len=1.08,
-                            width=0.48, thick=0.056, mat_outer="charcoal",
-                            mat_inner="rustic_blue", mat_frame="rustic_enamel", detailed=True)
-        # Articulated hydraulic strut linking pod skirt to open panel underside.
-        out = (cos(ang), sin(ang), 0.0)
-        b.cyl("iron", (0.36 * out[0], 0.36 * out[1], 0.44),
-              add(hinge, add(mul(out, 0.34), (0, 0, 0.05))), 0.022, 4)
+    # Landed panels lean down from the skirt. The outer bumper stops above ground.
+    for _, angle in _POD_PANEL_ANGLES:
+        ang = angle - radians(44)
+        out = (cos(ang), sin(ang), 0)
+        tang = (-sin(ang), cos(ang), 0)
+        hinge = add(mul(out, .505), (0, 0, .672))
+        opening = radians(61)
+        _add_pod_panel_geom(b, hinge, ang, open_angle=opening, panel_len=1.22,
+                            width=.464, thick=.056, mat_outer="vessel",
+                            mat_inner="charcoal", mat_frame="rustic_enamel", detailed=True)
+        direction = add(mul(out, sin(opening)), (0, 0, -cos(opening)))
+        upper = cross(direction, tang)
+        b.beam("iron", add(hinge, mul(out, -.135)), hinge, .185, .072)
+        b.cyl("iron", add(mul(out, .291), (0, 0, .447)),
+              add(hinge, mul(direction, .34)), .023, 5)
+        for dx in (-.115, 0, .115):
+            p = add(add(hinge, mul(direction, 1.183)), mul(upper, .035))
+            b.beam("black", add(p, mul(tang, dx-.035)), add(p, mul(tang, dx+.035)), .073, .012, up=upper)
 
     # Deployed whip antennas + mini dish matching pod-landing.png silhouette.
     dish_dir = (cos(radians(142)), sin(radians(142)), 0.0)
@@ -385,7 +399,7 @@ def build_cargo_pod_container(profile="zenith"):
           add(mast_tip, (0.04 * dish_dir[0], 0.04 * dish_dir[1], 0.07)), 0.115, 8, r2=0.145)
     b.cyl("charcoal", mast_tip, add(mast_tip, (0.02 * dish_dir[0], 0.02 * dish_dir[1], 0.09)), 0.032, 5)
     # Two secondary whip antennas with red warning beacon tips.
-    for wa, wz_end, wr_end in ((radians(18), 2.16, 1.12), (radians(235), 1.98, 0.88)):
+    for wa, wz_end, wr_end in ((radians(2), 2.03, 1.12), (radians(210), 1.89, .69)):
         p0 = (0.40 * cos(wa), 0.40 * sin(wa), 2.00)
         p1 = (wr_end * cos(wa), wr_end * sin(wa), wz_end)
         b.cyl("rustic_steel", p0, p1, 0.015, 4)
@@ -405,9 +419,7 @@ def build_landing_pad_unloading_bay(profile="zenith"):
     m = Model("landing-pad-unloading-bay", seconds=2.0)
     b = m.body
 
-    # Palette (16 swatches):
-    # red, oxide, hose_crimson, charcoal, iron, steel, gunmetal, deck,
-    # collar, olive, copper, conduit, brown, brass, vessel, black
+    # The housing, duct and arm are stationary in all four extractor layers.
 
     # 1. Heavy weathered iron deck slab + notched southern apron under extractor arm.
     b.box("charcoal", (0.0, -0.02, 0.09), (3.88, 4.18, 0.18), bevel=0.03)
@@ -545,7 +557,53 @@ def build_landing_pad_unloading_bay(profile="zenith"):
     for bx in (0.46, 0.76, 1.06):
         b.box("iron", (bx, -1.36, 0.62), (0.12, 0.16, 0.14), bevel=0.02)
 
+    _extractor_services(b)
     return m
+
+
+def _extractor_services(b):
+    # Reinforced rear connections, paired hoses and the two ribbed guide beds
+    # are most exposed on the south-facing installation.
+    for s in (-1, 1):
+        x = s*.921
+        b.box("iron", (x, 2.123, .89), (1.22, .093, 1.342), .032)
+        for i in range(6):
+            b.box("deck", (x, 2.19, .371+.17*i), (1.056, .063, .086))
+        for dx in (-.486, .486):
+            b.box("gunmetal", (x+dx, 2.222, .87), (.08, .084, 1.224))
+        b.pipe("black", [(s*1.522, 1.641, 1.83), (s*1.522, 1.853, 2.052),
+                         (s*1.522, 2.18, 1.82), (s*1.522, 2.328, .61),
+                         (s*1.23, 2.328, .42), (s*.828, 2.177, .41)], .069, 8)
+        b.pipe("rustic_olive", [(s*1.454, 1.65, 1.91), (s*1.396, 2.16, 1.772),
+                                (s*1.317, 2.343, 1.272), (s*.995, 2.248, 1.074),
+                                (s*.948, 2.13, .78)], .042, 6)
+        for i in range(4):
+            xx = s*(.122+.092*i)
+            b.cyl("collar", (xx, 2.182, .226), (xx, 2.184, 1.67), .042, 6)
+        for yy in (.835, 1.34, 1.752):
+            b.cyl("iron", (s*1.48, yy, 1.946), (s*1.48, yy, 1.993), .053, 6)
+    for z in (.328, 1.545):
+        b.box("iron", (0, 2.156, z), (.954, .169, .091))
+    # Exposed supply pipes bridge the left roof and the central slotted controller.
+    for j in range(2):
+        x = -1.12+.151*j
+        b.pipe("collar", [(x, .451, 1.28), (x, .465, 1.893), (x, .647+j*.127, 2.054),
+                          (-.901, .775+j*.127, 2.054), (.169, .775+j*.127, 2.054),
+                          (.231, .775+j*.127, 1.911)], .042, 7)
+    b.box("rustic_red", (.435, .715, 2.004), (.68, .526, .203), .05)
+    for k in range(3):
+        b.box("black", (.227+k*.193, .453, 1.906), (.083, .04, .25))
+    for x in (.238, .637):
+        b.cyl("gunmetal", (x, .734, 2.10), (x, .734, 2.145), .049, 6)
+    # Valve cover, stepped duct seams and the band over the red arm.
+    b.box("gunmetal", (-1.216, -1.299, 1.337), (.412, .447, .095), .03, (-.16, 0, .18))
+    for x in (-1.435, -1.002):
+        for y in (-1.421, -1.112):
+            b.cyl("iron", (x, y, 1.266), (x, y, 1.371), .032, 6)
+    for y in (.156, .369):
+        b.box("gunmetal", (.869, y, 1.565-(y-.156)*.207), (.788, .051, .091), .011)
+    b.pipe("rustic_copper", [(1.245, .016, 1.22), (1.54, -.18, 1.12),
+                             (1.628, -.536, .876), (1.58, -.798, .722)], .075, 8)
 
 
 # ---------------------------------------------------------------------------
@@ -565,9 +623,9 @@ def build_rail_support(profile="zenith"):
             (r - ch, r, z), (-r + ch, r, z), (-r, r - ch, z), (-r, -r + ch, z),
         ]
 
-    b.prism("rustic_concrete", _oct(1.88, 0.52, 0.00), (0, 0, 0.30))
-    b.prism("grey", _oct(1.68, 0.48, 0.30), (0, 0, 0.34))
-    b.prism("rustic_concrete", _oct(1.48, 0.42, 0.64), (0, 0, 0.42))
+    b.prism("rustic_concrete", _oct(1.83, 0.58, 0.00), (0, 0, 0.30))
+    b.prism("concrete", _oct(1.635, 0.48, 0.30), (0, 0, 0.34))
+    b.prism("rustic_concrete", _oct(1.47, 0.42, 0.64), (0, 0, 0.42))
     b.prism("grey", _oct(1.28, 0.36, 1.06), (0, 0, 0.38))
     b.prism("rustic_concrete", _oct(1.12, 0.30, 1.44), (0, 0, 0.14))
     # Central dark recessed floor plate inside the steel pier cage.
@@ -581,18 +639,32 @@ def build_rail_support(profile="zenith"):
         b.box("grey", (1.36 * ca, 1.36 * sa, 0.72), (0.56, 0.34, 0.66), bevel=0.04, rot=(0, 0, a))
         # Red riveted steel anchor strap climbing each buttress outside the concrete steps!
         b.box("rustic_red", (1.82 * ca, 1.82 * sa, 0.18), (0.36, 0.30, 0.34), bevel=0.03, rot=(0, 0, a))
-        b.beam("rustic_sienna", (1.80 * ca, 1.80 * sa, 0.26), (1.28 * ca, 1.28 * sa, 1.38),
-               0.20, 0.13, up=(ca, sa, 0.45))
-        b.box("rustic_red", (1.58 * ca, 1.58 * sa, 0.78), (0.16, 0.24, 0.14), rot=(0, 0, a))
-        # Bolt heads on the anchor shoe.
-        b.cyl("rustic_steel", (1.89 * ca, 1.89 * sa, 0.10), (1.89 * ca, 1.89 * sa, 0.30), 0.028, 5)
+        # External tie plates follow the batter of the stone, from the existing
+        # shoe to the collar. Flashed joints stay proud of each course.
+        def radial(r, z):
+            return (r*ca, r*sa, z)
+
+        b.beam("concrete", radial(1.80,.27), radial(1.24,1.42), .40,.21, up=(ca,sa,.52))
+        b.beam("red", radial(1.94,.27), radial(1.32,1.47), .21,.10, up=(ca,sa,.52))
+        for r, z in ((1.84,.53), (1.63,.94), (1.43,1.33)):
+            b.box("rustic_red", radial(r,z), (.16,.295,.135), rot=(0,0,a))
+            b.cyl("steel", radial(r+.07,z), radial(r+.097,z), .034, 6)
+        # Bare pale stone below the anchor.
+        b.box("concrete", radial(1.785,.106), (.345,.39,.212), .033, rot=(0,0,a))
 
     # Continuous riveted red steel collar band strapping the upper concrete mound (z=1.24..1.42).
-    b.prism("rustic_red", _oct(1.25, 0.34, 1.24), (0, 0, 0.18))
+    b.prism("red", _oct(1.305, 0.34, 1.24), (0, 0, 0.18))
     b.prism("rustic_concrete", _oct(1.18, 0.32, 1.22), (0, 0, 0.24))  # core inside collar
     for a in buttress_angles:
         b.box("rustic_sienna", (1.22 * cos(a), 1.22 * sin(a), 1.33), (0.14, 0.32, 0.24), bevel=0.02, rot=(0, 0, a))
         b.cyl("rustic_steel", (1.30 * cos(a), 1.30 * sin(a), 1.36), (1.33 * cos(a), 1.33 * sin(a), 1.36), 0.022, 4)
+
+    # Stagger the vertical joints of the exposed stone courses.
+    for k in range(4):
+        a = k*pi/2
+        for r,z,dx in ((1.83,.155,.22), (1.635,.47,-.16), (1.47,.85,.14)):
+            b.box("charcoal", (r*cos(a)-dx*sin(a), r*sin(a)+dx*cos(a), z),
+                  (.012,.023,.29), rot=(0,0,a))
 
     # 2. Iconic arched dark-crimson riveted steel gantry cage (z = 1.40 .. 2.52).
     # 4 corner angled steel piers.
@@ -603,9 +675,11 @@ def build_rail_support(profile="zenith"):
             b.beam("rustic_red", p_bot, p_top, 0.30, 0.28, up=(sx, sy, 0))
             b.beam("hose_crimson", (sx * 1.00, sy * 0.86, 1.42), (sx * 0.86, sy * 0.72, 2.48),
                    0.16, 0.22, up=(sx, sy, 0))
-            # Rivet line on corner pier outer bevel.
+            # Cover strap and rivets on the bevel.
+            b.beam("red", (sx*1.19, sy*1.01, 1.43), (sx*1.05, sy*.87, 2.49),
+                   .23, .088, up=(sx, sy, 0))
             _rivet_line(b, "rustic_steel", (sx * 1.22, sy * 1.04, 1.56), (sx * 1.08, sy * 0.90, 2.40),
-                        5, r=0.022, normal=(sx, sy, 0))
+                        5, r=0.032, normal=(sx, sy, 0))
 
     # Arched top spandrel walls on North/South (Y) and East/West (X) faces.
     def _arch_wall_y(sy):
@@ -616,7 +690,7 @@ def build_rail_support(profile="zenith"):
             (0.0, y0, 2.30), (0.32, y0, 2.26), (0.54, y0, 2.12), (0.64, y0, 1.88),
             (0.98, y0, 1.88), (0.98, y0, 2.50), (-0.98, y0, 2.50),
         ]
-        b.prism("rustic_red", pts, (0, thick, 0))
+        b.prism("red", pts, (0, thick, 0))
         _rivet_line(b, "rustic_steel", (-0.82, y0 + thick * 1.02, 2.42), (0.82, y0 + thick * 1.02, 2.42),
                     7, r=0.020, normal=(0, sy, 0))
 
@@ -628,7 +702,7 @@ def build_rail_support(profile="zenith"):
             (x0, 0.0, 2.28), (x0, 0.24, 2.24), (x0, 0.44, 2.10), (x0, 0.52, 1.86),
             (x0, 0.82, 1.86), (x0, 0.82, 2.50), (x0, -0.82, 2.50),
         ]
-        b.prism("rustic_red", pts, (thick, 0, 0))
+        b.prism("red", pts, (thick, 0, 0))
         _rivet_line(b, "rustic_steel", (x0 + thick * 1.02, -0.68, 2.42), (x0 + thick * 1.02, 0.68, 2.42),
                     6, r=0.020, normal=(sx, 0, 0))
 
@@ -648,7 +722,7 @@ def build_rail_support(profile="zenith"):
         for sy in (-1.0, 1.0):
             px, py = sx * 0.88, sy * 0.72
             b.box("iron", (px, py, 2.38), (0.30, 0.30, 0.14), bevel=0.02)
-            _coil_spring(b, "rustic_steel", "gunmetal", (px, py, 2.44), (px, py, 3.16),
+            _coil_spring(b, "steel", "gunmetal", (px, py, 2.44), (px, py, 3.16),
                          r_coil=0.115, r_wire=0.027, turns=6, segs_per_turn=6)
 
     # 4. Central vertical slatted H-truss mast columns (rising from floor to top axle z=4.04).
@@ -672,7 +746,7 @@ def build_rail_support(profile="zenith"):
             (rx - sx * 0.07, 0.94, 3.28), (rx - sx * 0.07, 0.12, 3.48),
             (rx - sx * 0.07, -0.12, 3.48), (rx - sx * 0.07, -0.94, 3.28),
         ]
-        b.prism("rustic_red", rocker, (sx * 0.14, 0, 0))
+        b.prism("red", rocker, (sx * 0.14, 0, 0))
         # Iconic central circular steel bearing logo/hub on the outer face of each rocker!
         b.cyl("rustic_steel", (sx * 0.94, 0.0, 3.28), (sx * 0.99, 0.0, 3.28), 0.145, 12)
         b.cyl("charcoal", (sx * 0.97, 0.0, 3.28), (sx * 1.005, 0.0, 3.28), 0.105, 12)
@@ -692,7 +766,12 @@ def build_rail_support(profile="zenith"):
                 (cx0, sy * 1.72, 4.55),
                 (cx0, sy * 0.10, 4.44),
             ]
-            b.prism("rustic_red", wing, (thick, 0, 0))
+            b.prism("red", wing, (thick, 0, 0))
+            # Tapered fishplate below each wing, with a pin through the angled brace.
+            web = [(sx*.99, sy*y, z) for y, z in
+                   ((.40,4.145), (.72,3.99), (.98,3.99), (1.52,4.25), (.40,4.30))]
+            b.prism("rustic_red", web, (sx*.095,0,0))
+            b.cyl("steel", (sx*.95, sy*.814, 4.11), (sx*1.10, sy*.814, 4.11), .052, 8)
             # Rivet cluster at wing tip & middle joint.
             _rivet_line(b, "rustic_steel", (sx * 1.10, sy * 0.34, 4.30), (sx * 1.10, sy * 1.50, 4.38),
                         5, r=0.020, normal=(sx, 0, 0))
@@ -713,7 +792,7 @@ def build_rail_support(profile="zenith"):
             (0.78, yy, zz_mid + 0.02),
             (0.98, yy, zz_mid + 0.18),
         ]
-        curved_pipe(b, "gunmetal", rod_pts, 0.042, n=6, bend_r=0.14, flanges=False)
+        curved_pipe(b, "steel", rod_pts, 0.042, n=6, bend_r=0.14, flanges=False)
         for sx in (-1.0, 1.0):
             b.cyl("rustic_steel", (sx * 0.92, yy, zz_mid + 0.18), (sx * 1.02, yy, zz_mid + 0.18), 0.068, 6)
 
@@ -737,7 +816,7 @@ def _add_sleeper_and_plates(b, fy, h_top, slope):
     dz_slp = max(half_drop + 0.004 - h_top, -0.112)
     c_slp = (0.0, fy + up_n[1] * dz_slp, max(half_drop + 0.004, h_top + up_n[2] * dz_slp))
     b.box("rustic_yellow", c_slp, (2.04, 0.27, 0.088), rot=(ang_x, 0.0, 0.0))
-    b.box("rustic_yellow", add(c_slp, mul(up_n, 0.038)), (1.96, 0.22, 0.018), rot=(ang_x, 0.0, 0.0))
+    b.box("ochre", add(c_slp, mul(up_n, 0.038)), (1.96, 0.22, 0.018), rot=(ang_x, 0.0, 0.0))
     # Bolted steel tie-plates & rail clip fasteners under each rail.
     for sx in (-1.0, 1.0):
         px = sx * _RAIL_HALF_GAUGE
@@ -745,6 +824,10 @@ def _add_sleeper_and_plates(b, fy, h_top, slope):
         b.box("iron", p_pl, (0.28, 0.24, 0.022), rot=(ang_x, 0.0, 0.0))
         for dx in (-0.095, 0.095):
             bolt_p = add(p_pl, (dx, 0.0, 0.014))
+            # A bent keeper grips the rail foot beside each fastening.
+            direction = 1 if dx > 0 else -1
+            toe = add(p_pl,(direction*.057, 0, .017))
+            b.beam("steel", bolt_p, toe, .058, .016, up=up_n)
             b.cyl("rustic_steel", add(bolt_p, mul(up_n, -0.010)), add(bolt_p, mul(up_n, 0.018)), 0.019, 4)
 
 
@@ -767,9 +850,10 @@ def _add_swept_rail(b, x_center, y_pts):
             for k in range(len(prof)):
                 kn = (k + 1) % len(prof)
                 mat = mat_top if k == 2 else mat_side
-                b.face(mat, [r0[k], r0[kn], r1[kn], r1[k]])
-        b.face(mat_side, rings[0][::-1])
-        b.face(mat_side, rings[-1])
+                # X/Z rings face -Y. Wind the running surface outwards (+Z).
+                b.face(mat, [r0[k], r1[k], r1[kn], r0[kn]])
+        b.face(mat_side, rings[0])
+        b.face(mat_side, rings[-1][::-1])
 
 
 def _add_curved_beam_ribbon(b, mat, x_center, width, height, y_pts, z_off_fn):
@@ -792,9 +876,37 @@ def _add_curved_beam_ribbon(b, mat, x_center, width, height, y_pts, z_off_fn):
     for r0, r1 in zip(rings, rings[1:]):
         for k in range(4):
             kn = (k + 1) % 4
-            b.face(mat, [r0[k], r0[kn], r1[kn], r1[k]])
-    b.face(mat, rings[0][::-1])
-    b.face(mat, rings[-1])
+            b.face(mat, [r0[k], r1[k], r1[kn], r0[kn]])
+    b.face(mat, rings[0])
+    b.face(mat, rings[-1][::-1])
+
+
+def _ramp_abutment(b, cy):
+    """Open steel arches on the three exposed faces of the elevated pier."""
+    outline = [(-1.08,1.50), (-.73,1.50), (-.61,1.95), (-.42,2.20),
+               (-.21,2.32), (0,2.36), (.21,2.32), (.42,2.20), (.61,1.95),
+               (.73,1.50), (1.08,1.50), (.86,2.74), (-.86,2.74)]
+    for n in ((-1,0,0), (1,0,0), (0,1,0)):
+        def point(dx, z, radius=1.04):
+            return (n[0]*radius - n[1]*dx, cy+n[1]*radius+n[0]*dx, z)
+
+        b.prism("red", [point(x,z) for x,z in outline], mul(n,.16))
+        _rivet_line(b, "steel", point(-.74,2.64,1.20), point(.74,2.64,1.20),
+                    7, r=.03, normal=n)
+        for s in (-1,1):
+            a, d = point(s*.93,1.51,1.21), point(s*.76,2.64,1.21)
+            b.beam("rustic_red", a, d, .156,.065, up=n)
+            _rivet_line(b, "steel", add(a,mul(n,.03)), add(d,mul(n,.03)), 5, r=.027, normal=n)
+    # Four battered stone feet carry the ironwork down to ground level.
+    for sx in (-1,1):
+        for sy in (-1,1):
+            a = (sx*1.44,cy+sy*1.26,.24)
+            d = (sx*1.07,cy+sy*.96,1.56)
+            b.beam("concrete", a,d,.36,.27, up=(sx,sy,.5))
+            offset = (sx*.107,sy*.107,0)
+            b.beam("red", add(a,offset),add(d,offset),.204,.085, up=(sx,sy,.5))
+            _rivet_line(b, "steel", add(a,mul(offset,1.24)), add(d,mul(offset,1.24)),
+                        4, r=.033, normal=(sx,sy,0))
 
 
 def build_rail_ramp(profile="zenith"):
@@ -884,8 +996,9 @@ def build_rail_ramp(profile="zenith"):
             b.box("rustic_sienna", (sx * 1.10, gy, 4.50), (0.18, 0.16, 0.22), bevel=0.02)
 
     # 6. Stepped weathered concrete foundation piers & retaining wall (z = 0.0 base, width <= 3.38).
-    # Segmented foundation plinth spine running under the ramp from y = -7.6 to y = +7.6.
-    for sy0, sy1 in ((-7.6, -3.8), (-3.8, 0.0), (0.0, 3.8), (3.8, 7.6)):
+    # The first three sleepers sit below the top of the full plinth.
+    # Keep the ground bed and side pads, start the solid spine past the rise.
+    for sy0, sy1 in ((-5.50, -3.8), (-3.8, 0.0), (0.0, 3.8), (3.8, 7.6)):
         b.box("rustic_concrete", (0.0, (sy0 + sy1) * 0.5, 0.16), (2.38, (sy1 - sy0), 0.32))
     # Rising solid masonry spine under the low-mid ramp (y = -5.4 .. +1.6).
     spine_pts = [
@@ -904,18 +1017,31 @@ def build_rail_ramp(profile="zenith"):
             b.beam("rustic_sienna", (cheek_x, py, 0.16), (sx * 1.12, py, min(ph + 0.30, _ramp_h(py) - 0.18)),
                    0.16, 0.12, up=(sx, 0, 0))
 
+            # Riveted red tie over the outer face of the stone cheek.
+            x = cheek_x + sx*.095
+            a = (x,py-.233,ph*.46)
+            d = (sx*1.14,py,_ramp_h(py)-.12)
+            b.beam("red", a,d,.21,.078, up=(sx,0,.37))
+            b.box("rustic_red", (x,py-.233,ph*.42), (.084,.31,ph*.27), .014)
+            _rivet_line(b, "steel", (x+sx*.043,py-.27,ph*.34), (x+sx*.043,py-.27,ph*.50),
+                        2, r=.029, normal=(sx,0,0))
+
     # Ground-end concrete bumper pads + iconic chunky red spring-loaded trackside buffers!
     for sx in (-1.0, 1.0):
         px = sx * 1.24
-        b.box("rustic_concrete", (px, -6.92, 0.16), (0.74, 1.88, 0.32), bevel=0.04)
+        b.box("rustic_concrete", (sx*1.32, -6.92, 0.16), (0.58, 1.88, 0.32), bevel=0.04)
         b.box("grey", (sx * 1.42, -7.25, 0.13), (0.44, 0.92, 0.26), bevel=0.03)
         # Riveted red A-frame buffer housing.
         buf_pts = [
             (px - 0.22, -7.52, 0.30), (px - 0.22, -6.68, 0.30),
             (px - 0.22, -6.82, 0.78), (px - 0.22, -7.36, 0.78),
         ]
-        b.prism("rustic_red", buf_pts, (0.44, 0, 0))
-        b.cyl("rustic_steel", (px - 0.24, -7.08, 0.52), (px + 0.24, -7.08, 0.52), 0.105, 8)
+        b.prism("red", buf_pts, (0.44, 0, 0))
+        for dy in (-.23,.23):
+            b.beam("rustic_red", (px+sx*.23,-7.08+dy*1.5,.30),
+                   (px+sx*.23,-7.08+dy*.5,.76), .085,.075, up=(sx,0,0))
+        b.cyl("iron", (px+sx*.21,-7.08,.52), (px+sx*.27,-7.08,.52), .14, 10)
+        b.cyl("steel", (px - 0.28, -7.08, 0.52), (px + 0.28, -7.08, 0.52), 0.105, 8)
         # Horizontal coiled bumper spring projecting forward toward the ramp climb.
         _coil_spring(b, "rustic_steel", "iron", (px, -6.78, 0.54), (px, -6.20, 0.54),
                      r_coil=0.115, r_wire=0.026, turns=4, segs_per_turn=6)
@@ -927,7 +1053,7 @@ def build_rail_ramp(profile="zenith"):
     # 7. Iconic mid-span riveted red X-brace spanning the open arch (y = 1.9 .. 4.5).
     for sx in (-1.0, 1.0):
         px = sx * 1.08
-        _x_brace(b, "rustic_red", (px, 1.92, 1.48), (px, 4.46, 1.48),
+        _x_brace(b, "red", (px, 1.92, 1.48), (px, 4.46, 1.48),
                  (px, 4.46, 3.30), (px, 1.92, 3.04), width=0.18, depth=0.11, up=(sx, 0, 0))
         b.box("rustic_sienna", (px, 3.19, 2.34), (0.16, 0.48, 0.48), bevel=0.04)
         for dy, dz in ((-0.16, -0.16), (0.16, -0.16), (0.16, 0.16), (-0.16, 0.16)):
@@ -956,39 +1082,20 @@ def build_rail_ramp(profile="zenith"):
     # Continuous red collar band around concrete abutment base.
     b.box("rustic_red", (0.0, ab_y, 1.44), (2.78, 2.58, 0.18), bevel=0.02)
 
-    # Tapered riveted red arched steel tower walls flanking the abutment.
-    for sx in (-1.0, 1.0):
-        wx = sx * 1.04
-        wall_pts = [
-            (wx, ab_y - 1.08, 1.50), (wx, ab_y + 1.08, 1.50),
-            (wx, ab_y + 0.86, 2.74), (wx, ab_y - 0.86, 2.74),
-        ]
-        b.prism("rustic_red", wall_pts, (sx * 0.16, 0, 0))
-        # Semicircular dark arch cutout visual recess on outer tower face.
-        b.box("charcoal", (sx * 1.18, ab_y, 1.88), (0.08, 0.86, 0.72), bevel=0.06)
-        _rivet_line(b, "rustic_steel", (sx * 1.21, ab_y - 0.74, 2.64), (sx * 1.21, ab_y + 0.74, 2.64),
-                    6, r=0.022, normal=(sx, 0, 0))
-
-    # Elevated-end north-facing red arch spandrel wall.
-    spandrel_n = [
-        (-1.12, ab_y + 0.96, 1.50), (1.12, ab_y + 0.96, 1.50),
-        (1.06, ab_y + 0.96, 2.74), (-1.06, ab_y + 0.96, 2.74),
-    ]
-    b.prism("rustic_red", spandrel_n, (0, 0.16, 0))
-    b.box("charcoal", (0.0, ab_y + 1.10, 1.86), (0.98, 0.08, 0.68), bevel=0.06)
+    _ramp_abutment(b, ab_y)
 
     # 4 heavy vertical coil suspension springs + side rocker beams with circular bearing hub!
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
             spx, spy = sx * 0.98, ab_y + sy * 0.62
-            _coil_spring(b, "rustic_steel", "gunmetal", (spx, spy, 2.70), (spx, spy, 3.52),
+            _coil_spring(b, "steel", "gunmetal", (spx, spy, 2.70), (spx, spy, 3.52),
                          r_coil=0.125, r_wire=0.028, turns=6, segs_per_turn=6)
         rx = sx * 0.96
         rocker_pts = [
             (rx, ab_y - 0.84, 3.50), (rx, ab_y + 0.84, 3.50),
             (rx, ab_y + 0.84, 3.66), (rx, ab_y, 3.92), (rx, ab_y - 0.84, 3.66),
         ]
-        b.prism("rustic_red", rocker_pts, (sx * 0.16, 0, 0))
+        b.prism("red", rocker_pts, (sx * 0.16, 0, 0))
         b.cyl("rustic_steel", (sx * 1.11, ab_y, 3.68), (sx * 1.16, ab_y, 3.68), 0.155, 12)
         b.cyl("charcoal", (sx * 1.14, ab_y, 3.68), (sx * 1.17, ab_y, 3.68), 0.105, 12)
         b.cyl("rustic_chrome", (sx * 1.16, ab_y, 3.68), (sx * 1.19, ab_y, 3.68), 0.055, 8)

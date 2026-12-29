@@ -57,12 +57,23 @@ extends RefCounted
 ## NOT updated so the next launch retries cleanup, while passing --shader-refresh-restarted to the
 ## spawned child to prevent a restart loop in this session.
 ##
+## Worker threads: engine.cfg caps them (Settings.worker_threads_cap, 2 of 4 cores) to leave the game's frames
+## room, and Godot reads it before any script, so every compile after the very first start ran with the capped
+## pool (measured on a 4-core PC: about 1.7 times as long). A start that will compile LIFT_MIN_SHADERS or more
+## shaders (an update, another renderer, more shader versions) takes the cap out of engine.cfg and starts again;
+## the new process, which Godot has started uncapped by then, writes the line back first thing
+## (--warm-threads-restore=<cap>), so closing or crashing during the warm-up loses nothing; its
+## Settings.sync_engine_overrides() leaves the file alone for that run. `--warm-threads=capped` keeps the cap
+## (as before).
+##
 ## Ultra-lightweight by design: NEVER preloads AddonHost, Paths, Settings, main.gd, or any .gdshader.
 ## Skips restarts/compilation in headless, web, --settings-file=, or --shader-refresh=off runs.
 
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const Switches := preload("res://scripts/switches.gd")
 const QuitTrace := preload("res://scripts/menu/quit_trace.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
+const SettingTypes := preload("res://scripts/menu/setting_types.gd")
 
 const BUILD_FILE := "user://build-stamp.txt"
 const HASHES_FILE := "user://shader-hashes.json"
@@ -70,6 +81,14 @@ const BAKED_HASH_FILE := "res://data/shader_stamp.txt"
 const CACHE_DIRS := ["user://shader_cache", "user://vulkan", "user://d3d12"]
 ## Past this the caches are deleted with the next new stamp (about 600 MB; a full warm-up writes ~150-250 MB).
 const CACHE_CAP_BYTES := 600 * 1024 * 1024
+## What was run last, for Ctrl+F9 in Factorio and the launcher (game_swap.gd write_launch_info).
+const LAUNCH_FILE := "user://launch.json"
+## Settings' ENGINE_OVERRIDES (project.godot's project_settings_override) and the thread cap in it.
+const ENGINE_OVERRIDES := "user://engine.cfg"
+const THREADS_SECTION := "threading"
+const THREADS_KEY := "worker_pool/max_threads"
+## Fewer shaders than this to compile aren't worth a second start.
+const LIFT_MIN_SHADERS := 16
 
 ## Test overrides (leave at defaults in normal runs).
 static var build_file_override := ""
@@ -85,6 +104,14 @@ static var driver_override := ""
 static var engine_override := ""
 static var cache_cap_override := -1
 static var variants_override := ""
+static var engine_overrides_override := ""
+static var launch_file_override := ""
+static var vr_override := -1
+## The worker-thread cap this run started with (-2: read from ProjectSettings).
+static var running_threads_override := -2
+
+## The cap this process took out of engine.cfg (0: none), handed to the new process to write back.
+static var _lifted_cap := 0
 
 ## The restarted process this one waits for (0: none).
 static var child_pid := 0
@@ -111,9 +138,22 @@ static func _can_use_cache() -> bool:
 ## then only waits for it (wait_for_child).
 static func restart_if_new_build() -> bool:
 	child_pid = 0
+	_lifted_cap = 0
+	_restore_thread_cap(_arg_value("--warm-threads-restore=").to_int())
 	var arg := _shader_refresh_arg()
 	if arg == "off" or not _own_settings() or _is_headless() or OS.has_feature("web") or _has_user_arg("--shader-refresh-restarted"):
 		return false
+	var failed: Array[String] = []
+	var wiped := _refresh_caches(arg, failed)
+	var lifted := _lift_thread_cap()
+	if not wiped and not lifted:
+		return false
+	return _start_again(failed)
+
+
+## Records the build and deletes the caches when they are stale (header). True when they were due for
+## deletion, so the game has to start again; `failed` gets the folders that couldn't be deleted.
+static func _refresh_caches(arg: String, failed: Array[String]) -> bool:
 	var stamp := build_stamp()
 	var engine := engine_id()
 	var build_file := _build_file()
@@ -159,7 +199,6 @@ static func restart_if_new_build() -> bool:
 		_write_build_file(build_file, stamp, 0, "", engine)
 		return false
 	print("[shader-refresh] %s (%s, was %s): deleting %s and starting again" % [why, stamp, had if had != "" else "none", ", ".join(caches)])
-	var failed: Array[String] = []
 	for d in caches:
 		if not SafeDelete.remove_tree_checked(_globalize(d)):
 			failed.append(d)
@@ -170,6 +209,57 @@ static func restart_if_new_build() -> bool:
 			DirAccess.remove_absolute(hf)
 	else:
 		printerr("[shader-refresh] couldn't delete cache dir(s) (%s); keeping old stamp so next start retries" % ", ".join(failed))
+	return true
+
+
+## Takes the worker-thread cap out of engine.cfg when this start would compile with it (header). True when
+## it did: only a new process reads the file again. Anything wrong leaves the start as it is.
+static func _lift_thread_cap() -> bool:
+	if _arg_value("--warm-threads=") == "capped" or _arg_value("--worker-threads=") != "":
+		return false
+	var running := running_threads_override
+	if running == -2:
+		running = int(ProjectSettings.get_setting(THREADS_SECTION + "/" + THREADS_KEY, -1))
+	if running <= 0 or not needs_compile() or changed_shader_paths().size() < LIFT_MIN_SHADERS:
+		return false
+	var path := _overrides_path()
+	var cfg := ConfigFile.new()
+	if not FileAccess.file_exists(path) or cfg.load(path) != OK or not cfg.has_section_key(THREADS_SECTION, THREADS_KEY):
+		return false
+	var cap := int(cfg.get_value(THREADS_SECTION, THREADS_KEY))
+	cfg.erase_section_key(THREADS_SECTION, THREADS_KEY)
+	if SafeFile.write_cfg(path, cfg) != "":
+		printerr("[shader-refresh] couldn't rewrite engine.cfg; compiling with %d worker threads" % running)
+		return false
+	_lifted_cap = cap
+	print("[shader-refresh] shaders to compile and only %d worker threads: starting again with all of them" % running)
+	return true
+
+
+## engine.cfg, or "" in a test with its own stamp file and no engine.cfg of its own (never the player's).
+static func _overrides_path() -> String:
+	if engine_overrides_override != "":
+		return _globalize(engine_overrides_override)
+	return "" if build_file_override != "" else _globalize(ENGINE_OVERRIDES)
+
+
+## Writes the lifted thread cap back into engine.cfg, unless the file has one again.
+static func _restore_thread_cap(cap: int) -> void:
+	var path := _overrides_path()
+	if cap <= 0 or path == "":
+		return
+	var cfg := ConfigFile.new()
+	if FileAccess.file_exists(path) and cfg.load(path) != OK:
+		return
+	if cfg.has_section_key(THREADS_SECTION, THREADS_KEY):
+		return
+	cfg.set_value(THREADS_SECTION, THREADS_KEY, cap)
+	if SafeFile.write_cfg(path, cfg) != "":
+		printerr("[shader-refresh] couldn't put the thread cap back into engine.cfg")
+
+
+## Starts the same command line again, marked so the new process doesn't restart in turn.
+static func _start_again(failed: Array[String]) -> bool:
 	var args := OS.get_cmdline_args()
 	# Godot keeps engine options such as --path out of get_cmdline_args(): from source (the editor's
 	# Godot running this project), the restart is told the project again, or it opens the project manager.
@@ -184,24 +274,71 @@ static func restart_if_new_build() -> bool:
 		var with_driver := PackedStringArray(["--rendering-driver", current_driver()])
 		with_driver.append_array(args)
 		args = with_driver
+	# And VR: without --xr-mode on, which Godot keeps too, the restarted game would come up flat.
+	if not args.has("--xr-mode") and _vr_runs():
+		var with_vr := PackedStringArray(["--xr-mode", "on"])
+		with_vr.append_array(args)
+		args = with_vr
 	var user := PackedStringArray()
 	for a in _user_args():
-		if a != "--shader-refresh=force" and a != "--shader-refresh-restarted" and a != "--shader-refresh-clean-failed":
+		if a != "--shader-refresh=force" and a != "--shader-refresh-restarted" and a != "--shader-refresh-clean-failed" and not a.begins_with("--warm-threads-restore="):
 			user.append(a)
 	user.append("--shader-refresh-restarted")
+	if _lifted_cap > 0:
+		user.append("--warm-threads-restore=%d" % _lifted_cap)
 	if not failed.is_empty():
 		user.append("--shader-refresh-clean-failed")
 	args.append("--")
 	args.append_array(user)
+	if OS.get_name() == "Windows":
+		for i in args.size():
+			args[i] = _closed(args[i])
 	if restart_runner_override.is_valid():
-		return bool(restart_runner_override.call(OS.get_executable_path(), args))
+		var started := bool(restart_runner_override.call(OS.get_executable_path(), args))
+		if not started:
+			_restore_thread_cap(_lifted_cap)
+		return started
 	var pid := OS.create_process(OS.get_executable_path(), args)
 	if pid == -1:
+		_restore_thread_cap(_lifted_cap)
 		# No restart: this run goes on with whatever was cleared; the next start retries/rebuilds.
 		printerr("[shader-refresh] couldn't start again; the next start rebuilds")
 		return false
 	child_pid = pid
+	_name_successor(pid)
 	return true
+
+
+## Whether this start draws in a VR headset (vr_session.gd asks the same).
+static func _vr_runs() -> bool:
+	if vr_override != -1:
+		return vr_override == 1
+	var xr := XRServer.find_interface("OpenXR")
+	return xr != null and xr.is_initialized()
+
+
+## Godot puts an argument with a backslash between quotes and escapes none at its end (os_windows.cpp), so
+## `--saves-dir=D:\saves\` would swallow every argument after it: the world to open, and the mark against a loop.
+static func _closed(arg: String) -> String:
+	var ends := arg.length() - arg.rstrip("\\").length()
+	return arg + "\\".repeat(ends)
+
+
+## launch.json gets the new process's number now: it writes its own only once its menu opens, after the
+## compile, and until then Ctrl+F9 in Factorio (factorio-with-zenith.ps1) or a launcher opened meanwhile would
+## take Zenith as closed and start a second one. Only in a file that names this program.
+static func _name_successor(pid: int) -> void:
+	var path := launch_file_override if launch_file_override != "" else "" if build_file_override != "" else LAUNCH_FILE
+	if path == "" or not FileAccess.file_exists(path):
+		return
+	var json := JSON.new()
+	if json.parse(FileAccess.get_file_as_string(path)) != OK or not json.data is Dictionary:
+		return
+	var info: Dictionary = json.data
+	if str(info.get("exe", "")) != OS.get_executable_path():
+		return
+	info["pid"] = pid
+	SafeFile.write_text(_globalize(path), JSON.stringify(info, "  "))
 
 
 ## This process after the restart: its window hidden, nothing drawn or processed (the Bridge autoload
@@ -228,6 +365,7 @@ static func wait_for_child(host: Node) -> void:
 		bridge.set_physics_process(false)
 	host.set_process(false)
 	var timer := Timer.new()
+	timer.ignore_time_scale = true
 	timer.wait_time = 0.25
 	var poll := func() -> void:
 		if OS.is_process_running(child_pid):
@@ -598,7 +736,9 @@ static func _read_addon_settings() -> Dictionary:
 	if cfg.load(path) != OK or not cfg.has_section("addons"):
 		return out
 	for key in cfg.get_section_keys("addons"):
-		out[str(key)] = bool(cfg.get_value("addons", key, false))
+		var on: Variant = SettingTypes.as_like(cfg.get_value("addons", key), false)
+		if on != null:
+			out[str(key)] = on
 	return out
 
 
@@ -790,21 +930,17 @@ static func _read_build_file(path: String) -> Dictionary:
 	return out
 
 
+## Whole or not at all (SafeFile), as the hashes: Zenith is closed in the middle of a first start often enough, and an
+## empty record read as a fresh profile, one cut off in its engine as another engine (every cache deleted, a restart).
 static func _write_build_file(path: String, stamp: String, warmed: int, driver := "", engine := "", variants := "") -> void:
-	var parent := _globalize(path).get_base_dir()
-	if parent != "" and not parent.ends_with("://") and not DirAccess.dir_exists_absolute(parent):
-		DirAccess.make_dir_recursive_absolute(parent)
-	var f := FileAccess.open(path, FileAccess.WRITE)
-	if f != null:
-		var text := "stamp=%s\nwarmed=%d\n" % [stamp, 1 if warmed == 1 else 0]
-		if driver != "":
-			text += "driver=%s\n" % driver
-		if engine != "":
-			text += "engine=%s\n" % engine
-		if variants != "":
-			text += "variants=%s\n" % variants
-		f.store_string(text)
-		f.close()
+	var text := "stamp=%s\nwarmed=%d\n" % [stamp, 1 if warmed == 1 else 0]
+	if driver != "":
+		text += "driver=%s\n" % driver
+	if engine != "":
+		text += "engine=%s\n" % engine
+	if variants != "":
+		text += "variants=%s\n" % variants
+	SafeFile.write_text(_globalize(path), text)
 
 
 static func _hashes_file() -> String:
@@ -921,19 +1057,13 @@ static func _read_hashes_file(path: String) -> Dictionary:
 
 
 static func _write_hashes_file(path: String, shaders_map: Dictionary, driver: String, engine: String, variants: String) -> void:
-	var parent := _globalize(path).get_base_dir()
-	if parent != "" and not parent.ends_with("://") and not DirAccess.dir_exists_absolute(parent):
-		DirAccess.make_dir_recursive_absolute(parent)
 	var payload := {
 		"engine": engine,
 		"driver": driver,
 		"variants": variants,
 		"shaders": shaders_map,
 	}
-	var f := FileAccess.open(path, FileAccess.WRITE)
-	if f != null:
-		f.store_string(JSON.stringify(payload))
-		f.close()
+	SafeFile.write_text(_globalize(path), JSON.stringify(payload))
 
 
 static func _build_file() -> String:

@@ -9,13 +9,16 @@
   differs from the recording's), the walk and view rectangles, the standard save's fallback.
 """
 import collections
+import contextlib
 import gzip
+import io
 import json
 import pathlib
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import belt_truth_compare as C  # noqa: E402
@@ -292,7 +295,7 @@ class TestPathsAndPorts(unittest.TestCase):
             self.assertEqual(R.PORTS[0], 37700)
             self.assertIsNone(a.fps_cap)  # (a replay picks its own cap)
             a = R.parse([])
-            self.assertEqual((R.PORTS[0], a.lock_id, a.fps_cap), (36900, R.BRANCH, R.DEFAULT_FPS_CAP))
+            self.assertEqual((R.PORTS[0], a.lock_id, a.fps_cap, a.fps_auto), (36900, R.BRANCH, 150, True))  # (every tier, until the game has told its belts)
         finally:
             R.set_ports(36900)
 
@@ -362,7 +365,35 @@ class TestValidityGate(unittest.TestCase):
         self.assertIsNone(R.ups_stats([[0.0, 100]]))
         u = R.ups_stats([[0.0, 0], [1.0, 60], [2.0, 120], [3.0, 150], [4.0, 210]])
         self.assertEqual((u["avg"], u["min"]), (52.5, 30.0))
-        self.assertEqual(R.validity(u, {"slow_pct": 0.0, "target_ms": 16.7}), ["UPS 52.5 < 59"])
+        self.assertEqual(R.validity(u, {"slow_pct": 0.0, "target_ms": 16.7}), ["UPS 52.50 on average < 59.5 (its worst second 30.0)"])
+        near = R.ups_stats([[0.0, 0], [10.0, 5946 // 10], [100.0, 5946]])  # (59.46: 59.5 only when rounded)
+        self.assertEqual((near["avg"], len(R.held(near, {"target_ms": 1000.0 / 60}))), (59.5, 1))
+
+    def test_fps_held(self):
+        """58 fps on average and 50 in every second, of 60; a heavy log shows there and nowhere else."""
+        import belt_truth_run as R
+        ups = {"avg": 60.0, "min": 59.0}
+
+        def run(per_second, cap=60):
+            ms = [0.0]
+            for n in per_second:
+                ms += [ms[-1] + 1000.0 * (i + 1) / n for i in range(n)]
+            return R.fps_stats(ms, cap)
+        good, one_bad, logged = run([60] * 30), run([60] * 12 + [49] + [60] * 17), run([45] * 30)
+        self.assertEqual((good["avg"], good["worst_s"], R.held(ups, good)), (60.0, 60, []))
+        self.assertEqual(R.held(ups, one_bad), ["49 fps in the worst second (no. 13) < 50"])
+        self.assertEqual(len(R.held(ups, logged)), 2)
+        self.assertIn("45.0 fps on average < 58", R.held(ups, logged))
+        self.assertTrue(any("on average" in w for w in R.validity(ups, logged)))
+        self.assertEqual(R.held(ups, run([57] * 30))[0], "57.0 fps on average < 58")
+        self.assertEqual(R.held(ups, run([50] + [60] * 29)), [])
+        self.assertEqual(R.held(ups, run([90] * 10, 0)), [])  # (no cap: held to 60)
+        for cap in (75, 120, 150):  # (the same figures whatever the cap)
+            self.assertEqual(R.held(ups, run([60] * 10, cap)), [])
+            self.assertEqual(R.held(ups, run([90] * 9 + [49], cap)), ["49 fps in the worst second (no. 10) < 50"])
+        self.assertEqual(R.held(ups, run([30] * 10, 30)), ["a cap of 30 frames a second: belts are judged at 60 or more"])
+        self.assertTrue(R.validity(ups, run([30] * 10, 30)))
+        self.assertEqual(R.held(None, None), ["UPS unmeasured", "fps unmeasured"])
 
     def test_fps(self):
         import belt_truth_run as R
@@ -388,7 +419,9 @@ class TestValidityGate(unittest.TestCase):
         self.assertIn("VALID", R.validity_text(v))
         info["recorded_validity"] = {"A": {"ups": None, "fps": None, "why": ["UPS 40 < 59"]}}
         self.assertTrue(R.station_validity(info, "A", [], 60)["replay"])
-        self.assertEqual(R.word({"pass": None, "rows": [1]}), "INVALID")
+        self.assertEqual(R.word({"pass": None, "rows": [{"verdict": "OK"}]}), "INVALID")
+        red = R.word({"pass": None, "rows": [{"verdict": "FAIL: holes"}, {"verdict": "OK"}]})
+        self.assertEqual(red, "INVALID (and FAIL by its gates: 1 of 2 regions red)")
         self.assertEqual(R.exit_code({"pass": None}), 2)
         self.assertEqual((R.word({"pass": True, "rows": [1]}), R.exit_code({"pass": False})), ("PASS", 1))
 
@@ -396,7 +429,20 @@ class TestValidityGate(unittest.TestCase):
         import belt_truth_run as R
         try:
             a = R.parse([])
-            self.assertEqual((a.priority, a.fps_cap, a.recorder, a.client_log), ("normal", 60, "on", "full"))
+            self.assertEqual((a.priority, a.fps_cap, a.recorder, a.client_log), ("normal", 150, "on", "full"))
+        finally:
+            R.set_ports(36900)
+
+
+    def test_a_low_cap_is_refused(self):
+        import belt_truth_run as R
+        try:
+            with mock.patch("belt_truth_fixture.standard_save", return_value=pathlib.Path("standard.zip")):  # (not every PC has it)
+                self.assertEqual(R.parse(["--release", "--fps-cap", "60"]).fps_cap, 60)
+                with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()) as said:
+                    R.parse(["--release", "--fps-cap", "30"])
+            self.assertEqual(e.exception.code, 2)
+            self.assertIn("a cap of 30", said.getvalue())
         finally:
             R.set_ports(36900)
 

@@ -7,6 +7,7 @@ extends SceneTree
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const ShaderRefresh := preload("res://scripts/menu/shader_refresh.gd")
 const AddonSources := preload("res://tests/addon_sources.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const ShaderHashExport := preload("res://addons/zenith_export/shader_hash_export.gd")
 
 var _fails := 0
@@ -29,6 +30,8 @@ func _write_text(path: String, text: String) -> void:
 
 
 func _reset_overrides() -> void:
+	ShaderRefresh.launch_file_override = ""
+	ShaderRefresh.vr_override = -1
 	ShaderRefresh.child_pid = 0
 	ShaderRefresh.build_file_override = ""
 	ShaderRefresh.cache_dirs_override = []
@@ -43,6 +46,8 @@ func _reset_overrides() -> void:
 	ShaderRefresh.cache_cap_override = -1
 	ShaderRefresh.variants_override = "15,xr0"
 	ShaderRefresh.hashes_file_override = ""
+	ShaderRefresh.engine_overrides_override = ""
+	ShaderRefresh.running_threads_override = -1
 	ShaderRefresh.reset_cache()
 
 
@@ -81,6 +86,9 @@ func _initialize() -> void:
 	_test_addon_shader_hash_and_dirs(base)
 	_test_export_hash_parity(base)
 	_test_delta_cache_enabled_and_nul(base)
+	_test_thread_cap(base)
+	_test_handover(base)
+	_test_records_whole(base)
 
 	_reset_overrides()
 	_check(SafeDelete.remove_tree_checked(base), "cleanup removes test temp directory")
@@ -249,6 +257,203 @@ func _test_stamp_and_compile_state(base: String) -> void:
 	ShaderRefresh.baked_hash_file_override = base.path_join("state/missing_stamp.txt")
 	var tpl_fallback := ShaderRefresh.build_stamp()
 	_check(tpl_fallback != tpl_baked, "template build_stamp falls back when baked shader_stamp.txt is missing")
+
+
+## A start that will compile with engine.cfg's worker-thread cap takes the cap out and starts again.
+func _test_thread_cap(base: String) -> void:
+	_reset_overrides()
+	var dir := base.path_join("threads")
+	var build_file := dir.path_join("build-stamp.txt")
+	var cache := dir.path_join("caches/shader_cache")
+	var engine_cfg := dir.path_join("engine.cfg")
+	var captured := {"calls": 0, "args": PackedStringArray()}
+	ShaderRefresh.build_file_override = build_file
+	ShaderRefresh.cache_dirs_override = [cache]
+	ShaderRefresh.addon_roots_override = []
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.driver_override = "d3d12"
+	ShaderRefresh.engine_overrides_override = engine_cfg
+	ShaderRefresh.restart_runner_override = func(_exe: String, args: PackedStringArray) -> bool:
+		captured["calls"] = int(captured["calls"]) + 1
+		captured["args"] = args
+		return true
+	ShaderRefresh.user_args_override = PackedStringArray()
+	_write_text(cache.path_join("a.bin"), "1")
+	var capped := func() -> void:
+		var cfg := ConfigFile.new()
+		cfg.set_value("rendering", "rendering_device/driver.windows", "d3d12")
+		cfg.set_value("threading", "worker_pool/max_threads", 2)
+		cfg.save(engine_cfg)
+	var has_cap := func() -> bool:
+		var cfg := ConfigFile.new()
+		return cfg.load(engine_cfg) == OK and cfg.has_section_key("threading", "worker_pool/max_threads")
+	var warm := "stamp=%s\nwarmed=1\ndriver=d3d12\nengine=eng-A\nvariants=15,xr0\n" % ShaderRefresh.build_stamp()
+
+	# Warm: nothing to compile, the cap stays.
+	capped.call()
+	_write_text(build_file, warm)
+	ShaderRefresh.running_threads_override = 2
+	_check(not ShaderRefresh.restart_if_new_build() and has_cap.call(), "a warm start keeps the thread cap")
+
+	# An update (new shaders, caches kept).
+	_write_text(build_file, warm.replace("stamp=", "stamp=old "))
+	_check(ShaderRefresh.restart_if_new_build() and int(captured["calls"]) == 1, "an update starts again")
+	_check(not has_cap.call(), "with the cap out of engine.cfg")
+	var kept := ConfigFile.new()
+	kept.load(engine_cfg)
+	_check(str(kept.get_value("rendering", "rendering_device/driver.windows", "")) == "d3d12", "the other overrides stay")
+	var sent: PackedStringArray = captured["args"]
+	_check(sent.has("--shader-refresh-restarted") and sent.has("--warm-threads-restore=2"), "marked against a loop, and told the cap")
+	_check(DirAccess.dir_exists_absolute(cache), "and the caches stay")
+
+	# The new process: the cap is back before anything can go wrong, beside a player's own values.
+	kept.set_value("physics", "common/physics_ticks_per_second", 77)
+	kept.save(engine_cfg)
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh-restarted", "--warm-threads-restore=2"])
+	ShaderRefresh.running_threads_override = -1
+	_check(not ShaderRefresh.restart_if_new_build() and has_cap.call(), "the new process writes the cap back")
+	kept = ConfigFile.new()
+	kept.load(engine_cfg)
+	_check(int(kept.get_value("threading", "worker_pool/max_threads", 0)) == 2
+		and int(kept.get_value("physics", "common/physics_ticks_per_second", 0)) == 77, "a player's own values stay")
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.running_threads_override = 2
+
+	# A restart that can't be started: the cap goes back at once.
+	_write_text(build_file, warm.replace("stamp=", "stamp=old "))
+	var working: Callable = ShaderRefresh.restart_runner_override
+	ShaderRefresh.restart_runner_override = func(_exe: String, _args: PackedStringArray) -> bool: return false
+	_check(not ShaderRefresh.restart_if_new_build() and has_cap.call(), "no new process: the cap stays")
+	ShaderRefresh.restart_runner_override = working
+
+	# engine.cfg that can't be written: no restart, the start goes on.
+	capped.call()
+	_write_text(build_file, warm.replace("stamp=", "stamp=old "))
+	if OS.get_name() == "Windows":
+		FileAccess.set_read_only_attribute(engine_cfg, true)
+		var calls := int(captured["calls"])
+		_check(not ShaderRefresh.restart_if_new_build() and int(captured["calls"]) == calls and has_cap.call(),
+			"a read-only engine.cfg: no restart, the cap stays")
+		FileAccess.set_read_only_attribute(engine_cfg, false)
+	else:
+		print("NOT RUN: a read-only engine.cfg (elsewhere than on Windows such a file is replaced all the same)")
+
+	# Another renderer, same stamp.
+	capped.call()
+	_write_text(build_file, warm.replace("driver=d3d12", "driver=vulkan"))
+	_check(ShaderRefresh.restart_if_new_build() and not has_cap.call(), "a renderer change lifts the cap too")
+
+	# The switch, a run that already has every thread, and the restarted process.
+	capped.call()
+	_write_text(build_file, warm.replace("driver=d3d12", "driver=vulkan"))
+	ShaderRefresh.user_args_override = PackedStringArray(["--warm-threads=capped"])
+	_check(not ShaderRefresh.restart_if_new_build() and has_cap.call(), "--warm-threads=capped keeps it")
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.running_threads_override = -1
+	_check(not ShaderRefresh.restart_if_new_build(), "no restart without a cap running")
+	ShaderRefresh.running_threads_override = 2
+	ShaderRefresh.user_args_override = PackedStringArray(["--shader-refresh-restarted"])
+	_check(not ShaderRefresh.restart_if_new_build(), "the restarted process doesn't start again")
+
+	# engine.cfg that can't be read: the start goes on.
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.engine_overrides_override = dir.path_join("missing.cfg")
+	var before := int(captured["calls"])
+	_check(not ShaderRefresh.restart_if_new_build() and int(captured["calls"]) == before, "no engine.cfg: no restart")
+
+
+## What the restart hands on besides the thread cap.
+func _test_handover(base: String) -> void:
+	_reset_overrides()
+	var dir := base.path_join("handover")
+	var captured := {"args": PackedStringArray()}
+	ShaderRefresh.build_file_override = dir.path_join("build-stamp.txt")
+	ShaderRefresh.driver_override = "vulkan"
+	ShaderRefresh.restart_runner_override = func(_exe: String, args: PackedStringArray) -> bool:
+		captured["args"] = args
+		return true
+	var user := PackedStringArray(["--saves-dir=D:\\My saves\\", "--models-dir=D:\\m\\\\", "--menu-launch=C:/My wörld.zip", "--vr"])
+	ShaderRefresh.user_args_override = user
+	ShaderRefresh.vr_override = 1
+	ShaderRefresh._start_again([])
+	var sent: PackedStringArray = captured["args"]
+	var at := sent.find("--xr-mode")
+	_check(at >= 0 and at < sent.find("--") and sent[at + 1] == "on", "VR stays on in the restart")
+	_check(sent.find("--rendering-driver") >= 0 and sent[sent.find("--rendering-driver") + 1] == "vulkan", "and the driver")
+	ShaderRefresh.vr_override = 0
+	ShaderRefresh._start_again([])
+	sent = captured["args"]
+	_check(not sent.has("--xr-mode"), "without VR nothing is added")
+
+	# As a program gets them: Windows takes a backslash before the closing quote for part of the text.
+	if OS.get_name() == "Windows":
+		var out: Array = []
+		var line := PackedStringArray(["-NoProfile", "-NonInteractive", "-File", ProjectSettings.globalize_path("user://").path_join("handover-args.ps1")])
+		_write_text(line[3], "[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n$args | ForEach-Object { \"<$_>\" }\r\n")
+		line.append_array(sent.slice(sent.find("--") + 1))
+		OS.execute("powershell.exe", line, out)
+		DirAccess.remove_absolute(line[3])
+		var got := str(out[0]).replace("\r", "").strip_edges().split("\n")
+		_check(got.size() == user.size() + 1 and got[0] == "<%s>" % user[0] and got[1] == "<%s>" % user[1]
+			and got[user.size()] == "<--shader-refresh-restarted>", "folders that end with a backslash swallow nothing: %s" % [got])
+
+	# launch.json names the new process at once.
+	var file := dir.path_join("launch.json")
+	ShaderRefresh.launch_file_override = file
+	var pid_of := func(exe: String) -> int:
+		_write_text(file, JSON.stringify({"exe": exe, "args": [], "dir": "x", "pid": 11}))
+		ShaderRefresh._name_successor(4242)
+		var info: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(file))
+		return int(info["pid"]) if str(info["exe"]) == exe and str(info["dir"]) == "x" else -1
+	_check(int(pid_of.call(OS.get_executable_path())) == 4242, "launch.json names the restarted process")
+	_check(int(pid_of.call("C:/other/Zenith.exe")) == 11, "but another program's stays")
+	DirAccess.remove_absolute(file)
+	ShaderRefresh._name_successor(4242)
+	_check(not FileAccess.file_exists(file), "and none is made")
+
+
+## The records of the warm-up when Zenith is closed (or the disk is full) while one is written: the old one stays whole.
+## A record cut off by an older Zenith is never taken for a finished warm-up it doesn't name, and is made again.
+func _test_records_whole(base: String) -> void:
+	_reset_overrides()
+	var dir := base.path_join("records")
+	var build := dir.path_join("shader-build.txt")
+	var hashes := dir.path_join("shader-hashes.json")
+	ShaderRefresh._write_build_file(build, "aaa", 1, "d3d12", "eng-A", "15,xr0")
+	ShaderRefresh._write_hashes_file(hashes, {"res://a.gdshader": "1"}, "d3d12", "eng-A", "15,xr0")
+	var build_was := FileAccess.get_file_as_string(build)
+	var hashes_was := FileAccess.get_file_as_string(hashes)
+	_check(build_was == "stamp=aaa\nwarmed=1\ndriver=d3d12\nengine=eng-A\nvariants=15,xr0\n" and hashes_was.contains("a.gdshader"), "records: written")
+	for arrives: int in [0, 5, 20]:
+		SafeFile.arrives_for_test = arrives
+		ShaderRefresh._write_build_file(build, "bbb", 0, "", "eng-B")
+		ShaderRefresh._write_hashes_file(hashes, {"res://b.gdshader": "2"}, "d3d12", "eng-B", "15,xr0")
+		SafeFile.arrives_for_test = -1
+		_check(FileAccess.get_file_as_string(build) == build_was and FileAccess.get_file_as_string(hashes) == hashes_was,
+			"records: only %d bytes written leaves the old ones whole" % arrives)
+	# An interrupted first start's record (warmed=0), cut anywhere: the next start compiles everything.
+	ShaderRefresh.build_file_override = build
+	ShaderRefresh.headless_override = 0
+	ShaderRefresh.user_args_override = PackedStringArray()
+	ShaderRefresh.driver_override = "d3d12"
+	var stamp := ShaderRefresh.build_stamp()
+	var whole := "stamp=%s\nwarmed=0\nengine=eng-A\n" % stamp
+	var wrong := 0
+	for n in whole.length() + 1:
+		_write_text(build, whole.left(n))
+		if not ShaderRefresh.needs_compile():
+			wrong += 1
+	_check(wrong == 0, "records: an unfinished warm-up's record cut anywhere asks for the warm-up (%d don't)" % wrong)
+	# The hashes, cut anywhere: none taken, so every shader compiles.
+	wrong = 0
+	for n in hashes_was.length():
+		_write_text(hashes, hashes_was.left(n))
+		if not ShaderRefresh._read_hashes_file(hashes).is_empty():
+			wrong += 1
+	_check(wrong == 0, "records: hashes cut anywhere are ignored (%d taken)" % wrong)
+	ShaderRefresh._write_hashes_file(hashes, {"res://b.gdshader": "2"}, "d3d12", "eng-A", "15,xr0")
+	_check(ShaderRefresh._read_hashes_file(hashes).has("shaders"), "records: and made again")
+	_reset_overrides()
 
 
 func _test_restart_and_locking(base: String) -> void:

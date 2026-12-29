@@ -34,6 +34,7 @@ private:
 	StringName sn_decor;
 	StringName sn_ents;
 	StringName sn_sprites;
+	StringName sn_looks;
 
 	StringName sn_n;
 	StringName sn_e;

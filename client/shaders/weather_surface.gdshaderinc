@@ -43,7 +43,7 @@ vec2 _weather_ripple_layer(vec2 p, float t, float salt) {
 				float radius = life * 0.62;
 				float ring_dist = d - radius;
 				if (abs(ring_dist) < 0.14 && d > 1e-4) {
-					float env = sin(life * 3.14159265) * smoothstep(0.14, 0.0, abs(ring_dist));
+					float env = sin(life * 3.14159265) * (1.0 - smoothstep(0.0, 0.14, abs(ring_dist)));
 					float wave = cos(ring_dist * 46.0);
 					grad += (diff / d) * (wave * env * 0.28);
 				}
@@ -107,7 +107,7 @@ vec2 _weather_puddle_impulses(vec2 world_xz, float dist_cam, out float churn_out
 		float k = mix(28.0, 15.0, t);
 		// Crisp leading bow crest aligned with 3-4 dispersive trailing ripple rings.
 		float bow_crest = -sin(clamp(ring_dist / 0.15, -1.0, 1.0) * 3.14159265)
-			* smoothstep(0.17, 0.0, abs(ring_dist)) * (1.0 - t * 0.42);
+			* (1.0 - smoothstep(0.0, 0.17, abs(ring_dist))) * (1.0 - t * 0.42);
 		float wave = -sin(ring_dist * k) * packet + bow_crest * 0.65;
 		float env = sin(pow(clamp(t, 0.0, 1.0), 0.72) * 3.14159265) * (1.0 - t * 0.30);
 		float dir_w = 1.0;
@@ -177,8 +177,8 @@ void weather_apply_ground(
 	float thresh = mix(0.73, 0.51, puddle_amt);
 	float p = smoothstep(thresh, thresh + 0.045, n) * flat_mask * smoothstep(0.0, 0.08, puddle_amt) * dist_fade;
 	// Dark damp meniscus just outside the puddle border.
-	float rim = smoothstep(thresh - 0.065, thresh + 0.008, n) * (1.0 - p) * flat_mask * dist_fade;
-	albedo *= (1.0 - 0.24 * rim * dark_k);
+	float puddle_rim = smoothstep(thresh - 0.065, thresh + 0.008, n) * (1.0 - p) * flat_mask * dist_fade;
+	albedo *= (1.0 - 0.24 * puddle_rim * dark_k);
 	if (p <= 0.001) {
 		return;
 	}

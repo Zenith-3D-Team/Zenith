@@ -13,6 +13,8 @@ const ITEM := "night-vision-equipment"
 ## 0..1, as the overlay's.
 var level := 0.0:
 	set(v):
+		if v == level:
+			return  # (told every frame)
 		level = v
 		_update()
 

@@ -95,7 +95,7 @@ def pf_counts():
         "pf_skipped", "pf_jam_skipped", "pf_flow_skipped",
         "pf_verify_checks", "pf_verify_ok", "pf_verify_fail",
         "pf_invalidations", "pf_learned_jam", "pf_learned_flow",
-        "checked", "read", "sxp_reads",
+        "checked", "read", "sxp_reads", "pf_rested",
     )
     return {k: int(bs.counts[k] or 0) for k in keys}
 
@@ -302,6 +302,120 @@ pf_step(6)
 rm_gone = bool(lua.eval("function(u) local pf = storage.f3d.bs.pflow; return pf[u*2] == nil and pf[u*2+1] == nil end")(u_rm))
 check(rm_gone and pf_counts()["pf_shadow_mismatch"] == mm_pre_rm,
       f"pflow=shadow handles adjacent build/remove & clears b.pflow on splitter removal with 0 mismatches: gone={rm_gone}")
+
+
+# =============================================================================================
+# 2a. pflow_lean: a side with a loose lane is left at that lane: what is sent and when a jam is learnt stay the same.
+# =============================================================================================
+def pf_lean_scene(lean):
+    pf_opt("pflow_lean " + lean)
+    pf_clear_ent(sp_flow, range(1, 9))
+    for e, ls in ((sp_prio, range(1, 9)), (sp_flt, range(1, 9)), (sp_lane, range(1, 5))):
+        pf_clear_ent(e, ls)
+    t0 = pf_reset_client("on")
+    c0 = pf_counts()
+    out = []
+    for n in range(40):
+        # (One item a lane, at a place that changes with every update: loose.)
+        pf_clear_ent(sp_flow, range(1, 9))
+        for li in range(1, 9):
+            F.put_on_belt(sp_flow, li, "iron-plate", ((n * 13 + li * 5) % 40) / 256, 67600 + n * 8 + li)
+        out.extend(pf_extract_bs(pf_step(6)))
+    c1 = pf_counts()
+    pf_clear_ent(sp_flow, range(1, 9))
+    pf_populate_packed(sp_flow, range(1, 9), "iron-plate", 0.0, 68200)
+    jam_after = None
+    for n in range(30):
+        out.extend(pf_extract_bs(pf_step(6)))
+        if jam_after is None and pf_counts()["pf_learned_jam"] > c1["pf_learned_jam"]:
+            jam_after = n
+    return pf_norm_bs(out, t0), c1["pf_rested"] - c0["pf_rested"], jam_after
+
+
+# (dc_lean: the same payloads and the same counts of the game's reads, the tick's cache answering in one step.)
+dcl = {}
+for dcl_v in ("off", "on"):
+    pf_opt("dc_lean " + dcl_v)
+    dcl_c = g.package.loaded["scripts.belt_sim"].counts
+    dcl_k = ("det_dc_req", "det_dc_api", "det_dc_lanes", "det_dc_reused", "tick_dc_hits")
+    dcl_0 = [int(dcl_c[k] or 0) for k in dcl_k]
+    dcl_out = run_shadow_or_off_scenario("on")
+    dcl[dcl_v] = (dcl_out[1], dcl_out[0], [int(dcl_c[k] or 0) - v for k, v in zip(dcl_k, dcl_0)])
+pf_opt("dc_lean default")
+check(len(dcl["on"][0]) > 10 and dcl["on"][0] == dcl["off"][0], f"dc_lean: the same bs payloads ({len(dcl['on'][0])} vs {len(dcl['off'][0])})")
+check(dcl["on"][1] == dcl["off"][1] and dcl["on"][2][1:3] == dcl["off"][2][1:3], f"dc_lean: the same lanes read from the game ({dcl['on'][2]} vs {dcl['off'][2]})")
+
+
+
+# (kind_lean: kind and quality of a lane's items from one call without game objects. The same payloads with lanes of one
+#  kind, of two, with an item of another quality at the front, in the middle and at the end, stacks, spoiling items, one item.)
+def pf_kind_scene(v):
+    qusp = []
+    pf_opt("kind_lean " + v)
+    for e, ls in ((sp_flow, range(1, 9)), (sp_prio, range(1, 9)), (sp_flt, range(1, 9)), (sp_lane, range(1, 5))):
+        pf_clear_ent(e, ls)
+    t0 = pf_reset_client("on")
+    k0 = int(g.package.loaded["scripts.belt_sim"].counts.kl_lanes or 0)
+    out = []
+    for n in range(12):
+        # (Loose, then packed and standing for some updates, then loose again: full reads and the checks of standing lanes.)
+        if n < 4 or n > 9:
+            pf_clear_ent(sp_flow, range(1, 9))
+            d = (n % 3) * 5
+            at = [(d + 64 * k) / 256 for k in range(2)]
+            uid = 69000 + n * 40
+            two = [("iron-plate", None, 1), ("iron-plate", None, 1)]
+            lanes = {1: two, 2: [("iron-plate", None, 1), ("copper-plate", None, 1)], 3: [("iron-plate", "rare", 1), ("iron-plate", None, 1)],
+                     4: [("iron-plate", None, 1), ("iron-plate", "rare", 1)], 5: [("iron-plate", None, 4), ("iron-plate", None, 4)],
+                     6: [("iron-plate", None, 3), ("iron-plate", None, 1)], 7: [("yumako", None, 1), ("yumako", None, 1)], 8: [("iron-plate", "rare", 1)]}
+            for li, its in lanes.items():
+                for k, (name, q, cnt) in enumerate(its):
+                    uid += 1
+                    F.put_on_belt(sp_flow, li, name, at[k], uid, 0.5 if name == "yumako" else None, q, cnt, 90000 if name == "yumako" else None)
+        msgs = list(pf_step(6))
+        qusp.extend((k, to_py(m.get(k))) for m in of_type(msgs, "bs") for k in ("qu", "sp") if m.get(k))
+        out.extend(pf_extract_bs(msgs))
+    return pf_norm_bs(out, t0) + [x for x in qusp if len(x[1])], int(g.package.loaded["scripts.belt_sim"].counts.kl_lanes or 0) - k0
+
+
+kl_off, kl_on = pf_kind_scene("off"), pf_kind_scene("on")
+pf_opt("kind_lean default")
+pf_clear_ent(sp_flow, range(1, 9))
+kl_diff = [(k, a, b) for k, (a, b) in enumerate(zip(kl_on[0], kl_off[0])) if a != b]
+check(len(kl_on[0]) >= 8 and kl_on[0] == kl_off[0], f"kind_lean: the same bs payloads ({len(kl_on[0])} vs {len(kl_off[0])}); first difference {repr(kl_diff[:1])[:900]}")
+check("rare" in repr(kl_on[0]) and "'sp'" in repr(kl_on[0]) and kl_on[1] > 20 and kl_off[1] == 0, f"kind_lean: quality is among them, the one call was used ({kl_on[1]}, off {kl_off[1]})")
+
+# (hand_keep: what an inserter holds, asked of the stack kept from the last read, is what a new read says; one made anew.)
+hk_h = lua.eval("""function(f) local seen = {}
+  local function find(fn, d) for k = 1, 250 do local n, v = debug.getupvalue(fn, k) if not n then break end
+    if n == "H" and type(v) == "table" and v.actor_value then return v end
+    if type(v) == "function" and d < 3 and not seen[v] then seen[v] = true local r = find(v, d + 1) if r then return r end end end end
+  return find(f, 0) end""")(g.package.loaded["scripts.belt_sim"].tick)
+hk_e = spawn("inserter", PF_X + 30, PF_Y + 9, force="player", direction=0)
+hk_a = lua.table_from({1: hk_e, 2: 1, 3: 2, 4: False})
+hk_got = {}
+for hk_v in ("off", "on"):
+    pf_opt("hand_keep " + hk_v)
+    hk_n0 = int(g.package.loaded["scripts.belt_sim"].counts.hand_new or 0)
+    hk_got[hk_v] = []
+    for name, cnt in ((None, None), ("iron-plate", 1), ("iron-plate", 3), ("copper-plate", 2), (None, None), ("iron-plate", 1)):
+        F.set_hand(hk_e, PF_X + 30, PF_Y + 9, name, cnt)
+        hk_got[hk_v].append(hk_h.actor_value(hk_a)[0])
+    hk_got[hk_v].append(int(g.package.loaded["scripts.belt_sim"].counts.hand_new or 0) - hk_n0)
+check(hk_got["off"] == [0, 1, 3, 2, 0, 1, 0] and hk_got["on"] == [0, 1, 3, 2, 0, 1, 1], f"hand_keep: the same counts, the hand fetched once ({hk_got})")
+hk_e.destroy()
+hk_n0 = int(g.package.loaded["scripts.belt_sim"].counts.hand_new or 0)
+hk_h.actor_value(hk_a)
+check(int(g.package.loaded["scripts.belt_sim"].counts.hand_new or 0) == hk_n0 + 1, "hand_keep: the kept hand isn't trusted once its inserter is gone")
+pf_opt("hand_keep default")
+
+lean_off_bs, lean_off_n, lean_off_jam = pf_lean_scene("off")
+lean_on_bs, lean_on_n, lean_on_jam = pf_lean_scene("on")
+pf_opt("pflow_lean default")
+check(lean_off_n == 0 and lean_on_n >= 20, f"pflow_lean: a loose side is left early ({lean_off_n} -> {lean_on_n} updates of 80)")
+check(len(lean_off_bs) > 20 and lean_on_bs == lean_off_bs, f"pflow_lean: the same bs payloads ({len(lean_on_bs)} vs {len(lean_off_bs)})")
+check(lean_off_jam is not None and lean_on_jam == lean_off_jam,
+      f"pflow_lean: a jam learnt at the same update ( {lean_off_jam} vs {lean_on_jam})")
 
 
 # =============================================================================================

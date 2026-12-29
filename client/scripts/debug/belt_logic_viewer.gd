@@ -382,6 +382,7 @@ func setup(host) -> Control:
 	if menu.model != null:
 		menu.model.command_reply.connect(reply)
 	Bridge.connection_lost.connect(_disconnect)
+	Bridge.connection_resumed.connect(_on_resumed)
 	Bridge.welcomed.connect(_welcome)
 	_build_hud()
 	set_process(false)
@@ -573,6 +574,10 @@ func _welcome(_msg: Dictionary) -> void:
 	if page.is_visible_in_tree():
 		ask_state()
 
+func _on_resumed() -> void:
+	if page.is_visible_in_tree():
+		ask_state()
+
 func _disconnect() -> void:
 	_sent.clear()
 	flags.clear()
@@ -710,6 +715,8 @@ func _exit_tree() -> void:
 		menu.model.command_reply.disconnect(reply)
 	if Bridge.connection_lost.is_connected(_disconnect):
 		Bridge.connection_lost.disconnect(_disconnect)
+	if Bridge.connection_resumed.is_connected(_on_resumed):
+		Bridge.connection_resumed.disconnect(_on_resumed)
 	if Bridge.welcomed.is_connected(_welcome):
 		Bridge.welcomed.disconnect(_welcome)
 	if Bridge.message_received.is_connected(_packet):

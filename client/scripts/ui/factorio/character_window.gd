@@ -22,6 +22,7 @@ extends Control
 ## Other windows for an opened item join the inventory the same way (show_side): the blueprint
 ## book, deconstruction and upgrade planners and the blueprint library (planner_ui.gd).
 
+const PickerStyle := preload("res://scripts/ui/factorio/color_picker_style.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
@@ -34,6 +35,7 @@ const LogicWindows := preload("res://scripts/ui/factorio/logic_windows.gd")
 const PlanetInfo := preload("res://scripts/ui/factorio/planet_info.gd")
 const ProductionPanels := preload("res://scripts/ui/factorio/production_panels.gd")
 const SpacePanels := preload("res://scripts/ui/factorio/space_panels.gd")
+const ItemPicker := preload("res://scripts/ui/factorio/item_picker.gd")
 const RenderReads := preload("res://scripts/world/render_reads.gd")
 
 ## A slot of one of the character's inventories was clicked ("main", "guns", "ammo", "armor").
@@ -49,6 +51,7 @@ const MAX_ROWS := 12
 
 var model: UiModel
 var screen: MachineScreen
+var remote_items_panel: ItemPicker = null
 ## The item under the mouse in the character's slots, or "".
 var hovered_item := ""
 ## Where the stack in the cursor came from: [role, index], or [] (factorio_ui.gd sets it).
@@ -99,6 +102,7 @@ var _vehicle_frame := Kit.panel("FFrame")
 var _vehicle_summary := VBoxContainer.new()
 var _row: HBoxContainer
 var _docked_left := false
+var _entity_search := ""
 ## The panel joined right of the inventory in place of crafting (an opened item's window), and
 ## the window's title over the inventory half; null when none.
 var side: Control = null
@@ -167,6 +171,11 @@ func _ready() -> void:
 	# Factorio 2.1's character screen is one frame of three parts, each with its own title:
 	# Character (the inventory), Logistics (requests and trash) and Crafting. With an entity open it
 	# is the inventory and the entity's screen. The armour and weapons are on the HUD's tool bar.
+	remote_items_panel = ItemPicker.new()
+	remote_items_panel.name = "RemoteItemsPanel"
+	remote_items_panel.set_docked_mode(true)
+	remote_items_panel.visible = false
+	row.add_child(remote_items_panel)
 	row.add_child(_char_frame)
 	var left_box := VBoxContainer.new()
 	left_box.add_theme_constant_override("separation", Kit.px(4))
@@ -226,7 +235,9 @@ func _ready() -> void:
 		if swatch.color != model.char_color:
 			model.set_character_color(swatch.color))
 	picker_button.pressed.connect(func() -> void: swatch.get_popup().popup_centered())
-	swatch.picker_created.connect(func() -> void: _swatch_picker_made = true)
+	swatch.picker_created.connect(func() -> void:
+		_swatch_picker_made = true
+		PickerStyle.style(swatch.get_picker(), PickerStyle.presets()))
 	_color_swatch = swatch
 	_swatch_picker_made = false
 	var fill := ColorRect.new()
@@ -252,6 +263,7 @@ func _ready() -> void:
 	# Space Age: the planet the character is on and its surface properties, under the inventory.
 	var planet := PlanetInfo.new()
 	planet.model = model
+	planet.beside = shallow  # as wide as the inventory over it, never wider
 	left_box.add_child(planet)
 
 	row.add_child(_crafting_frame)
@@ -357,6 +369,7 @@ func _ready() -> void:
 	screen.size_flags_vertical = Control.SIZE_FILL
 	row.add_child(screen)
 	screen.opened_changed.connect(func(_open: bool) -> void: _update_visibility())
+	screen.search_changed.connect(_on_entity_search)
 	row.add_child(_vehicle_panel())
 	_armor_panel()
 	model.equipment_changed.connect(func(_kind: String) -> void: _refresh_equipment())
@@ -374,6 +387,7 @@ func _ready() -> void:
 	if model.has_signal("inventory_changed"):
 		model.connect("inventory_changed", _refresh_logistics)
 	model.hover_items_changed.connect(_on_hover_items)
+	_logistics.visibility_changed.connect(_close_request_editors)
 	set_process(false)
 	_refresh()
 	_refresh_equipment()
@@ -388,6 +402,16 @@ func _on_hover_items() -> void:
 		var s := c as Slot
 		s.set_hover_lit(s.item != "" and model.hover_items.has(s.item))
 	set_process(_slots_pending or not model.hover_items.is_empty())
+
+
+func _on_entity_search(query: String) -> void:
+	_entity_search = query
+	for c in _grid.get_children():
+		var s := c as Slot
+		if query == "":
+			s.set_search_state(0)
+		else:
+			s.set_search_state(1 if MachineScreen.slot_matches_query(s, query) else -1)
 
 
 func _process(_delta: float) -> void:
@@ -550,6 +574,12 @@ func _fill_armor_summary(g: Dictionary) -> void:
 			robots += int(r[0])
 			spots += int(r[1])
 			radius = maxi(radius, int(r[2]))
+	# The bridge's own totals count mods' roboports; the table above is for an older bridge.
+	var sent: Variant = g.get("roboports")
+	if sent is Array and (sent as Array).size() >= 3:
+		robots = int(sent[0])
+		spots = int(sent[1])
+		radius = int(sent[2])
 	if robots > 0:
 		line.call("Roboport", "", false)
 		line.call("Max. robots", str(robots), true)
@@ -735,7 +765,7 @@ func _fit_logistics() -> void:
 
 
 func _has_active_editor(node: Node) -> bool:
-	if node is Control and node.name == "RequestEditor" and (node as Control).visible:
+	if node is Control and (str(node.name).begins_with("RequestEditor") or str(node.name).begins_with("GroupEditor")) and (node as Control).visible:
 		return true
 	for child in node.get_children():
 		if _has_active_editor(child):
@@ -743,9 +773,20 @@ func _has_active_editor(node: Node) -> bool:
 	return false
 
 
+## A request's editor doesn't stay open when the Logistics tab is left (another tab, the window closed): it holds a
+## request as it was then, and the tab's refresh.
+func _close_request_editors() -> void:
+	if _logistics.is_visible_in_tree():
+		return
+	for re in _logistics.find_children("*Editor*", "Control", true, false):
+		(re as Control).visible = false
+
+
 func _logistics_editing() -> bool:
 	var focus: Control = get_viewport().gui_get_focus_owner() if is_inside_tree() else null
 	if focus is LineEdit and _logistics.is_ancestor_of(focus):
+		return true
+	if screen != null and screen.picker != null and screen.picker.writes_into(_logistics):
 		return true
 	return _has_active_editor(_logistics)
 
@@ -768,11 +809,15 @@ func _refresh_logistics() -> void:
 	if not _logistics.is_visible_in_tree():
 		return
 	if _logistics_editing():
+		# What came meanwhile is drawn when the open editor closes.
+		for re in _logistics.find_children("*Editor", "Control", true, false):
+			if not (re as Control).visibility_changed.is_connected(_refresh_logistics):
+				(re as Control).visibility_changed.connect(_refresh_logistics, CONNECT_DEFERRED)
 		return
 	var requests = model.get("char_requests")
 	var inv_slots := model.shown_main_slots()
 	var sig := JSON.stringify([requests, model.get("char_requests_on"), model.get("char_trash_unrequested"), model.get("network"),
-		model.get("char_sections"), model.get("logistic_groups"), model.get("char_deliver"), model.get("char_pickup"),
+		model.get("char_sections"), model.get("logistic_groups"), model.get("logistic_group_details"), model.get("char_deliver"), model.get("char_pickup"),
 		inv_slots.size()])
 	for st in inv_slots:
 		if st is Dictionary and not (st as Dictionary).is_empty():
@@ -839,7 +884,7 @@ func _refresh_logistics() -> void:
 		holder.picker = screen.picker
 		holder.held_item = screen.held_item if screen.get("held_item") is Callable else Callable()
 		var quals: Array = model.planners.unlocked_qualities() if model.get("planners") != null else []
-		holder._last = {"lgs": model.get("logistic_groups"), "ql": quals}
+		holder._last = {"lgs": model.get("logistic_groups"), "lgd": model.get("logistic_group_details"), "ql": quals}
 		_logistics.add_child(holder)
 		var status_ctx := SpacePanels.build_status_context(inv_slots, model.char_deliver, model.char_pickup)
 		var secs := SpacePanels.sections(holder, (model.get("char_sections") as Array).duplicate(true), [], false, status_ctx)
@@ -908,10 +953,13 @@ func _update_visibility() -> void:
 	# with its name.
 	_char_frame.theme_type_variation = "FFrameLeft"  # crafting or the machine always joins on the right
 	_char_caption.text = screen.title_text() if machine else (side_title if side != null else "Character")
+	_fit_caption()
 	_inv_heading.visible = joined
 	var alone := machine and not screen.shows_inventory()
 	_char_frame.visible = not alone
 	screen.set_alone(alone)
+	if remote_items_panel != null and (not machine or not screen.is_remote_view()):
+		remote_items_panel.visible = false
 	var was := _logistics_page.is_visible_in_tree()
 	_update_tabs()
 	if _logistics_page.visible and _crafting_frame.visible and not was:
@@ -921,6 +969,18 @@ func _update_visibility() -> void:
 	if not visible:
 		hovered_item = ""
 	_refresh_vehicle()
+
+
+## A title longer than the ten slots ends with "…": it doesn't widen the window past its grid.
+func _fit_caption() -> void:
+	var font := _char_caption.get_theme_font("font")
+	var width := font.get_string_size(_char_caption.text, HORIZONTAL_ALIGNMENT_LEFT, -1, _char_caption.get_theme_font_size("font_size")).x
+	_char_caption.clip_text = true
+	_char_caption.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	var room := float(Kit.px(Kit.SLOT * Kit.COLUMNS))
+	_char_caption.custom_minimum_size.x = minf(ceilf(width), room)
+	_char_caption.tooltip_text = _char_caption.text if width > room else ""
+	_char_caption.mouse_filter = Control.MOUSE_FILTER_PASS  # (the title bar still takes the drag)
 
 
 ## Joins a panel right of the inventory as one window titled `title` (an opened item: the armour,
@@ -1054,16 +1114,21 @@ func _show(s: Slot, role: String, index: int, stack: Dictionary) -> void:
 	if filter != s.filter_item:
 		s.filter_item = filter
 		s.queue_redraw()
+	s.set_filtered(role == "main" and filter != "")
 	s.set_extra(stack)
 	if stack.is_empty():
 		s.set_stack("", -1)
 		s.drag_item = ""
 		s.set_tip("")
 		s.tooltip_text = ""
+		if role == "main":
+			s.set_search_state(0 if _entity_search == "" else (1 if MachineScreen.slot_matches_query(s, _entity_search) else -1))
 		return
 	var item: String = stack["item"]
 	var n := int(stack["count"])
 	s.set_stack(item, n if role != "guns" and role != "armor" else -1)
+	if role == "main":
+		s.set_search_state(0 if _entity_search == "" else (1 if MachineScreen.slot_matches_query(s, _entity_search) else -1))
 	s.drag_item = item if role == "main" else ""
 	var lines: Array = []
 	if role == "main":

@@ -184,3 +184,71 @@ def check_signals(c, hello):
     bad = {k: (cells.get(k), v) for k, v in want.items() if cells.get(k) != v}
     live_lib.report(not bad, "signals: a rail signal and a train stop built at a tile beside a horizontal rail snap to the cursor's side of it, facing along "
                     "the track, whichever direction was held", str(bad))
+
+
+BIG_LUA = """
+local c = storage.f3d.puppet local s = c.surface local f = c.force
+local x, y, n = X, Y, 60
+s.request_to_generate_chunks({ x + n, y + n / 2 }, 4) s.force_generate_chunk_requests()
+f.chart(s, { { x - 8, y - 8 }, { x + 2 * n + 16, y + n + 8 } })
+for _, e in pairs(s.find_entities_filtered({ area = { { x - 2, y - 2 }, { x + 2 * n + 8, y + n + 2 } } })) do if e.type ~= 'character' then e.destroy() end end
+local t = {}
+for i = -2, 2 * n + 7 do for j = -2, n + 1 do t[#t + 1] = { name = 'landfill', position = { x + i, y + j } } end end
+s.set_tiles(t)
+local made = 0
+for i = 0, n - 1 do for j = 0, n - 1 do if s.create_entity({ name = 'wooden-chest', position = { x + i + 0.5, y + j + 0.5 }, force = f }) then made = made + 1 end end end
+rcon.print(made)
+"""
+
+BIG_COUNT_LUA = """
+local c = storage.f3d.puppet local s = c.surface local x, y, n = X, Y, 60
+rcon.print(s.count_entities_filtered({ area = { { x, y }, { x + n, y + n } }, name = 'wooden-chest', to_be_deconstructed = true })
+  .. ' ' .. s.count_entities_filtered({ area = { { x + n + 4, y }, { x + 2 * n + 6, y + n } }, type = 'entity-ghost' }))
+"""
+
+BIG_CLEAR_LUA = """
+local c = storage.f3d.puppet local s = c.surface local x, y, n = X, Y, 60
+for _, e in pairs(s.find_entities_filtered({ area = { { x - 2, y - 2 }, { x + 2 * n + 8, y + n + 2 } } })) do if e.type ~= 'character' then e.destroy() end end
+rcon.print('ok')
+"""
+
+
+def check_big_copy(c, hello):
+    """A cut of 3,600 buildings, over UDP's datagram as one message: its `clip` comes in parts and holds all of them,
+    everything is marked, and the paste builds it whole. A client that can't join parts (no hello `clp`) gets an empty
+    clipboard and nothing is marked."""
+    x, y = round(c.me["x"] / 256) + 40, round(c.me["y"] / 256) - 30
+
+    def lua(code):
+        return live_lib.mod_lua(code.replace("X, Y", f"{x}, {y}").replace(chr(10), " "))
+
+    made = lua(BIG_LUA)
+    live_lib.report(made == "3600", "bigcopy: 3,600 chests made", made)
+    area = {"x1": x * 256 + 8, "y1": y * 256 + 8, "x2": (x + 60) * 256 - 8, "y2": (y + 60) * 256 - 8}
+    for clp in (0, 1):
+        every = (hello[0], {**hello[1], "clp": clp})
+        c.pump(1.5, every=every)
+        c.send({"t": "copy", **area, "cut": 1, "bp": 0, "q": 7 + clp})
+        clips = [m for m in live_lib.of_type(c.pump(4.0, every=every), "clip") if m.get("q") == 7 + clp]
+        count, marked = sum(len(m["l"]) for m in clips), lua(BIG_COUNT_LUA)
+        if not clp:
+            live_lib.report(len(clips) == 1 and count == 0 and marked == "0 0",
+                            "bigcopy: a client that can't join parts gets an empty clipboard, and nothing is taken down", f"{len(clips)} clip, {count} entities, marked/ghosts {marked}")
+            continue
+        live_lib.report(len(clips) > 1 and [m.get("part") for m in clips] == list(range(1, len(clips) + 1)) and count == 3600,
+                        "bigcopy: a cut of 3,600 comes in parts, all of it", f"{len(clips)} parts, {count} entities, largest {c.max_size.get('clip')} bytes")
+        live_lib.report(marked == "3600 0", "bigcopy: and everything is marked", marked)
+        at = {"t": "paste", "x": (x + 60 + 35) * 256, "y": (y + 30) * 256, "d": 0}
+        c.send({**at, "q": 99})
+        again = [m for m in live_lib.of_type(c.pump(4.0, every=every), "clip") if m.get("g") == 99]
+        ghosts = lua(BIG_COUNT_LUA)
+        live_lib.report(ghosts.endswith(" 0") and sum(len(m["l"]) for m in again) == 3600 and all(m.get("q") == 7 + clp for m in again),
+                        "bigcopy: a paste that names another copy builds nothing and brings the game's", f"{ghosts}, {len(again)} parts")
+        # (With no player in the game chart() charts nothing; the ground round the character counts as charted.)
+        lua("local c = storage.f3d.puppet local s = c.surface local x, y = X, Y c.teleport({ x + 95, y + 30 }) rcon.print('ok')")
+        c.send({**at, "q": 7 + clp})
+        c.pump(4.0, every=every)
+        ghosts = lua(BIG_COUNT_LUA)
+        live_lib.report(ghosts.endswith(" 3600"), "bigcopy: the paste builds the whole of it", ghosts)
+    lua(BIG_CLEAR_LUA)
+    c.pump(2.0, every=hello)

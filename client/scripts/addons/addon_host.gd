@@ -3,18 +3,21 @@ extends Node
 ## each with its API object (addon_api.gd), and stands between them and the game: which add-on has
 ## the camera, keeping its camera keys from Zenith meanwhile, the interface hidden for a clean
 ## shot, the mouse, frames saved, the time of day held, lighter updates. main.gd makes one at
-## start-up, after Zenith's own controls are defined (add-ons' keys must be in Settings â†’ Controls
+## start-up, after Zenith's own controls are defined (add-ons' keys must be in Settings → Controls
 ## before any game), and tells it when a game starts and ends.
 ##
 ## An add-on's entry script extends Node; it is added under this node, and its
 ## addon_start(api) is called (then addon_stop() when it is switched off). Its _process and input
 ## callbacks run as any node's; it gets input before Zenith's game controls and menus do.
 
+const RealTime := preload("res://scripts/util/real_time.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const AddonApi := preload("res://scripts/addons/addon_api.gd")
 const AddonEvents := preload("res://scripts/addons/addon_events.gd")
 const AddonWorld := preload("res://scripts/addons/addon_world.gd")
 const AddonWatch := preload("res://scripts/addons/addon_watch.gd")
+const AddonSettingsFile := preload("res://scripts/addons/addon_settings_file.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Avatar := preload("res://scripts/player/avatar.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
@@ -50,6 +53,7 @@ var world := AddonWorld.new(self)
 var watch := AddonWatch.new(self)
 ## The add-on whose hills (api.terrain) are drawn now, "" for flat ground.
 var _terrain_owner := ""
+var _borders_owner := ""  # the add-on that raised paving's borders (api.terrain.set_paving_borders)
 ## The add-on whose weather overrides (api.weather) are active now, "" for none.
 var _weather_owner := ""
 ## The add-on whose machine plume overrides (api.fx) are active now, "" for none.
@@ -84,6 +88,7 @@ var _progress: CanvasLayer  # the shot's progress: never in the picture (_captur
 var _progress_label: Label
 var _progress_bar: ProgressBar
 var _shot_layers: Array = []  # CanvasLayers hidden for the screenshot only (add-ons' overlays, the debug menu)
+var _settings_file: AddonSettingsFile
 var _shot_pause := ShotPause.new()  # the game paused while a screenshot is taken (its `pause` option)
 var _toast: PanelContainer
 var _toast_left := 0.0
@@ -112,12 +117,17 @@ func _ready() -> void:
 	add_child(layer)
 	_shot_pause.name = "ShotPause"
 	add_child(_shot_pause)
+	_settings_file = AddonSettingsFile.new(self)
+	_settings_file.name = "SettingsFile"
+	add_child(_settings_file)
 	ui_root.name = "Root"
 	ui_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	ui_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ui_root.theme = MenuKit.theme()
 	layer.add_child(ui_root)
 	_connect_link()
+	_recommend = AddonRecommend.new()
+	_recommend.setup(self)
 	if autoload:
 		load_all()
 
@@ -125,6 +135,7 @@ func _ready() -> void:
 ## Finds the add-ons and starts those switched on.
 func load_all(where: Array = []) -> void:
 	addons = AddonLoader.scan(where)
+	AddonLoader.settle_looks(addons)
 	_watch_errors()
 	_loading = true  # a held reason is logged once _start_held has tried again: ~ may start it a moment later
 	for m: Dictionary in _start_order():
@@ -134,6 +145,8 @@ func load_all(where: Array = []) -> void:
 			start(m)
 	_loading = false
 	_start_held()  # one whose dependency starts after it (~ doesn't order)
+	AddonLoader.forget_kept()
+	_model_packs_changed()  # with none on, too: the packs of their looks leave the lists
 	addons_changed.emit()
 
 
@@ -164,7 +177,9 @@ func start(m: Dictionary) -> bool:
 		return false
 	var native_entry := str(m.get("native_entry", ""))
 	var node: Node = null
-	if native_entry != "":
+	if AddonLoader.models_only(m):
+		node = Node.new()  # nothing to run: its models are the pack (_sync_model_packs)
+	elif native_entry != "":
 		if not AddonApi.is_allowed_native_entry(native_entry) and native_entry != _test_native_entry:
 			m["error"] = "its native entry \"%s\" is not an allowed native add-on class" % native_entry
 			print("addons: %s: %s" % [m["id"], m["error"]])
@@ -204,15 +219,26 @@ func start(m: Dictionary) -> bool:
 	m["start_n"] = _start_n  # (1.7) the pose layers' order
 	node.name = "Addon_" + str(m["id"]).replace("-", "_")
 	add_child(node)
+	m["look_due"] = AddonLoader.look_due(m)
 	if node.has_method("addon_start"):
 		node.addon_start(api)
+	m.erase("look_due")
+	AddonLoader.note_look(str(m["id"]), true)
+	settings_declared()
 	print("addons: %s %s started (%s)" % [m["name"], m["version"], m["dir"]])
+	_model_packs_changed(m)
 	if _game_on and not _tell_pending:
 		api.game_started.emit()
 	if _game_on:
 		_sync_creatures_hooks()
 	addons_changed.emit()
 	return true
+
+
+## An add-on started or declared a setting: written down a moment later (addon_settings_file.gd).
+func settings_declared() -> void:
+	if _settings_file != null:
+		_settings_file.touch()
 
 
 ## Stops a running add-on: its addon_stop(), then everything it set up through its API goes.
@@ -223,6 +249,7 @@ func stop(m: Dictionary) -> void:
 	var api = m["object"]
 	if is_instance_valid(node) and node.has_method("addon_stop"):
 		node.addon_stop()
+		SafeFile.finish()  # what it saved (addon_storage.gd)
 	api._teardown()
 	_hidden_by.erase(api.id)
 	_apply_hidden()
@@ -233,10 +260,25 @@ func stop(m: Dictionary) -> void:
 	m.erase("node")
 	m.erase("object")
 	api._let_go()
+	_model_packs_changed(m)
 	if _game_on:
 		_sync_creatures_hooks()
 		events.refresh()
 	addons_changed.emit()
+
+
+var _leaving := false  # Zenith is closing: _exit_tree stops every add-on
+
+
+## The add-ons stopping now weren't switched off (Zenith is closing, or one is being reloaded), so the
+## look the player picked stays in the settings (addon_shaders.gd _go_back).
+func keeps_look() -> bool:
+	return _leaving or not _reloading.is_empty()
+
+
+## The add-on is starting because the player switched it on (AddonLoader.look_due): its look may go on.
+func look_due(id: String) -> bool:
+	return bool(find(id).get("look_due", false))
 
 
 ## The Mods window's switch: remembered, and the add-on started or stopped at once.
@@ -251,11 +293,62 @@ func set_enabled(id: String, on: bool) -> void:
 	else:
 		_stop_dependents(m)
 		stop(m)
+		AddonLoader.note_look(id, false)
 	_start_held()
 
 
 func running() -> Array:
 	return addons.filter(func(m: Dictionary) -> bool: return m.has("object"))
+
+
+# --- add-ons' model packs (addon.json "model_pack") and recommendations (addon_recommend.gd) ---------
+
+const AddonRecommend := preload("res://scripts/addons/addon_recommend.gd")
+const ModelPacks := preload("res://scripts/world/model_packs.gd")
+
+var _recommend: AddonRecommend = null
+var _model_packs_pending := false
+
+
+## An add-on started or stopped: the packs follow at the next frame (several at once: once), its own folder of models
+## and the packs of its looks in the models folder (ModelPacks.set_addons_on()).
+func _model_packs_changed(_m: Dictionary = {}) -> void:
+	if not _leaving:
+		_model_packs_pending = true
+
+
+## The running add-ons' model folders: {add-on id: {dir, title}}.
+func model_pack_dirs() -> Dictionary:
+	var out := {}
+	if not ModelPacks.addon_models_on:
+		return out
+	for m: Dictionary in addons:
+		if m.has("node") and str(m.get("model_pack", "")) != "":
+			out[str(m["id"])] = {"dir": ProjectSettings.globalize_path(str(m["dir"])).path_join(str(m["model_pack"])),
+				"title": str(m["name"])}
+	return out
+
+
+## Puts them in the model packs and has everything drawn again. Waits for zips still being unpacked
+## (configure() would block the frame until they are).
+func _sync_model_packs() -> void:
+	if not ModelPacks.is_ready():
+		return
+	_model_packs_pending = false
+	var on: Array = addons.filter(func(m: Dictionary) -> bool: return m.has("node")).map(func(m: Dictionary) -> String: return str(m["id"]))
+	var shown := ModelPacks.set_addons_on(on)
+	if not ModelPacks.set_addon_packs(model_pack_dirs()) and not shown:
+		return
+	ModelLibrary.apply_packs()
+	# A pack that names a look (pack.json "look") is on only under it: asked again now that the packs changed.
+	if main != null and main.has_method("_sync_look_packs"):
+		main._sync_look_packs()
+	var w = game_node("world")
+	if w != null:
+		w.models_changed([])
+	var movers = game_node("movers")
+	if movers != null:
+		movers.models_changed()
 
 
 # --- the game ----------------------------------------------------------------------------------
@@ -288,6 +381,8 @@ func _tell_started() -> void:
 
 ## Called before the game's nodes are freed: add-ons hear of it while they can still save.
 func game_ended() -> void:
+	if _recommend != null:
+		_recommend.close()
 	if not _game_on:
 		return
 	screenshot_cancel()
@@ -314,6 +409,7 @@ func game_ended() -> void:
 	_freeze_shot(false)
 	_hide_progress()
 	_shot_pause.end()  # a game held for a screenshot is let go before the server is left
+	_last_welcome_mods = {}
 	events.detach()
 	watch.detach()
 	_detach_creatures()
@@ -329,6 +425,9 @@ func game_ended() -> void:
 	if _terrain_owner != "":
 		preload("res://scripts/world/ground_height.gd").clear()
 		_terrain_owner = ""
+	if _borders_owner != "":
+		preload("res://scripts/world/visuals.gd").set_paving_borders(0.0)
+		_borders_owner = ""
 	if _weather_owner != "":
 		WeatherState.clear()
 		_weather_owner = ""
@@ -483,17 +582,26 @@ func _sync_creature_pack_overrides(families: Array = []) -> void:
 var _channels := {}  # channel -> the AddonApi that opened it
 var _link_on := false
 var _welcome_mods := {}  # the last welcome's mods, name -> version
+var _last_welcome_mods := {}  # kept across a brief silence timeout so _on_link_resumed restores it
 
 
 func _connect_link() -> void:
 	Bridge.ext_received.connect(_on_ext)
 	Bridge.welcomed.connect(_on_link_welcome)
 	Bridge.connection_lost.connect(_on_link_lost)
+	Bridge.connection_resumed.connect(_on_link_resumed)
 	Bridge.cue_changed.connect(_on_cue)
 
 
 func _on_link_lost() -> void:
 	_set_link(false)
+
+
+func _on_link_resumed() -> void:
+	var mods := _last_welcome_mods.duplicate()
+	_welcome_mods = mods
+	_set_link(Bridge.link_version >= 1)
+	_welcome_mods = mods
 
 
 ## (1.92) The game set a filmed scene's cue: every running add-on hears it.
@@ -590,9 +698,14 @@ static func mod_error_line(channel: String, text: String, addon_name: String) ->
 
 
 func _on_link_welcome(msg: Dictionary) -> void:
+	var raw: Variant = msg.get("mods")
+	var mods: Dictionary = (raw as Dictionary).duplicate() if raw is Dictionary else {}
+	_last_welcome_mods = mods.duplicate()
+	if Bridge.silent_resume:
+		_welcome_mods = mods  # (a resume's link_changed listeners ask for them at once)
 	_set_link(Bridge.link_version >= 1)
-	var mods = msg.get("mods")
-	_welcome_mods = (mods as Dictionary).duplicate() if mods is Dictionary else {}
+	_welcome_mods = mods
+	_recommend.world_loaded()  # asked a moment later (_process), once the game's nodes are there
 
 
 func _set_link(on: bool) -> void:
@@ -695,9 +808,12 @@ func _unlock_input() -> void:
 func _process(delta: float) -> void:
 	_take_errors()
 	_finish_frames()
-	_tick_toast(delta)
+	_tick_toast(RealTime.delta(delta))  # (goes on under a paused menu)
+	if _model_packs_pending:
+		_sync_model_packs()
 	if not _game_on:
 		return
+	_recommend.tick()
 	_sync_creatures_hooks()
 	if _holder != null:
 		var r = rig()
@@ -771,8 +887,17 @@ func _unhandled_input(event: InputEvent) -> void:
 
 ## Add-ons' keys are off while the player types or Zenith's menus are over the game.
 func keys_blocked() -> bool:
+	return typing() or menu_open()
+
+
+## The player is typing: in a text box, or in one that waits for an icon picked in the chooser (factorio_ui.gd).
+func typing() -> bool:
 	var focus := get_viewport().gui_get_focus_owner()
-	return focus is LineEdit or focus is TextEdit or menu_open()
+	if focus is LineEdit or focus is TextEdit:
+		return true
+	var hud = game_node("hud")
+	var ui = hud.get("ui") if hud != null else null
+	return ui != null and ui.has_method("typing") and ui.typing()
 
 
 ## Zenith's debug menu (Ctrl+F12, debug_menu.gd) is open: the mouse shows over an add-on's camera
@@ -794,7 +919,7 @@ func windows_open() -> bool:
 	var hud = game_node("hud")
 	if hud != null and hud.get("ui") != null and (hud.ui.is_open() or hud.ui.map_open()):
 		return true
-	if debug_menu_open():
+	if debug_menu_open() or AddonRecommend.window_open:
 		return true
 	for m in running():
 		if not m["object"].ui._open_windows().is_empty():
@@ -913,7 +1038,7 @@ func _save_image(image: Image, path: String, done := Callable()) -> bool:
 	var target := path
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target.get_base_dir()))
 	var result := [ERR_BUSY]
-	_frame_tasks.append(WorkerThreadPool.add_task(func() -> void: result[0] = image.save_png(target), false, "add-on frame"))
+	_frame_tasks.append(Workers.add(func() -> void: result[0] = OK if SafeFile.write_bytes(target, image.save_png_to_buffer()) == "" else ERR_FILE_CANT_WRITE, false, "add-on frame"))
 	_frame_done.append([target, done, result])
 	return true
 
@@ -935,6 +1060,7 @@ func _finish_frames() -> void:
 
 
 func _exit_tree() -> void:
+	_leaving = true
 	screenshot_cancel()
 	Settings.unlisten(_on_cam_setting)
 	if RenderingServer.frame_pre_draw.is_connected(_hold_shot_camera):
@@ -945,6 +1071,8 @@ func _exit_tree() -> void:
 		Bridge.welcomed.disconnect(_on_link_welcome)
 	if Bridge.connection_lost.is_connected(_on_link_lost):
 		Bridge.connection_lost.disconnect(_on_link_lost)
+	if Bridge.connection_resumed.is_connected(_on_link_resumed):
+		Bridge.connection_resumed.disconnect(_on_link_resumed)
 	if Bridge.cue_changed.is_connected(_on_cue):
 		Bridge.cue_changed.disconnect(_on_cue)
 	var active := running()
@@ -2180,6 +2308,7 @@ func _keep_error(id: String, file: String, line: int, message: String) -> bool:
 # when the game ends. --addon-requires=off (AddonLoader.requires_on): no checks, the order found.
 
 const ModFiles := preload("res://scripts/world/mod_files.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 ## Tests stand in for the welcome's mods ({name: version}); null: ModFiles.active_mods().
 var game_mods_override = null

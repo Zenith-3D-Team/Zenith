@@ -51,6 +51,9 @@ static var band_hyst := _parse_band_hyst()
 ## Prevent migrating items out of their current ready band into an undressed/hidden target band
 ## (`--item-lod-band-ready-guard=on|off`, default on). Off restores immediate band migration.
 static var band_ready_guard := Switches.on("--item-lod-band-ready-guard")
+## Main-thread trim step 2 (`--native-main-trim=on|off`, default on): C++ steady loops for ItemCards
+## (draw / draw_flat / put_mv / put_records). Off restores the legacy GDScript paths.
+static var native_main_trim := Switches.on("--native-main-trim")
 
 
 static func _parse_band_hyst() -> float:
@@ -74,8 +77,19 @@ var _kinds := {}  # item id -> MultiMeshInstance3D
 var _lift := {}  # item id -> Vector3, raises blocks so they sit on what carries them
 var _turns := {}  # item id -> true when it is drawn as a model
 var _pile := {}  # item id -> the step between a pile's copies (pile_step())
-var _buffers := {}  # item id -> PackedFloat32Array, the MultiMesh's instances
+var _draw_dirty_buffers := false
+var _draw_buffer_exports := 0
+var _kinds_rev := 0
+var _draw_synced_rev := -1
+var _buffers := {}:  # item id -> PackedFloat32Array, the MultiMesh's instances
+	get:
+		if _draw_dirty_buffers and _fast != null:
+			_draw_dirty_buffers = false
+			_draw_buffer_exports += 1
+			_fast.export_draw_buffers(_buffers)
+		return _buffers
 var _materials := {}  # ShaderMaterial -> true, the ones set_paths() updates
+var _made_mats := {}  # item id -> materials made for that kind alone, dropped with it (free_robot_kind)
 var _paths: Texture2D = null  # set_paths(): kept across reset(), given to every new material
 var _look := -1
 var _models_gen := -1  # ItemModels.current_generation() when the kinds were last made
@@ -132,9 +146,13 @@ static var _block_mesh: BoxMesh
 ## Contact shading under this node's items (item_contact.gdshader): a soft dark rim on the belt or ground
 ## round each, as the buildings' (contact_shade.gd). Set by belt_items.gd and ground_items.gd before their
 ## first kind; not in inserters' hands (nothing under them to touch). A kind's mesh is then a copy of its
-## look with one more surface, a box round its footprint drawn as a decal by the kind's own MultiMesh, so
+## look with a footprint surface on the kind's own MultiMesh (a quad on belts, a box in mesh mode), so
 ## it moves with its items on the GPU and costs one more instanced draw a kind, nothing a frame on the CPU.
 var contact := false
+## Set only on traveling belt batches. Ground items, flying drops and hands keep their original look.
+var belt_footprints := false
+const FOOTPRINT_RANGE := 30.0
+const FOOTPRINT_LIFT := 0.004
 ## --belt-item-contact=off: no contact surfaces at all (as before); flip: on and off every
 ## CONTACT_FLIP seconds, for measuring (belt_items.gd --item-bench says which).
 static var contact_allowed := true
@@ -232,7 +250,7 @@ var _lod1_cache := {}  # item id -> [mesh: Mesh, override: Material]
 var _lod2_cache := {}  # item id -> [mesh: Mesh, override: Material]
 var _lod2_waiting := {}  # item id -> item: String waiting for async icon load
 
-## 12-triangle shadow box proxies (--item-shadow-proxy=off restores full-mesh shadows on 3D items).
+## Cached silhouette or legacy box proxies (--item-shadow-proxy=off restores full-mesh shadows on 3D items).
 static var shadow_proxy_enabled := Switches.on("--item-shadow-proxy")
 ## --belt-v2-gpu-variants=close|all (default close): C++ collapses Band 1 & Band 2 variants to 0 (record_tex == 2
 ## Band 0 variants have disjoint slots, so their shadow proxies are never suppressed).
@@ -277,7 +295,26 @@ static func apply_lod_quality(quality: String, custom_distance := 0.0) -> void:
 	custom_lod_distance = maxf(custom_distance, 0.0)
 
 
+## The menu's backdrop (menu_background.gd): every item as it is near the player in the game, its model or, without one,
+## its card, however far the camera is: no lighter levels and no far boxes, and while a model is still read its card.
+static var near_look := false
+## (near_look) Models out to this many tiles, icon cards past it (INF: models all the way). Only with ItemModels.lod2_mode
+## "icon" (the menu's Light Geometry detail).
+static var near_reach := INF
+## How much nearer than Settings' Level of detail items turn into their lighter kinds (1: as it says):
+## --menu-backdrop-items=far.
+static var lod_share := 1.0
+
+
+static func _near_thresholds() -> Vector2:
+	return Vector2(near_reach, near_reach + 0.01 if is_finite(near_reach) else INF)
+
+
 static func _lod_scale(quality: String) -> float:
+	return _setting_scale(quality) * lod_share
+
+
+static func _setting_scale(quality: String) -> float:
 	if quality == "" and custom_lod_distance > 0.0:
 		return clampf(custom_lod_distance / ModelLods.LOD_DIST_REF, 0.25, 3.0)
 	var q := quality.to_lower() if quality != "" else lod_quality
@@ -288,6 +325,8 @@ static func _lod_scale(quality: String) -> float:
 
 ## Camera-distance LOD band cutoffs in tiles: x = LOD0->LOD1, y = LOD1->LOD2 (INF disables dropoff, 0 forces coarsening).
 static func distance_thresholds(cam: Camera3D, vp_h: float, quality := "") -> Vector2:
+	if near_look:
+		return _near_thresholds()
 	var scale := _lod_scale(quality)
 	var nat := _native_static()
 	if nat != null:
@@ -300,6 +339,8 @@ static func distance_thresholds(cam: Camera3D, vp_h: float, quality := "") -> Ve
 
 ## Character-anchored LOD cutoffs in tiles: x = LOD0->LOD1, y = LOD1->LOD2.
 static func character_thresholds(quality := "") -> Vector2:
+	if near_look:
+		return _near_thresholds()
 	var scale := _lod_scale(quality)
 	var nat := _native_static()
 	if nat != null:
@@ -313,6 +354,8 @@ static func character_thresholds(quality := "") -> Vector2:
 ## Zoomed in the character's own cutoffs win; zoomed out to under 18 px a tile every item is in the far
 ## band (the 10-triangle proxy box or the icon card).
 static func zoom_character_thresholds(cam: Camera3D, vp_h: float, anchor: Vector3, quality := "") -> Vector2:
+	if near_look:
+		return _near_thresholds()
 	var scale := _lod_scale(quality)
 	var nat := _native_static()
 	if nat != null:
@@ -384,6 +427,8 @@ static func configure_from_command_line() -> void:
 			var v := arg.get_slice("=", 1)
 			if v == "icon" or v == "proxy":
 				ItemModels.lod2_mode = v
+		elif arg.begins_with("--native-main-trim="):
+			native_main_trim = arg.get_slice("=", 1) != "off"
 
 
 ## Sets max_yaw (--belt-item-yaw) and hands it to the shaders and to `native` (a BeltDrawNative /
@@ -479,11 +524,14 @@ func reset() -> void:
 	_lift.clear()
 	_turns.clear()
 	_pile.clear()
+	_draw_dirty_buffers = false
 	_buffers.clear()
 	_materials.clear()
+	_made_mats.clear()
 	_lod_materials.clear()
 	_lod_cam_sent = Vector3.INF
 	_loading.clear()
+	_standin.clear()
 	_bounded.clear()
 	_lat_variants.clear()
 	_raw_models.clear()
@@ -495,6 +543,8 @@ func reset() -> void:
 	_needs_identity.clear()
 	_mv_last_hash.clear()
 	_fast_invalidate()
+	_kinds_rev += 1
+	_draw_synced_rev = -1
 	if _native_ops != null:
 		_native_ops.call("clear")
 	mv_mode = false
@@ -531,11 +581,39 @@ func visible_item_count() -> int:
 	return total
 
 
+func _draw_sync_kinds() -> void:
+	if _fast == null:
+		return
+	_fast.sync_draw_epoch(epoch)
+	if _draw_synced_rev == _kinds_rev:
+		return
+	for id_v in _kinds:
+		var kid := int(id_v)
+		var mmi: MultiMeshInstance3D = _kinds[id_v]
+		_fast.register_draw_kind(kid, mmi.get_instance_id(), _lift.get(kid, Vector3.ZERO), epoch)
+	_draw_synced_rev = _kinds_rev
+
+
 ## `groups`: item id -> Array of Vector3, where each item's base (a card's centre) goes.
 ## `yaws`: item id -> Array of floats (radians) in the same order, from turn_for(); missing
 ## entries draw unturned. Nothing glides.
 func draw(groups: Dictionary, yaws := {}) -> void:
 	begin()
+	if native_main_trim and _fast != null:
+		_draw_sync_kinds()
+		var res: Array = _fast.draw_groups(groups, yaws, epoch)
+		var miss: PackedInt64Array = res[1]
+		if not miss.is_empty():
+			for k in miss:
+				_kind(int(k))
+			_draw_synced_rev = -1
+			_draw_sync_kinds()
+			res = _fast.draw_groups(groups, yaws, epoch)
+		var up_bytes := int(res[0])
+		if up_bytes >= 0:
+			upload_bytes += up_bytes
+			_draw_dirty_buffers = true
+			return
 	for id in _kinds:
 		if not groups.has(id):
 			_kinds[id].multimesh.visible_instance_count = 0
@@ -548,6 +626,27 @@ func draw(groups: Dictionary, yaws := {}) -> void:
 		if n > 0:
 			buf = _fast.pack_draw_arrays(positions, turns, up, buf)
 		commit(id, buf, n)
+
+
+## Flat zero-boxing draw path (--native-main-trim, used by InserterPoseNative.pack_held_flat).
+func draw_flat(keys: PackedInt64Array, counts: PackedInt32Array, positions: PackedVector3Array,
+		yaws: PackedFloat32Array) -> void:
+	begin()
+	if _fast == null:
+		return
+	_draw_sync_kinds()
+	var res: Array = _fast.draw_packed_flat(keys, counts, positions, yaws, epoch)
+	var miss: PackedInt64Array = res[1]
+	if not miss.is_empty():
+		for k in miss:
+			_kind(int(k))
+		_draw_synced_rev = -1
+		_draw_sync_kinds()
+		res = _fast.draw_packed_flat(keys, counts, positions, yaws, epoch)
+	var up_bytes := int(res[0])
+	if up_bytes >= 0:
+		upload_bytes += up_bytes
+		_draw_dirty_buffers = true
 
 
 # For callers that keep each item in its own slot (belt_items.gd): begin(), then per kind take()
@@ -584,7 +683,7 @@ func _redress_landed(landed: Dictionary) -> void:
 		var item_id := int(id_v)
 		_lod1_waiting.erase(item_id)
 		var mmi: MultiMeshInstance3D = _kinds.get(item_id)
-		if mmi == null or _loading.has(item_id):
+		if mmi == null or _loading.has(item_id) or _standin.has(item_id):
 			continue  # (a kind still loading is dressed once its look is read, with the LOD1 there)
 		if n == 0:
 			_fast_invalidate()
@@ -595,6 +694,7 @@ func _redress_landed(landed: Dictionary) -> void:
 		_lod1_cache.erase(item_id)
 		_lod2_cache.erase(item_id)
 		_lod2_waiting.erase(item_id)
+		_drop_made(item_id)  # (the last dressing's copies: _dress makes its own)
 		_dress(item_id, item, mmi)
 		n += 1
 	if n > 0:
@@ -604,6 +704,13 @@ func _redress_landed(landed: Dictionary) -> void:
 
 ## The buffer of an item kind, with room for n items. Take it out, fill it, commit it.
 func take(item_id: int, n: int) -> PackedFloat32Array:
+	if _fast != null:
+		if _draw_dirty_buffers:
+			_draw_dirty_buffers = false
+			_draw_buffer_exports += 1
+			_fast.export_draw_buffers(_buffers)
+		_fast.unregister_draw_kind(item_id)
+		_draw_synced_rev = -1
 	var mm := _kind(item_id).multimesh
 	if mm.instance_count < n:
 		mm.visible_instance_count = 0
@@ -622,6 +729,8 @@ func commit(item_id: int, buf: PackedFloat32Array, n: int) -> void:
 	upload_bytes += buf.size() * 4
 	mm.visible_instance_count = n
 	_buffers[item_id] = buf
+	if _fast != null:
+		_fast.mark_draw_kind_dirty(item_id)
 
 
 ## Makes the kind's MultiMesh now (so lift() and turns() know it), for buffers filled elsewhere.
@@ -639,6 +748,8 @@ func put(item_id: int, buf: PackedFloat32Array, n: int, cap: int) -> void:
 	mm.buffer = buf
 	upload_bytes += buf.size() * 4
 	mm.visible_instance_count = n
+	if _fast != null:
+		_fast.mark_draw_kind_dirty(item_id)
 
 
 func _has_visible_records(item_id: int) -> bool:
@@ -738,80 +849,121 @@ func _reapply_mv(item_id: int, mmi: MultiMeshInstance3D) -> void:
 ## Returns 2 when BeltItemsNative's fast path uploaded `buf` (BeltMv's native put may then follow it), else 0.
 func put_mv(item_id: int, buf: PackedFloat32Array, visible_count: int, cap: int, bounds: AABB, ping_pong := false, changed := -1) -> int:
 	mv_mode = true
-	if _native_ops != null:
-		_native_ops.call("unregister_records", item_id)
-	if _fast != null and mv_buf_getter.is_valid():
-		var sig := 0
-		var has_sig := false
-		if mv_skip_clean and visible_count > 0 and cap > 0 and buf.size() == cap * STRIDE and _kinds.has(item_id):
-			var fast_mmi: MultiMeshInstance3D = _kinds[item_id]
-			var same := false
-			if changed < 0:
-				sig = hash(buf)
-				has_sig = true
-				mv_hash_passes += 1
-				same = _mv_last_hash.has(fast_mmi) and int(_mv_last_hash[fast_mmi]) == sig
-			else:
-				same = changed == 0 and _mv_last_hash.has(fast_mmi)
-			if fast_mmi.visible and not _mv_deferred.has(item_id) and same \
-					and fast_mmi.multimesh.instance_count == cap \
-					and fast_mmi.multimesh.custom_aabb == bounds and _mv_buffers.has(item_id):
-				var prev_st: Array = _mv_state.get(item_id, [])
-				var prev_mask := int(prev_st[1]) if prev_st.size() > 1 else -1
-				var prev_vars := int(prev_st[2]) if prev_st.size() > 2 else 0
-				var prev_act := bool(prev_st[3]) if prev_st.size() > 3 else false
-				var vars_ok := true
-				var vis_vms: Array[MultiMeshInstance3D] = []
-				if prev_vars > 1 and prev_act:
-					for v in range(1, prev_vars):
-						var vkey := item_id + v * VARIANT_STEP
-						var vm: MultiMeshInstance3D = _kinds.get(vkey)
-						if vm == null:
-							vars_ok = false
-							break
-						var entry_v: Variant = _dist_lods.get(vkey)
-						if entry_v is Dictionary and bool((entry_v as Dictionary).get("extra_lat", false)) and (_lod_band_mask & 1) == 0:
-							if vm.visible:
+	if native_main_trim and _fast != null and mv_buf_getter.is_valid():
+		var logical_m := maxi(visible_count / 2 if ping_pong else visible_count, 0)
+		var has_sp := _shadow_kinds.has(item_id)
+		var sp_vis := _shadow_proxy_vis(item_id, logical_m) if has_sp else false
+		var fast_m: int = _fast.try_put_mv(item_id, buf, visible_count, cap, bounds, _lod_band_mask,
+			changed, mv_skip_clean, has_sp, sp_vis, _fast_epoch)
+		if fast_m != 0:
+			if changed < 0 and mv_skip_clean:
+				var hp: int = _fast.get_mv_hash_passes()
+				if hp > 0:
+					mv_hash_passes += hp
+					_fast.reset_mv_hash_passes()
+			_record_counts[item_id] = logical_m
+			(_mv_buffers[item_id] as Array)[1] = visible_count
+			if fast_m >= 2:
+				var n_up_m := fast_m - 1
+				upload_bytes += buf.size() * 4 * n_up_m
+				mv_uploads += n_up_m
+				if _kinds.has(item_id):
+					if mv_skip_clean:
+						var hval_m: int = MV_SENT if changed >= 0 else int(_fast.get_mv_last_hash(item_id))
+						_mv_last_hash[_kinds[item_id]] = hval_m
+						if n_up_m > 1:
+							var prev_st_m: Array = _mv_state.get(item_id, [])
+							var pv_m := int(prev_st_m[2]) if prev_st_m.size() > 2 else 0
+							for v in range(1, pv_m):
+								var vm_m: MultiMeshInstance3D = _kinds.get(item_id + v * VARIANT_STEP)
+								if vm_m != null and vm_m.visible:
+									_mv_last_hash[vm_m] = hval_m
+					else:
+						_mv_last_hash.erase(_kinds[item_id])
+						if n_up_m > 1:
+							var prev_st_m: Array = _mv_state.get(item_id, [])
+							var pv_m := int(prev_st_m[2]) if prev_st_m.size() > 2 else 0
+							for v in range(1, pv_m):
+								var vm_m: MultiMeshInstance3D = _kinds.get(item_id + v * VARIANT_STEP)
+								if vm_m != null and vm_m.visible:
+									_mv_last_hash.erase(vm_m)
+				return 2 if (changed >= 0 or not mv_skip_clean) else 0
+			return 0
+	else:
+		if _native_ops != null:
+			_native_ops.call("unregister_records", item_id)
+		if _fast != null and mv_buf_getter.is_valid():
+			var sig := 0
+			var has_sig := false
+			if mv_skip_clean and visible_count > 0 and cap > 0 and buf.size() == cap * STRIDE and _kinds.has(item_id):
+				var fast_mmi: MultiMeshInstance3D = _kinds[item_id]
+				var same := false
+				if changed < 0:
+					sig = hash(buf)
+					has_sig = true
+					mv_hash_passes += 1
+					same = _mv_last_hash.has(fast_mmi) and int(_mv_last_hash[fast_mmi]) == sig
+				else:
+					same = changed == 0 and _mv_last_hash.has(fast_mmi)
+				if fast_mmi.visible and not _mv_deferred.has(item_id) and same \
+						and fast_mmi.multimesh.instance_count == cap \
+						and fast_mmi.multimesh.custom_aabb == bounds and _mv_buffers.has(item_id):
+					var prev_st: Array = _mv_state.get(item_id, [])
+					var prev_mask := int(prev_st[1]) if prev_st.size() > 1 else -1
+					var prev_vars := int(prev_st[2]) if prev_st.size() > 2 else 0
+					var prev_act := bool(prev_st[3]) if prev_st.size() > 3 else false
+					var vars_ok := true
+					var vis_vms: Array[MultiMeshInstance3D] = []
+					if prev_vars > 1 and prev_act:
+						for v in range(1, prev_vars):
+							var vkey := item_id + v * VARIANT_STEP
+							var vm: MultiMeshInstance3D = _kinds.get(vkey)
+							if vm == null:
 								vars_ok = false
 								break
-							continue
-						if not vm.visible or _mv_deferred.has(vkey) or vm.multimesh.instance_count != cap or vm.multimesh.custom_aabb != bounds:
-							vars_ok = false
-							break
-						vis_vms.append(vm)
-				if vars_ok and prev_st.size() > 0 and bool(prev_st[0]) and (not _dist_lods.has(item_id) or prev_mask == _lod_band_mask):
-					if fast_mmi.multimesh.visible_instance_count != visible_count:
-						fast_mmi.multimesh.visible_instance_count = visible_count
-					for vm: MultiMeshInstance3D in vis_vms:
-						if vm.multimesh.visible_instance_count != visible_count:
-							vm.multimesh.visible_instance_count = visible_count
-					var logical_fast := maxi(visible_count / 2 if ping_pong else visible_count, 0)
-					_record_counts[item_id] = logical_fast
-					_sync_shadow_proxy_one(item_id, logical_fast)
-					(_mv_buffers[item_id] as Array)[1] = visible_count
-					return 0
-		var fast: int = _fast.try_put(item_id, buf, visible_count, cap, bounds, _lod_band_mask, _fast_epoch)
-		if fast != 0:
-			# (Steady state, done natively: only the bookkeeping that follows the count is left.)
-			var logical_nat := maxi(visible_count / 2 if ping_pong else visible_count, 0)
-			_record_counts[item_id] = logical_nat
-			_sync_shadow_proxy_one(item_id, logical_nat)
-			(_mv_buffers[item_id] as Array)[1] = visible_count
-			if fast >= 2:
-				var n_up := fast - 1
-				upload_bytes += buf.size() * 4 * n_up  # (round 15: the native put sent the whole buffer)
-				mv_uploads += n_up
-				if mv_skip_clean and _kinds.has(item_id):
-					var hval: int = MV_SENT if changed >= 0 else (sig if has_sig else hash(buf))
-					_mv_last_hash[_kinds[item_id]] = hval
-					if n_up > 1:
-						var prev_st_h: Array = _mv_state.get(item_id, [])
-						var pv := int(prev_st_h[2]) if prev_st_h.size() > 2 else 0
-						for v in range(1, pv):
-							var vm_h: MultiMeshInstance3D = _kinds.get(item_id + v * VARIANT_STEP)
-							if vm_h != null and vm_h.visible:
-								_mv_last_hash[vm_h] = hval
-			return 2 if (changed >= 0 or not mv_skip_clean) else 0
+							var entry_v: Variant = _dist_lods.get(vkey)
+							if entry_v is Dictionary and bool((entry_v as Dictionary).get("extra_lat", false)) and (_lod_band_mask & 1) == 0:
+								if vm.visible:
+									vars_ok = false
+									break
+								continue
+							if not vm.visible or _mv_deferred.has(vkey) or vm.multimesh.instance_count != cap or vm.multimesh.custom_aabb != bounds:
+								vars_ok = false
+								break
+							vis_vms.append(vm)
+					if vars_ok and prev_st.size() > 0 and bool(prev_st[0]) and (not _dist_lods.has(item_id) or prev_mask == _lod_band_mask):
+						if fast_mmi.multimesh.visible_instance_count != visible_count:
+							fast_mmi.multimesh.visible_instance_count = visible_count
+						for vm: MultiMeshInstance3D in vis_vms:
+							if vm.multimesh.visible_instance_count != visible_count:
+								vm.multimesh.visible_instance_count = visible_count
+						var logical_fast := maxi(visible_count / 2 if ping_pong else visible_count, 0)
+						_record_counts[item_id] = logical_fast
+						_sync_shadow_proxy_one(item_id, logical_fast)
+						(_mv_buffers[item_id] as Array)[1] = visible_count
+						return 0
+			var fast: int = _fast.try_put(item_id, buf, visible_count, cap, bounds, _lod_band_mask, _fast_epoch)
+			if fast != 0:
+				# (Steady state, done natively: only the bookkeeping that follows the count is left.)
+				var logical_nat := maxi(visible_count / 2 if ping_pong else visible_count, 0)
+				_record_counts[item_id] = logical_nat
+				_sync_shadow_proxy_one(item_id, logical_nat)
+				(_mv_buffers[item_id] as Array)[1] = visible_count
+				if fast >= 2:
+					var n_up := fast - 1
+					upload_bytes += buf.size() * 4 * n_up  # (round 15: the native put sent the whole buffer)
+					mv_uploads += n_up
+					if mv_skip_clean and _kinds.has(item_id):
+						var hval: int = MV_SENT if changed >= 0 else (sig if has_sig else hash(buf))
+						_mv_last_hash[_kinds[item_id]] = hval
+						if n_up > 1:
+							var prev_st_h: Array = _mv_state.get(item_id, [])
+							var pv := int(prev_st_h[2]) if prev_st_h.size() > 2 else 0
+							for v in range(1, pv):
+								var vm_h: MultiMeshInstance3D = _kinds.get(item_id + v * VARIANT_STEP)
+								if vm_h != null and vm_h.visible:
+									_mv_last_hash[vm_h] = hval
+				return 2 if (changed >= 0 or not mv_skip_clean) else 0
 	var logical_n := visible_count / 2 if ping_pong else visible_count
 	_record_counts[item_id] = maxi(logical_n, 0)
 	_sync_shadow_proxy_one(item_id, maxi(logical_n, 0))
@@ -917,7 +1069,15 @@ func put_mv(item_id: int, buf: PackedFloat32Array, visible_count: int, cap: int,
 				break
 			extra_ids.append(vm.get_instance_id())
 	if can_reg:
-		if extra_ids.is_empty():
+		if native_main_trim:
+			var smmi_reg: MultiMeshInstance3D = _shadow_kinds.get(item_id)
+			var smmi_oid := smmi_reg.get_instance_id() if smmi_reg != null else 0
+			var has_sent := _mv_last_hash.has(mmi)
+			var h_val := int(_mv_last_hash.get(mmi, MV_SENT))
+			var has_bh := _mv_last_hash.has(mmi) and h_val != MV_SENT
+			_fast.register_kind_full(item_id, mmi.get_instance_id(), extra_ids, smmi_oid, has_sent,
+				h_val, has_bh, cap, _lod_band_mask, vis_nonzero, bounds, _fast_epoch)
+		elif extra_ids.is_empty():
 			_fast.register_kind(item_id, mmi.get_instance_id(), cap, _lod_band_mask, vis_nonzero, bounds, _fast_epoch)
 		else:
 			_fast.register_kind_variants(item_id, mmi.get_instance_id(), extra_ids, cap, _lod_band_mask, vis_nonzero, bounds, _fast_epoch)
@@ -1036,6 +1196,7 @@ func free_robot_kind(item_id: int) -> void:
 	_mv_deferred.erase(item_id)
 	_bounded.erase(item_id)
 	_loading.erase(item_id)
+	_standin.erase(item_id)
 	_lod2_waiting.erase(item_id)
 	_dist_lods.erase(item_id)
 	_split_lods.erase(item_id)
@@ -1043,7 +1204,23 @@ func free_robot_kind(item_id: int) -> void:
 	_lod0_cache.erase(item_id)
 	_lod1_cache.erase(item_id)
 	_lod2_cache.erase(item_id)
-	_fast_invalidate()
+	_drop_made(item_id)
+	_kinds_rev += 1
+	if _fast != null:
+		_fast.unregister_draw_kind(item_id)
+
+
+## Forgets a kind's own materials (_made): freed with its kind, or before it is dressed again.
+func _drop_made(item_id: int) -> void:
+	for m: ShaderMaterial in _made_mats.get(item_id, []):
+		_materials.erase(m)
+	_made_mats.erase(item_id)
+
+
+## Notes materials made for one kind alone (copies, cards, blocks; not those an item's model keeps).
+func _made(item_id: int, mats: Array) -> void:
+	var made: Array = _made_mats.get_or_add(item_id, [])
+	made.append_array(mats)
 
 
 func _suppress_variant_shadow(item_id: int) -> bool:
@@ -1059,11 +1236,25 @@ func put_records(item_id: int, base: int, n: int, cap: int, bounds: AABB) -> voi
 	if _native_ops != null and not (_mv_handles(item_id) and _mv_buffers.has(item_id)):
 		var active_now := false if lattice_variants_mode == "off" else (true if lattice_variants_mode == "all" else lattice_variants_active)
 		var want_shadow := use_shadow_proxy and not _suppress_variant_shadow(item_id) and _shadow_kinds.has(item_id)
-		var bytes_up := int(_native_ops.call("try_put_records", item_id, base, n, cap, bounds, record_tex,
-			active_now, _lod_band_mask, want_shadow, _fast_epoch))
+		var bytes_up: int = _native_ops.try_put_records(item_id, base, n, cap, bounds, record_tex,
+			active_now, _lod_band_mask, want_shadow, _fast_epoch, true) if native_main_trim \
+			else int(_native_ops.call("try_put_records", item_id, base, n, cap, bounds, record_tex,
+				active_now, _lod_band_mask, want_shadow, _fast_epoch, false))
 		if bytes_up >= 0:
-			_record_counts[item_id] = maxi(n, 0)
-			_record_params[item_id] = [base, n, cap, bounds]
+			var cl_n := maxi(n, 0)
+			_record_counts[item_id] = cl_n
+			if native_main_trim:
+				var rp_v: Variant = _record_params.get(item_id)
+				if rp_v is Array:
+					var rp_a := rp_v as Array
+					rp_a[0] = base
+					rp_a[1] = n
+					rp_a[2] = cap
+					rp_a[3] = bounds
+				else:
+					_record_params[item_id] = [base, n, cap, bounds]
+			else:
+				_record_params[item_id] = [base, n, cap, bounds]
 			upload_bytes += bytes_up
 			if not _has_lod_bounds and bounds.has_volume():
 				_lod_bounds = bounds
@@ -1071,8 +1262,19 @@ func put_records(item_id: int, base: int, n: int, cap: int, bounds: AABB) -> voi
 			var vn := int(_lat_variants.get(item_id, 0))
 			for v in range(1, vn):
 				var vkey := item_id + v * VARIANT_STEP
-				_record_counts[vkey] = maxi(n, 0)
-				_record_params[vkey] = [base, n, cap, bounds]
+				_record_counts[vkey] = cl_n
+				if native_main_trim:
+					var vrp_v: Variant = _record_params.get(vkey)
+					if vrp_v is Array:
+						var vrp_a := vrp_v as Array
+						vrp_a[0] = base
+						vrp_a[1] = n
+						vrp_a[2] = cap
+						vrp_a[3] = bounds
+					else:
+						_record_params[vkey] = [base, n, cap, bounds]
+				else:
+					_record_params[vkey] = [base, n, cap, bounds]
 			return
 	_apply_records(item_id, base, n, cap, bounds, false)
 
@@ -1207,6 +1409,8 @@ func set_bounds(bounds: AABB) -> void:
 			(_record_params[id] as Array)[3] = bounds
 		if _mv_buffers.has(id):
 			(_mv_buffers[id] as Array)[3] = bounds
+	if _native_ops != null:
+		_native_ops.invalidate_records_sync()
 
 
 var _bounded := {}
@@ -1285,7 +1489,7 @@ func turns(item_id: int) -> bool:
 ## Whether the kind has its look (model, card or block): until then lift(), pile_step() and turns()
 ## answer for a card, and a model still read on a thread would be taken for one.
 func dressed(item_id: int) -> bool:
-	return _kinds.has(item_id) and not _loading.has(item_id)
+	return _kinds.has(item_id) and not _loading.has(item_id) and not _standin.has(item_id)
 
 
 ## Ensures a band key's MultiMeshInstance3D exists and kicks off dressing if needed;
@@ -1436,6 +1640,7 @@ func _kind(item_id: int) -> MultiMeshInstance3D:
 		"_b%d" % band_of(item_id) if band_of(item_id) > 0 else ""]
 	add_child(mmi)
 	_kinds[item_id] = mmi
+	_kinds_rev += 1
 	var t0 := Time.get_ticks_usec()
 	var ready := _look_ready(item, item_id < 0)
 	_prof("look", t0)
@@ -1460,6 +1665,8 @@ func _kind(item_id: int) -> MultiMeshInstance3D:
 		mm.mesh = _card()
 		mmi.visible = false
 		_loading[item_id] = item
+		if near_look:
+			_stand_in(item_id, item, mmi)
 	return mmi
 
 
@@ -1584,6 +1791,8 @@ func _process(_delta: float) -> void:
 					var mmi: MultiMeshInstance3D = _kinds.get(kid)
 					if mmi != null:
 						_apply_lod_for(kid, mmi)
+	if not _standin.is_empty():
+		_poll_standins()
 	if _loading.is_empty():
 		return
 	if not _dress_arg_read:
@@ -1602,6 +1811,8 @@ func _process(_delta: float) -> void:
 		var ready := _look_ready(item, id < 0)
 		_prof("poll_look", tl)
 		if not ready:
+			if near_look:
+				_stand_in(int(id), item, _kinds.get(id))
 			continue
 		_loading.erase(id)
 		_fast_invalidate()
@@ -1612,14 +1823,7 @@ func _process(_delta: float) -> void:
 			_prof("poll_dress", tl)
 			if Probing.on and Time.get_ticks_usec() - tl > 5000:
 				print("ITEMCARDS slow dress %s (%d): %d ms, model %s" % [item, id, (Time.get_ticks_usec() - tl) / 1000, _turns.has(id)])
-			var kid := int(id)
-			if _dist_lods.has(kid):
-				_apply_dist_subset(kid)
-			else:
-				mmi.visible = _has_visible_records(kid) and not (record_tex == 1 and variant_of(kid) > 0 and not lattice_variants_active)
-				if mmi.visible and _mv_deferred.has(kid):
-					_mv_deferred.erase(kid)
-					_reapply_mv(kid, mmi)
+			_show_dressed(int(id), mmi)
 		done += 1
 
 
@@ -1643,7 +1847,8 @@ static func _look_ready(item: String, icon := false) -> bool:
 		_prof("icons_prepare", tp)
 		var holder := [null]
 		var load_icon := func() -> void: holder[0] = ItemIcons.load_uncached(item)
-		_icon_jobs[item] = [JobPool.task(load_icon, JobPool.FAR, "item icon", null, "tex"), holder]
+		# (near_look: the menu's kinds show this picture while their models are read, so it goes first.)
+		_icon_jobs[item] = [JobPool.task(load_icon, JobPool.NEAR if near_look else JobPool.FAR, "item icon", null, "tex"), holder]
 		return false
 	if not JobPool.task_done(job[0], "tex"):
 		return false
@@ -1653,11 +1858,56 @@ static func _look_ready(item: String, icon := false) -> bool:
 	return true
 
 
-## Gives a kind its model, icon card or block.
-func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
+## (near_look) Kinds shown as their card while their model is still read: item id -> item name. Not dressed() yet.
+var _standin := {}
+
+
+## (near_look) A kind whose model is still being read is drawn as its icon card meanwhile, once that is there.
+func _stand_in(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
+	if mmi == null or item_id < 0 or item == "" or not use_models or not use_icons or not _look_ready(item, true) \
+			or ItemIcons.texture_for(item) == null:
+		return
+	_loading.erase(item_id)
+	_standin[item_id] = item
+	_fast_invalidate()
+	_dress(item_id, item, mmi, true)
+	_show_dressed(item_id, mmi)
+
+
+## (near_look) Stood-in kinds whose model came take it, on their own MultiMesh.
+func _poll_standins() -> void:
+	for id: int in _standin.keys():
+		var item: String = _standin[id]
+		if not _look_ready(item, id < 0):
+			continue
+		_standin.erase(id)
+		var mmi: MultiMeshInstance3D = _kinds.get(id)
+		if mmi == null:
+			continue
+		_fast_invalidate()
+		_lift.erase(id)
+		_pile.erase(id)
+		_drop_made(id)
+		_dress(id, item, mmi)
+		_show_dressed(id, mmi)
+
+
+## A kind just dressed is shown again (it was hidden or a card while its look was read).
+func _show_dressed(id: int, mmi: MultiMeshInstance3D) -> void:
+	if _dist_lods.has(id):
+		_apply_dist_subset(id)
+		return
+	mmi.visible = _has_visible_records(id) and not (record_tex == 1 and variant_of(id) > 0 and not lattice_variants_active)
+	if mmi.visible and _mv_deferred.has(id):
+		_mv_deferred.erase(id)
+		_reapply_mv(id, mmi)
+
+
+## Gives a kind its model, icon card or block (`card_only`: not its model yet, _stand_in).
+func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D, card_only := false) -> void:
 	var mm := mmi.multimesh
 	var t0 := Time.get_ticks_usec()
-	var model: Mesh = ItemModels.mesh_for(item, variant_of(item_id)) if use_models and item_id >= 0 else null
+	var model: Mesh = ItemModels.mesh_for(item, variant_of(item_id)) if use_models and item_id >= 0 and not card_only else null
 	var texture: Texture2D = null
 	if model == null and item != "" and use_icons:
 		texture = ItemIcons.texture_for(item)
@@ -1671,6 +1921,8 @@ func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
 		_turns[item_id] = true
 		t0 = Time.get_ticks_usec()
 		var box := model.get_aabb()
+		if want_contact:
+			want_contact = _contact_active(box.size.y)
 		_pile[item_id] = clampf(box.size.y, 0.03, 0.2)
 		if not is_zero_approx(box.position.y):
 			_lift[item_id] = Vector3(0.0, -box.position.y, 0.0)  # its lowest point rests on the belt
@@ -1682,7 +1934,7 @@ func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
 				_dress_distance_lod(item_id, item, model, mmi, box, want_contact)
 		else:
 			t0 = Time.get_ticks_usec()
-			var use_lod := not geom_lod and contact and ItemModels.item_lod and ItemModels.needs_lod(model)
+			var use_lod := not near_look and not geom_lod and contact and ItemModels.item_lod and ItemModels.needs_lod(model)
 			mm.mesh = ItemModels.dressed_lod(model, ItemModels.ItemOwnShader, ITEM_LOD_DIST) if use_lod else ItemModels.dressed(model, ItemModels.ItemOwnShader)
 			_prof("d_mesh", t0)
 			t0 = Time.get_ticks_usec()
@@ -1711,9 +1963,11 @@ func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
 		material = ItemModels.block_material(ItemIcons.color_for(item))
 		_lift[item_id] = Vector3(0.0, BLOCK_SIZE.y * 0.5, 0.0)
 		_pile[item_id] = BLOCK_SIZE.y
+	if model == null:
+		_made(item_id, [material])
 	t0 = Time.get_ticks_usec()
 	if not dist_lod:
-		var with_contact := _with_contact(mm.mesh, material, CONTACT_CARD if model == null and texture != null else 1.0, want_contact)
+		var with_contact := _with_contact(mm.mesh, material, CONTACT_CARD if model == null and texture != null else 1.0, want_contact, model)
 		if with_contact != null:
 			# The look's material goes on its surfaces (a MultiMesh has no per-surface override), the box's on its own.
 			mm.mesh = with_contact
@@ -1729,7 +1983,8 @@ func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
 			_materials[m] = true
 	if model != null and use_shadow_proxy and shadow_proxy_enabled:
 		if not _suppress_variant_shadow(item_id):
-			var sbox: Mesh = ItemModels.shadow_box_mesh(model)
+			var fitted := belt_footprints and Visuals.item_contact_mode() == "hybrid"
+			var sbox: Mesh = ItemModels.shadow_silhouette_mesh(model) if fitted else ItemModels.shadow_box_mesh(model)
 			if sbox != null:
 				var proxy_vis := _shadow_proxy_vis(item_id, int(_record_counts.get(item_id, 1)))
 				var smmi: MultiMeshInstance3D = _shadow_kinds.get(item_id)
@@ -1779,6 +2034,8 @@ func _dress(item_id: int, item: String, mmi: MultiMeshInstance3D) -> void:
 				_apply_lod_for(item_id, mmi)
 		mmi.cast_shadow = _mmi_cast_shadow(item_id)
 	_reapply_mv(item_id, mmi)
+	if _fast != null:
+		_fast.set_draw_kind_lift(item_id, _lift.get(item_id, Vector3.ZERO))
 	_prof("d_override", t0)
 
 
@@ -1829,15 +2086,15 @@ func update_distance_lod(cam: Camera3D, vp_h: float, bounds: AABB = AABB(),
 		_lod_d1 = d1
 		_lod_d2 = d2
 		_lod_blend_seen = lod_blend
+		_sync_footprint_range()
 		_lod1_sq = d1 * d1 if is_finite(d1) else 0.0
 		_lod2_sq = d2 * d2 if is_finite(d2) else 0.0
-		if _native_ops != null:
-			_native_ops.call("sync_lod_uniforms", _lod_d1, _lod_d2, _lod1_sq, _lod2_sq, lod_blend, _fast_epoch)
-		else:
-			for entry: Dictionary in _dist_lods.values():
-				_sync_dist_entry_uniforms(entry)
-			for entry: Dictionary in _split_lods.values():
-				_sync_split_entry_uniforms(entry)
+		# Entry by entry: the library's own list (sync_lod_uniforms) is emptied by the next kind dressed
+		# after any _fast_invalidate(), and the others' limits stayed at the old zoom.
+		for entry: Dictionary in _dist_lods.values():
+			_sync_dist_entry_uniforms(entry)
+		for entry: Dictionary in _split_lods.values():
+			_sync_split_entry_uniforms(entry)
 		if split_bands and lod_split:
 			_sync_shadow_proxies_visibility()
 	if _dist_lods.is_empty():
@@ -1880,6 +2137,7 @@ func _ensure_lod_thresholds() -> void:
 				_lod_d2 = th.y
 		_lod1_sq = _lod_d1 * _lod_d1 if is_finite(_lod_d1) else 0.0
 		_lod2_sq = _lod_d2 * _lod_d2 if is_finite(_lod_d2) else 0.0
+		_sync_footprint_range()
 
 
 func _extract_mesh_surfs(src_mesh: Mesh, fixed_mat: ShaderMaterial, all_variants: bool) -> Dictionary:
@@ -1936,7 +2194,8 @@ func _apply_b0_fade_stats(b0_surfs: Array, model: Mesh, is_own: bool, fade_albed
 		if m.get_shader_parameter("use_orm") == true or m.get_shader_parameter("use_normal") == true or needs_own_rm_fade:
 			m.set_shader_parameter("lod_roughness", eff_r)
 			m.set_shader_parameter("lod_metallic", eff_m)
-		if fade_albedo and m.get_shader_parameter("use_picture") == true:
+		# (A flask lit as glass has its far mesh's colours already.)
+		if fade_albedo and m.get_shader_parameter("use_picture") == true and m.get_shader_parameter("glass_lit") != true:
 			var tm: Color = surf_means[si] if (is_own and si < surf_means.size()) else tex_mean
 			m.set_shader_parameter("lod_fade_albedo", true)
 			m.set_shader_parameter("lod_albedo_mean", Vector3(tm.r, tm.g, tm.b))
@@ -1970,9 +2229,8 @@ func _dress_split_band(item_id: int, item: String, model: Mesh, mmi: MultiMeshIn
 			b1_pic = b1_m != null and b1_m.get_shader_parameter("use_picture") == true
 		_apply_b0_fade_stats(b0_surfs, model, is_own, not same_01 and not b1_pic)
 		_append_surfs(out, b0_surfs)
-		if want_contact and contact and mesh_contact_active():
-			var c := box.get_center()
-			var contact_arr := contact_box(Vector2(c.x, c.z), Vector2(box.size.x, box.size.z) * 0.5, box.position.y)
+		if want_contact:
+			var contact_arr := _contact_geometry(box, model)
 			if not contact_arr.is_empty():
 				var idx := out.get_surface_count()
 				out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, contact_arr, [], {},
@@ -2031,8 +2289,7 @@ func _dress_split_band(item_id: int, item: String, model: Mesh, mmi: MultiMeshIn
 		"card_y": card_y,
 	}
 	_split_lods[item_id] = entry
-	if _native_ops != null:
-		_native_ops.call("register_split_lod_mats", item_id, band, same_01, b1_uses_pic, b2_is_proxy, mats, _fast_epoch)
+	_made(item_id, mats)
 	_sync_split_entry_uniforms(entry)
 	mmi.multimesh.mesh = out
 	mmi.material_override = null
@@ -2046,9 +2303,8 @@ func _dress_distance_lod(item_id: int, item: String, model: Mesh, mmi: MultiMesh
 	var b0_fixed: ShaderMaterial = null if is_own else ItemModels.material_for(model)
 	var b0_data := _extract_mesh_surfs(b0_src, b0_fixed, false)
 	var contact_arr: Array = []
-	if want_contact and contact and mesh_contact_active():
-		var c := box.get_center()
-		contact_arr = contact_box(Vector2(c.x, c.z), Vector2(box.size.x, box.size.z) * 0.5, box.position.y)
+	if want_contact:
+		contact_arr = _contact_geometry(box, model)
 		_contact()
 	var is_extra_lat := record_tex == 1 and variant_of(item_id) > 0 and lattice_variants_mode == "close"
 	var is_lat_v0_close := record_tex == 1 and variant_of(item_id) == 0 and lattice_variants_mode == "close" and variant_count(item_of(item_id)) > 1
@@ -2133,9 +2389,7 @@ func _dress_distance_lod(item_id: int, item: String, model: Mesh, mmi: MultiMesh
 		"all_variants": is_lat_v0_close,
 	}
 	_dist_lods[item_id] = entry
-	if _native_ops != null:
-		_native_ops.call("register_dist_lod_mats", item_id, has_b2, same_01, b1_uses_pic, b2_is_proxy,
-			b0_mats, b1_mats, b2_mats, _fast_epoch)
+	_made(item_id, b0_mats + b1_mats + b2_mats)
 	_sync_dist_entry_uniforms(entry)
 	mmi.material_override = null
 	_apply_dist_subset(item_id)
@@ -2184,6 +2438,7 @@ func _attach_split_lod2(item_id: int, item: String) -> void:
 	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surf[0], [], {}, 0)
 	out.surface_set_material(0, surf[1])
 	dict["mats"] = [surf[1]]
+	_made(item_id, [surf[1]])
 	dict["has_b2"] = true
 	_sync_split_entry_uniforms(dict)
 	mmi.multimesh.mesh = out
@@ -2205,12 +2460,9 @@ func _attach_distance_lod2(item_id: int, item: String) -> void:
 	dict["b2_is_proxy"] = false
 	var mats: Array = dict["b2_mats"]
 	mats.append(surf[1])
+	_made(item_id, [surf[1]])
 	dict["has_b2"] = true
 	(dict["subsets"] as Dictionary).clear()
-	if _native_ops != null:
-		_native_ops.call("register_dist_lod_mats", item_id, true, bool(dict["same_01"]),
-			bool(dict.get("b1_uses_pic", false)), bool(dict.get("b2_is_proxy", false)),
-			dict["b0_mats"], dict["b1_mats"], mats, _fast_epoch)
 	_sync_dist_entry_uniforms(dict)
 	_apply_dist_subset(item_id)
 
@@ -2295,7 +2547,7 @@ func _get_subset_mesh(entry: Dictionary, mask: int) -> ArrayMesh:
 	var inc_b0 := (want_b0 or want_b1) if same_01 else want_b0
 	var inc_b1 := false if same_01 else want_b1
 	var contact_arr: Array = entry["contact_arr"]
-	var inc_contact := want_b0 and not contact_arr.is_empty() and contact and mesh_contact_active()
+	var inc_contact := want_b0 and not contact_arr.is_empty()
 	var key := (1 if inc_b0 else 0) | (2 if inc_b1 else 0) | (4 if want_b2 else 0) | (8 if inc_contact else 0)
 	if key == 0:
 		return null
@@ -2419,7 +2671,7 @@ func _build_lod1(item_id: int) -> Array:
 	if raw.is_empty():
 		return []
 	var model: Mesh = raw[0]
-	var has_contact0 := bool(raw[2]) and contact and mesh_contact_active()
+	var has_contact0 := bool(raw[2])
 	var lod: Mesh = ItemModels.lod_mesh_soon(model)
 	if lod == null:
 		lod = model
@@ -2495,6 +2747,7 @@ func _build_lod2(item_id: int) -> Array:
 	if _paths != null:
 		mat.set_shader_parameter("belt_paths", _paths)
 	_materials[mat] = true
+	_made(item_id, [mat])
 	var entry: Array = [_card(), mat]
 	_lod2_cache[item_id] = entry
 	return entry
@@ -2504,6 +2757,8 @@ func _shadow_mat() -> ShaderMaterial:
 	if _shadow_material == null:
 		_shadow_material = ShaderMaterial.new()
 		_shadow_material.shader = ItemModels.Looks.shader_for(ItemModels.ItemShadowShader)
+		if belt_footprints and Visuals.item_contact_mode() == "hybrid":
+			_shadow_material.set_shader_parameter("item_masks", ContactShade.item_texture())
 		if _paths != null:
 			_shadow_material.set_shader_parameter("belt_paths", _paths)
 		if _shadow_max_latest >= 0.0:
@@ -2529,12 +2784,31 @@ func update_shadow_cam(pos: Vector3, max_dist: float) -> void:
 		_sync_shadow_proxies_visibility()
 
 
-## True when the item mesh decal contact pass should run: disabled when Godot 4.8 SSCS is active
-## (`--item-contact=sscs`, the default), when `--item-contact=off`, or when `--belt-item-contact=off`.
+## Only mesh mode applies the legacy box to all loose items.
 static func mesh_contact_active() -> bool:
-	if not contact_allowed:
+	return contact_allowed and Visuals.item_contact_mode() == "mesh"
+
+
+func _contact_active(height := INF) -> bool:
+	if not contact or not contact_allowed:
 		return false
-	return Visuals.item_contact_mode() == "mesh"
+	var mode := Visuals.item_contact_mode()
+	# Flat icon cards and flat pack art have no depth separating the picture from the belt.
+	return mode == "mesh" or (belt_footprints and mode == "hybrid" and height > FOOTPRINT_LIFT)
+
+
+## End the fade before even the earliest jittered switch out of the near band.
+func _sync_footprint_range() -> void:
+	if _contact_material == null or not belt_footprints:
+		return
+	var limit := FOOTPRINT_RANGE
+	if allow_lod and ItemModels.item_geom_lod and lod_mode == "distance" and is_finite(_lod_d1):
+		var margin := _lod_jitters(_lod_d1, _lod_d2).x
+		if split_bands and lod_split:
+			# band_for_dist uses half jitter and waits for hysteresis when approaching.
+			margin = margin * 0.5 + band_hyst
+		limit = clampf(_lod_d1 - margin, 0.0, FOOTPRINT_RANGE)
+	_contact_material.set_shader_parameter("footprint_range", limit)
 
 
 ## True when the tilt-invariant / neighbor-softened item contact decal shader path is active
@@ -2543,11 +2817,14 @@ static func contact_decal_tilt_invariant() -> bool:
 	return Switches.value("--item-contact-decal", "").to_lower() != "old"
 
 
-## The kind's look `mesh` with its contact box added (contact on, mesh pass active, and `want_contact`): a copy, so the look's own
+## The kind's look with a contact surface added to a copy, so the look's own
 ## (shared by every node and the far lanes) is untouched, with `material` on the look's surfaces when it has
 ## one. `footprint`: the share of the look's box the rim goes round. Null when off.
-func _with_contact(mesh: Mesh, material: Material, footprint: float, want_contact := true) -> ArrayMesh:
-	if not want_contact or not contact or not mesh_contact_active() or mesh == null:
+func _with_contact(mesh: Mesh, material: Material, footprint: float, want_contact := true, model: Mesh = null) -> ArrayMesh:
+	if not want_contact or not contact or mesh == null:
+		return null
+	var box := mesh.get_aabb()
+	if not _contact_active(box.size.y):
 		return null
 	var out: ArrayMesh
 	if mesh is ArrayMesh:
@@ -2561,13 +2838,25 @@ func _with_contact(mesh: Mesh, material: Material, footprint: float, want_contac
 	if material != null:
 		for i in out.get_surface_count():
 			out.surface_set_material(i, material)
-	var box := mesh.get_aabb()
-	var c := box.get_center()
-	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, contact_box(Vector2(c.x, c.z),
-		Vector2(box.size.x, box.size.z) * 0.5 * footprint, box.position.y), [], {},
+	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, _contact_geometry(box, model if model != null else mesh, footprint), [], {},
 		Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
 	out.surface_set_material(out.get_surface_count() - 1, _contact())
 	return out
+
+
+## Bake shape once per kind, keeping one material shared across the entire batch.
+func _contact_geometry(box: AABB, model: Mesh, footprint := 1.0) -> Array:
+	var c := box.get_center()
+	var centre := Vector2(c.x, c.z)
+	var half_size := Vector2(box.size.x, box.size.z) * (0.5 * footprint)
+	if not belt_footprints or mesh_contact_active():
+		return contact_box(centre, half_size, box.position.y)
+	var mask := ItemModels.belt_mask(model)
+	if mask.is_empty():
+		return _contact_arrays(centre, half_size, box.position.y, true, 0)
+	var area: Rect2 = mask[0]
+	var bounds := area.grow(-ItemModels.BELT_MASK_MARGIN)
+	return _contact_arrays(bounds.get_center(), bounds.size * 0.5, box.position.y, true, int(mask[1]) + 1)
 
 
 ## The contact box's arrays: round a footprint (`centre` and `half` size, x and z, in the mesh's units)
@@ -2575,25 +2864,30 @@ func _with_contact(mesh: Mesh, material: Material, footprint: float, want_contac
 ## it; CUSTOM0 the footprint, UV.x the base (item_contact.gdshader). Its outside faces (the shader draws
 ## the front ones; no bottom: it is never seen from below).
 static func contact_box(centre: Vector2, half: Vector2, base: float) -> Array:
+	return _contact_arrays(centre, half, base, false, 0)
+
+
+static func _contact_arrays(centre: Vector2, half: Vector2, base: float, quad: bool, mask_id: int) -> Array:
 	var e := half + Vector2(CONTACT_REACH, CONTACT_REACH)
-	var lo := base - CONTACT_DROP
-	var hi := base + CONTACT_TOP
+	var heights: Array = [base + FOOTPRINT_LIFT] if quad else [base - CONTACT_DROP, base + CONTACT_TOP]
 	var p := PackedVector3Array()
-	for y: float in [lo, hi]:
+	for y: float in heights:
 		for k: Vector2 in [Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)]:
 			p.append(Vector3(centre.x + k.x * e.x, y, centre.y + k.y * e.y))
 	# Clockwise seen from outside (Godot's front faces): the top's corners 4-7 go clockwise seen from above.
-	var idx := PackedInt32Array([4, 5, 6, 4, 6, 7])
-	for i in 4:
-		var j := (i + 1) % 4
-		idx.append_array([i, j, j + 4, i, j + 4, i + 4])
+	var idx := PackedInt32Array([0, 1, 2, 0, 2, 3])
+	if not quad:
+		idx = PackedInt32Array([4, 5, 6, 4, 6, 7])
+		for i in 4:
+			var j := (i + 1) % 4
+			idx.append_array([i, j, j + 4, i, j + 4, i + 4])
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = p
 	var uv := PackedVector2Array()
 	var custom := PackedFloat32Array()
 	for i in p.size():
-		uv.append(Vector2(base, 0.0))
+		uv.append(Vector2(base, float(mask_id)))
 		custom.append_array([centre.x, centre.y, half.x, half.y])
 	arrays[Mesh.ARRAY_TEX_UV] = uv
 	arrays[Mesh.ARRAY_CUSTOM0] = custom
@@ -2606,6 +2900,18 @@ func _contact() -> ShaderMaterial:
 	if _contact_material == null:
 		_contact_material = ShaderMaterial.new()
 		_contact_material.shader = ContactShader
+		var quad := belt_footprints and not mesh_contact_active()
+		_contact_material.set_shader_parameter("belt_footprint", quad)
+		if quad:
+			_contact_material.set_shader_parameter("item_masks", ContactShade.item_texture())
+			_contact_material.set_shader_parameter("mask_grid", Vector2(ContactShade.MASK_COLS, ContactShade.MASK_SIZE))
+			_contact_material.set_shader_parameter("mask_margin", ItemModels.BELT_MASK_MARGIN)
+			_contact_material.set_shader_parameter("mask_range", ItemModels.BELT_MASK_RANGE)
+			# Packed plates leave only the outer edges exposed at the internal render resolution.
+			_contact_material.set_shader_parameter("strength", 0.8)
+			# A pack may seat cargo flush on the slats. Allow a small depth reconstruction tolerance.
+			_contact_material.set_shader_parameter("min_gap", -0.003)
+		_sync_footprint_range()
 		_contact_material.set_shader_parameter("fade_from", CONTACT_FADE_FROM)
 		_contact_material.set_shader_parameter("fade_to", CONTACT_FADE_TO)
 		_contact_material.set_shader_parameter("use_anchor", _contact_anchor_on)
@@ -2616,7 +2922,7 @@ func _contact() -> ShaderMaterial:
 		_contact_material.set_shader_parameter("reach", CONTACT_REACH)
 		_contact_material.set_shader_parameter("gap_gone", CONTACT_DROP)
 		_contact_material.set_shader_parameter("tilt_invariant", contact_decal_tilt_invariant())
-		_contact_material.set_shader_parameter("on", _contact_shown and mesh_contact_active())
+		_contact_material.set_shader_parameter("on", _contact_shown and _contact_active())
 		for u in _contact_params:
 			_contact_material.set_shader_parameter(u, _contact_params[u])
 		# As the buildings' rims: after the decoratives, before ghosts, smoke and icons.
@@ -2638,7 +2944,7 @@ func _enter_tree() -> void:
 		if not _contact_materials.has(_contact_material):
 			_contact_materials.append(_contact_material)
 		_contact_material.set_shader_parameter("tilt_invariant", contact_decal_tilt_invariant())
-		_contact_material.set_shader_parameter("on", _contact_shown and mesh_contact_active())
+		_contact_material.set_shader_parameter("on", _contact_shown and _contact_active())
 		_contact_material.set_shader_parameter("use_anchor", _contact_anchor_on)
 		if _contact_anchor_pos != Vector3.INF:
 			_contact_material.set_shader_parameter("anchor_pos", _contact_anchor_pos)
@@ -2665,19 +2971,22 @@ static func contact_param(uniform: String, value: Variant) -> void:
 		m.set_shader_parameter(uniform, value)
 
 
-## True when the custom item contact decal box (item_contact.gdshader) should be built/drawn:
-## requires --belt-item-contact!=off and --item-contact mode == "mesh" (the default "sscs" uses Godot 4.8
-## Screen-Space Contact Shadows instead, and "off" disables both).
+## Compatibility query for legacy decal users.
 static func contact_mesh_allowed() -> bool:
+	return mesh_contact_active()
+
+
+static func _surfaces_enabled() -> bool:
 	if not contact_allowed:
 		return false
-	return Visuals.item_contact_mode() == "mesh"
+	var mode := Visuals.item_contact_mode()
+	return mode == "hybrid" or mode == "mesh"
 
 
 ## Settings > Graphics > Contact shading (ContactShade.enabled) shows and hides the items' rims too; under
 ## --belt-item-contact=flip they go on and off every CONTACT_FLIP seconds.
 static func _contact_follow() -> void:
-	var shown := ContactShade.enabled and mesh_contact_active()
+	var shown := ContactShade.enabled and _surfaces_enabled()
 	if contact_flip:
 		shown = shown and contact_flip_on()
 	if shown == _contact_shown:
@@ -2687,9 +2996,9 @@ static func _contact_follow() -> void:
 		m.set_shader_parameter("on", shown)
 
 
-## Whether items' mesh contact rims are drawn now (for belt_items.gd's --item-bench).
+## Whether the belt contact pass is enabled now (for belt_items.gd's --item-bench).
 static func contact_drawn() -> bool:
-	return mesh_contact_active() and _contact_shown
+	return _surfaces_enabled() and _contact_shown
 
 
 static func contact_flip_on() -> bool:

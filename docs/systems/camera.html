@@ -1,158 +1,224 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Player and camera</title>
-<meta name="zenith-doc" content="group=Gameplay & UI; order=9; summary=The three views, the character avatar, zoom towards the cursor, and how camera cuts are handled for levels of detail.">
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Camera and views</title>
+<meta name="zenith-doc" content="group=Playing; order=201; summary=Zoom, turn, first person and the orthographic view from Factorio&#x27;s 2D angle.">
 <style>
-:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
-h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
-p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
-.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
-.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
-.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
-table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
-svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
-.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
-.fig svg{min-width:640px}
-/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
-</style></head><body>
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+#info{min-height:26px;font-size:15px}.controls label{display:inline-flex;gap:6px;align-items:center}.controls input[type=range]{min-width:130px}
+</style>
+</head>
+<body>
 <main>
-<h1>Player and camera</h1>
-<p class="lead">The three ways to look at the game (angled, Factorio's own view, first person), how the character is drawn and animated, and what the camera tells the level-of-detail system when it jumps.</p>
+<h1>Camera and views</h1>
+<p class="lead">Look at your factory from behind your character, from Factorio's own angle, or through your character's eyes. One key or the mouse wheel gets you there.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
 
-<h2>What it does and why</h2>
-<p>The 3D client has no fixed camera. By default it sits close behind and above your character and follows it; one key snaps to a view that looks like Factorio's own 2D screen, another puts the camera in the character's eyes. The character is always the middle of the screen, also on hills (an add-on's terrain), so what you aim at and what you see stay together. The keys are Factorio's: if you changed a binding in Factorio's own controls, Zenith reads it from Factorio's <code>config.ini</code> and uses it as the default (<code>factorio_keys.gd</code>; off with "Use the keys set in Factorio").</p>
+<div class="short"><h2>In short</h2><ul>
+<li><kbd>F5</kbd> is first person.</li>
+<li><kbd>F6</kbd> turns Factorio's own flat view (orthographic) on or off.</li>
+<li>The wheel zooms. Drag with the middle mouse button to turn and tilt.</li>
+<li>Your character stays in the middle of the screen.</li>
+</ul></div>
 
-<h2>Diagram</h2>
-<figure class="fig"><svg viewBox="0 0 920 270" role="img" aria-label="Camera and avatar parts">
-<rect class="box" x="10" y="20" width="200" height="90" rx="6"/><text x="20" y="42">Bridge: me</text><text x="20" y="60">character position, direction,</text><text x="20" y="76">health, vehicle, ...</text>
-<rect class="box" x="260" y="20" width="200" height="90" rx="6"/><text x="270" y="42">avatar.gd</text><text x="270" y="60">draws the character model,</text><text x="270" y="76">follows the mod's position;</text><text x="270" y="92">hides it in a vehicle</text>
-<rect class="box" x="510" y="20" width="200" height="90" rx="6"/><text x="520" y="42">character_anim.gd</text><text x="520" y="60">Factorio's animation set</text><text x="520" y="76">and timing, posed by</text><text x="520" y="92">character_pose.gd</text>
-<path class="a" d="M210 65H260M460 65H510"/>
-<rect class="box" x="10" y="160" width="200" height="90" rx="6"/><text x="20" y="182">controls.gd, factorio_keys.gd</text><text x="20" y="200">keys as Godot actions with</text><text x="20" y="216">Factorio's defaults</text>
-<rect class="box" x="260" y="160" width="200" height="90" rx="6"/><text x="270" y="182">camera_rig.gd</text><text x="270" y="200">angled, Factorio's, first</text><text x="270" y="216">person, remote, add-on take-over</text>
-<rect class="box" x="510" y="160" width="200" height="90" rx="6"/><text x="520" y="182">view_ahead.gd</text><text x="520" y="200">cut detection, announced</text><text x="520" y="216">viewpoints, LOD settle</text>
-<rect class="box" x="750" y="160" width="160" height="90" rx="6"/><text x="760" y="182">world LOD</text><text x="760" y="200">picks model levels</text><text x="760" y="216">from the camera</text>
-<path class="a" d="M210 205H260M460 205H510M710 205H750M360 160V110"/>
-</svg><figcaption>The mod places the character; the camera follows it; when the camera jumps, the LOD system is told so it can settle at once.</figcaption></figure>
-
-<h2>Try it: switch views on a small scene</h2>
-<p>A made-up scene (three buildings, a tree, the character) drawn with the real kind of projection for each view, using constants from <code>camera_rig.gd</code>: <b>angled</b> is a perspective camera, vertical field of view 35 degrees, at the default distance 30 and pitch 50, turned 45 degrees; <b>Factorio's view</b> (F6) is orthographic, north up, pitch 48 degrees (<code>FACTORIO_PITCH</code>), sized in the real client so Factorio's 32 pixels a tile fit (<code>FACTORIO_PX_PER_TILE</code>: the view is the window height divided by 32, times the sine of 48 degrees, tiles high); <b>first person</b> (F5) is perspective with a 75 degree field of view and the eyes 1.55 above the feet (<code>FIRST_PERSON_FOV</code>, <code>EYE_HEIGHT</code>). The drawing is a wireframe illustration, not a render. <b>The toy does not model that 32-pixel scale:</b> every orthographic view in it (Factorio's view and the F7 switch in the angled view) uses the angled view's rule, a picture 0.65 x the distance tall (<code>ORTHO_SCALE</code>, so 19.5 tiles at distance 30), which is the real rule only for the angled view with F7; in the real Factorio view the size follows the window's height. First person is always shown perspective, looking level. Things behind the camera are not drawn.</p>
-<figure class="fig">
-<canvas id="cv" width="760" height="360"></canvas>
-<div class="controls">
-<button id="v_angled">Angled</button><button id="v_factorio">Factorio's view (F6)</button><button id="v_first">First person (F5)</button>
-<label>Turn <input type="range" id="yaw" min="0" max="359" value="45"><b id="yawv"></b></label>
-<label>Tilt <input type="range" id="pitch" min="2" max="85" value="50"><b id="pitchv"></b></label>
-<label><input type="checkbox" id="persp" checked> perspective (F7 toggles)</label>
-</div>
-<div class="log" id="info"></div>
-<figcaption>In Factorio's view turning and tilting are ignored (the view snaps to yaw 0, pitch 48). Tilt goes down to 2 degrees (<code>MIN_PITCH</code>) and up to 85.</figcaption></figure>
-
-<h2>Parts</h2>
-<ul>
-<li><b>Angled view.</b> The camera sits <code>distance</code> behind and above the character's body middle (0.85 above the feet), tilted by the pitch. Distance goes from 6 to 140 by default (<code>MIN_DISTANCE</code>, <code>MAX_DISTANCE</code>; Settings &rarr; Camera &rarr; Furthest zoom allows 60 to 400). The camera turns in 90 degree steps with <b>,</b> and <b>.</b> (or freely with the middle mouse button); Page Up / Page Down tilt.</li>
-<li><b>Factorio's view (F6).</b> Snaps to north up, 48 degrees, Factorio's default zoom, orthographic; pressing it again goes back to the view you had. If you then turn, tilt or zoom, it no longer counts as Factorio's view and the next press snaps again.</li>
-<li><b>First person (F5).</b> The eyes are the camera; mouse look is 0.15 degrees per pixel (<code>LOOK_DEGREES_PER_PIXEL</code>). Building and mining aim at the middle of the screen.</li>
-<li><b>F7</b> switches perspective and orthographic for the view in use. <b>Hills:</b> where a hill would come between camera and character the view tilts up over it and eases back; the camera stays at least 1.25 tiles over the ground (<code>CLEARANCE</code>).</li>
-<li><b>Zoom towards the cursor.</b> Factorio 2.1.13's option, on in Interface settings: the wheel zooms about the point under the mouse. By default (<code>--zoom-to-cursor</code> unset = <code>remote</code>) this applies only in the remote view; round the character the view stays on the character (the owner's wish). <code>--zoom-to-cursor=on</code> also shifts it round the character, by at most 0.3 of the distance, gliding back when the character moves.</li>
-<li><b>The avatar.</b> Drawn from the mod's <code>me</code> messages, eased to them (<code>FOLLOW_RATE</code> 18). Animations follow Factorio's own timing: idle breathing 22 frames at 0.15 a tick (2.4 s); running one loop (two steps) per 22 x 0.13 / 0.6 = 4.77 tiles, which at the character's 0.15 tiles a tick is about 1.9 loops a second; mining swings 26 frames, one swing about half a second; with a gun the upper body twists to the aim and stays at the ready for 600 ticks (ten seconds).</li>
-<li><b>Cinematic camera.</b> A bundled add-on (free camera, paths, recording; F8 in the user guide). It takes the camera with <code>take_over</code>, and the add-on API lets it announce where a shot will cut to (<code>api.world.prepare_view</code>) or that a cut happens now (<code>mark_cut</code>). <span class="tag">the add-on's own source is not in this checkout (only Cinematic shaders, Immersive Enemies and Immersive Weather are in <code>addons-src</code>), so its internals are not verified; <code>take_over</code>, <code>prepare_view</code> and <code>mark_cut</code> themselves exist in <code>camera_rig.gd</code> and <code>addon_world.gd</code> (API 1.94), and its bundling and F8 come from <code>docs/ADDONS.md</code> and the user guide</span></li>
-</ul>
-
-<h2>How it stays in step with Factorio</h2>
-<ul>
-<li>The camera and avatar are client-side: the character's position comes from the mod's <code>me</code> and the avatar eases to it, so the camera follows a smoothed body rather than raw messages. In a vehicle the avatar is hidden and the camera follows the vehicle's mover.</li>
-<li><b>Camera cuts and levels of detail.</b> Models and far merges are switched by distance from the camera under a per-frame budget; after a jump of tens or hundreds of tiles they would still be set for the old place. <code>view_ahead.gd</code> treats a frame as a <em>cut</em> when the camera is more than 32 tiles (<code>JUMP_TILES</code>) from where its last velocity should have carried it, so fast continuous motion is never a cut; after a cut none for 0.5 s unless announced. A cut picks the levels of the chunks in view and round the camera at once, without cross-fades, and the rest follow under the usual budget; an announced viewpoint is prepared a second before the shot.</li>
-<li>The follow glides: up and down the centre moves at <code>VERTICAL_RATE</code> 12 so hills' kinks do not jolt the view; a goal further than 8 tiles away (<code>JUMP</code>) is glided to at <code>FOLLOW_RATE</code> 8.</li>
-</ul>
-
-<h2>Switches and key numbers</h2>
+<h2>The keys</h2>
 <div class="tablewrap"><table>
-<tr><th>Switch / key</th><th>What it does</th></tr>
-<tr><td><code>--camera=factorio|first-person|&lt;yaw&gt;,&lt;pitch&gt;,&lt;distance&gt;[,ortho]</code></td><td>Start in that view instead of the Camera setting's.</td></tr>
-<tr><td><code>--camera-focus=off</code></td><td>Camera at the feet, level over hills, trailing a little, as before.</td></tr>
-<tr><td><code>--camera-min-pitch=old</code></td><td>20 degree minimum tilt instead of 2.</td></tr>
-<tr><td><code>--f6-leave=old</code></td><td>Leaving Factorio's view keeps it orthographic; F7 there as before.</td></tr>
-<tr><td><code>--zoom-to-cursor=on|off</code></td><td>Also round the character / never (default: remote view only).</td></tr>
-<tr><td><code>--cut-detect=old</code></td><td>A cut whenever the camera moved more than 32 tiles in one frame.</td></tr>
-<tr><td><code>--cut-settle=whole</code></td><td>A cut settles every chunk in its frame instead of the ones in view first.</td></tr>
-<tr><td><code>--cut-lods=old</code></td><td>No announced viewpoints, no settle at a cut.</td></tr>
-<tr><td><code>--lod-snap-motion=flat</code></td><td>Fast sideways motion only counts for skipping cross-fades.</td></tr>
-<tr><td>F5, F6, F7, <b>,</b> <b>.</b>, Page Up / Down</td><td>First person, Factorio's view, projection, turn left / right, tilt (<code>controls.gd</code>). F8, the free camera, is not a built-in key: the Cinematic camera add-on registers it (the user guide lists it).</td></tr>
+<tr><th>Press</th><th>What happens</th></tr>
+<tr><td>Mouse wheel</td><td>Zoom in and out.</td></tr>
+<tr><td>Middle mouse drag</td><td>Turn and tilt the camera.</td></tr>
+<tr><td><kbd>,</kbd> and <kbd>.</kbd></td><td>Turn a quarter turn left or right.</td></tr>
+<tr><td><kbd>Page Up</kbd> and <kbd>Page Down</kbd></td><td>Tilt up and down.</td></tr>
+<tr><td><kbd>F5</kbd></td><td>First person on or off.</td></tr>
+<tr><td><kbd>F6</kbd></td><td>Orthographic view on or off: Factorio's angle, north up. Far things look as big as near ones.</td></tr>
+<tr><td><kbd>F8</kbd></td><td>Free camera, from the Cinematic camera add-on. <kbd>F11</kbd> hides the interface and brings it back. <kbd>F12</kbd> saves a screenshot in the <strong>Zenith</strong> folder of your pictures.</td></tr>
 </table></div>
-<p>Constants: field of view 35 degrees (75 in first person), near 0.5, far 2,000, jump 32 tiles, cut quiet time 500 ms, announced viewpoints at most 30 s (<code>MAX_SECONDS</code>). Measured effect of the cut work: blend+glide flights that gave 18-21 false cuts now give 0, a cut frame's switches dropped from 74-82 to 5-6, climbs and zooms' cross-fades from 15-18 a second to 0 (headless mock only, <code>PROGRESS.md#fly-a</code>).</p>
+<p>The camera keys can be changed in <strong>Settings &gt; Controls</strong>. Zoom in and zoom out can have keys there too.</p>
 
-<h2>Known limits and open items</h2>
+<h2>What you see in the game</h2>
 <ul>
-<li>The camera-cut work (<code>perf/fly-a</code>) was headless and mock only, script times within noise, not seen in a window (<code>STATUS.md</code>, "Flying the camera").</li>
-<li>Zoom towards the cursor (<code>zoom_cursor_mode</code> in <code>camera_rig.gd</code>) and the other QOL batch 2 items are tested headless, not seen in a window; the code is in the main checkout.</li>
-<li>Engine-level camera cone culling (<code>--camera-cone</code>) is off by default and has not been run in play.</li>
-<li>VR views and add-on take-overs are separate modes (<code>view_mode()</code> returns <code>vr</code>, <code>addon</code>, <code>ride</code>, <code>remote</code>, <code>first_person</code>, <code>factorio</code>, <code>angled</code>).</li>
+<li><strong>Angled view</strong> is where you start: close behind and above your character. The wheel takes you from 6 tiles away out to 140.</li>
+<li><strong>Zooming further in:</strong> at the closest zoom, keep scrolling until the orange bar fills and you are in first person. Scroll back out the same way.</li>
+<li><strong>Zooming further out:</strong> at the farthest zoom, keep scrolling and the orange bar opens the <a href="map.html">map</a>.</li>
+<li><strong>First person:</strong> move the mouse to look around. You build and mine at the crosshair in the middle. Opening a window gives you the mouse pointer back.</li>
+<li><strong>Orthographic view</strong> stays on in every view until you press <kbd>F6</kbd> again. The camera can't tilt quite as low while it is on. When you turn it off, the view from before comes back, unless you moved the camera.</li>
 </ul>
 
-<h2>Where to look</h2>
+<h2>How it works</h2>
 <ul>
-<li><code>client/scripts/player/camera_rig.gd</code>: all views, zoom, hills, take-over.</li>
-<li><code>client/scripts/player/avatar.gd</code>, <code>character_anim.gd</code>, <code>character_pose.gd</code>, <code>character_points.gd</code>.</li>
-<li><code>client/scripts/player/controls.gd</code>, <code>factorio_keys.gd</code>, <code>player_input.gd</code>.</li>
-<li><code>client/scripts/world/view_ahead.gd</code>; <code>docs/ADDONS.md</code> for <code>prepare_view</code> and <code>mark_cut</code>.</li>
-<li><code>docs/SWITCHES.md</code>: camera switches. <code>PROGRESS.md</code> anchors: fly-a.</li>
+<li>The camera belongs to Zenith. Factorio only says where your character is, so turning the camera never changes the game.</li>
+<li>The camera follows your character smoothly. In a vehicle it follows the vehicle.</li>
+<li>If a hill would hide your character, the view tilts up over it and then eases back.</li>
 </ul>
+
+<h3 data-web>Try it: switch views</h3>
+<figure class="fig" data-web>
+<canvas id="cv" width="760" height="320" role="img" aria-label="A few buildings and your character, seen from the chosen view"></canvas>
+<div class="controls">
+<button id="v_angled">Angled view</button><button id="v_first">First person (F5)</button><button id="v_ortho" aria-pressed="false">Orthographic: off</button>
+<label>Turn <input type="range" id="yaw" min="0" max="359" value="45"></label>
+<label>Tilt <input type="range" id="pitch" min="2" max="85" value="50"></label>
+</div>
+<div id="info" aria-live="polite"></div>
+<figcaption>A simple drawing, not the game. Orange boxes are buildings, the blue one is you, the line marked N points north.</figcaption></figure>
+<template data-launcher>
+<h3>The three views</h3>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 700 262" role="img" aria-label="The same few buildings and your character in the angled view, in first person and in the orthographic view">
+<path d="M108.7 50.6L0 115.8M108.7 50.6L216 114.9M115.3 54.6L0 125.4M102.1 54.6L216 124.5M122 58.6L0 135.3M95.4 58.6L216 134.4M128.9 62.7L0 145.8M88.5 62.7L216 144.8M136 67L0 156.8M81.5 67L216 155.8M143.2 71.3L0 168.3M74.2 71.3L216 167.3M150.6 75.7L0 180.4M66.8 75.7L216 179.5M158.2 80.3L0 193.3M59.3 80.3L216 192.2M166 85L0 206.8M51.5 85L216 205.7M173.9 89.7L1.7 219.8M43.5 89.7L215.7 219.8M182.1 94.6L9.8 228.7M35.3 94.6L207.7 228.7M190.5 99.7L18.1 237.9M26.9 99.7L199.4 237.9M199.1 104.8L26.7 247.4M18.3 104.8L190.7 247.4M208 110.2L35.6 257.3M9.4 110.2L181.8 257.3M216 116.6L55.7 258M0.4 115.6L161.7 258M216 130.7L76.5 258M0 129.4L140.9 258M216 145.9L97.5 258M0 144.6L119.9 258M216 162.2L118.4 258M0 160.9L99 258M216 179.9L139.3 258M0 178.3L78.1 258M216 198.9L160.3 258M0 197.4L57.2 258M216 219.4L181.1 258M0 217.9L36.3 258" fill="none" stroke="var(--line)" stroke-width="0.7"/>
+<path d="M101.1 110.2L124.6 127M76.9 127L100.4 145.3M100.7 93.9L125.4 110.9M75.3 110.9L100 129.4M101.1 110.2L76.9 127M124.6 127L100.4 145.3M100.7 93.9L75.3 110.9M125.4 110.9L100 129.4M101.1 110.2L100.7 93.9M124.6 127L125.4 110.9M76.9 127L75.3 110.9M100.4 145.3L100 129.4M174.2 139L193 151.7M143.5 165.2L162.5 179.6M176.7 127.2L196.3 140M144.9 153.7L164.7 168.3M174.2 139L143.5 165.2M193 151.7L162.5 179.6M176.7 127.2L144.9 153.7M196.3 140L164.7 168.3M174.2 139L176.7 127.2M193 151.7L196.3 140M143.5 165.2L144.9 153.7M162.5 179.6L164.7 168.3M99.6 187.1L127.8 211.2M80.5 202.9L108.7 228.7M99 168L129.3 192.8M78.4 184.2L108.7 211M99.6 187.1L80.5 202.9M127.8 211.2L108.7 228.7M99 168L78.4 184.2M129.3 192.8L108.7 211M99.6 187.1L99 168M127.8 211.2L129.3 192.8M80.5 202.9L78.4 184.2M108.7 228.7L108.7 211M34 145.3L42.8 153M22.5 153L31.3 161.1M26.9 116.3L36.4 124.3M14.2 124.3L23.7 132.6M34 145.3L22.5 153M42.8 153L31.3 161.1M26.9 116.3L14.2 124.3M36.4 124.3L23.7 132.6M34 145.3L26.9 116.3M42.8 153L36.4 124.3M22.5 153L14.2 124.3M31.3 161.1L23.7 132.6" fill="none" stroke="var(--accent2)" stroke-width="1.3"/>
+<path d="M108.7 147.8L113.8 151.7M103.7 151.7L108.7 155.7M108.7 134.5L114 138.4M103.4 138.4L108.7 142.4M108.7 147.8L103.7 151.7M113.8 151.7L108.7 155.7M108.7 134.5L103.4 138.4M114 138.4L108.7 142.4M108.7 147.8L108.7 134.5M113.8 151.7L114 138.4M103.7 151.7L103.4 138.4M108.7 155.7L108.7 142.4" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+<path d="M117 145.3L132.9 132.9" fill="none" stroke="var(--fg)" stroke-width="1.4"/>
+<text x="135.8" y="132.9">N</text>
+<path d="M390.9 162.2L242 173.8M399.5 163.4L242 177M409.4 164.7L242 180.9M420.8 166.2L242 186" fill="none" stroke="var(--line)" stroke-width="0.7"/>
+<path d="M368.8 192.1L458 232M264 212.4L264 258M368.8 131.6L458 120M264 125.7L264 67.2M368.8 192.1L264 212.4M368.8 131.6L264 125.7M458 110.8L264 67.2M368.8 192.1L368.8 131.6M264 212.4L264 125.7M264 258L264 67.2" fill="none" stroke="var(--accent2)" stroke-width="1.3"/>
+<path d="M345 145.2L356.5 145.2M350.7 139.4L350.7 151" fill="none" stroke="var(--fg)" stroke-width="1.4"/>
+<path d="M484 64.1L700 64.1M486.4 64.1L486.4 239.7M484 72.9L700 72.9M498.2 64.1L498.2 239.7M484 81.7L700 81.7M510 64.1L510 239.7M484 90.5L700 90.5M521.8 64.1L521.8 239.7M484 99.2L700 99.2M533.6 64.1L533.6 239.7M484 108L700 108M545.5 64.1L545.5 239.7M484 116.8L700 116.8M557.3 64.1L557.3 239.7M484 125.6L700 125.6M569.1 64.1L569.1 239.7M484 134.4L700 134.4M580.9 64.1L580.9 239.7M484 143.1L700 143.1M592.7 64.1L592.7 239.7M484 151.9L700 151.9M604.5 64.1L604.5 239.7M484 160.7L700 160.7M616.4 64.1L616.4 239.7M484 169.5L700 169.5M628.2 64.1L628.2 239.7M484 178.3L700 178.3M640 64.1L640 239.7M484 187L700 187M651.8 64.1L651.8 239.7M484 195.8L700 195.8M663.6 64.1L663.6 239.7M484 204.6L700 204.6M675.4 64.1L675.4 239.7M484 213.4L700 213.4M687.2 64.1L687.2 239.7M484 222.2L700 222.2M699.1 64.1L699.1 239.7M484 230.9L700 230.9M484 239.7L700 239.7" fill="none" stroke="var(--line)" stroke-width="0.7"/>
+<path d="M545.5 125.6L580.9 125.6M545.5 151.9L580.9 151.9M545.5 109.8L580.9 109.8M545.5 136.1L580.9 136.1M545.5 125.6L545.5 151.9M580.9 125.6L580.9 151.9M545.5 109.8L545.5 136.1M580.9 109.8L580.9 136.1M545.5 125.6L545.5 109.8M580.9 125.6L580.9 109.8M545.5 151.9L545.5 136.1M580.9 151.9L580.9 136.1M628.2 108L651.8 108M628.2 143.1L651.8 143.1M628.2 96.2L651.8 96.2M628.2 131.3L651.8 131.3M628.2 108L628.2 143.1M651.8 108L651.8 143.1M628.2 96.2L628.2 131.3M651.8 96.2L651.8 131.3M628.2 108L628.2 96.2M651.8 108L651.8 96.2M628.2 143.1L628.2 131.3M651.8 143.1L651.8 131.3M616.4 178.3L651.8 178.3M616.4 195.8L651.8 195.8M616.4 158.5L651.8 158.5M616.4 176.1L651.8 176.1M616.4 178.3L616.4 195.8M651.8 178.3L651.8 195.8M616.4 158.5L616.4 176.1M651.8 158.5L651.8 176.1M616.4 178.3L616.4 158.5M651.8 178.3L651.8 158.5M616.4 195.8L616.4 176.1M651.8 195.8L651.8 176.1M533.6 187L547.8 187M533.6 197.6L547.8 197.6M533.6 159.4L547.8 159.4M533.6 169.9L547.8 169.9M533.6 187L533.6 197.6M547.8 187L547.8 197.6M533.6 159.4L533.6 169.9M547.8 159.4L547.8 169.9M533.6 187L533.6 159.4M547.8 187L547.8 159.4M533.6 197.6L533.6 169.9M547.8 197.6L547.8 169.9" fill="none" stroke="var(--accent2)" stroke-width="1.3"/>
+<path d="M589.2 149.3L596.3 149.3M589.2 154.6L596.3 154.6M589.2 135.8L596.3 135.8M589.2 141.1L596.3 141.1M589.2 149.3L589.2 154.6M596.3 149.3L596.3 154.6M589.2 135.8L589.2 141.1M596.3 135.8L596.3 141.1M589.2 149.3L589.2 135.8M596.3 149.3L596.3 135.8M589.2 154.6L589.2 141.1M596.3 154.6L596.3 141.1" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+<path d="M592.7 143.1L592.7 125.6" fill="none" stroke="var(--fg)" stroke-width="1.4"/>
+<text x="595.6" y="125.6">N</text>
+<rect x="0" y="30" width="216" height="228" fill="none" stroke="var(--line)"/>
+<rect x="242" y="30" width="216" height="228" fill="none" stroke="var(--line)"/>
+<rect x="484" y="30" width="216" height="228" fill="none" stroke="var(--line)"/>
+<text x="108" y="18" text-anchor="middle" font-weight="700">Angled view</text>
+<text x="350" y="18" text-anchor="middle" font-weight="700">First person</text>
+<text x="592" y="18" text-anchor="middle" font-weight="700">Orthographic</text>
+</svg>
+<figcaption>A simple drawing, not the game. Orange boxes are buildings, the blue one is you, the line marked N points north. In first person the cross is where you aim.</figcaption></figure>
+</template>
+
+<h2>Settings you can change</h2>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Where</th><th>What it does</th></tr>
+<tr><td><strong>View when a game starts</strong></td><td>Settings &gt; Camera</td><td>Angled view, Factorio's view or First person. Started in Factorio's view, the angled view stays orthographic until you press <kbd>F6</kbd>, even if <strong>Projection</strong> says Perspective: your projection settings are not changed, and the map and first person keep their own.</td></tr>
+<tr><td><strong>Furthest zoom</strong></td><td>Settings &gt; Camera</td><td>How far the wheel zooms out: 140 tiles by default, 60 to 400.</td></tr>
+<tr><td><strong>Projection</strong></td><td>Settings &gt; Camera</td><td>Perspective or Orthographic for the angled view. There are matching settings for the map and first person.</td></tr>
+<tr><td><strong>Mouse sensitivity</strong></td><td>Settings &gt; Camera</td><td>How fast the mouse turns the view in first person.</td></tr>
+<tr><td><strong>Invert mouse look</strong></td><td>Settings &gt; Camera</td><td>Reverses up and down.</td></tr>
+<tr><td><strong>Add-ons' camera motion</strong></td><td>Settings &gt; Camera</td><td>Less or no bob, sway and shake from add-ons. Press <strong>More</strong> under <strong>View</strong> to see it.</td></tr>
+<tr><td><strong>Zoom towards the cursor where possible</strong></td><td>Settings &gt; Interface</td><td>On the map and remote view, the wheel zooms toward the mouse.</td></tr>
+</table></div>
+
+<h2>If something looks wrong</h2>
+<div class="tablewrap"><table>
+<tr><th>What you see</th><th>Why, and what to do</th></tr>
+<tr><td>Everything looks flat, with no sense of depth</td><td>The orthographic view is on. Press <kbd>F6</kbd>.</td></tr>
+<tr><td>The mouse pointer is gone</td><td>You are in first person. Press <kbd>F5</kbd> to leave it.</td></tr>
+<tr><td>The interface is gone, the pointer too</td><td>Press <kbd>F11</kbd>, the Cinematic camera add-on's key.</td></tr>
+<tr><td>You want to zoom out further</td><td>Raise <strong>Furthest zoom</strong> in <strong>Settings &gt; Camera</strong>.</td></tr>
+<tr><td>The wheel stops at the closest or farthest zoom</td><td>Keep scrolling until the orange bar fills.</td></tr>
+</table></div>
+
+<details class="tech"><summary>Technical details<span>Constants, switches and files, for people working on Zenith</span></summary>
+<h3>How the views are built</h3>
+<ul>
+<li>Angled view: perspective, field of view 35 degrees, the focus at the body's middle (0.85 above the feet). Distance <code>MIN_DISTANCE</code> 6 to <code>MAX_DISTANCE</code> 140; tilt <code>MIN_PITCH</code> 2 to <code>MAX_PITCH</code> 85, or at least <code>ORTHO_MIN_PITCH</code> 20 in orthographic.</li>
+<li>Factorio's view: orthographic, pitch <code>FACTORIO_PITCH</code> 48, distance worked out from the window height (<code>FACTORIO_PX_PER_TILE</code>). F6 (<code>toggle_ortho_view</code>) snaps to it and sets all three views' projection, so turned, tilted or zoomed the view stays orthographic until the next F6.</li>
+<li>First person: <code>FIRST_PERSON_FOV</code> 75, <code>EYE_HEIGHT</code> 1.55, near plane 0.05.</li>
+<li>Camera and follow arithmetic runs in the C++ library (<code>camera_step</code>).</li>
+</ul>
+<h3>Jumps and level of detail</h3>
+<p><code>view_ahead.gd</code> treats a camera that lands more than 32 tiles (<code>JUMP_TILES</code>) from where its motion would carry it as a cut, and settles the levels of detail of the chunks in view at once. Add-ons can announce a viewpoint with <code>api.world.prepare_view</code> or a cut with <code>mark_cut</code>.</p>
+<h3>Switches worth knowing</h3>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Effect</th></tr>
+<tr><td><code>--camera=factorio|first-person|&lt;yaw&gt;,&lt;pitch&gt;,&lt;distance&gt;[,ortho]</code></td><td>Start in that view.</td></tr>
+<tr><td><code>--camera-focus=off</code></td><td>Camera at the feet, level over hills, trailing a little.</td></tr>
+<tr><td><code>--f6-ortho=off</code></td><td>F6 only goes to Factorio's view and back.</td></tr>
+<tr><td><code>--f6-leave=old</code></td><td>Turning or zooming out of Factorio's view keeps it orthographic. It only matters with <code>--f6-ortho=off</code>.</td></tr>
+<tr><td><code>--zoom-to-cursor=on|off</code></td><td>On: round the character too. Off: only the map (default: map and remote view).</td></tr>
+<tr><td><code>--zoom-in-first-person=off</code></td><td>The wheel does not enter or leave first person.</td></tr>
+<tr><td><code>--zoom-out-map=off</code></td><td>The wheel does not open the map.</td></tr>
+<tr><td><code>--cut-lods=old</code></td><td>No announced viewpoints or settling at a cut.</td></tr>
+</table></div>
+<p>All switches are in <code>docs/SWITCHES.md</code>.</p>
+<h3>Files</h3>
+<ul>
+<li><code>client/scripts/player/camera_rig.gd</code>: views, zoom, hills, add-on take-over</li>
+<li><code>client/scripts/player/avatar.gd</code>, <code>character_anim.gd</code>: the character and its animations</li>
+<li><code>client/scripts/player/controls.gd</code>: the keys</li>
+<li><code>client/scripts/world/view_ahead.gd</code>: camera jumps</li>
+</ul>
+</details>
+
+<p class="next"><strong>Read next:</strong> <a href="map.html">Map and minimap</a> · <a href="building.html">Building and editing</a> · <a href="addons.html">Add-ons</a></p>
+</main>
+<script>
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
 <script>
 (function(){
-var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
 function $(i){return document.getElementById(i)}
-var cv=$('cv'),c=cv.getContext('2d'),W=cv.width,H=cv.height,D2R=Math.PI/180;
-var mode='angled';
-function box(x,z,w,d,h){return {x:x,z:z,w:w,d:d,h:h}}
-var B=[box(-4,-3,3,3,2),box(3,-5,2,4,1.5),box(2,3,3,2,2.5),box(-5,4,1.2,1.2,3.5)];
-var ch=box(-0.3,-0.3,0.6,0.6,1.7);
-function corners(b){var o=[];for(var i=0;i<8;i++)o.push([b.x+(i&1?b.w:0),(i&4)?b.h:0,b.z+(i&2?b.d:0)]);return o}
-var EDG=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
-function cam(){
- var yaw=+$('yaw').value,pitch=+$('pitch').value,persp=$('persp').checked,fov=35,tgt=[0,0.85,0],dist=30,ortho=!persp,pos,Bs;
- if(mode==='factorio'){yaw=0;pitch=48;ortho=true}
- if(mode==='first'){fov=75;var ys=yaw*D2R,ps=0;return {first:true,pos:[0,1.55,0],yaw:ys,pitch:ps,fov:fov,ortho:!persp&&false}}
- var y=yaw*D2R,p=pitch*D2R;
- // basis columns: right, up, back = Ry(yaw) * Rx(-pitch)
- var cy=Math.cos(y),sy=Math.sin(y),cp=Math.cos(p),sp=Math.sin(p);
- var right=[cy,0,-sy],up=[sy*sp,cp,cy*sp],back=[sy*cp,-sp,cy*cp];
- pos=[tgt[0]+back[0]*dist,tgt[1]+back[1]*dist,tgt[2]+back[2]*dist];
- return {right:right,up:up,back:back,pos:pos,fov:fov,ortho:ortho,dist:dist}}
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+var cv=$('cv'),c=cv.getContext('2d'),H=320,D=Math.PI/180,mode='angled',ortho=false,before=null;
+var B=[[-4,-3,3,3,2],[3,-5,2,4,1.5],[2,3,3,2,2.5],[-5,4,1.2,1.2,3.5]],ME=[-0.3,-0.3,0.6,0.6,1.7];
+var E=[[0,1],[2,3],[4,5],[6,7],[0,2],[1,3],[4,6],[5,7],[0,4],[1,5],[2,6],[3,7]];
+function corners(b){var o=[];for(var i=0;i<8;i++)o.push([b[0]+(i&1?b[2]:0),(i&4)?b[4]:0,b[1]+(i&2?b[3]:0)]);return o}
 function dot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
-function proj(P,k){var d=[P[0]-k.pos[0],P[1]-k.pos[1],P[2]-k.pos[2]],cx,cy,cz;
- if(k.first){var cyw=Math.cos(k.yaw),syw=Math.sin(k.yaw);
-  var right=[cyw,0,-syw],fwd=[-syw,0,-cyw];cx=dot(d,right);cy=d[1];cz=dot(d,fwd)}
- else{cx=dot(d,k.right);cy=dot(d,k.up);cz=-dot(d,k.back)}
- if(k.ortho){var size=k.dist*0.65,s=H/size;return {x:W/2+cx*s,y:H/2-cy*s,z:cz,ok:true}}
- if(cz<0.5)return {ok:false};
- var f=H/2/Math.tan(k.fov*D2R/2);return {x:W/2+cx/cz*f,y:H/2-cy/cz*f,z:cz,ok:true}}
+function view(){
+ var yaw=+$('yaw').value,pitch=+$('pitch').value,dist=30,o=ortho,pos=null;
+ if(mode==='first'){pitch=0;pos=[0,1.55,0]}
+ if(o&&mode!=='first')pitch=Math.max(20,pitch);
+ var y=yaw*D,p=pitch*D,cy=Math.cos(y),sy=Math.sin(y),cp=Math.cos(p),sp=Math.sin(p);
+ var r=[cy,0,-sy],u=[sy*sp,cp,cy*sp],b=[sy*cp,-sp,cy*cp];
+ if(mode!=='first'){b=[sy*cp,sp,cy*cp];u=[-sy*sp,cp,-cy*sp];pos=[b[0]*dist,0.85+b[1]*dist,b[2]*dist]}
+ return {r:r,u:u,b:b,pos:pos,ortho:o,first:mode==='first',pitch:pitch}}
+function proj(P,k,W){var d=[P[0]-k.pos[0],P[1]-k.pos[1],P[2]-k.pos[2]],x=dot(d,k.r),y=dot(d,k.u),z=-dot(d,k.b);
+ if(z<0.5)return null;
+ if(k.ortho){var s=H/(k.first?12:19.5);return [W/2+x*s,H/2-y*s]}
+ var f=H/2/Math.tan((k.first?75:35)*D/2);return [W/2+x/z*f,H/2-y/z*f]}
+function line(a,b,k,W){var p=proj(a,k,W),q=proj(b,k,W);if(p&&q){c.beginPath();c.moveTo(p[0],p[1]);c.lineTo(q[0],q[1]);c.stroke()}return q}
 function draw(){
- var FG=col('--fg'),LN=col('--line'),AC=col('--accent'),B2=col('--accent2'),PN=col('--panel'),M=col('--muted');
- c.fillStyle=PN;c.fillRect(0,0,W,H);var k=cam();
- // ground grid
- c.strokeStyle=LN;c.lineWidth=1;
- for(var i=-10;i<=10;i++){[[[i,0,-10],[i,0,10]],[[-10,0,i],[10,0,i]]].forEach(function(l){var a=proj(l[0],k),b=proj(l[1],k);if(a.ok&&b.ok){c.beginPath();c.moveTo(a.x,a.y);c.lineTo(b.x,b.y);c.stroke()}})}
- function drawBox(b,colr,w){var cs=corners(b).map(function(p){return proj(p,k)});c.strokeStyle=colr;c.lineWidth=w;EDG.forEach(function(e){var a=cs[e[0]],bb=cs[e[1]];if(a.ok&&bb.ok){c.beginPath();c.moveTo(a.x,a.y);c.lineTo(bb.x,bb.y);c.stroke()}})}
- B.forEach(function(b){drawBox(b,B2,1.5)});
- if(!k.first)drawBox(ch,AC,2.5);
- // north arrow
- var n0=proj([0,0,0],k),n1=proj([0,0,-2],k);if(n0.ok&&n1.ok){c.strokeStyle=FG;c.beginPath();c.moveTo(n0.x,n0.y);c.lineTo(n1.x,n1.y);c.stroke();c.fillStyle=FG;c.font='12px sans-serif';c.fillText('N',n1.x+4,n1.y)}
- if(k.first){c.strokeStyle=FG;c.beginPath();c.moveTo(W/2-8,H/2);c.lineTo(W/2+8,H/2);c.moveTo(W/2,H/2-8);c.lineTo(W/2,H/2+8);c.stroke()}
- c.lineWidth=1;c.strokeStyle=LN;c.strokeRect(.5,.5,W-1,H-1);
- var nm={angled:'angled',factorio:'factorio',first:'first_person'}[mode];
- $('yawv').textContent=$('yaw').value+'°';$('pitchv').textContent=(mode==='factorio'?48:$('pitch').value)+'°';
- $('info').textContent='view_mode: '+nm+'   '+(k.first?'perspective, fov 75, eyes 1.55 above the feet':(k.ortho?'orthographic':'perspective, fov 35')+', '+(mode==='factorio'?'size from the window height in the real client, drawn here as in the angled view':'distance 30')+', pitch '+(mode==='factorio'?48:$('pitch').value)+', yaw '+(mode==='factorio'?0:$('yaw').value))}
-function set(m){mode=m;['angled','factorio','first'].forEach(function(n){$('v_'+n).style.borderColor=n===m?col('--accent'):''});draw()}
-$('v_angled').onclick=function(){set('angled')};$('v_factorio').onclick=function(){set('factorio')};$('v_first').onclick=function(){set('first')};
-['yaw','pitch','persp'].forEach(function(i){$(i).oninput=draw;$(i).onchange=draw});
-set('angled');
+ var W=Math.max(300,Math.floor(cv.parentNode.clientWidth-28));if(cv.width!==W)cv.width=W;
+ var k=view();c.clearRect(0,0,W,H);
+ c.strokeStyle=col('--line');c.lineWidth=1;
+ for(var i=-10;i<=10;i++){line([i,0,-10],[i,0,10],k,W);line([-10,0,i],[10,0,i],k,W)}
+ function box(b,cl,w){var p=corners(b);c.strokeStyle=cl;c.lineWidth=w;E.forEach(function(e){line(p[e[0]],p[e[1]],k,W)})}
+ B.forEach(function(b){box(b,col('--accent2'),1.8)});
+ if(!k.first)box(ME,col('--accent'),3);
+ c.strokeStyle=col('--fg');c.lineWidth=2;var n=line([0,0,-1],[0,0,-3],k,W);
+ if(n){c.fillStyle=col('--fg');c.font='13px sans-serif';c.fillText('N',n[0]+4,n[1])}
+ if(k.first){c.beginPath();c.moveTo(W/2-8,H/2);c.lineTo(W/2+8,H/2);c.moveTo(W/2,H/2-8);c.lineTo(W/2,H/2+8);c.stroke()}
+ var t={angled:'Angled view: behind and above you.',first:'First person: you look from your eyes. The cross is where you aim.'}[mode];
+ if(k.ortho&&mode==='angled'&&+$('yaw').value===0&&+$('pitch').value===48)t="Factorio's view: north up, from Factorio's angle.";
+ $('info').textContent=t+(k.ortho?' Orthographic: far boxes are not smaller.':'')}
+function set(m){mode=m;['angled','first'].forEach(function(n){$('v_'+n).style.borderColor=n===m?col('--accent'):''});
+ $('pitch').disabled=m!=='angled';draw()}
+$('v_angled').onclick=function(){set('angled')};
+$('v_first').onclick=function(){set(mode==='first'?'angled':'first')};
+$('v_ortho').onclick=function(){ortho=!ortho;this.textContent='Orthographic: '+(ortho?'on':'off');this.setAttribute('aria-pressed',ortho);
+ if(ortho){before=[mode,$('yaw').value,$('pitch').value];$('yaw').value=0;$('pitch').value=48;set('angled')}
+ else if(before&&mode==='angled'&&+$('yaw').value===0&&+$('pitch').value===48){$('yaw').value=before[1];$('pitch').value=before[2];set(before[0])}
+ else draw()};
+$('yaw').oninput=draw;$('pitch').oninput=draw;window.addEventListener('resize',draw);set('angled');
 })();
 </script>
-
-</main>
-</body></html>
+</body>
+</html>

@@ -15,6 +15,7 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const ScheduleDialogs := preload("res://scripts/ui/factorio/schedule_dialogs.gd")
 
 ## The space left of the wait conditions, where AND / OR sits.
@@ -33,6 +34,9 @@ const WHEN_TIP := "When the conditions are met, the interrupt will activate and 
 const TARGETS_TIP := "The target stops of this interrupt."
 const INSIDE_TIP := "By default, an interrupt cannot trigger while another interrupt is being executed. This option disables this behavior, allowing the interrupt to trigger while another interrupt is in progress."
 
+## --interrupt-window=off: an interrupt opens in place under its row, as before. On: in a window of its own
+## beside the schedule's ("Edit interrupt", gui-interrupts.edit-interrupt), one at a time.
+static var interrupt_window := not preload("res://scripts/switches.gd").has("--interrupt-window=off")
 ## Interrupts shown open, by name (folded otherwise; kept while the window is rebuilt).
 static var open_interrupts := {}
 
@@ -45,6 +49,31 @@ static var wait_progress_on := Switches.on("--wait-progress")
 ## The two colours, as the atlas's fulfilled and partially fulfilled frames have them (the bar's strip).
 const FULFILLED := Color8(0, 199, 88)
 const PARTLY_FULFILLED := Color8(220, 146, 32)
+
+
+## --schedule-stripes=off: the schedule list's frame stays plain, as before.
+static var stripes_on := Switches.on("--schedule-stripes")
+
+
+## train_schedule_scroll_pane's background: rows of dark tiles behind the list, one a row's height and
+## the gap apart, in columns of 28 (the go button), 56 (AND / OR) and the rest.
+static func stripe(frame: PanelContainer) -> void:
+	if stripes_on:
+		frame.draw.connect(_draw_tiles.bind(frame))
+
+
+static func _draw_tiles(frame: PanelContainer) -> void:
+	var tile := Kit.style("schedule_tile")
+	var gap := float(Kit.px(4))
+	var h := float(Kit.px(FRAME_HEIGHT))
+	var y := gap
+	while y + h <= frame.size.y - gap:
+		var x := gap
+		for w in [28, 56]:
+			tile.draw(frame.get_canvas_item(), Rect2(x, y, Kit.px(w), h))
+			x += Kit.px(w) + gap
+		tile.draw(frame.get_canvas_item(), Rect2(x, y, maxf(0.0, frame.size.x - gap - x), h))
+		y += h + gap
 
 
 ## A train's: `stops` are the station names to pick from.
@@ -107,6 +136,19 @@ static func reorder(list: Array, from: int, to: int) -> Array:
 	return l
 
 
+## Moves the entry drawn as row `from` to where the one drawn as row `to` is. `rows` are the entries as they
+## were drawn: `list` may have changed since (see records()). False when either is gone.
+static func move_row(list: Array, rows: Array, from: int, to: int) -> bool:
+	if from < 0 or from >= rows.size() or to < 0 or to >= rows.size():
+		return false
+	var a := EntityPanels.place_of(list, rows[from])
+	var b := EntityPanels.place_of(list, rows[to])
+	if a < 0 or b < 0 or a == b:
+		return false
+	list.insert(b, list.pop_at(a))
+	return true
+
+
 ## draggable_space_in_train_schedule, which drags its row; `row` takes a drop from the same `path`.
 static func _grip(row: Control, path: String, index: int, on_move: Callable) -> Control:
 	var grip := Kit.panel("FDraggable")
@@ -133,10 +175,22 @@ static func _grip(row: Control, path: String, index: int, on_move: Callable) -> 
 ## Each record: its frame, then its wait conditions and "+ Add wait condition". `path` tells this
 ## list's rows from another's for dragging. With `kind.wait` (S5, train_window.gd) the current record's
 ## bar and condition frames are kept there for show_wait().
+## `recs` is the window's own list: every change goes into it, and on_change gets it whole. A change made before
+## the game's answer rebuilds the list, or while a number box holds that back, so starts from what is set by then
+## and not from what was first drawn (a station taken out came back with the next number).
 static func records(screen, list: VBoxContainer, recs: Array, current: int, kind: Dictionary, can_go: bool, on_change: Callable, path: String) -> void:
 	var wait: Dictionary = kind["wait"] if kind.get("wait") is Dictionary else {}
+	var rows := recs.duplicate()
+	var heading := [current]
+	# When a stop was moved or removed it goes on to the same one: the bridge sees to that, but one before 0.3.4 keeps
+	# the index alone. That one takes this as Go, so it isn't sent for a manual train or a paused platform (`kind.standing`).
+	var stay_bound := func() -> void:
+		var at := EntityPanels.place_of(recs, rows[current - 1]) + 1 if can_go and current >= 1 and current <= rows.size() else 0
+		if at > 0 and at != heading[0]:
+			heading[0] = at
+			if not bool(kind.get("standing", false)):
+				screen.model.train_go(screen.unit, at, true)
 	for i in recs.size():
-		var index := i
 		var rec: Dictionary = recs[i] if recs[i] is Dictionary else {}
 		var temporary := bool(rec.get("temporary", false))
 		var bar := Kit.panel("FTemporaryStation" if temporary else "FShallowFrame")
@@ -161,39 +215,38 @@ static func records(screen, list: VBoxContainer, recs: Array, current: int, kind
 		name.set("vertical_alignment", VERTICAL_ALIGNMENT_CENTER)
 		r.add_child(name)
 		var edit := func(key: String, value) -> void:
-			var l := recs.duplicate(true)
-			l[index][key] = value
-			on_change.call(l)
+			if EntityPanels.place_of(recs, rec) < 0:
+				return
+			rec[key] = value
+			on_change.call(recs)
 		if ScheduleDialogs.picker:
 			# "Change station" (S3): the train's own schedule through the bridge (its waits kept there),
 			# a platform's and an interrupt's targets as an edit; the train's own red when no stop has it (S7).
 			var own: bool = can_go and bool(kind.get("temporary", false))
 			var change := func(n: String) -> void:
 				if own:
-					screen.model.set_record_station(screen.unit, index + 1, n)
+					var at := EntityPanels.place_of(recs, rec)
+					if at >= 0:
+						screen.model.set_record_station(screen.unit, at + 1, n)
+						rec["station"] = n
+						rec.erase("rail")
 					return
-				var l := recs.duplicate(true)
-				l[index]["station"] = n
-				(l[index] as Dictionary).erase("rail")
-				on_change.call(l)
+				rec.erase("rail")
+				edit.call("station", n)
 			ScheduleDialogs.station_label(screen, name, station, kind, own and rec.has("station"), change)
 		if kind["unload"]:
 			var unload := EntityPanels.checkbox("Unload", bool(rec.get("allows_unloading", true)), func(on: bool) -> void: edit.call("allows_unloading", on))
 			unload.tooltip_text = "Allow unloading cargo at this stop."
 			r.add_child(unload)
 		var move := func(from: int, to: int) -> void:
-			on_change.call(reorder(recs, from, to))
-			# The game keeps the index of the stop it is heading for: keep it on the same stop.
-			if can_go and from + 1 == current:
-				screen.model.train_go(screen.unit, to + 1)
+			if move_row(recs, rows, from, to):
+				on_change.call(recs)
+				stay_bound.call()
 		r.add_child(_grip(bar, path, i, move))
 		var remove := delete_button("Remove this station", func() -> void:
-			var l := recs.duplicate(true)
-			l.remove_at(index)
-			on_change.call(l)
-			# The records after it move up: the train keeps heading for the stop it was going to.
-			if can_go and index + 1 < current:
-				screen.model.train_go(screen.unit, current - 1))
+			if EntityPanels.take_out(recs, rec):
+				on_change.call(recs)
+				stay_bound.call())
 		remove.name = "Remove%d" % (i + 1)
 		r.add_child(remove)
 		list.add_child(bar)
@@ -232,8 +285,8 @@ static func _go_button(screen, position: int, current: int) -> Button:
 ## the first, then the add button. `wait` (records()'s, S5) keeps the frames for show_wait().
 static func waits(screen, list: VBoxContainer, conditions: Array, kind: Dictionary, on_change: Callable, add_text: String, path: String,
 		wait: Dictionary = {}) -> void:
+	var rows := conditions.duplicate()
 	for i in conditions.size():
-		var index := i
 		var w: Dictionary = conditions[i] if conditions[i] is Dictionary else {}
 		var r := EntityPanels.row(4)
 		var gutter := Control.new()
@@ -246,15 +299,14 @@ static func waits(screen, list: VBoxContainer, conditions: Array, kind: Dictiona
 			and_or.name = "AndOr%d" % (i + 1)
 			and_or.tooltip_text = "AND: both must hold · OR: either"
 			and_or.pressed.connect(func() -> void:
-				var l := conditions.duplicate(true)
-				l[index]["compare_type"] = "or" if str(w.get("compare_type", "and")) == "and" else "and"
-				on_change.call(l))
+				w["compare_type"] = "or" if str(w.get("compare_type", "and")) == "and" else "and"
+				if EntityPanels.place_of(conditions, w) >= 0:
+					on_change.call(conditions))
 			gutter.add_child(and_or)
 		r.add_child(gutter)
-		var changed := func(c) -> void:
-			var l := conditions.duplicate(true)
-			l[index] = c
-			on_change.call(l)
+		var changed := func(_w) -> void:
+			if EntityPanels.place_of(conditions, w) >= 0:
+				on_change.call(conditions)
 		var frame := Kit.panel("FShallowFrame")
 		frame.custom_minimum_size.y = Kit.px(FRAME_HEIGHT)
 		frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -262,13 +314,14 @@ static func waits(screen, list: VBoxContainer, conditions: Array, kind: Dictiona
 		var shown := condition(screen, w, kind, changed)
 		_compact(shown)
 		inside.add_child(shown)
-		var move := func(from: int, to: int) -> void: on_change.call(reorder(conditions, from, to))
+		var move := func(from: int, to: int) -> void:
+			if move_row(conditions, rows, from, to):
+				on_change.call(conditions)
 		var grip := _grip(frame, path, i, move)
 		inside.add_child(grip)
 		var remove := delete_button("Remove this condition", func() -> void:
-			var l := conditions.duplicate(true)
-			l.remove_at(index)
-			on_change.call(l))
+			if EntityPanels.take_out(conditions, w):
+				on_change.call(conditions))
 		inside.add_child(remove)
 		frame.add_child(LogicKit.padded(inside, 2, 2))
 		if not wait.is_empty():
@@ -286,9 +339,8 @@ static func waits(screen, list: VBoxContainer, conditions: Array, kind: Dictiona
 	var add := menu_button(add_text, kind["waits"].map(func(p): return str(p[1])))
 	add.name = "AddWait"
 	var pick := func(k: int, _temporary: bool) -> void:
-		var l := conditions.duplicate(true)
-		l.append(kind["new_wait"].call(str(kind["waits"][k][0]), "and"))
-		on_change.call(l)
+		conditions.append(kind["new_wait"].call(str(kind["waits"][k][0]), "and"))
+		on_change.call(conditions)
 	on_pick(add, pick)
 	add_row.add_child(add)
 	list.add_child(add_row)
@@ -387,14 +439,13 @@ static func _name_of(kind: Dictionary, t: String) -> String:
 	return t.replace("_", " ").capitalize()
 
 
-## One wait condition in Factorio's words. on_change(condition).
+## One wait condition in Factorio's words. Changes go into `w`; on_change(w).
 static func condition(screen, w: Dictionary, kind: Dictionary, on_change: Callable) -> Control:
 	var r := EntityPanels.row(4)
 	var t := str(w.get("type", "time"))
 	var set_field := func(key: String, value) -> void:
-		var c := w.duplicate(true)
-		c[key] = value
-		on_change.call(c)
+		w[key] = value
+		on_change.call(w)
 	if t == "time" or t == "inactivity":
 		var secs := int(w.get("ticks", 0)) / 60
 		if ScheduleDialogs.slider:
@@ -470,10 +521,10 @@ static func add_station(screen, recs: Array, kind: Dictionary, on_change: Callab
 			elif can_go and kind["temporary"]:
 				var rec: Dictionary = kind["new_record"].call(n)
 				screen.model.train_add_stop(screen.unit, n, rec.get("wait_conditions", []) if rec.get("wait_conditions") is Array else [])
+				recs.append(rec)  # (a change made before the game's answer sends it too)
 			else:
-				var l := recs.duplicate(true)
-				l.append(kind["new_record"].call(n))
-				on_change.call(l)
+				recs.append(kind["new_record"].call(n))
+				on_change.call(recs)
 		return ScheduleDialogs.add_station_button(screen, kind, allowed, pick_name, text)
 	var add := menu_button(text, stops.map(func(n): return kind["stop_text"].call(str(n))))
 	add.name = "AddStation"
@@ -492,9 +543,8 @@ static func add_station(screen, recs: Array, kind: Dictionary, on_change: Callab
 		if temporary and temporary_allowed:
 			screen.model.train_go_to_station(screen.unit, str(stops[k]))
 			return
-		var l := recs.duplicate(true)
-		l.append(kind["new_record"].call(str(stops[k])))
-		on_change.call(l)
+		recs.append(kind["new_record"].call(str(stops[k])))
+		on_change.call(recs)
 	on_pick(add, pick)
 	return add
 
@@ -507,10 +557,23 @@ static func interrupts(screen, list: VBoxContainer, all: Array, kind: Dictionary
 	var strip := LogicKit.subheader()
 	(strip[1] as HBoxContainer).add_child(LogicKit.info_label("Interrupts", INTERRUPTS_TIP, "FHeading"))
 	list.add_child(strip[0])
-	var send := func(l: Array) -> void: screen.model.set_interrupts(screen.unit, l)
+	# Interrupts added here come as the force has them, if it has one of that name, and only the game's answer shows
+	# their conditions and targets. Sent again before it, one would count as emptied, for every train that has it: it
+	# is taken out first, so that the bridge takes it for a new one again.
+	var added := {}
+	var send := func(l: Array) -> void:
+		if not added.is_empty():
+			screen.model.set_interrupts(screen.unit, l.filter(func(it) -> bool: return not (it is Dictionary and added.has(str(it.get("name", ""))))))
+		screen.model.set_interrupts(screen.unit, l)
+	var add_named := func(n: String) -> void:
+		all.append({"name": n, "conditions": [], "targets": [], "inside_interrupt": false})
+		send.call(all)
+		added[n] = true
 	var known := known_names(all, names)
+	var rows := all.duplicate()
+	drop_edit_window(screen)
+	var edited := false
 	for i in all.size():
-		var index := i
 		var it: Dictionary = all[i] if all[i] is Dictionary else {}
 		var iname := str(it.get("name", ""))
 		var open := bool(open_interrupts.get(iname, false))
@@ -520,9 +583,14 @@ static func interrupts(screen, list: VBoxContainer, all: Array, kind: Dictionary
 		var r := EntityPanels.row(4)
 		bar.add_child(LogicKit.padded(r, 2, 2))
 		var toggle := func() -> void:
+			if interrupt_window:
+				open_interrupts.clear()
 			open_interrupts[iname] = not open
 			screen._rebuild_now()
-		var fold := LogicKit.tool_button("icons/mip/collapse.png" if open else "icons/mip/expand.png", "Collapse" if open else "Expand", toggle, "FDarkButton")
+		var tip := "Collapse" if open else "Expand"
+		if interrupt_window:
+			tip = "Close" if open else "Edit interrupt"
+		var fold := LogicKit.tool_button("icons/mip/collapse.png" if open else "icons/mip/expand.png", tip, toggle, "FDarkButton")
 		fold.name = "Fold%d" % (i + 1)
 		r.add_child(fold)
 		var title := RichText.text_label(iname, "FHeading")
@@ -530,40 +598,112 @@ static func interrupts(screen, list: VBoxContainer, all: Array, kind: Dictionary
 		r.add_child(title)
 		if shared_list:
 			_rename_controls(screen, r, title, iname, known, i + 1)
-		r.add_child(_grip(bar, "interrupts", i, func(from: int, to: int) -> void: send.call(reorder(all, from, to))))
+		r.add_child(_grip(bar, "interrupts", i, func(from: int, to: int) -> void:
+			if move_row(all, rows, from, to):
+				send.call(all)))
 		r.add_child(delete_button("Remove this interrupt", func() -> void:
-			var l := all.duplicate(true)
-			l.remove_at(index)
-			send.call(l)))
+			if EntityPanels.take_out(all, it):
+				send.call(all)))
 		list.add_child(bar)
 		if not open:
 			continue
 		var edit := func(key: String, value) -> void:
-			var l := all.duplicate(true)
-			l[index][key] = value
-			send.call(l)
+			if EntityPanels.place_of(all, it) >= 0:
+				it[key] = value
+				send.call(all)
 		var ikind := interrupt_kind(kind, it)
-		list.add_child(LogicKit.info_label("When:", WHEN_TIP, "FHeading"))
+		var into := list
+		if interrupt_window:
+			if edited:
+				continue
+			edited = true
+			into = _edit_window(screen, iname)
+		into.add_child(LogicKit.info_label("When:", WHEN_TIP, "FHeading"))
 		var conditions: Array = it.get("conditions", []) if it.get("conditions") is Array else []
-		waits(screen, list, conditions, ikind, func(w: Array) -> void: edit.call("conditions", w), "+ Add interrupt condition", "interrupt:%d:when" % i)
-		list.add_child(LogicKit.info_label("Targets", TARGETS_TIP, "FHeading"))
+		waits(screen, into, conditions, ikind, func(w: Array) -> void: edit.call("conditions", w), "+ Add interrupt condition", "interrupt:%d:when" % i)
+		into.add_child(LogicKit.info_label("Targets", TARGETS_TIP, "FHeading"))
 		var targets: Array = it.get("targets", []) if it.get("targets") is Array else []
 		var set_targets := func(t: Array) -> void: edit.call("targets", t)
-		records(screen, list, targets, 0, ikind, false, set_targets, "interrupt:%d:targets" % i)
-		list.add_child(add_station(screen, targets, ikind, set_targets, false, "+ Add interrupt station"))
+		records(screen, into, targets, 0, ikind, false, set_targets, "interrupt:%d:targets" % i)
+		into.add_child(add_station(screen, targets, ikind, set_targets, false, "+ Add interrupt station"))
 		if bool(ikind.get("wildcards", false)):
-			list.add_child(typed_station(screen, targets, ikind, set_targets))
-		list.add_child(LogicKit.info_checkbox("Allow interrupting other interrupts", INSIDE_TIP, bool(it.get("inside_interrupt", false)),
+			into.add_child(typed_station(screen, targets, ikind, set_targets))
+		into.add_child(LogicKit.info_checkbox("Allow interrupting other interrupts", INSIDE_TIP, bool(it.get("inside_interrupt", false)),
 			func(on: bool) -> void: edit.call("inside_interrupt", on)))
 	if not shared_list:
-		_old_add_interrupt(list, all, send)
+		_old_add_interrupt(list, all, add_named)
 		return
 	var near: Array = []  # the button, for the dialog to open under it (a lambda keeps a copy of a local)
-	var add := LogicKit.wide_button("+ Add interrupt", func() -> void: add_dialog(screen, all, known, send, near[0] if not near.is_empty() else null))
+	var add := LogicKit.wide_button("+ Add interrupt", func() -> void: add_dialog(screen, all, known, add_named, near[0] if not near.is_empty() else null))
 	near.append(add)
 	add.custom_minimum_size.y = Kit.px(36)
 	add.name = "AddInterrupt"
 	list.add_child(add)
+
+
+## Takes the "Edit interrupt" window down, keeping where it was and how far it was scrolled for the
+## rebuild that puts it back (machine_screen.gd drops it before every rebuild and when it closes).
+static func drop_edit_window(screen) -> void:
+	var old: Node = screen.get_node_or_null("InterruptEditDialog")
+	if old == null:
+		return
+	var scroll := old.find_child("InterruptScroll", true, false) as ScrollContainer
+	screen.set_meta("interrupt_edit", [(old as Control).position, scroll.scroll_vertical if scroll != null else 0])
+	screen.remove_child(old)
+	old.queue_free()
+
+
+## The "Edit interrupt" window, a child of the screen (so typing in it holds rebuilds back, as in the
+## schedule): its title bar and a scrolling list, which is returned for the interrupt's rows.
+static func _edit_window(screen, iname: String) -> VBoxContainer:
+	var kept: Array = screen.get_meta("interrupt_edit") if screen.has_meta("interrupt_edit") else []
+	var pop := PanelContainer.new()
+	pop.name = "InterruptEditDialog"
+	pop.theme_type_variation = "FFrame"
+	pop.top_level = true
+	var box := EntityPanels.column(6)
+	pop.add_child(LogicKit.padded(box, 8, 6))
+	var head := EntityPanels.row(8)
+	head.add_child(Kit.label("Edit interrupt", "FHeading"))
+	head.add_child(RichText.text_label(iname, "FHeading"))
+	var close := Kit.close_button()
+	close.name = "CloseInterrupt"
+	close.pressed.connect(func() -> void:
+		open_interrupts.erase(iname)
+		drop_edit_window(screen)
+		screen._rebuild_now())
+	LogicKit.push_right(head, close)
+	box.add_child(head)
+	var frame := Kit.panel("FDeepFrame")
+	box.add_child(frame)
+	var scroll := ScrollContainer.new()
+	scroll.name = "InterruptScroll"
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.focus_mode = Control.FOCUS_NONE
+	scroll.custom_minimum_size = Kit.pxv(440, 120)
+	frame.add_child(scroll)
+	var inner := EntityPanels.column(4)
+	inner.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(inner)
+	screen.add_child(pop)
+	var view: Vector2 = screen.get_viewport_rect().size
+	var fit := func() -> void:
+		if not (is_instance_valid(pop) and is_instance_valid(scroll) and is_instance_valid(inner)):
+			return
+		scroll.custom_minimum_size.y = minf(inner.get_combined_minimum_size().y, view.y * 0.65)
+		pop.reset_size()
+		if kept.size() == 2 and int(kept[1]) > 0:
+			scroll.set_deferred("scroll_vertical", int(kept[1]))
+	inner.minimum_size_changed.connect(fit)
+	fit.call_deferred()
+	if kept.size() == 2:
+		pop.position = kept[0]
+	else:
+		# Beside the schedule's window, on the screen.
+		var at: Vector2 = screen.get_global_rect().position + Vector2(screen.size.x + Kit.px(8), 0)
+		at.x = minf(at.x, maxf(0.0, view.x - Kit.px(480)))
+		pop.position = at
+	return inner
 
 
 # --- interrupts as the force's (S2) and their wildcards (S1) ---------------------------------------
@@ -661,8 +801,8 @@ static func _rename_controls(screen, r: HBoxContainer, title: Control, iname: St
 ## already in this schedule are greyed ("This interrupt is already present in the schedule.").
 ## A click on one adds it, as does a typed name the force has (it comes with its conditions and
 ## targets: the bridge's interrupts.lua); a new name makes a new one. Pressing "+ Add interrupt"
-## again closes it.
-static func add_dialog(screen, all: Array, known: Array, send: Callable, near: Control = null) -> void:
+## again closes it. add_named(name) adds it.
+static func add_dialog(screen, all: Array, known: Array, add_named: Callable, near: Control = null) -> void:
 	var old: Node = screen.get_node_or_null("InterruptDialog")
 	if old != null:
 		screen.remove_child(old)
@@ -707,9 +847,7 @@ static func add_dialog(screen, all: Array, known: Array, send: Callable, near: C
 			problem.text = why
 			problem.visible = true
 			return
-		var l := all.duplicate(true)
-		l.append({"name": n, "conditions": [], "targets": [], "inside_interrupt": false})
-		send.call(l)
+		add_named.call(n)
 		shut.call()
 	field.text_submitted.connect(func(t: String) -> void: add.call(t.strip_edges()))
 	var ok := Button.new()
@@ -777,7 +915,7 @@ static func add_dialog(screen, all: Array, known: Array, send: Callable, near: C
 
 
 ## --interrupt-list=off: "+ Add interrupt" shows a box for a new name, as before S2.
-static func _old_add_interrupt(list: VBoxContainer, all: Array, send: Callable) -> void:
+static func _old_add_interrupt(list: VBoxContainer, all: Array, add_named: Callable) -> void:
 	var field := MenuKit.textbox("", "Name")
 	field.visible = false
 	field.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -792,9 +930,7 @@ static func _old_add_interrupt(list: VBoxContainer, all: Array, send: Callable) 
 				if field.is_visible_in_tree():
 					field.grab_focus()
 				return
-		var l := all.duplicate(true)
-		l.append({"name": t.strip_edges(), "conditions": [], "targets": [], "inside_interrupt": false})
-		send.call(l))
+		add_named.call(t.strip_edges()))
 	var add := LogicKit.wide_button("+ Add interrupt", func() -> void:
 		field.visible = true
 		field.grab_focus())
@@ -808,7 +944,7 @@ static func _old_add_interrupt(list: VBoxContainer, all: Array, send: Callable) 
 ## Factorio's wildcard signals for it (S1): cargo the item one, fluid the fluid one, fuel the fuel
 ## one, a circuit condition all four.
 static func signal_kinds(t: String, kind: Dictionary) -> Array:
-	var kinds: Array = ["fluid"] if t == "fluid_count" else (["item", "fluid", "virtual"] if t == "circuit" else ["item"])
+	var kinds: Array = ["fluid"] if t == "fluid_count" else (SignalKit.kinds("train") if t == "circuit" else ["item"])
 	if bool(kind.get("wildcards", false)) and WILDCARD_KINDS.has(t):
 		kinds.append(WILDCARD_KINDS[t])
 	return kinds
@@ -843,7 +979,7 @@ static func has_wildcard(n: String) -> bool:
 
 ## A signal as the rich text icon a name takes ("[item=iron-plate]", "[virtual-signal=signal-item-parameter]").
 static func rich_tag(type_name: String, name: String) -> String:
-	return "[%s=%s]" % [{"virtual": "virtual-signal"}.get(type_name, type_name), name]
+	return LogicKit.rich_tag(type_name, name)
 
 
 ## A target stop typed by its name (S1), as Factorio's station dialog takes one: a wildcard's icon
@@ -860,25 +996,15 @@ static func typed_station(screen, targets: Array, kind: Dictionary, on_change: C
 		var n := field.text.strip_edges()
 		if n == "":
 			return
-		var l := targets.duplicate(true)
-		l.append(kind["new_record"].call(n))
+		targets.append(kind["new_record"].call(n))
 		field.text = ""
 		field.release_focus()
-		on_change.call(l)
+		on_change.call(targets)
 	field.text_submitted.connect(func(_t: String) -> void: add.call())
 	row.add_child(field)
-	var put := func(type_name: String, name: String) -> void:
-		if name == "":
-			return
-		field.insert_text_at_caret(rich_tag(type_name, name))
-		if field.is_inside_tree():
-			field.grab_focus()
-	var choose := func() -> void:
-		if screen.picker != null:
-			screen.picker.choose(["item", "fluid", "virtual", "parameters"], put, "Select an icon")
-	var icon := LogicKit.tool_button("icons/mip/custom-tag-icon.png", "Insert an icon", choose, "FDarkButton")
+	var icon := LogicKit.icon_button(field, screen, SignalKit.kinds("text") + ["parameters"], "icons/mip/custom-tag-icon.png",
+		"Insert an icon", "Select an icon", "FDarkButton")
 	icon.name = "InterruptStationIcon"
-	icon.set_meta("put", put)
 	row.add_child(icon)
 	var ok := LogicKit.tool_button("icons/mip/confirm.png", "Add the stop to the interrupt's targets", add, "FGreenButton")
 	ok.name = "InterruptStationOk"

@@ -1364,6 +1364,7 @@ def main(argv):
     if not args.names:  # and the models without an entry that an override colours
         names += sorted(n for n in packs.names() if n not in entries and n not in DONORS and overrides_for(n))
     names += [] if args.names else sorted(DONORS)
+    names = packs.not_wilds(names, bool(args.names))  # build_nauvis.py's models carry their own pictures
     done = {}
     fits = []
     # Creatures whose skin creature_skin.py samples per vertex (client/data/creature_skins.json):
@@ -1373,6 +1374,13 @@ def main(argv):
     for name in names:
         path = packs.model_path(name)
         if not os.path.exists(path):
+            continue
+        # This pose rig needs a real UV atlas and a live paint mask. Sampling
+        # the default orange sprite here would overwrite the neutral enamel.
+        if name == "character-mech-armor" and not args.check and not args.fit_light:
+            import mech_finish
+            mech_finish.finish(path, path)
+            print("%-34s mech enamel and pose atlas" % name)
             continue
         if any(name == f or name.startswith(f + "-") for f in skinned) and not args.check:
             print("%-34s skinned by creature_skin.py, left as it is" % name)

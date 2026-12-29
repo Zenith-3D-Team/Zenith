@@ -12,10 +12,10 @@ local map = require("scripts.map")
 local world = require("scripts.world")
 local transport = require("scripts.transport")
 local history = require("scripts.history")
-local tracker = require("scripts.tracker")
 local ui_actions = require("scripts.ui_actions")
 local inventory = require("scripts.inventory")
 local depleted = require("scripts.depleted_drills")
+local area_jobs = require("scripts.area_jobs")
 local perf = require("scripts.perf")
 local registry = require("scripts.registry")
 
@@ -68,16 +68,65 @@ local function stack_at(c, i, empty)
   end
   return nil
 end
--- ui_actions.copy writes a reselected blueprint through this (planners requires ui_actions).
-ui_actions.blueprint_stack = stack_at
 
--- A book stands for its active page.
+-- A blueprint's, book's or planner's own number (LuaItemStack.item_number: it stays with the item wherever
+-- it is moved), nil for an empty stack or an item without one.
+local function number_of(stack)
+  local ok, n = pcall(function() return stack.valid_for_read and stack.item_number end)
+  return ok and tonumber(n) or nil
+end
+
+-- A stack written anew may be a new item to the game, with another number: the last stack's earlier numbers are
+-- kept, for a command the client sent before it heard of the new one.
+local function renumbered(old, now)
+  if not old or not now or old == now then
+    return
+  end
+  local s = storage.f3d
+  if not (s.bp_renumbered and s.bp_renumbered.no == old) then
+    s.bp_renumbered = { was = {} }
+  end
+  s.bp_renumbered.was[old] = true
+  s.bp_renumbered.no = now
+end
+
+-- The item an open window (or Select new contents) is about: the one numbered `no`, in main slot `i` or in the
+-- slot it has moved to since (sorting closes gaps), and that slot; nil when it isn't in the inventory any more.
+-- Without `no` (an older client, or the library's stack): whatever is in slot `i`.
+local function numbered_stack(c, i, no)
+  i, no = math.floor(tonumber(i) or 0), math.floor(tonumber(no) or 0)
+  if no <= 0 or i < 1 then
+    return stack_at(c, i), i
+  end
+  local inventory = c.get_main_inventory()
+  if not inventory then
+    return nil
+  end
+  local before = storage.f3d.bp_renumbered
+  if before and before.was[no] then
+    no = before.no
+  end
+  if i <= #inventory and number_of(inventory[i]) == no then
+    return inventory[i], i
+  end
+  for k = 1, #inventory do
+    if number_of(inventory[k]) == no then
+      return inventory[k], k
+    end
+  end
+  return nil
+end
+-- ui_actions.copy writes a reselected blueprint through this (planners requires ui_actions).
+ui_actions.blueprint_stack = numbered_stack
+local GONE = "That item isn't in the inventory any more"
+
+-- A book stands for its active page, and a book there for its own, as deep as books are nested.
 local function blueprint_of(stack)
-  if stack.is_blueprint_book then
+  while stack and stack.valid_for_read and stack.is_blueprint_book do
     local ok, page = pcall(function()
       return stack.get_inventory(defines.inventory.item_main)[stack.active_index]
     end)
-    return ok and page or nil
+    stack = ok and page or nil
   end
   return stack
 end
@@ -116,11 +165,11 @@ end
 -- flag on the machines that flip, splitter sides swapped, custom inserter vectors mirrored). A
 -- vertical flip is this turned half way round (the client adds 8 to the direction). Rails mirror
 -- to other directions of the same rail (found in the real game: tools/live_check.py check_flips).
--- Signals, train stops and rolling stock are refused (FLIP_REFUSED): which side of the track they
--- stand on changes, and that hasn't been checked against the game.
+-- Rolling stock stands on the track, so its orientation is mirrored (0-1, clockwise from north).
+-- Signals and train stops are refused (FLIP_REFUSED): which side of the track they stand on
+-- changes, and that hasn't been checked against the game.
 local MIRROR_TYPES = { ["assembling-machine"] = true, ["furnace"] = true }
-local FLIP_REFUSED = { ["rail-signal"] = true, ["rail-chain-signal"] = true, ["train-stop"] = true, ["locomotive"] = true,
-  ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true }
+local FLIP_REFUSED = { ["rail-signal"] = true, ["rail-chain-signal"] = true, ["train-stop"] = true }
 local RAIL_MIRROR = {
   ["straight-rail"] = function(d) return (16 - d) % 8 end, ["elevated-straight-rail"] = function(d) return (16 - d) % 8 end,
   ["half-diagonal-rail"] = function(d) return (18 - d) % 8 end, ["elevated-half-diagonal-rail"] = function(d) return (18 - d) % 8 end,
@@ -157,7 +206,17 @@ local function mirrored(bp)
       return nil, "Blueprints with " .. t .. " can't be flipped here"
     end
     e.position = mirror_vector(e.position)
-    e.direction = RAIL_MIRROR[t] and RAIL_MIRROR[t](e.direction or 0) or (16 - (e.direction or 0)) % 16
+    if RAIL_MIRROR[t] then
+      e.direction = RAIL_MIRROR[t](e.direction or 0)
+    elseif t == "storage-tank" then
+      -- Its connections are on two opposite corners: mirrored, they are on the other two (a quarter turn).
+      e.direction = ((e.direction or 0) + 4) % 8
+    else
+      e.direction = (16 - (e.direction or 0)) % 16
+    end
+    if e.orientation then
+      e.orientation = (1 - e.orientation) % 1
+    end
     if MIRROR_TYPES[t] then
       e.mirror = not e.mirror or nil
     end
@@ -184,9 +243,30 @@ local function mirrored(bp)
   return copy
 end
 
+-- Places a blueprint's ghosts centred at `position` as the command asks: `d`, `bm` / `sf` (build_mode), `m` (1: flipped
+-- east-west) and `st` (the drag it is part of). The ghosts, or nil when it can't be flipped (the reason said). A held
+-- blueprint and the clipboard (ui_actions.paste) both go through here.
+local function place_blueprint(c, bp, position, cmd)
+  local flipped
+  if cmd.m == 1 then
+    local why
+    flipped, why = mirrored(bp)
+    if not flipped then
+      puppet.refuse_any(why)
+      return nil
+    end
+  end
+  local ghosts = history.place(c, flipped or bp, position, math.floor(tonumber(cmd.d) or 0) % 16, build_mode(cmd), cmd.st)
+  if flipped then
+    flipped.clear()
+  end
+  return ghosts
+end
+ui_actions.place_blueprint = place_blueprint
+
 -- {i (main inventory slot, -1 the library one), x, y (fixed), d, sf? (1: super-forced), bm? (0
--- normal, 1 forced, 2 super-forced), m? (1: flipped east-west)}: the blueprint's ghosts, centred
--- there.
+-- normal, 1 forced, 2 super-forced), m? (1: flipped east-west), st? (the client's number for a drag: one undo entry
+-- for all of it)}: the blueprint's ghosts, centred there.
 function M.blueprint(cmd)
   local c = puppet.get()
   local stack = c and stack_at(c, cmd.i)
@@ -201,20 +281,8 @@ function M.blueprint(cmd)
   if not map.check_charted(c, { x = fx / 256, y = fy / 256 }) then
     return
   end
-  local flipped
-  if cmd.m == 1 then
-    local why
-    flipped, why = mirrored(bp)
-    if not flipped then
-      return puppet.refuse_any(why)
-    end
-    bp = flipped
-  end
-  local ghosts = history.place(c, bp, { fx / 256, fy / 256 }, math.floor(tonumber(cmd.d) or 0) % 16, build_mode(cmd))
-  if flipped then
-    flipped.clear()
-  end
-  if #ghosts == 0 then
+  local ghosts = place_blueprint(c, bp, { fx / 256, fy / 256 }, cmd)
+  if ghosts and #ghosts == 0 then
     puppet.refuse("Nothing to place there")
   end
 end
@@ -225,6 +293,7 @@ end
 -- deconstruction and history.place records it for undo (Q5).
 -- Returns ghosts table on blueprint attempt (possibly empty if Factorio refused), or nil + reason
 -- ("uncharted" | "unsupported") if the blueprint path couldn't run.
+-- opts.stroke: the client's number for a drag, one undo entry for all of it.
 function M.place_ghost_mode(c, proto, position, direction, mode, opts)
   local px = position.x or position[1]
   local py = position.y or position[2]
@@ -255,7 +324,7 @@ function M.place_ghost_mode(c, proto, position, direction, mode, opts)
     stack.clear()
     return nil, "unsupported"
   end
-  local ok_place, ghosts = pcall(history.place, c, stack, { px, py }, 0, mode)
+  local ok_place, ghosts = pcall(history.place, c, stack, { px, py }, 0, mode, opts and opts.stroke)
   stack.clear()
   if not ok_place or type(ghosts) ~= "table" then
     return nil, "unsupported"
@@ -285,6 +354,7 @@ function M.superforced(cmd)
     math.floor(tonumber(cmd.d) or 0) % 16, mode, {
       quality = cmd.q and tostring(cmd.q) or nil,
       mirror = cmd.m == 1,
+      stroke = cmd.st,
     })
   if err == "uncharted" then
     return
@@ -295,7 +365,8 @@ function M.superforced(cmd)
 end
 
 -- {i (slot of a deconstruction planner, -1 the library one, or 0 for everything), x1, y1, x2, y2,
--- cancel, nh? (1: not remembered for undo)}: marks the area for deconstruction, or with cancel = 1 unmarks it. Without a planner it
+-- cancel, sf? (1: super-forced, what the filters let through with the tiles and the tiles hidden under them),
+-- nh? (1: not remembered for undo)}: marks the area for deconstruction, or with cancel = 1 unmarks it. Without a planner it
 -- works like Factorio's deconstruction shortcut, on everything of the character's force and trees
 -- and rocks. A planner with the depleted-drill filter (depleted_drills.lua, U2) takes only the
 -- force's mining drills with nothing left to mine.
@@ -304,11 +375,15 @@ function M.decon(cmd)
   if not c then
     return
   end
-  local spec = { surface = puppet.surface(c), force = c.force, area = area_of(cmd) }
-  if not spec.area or not map.check_charted(c, centre_of(spec.area)) then
+  local surface, area = puppet.surface(c), area_of(cmd)
+  if not area then
     return
   end
   local cancel = cmd.cancel == 1 or cmd.cancel == true
+  local super = cmd.sf == 1 and not cancel
+  if super and not perf.on("decon_super") then
+    super, cancel = false, true
+  end
   local stack
   if (tonumber(cmd.i) or 0) ~= 0 then
     stack = stack_at(c, cmd.i)
@@ -316,63 +391,56 @@ function M.decon(cmd)
       return puppet.refuse_any("That isn't a deconstruction planner")
     end
   end
+  -- One entity (a train mined from the remote view), or the client's own undo of a building (`nh`), which no fog stops:
+  -- at once. All else as Factorio's planner takes it: what the force sees, a big area in slices.
+  if cmd.nh ~= 1 and (tonumber(cmd.u) or 0) <= 0 then
+    return area_jobs.start(surface, c.force, "decon", area, { cancel = cancel, stack = stack, super = super })
+  end
+  if not map.check_charted(c, centre_of(area)) then
+    return
+  end
   local rich = perf.on("undo_planners_rich") and cmd.nh ~= 1
-  local rich_before = rich and history.decon_snapshot(c, puppet.surface(c), spec.area, cancel) or nil
+  local rich_before = rich and history.decon_snapshot(c, surface, area, cancel) or nil
   local before = (not rich and cmd.nh ~= 1)
-    and (cancel and history.marked(puppet.surface(c), spec.area, false) or history.unmarked(puppet.surface(c), spec.area, false))
-    or nil
-  local ok_tr, trees_only = pcall(function() return stack and stack.trees_and_rocks_only end)
-  if stack and depleted.on(stack) and not (ok_tr and trees_only) then
-    for _, e in pairs(depleted.drills(stack, puppet.surface(c), spec.area, c.force)) do
-      if cancel then
-        e.cancel_deconstruction(c.force)
-      else
-        e.order_deconstruction(c.force)
-      end
-    end
-  elseif cancel then
-    if stack then
-      stack.cancel_deconstruct_area(spec)
-    else
-      spec.surface = nil
-      puppet.surface(c).cancel_deconstruct_area(spec)
-    end
-  elseif (tonumber(cmd.u) or 0) > 0 then
+    and (cancel and history.marked(surface, area, false) or history.unmarked(surface, area, false)) or nil
+  if (tonumber(cmd.u) or 0) > 0 and not cancel and not (stack and depleted.on(stack)) then
     -- One entity by its unit number (a train mined from the remote view: not the rail under it).
-    local at = centre_of(spec.area)
-    local e = puppet.find_target(puppet.surface(c), { x = world.fixed(at.x), y = world.fixed(at.y), u = cmd.u, p = cmd.p })
+    local at = centre_of(area)
+    local e = puppet.find_target(surface, { x = world.fixed(at.x), y = world.fixed(at.y), u = cmd.u, p = cmd.p })
     if e and e.valid and e.force == c.force then
       e.order_deconstruction(c.force)
     end
   else
-    tracker.deconstructing(puppet.surface(c), spec.area, c.force, function()
-      if stack then
-        stack.deconstruct_area(spec)
-      else
-        spec.surface = nil
-        puppet.surface(c).deconstruct_area(spec)
-      end
+    history.on_explored(surface, area, c.force, function()
+      area_jobs.mark(surface, c.force, area, stack, cancel, super)
     end)
   end
   -- nh: the client's own undo of a building sends this; it isn't an action of its own.
   if rich then
-    history.decon_finish(c, puppet.surface(c), rich_before, cancel)
+    history.decon_finish(c, surface, rich_before, cancel)
   elseif cmd.nh ~= 1 then
     history.marks(c, before, false, cancel)
   end
 end
 
 -- A copy of an upgrade planner with every mapping the other way round (in the history's scratch
--- stack): Factorio's downgrade, its right-drag.
+-- stack): Factorio's downgrade, its right-drag. Nil when no mapping can be turned round (a blank planner, or one with
+-- qualities only): the empty copy would upgrade by the game's defaults.
 local function reversed(stack)
   local copy = history.scratch()
   copy.set_stack({ name = "upgrade-planner", count = 1 })
+  local any = false
   for i = 1, stack.mapper_count do
     local from, to = stack.get_mapper(i, "from"), stack.get_mapper(i, "to")
     if from and from.name and to and to.name then
       copy.set_mapper(i, "from", to)
       copy.set_mapper(i, "to", from)
+      any = true
     end
+  end
+  if not any then
+    copy.clear()
+    return nil
   end
   return copy
 end
@@ -391,41 +459,37 @@ function M.upgrade(cmd)
   end
   -- Unlike deconstruction planners, upgrade planners have no area methods (2.1): the surface
   -- takes the planner as `item`.
-  local spec = { force = c.force, area = area_of(cmd), item = stack }
-  if not spec.area or not map.check_charted(c, centre_of(spec.area)) then
+  local area = area_of(cmd)
+  if not area then
     return
   end
   local cancel = cmd.cancel == 1 or cmd.cancel == true
   local down = cmd.down == 1 and not cancel
-  local rich = perf.on("undo_planners_rich")
-  local surface = puppet.surface(c)
-  local rich_before = rich and history.upgrade_snapshot(surface, spec.area) or nil
-  local before = (not rich) and (cancel and history.marked(surface, spec.area, true) or history.unmarked(surface, spec.area, true)) or nil
-  if cancel then
-    surface.cancel_upgrade_area(spec)
-  elseif down then
-    spec.item = reversed(stack)
-    surface.upgrade_area(spec)
-    spec.item.clear()
-  else
-    surface.upgrade_area(spec)
+  if down then
+    stack = reversed(stack)
+    if not stack then
+      return puppet.refuse_any("This upgrade planner has nothing to downgrade")
+    end
   end
-  if rich then
-    history.upgrade_finish(c, surface, rich_before, cancel)
-  else
-    history.marks(c, before, true, cancel)
+  area_jobs.start(puppet.surface(c), c.force, "upgrade", area, { cancel = cancel, stack = stack })
+  if down then
+    history.scratch().clear()
   end
 end
 
--- {i}: the planner window's delete button: the blueprint, book or planner at slot `i` (-1 the
--- library one) is destroyed, as Factorio's red trash button does.
+-- {i, no?}: the planner window's delete button: the blueprint, book or planner at slot `i` (-1 the
+-- library one) is destroyed, as Factorio's red trash button does. With `no` (its item number) only that
+-- item, wherever it is in the inventory now.
 function M.delete(cmd)
   local i = math.floor(tonumber(cmd.i) or 0)
   if i == -2 then
     return
   end
   local c = puppet.get()
-  local stack = c and stack_at(c, i)
+  local stack = c and numbered_stack(c, i, cmd.no)
+  if c and not stack and (tonumber(cmd.no) or 0) > 0 then
+    return puppet.refuse_any(GONE)
+  end
   if stack and (stack.is_blueprint or stack.is_blueprint_book or stack.is_deconstruction_item or stack.is_upgrade_item) then
     stack.clear()
   end
@@ -449,7 +513,7 @@ function M.paste_settings(cmd)
   local e = c and puppet.find_target(puppet.surface(c), cmd)
   local before = e and history.snapshot(e) or ""
   ui_actions.paste_settings(cmd)
-  if e and e.valid then
+  if e and e.valid and e.force == c.force then
     history.settings(c, e, before, history.snapshot(e))
   end
 end
@@ -545,13 +609,16 @@ function M.get(cmd)
   end
   data = depleted.exported(stack, data)
   local ok_name, item_name = pcall(function() return stack.name end)
-  send_string(q, data, ok_name and item_name or "", src_i)
+  send_string(q, data, ok_name and item_name or "", src_i, { no = number_of(stack) })
 end
 
 -- Parts of a string the client sends (`bp_set` with id, part, parts, d): kept until all have arrived.
 -- The client cuts them 8000 characters long; longer parts are refused, so an upload never kept
 -- in storage stays under UP_PARTS x UP_PART (32 MB) instead of 4096 whole datagrams (about 260 MB).
-local UP_PARTS, UP_PART = 4096, 8192
+-- Factorio's socket holds 256 KB from one tick to the next and loses the rest, so the client sends a few parts
+-- ahead of what has arrived. Returns the whole string, or nil and the first part still missing when the client is
+-- to be told now: every fourth part, and whenever one came again or out of turn (some were lost).
+local UP_PARTS, UP_PART, UP_TELL = 4096, 8192, 4
 local function assemble(cmd)
   if type(cmd.s) == "string" then
     return cmd.s
@@ -563,8 +630,8 @@ local function assemble(cmd)
   if n < 1 or k < 1 or k > n or n > UP_PARTS or type(cmd.d) ~= "string" or #cmd.d > UP_PART then
     return nil
   end
-  if not (s.bp_up and s.bp_up.id == id) then
-    s.bp_up = { id = id, n = n, got = 0, parts = {} }
+  if not (s.bp_up and s.bp_up.id == id and s.bp_up.n == n) then
+    s.bp_up = { id = id, n = n, got = 0, parts = {}, w = 1 }
   end
   local up = s.bp_up
   if not up.parts[k] then
@@ -572,7 +639,12 @@ local function assemble(cmd)
     up.got = up.got + 1
   end
   if up.got < up.n then
-    return nil
+    local w = up.w or 1
+    while up.parts[w] do
+      w = w + 1
+    end
+    up.w = w
+    return nil, (w % UP_TELL == 1 or k ~= w - 1) and w or nil
   end
   s.bp_up = nil
   return table.concat(up.parts)
@@ -626,18 +698,78 @@ local function import_into(c, i, data)
   return slot
 end
 
--- {q, i, s} or {q, i, id, part, parts, d} (the string in parts): writes the string into slot `i` (0: a new
--- one in the main inventory, -1: the library one in the cursor). Answers `bp_ok` {q, i, item}.
+-- What became of the last strings of a client that asks again when it hears nothing (`a`), by their ids: a string
+-- that comes twice is answered twice, but written once.
+local DONE_KEPT = 8
+local function set_answered(id)
+  for _, done in ipairs(storage.f3d.bp_done or {}) do
+    if done.id == id then
+      return done
+    end
+  end
+  return nil
+end
+
+local function answer_set(q, done)
+  if done.err then
+    return send_string(q, "", "", done.i, { err = done.err })
+  end
+  transport.send_reliable_priority({ t = "bp_ok", q = q, i = done.i, item = done.item, no = done.no })
+end
+
+-- {q, i, s, no?, id?, a?} or {q, i, id, part, parts, d, no?, a?} (the string in parts): writes the string into slot
+-- `i` (0: a new one in the main inventory, -1: the library one in the cursor); with `no` above 0 into the item of
+-- that number, wherever it is in the inventory now, and into nothing else. Answers `bp_ok` {q, i, item, no}; a client
+-- that sends `no` (0: it knows none) or `a` also hears of a string that went nowhere: `bp` with `err`. With `a` = 1
+-- it is told which parts have arrived (`bp_up` {q, id, w: the first still missing}).
 function M.set(cmd)
-  local c = puppet.get()
-  local data = assemble(cmd)
-  if not (c and data) then
+  local q, id = math.floor(tonumber(cmd.q) or 0), math.floor(tonumber(cmd.id) or 0)
+  local told = cmd.a == 1 and id > 0
+  local before = told and set_answered(id)
+  if before then
+    if cmd.part == nil or cmd.part == cmd.parts then
+      answer_set(q, before)
+    end
     return
   end
-  local slot = import_into(c, cmd.i, data)
+  local c = puppet.get()
+  local data, missing = assemble(cmd)
+  if not data then
+    if told and missing then
+      transport.send_reliable_priority({ t = "bp_up", q = q, id = id, w = missing })
+    end
+    return
+  end
+  local i, no = math.floor(tonumber(cmd.i) or 0), math.floor(tonumber(cmd.no) or 0)
+  local slot, old, err
+  if c and no > 0 and i > 0 then
+    local stack
+    stack, i = numbered_stack(c, i, no)
+    old = stack and number_of(stack)
+    err = not stack and GONE or nil
+  end
+  if c and not err then
+    slot = import_into(c, i, data)
+  end
+  local done
   if slot then
     local stack = stack_at(c, slot)
-    transport.send_reliable_priority({ t = "bp_ok", q = math.floor(tonumber(cmd.q) or 0), i = slot, item = stack and stack.name or "" })
+    local now = stack and number_of(stack)
+    renumbered(old, now)
+    done = { id = id, i = slot, item = stack and stack.name or "", no = now }
+  else
+    done = { id = id, i = math.floor(tonumber(cmd.i) or 0), err = err or "It couldn't be written there" }
+  end
+  if told then
+    local s = storage.f3d
+    s.bp_done = s.bp_done or {}
+    s.bp_done[#s.bp_done + 1] = done
+    if #s.bp_done > DONE_KEPT then
+      table.remove(s.bp_done, 1)
+    end
+  end
+  if slot or told or cmd.no ~= nil then
+    answer_set(q, done)
   end
 end
 
@@ -731,7 +863,7 @@ function M.library(_)
         l[#l + 1] = { ix, t, ok_l and label or "", icons_of(r) }
       end
     end
-    transport.send_reliable({ t = "bpl", src = lib.src, who = lib.who, l = l })
+    transport.send_list(transport.send_reliable, { t = "bpl", src = lib.src, who = lib.who }, l)
   end
 end
 
@@ -778,7 +910,8 @@ function M.send_initial()
     end
   end
   table.sort(list, function(a, b) return a[2] < b[2] end)
-  transport.send_reliable({ t = "quals", l = list })
+  -- (`up`: this mod answers `bp_set`'s `a`.)
+  transport.send_reliable({ t = "quals", l = list, up = 1 })
 end
 
 

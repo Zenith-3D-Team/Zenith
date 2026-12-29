@@ -11,11 +11,15 @@ render_mode unshaded;
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/pollution.gdshaderinc"
+#include "res://shaders/tree_state.gdshaderinc"
 
 void vertex() {
 	bool gone = false;
 	float dying = 0.0;
-	if (INSTANCE_CUSTOM.w >= 1.0) {
+	int tree = tree_code(MODEL_MATRIX);
+	if (tree > 0) {
+		dying = tree_gone(tree);
+	} else if (INSTANCE_CUSTOM.w >= 1.0) {
 		dying = clamp(INSTANCE_CUSTOM.w - 1.0, 0.0, 1.0);
 	} else if (f3d_pollution_rect.w >= 0.5) {
 		// As factorio_material.gdshaderinc reads it per tree: where it stands, a little ahead or behind.

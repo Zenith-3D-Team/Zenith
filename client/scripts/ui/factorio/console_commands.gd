@@ -4,24 +4,32 @@ extends RefCounted
 ## - CLIENT: the client does it itself (/clear, /color, /help, /ignore...);
 ## - MOD: the bridge runs it for the character it plays (`cmd`, console.lua: /cheat, /f3d-*);
 ## - EITHER: RCON when the client started the server, otherwise the bridge (/time, /seed...);
-## - RCON: only Factorio's server console has it (/kick, /ban, /config...);
+## - RCON: only Factorio's server console has it (/bans, /config...);
 ## - LUA: /c and friends over RCON, with `game.player` meaning the player the bridge plays
 ##   (data/console_prelude.lua: RCON has no player, so game.player was nil);
 ## - GAME: needs a real player's game window (/editor, /screenshot...): Ctrl+F9 opens this game in
 ##   Factorio itself, where they work.
 ## Lua never goes through the bridge: anything on localhost can send it UDP, and /c is for admins.
 
+const SpeakerSounds := preload("res://scripts/fx/speaker_sounds.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
+
 enum { CLIENT, MOD, EITHER, RCON, LUA, GAME }
 
 const PRELUDE_PATH := "res://data/console_prelude.lua"
 const ANSWER_MSEC := 5000
+## Every Lua command ends by printing this, so an empty answer means Factorio didn't run it.
+const LUA_RAN := "__zran"
+## core locale: command-will-disable-achievements. Factorio holds back a save's first Lua command with
+## this warning, but sends nothing over RCON (real 2.1.25), so the console says it itself.
+const LUA_HELD := "Using Lua console commands will disable achievements. Please repeat the command to proceed."
 
 ## name: [where, aliases, help]
 const COMMANDS := {
 	"help": [CLIENT, ["h"], "/help [command]: lists the commands, or says what one does and where it runs"],
 	"clear": [CLIENT, [], "/clear: clears the console"],
 	"color": [CLIENT, [], "/color <name or r g b>: the character's colour (default, red, green, blue, orange, yellow, pink, purple, white, black, gray, brown, cyan, acid)"],
-	"shout": [CLIENT, ["s"], "/shout <message>: says it to everyone"],
+	"shout": [CLIENT, ["s"], "/shout <message>: says it to everyone, other teams too"],
 	"ignore": [CLIENT, [], "/ignore <player>: hides their chat in this console"],
 	"unignore": [CLIENT, [], "/unignore <player>: shows their chat again"],
 	"ignores": [CLIENT, [], "/ignores: who this console hides"],
@@ -36,19 +44,19 @@ const COMMANDS := {
 	"evolution": [EITHER, [], "/evolution [surface]: the enemies' evolution"],
 	"players": [EITHER, ["p"], "/players [online | count]: the players in the game"],
 	"admins": [EITHER, [], "/admins [online]: the game's admins"],
-	"server-save": [EITHER, [], "/server-save: saves the game on the server"],
-	"whisper": [EITHER, ["w"], "/whisper <player> <message>: to one player (or from the server over RCON)"],
-	"kick": [RCON, [], "/kick <player> <reason>"],
-	"ban": [RCON, [], "/ban <player> <reason>"],
+	"server-save": [EITHER, [], "/server-save: saves the game, as Save game does (on another server: there)"],
+	"whisper": [EITHER, ["w"], "/whisper <player> <message>: to one player"],
+	"kick": [EITHER, [], "/kick <player> <reason> (over RCON)"],
+	"ban": [EITHER, [], "/ban <player> <reason> (over RCON)"],
 	"bans": [RCON, [], "/bans: who is banned"],
-	"unban": [RCON, [], "/unban <player>"],
+	"unban": [EITHER, [], "/unban <player> (over RCON)"],
 	"banlist": [RCON, [], "/banlist <add | remove | get | clear> <player>"],
 	"whitelist": [RCON, [], "/whitelist <enable | disable | add | remove | get | clear> <player>"],
-	"promote": [RCON, [], "/promote <player>: makes them an admin"],
-	"demote": [RCON, [], "/demote <player>"],
+	"promote": [EITHER, [], "/promote <player>: makes them an admin (over RCON)"],
+	"demote": [EITHER, [], "/demote <player>: no longer an admin (over RCON)"],
 	"purge": [RCON, [], "/purge <player>: clears their messages from the chat log"],
-	"mute": [RCON, [], "/mute <player>: stops them chatting"],
-	"unmute": [RCON, [], "/unmute <player>"],
+	"mute": [EITHER, [], "/mute <player>: stops them chatting (over RCON)"],
+	"unmute": [EITHER, [], "/unmute <player> (over RCON)"],
 	"mutes": [RCON, [], "/mutes: who is muted"],
 	"config": [RCON, [], "/config get | set <option> [value]: the server's settings (the window itself is Factorio's)"],
 	"swap-players": [RCON, [], "/swap-players <player> <player>: swaps their characters"],
@@ -65,12 +73,12 @@ const COMMANDS := {
 	"f3d-debug": [MOD, [], "/f3d-debug [daytime <0-1> | freeze [on | off] | speed <x> | pause [on | off] | teleport <x> <y>]: the debug menu's time, speed and spots"],
 	"editor": [MOD, [], "/editor: the map editor"],
 	"screenshot": [MOD, [], "/screenshot [x y zoom]: a screenshot of the game's view"],
-	"reply": [GAME, ["r"], "/reply <message>: to whoever whispered to you"],
+	"reply": [CLIENT, ["r"], "/reply <message>: to whoever whispered to you"],
 	"open": [GAME, ["o"], "/open <player>: another player's inventory"],
 	"admin": [GAME, [], "/admin: the player management window"],
 	"alerts": [CLIENT, [], "/alerts <enable | disable | mute | unmute> <alert>: a player's alert settings"],
 	"perf-avg-frames": [GAME, [], "/perf-avg-frames <n>: the game window's performance counters"],
-	"mute-programmable-speaker": [GAME, [], "/mute-programmable-speaker <mute | unmute> <local | everyone>"],
+	"mute-programmable-speaker": [CLIENT, [], "/mute-programmable-speaker <mute | unmute> <local | everyone>"],
 	"toggle-action-logging": [GAME, [], "/toggle-action-logging: logs the game window's input actions"],
 	"unlock-shortcut-bar": [GAME, [], "/unlock-shortcut-bar"],
 	"unlock-tips": [GAME, [], "/unlock-tips"],
@@ -93,6 +101,8 @@ const NEEDS_RCON := "%s needs RCON: start the server from this client's menu, co
 var rcon := Callable()
 ## Callable() -> bool: whether rcon works now.
 var has_rcon := Callable()
+## Callable() -> bool: /server-save in a world Zenith's menu started and writes back itself (front_end.gd); false: not one.
+var save_world := Callable()
 ## Callable(name: String): opens one of the HUD's windows (/permissions).
 var open_window := Callable()
 ## (action, alert) -> the answer: alerts_config.gd's `command`, set by factorio_ui.gd.
@@ -180,7 +190,8 @@ static func complete_name(text: String, players: Array) -> Array:
 
 ## A Lua command made ready for RCON: `game.player` becomes the player the bridge plays (or a
 ## stand-in for its character), game.print and game.player.print also answer the console, and
-## an error comes back as the answer instead of vanishing. "/c __mod__ code" keeps the mod.
+## an error comes back as the answer instead of vanishing (the code is a string the prelude loads, so
+## one that doesn't compile does too). "/c __mod__ code" keeps the mod.
 static func lua_command(text: String) -> String:
 	var sp := text.find(" ")
 	if sp < 0:
@@ -192,7 +203,24 @@ static func lua_command(text: String) -> String:
 	if m != null:
 		target = m.get_string(1) + " "
 		code = code.substr(m.get_end())
-	return head + " " + target + prelude().replace("%USER%", rewrite_lua(code) + "\n")
+	return head + " " + target + prelude().replace("%USER%", lua_string(rewrite_lua(code) + "\n")) + " rcon.print(\"%s\")" % LUA_RAN
+
+
+## `code` as a Lua long string, with enough = signs that nothing in it ends the string. It must end
+## with a newline, so a last ] or = can't join the closing bracket.
+static func lua_string(code: String) -> String:
+	var eq := "="
+	while code.contains("]" + eq + "]"):
+		eq += "="
+	return "[" + eq + "[" + code + "]" + eq + "]"
+
+
+## What the console shows for a Lua command's RCON answer.
+static func lua_answer(reply: String) -> String:
+	reply = reply.strip_edges()
+	if reply == "":
+		return LUA_HELD
+	return reply.trim_suffix(LUA_RAN).strip_edges()
 
 
 static func rewrite_lua(code: String) -> String:
@@ -224,10 +252,14 @@ func run(text: String) -> String:
 		# Another mod's command, perhaps: the server knows; the bridge knows its own.
 		if online:
 			return await rcon.call(text)
-		var known: Array = await _ask_mod(text)
+		var known: Array = await ask_mod(text)
 		if known[0]:
 			return known[1]
 		return "Unknown command /%s (/help lists them). Another mod's command needs RCON, or Ctrl+F9 to type it in Factorio" % typed
+	if name == "server-save" and args == "" and save_world.is_valid() and save_world.call():
+		return ""
+	if name == "whisper" and can_whisper():
+		return whisper(args)
 	var where: int = COMMANDS[name][0]
 	match where:
 		CLIENT:
@@ -237,13 +269,14 @@ func run(text: String) -> String:
 				return COMMANDS[name][2]
 			if not online:
 				return NEEDS_RCON % ("Lua (/%s)" % typed)
-			return await rcon.call(lua_command(text))
+			return lua_answer(await rcon.call(lua_command(text)))
 		MOD:
-			return (await _ask_mod(text))[1]
+			return (await ask_mod(text))[1]
 		EITHER:
 			if online:
 				return await rcon.call(text)
-			return (await _ask_mod(text))[1]
+			var answer: Array = await ask_mod(text)
+			return str(answer[1]) if answer[0] else NEEDS_RCON % ("/" + name)
 		RCON:
 			if not online:
 				return NEEDS_RCON % ("/" + name)
@@ -253,8 +286,21 @@ func run(text: String) -> String:
 	return ""
 
 
+## Whether the bridge says a line to one player only (`chat` with `to`).
+func can_whisper() -> bool:
+	return model != null and bool(model.can_whisper())
+
+
+func whisper(args: String) -> String:
+	var sp := args.find(" ")
+	if sp < 0:
+		return COMMANDS["whisper"][2]
+	model.say(args.substr(sp + 1).strip_edges(), args.substr(0, sp))
+	return ""
+
+
 ## [known, answer]: the bridge runs the command for its character (`cmd`).
-func _ask_mod(text: String) -> Array:
+func ask_mod(text: String) -> Array:
 	if model == null:
 		return [false, ""]
 	var got := []
@@ -291,7 +337,17 @@ func _client(name: String, args: String) -> String:
 			return ""
 		"shout":
 			if args != "" and model != null:
-				model.say(args)
+				model.say(args, "*")
+			return ""
+		"reply":
+			if not can_whisper():
+				return IN_FACTORIO % "/reply"
+			if args == "":
+				return COMMANDS["reply"][2]
+			if str(model.last_whisper) == "":
+				var nobody := LocaleNames.lookup("", "noone-to-reply")
+				return nobody if nobody != "" else "Nobody has whispered to you"
+			model.say(args, str(model.last_whisper))
 			return ""
 		"ignore", "unignore":
 			if args == "":
@@ -309,6 +365,16 @@ func _client(name: String, args: String) -> String:
 			if w.size() != 2 or not alert_command.is_valid():
 				return COMMANDS["alerts"][2]
 			return alert_command.call(w[0], w[1])
+		"mute-programmable-speaker":
+			# "local" is this player's own ears, Zenith's; "everyone" the game's, for its admins.
+			var said := args.split(" ", false)
+			if said.size() != 2 or not said[0] in ["mute", "unmute"] or not said[1] in ["local", "everyone"]:
+				return COMMANDS[name][2]
+			if said[1] == "everyone":
+				return IN_FACTORIO % ("/" + name)
+			SpeakerSounds.muted = said[0] == "mute"
+			return LocaleNames.words("command-output.programmable-speaker-%sd-local" % said[0],
+				"Programmable speaker universe and surface sounds %sd on local client." % said[0])
 		"permissions":
 			if open_window.is_valid():
 				open_window.call("permissions")

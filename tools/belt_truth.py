@@ -971,6 +971,9 @@ def main():
     oc.add_argument("--edges", action="store_true", help="also send every watched lane of the recorded runs whole each update")
     oc.add_argument("--outside", action="store_true", help="and a plain lane whose lane in front leaves the square: watched, sent whole each update")
     a = ap.parse_args()
+    if a.cmd in ("survey", "record"):  # (these read a running game; the others read kept files)
+        import test_telemetry
+        test_telemetry.refuse_if_locked()
     if a.cmd == "oracle":
         oracle(a)
     elif a.cmd == "survey":

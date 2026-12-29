@@ -104,6 +104,8 @@ func hold(item: String, ground: Vector2, _delta: float) -> void:
 	var hs: int = pi.hud.ui.build_slot() if item == str(pi.cursor_item) else 0
 	if hs > 0:
 		cmd["hs"] = hs  # thrown out of the held stack, as Factorio's cursor (L7)
+	if item == str(pi.cursor_item) and pi.cursor_quality != "normal":
+		cmd["q"] = pi.cursor_quality  # also without a held slot (quickbar, pipette)
 	Bridge.send(cmd)
 	last_target = ground
 	last_msec = Time.get_ticks_msec()

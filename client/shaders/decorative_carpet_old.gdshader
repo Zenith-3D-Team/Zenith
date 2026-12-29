@@ -22,6 +22,7 @@ render_mode cull_disabled;
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/decorative_grass.gdshaderinc"
 #include "res://shaders/decor_mask.gdshaderinc"
+#define LAMP_ON_GROUND
 #include "res://shaders/lamp_light.gdshaderinc"
 
 uniform sampler2D atlas : source_color, filter_linear_mipmap_anisotropic, repeat_disable;

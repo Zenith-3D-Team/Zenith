@@ -26,6 +26,7 @@ extends RefCounted
 
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const Switches := preload("res://scripts/switches.gd")
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
 const ModFiles := preload("res://scripts/world/mod_files.gd")
@@ -118,6 +119,8 @@ class Loop:
 	## Every `main_sounds` entry, in order (a vehicle's engine driving, tracks and idle engine play together);
 	## empty for a working sound without main_sounds. `sound` above stays the first one's.
 	var layers: Array = []  # Layer
+	## use_doppler_shift: whether its pitch shifts as it and the listener near or part.
+	var doppler := true
 
 
 ## One `main_sounds` entry (MainSound): its sound, fades and how its volume and pitch follow the
@@ -724,6 +727,13 @@ static func working_sound_async(entity: String) -> Loop:
 	return null
 
 
+## Whether an entity's working sound shifts with Doppler, for one played from the bridge's list, which doesn't say:
+## true, Factorio's default, while the install's text isn't parsed or has none.
+static func uses_doppler(entity: String) -> bool:
+	var loop := working_sound_async(entity)
+	return loop == null or loop.doppler
+
+
 ## Whether working_sound_async(entity) has a parse still running (its null answer is not "no sound").
 static func working_pending(entity: String) -> bool:
 	return _parse_jobs.has(entity)
@@ -830,6 +840,8 @@ static func _scan() -> void:
 				_sound_refs[m.get_string(1)] = []
 			_sound_refs[m.get_string(1)].append([lt, m.get_end()])
 	for lt: LuaText in texts:
+		if Workers.quitting:
+			return
 		_index_files(lt)
 		_index_entities(lt)
 		_index_planets(lt)
@@ -842,6 +854,8 @@ static func _scan() -> void:
 static func _collect(dir: String, folder: String, texts: Array) -> void:
 	var full := dir.path_join(folder)
 	for file in DirAccess.get_files_at(full):
+		if Workers.quitting:
+			return
 		if file.ends_with(".lua"):
 			var t := FileAccess.get_file_as_string(full.path_join(file))
 			if t.contains("sound") or t.contains("ambient"):
@@ -1019,8 +1033,8 @@ static func _activity_mods(t: String) -> Array:
 		_flag(t, "inverted")]
 
 
-static func _flag(t: String, key: String) -> bool:
-	return RegEx.create_from_string("(?:^|[^a-z_])" + key + "\\s*=\\s*true").search(t) != null
+static func _flag(t: String, key: String, value := "true") -> bool:
+	return RegEx.create_from_string("(?:^|[^a-z_])" + key + "\\s*=\\s*" + value).search(t) != null
 
 
 ## A working_sound at text position `at` (the word itself).
@@ -1096,6 +1110,7 @@ static func _parse_working(lt: LuaText, at: int) -> Loop:
 		else:
 			return null
 	loop.max_per_prototype = int(_num(own, "max_sounds_per_prototype", 0.0))
+	loop.doppler = not _flag(own, "use_doppler_shift", "false")
 	if own.contains("fade_in_ticks"):
 		loop.fade_in = _num(own, "fade_in_ticks", 8.0) / 60.0
 	if own.contains("fade_out_ticks"):
@@ -1202,10 +1217,12 @@ static func _control_range(text: String) -> Array:
 	return [float(m.get_string(1)), float(m.get_string(2)), float(m.get_string(3)), float(m.get_string(4))]
 
 
-## The music: ambient-sound prototypes with a static sound.
+## The music: ambient-sound prototypes with a static sound, and the layered ones they require().
 static func _index_music(lt: LuaText) -> void:
 	if not lt.text.contains("\"ambient-sound\""):
 		return
+	if not Switches.has("--layered-music=off"):
+		_index_layered(lt)
 	var found := _HEADER.search_all(lt.text)
 	for i in found.size():
 		if found[i].get_string(1) != "ambient-sound":
@@ -1227,7 +1244,7 @@ static func _index_music(lt: LuaText) -> void:
 						path = d.files[0]
 						volume = d.max_volumes[0]
 		if path == "":
-			continue  # variable_sound: layered tracks, not played here
+			continue  # variable_sound written in this file: only the required ones are read
 		var planets: Array = []
 		for c: Array in lt.children(t):
 			if c[1] == "planets":
@@ -1240,6 +1257,28 @@ static func _index_music(lt: LuaText) -> void:
 			planets.append("*")
 		var kind := RegEx.create_from_string("track_type\\s*=\\s*\"([a-z-]+)\"").search(own)
 		_tracks.append([path, volume, planets, kind.get_string(1) if kind != null else "main-track", _num(own, "weight", 1.0)])
+
+
+const LayeredMusic := preload("res://scripts/fx/layered_music.gd")
+static var _layered := {}  # a track's file -> the track as layered_music.gd parses it
+static var _REQUIRE := RegEx.create_from_string("require\\(\\s*\"__([a-z0-9-]+)__/(sound/[^\"]+?)(?:\\.lua)?\"")
+
+
+## Space Age's layered tracks are a file each under sound/, require()d into the ambient-sound list.
+## They join _tracks like the others, their file standing for the sound.
+static func _index_layered(lt: LuaText) -> void:
+	for m in _REQUIRE.search_all(lt.text):
+		var file := "%s/%s.lua" % [m.get_string(1), m.get_string(2)]
+		var track := LayeredMusic.parse(FileAccess.get_file_as_string(data_dir().path_join(file)))
+		if track.is_empty():
+			continue
+		_layered[file] = track
+		_tracks.append([file, 1.0, track["planets"], track["kind"], track["weight"]])
+
+
+## The layered track of a file music_for() gave, or {} for an ordinary one.
+static func layered_track(file: String) -> Dictionary:
+	return _layered.get(file, {})
 
 
 ## Drops the cached streams (at exit, so Godot doesn't report them as leaked), after waiting for

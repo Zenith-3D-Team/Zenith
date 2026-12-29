@@ -103,12 +103,26 @@ inline void write_draw_slot(float *dst, const Vector3 &p, const Vector3 &lift, f
 void BeltItemsNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("register_kind", "key", "object_id", "cap", "mask", "nonzero", "bounds", "epoch"), &BeltItemsNative::register_kind);
 	ClassDB::bind_method(D_METHOD("register_kind_variants", "key", "object_id", "extra_ids", "cap", "mask", "nonzero", "bounds", "epoch"), &BeltItemsNative::register_kind_variants);
+	ClassDB::bind_method(D_METHOD("register_kind_full", "key", "object_id", "extra_ids", "smmi_id", "has_sent_buf", "last_buf_hash", "has_buf_hash", "cap", "mask", "nonzero", "bounds", "epoch"), &BeltItemsNative::register_kind_full);
 	ClassDB::bind_method(D_METHOD("unregister_kind", "key"), &BeltItemsNative::unregister_kind);
 	ClassDB::bind_method(D_METHOD("clear"), &BeltItemsNative::clear);
 	ClassDB::bind_method(D_METHOD("try_put", "key", "buf", "visible_count", "cap", "bounds", "mask", "epoch"), &BeltItemsNative::try_put);
+	ClassDB::bind_method(D_METHOD("try_put_mv", "key", "buf", "visible_count", "cap", "bounds", "mask", "changed", "mv_skip_clean", "has_shadow_proxy", "shadow_vis_ok", "epoch"), &BeltItemsNative::try_put_mv);
+	ClassDB::bind_method(D_METHOD("get_mv_hash_passes"), &BeltItemsNative::get_mv_hash_passes);
+	ClassDB::bind_method(D_METHOD("reset_mv_hash_passes"), &BeltItemsNative::reset_mv_hash_passes);
+	ClassDB::bind_method(D_METHOD("get_mv_last_hash", "key"), &BeltItemsNative::get_mv_last_hash);
 	ClassDB::bind_method(D_METHOD("pack_draw_batch", "positions", "yaws", "lift", "buf"), &BeltItemsNative::pack_draw_batch);
 	ClassDB::bind_method(D_METHOD("pack_draw_arrays", "positions", "yaws", "lift", "buf"), &BeltItemsNative::pack_draw_arrays);
 	ClassDB::bind_method(D_METHOD("registered_count"), &BeltItemsNative::registered_count);
+
+	ClassDB::bind_method(D_METHOD("sync_draw_epoch", "epoch"), &BeltItemsNative::sync_draw_epoch);
+	ClassDB::bind_method(D_METHOD("register_draw_kind", "key", "mmi_id", "lift", "epoch"), &BeltItemsNative::register_draw_kind);
+	ClassDB::bind_method(D_METHOD("set_draw_kind_lift", "key", "lift"), &BeltItemsNative::set_draw_kind_lift);
+	ClassDB::bind_method(D_METHOD("mark_draw_kind_dirty", "key"), &BeltItemsNative::mark_draw_kind_dirty);
+	ClassDB::bind_method(D_METHOD("unregister_draw_kind", "key"), &BeltItemsNative::unregister_draw_kind);
+	ClassDB::bind_method(D_METHOD("draw_groups", "groups", "yaws", "epoch"), &BeltItemsNative::draw_groups);
+	ClassDB::bind_method(D_METHOD("draw_packed_flat", "keys", "counts", "positions", "yaws", "epoch"), &BeltItemsNative::draw_packed_flat);
+	ClassDB::bind_method(D_METHOD("export_draw_buffers", "dst"), &BeltItemsNative::export_draw_buffers);
 
 	ClassDB::bind_method(D_METHOD("identity_buf", "cap"), &BeltItemsNative::identity_buf);
 	ClassDB::bind_method(D_METHOD("sync_records_mmi", "mmi", "base", "n", "cap", "bounds", "record_tex"), &BeltItemsNative::sync_records_mmi);
@@ -116,6 +130,7 @@ void BeltItemsNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("clear_needs_identity", "mmi_id"), &BeltItemsNative::clear_needs_identity);
 	ClassDB::bind_method(D_METHOD("has_needs_identity", "mmi_id"), &BeltItemsNative::has_needs_identity);
 	ClassDB::bind_method(D_METHOD("clear_identity_tracking"), &BeltItemsNative::clear_identity_tracking);
+	ClassDB::bind_method(D_METHOD("invalidate_records_sync"), &BeltItemsNative::invalidate_records_sync);
 	ClassDB::bind_method(D_METHOD("set_param_dedup", "on"), &BeltItemsNative::set_param_dedup);
 	ClassDB::bind_method(D_METHOD("get_param_dedup"), &BeltItemsNative::get_param_dedup);
 	ClassDB::bind_method(D_METHOD("get_param_writes"), &BeltItemsNative::get_param_writes);
@@ -123,7 +138,7 @@ void BeltItemsNative::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("register_records", "key", "mmi_id", "smmi_id", "band", "variants", "active_now", "is_loading", "has_dist_lod", "dist_mask", "dist_vis", "is_lat_sub", "smmi_vis", "var_mmi_ids", "var_extra_lat", "epoch"), &BeltItemsNative::register_records);
 	ClassDB::bind_method(D_METHOD("unregister_records", "key"), &BeltItemsNative::unregister_records);
-	ClassDB::bind_method(D_METHOD("try_put_records", "key", "base", "n", "cap", "bounds", "record_tex", "active_now", "lod_band_mask", "want_shadow", "epoch"), &BeltItemsNative::try_put_records);
+	ClassDB::bind_method(D_METHOD("try_put_records", "key", "base", "n", "cap", "bounds", "record_tex", "active_now", "lod_band_mask", "want_shadow", "epoch", "allow_fast_skip"), &BeltItemsNative::try_put_records, DEFVAL(true));
 
 	ClassDB::bind_static_method("BeltItemsNative", D_METHOD("calc_distance_thresholds", "geom_lod_enabled", "scale", "has_cam", "is_ortho", "fov", "cam_size", "vp_h"), &BeltItemsNative::calc_distance_thresholds);
 	ClassDB::bind_static_method("BeltItemsNative", D_METHOD("calc_character_thresholds", "geom_lod_enabled", "scale"), &BeltItemsNative::calc_character_thresholds);
@@ -141,10 +156,16 @@ void BeltItemsNative::_bind_methods() {
 }
 
 void BeltItemsNative::register_kind(int64_t key, int64_t object_id, int cap, int mask, bool nonzero, const AABB &bounds, int64_t p_epoch) {
-	register_kind_variants(key, object_id, PackedInt64Array(), cap, mask, nonzero, bounds, p_epoch);
+	register_kind_full(key, object_id, PackedInt64Array(), 0, false, 0, false, cap, mask, nonzero, bounds, p_epoch);
 }
 
 void BeltItemsNative::register_kind_variants(int64_t key, int64_t object_id, const PackedInt64Array &extra_ids, int cap, int mask, bool nonzero, const AABB &bounds, int64_t p_epoch) {
+	register_kind_full(key, object_id, extra_ids, 0, false, 0, false, cap, mask, nonzero, bounds, p_epoch);
+}
+
+void BeltItemsNative::register_kind_full(int64_t key, int64_t object_id, const PackedInt64Array &extra_ids, int64_t smmi_id,
+		bool has_sent_buf, int64_t last_buf_hash, bool has_buf_hash, int cap, int mask, bool nonzero,
+		const AABB &bounds, int64_t p_epoch) {
 	if (p_epoch != epoch) {
 		regs.clear();
 		epoch = p_epoch;
@@ -158,6 +179,10 @@ void BeltItemsNative::register_kind_variants(int64_t key, int64_t object_id, con
 			r.extra_object_ids.push_back((uint64_t)eid);
 		}
 	}
+	r.smmi_id = (uint64_t)smmi_id;
+	r.has_sent_buf = has_sent_buf;
+	r.last_buf_hash = (uint32_t)last_buf_hash;
+	r.has_buf_hash = has_buf_hash;
 	r.cap = cap;
 	r.mask = mask;
 	r.nonzero = nonzero;
@@ -171,6 +196,8 @@ void BeltItemsNative::unregister_kind(int64_t key) {
 
 void BeltItemsNative::clear() {
 	regs.clear();
+	draw_kinds_.clear();
+	draw_epoch_ = -1;
 	rec_regs_.clear();
 	needs_identity_.clear();
 	mmi_params_.clear();
@@ -224,6 +251,103 @@ int BeltItemsNative::try_put(int64_t key, const PackedFloat32Array &buf, int vis
 	return upload ? (1 + (int)total) : 1;
 }
 
+int BeltItemsNative::try_put_mv(int64_t key, const PackedFloat32Array &buf, int visible_count, int cap,
+		const AABB &bounds, int mask, int changed, bool mv_skip_clean, bool has_shadow_proxy,
+		bool shadow_vis_ok, int64_t p_epoch) {
+	unregister_records(key);
+	if (p_epoch != epoch) {
+		regs.clear();
+		epoch = p_epoch;
+		return 0;
+	}
+	auto it = regs.find(key);
+	if (it == regs.end()) {
+		return 0;
+	}
+	Reg &r = it->second;
+	if (r.cap != cap || r.mask != mask || r.nonzero != (visible_count > 0) || r.bounds != bounds || cap <= 0) {
+		return 0;
+	}
+	if ((r.smmi_id != 0) != has_shadow_proxy) {
+		return 0;
+	}
+	const size_t total = 1 + r.extra_object_ids.size();
+	Ref<MultiMesh> stack_mms[16];
+	std::vector<Ref<MultiMesh>> heap_mms;
+	Ref<MultiMesh> *mms = stack_mms;
+	if (total > 16) {
+		heap_mms.resize(total);
+		mms = heap_mms.data();
+	}
+	mms[0] = resolve_valid_multimesh(r.object_id, cap, bounds);
+	if (mms[0].is_null()) {
+		return 0;
+	}
+	for (size_t i = 0; i < r.extra_object_ids.size(); i++) {
+		mms[1 + i] = resolve_valid_multimesh(r.extra_object_ids[i], cap, bounds);
+		if (mms[1 + i].is_null()) {
+			return 0;
+		}
+	}
+	MultiMeshInstance3D *smmi = nullptr;
+	if (r.smmi_id != 0) {
+		smmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)r.smmi_id));
+		if (smmi == nullptr) {
+			return 0;
+		}
+	}
+	const bool buf_ok = (buf.size() == (int64_t)cap * STRIDE);
+	const bool hashed_now = (mv_skip_clean && visible_count > 0 && buf_ok && changed < 0);
+	bool upload = buf_ok;
+	if (mv_skip_clean && visible_count > 0 && buf_ok) {
+		if (changed == 0) {
+			if (r.has_sent_buf) {
+				upload = false;
+			}
+		} else if (changed < 0) {
+			const uint32_t sig = Variant(buf).hash();
+			mv_hash_passes_++;
+			if (r.has_buf_hash && r.last_buf_hash == sig) {
+				upload = false;
+			} else {
+				r.last_buf_hash = sig;
+				r.has_buf_hash = true;
+			}
+		}
+	}
+	RenderingServer *rs = upload ? RenderingServer::get_singleton() : nullptr;
+	for (size_t i = 0; i < total; i++) {
+		MultiMesh *mm = mms[i].ptr();
+		if (upload) {
+			rs->multimesh_set_buffer(mm->get_rid(), buf);
+		}
+		if (mm->get_visible_instance_count() != visible_count) {
+			mm->set_visible_instance_count(visible_count);
+		}
+	}
+	if (upload) {
+		r.has_sent_buf = true;
+		if (!hashed_now) {
+			r.has_buf_hash = false;
+		}
+	}
+	if (smmi != nullptr && smmi->is_visible() != shadow_vis_ok) {
+		smmi->set_visible(shadow_vis_ok);
+	}
+	if (!draw_kinds_.empty()) {
+		mark_draw_kind_dirty(key);
+	}
+	return upload ? (1 + (int)total) : 1;
+}
+
+int64_t BeltItemsNative::get_mv_last_hash(int64_t key) const {
+	auto it = regs.find(key);
+	if (it != regs.end() && it->second.has_buf_hash) {
+		return int64_t(it->second.last_buf_hash);
+	}
+	return -1;
+}
+
 PackedFloat32Array BeltItemsNative::pack_draw_batch(const PackedVector3Array &positions, const PackedFloat32Array &yaws, const Vector3 &lift, const PackedFloat32Array &buf) const {
 	PackedFloat32Array out = buf;
 	const int64_t n = positions.size();
@@ -263,6 +387,287 @@ PackedFloat32Array BeltItemsNative::pack_draw_arrays(const Array &positions, con
 		write_draw_slot(w + i * STRIDE, p, lift, yaw);
 	}
 	return out;
+}
+
+void BeltItemsNative::sync_draw_epoch(int64_t p_epoch) {
+	if (p_epoch != draw_epoch_) {
+		draw_kinds_.clear();
+		draw_epoch_ = p_epoch;
+	}
+}
+
+void BeltItemsNative::register_draw_kind(int64_t key, int64_t mmi_id, const Vector3 &lift, int64_t p_epoch) {
+	if (p_epoch != draw_epoch_) {
+		draw_kinds_.clear();
+		draw_epoch_ = p_epoch;
+	}
+	DrawKindReg &reg = draw_kinds_[key];
+	if (reg.mmi_id != (uint64_t)mmi_id) {
+		reg.mmi_id = (uint64_t)mmi_id;
+		reg.buf = PackedFloat32Array();
+		reg.last_vis = -1;
+	}
+	reg.lift = lift;
+}
+
+void BeltItemsNative::set_draw_kind_lift(int64_t key, const Vector3 &lift) {
+	auto it = draw_kinds_.find(key);
+	if (it != draw_kinds_.end()) {
+		it->second.lift = lift;
+	}
+}
+
+void BeltItemsNative::mark_draw_kind_dirty(int64_t key) {
+	auto it = draw_kinds_.find(key);
+	if (it != draw_kinds_.end()) {
+		it->second.last_vis = -1;
+	}
+}
+
+void BeltItemsNative::unregister_draw_kind(int64_t key) {
+	draw_kinds_.erase(key);
+}
+
+Array BeltItemsNative::draw_groups(const Dictionary &groups, const Dictionary &yaws, int64_t p_epoch) {
+	Array res;
+	PackedInt64Array missing;
+	if (p_epoch != draw_epoch_) {
+		res.push_back((int64_t)-1);
+		res.push_back(missing);
+		return res;
+	}
+	const Array keys = groups.keys();
+	const int64_t nk = keys.size();
+	for (int64_t ki = 0; ki < nk; ki++) {
+		const int64_t kid = (int64_t)keys[ki];
+		auto it = draw_kinds_.find(kid);
+		if (it == draw_kinds_.end()) {
+			missing.push_back(kid);
+			continue;
+		}
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)it->second.mmi_id));
+		if (mmi == nullptr || mmi->get_multimesh().is_null()) {
+			draw_kinds_.erase(it);
+			missing.push_back(kid);
+		}
+	}
+	if (!missing.is_empty()) {
+		res.push_back((int64_t)0);
+		res.push_back(missing);
+		return res;
+	}
+	const uint64_t gen = ++draw_gen_;
+	int64_t uploaded_bytes = 0;
+	RenderingServer *rs = RenderingServer::get_singleton();
+	for (int64_t ki = 0; ki < nk; ki++) {
+		const Variant k_var = keys[ki];
+		const int64_t kid = (int64_t)k_var;
+		auto it = draw_kinds_.find(kid);
+		if (it == draw_kinds_.end()) {
+			continue;
+		}
+		DrawKindReg &reg = it->second;
+		reg.last_seen_gen = gen;
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)reg.mmi_id));
+		if (mmi == nullptr) {
+			continue;
+		}
+		Ref<MultiMesh> mm = mmi->get_multimesh();
+		if (mm.is_null()) {
+			continue;
+		}
+		const Variant pv = groups[k_var];
+		int64_t n = 0;
+		const bool pv_packed = (pv.get_type() == Variant::PACKED_VECTOR3_ARRAY);
+		PackedVector3Array p_packed;
+		Array p_arr;
+		if (pv_packed) {
+			p_packed = pv;
+			n = p_packed.size();
+		} else if (pv.get_type() == Variant::ARRAY) {
+			p_arr = pv;
+			n = p_arr.size();
+		}
+		if (mm->get_instance_count() < n) {
+			mm->set_visible_instance_count(0);
+			mm->set_instance_count(std::max<int>((int)n, mm->get_instance_count() * 2));
+		}
+		const int64_t need = int64_t(mm->get_instance_count()) * STRIDE;
+		if (reg.buf.size() != need) {
+			reg.buf.resize(need);
+		}
+		if (n > 0) {
+			float *w = reg.buf.ptrw();
+			const bool has_yaws = yaws.has(k_var);
+			if (pv_packed) {
+				const Vector3 *pp = p_packed.ptr();
+				if (has_yaws && yaws[k_var].get_type() == Variant::PACKED_FLOAT32_ARRAY) {
+					const PackedFloat32Array yp = yaws[k_var];
+					const float *yptr = yp.ptr();
+					const int64_t ny = yp.size();
+					for (int64_t i = 0; i < n; i++) {
+						write_draw_slot(w + i * STRIDE, pp[i], reg.lift, (i < ny) ? yptr[i] : 0.0f);
+					}
+				} else {
+					const Array ya = has_yaws ? Array(yaws[k_var]) : Array();
+					const int64_t ny = ya.size();
+					for (int64_t i = 0; i < n; i++) {
+						const float yaw = (i < ny) ? (float)(double)ya[i] : 0.0f;
+						write_draw_slot(w + i * STRIDE, pp[i], reg.lift, yaw);
+					}
+				}
+			} else {
+				const Array ya = has_yaws ? Array(yaws[k_var]) : Array();
+				const int64_t ny = ya.size();
+				for (int64_t i = 0; i < n; i++) {
+					const Vector3 p = p_arr[i];
+					const float yaw = (i < ny) ? (float)(double)ya[i] : 0.0f;
+					write_draw_slot(w + i * STRIDE, p, reg.lift, yaw);
+				}
+			}
+			if (rs != nullptr) {
+				rs->multimesh_set_buffer(mm->get_rid(), reg.buf);
+			} else {
+				mm->set_buffer(reg.buf);
+			}
+			uploaded_bytes += int64_t(reg.buf.size()) * 4;
+		}
+		if (mm->get_visible_instance_count() != (int)n) {
+			mm->set_visible_instance_count((int)n);
+		}
+		reg.last_vis = (int)n;
+	}
+	for (auto &kv : draw_kinds_) {
+		DrawKindReg &reg = kv.second;
+		if (reg.last_seen_gen == gen || reg.last_vis == 0) {
+			continue;
+		}
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)reg.mmi_id));
+		if (mmi != nullptr) {
+			Ref<MultiMesh> mm = mmi->get_multimesh();
+			if (mm.is_valid() && mm->get_visible_instance_count() != 0) {
+				mm->set_visible_instance_count(0);
+			}
+		}
+		reg.last_vis = 0;
+	}
+	res.push_back(uploaded_bytes);
+	res.push_back(missing);
+	return res;
+}
+
+Array BeltItemsNative::draw_packed_flat(const PackedInt64Array &keys, const PackedInt32Array &counts,
+		const PackedVector3Array &positions, const PackedFloat32Array &yaws, int64_t p_epoch) {
+	Array res;
+	PackedInt64Array missing;
+	if (p_epoch != draw_epoch_) {
+		res.push_back((int64_t)-1);
+		res.push_back(missing);
+		return res;
+	}
+	const int64_t nk = std::min(keys.size(), counts.size());
+	const int64_t *kptr = keys.ptr();
+	const int32_t *cptr = counts.ptr();
+	for (int64_t ki = 0; ki < nk; ki++) {
+		const int64_t kid = kptr[ki];
+		auto it = draw_kinds_.find(kid);
+		if (it == draw_kinds_.end()) {
+			missing.push_back(kid);
+			continue;
+		}
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)it->second.mmi_id));
+		if (mmi == nullptr || mmi->get_multimesh().is_null()) {
+			draw_kinds_.erase(it);
+			missing.push_back(kid);
+		}
+	}
+	if (!missing.is_empty()) {
+		res.push_back((int64_t)0);
+		res.push_back(missing);
+		return res;
+	}
+	const uint64_t gen = ++draw_gen_;
+	int64_t uploaded_bytes = 0;
+	const int64_t np = positions.size();
+	const int64_t ny = yaws.size();
+	const Vector3 *pptr = positions.ptr();
+	const float *yptr = yaws.ptr();
+	RenderingServer *rs = RenderingServer::get_singleton();
+	int64_t offset = 0;
+	for (int64_t ki = 0; ki < nk; ki++) {
+		const int64_t kid = kptr[ki];
+		const int64_t raw_n = std::max<int64_t>(0, cptr[ki]);
+		const int64_t n = std::min(raw_n, std::max<int64_t>(0, np - offset));
+		auto it = draw_kinds_.find(kid);
+		if (it == draw_kinds_.end()) {
+			offset += raw_n;
+			continue;
+		}
+		DrawKindReg &reg = it->second;
+		reg.last_seen_gen = gen;
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)reg.mmi_id));
+		if (mmi == nullptr) {
+			offset += raw_n;
+			continue;
+		}
+		Ref<MultiMesh> mm = mmi->get_multimesh();
+		if (mm.is_null()) {
+			offset += raw_n;
+			continue;
+		}
+		if (mm->get_instance_count() < n) {
+			mm->set_visible_instance_count(0);
+			mm->set_instance_count(std::max<int>((int)n, mm->get_instance_count() * 2));
+		}
+		const int64_t need = int64_t(mm->get_instance_count()) * STRIDE;
+		if (reg.buf.size() != need) {
+			reg.buf.resize(need);
+		}
+		if (n > 0) {
+			float *w = reg.buf.ptrw();
+			for (int64_t i = 0; i < n; i++) {
+				const int64_t idx = offset + i;
+				const float yaw = (idx < ny) ? yptr[idx] : 0.0f;
+				write_draw_slot(w + i * STRIDE, pptr[idx], reg.lift, yaw);
+			}
+			if (rs != nullptr) {
+				rs->multimesh_set_buffer(mm->get_rid(), reg.buf);
+			} else {
+				mm->set_buffer(reg.buf);
+			}
+			uploaded_bytes += int64_t(reg.buf.size()) * 4;
+		}
+		if (mm->get_visible_instance_count() != (int)n) {
+			mm->set_visible_instance_count((int)n);
+		}
+		reg.last_vis = (int)n;
+		offset += raw_n;
+	}
+	for (auto &kv : draw_kinds_) {
+		DrawKindReg &reg = kv.second;
+		if (reg.last_seen_gen == gen || reg.last_vis == 0) {
+			continue;
+		}
+		MultiMeshInstance3D *mmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id((int64_t)reg.mmi_id));
+		if (mmi != nullptr) {
+			Ref<MultiMesh> mm = mmi->get_multimesh();
+			if (mm.is_valid() && mm->get_visible_instance_count() != 0) {
+				mm->set_visible_instance_count(0);
+			}
+		}
+		reg.last_vis = 0;
+	}
+	res.push_back(uploaded_bytes);
+	res.push_back(missing);
+	return res;
+}
+
+void BeltItemsNative::export_draw_buffers(Dictionary dst) const {
+	for (const auto &kv : draw_kinds_) {
+		if (!kv.second.buf.is_empty()) {
+			dst[kv.first] = kv.second.buf;
+		}
+	}
 }
 
 PackedFloat32Array BeltItemsNative::identity_buf(int cap) {
@@ -371,6 +776,13 @@ bool BeltItemsNative::has_needs_identity(int64_t mmi_id) const {
 void BeltItemsNative::clear_identity_tracking() {
 	needs_identity_.clear();
 	mmi_params_.clear();
+	invalidate_records_sync();
+}
+
+void BeltItemsNative::invalidate_records_sync() {
+	for (auto &kv : rec_regs_) {
+		kv.second.last_synced = false;
+	}
 }
 
 void BeltItemsNative::set_param_dedup(bool on) {
@@ -379,6 +791,7 @@ void BeltItemsNative::set_param_dedup(bool on) {
 	}
 	param_dedup_ = on;
 	mmi_params_.clear();
+	invalidate_records_sync();
 }
 
 void BeltItemsNative::register_records(int64_t key, int64_t mmi_id, int64_t smmi_id, int band, int variants,
@@ -435,7 +848,7 @@ void BeltItemsNative::unregister_records(int64_t key) {
 }
 
 int64_t BeltItemsNative::try_put_records(int64_t key, int base, int n, int cap, const AABB &bounds, int record_tex,
-		bool active_now, int lod_band_mask, bool want_shadow, int64_t p_epoch) {
+		bool active_now, int lod_band_mask, bool want_shadow, int64_t p_epoch, bool allow_fast_skip) {
 	if (p_epoch != rec_epoch_) {
 		rec_regs_.clear();
 		mmi_params_.clear();
@@ -446,7 +859,7 @@ int64_t BeltItemsNative::try_put_records(int64_t key, int base, int n, int cap, 
 	if (it == rec_regs_.end()) {
 		return -1;
 	}
-	const RecReg &r = it->second;
+	RecReg &r = it->second;
 	if (r.is_loading || r.active_now != active_now || (r.smmi_id != 0) != want_shadow) {
 		return -1;
 	}
@@ -465,8 +878,53 @@ int64_t BeltItemsNative::try_put_records(int64_t key, int base, int n, int cap, 
 		// 0 -> >0 transition when registered with dist_vis=false (e.g. from an n==0 apply): recompute dist subset in GDScript
 		return -1;
 	}
-	int64_t bytes = sync_records_mmi_ptr(mmi, base, n, cap, bounds, record_tex);
 	const bool mmi_vis = (n <= 0) ? false : (r.has_dist_lod ? r.dist_vis : !(r.is_lat_sub && !active_now));
+	if (allow_fast_skip && param_dedup_ && r.last_synced && r.last_base == base && r.last_n == n && r.last_cap == cap &&
+			r.last_tex == record_tex && r.last_bounds == bounds && r.last_lod_mask == lod_band_mask &&
+			needs_identity_.count(r.mmi_id) == 0) {
+		bool all_clean = true;
+		Ref<MultiMesh> mm = mmi->get_multimesh();
+		if (mm->get_instance_count() != cap || mm->get_visible_instance_count() != n ||
+				mm->get_custom_aabb() != bounds || mmi->is_visible() != mmi_vis) {
+			all_clean = false;
+		}
+		if (all_clean && r.smmi_id != 0) {
+			if (needs_identity_.count(r.smmi_id) > 0) {
+				all_clean = false;
+			} else {
+				MultiMeshInstance3D *smmi = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id(int64_t(r.smmi_id)));
+				Ref<MultiMesh> smm = (smmi != nullptr) ? smmi->get_multimesh() : Ref<MultiMesh>();
+				const bool smmi_vis = r.smmi_vis && n > 0;
+				if (smm.is_null() || smm->get_instance_count() != cap || smm->get_visible_instance_count() != n ||
+						smm->get_custom_aabb() != bounds || smmi->is_visible() != smmi_vis) {
+					all_clean = false;
+				}
+			}
+		}
+		if (all_clean && r.variants > 1) {
+			for (size_t vi = 0; vi < r.var_mmi_ids.size(); ++vi) {
+				const uint64_t vid = r.var_mmi_ids[vi];
+				if (needs_identity_.count(vid) > 0) {
+					all_clean = false;
+					break;
+				}
+				MultiMeshInstance3D *vm = Object::cast_to<MultiMeshInstance3D>(UtilityFunctions::instance_from_id(int64_t(vid)));
+				Ref<MultiMesh> vmm = (vm != nullptr) ? vm->get_multimesh() : Ref<MultiMesh>();
+				const bool vm_vis = (r.var_extra_lat[vi] != 0)
+						? (active_now && n > 0 && (lod_band_mask & 1) != 0)
+						: (active_now && n > 0);
+				if (vmm.is_null() || vmm->get_instance_count() != cap || vmm->get_visible_instance_count() != n ||
+						vmm->get_custom_aabb() != bounds || vm->is_visible() != vm_vis) {
+					all_clean = false;
+					break;
+				}
+			}
+		}
+		if (all_clean) {
+			return 0;
+		}
+	}
+	int64_t bytes = sync_records_mmi_ptr(mmi, base, n, cap, bounds, record_tex);
 	if (!param_dedup_ || mmi->is_visible() != mmi_vis) {
 		mmi->set_visible(mmi_vis);
 	}
@@ -519,6 +977,16 @@ int64_t BeltItemsNative::try_put_records(int64_t key, int base, int n, int cap, 
 				vm->set_visible(vm_vis);
 			}
 		}
+	}
+	r.last_synced = true;
+	r.last_base = base;
+	r.last_n = n;
+	r.last_cap = cap;
+	r.last_tex = record_tex;
+	r.last_lod_mask = lod_band_mask;
+	r.last_bounds = bounds;
+	if (!draw_kinds_.empty()) {
+		mark_draw_kind_dirty(key);
 	}
 	return bytes;
 }

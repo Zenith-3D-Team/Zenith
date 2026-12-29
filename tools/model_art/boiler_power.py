@@ -8,32 +8,16 @@ exact fittings.py fluid ports:
 - North steam outlet at (0.0, +1.0), normal (0, +1)
 
 Boiler adds the iconic NW tapered smokestack chimney, sloping south cast-iron firebox
-with 3 grate bars over glowing embers, SE header pipe, and constrained 12:24 draft damper.
+with three fire slots, a copper bypass and a raised steam return.
 Heat Exchanger removes the chimney and adds NW accumulator dome + blue/yellow sensor
 cables, twin copper serpentine radiator windows, central twin-tube copper heat-pipe
-connection matching nuclear.py at (0.0, -1.0), SE sight cap, and 12:24 steam valve gear.
+connection matching nuclear.py at (0.0, -1.0), SE sight cap and insulated pressure leads.
 """
-from math import cos, pi, sin, sqrt, tau
+from math import cos, sin, sqrt, tau
 
-from fittings import coupling
+from fittings import coupling, heat_pipe_junction
 from forge import Model, Z
-from mechanisms import (
-    check_gear_mesh,
-    crank_slider,
-    curved_pipe,
-    dome,
-    gear_wheel,
-    verify_crank_slider,
-)
-
-DURATION = 2.4
-MOD = 0.015
-N_PINION, N_WHEEL = 12, 24
-TURNS_PINION, TURNS_WHEEL = -2, 1
-CENTRES = 0.5 * MOD * (N_PINION + N_WHEEL)  # 0.27 tile
-THROW = 0.032
-ROD_LEN = 0.22
-ZERO = (0.0, 0.0, 0.0)
+from mechanisms import curved_pipe, dome
 
 
 def _rot_xy(x, y, facing):
@@ -97,8 +81,7 @@ class _RotPart:
         self._p.pipe(mat, self._pts(points), r, n)
 
 
-def _shared_drum_and_ports(p_raw, rp, facing, profile):
-    """Build Factorio's 3x2 horizontal grey-green thermal drum and 3 Zenith couplings."""
+def _thermal_ports(p_raw, facing, profile):
     # Exact fluid couplings matching Factorio W/E water (-1.5,-0.5)/(+1.5,-0.5) & N steam (0,+1.0).
     for (fx, fy), (nx, ny), is_ns in (
         ((-1.5, -0.5), (-1, 0), False),
@@ -110,203 +93,268 @@ def _shared_drum_and_ports(p_raw, rp, facing, profile):
         horiz = (facing % 2 == 1) if is_ns else (facing % 2 == 0)
         coupling(p_raw, face, (nx_r, ny_r), profile, horizontal=horiz)
 
-    # Heavy dark cast-iron plinth rails & cradle saddles along bottom of 3x2 footprint.
-    rp.box("iron", (0.0, -0.04, 0.11), (2.56, 1.62, 0.22))
-    for sx in (-0.88, 0.88):
-        rp.box("charcoal", (sx, -0.20, 0.24), (0.34, 1.24, 0.26))
-        rp.box("iron", (sx, -0.82, 0.16), (0.30, 0.26, 0.28))
 
-    # Main horizontal pressure barrel along X: centered slightly south of N port (y=-0.10, z=0.88).
-    bx0, bx1, by, bz, br = -0.98, 0.98, -0.10, 0.88, 0.68
-    rp.cyl("tarnish", (bx0, by, bz), (bx1, by, bz), br, 18, caps=False)
-    # Domed cast-iron/grey end bells tapering cleanly into W/E water inlet elbows.
-    for sx in (-1, 1):
-        x_in = sx * 0.98
-        x_mid = sx * 1.18
-        x_end = sx * 1.28
-        rp.cyl("grey", (x_in, by, bz), (x_mid, by, bz), br * 0.98, 16, r2=br * 0.72, caps=False)
-        rp.cyl("iron", (x_mid, by, bz), (x_end, by, bz), br * 0.72, 14, r2=br * 0.48)
-        # Flared elbow from end bell down & forward into the (sx*1.5, -0.5, 0.50) coupling socket.
-        curved_pipe(rp, "tarnish", [
-            (sx * 1.06, by - 0.12, bz - 0.24),
-            (sx * 1.20, -0.44, 0.54),
-            (sx * 1.30, -0.50, 0.50),
-        ], 0.31, n=12, bend_r=0.14, flanges=False)
+# Local centres of the client's working fire cards, including their 0.09 lift.
+FIRE = ((-.13,-.62,1.20), (-.04,-.64,1.58), (.23,-.50,1.07), (.25,-.66,1.49))
 
-    # Riveted circumferential drum bands + heavy longitudinal weld ribs.
-    for rx in (-0.86, -0.46, 0.46, 0.86):
-        rp.ring("iron", (rx - 0.03, by, bz), (rx + 0.03, by, bz), br + 0.035, br - 0.01, 18)
-        for k in range(10):
-            a = k * tau / 10
-            rp.box("rustic_steel", (rx, by + (br + 0.035) * cos(a), bz + (br + 0.035) * sin(a)),
-                   (0.03, 0.03, 0.03))
 
-    # North raised steam outlet dome & curved goose-neck elbow cleanly inside y<=0.96 into (0,+1.0,0.50).
-    rp.cyl("tarnish", (0.0, 0.14, 1.32), (0.0, 0.14, 1.72), 0.40, 14)
-    dome(rp, "rustic_steel", (0.0, 0.14, 1.72), 0.40, 0.18, segs=14, rings=3)
-    rp.ring("iron", (0.0, 0.14, 1.66), (0.0, 0.14, 1.74), 0.44, 0.34, 14)
-    curved_pipe(rp, "iron", [
-        (0.0, 0.24, 1.50),
-        (0.0, 0.62, 1.48),
-        (0.0, 0.64, 0.54),
-        (0.0, 0.80, 0.50),
-    ], 0.28, n=12, bend_r=0.18, flanges=False)
+def _fire_door(p, x, y, z):
+    # A recessed backing, two narrow irons and three visible slots. Keep the
+    # opening square to the barrel's shoulder, clear of the animated flame.
+    angle = -.73
+    def door(mat, dx, depth, height, size, bevel=0):
+        p.box(mat, (x+dx, y+depth*cos(angle)-height*sin(angle),
+                    z+depth*sin(angle)+height*cos(angle)), size, bevel, (angle,0,0))
 
-    # Right-side vertical pressure collector + NE steel pressure riser.
-    rp.cyl("tarnish", (0.80, -0.52, 0.24), (0.80, -0.52, 1.36), 0.19, 12)
-    rp.ring("iron", (0.80, -0.52, 0.92), (0.80, -0.52, 1.00), 0.22, 0.16, 10)
-    dome(rp, "iron", (0.80, -0.52, 1.36), 0.19, 0.11, segs=10, rings=2)
-    curved_pipe(rp, "rustic_steel", [(0.80, -0.52, 1.42), (0.80, 0.10, 1.42), (0.40, 0.36, 1.24)],
-                0.08, n=8, bend_r=0.12, flange_mat="iron")
+    door("iron", 0,.106,0, (.68,.156,.61), .055)
+    door("black", 0,.028,0, (.47,.04,.445), .026)
+    door("hot", 0,.012,0, (.34,.016,.35))
+    for sign in (-1,1):
+        door("gunmetal", sign*.22,-.016,0, (.093,.116,.51), .021)
+        door("gunmetal", 0,-.016,sign*.211, (.39,.116,.088), .018)
+        door("iron", sign*.058,-.046,0, (.036,.055,.365), .009)
+        for end in (-1,1):
+            door("rustic_brass", sign*.273,-.016,end*.16, (.048,.083,.073))
+
+
+def _boiler_shell(p, facing):
+    x, fy, fz = FIRE[facing]
+    y, z = fy+.445, fz-(.50, .58, .456, .56)[facing]
+    p.box("patina", (0,-.09,.134), (2.05,1.31,.26), .055)
+    for dx in (-.86,0,.86):
+        p.box("iron", (dx,-.18,.116), (.24,1.46,.232), .03)
+    p.box("iron", (0,y,z*.50), (1.88,1.04,z*.81), .075)
+    p.cyl("rustic_olive", (-.94,y,z), (.94,y,z), .554, 24)
+    for sign in (-1,1):
+        a = sign*.94
+        p.cyl("patina", (a,y,z), (sign*1.11,y,z), .56, 18, r2=.419)
+        p.cyl("iron", (sign*1.10,y,z), (sign*1.20,y,z), .42, 18, r2=.31)
+        # Flared water inlet into each end bell, retaining the original joint planes.
+        p.cyl("patina", (sign*.95,y,z), (sign*1.29,-.50,.50), .405, 14, r2=.29)
+        p.cyl("iron", (sign*1.23,-.50,.50), (sign*1.35,-.50,.50), .345, 14)
+        for u, r, mat in ((x+sign*.475,.587,"tarnish"),(sign*.91,.575,"iron")):
+            p.ring(mat, (u-.041,y,z), (u+.041,y,z), r, .545, 20)
+            for k in range(10):
+                t = k*tau/10
+                p.cyl("rustic_steel", (u,y+.56*cos(t),z+.56*sin(t)),
+                      (u,y+(r+.029)*cos(t),z+(r+.029)*sin(t)), .024, 6)
+        # Bolted inspection plug and the small bleed line on each end bell.
+        p.cyl("iron", (sign*1.17,y,z), (sign*1.244,y,z), .196, 12)
+        p.cyl("scale", (sign*1.24,y,z), (sign*1.275,y,z), .127, 10)
+        p.cyl("rustic_brass", (sign*1.27,y,z), (sign*1.31,y,z), .084, 6)
+        p.pipe("rustic_copper", [(sign*1.25,y,z), (sign*1.34,y,z+.07),
+                                (sign*1.34,y+.285,z+.09), (sign*1.25,y+.365,z+.065),
+                                (sign*1.05,y+.365,z)], .042, 7)
+        for v in (-.32,.28):
+            p.cyl("patina", (sign*1.14,v,.22), (sign*1.14,v,z), .122, 10)
+        # End returns, with clamps at the jacket and at the water casting.
+        u = sign*1.16
+        p.pipe("gunmetal", [(u,-.51,.66),(u,-.55,z+.19),(sign*1.08,-.47,z+.41),
+                            (sign*.94,-.27,z+.525),(sign*.88,.13,z+.46),
+                            (sign*.81,.31,z+.21)], .084, 9)
+        p.cyl("scale", (u,-.54,z+.10), (u,-.55,z+.18), .112, 10)
+        p.cyl("patina", (sign*.95,-.48,z+.39), (sign*1.06,-.48,z+.39), .111, 10)
+        # The side elevations show a broad water return wrapping the end plate.
+        curved_pipe(p, "tarnish", [(sign*1.15,.24,z+.04),(sign*1.26,.29,z-.06),
+                    (sign*1.28,.24,.45),(sign*1.28,-.10,.39),
+                    (sign*1.26,-.38,.50)], .136, n=9, bend_r=.083, flanges=False)
+    # A single rounded outlet rises out of the jacket and turns down to the steam socket.
+    curved_pipe(p, "tarnish", [(0,y+.28,z+.23),(0,.40,z+.31),(0,.644,z+.18),
+                (0,.684,.50),(0,.82,.50)], .294, n=14, bend_r=.16, bend_steps=3, flanges=False)
+    p.ring("iron", (0,.20,z+.292),(0,.29,z+.30),.341,.275,16)
+    _fire_door(p,x,fy,fz)
+    return y,z
 
 
 def build_boiler(facing=0, profile="zenith"):
-    suffix = ("", "-east", "-south", "-west")[facing]
-    m = Model("boiler" + suffix, seconds=DURATION)
-    rp = _RotPart(m.body, facing)
-    _shared_drum_and_ports(m.body, rp, facing, profile)
-
-    # Iconic NW smokestack chimney + lower exhaust manifold (compact to keep overhang <= 0.15).
-    cx, cy = -1.04, 0.56
-    rp.cyl("charcoal", (cx, cy, 0.24), (cx, cy, 1.06), 0.28, 12)
-    rp.cyl("iron", (cx, cy, 1.04), (cx, cy, 1.18), 0.31, 12)
-    rp.cyl("tarnish", (cx, cy, 1.18), (cx, cy, 2.24), 0.24, 14, r2=0.14, caps=False)
-    rp.ring("iron", (cx, cy, 2.20), (cx, cy, 2.30), 0.17, 0.105, 12)
-    rp.cyl("black", (cx, cy, 1.98), (cx, cy, 2.22), 0.105, 10)
-    # Curved flue duct joining boiler back into NW chimney base.
-    curved_pipe(rp, "charcoal", [(-0.56, 0.24, 0.92), (-0.86, 0.44, 0.92), (cx, cy, 0.86)],
-                0.19, n=10, bend_r=0.14, flanges=False)
-    # NW auxiliary bypass cylinder next to stack + twin copper/steel feed lines.
-    rp.cyl("tarnish", (-1.16, 0.10, 0.54), (-1.16, 0.10, 1.14), 0.16, 10)
-    dome(rp, "iron", (-1.16, 0.10, 1.14), 0.16, 0.09, segs=10, rings=2)
-    curved_pipe(rp, "rustic_copper", [(-0.76, -0.74, 0.52), (0.36, -0.74, 0.52), (0.64, -0.58, 0.72)],
-                0.048, n=8, bend_r=0.10, flange_mat="iron")
-    curved_pipe(rp, "rustic_steel", [(-0.82, -0.74, 0.82), (-0.82, 0.34, 1.38), (-0.36, 0.42, 1.38)],
-                0.045, n=8, bend_r=0.10, flange_mat="iron")
-
-    # Central south cast-iron firebox apron raised onto barrel shoulder with recessed ember grate & 3 grate bars.
-    rp.box("iron", (0.0, -0.66, 1.08), (0.70, 0.24, 0.56), rot=(0.34, 0.0, 0.0))
-    rp.box("black", (0.0, -0.74, 1.08), (0.48, 0.14, 0.38), rot=(0.34, 0.0, 0.0))
-    rp.box("hot", (0.0, -0.71, 1.08), (0.40, 0.06, 0.32), rot=(0.34, 0.0, 0.0))
-    for gx in (-0.13, 0.0, 0.13):
-        rp.box("charcoal", (gx, -0.80, 1.08), (0.048, 0.06, 0.36), rot=(0.34, 0.0, 0.0))
-    # Lower ash tray pocket & subtle ember pilot indicator.
-    rp.box("charcoal", (0.14, -0.74, 0.44), (0.44, 0.20, 0.26))
-    rp.box("hot", (0.20, -0.85, 0.46), (0.10, 0.02, 0.07))
-
-    # Visible front-south 12:24 draft-damper gear drive + oscillating ash-draft rocker arm.
-    pin_c = (-0.54, -0.74, 0.56)
-    whl_c = (-0.54 + CENTRES, -0.74, 0.56)
-    pin = m.part("BoilerPinion", pivot=_rot_xyz(pin_c, facing), axis=_rot_vec((0, -1, 0), facing),
-                 motion=lambda t: (ZERO, pi / N_PINION - 2 * tau * t))
-    rp_pin = _RotPart(pin, facing)
-    gear_wheel(rp_pin, pin_c, (0, -1, 0), N_PINION, MOD, 0.055, 0.05, spokes=0,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-
-    whl = m.part("BoilerGear", pivot=_rot_xyz(whl_c, facing), axis=_rot_vec((0, -1, 0), facing),
-                 motion=lambda t: (ZERO, tau * t))
-    rp_whl = _RotPart(whl, facing)
-    gear_wheel(rp_whl, whl_c, (0, -1, 0), N_WHEEL, MOD, 0.055, 0.14, spokes=4,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-
-    def damper_motion(t):
-        _, _, slide = crank_slider(t, 1, THROW, ROD_LEN)
-        return _rot_vec((slide * 1.4, 0.0, 0.0), facing), 0.0
-
-    damper = m.part("BoilerDamper", pivot=_rot_xyz((-0.14, -0.84, 0.48), facing),
-                    axis=_rot_vec((0, -1, 0), facing), motion=damper_motion)
-    rp_dmp = _RotPart(damper, facing)
-    rp_dmp.box("rustic_steel", (-0.14, -0.84, 0.48), (0.14, 0.06, 0.14))
-    rp_dmp.cyl("iron", (-0.30, -0.84, 0.48), (-0.06, -0.84, 0.48), 0.025, 6)
+    m = Model("boiler" + ("", "-east", "-south", "-west")[facing], bake_ao=True)
+    p = _RotPart(m.body, facing)
+    _thermal_ports(m.body, facing, profile)
+    y,z = _boiler_shell(p, facing)
+    # The tapered flue rises from the cast return on the west water box.
+    cx, cy = (-1.10,-1.00,-1.12,-1.03)[facing], (.42,.49,.33,.32)[facing]
+    top = (1.94,1.94,1.78,1.95)[facing]
+    p.cyl("iron", (cx,cy,.19), (cx,cy,z+.36), .224, 12)
+    p.cyl("patina", (cx,cy,z+.32), (cx,cy,top-.038), .19, 14, r2=.108, caps=False)
+    p.ring("gunmetal", (cx,cy,top-.048), (cx,cy,top), .125, .092, 14)
+    p.cyl("black", (cx,cy,top-.29), (cx,cy,top-.047), .094, 14)
+    for h in (z-.04,z+.31):
+        p.cyl("scale", (cx,cy,h), (cx,cy,h+.062), .246, 12)
+    p.pipe("iron", [(cx,cy,z),(-.88,.38,z),(-.80,.20,z)], .185, 10)
+    # Copper bypass around the firebox, with short ferrules at the bends.
+    p.pipe("rustic_copper", [(-1.05,cy,z+.19),(-.91,.26,z+.49),(-.845,-.19,z+.625),
+                             (-.84,-.69,z+.39),(-.80,-.842,z+.025),(-.73,-.857,z-.04),
+                             (.76,-.857,z-.04),(.83,-.824,z-.13),(.87,-.72,.37)], .042, 8)
+    for u in (-.68,-.29,.37,.72):
+        p.cyl("rustic_brass", (u-.04,-.857,z-.04),(u+.04,-.857,z-.04),.057,8)
+    p.cyl("iron", (.92,-.73,.15),(.92,-.73,z+.20), .136, 10)
+    p.pipe("tarnish", [(.92,-.73,z+.18),(.92,-.72,z+.43),(.90,-.62,z+.57),
+                       (.90,.19,z+.57),(.91,.34,z+.35),(.92,.34,z+.13)], .10, 10)
+    for h in (.29,z+.12):
+        p.cyl("rustic_steel", (.92,-.73,h),(.92,-.73,h+.059),.16,10)
+    p.box("iron", (0,-.744,.377), (1.25,.205,.306), .035)
+    for u in (-.42,0,.42):
+        p.box("patina", (u,-.854,.378), (.35,.036,.18), .017)
+        for dx in (-.12,.12):
+            p.cyl("rustic_steel", (u+dx,-.876,.38),(u+dx,-.91,.38),.025,6)
     return m
+
+
+def _radiator_window(p, x):
+    """Curved inset and return bends following the pressure vessel's outer skin."""
+    def skin(dx, a, radius):
+        return (x + dx, -0.08 + radius*sin(a), 0.81 + radius*cos(a))
+
+    # From the front shoulder over the crown. Surface winding points outwards.
+    angles = [-1.24 + i*0.20 for i in range(9)]
+    for a, b in zip(angles, angles[1:]):
+        p.face("black", [skin(-0.254, a, 0.682), skin(0.254, a, 0.682),
+                         skin(0.254, b, 0.682), skin(-0.254, b, 0.682)])
+    for edge in (-0.25, 0.25):
+        p.pipe("rustic_steel", [skin(edge, a, 0.691) for a in angles], 0.041, 6)
+    for a in (angles[0], angles[-1]):
+        p.cyl("rustic_steel", skin(-0.25, a, 0.691), skin(0.25, a, 0.691), 0.042, 6)
+    # Two nested U tubes with short heating elements at the base of each return.
+    for s in (-1, 1):
+        points = [(0.18, 0.33), (0.18, -0.02), (0.18, -0.38), (0.18, -0.66),
+                  (0.15, -0.75), (0.08, -0.75), (0.05, -0.66), (0.05, -0.38),
+                  (0.05, -0.02), (0.05, 0.33)]
+        p.pipe("rustic_copper", [skin(s*dx, a, 0.697) for dx, a in points], 0.023, 6)
+        p.pipe("rustic_copper", [skin(s*dx, a, 0.697) for dx, a in
+                                 ((0.18,-1.24), (0.18,-1.02), (0.15,-0.94),
+                                  (0.08,-0.94), (0.05,-1.02), (0.05,-1.24))], 0.023, 6)
+        p.cyl("hot", skin(s*0.15,-0.94,0.718), skin(s*0.08,-0.94,0.718), 0.008, 5)
 
 
 def build_heat_exchanger(profile="zenith"):
-    m = Model("heat-exchanger", seconds=DURATION)
+    m = Model("heat-exchanger", bake_ao=True)
     p = m.body
-    _shared_drum_and_ports(p, p, 0, profile)
+    _thermal_ports(p, 0, profile)
+    # Broad cast shoes under the two inspection covers and the heat junction.
+    for s in (-1,1):
+        p.box("iron",(s*.66,-.62,.109),(.85,.61,.218),.064)
+        p.box("tarnish",(s*.66,-.89,.129),(.255,.18,.258),.032)
+        p.cyl("iron",(s*1.12,-.53,.36),(s*1.12,-.53,.94),.256,12)
+        p.pipe("rustic_steel",[(s*.27,-.83,.16),(s*.47,-.83,.16),(s*.59,-.82,.23)],.053,7)
+    # Low saddle and rolled iron pressure shell. Keep all three pipe flange faces clear.
+    p.box("iron", (0, -0.115, 0.105), (2.21, 1.31, 0.21), 0.075)
+    p.cyl("tarnish", (-0.99,-0.08,0.81), (0.99,-0.08,0.81), 0.66, 24, caps=False)
+    for s in (-1, 1):
+        p.box("charcoal", (s*0.88,-0.12,0.24), (0.25,1.44,0.36), 0.052)
+        p.cyl("iron", (s*0.95,-0.08,0.81), (s*1.04,-0.08,0.81), 0.70, 24)
+        p.cyl("grey", (s*1.04,-0.08,0.81), (s*1.24,-0.08,0.81), 0.62, 20, r2=0.44)
+        p.cyl("iron", (s*1.24,-0.08,0.81), (s*1.30,-0.08,0.81), 0.27, 12, r2=0.21)
+        p.cyl("tarnish", (s*0.99,-0.35,0.61), (s*1.35,-0.50,0.50), 0.39, 14, r2=0.27)
+        p.ring("deck", (s*0.84,-0.08,0.81), (s*0.94,-0.08,0.81), 0.706, 0.649, 24)
+        for i in range(12):
+            a = tau*(i+0.5)/12
+            p.box("steel", (s*0.89, -0.08+0.71*sin(a), 0.81+0.71*cos(a)),
+                  (0.051, 0.050, 0.033), rot=(-a, 0, 0))
+        _radiator_window(p, s*0.545)
+        # Return from the top water jacket to each end bell.
+        p.pipe("rustic_steel", [(s*1.19,-0.46,0.70), (s*1.23,-0.52,1.13),
+                               (s*1.12,-0.44,1.37), (s*1.03,-0.17,1.48),
+                               (s*0.99,0.28,1.39), (s*0.95,0.42,1.14)], 0.072, 7)
+        p.cyl("iron", (s*1.22,-0.50,0.98), (s*1.23,-0.52,1.06), 0.104, 8)
 
-    # NW bulbous pressure accumulator dome & sensor manifolds (replacing boiler chimney).
-    p.cyl("tarnish", (-1.04, 0.44, 0.24), (-1.04, 0.44, 1.24), 0.28, 14)
-    dome(p, "tarnish", (-1.04, 0.44, 1.24), 0.28, 0.24, segs=14, rings=3)
-    p.cyl("iron", (-1.04, 0.44, 1.46), (-1.04, 0.44, 1.54), 0.12, 10)
-    curved_pipe(p, "tarnish", [(-0.98, -0.02, 0.88), (-1.04, 0.44, 0.88)], 0.20, n=10, bend_r=0.10, flanges=False)
-    # Blue and yellow braided control cables draping cleanly over the NW & top casing.
-    curved_pipe(p, "fulgora_blue", [(-1.02, 0.44, 1.48), (-0.64, 0.56, 1.62), (-0.32, 0.28, 1.42)],
-                0.032, n=6, bend_r=0.10, flanges=False)
-    curved_pipe(p, "rustic_yellow", [(0.16, 0.20, 1.56), (0.48, 0.20, 1.66), (0.72, -0.08, 1.42)],
-                0.030, n=6, bend_r=0.08, flanges=False)
-    curved_pipe(p, "fulgora_blue", [(-0.52, -0.66, 0.48), (0.36, -0.66, 0.44), (0.64, -0.58, 0.54)],
-                0.028, n=6, bend_r=0.08, flanges=False)
-    curved_pipe(p, "rustic_yellow", [(-0.52, -0.66, 0.56), (0.36, -0.66, 0.52), (0.64, -0.58, 0.62)],
-                0.028, n=6, bend_r=0.08, flanges=False)
+        # The exposed end cap carries a small bolted return and bleed tube.
+        p.cyl("iron", (s*1.19,-.09,.81), (s*1.315,-.09,.81), .211, 12)
+        p.cyl("rustic_brass", (s*1.31,-.09,.81), (s*1.346,-.09,.81), .106, 8)
+        curved_pipe(p,"tarnish", [(s*1.23,-.09,.81), (s*1.35,-.09,.86),
+                    (s*1.33,-.11,1.12), (s*1.21,-.13,1.28), (s*.98,-.12,1.44)],
+                    .079, n=8, bend_r=.08, flanges=False)
+        p.pipe("rustic_copper", [(s*1.29,-.08,.81), (s*1.35,.14,.82),
+                                (s*1.32,.27,.92), (s*1.18,.33,1.03), (s*1.03,.29,1.08)], .043, 7)
+        p.cyl("iron", (s*1.33,-.11,1.03), (s*1.33,-.11,1.095), .101, 8)
+        p.cyl("rustic_steel", (s*1.065,-.365,.53), (s*1.25,-.50,.50), .381, 14, r2=.34)
 
-    # Raised & enlarged twin serpentine copper radiator windows left & right of center on South barrel shoulder.
-    for sx in (-1, 1):
-        wx = sx * 0.56
-        p.box("iron", (wx, -0.58, 1.18), (0.54, 0.24, 0.62), rot=(0.42, 0.0, 0.0))
-        p.box("black", (wx, -0.64, 1.18), (0.44, 0.14, 0.50), rot=(0.42, 0.0, 0.0))
-        p.box("hot", (wx, -0.62, 1.18), (0.36, 0.06, 0.42), rot=(0.42, 0.0, 0.0))
-        # Serpentine copper coil hairpin tubes visible inside each glowing radiator window.
-        for dx in (-0.12, 0.0, 0.12):
-            p.cyl("rustic_copper", (wx + dx, -0.66, 0.98), (wx + dx, -0.82, 1.36), 0.038, 8)
-        p.cyl("rustic_copper", (wx - 0.12, -0.82, 1.36), (wx, -0.82, 1.36), 0.038, 8)
-        p.cyl("rustic_copper", (wx, -0.66, 0.98), (wx + 0.12, -0.66, 0.98), 0.038, 8)
+        # The end passages wrap well below the plug on both side elevations.
+        curved_pipe(p, "tarnish", [(s*1.05,.25,.86), (s*1.26,.34,.70),
+                    (s*1.28,.26,.44), (s*1.25,-.14,.365), (s*1.25,-.42,.51)],
+                    .174, n=10, bend_r=.125, flanges=False)
+        p.cyl("iron", (s*1.27,.30,.50), (s*1.27,.32,.585), .192, 10)
+        p.box("iron", (s*.715,.54,.16), (.78,.59,.32), .076)
+        p.box("tarnish", (s*.75,.735,.19), (.25,.27,.38), .036)
+        p.cyl("iron", (s*.71,.666,.46), (s*.71,.839,.46), .184, 10)
+        p.cyl("rustic_steel", (s*.71,.839,.46), (s*.71,.862,.46), .117, 8)
 
-    # Iconic central twin-tube copper heat-pipe manifold dropping from mid shoulder to (0.0, -1.0) at HP_Z=0.075.
-    p.box("rustic_steel", (0.0, -0.72, 1.04), (0.42, 0.18, 0.34), rot=(0.24, 0.0, 0.0))
-    for sx in (-0.09, 0.09):
-        curved_pipe(p, "rustic_copper", [
-            (sx, -0.74, 1.08),
-            (sx, -0.84, 0.72),
-            (sx, -0.86, 0.18),
-            (sx, -0.90, 0.08),
-            (sx, -1.00, 0.08),
-        ], 0.074, n=10, bend_r=0.10, flanges=False)
-    # Dark cast-iron ground heat-pipe clamp collar matching tools/models/nuclear.py.
-    p.box("iron", (0.0, -0.88, 0.10), (0.40, 0.12, 0.18))
-    # Copper glow status bar on front clamp block.
-    p.box("hot", (0.0, -0.95, 0.12), (0.24, 0.02, 0.08))
+    # The steam elbow drops to the north-facing coupling behind the drum.
+    curved_pipe(p, "rustic_steel", [(0,0.24,1.14), (0,0.62,1.02), (0,0.66,0.55),
+                                    (0,0.82,0.50)], 0.238, n=12, bend_r=0.22, flanges=False)
+    p.cyl("iron", (0,0.62,0.86), (0,0.63,0.79), 0.259, 12)
+    p.cyl("tarnish", (-1.065,0.405,0.20), (-1.065,0.405,1.11), 0.258, 12)
+    dome(p, "tarnish", (-1.065,0.405,1.11), 0.258, 0.18, segs=12, rings=3)
+    for z in (0.56, 0.90, 1.065):
+        p.cyl("iron", (-1.065,0.405,z), (-1.065,0.405,z+0.069), 0.282, 12)
+    p.cyl("steel", (-1.065,0.405,1.27), (-1.065,0.405,1.34), 0.11, 8)
+    p.box("deck", (0.73,0.46,0.69), (0.65,0.50,0.65), 0.08)
+    for i in range(4):
+        p.box("iron", (0.73,0.723,0.50+i*0.12), (0.47,0.046,0.06))
+    # The exposed sensor leads terminate in sockets at the edges of the jacket.
+    for i, mat in enumerate(("fulgora_blue","rustic_yellow")):
+        h = 0.58+i*0.075
+        s = 2*i-1
+        p.pipe(mat, [(s*0.63,-0.73,h), (s*0.51,-0.812,h), (s*0.37,-0.828,h+0.11),
+                     (s*0.26,-0.82,h+0.11), (s*0.20,-0.72,h+0.11)], 0.023, 6)
+        p.pipe(mat, [(s*1.02,0.42,1.25-i*0.25), (s*0.92,0.28,1.41),
+                     (s*0.82,0.20,1.425), (s*0.35,0.25,1.46), (s*0.19,0.10,1.41)], 0.025, 6)
+        p.cyl("iron", (s*0.19,0.10,1.39), (s*0.19,0.10,1.48), 0.055, 8)
 
-    # SE dark inspection port housing & SW micro-gauge block.
-    p.cyl("iron", (0.80, -0.72, 0.38), (0.80, -0.86, 0.38), 0.19, 12)
-    p.cyl("charcoal", (0.80, -0.84, 0.38), (0.80, -0.89, 0.38), 0.14, 12)
-    p.box("rustic_steel", (-0.64, -0.72, 0.42), (0.28, 0.18, 0.30))
+    # Twin copper feed follows the shoulder and lands square on the south heat joint.
+    p.box("iron", (0,-0.20,1.46), (0.49,0.47,0.18), 0.05)
+    p.box("deck", (0,-0.20,1.54), (0.37,0.35,0.09), 0.03)
+    for x in (-0.09, 0.09):
+        curved_pipe(p, "copper", [(x,-0.18,1.53), (x,-0.26,1.67), (x,-0.54,1.61),
+                                  (x,-0.82,1.30), (x,-0.895,0.91), (x,-0.895,0.16)],
+                    0.081, n=10, bend_r=0.12, bend_steps=2, flanges=False)
+        p.pipe("thermal_copper", [(x,-.50,1.695),(x,-.605,1.661),
+                                  (x,-.897,1.327),(x,-.976,.91),(x,-.976,.33)], .012, 6)
+        p.cyl("copper", (x,-0.895,0.30), (x,-0.895,0.37), 0.081, 10)
+        p.cyl("copper", (x,-0.895,0.81), (x,-0.895,0.87), 0.081, 10)
+    heat_pipe_junction(p, 0, -1, 0, -1)
+    p.box("iron", (0,-0.89,0.239), (0.435,0.206,0.10), 0.022)
+    p.box("hot", (0,-0.995,0.239), (0.24,0.009,0.039))
+    p.box("iron", (0,-0.827,1.18), (0.425,0.214,0.106), 0.022, (0.18,0,0))
+    p.cyl("iron", (0.72,-0.61,0.39), (0.72,-0.89,0.39), 0.245, 12)
+    p.ring("rustic_steel", (0.72,-0.89,0.39), (0.72,-0.948,0.39), 0.232, 0.17, 12)
+    p.cyl("black", (0.72,-0.89,0.39), (0.72,-0.908,0.39), 0.17, 12)
+    p.box("rustic_steel", (-0.67,-0.72,0.42), (0.36,0.34,0.55), 0.042)
+    for i in range(3):
+        p.box("black", (-0.67,-0.90,0.33+i*0.11), (0.24,0.025,0.052))
 
-    # Constrained rear-top 12:24 pressure relief valve gears & oscillating rocker arm.
-    pin_c = (-0.58, 0.56, 1.18)
-    whl_c = (-0.58 + CENTRES, 0.56, 1.18)
-    pin = m.part("HeatexPinion", pivot=pin_c, axis=(0, 1, 0),
-                 motion=lambda t: (ZERO, pi / N_PINION - 2 * tau * t))
-    gear_wheel(pin, pin_c, (0, 1, 0), N_PINION, MOD, 0.055, 0.05, spokes=0,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-    whl = m.part("HeatexGear", pivot=whl_c, axis=(0, 1, 0), motion=lambda t: (ZERO, tau * t))
-    gear_wheel(whl, whl_c, (0, 1, 0), N_WHEEL, MOD, 0.055, 0.14, spokes=4,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-
-    def rocker_motion(t):
-        return ZERO, 0.16 * sin(tau * t)
-
-    rocker = m.part("HeatexRocker", pivot=(-0.38, 0.44, 1.44), axis=(0, 1, 0), motion=rocker_motion)
-    rocker.beam("rustic_brass", (-0.38, 0.44, 1.44), (-0.16, 0.44, 1.56), 0.055, 0.055)
-    rocker.cyl("rustic_copper", (-0.16, 0.44, 1.56), (-0.16, 0.24, 1.56), 0.045, 8)
+    # The rear has a pipe and two insulated leads, not a powered transmission.
+    p.pipe("rustic_copper", [(-1.07,.50,1.19),(-.75,.53,1.19),(-.68,.54,1.05),
+                            (-.42,.54,1.05),(-.36,.41,1.14),(-.32,.25,1.19)], .057, 8)
+    for x in (-.89,-.59,-.46):
+        h = 1.19 if x < -.7 else 1.05
+        p.cyl("rustic_brass", (x-.036,.535,h), (x+.036,.535,h), .078, 8)
+    p.pipe("fulgora_blue", [(-1.18,.405,1.25),(-1.22,.48,1.34),(-1.08,.50,1.38),
+                            (-.92,.54,1.22),(-.62,.59,1.13),(-.52,.48,1.17)], .024, 7)
+    p.pipe("rustic_yellow", [(.79,.65,.99),(.65,.64,1.10),(.39,.51,1.26),
+                             (.21,.53,1.39),(.16,.32,1.48),(.16,.12,1.46)], .026, 7)
+    for dx in (-.13,.13):
+        for y in (-.33,-.07):
+            p.cyl("steel", (dx,y,1.578), (dx,y,1.614), .029, 6)
+    p.ring("rustic_brass", (.72,-.943,.39), (.72,-.958,.39), .207,.164,16)
+    for k in range(8):
+        a = tau*k/8
+        x,z = .72+.213*cos(a),.39+.213*sin(a)
+        p.cyl("steel", (x,-.94,z), (x,-.965,z), .022, 6)
     return m
 
 
-def _validate_shared():
-    gear_info = check_gear_mesh(N_PINION, N_WHEEL, MOD, CENTRES, TURNS_PINION, TURNS_WHEEL,
-                                phase1=pi / N_PINION)
-    slide_info = verify_crank_slider(1, THROW, ROD_LEN)
-    return {"gear_mesh": gear_info, "crank_slider": slide_info}
-
-
 def validate_boiler():
-    return _validate_shared()
+    # Nearest barrel skin to the centre of the working card.
+    gap = sqrt(.445**2 + .456**2) - .554
+    assert gap > .08 and min(z for _,_,z in FIRE) > 1
+    return {"fire_to_barrel":gap, "grate_slots":3}
 
 
 def validate_heat_exchanger():
-    return _validate_shared()
+    clearance = 2 * (.09 - .081)
+    assert clearance > 0
+    return {"thermal_tube_clearance": clearance}
 
 
 def validate():
-    return _validate_shared()
+    return {**validate_boiler(), **validate_heat_exchanger()}

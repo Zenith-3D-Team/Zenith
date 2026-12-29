@@ -940,6 +940,9 @@ def main() -> int:
     ap.add_argument("--json", default="")
     test_profile.add_arguments(ap)
     a = ap.parse_args()
+    if a.mode != "analyze":
+        import test_telemetry
+        test_telemetry.refuse_if_locked()
     profile_name = test_profile.chosen(a)
     # Only the live and walk runs start Zenith; stand-in and analyze have no client to give a profile.
     client_runs = a.mode == "live" or "walk" in a.aspects

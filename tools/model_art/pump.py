@@ -26,6 +26,7 @@ WELL = S[0] - W
 AXIS = (0, -1, 0)  # positive rotation raises the east end
 PERIOD = 40 / (60 * .5)  # 40 reference poses at half a frame per game tick
 ZERO = (0, 0, 0)
+START = -2 / 40  # The reference opens just before crank mid-stroke.
 
 
 def point(xz, lateral=0):
@@ -34,7 +35,7 @@ def point(xz, lateral=0):
 
 def linkage(t):
     """Upper/open branch of the two-circle intersection, continuous through TDC."""
-    phase = tau * t
+    phase = tau * (t + START)
     pin = (C[0] + R * cos(phase), C[1] + R * sin(phase))
     dx, dz = pin[0] - S[0], pin[1] - S[1]
     d, arm = hypot(dx, dz), hypot(*T)
@@ -61,7 +62,7 @@ def _plate(p, mat, coords, y0, y1):
 
 def _cranks(m):
     crank = m.part("BalancedCrank", pivot=point(C), axis=AXIS,
-                   motion=lambda t: (ZERO, tau*t))
+                   motion=lambda t: (ZERO, tau*(t+START)))
     links = m.part("TwinPitmans", pivot=point(C), axis=AXIS, motion=_pitman)
     x, z = C
     _axle(crank, "rustic_steel", C, -.38, .38, .087, 8, caps=False)
@@ -95,13 +96,13 @@ def _beam(m):
     x, z = S
     end = x+T[0], z+T[1]
     # Built-up I-section with two thicknesses of paint and a worn upper flange.
-    beam.box("rustic_green", point((x+.04, z+.236)), (2.28, .098, .244))
+    beam.box("green", point((x+.04, z+.236)), (2.28, .098, .244))
     for h in (.106, .369):
-        beam.box("rustic_green", point((x+.04, z+h)), (2.295, .244, .041), .009)
+        beam.box("green", point((x+.04, z+h)), (2.295, .244, .041), .009)
     beam.box("rustic_yellow", point((x-.02, z+.392)), (2.152, .056, .009))
     for u in (-.924, -.47, .477, .988, 1.157):
-        beam.box("rustic_green", point((x+u, z+.236)), (.042, .211, .223))
-    _plate(beam, "rustic_green", [(x-.22, z+.32), (x+.22, z+.32), (x+.119, z-.045),
+        beam.box("green", point((x+u, z+.236)), (.042, .211, .223))
+    _plate(beam, "green", [(x-.22, z+.32), (x+.22, z+.32), (x+.119, z-.045),
                            (x-.119, z-.045)], -.124, .124)
     _axle(beam, "iron", S, -.137, .137, .146, 12)
     _axle(beam, "rustic_steel", end, -.507, .507, .05, caps=False)
@@ -114,12 +115,21 @@ def _beam(m):
             [(-1.503, -.058), (-1.474, -.498), (-1.26, -.498), (-.999, -.058)],
             [(-1.503, -.058), (-1.448, -.058), (-1.448, .058), (-1.503, .058)],
             [(-1.252, -.058), (-.999, -.058), (-.999, .058), (-1.252, .058)]):
-        _plate(beam, "rustic_green", [(x+u, z+v) for u, v in poly], -.135, .135)
+        _plate(beam, "green", [(x+u, z+v) for u, v in poly], -.135, .135)
     for s in (-1, 1):
+        # Front and back flanges clamp the webs to the main beam.
+        for u in (-.876, -.495, .468, .941):
+            _axle(beam, "rust_smooth", (x+u,z+.234), s*.049, s*.065, .041, 7)
+            _axle(beam, "iron", (x+u,z+.234), s*.065, s*.077, .022, 6)
         for h in (-.297, .279):
             _axle(beam, "iron", (x-1.354, z+h), s*.135, s*.147, .069, 8)
             _axle(beam, "rustic_steel", (x-1.354, z+h), s*.147, s*.16, .04, 6)
         beam.box("rustic_yellow", point((x-1.343, z+s*.083)), (.22, .279, .026))
+    beam.box("green", point((x-1.318,z+.476)), (.257,.306,.069), .019)
+    beam.box("rustic_yellow", point((x-1.318,z+.517)), (.207,.264,.014))
+    for u in (-.072,.072):
+        beam.cyl("rustic_steel", point((x-1.318+u,z+.524)),
+                 point((x-1.318+u,z+.551)), .026, 6)
     return beam
 
 
@@ -130,7 +140,9 @@ def _rod(m):
     # The pin rides on the slot faces, the fork straddles the cheeks.
     _axle(rod, "rustic_chrome", (WELL, z), -.225, .225, .055, caps=False)
     for s in (-1, 1):
-        rod.box("rustic_steel", point((WELL, z-.405), s*.2), (.055, .043, .81))
+        rod.cyl("rustic_chrome", point((WELL, z-.819), s*.2), point((WELL,z),s*.2), .025, 8)
+        for h in (-.767, -.117):
+            rod.cyl("green", point((WELL,z+h),s*.2), point((WELL,z+h+.071),s*.2), .042, 8)
         _axle(rod, "iron", (WELL, z), s*.171, s*.233, .076)
         _axle(rod, "rustic_brass", (WELL, z), s*.233, s*.257, .043, 6)
     rod.box("iron", point((WELL, z-.819)), (.115, .473, .091), .014)
@@ -154,6 +166,10 @@ def _frame(p):
         _axle(p, "rustic_brass", S, side*.245, side*.268, .111)
         _axle(p, "black", S, side*.268, side*.292, .078, 8)
         _axle(p, "rustic_steel", S, side*.292, side*.314, .053, 6)
+        for h in (.708,1.744):
+            xx = -.272 if h < 1 else .286
+            _axle(p, "rustic_brass", (xx,h), side*.226, side*.308, .051, 8)
+        p.beam("green", point((-.264,.75),side*.265), point((.337,1.18),side*.245), .055)
     p.box("rustic_green", point((x, z-.342)), (.514, .544, .066), .014)
     p.box("rustic_yellow", point((x, z-.282), -.251), (.314, .02, .045))
     _axle(p, "rustic_steel", S, -.249, .249, .065, 8, caps=False)
@@ -171,6 +187,16 @@ def _frame(p):
     for dy in (.634, .755, .879, 1.016):
         _axle(p, "iron", (x, .492), dy-.019, dy+.019, .286, 12)
     _axle(p, "grille", (x, .492), 1.049, 1.067, .252, 12)
+    # Coupling and slotted cooling cover on the exposed motor end.
+    _axle(p, "iron", (x,.492), -.384, -.364, .184, 12)
+    for i in range(5):
+        a = tau*i/5
+        p.beam("rustic_green", point((x,.492),-.394),
+               point((x+.154*cos(a),.492+.154*sin(a)),-.394), .035)
+    _axle(p, "rustic_brass", (x,.492), -.415,-.391,.058,8)
+    p.box("green", point((x,1.008),-.235), (.566,.045,.099), .012)
+    for xx in (x-.217,x+.217):
+        _axle(p, "iron", (xx,1.008), -.258,-.278,.026,6)
     p.box("rustic_red", point((x, .759), .86), (.355, .273, .143), .026)
     p.pipe("rubber", [(.738, .796, .769), (.52, .796, .769), (.52, .796, .172), (.52, .434, .03)], .029, 6)
 
@@ -180,7 +206,9 @@ def _wellhead(p):
     # Well casing, tee, and packing gland conceal the rod at bottom dead centre.
     for a, b, r, mat in ((0, .21, .223, "iron"), (.21, .283, .241, "rustic_steel"), (.283, .874, .123, "rustic_green"),
                       (.449, .558, .165, "rustic_green"), (.799, .888, .158, "iron"), (.888, .985, .103, "rustic_brass")):
-        p.cyl(mat, point((x, a)), point((x, b)), r, 10)
+        p.ring(mat, point((x, a)), point((x, b)), r, .047, 10)
+    for h in (.604,.684,.764):
+        p.ring("iron", point((x,h)), point((x,h+.042)), .151,.116,10)
     for i in range(6):
         a = tau*i/6
         pos = x+.192*cos(a)
@@ -226,18 +254,40 @@ def _flowline(p, facing, profile):
     split = cap - .145
     dims = (.215, width) if horizontal else (width,.215)
     p.box("rustic_green", (x, y, split*.5), (*dims, split), .019)
-    p.box("rustic_red", (x, y, split+.072), (*dims,.146), .016)
+    p.box("red", (x, y, split+.072), (*dims,.146), .016)
     p.box("iron", (x, y, cap+.022), (dims[0]*.73,dims[1]*.73,.045))
+    for s in (-1, 1):
+        u,v = (x,y+s*width*.27) if horizontal else (x+s*width*.27,y)
+        p.cyl("rustic_brass", (u,v,cap+.044), (u,v,cap+.073), .037, 6)
     coupling(p, (x+.254*normal[0], y+.254*normal[1]), normal, profile, horizontal)
     # Independent support feet keep long horizontal runs off the ground.
     for a, b in route[1:-1:2]:
         p.box("iron", (a, b, .133), (.131, .125, .266))
+    # Return lines follow the different routing on each base sprite.
+    # Keep them outboard of the motor and below the walking mechanism.
+    returns = (
+        [(1,1.246), (-.246,1.246), (-.402,1.05), (-1.11,1.05), (WELL,.911)],
+        [(1.132,-1), (1.326,-.76), (1.326,.86), (1.035,1.18), (-.917,1.18), (WELL,.873)],
+        [(-1,-1.15), (-.62,-1.235), (1.03,-1.235), (1.335,-.96), (1.335,.91),
+         (1.048,1.18), (-.911,1.18), (WELL,.873)],
+        [(-1.137,1.), (-.881,1.19), (1.036,1.19), (1.332,.868), (1.332,-.952),
+         (1.105,-1.236), (-.98,-1.236), (WELL,-1.018)])
+    line = [(a,b,.443) for a,b in returns[facing]] + [(WELL,Y,.503)]
+    p.pipe("iron", line, .093, 10)
+    for a,b in zip(line,line[1:]):
+        if dist(a,b) < .59:
+            continue
+        for t in (.173,.785):
+            center = tuple(u+(v-u)*t for u,v in zip(a,b))
+            end = tuple(u+(v-u)*.048/dist(a,b) for u,v in zip(center,b))
+            p.cyl("rustic_steel", center, end, .134, 10)
+        ax,ay = (a[0]+b[0])/2, (a[1]+b[1])/2
+        p.box("iron", (ax,ay,.179), (.128,.128,.358))
     if facing == 0:
-        # A small pressure return runs back from the outlet regulator.
-        p.pipe("rust_smooth", [(1, 1.246, .193), (-.197, 1.246, .193), (-.402, 1.041, .193),
-                       (-1.11, 1.041, .193), (WELL, .911, .193), (WELL, Y, .193)], .059, 7)
-
-    elif facing == 3:
+        p.pipe("iron", [(-.336,-1.012,.338), (-.459,-1.22,.283),
+                        (-.776,-1.22,.283), (-.987,-1.304,.135)], .093, 8)
+        p.cyl("rust_smooth", (-.987,-1.304,.041), (-.987,-1.304,.174), .115, 10)
+    if facing == 3:
         # The west manifold leaves the south side clear for two transverse
         # hold-downs at the tower and gearbox, outboard of the crank sweep.
         for x in (-.348, .90):
@@ -245,11 +295,31 @@ def _flowline(p, facing, profile):
             p.cyl("rustic_steel", (x, -.738, .104), (x, -.738, .145), .05, 6)
 
 
+def _service_loop(p):
+    # Brass tees and handwheels between the well gland and the pressure gauge.
+    p.pipe("rustic_steel", [(WELL,Y,.495), (WELL,-.603,.495), (-1.098,-.766,.495),
+                            (-.677,-.766,.495), (-.546,-.612,.495), (-.546,.359,.495),
+                            (-.69,.494,.495), (-.797,.494,.495), (-.797,Y,.514)], .071, 8)
+    for x,y,h in ((-.677,-.766,.757), (-1.24,-.529,.729), (-.546,.28,.792)):
+        p.cyl("rustic_brass", (x,y,.39), (x,y,.594), .114, 10)
+        p.cyl("green", (x,y,.58), (x,y,h), .047, 8)
+        p.ring("iron", (x,y,h), (x,y,h+.034), .111, .083, 10)
+        for j in range(3):
+            a = tau*j/3
+            p.beam("rustic_steel", (x,y,h+.017), (x+.098*cos(a),y+.098*sin(a),h+.017), .023)
+    p.pipe("rustic_brass", [(-.546,-.51,.495), (-.546,-.51,.24),
+                            (-.546,-.766,.24), (-.677,-.766,.24), (-.677,-.766,.421)], .038, 6)
+    for x in (-.626,-.862):
+        p.cyl("iron", (x,-.766,.072), (x,-.766,.477), .051, 8)
+        p.cyl("iron", (x,-.766,0), (x,-.766,.085), .092, 8)
+
+
 def build(facing=0, profile="zenith"):
     m = Model("pumpjack"+("", "-east", "-south", "-west")[facing], seconds=PERIOD)
     _frame(m.body)
     _wellhead(m.body)
     _flowline(m.body, facing, profile)
+    _service_loop(m.body)
     _cranks(m)
     _beam(m)
     _rod(m)
@@ -280,5 +350,7 @@ def validate():
             sampled = max(sampled, dist(pin, avg), abs(dz-(a[3]+b[3])/2),
                           hypot(*T)*abs(angle-(a[1]+b[1])/2))
     assert worst < 1e-10 and sampled < .001
+    assert .036 < .047*cos(pi/10)
+    assert linkage(.25)[3] < linkage(0)[3] < linkage(.75)[3]
     return {"max_pitman_error":worst, "stroke":max(stroke)-min(stroke),
             "midkey_error":sampled, "min_insertion":.888-.306-max(stroke)}

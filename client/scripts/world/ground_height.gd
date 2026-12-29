@@ -65,6 +65,7 @@ const AREA_EDGE_PRIORITY := -1
 static var _image: Image
 static var _texture: ImageTexture
 static var _floats := PackedFloat32Array()
+static var _raw_data := PackedByteArray()
 static var _channels := 1
 static var _origin := Vector2.ZERO  # world x, z of the grid's first texel's corner
 static var _step := 1.0  # tiles per texel
@@ -95,6 +96,7 @@ static var _walk_at := 0
 static var _prev_image: Image
 static var _prev_texture: ImageTexture
 static var _prev_floats := PackedFloat32Array()
+static var _prev_raw_data := PackedByteArray()
 static var _prev_channels := 1
 static var _prev_origin := Vector2.ZERO
 static var _prev_step := 0.0
@@ -117,6 +119,9 @@ static var walk_usec := WALK_USEC
 ## frame the range grows, as before.
 static var walk_old := Switches.has("--ground-walk=old")
 const GROW_USEC := 3000
+const NATIVE_GROW_USEC := 1000
+## --gh-native-apply=off: legacy _floats copy in _apply_field, unsliced _prune_blocks, and same-frame GROW_USEC walk.
+static var native_apply := Switches.on("--gh-native-apply")
 ## The drawn nodes known (found once when the hills come, then each added one): walked in place of
 ## searching the whole tree each time the range moves. Freed ones dropped as a walk passes them.
 static var _known: Array = []
@@ -222,12 +227,15 @@ static func set_field(heights: Image, origin: Vector2, tiles_per_texel: float) -
 
 ## The field made shown: textures, globals, grid, range. `preset`: the block grid already built (async), else it is
 ## built here (a job waited for; the old way's on this thread).
-static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float, given: Variant, fade: float, preset: Variant, pre := -1) -> void:
+static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float, given: Variant, fade: float, preset: Variant, pre := -1, preset_data := PackedByteArray()) -> void:
+	var t_apply := Time.get_ticks_usec() if Probing.on and Probing.stamps_on else 0
 	var low_ground := _has_low(heights)
 	var size := Vector2i(heights.get_width(), heights.get_height())
 	var format := heights.get_format()
 	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
-	var floats := heights.get_data().to_float32_array()
+	var raw_data: PackedByteArray = preset_data if not preset_data.is_empty() else heights.get_data()
+	var skip_floats := native_apply and _blocks() != null
+	var floats := PackedFloat32Array() if skip_floats else raw_data.to_float32_array()
 	var new_way := set_mode != "old"
 	if not new_way and _flip:
 		_unflip()  # (tests switch ways: the old way knows the field in f3d_ground only)
@@ -238,16 +246,16 @@ static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float
 	if new_way and preset is Dictionary:
 		grid = preset
 	elif new_way:
-		job = _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, job_out)
+		job = _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, job_out, raw_data)
 	else:
-		grid = _build_grid(heights, origin, maxf(tiles_per_texel, 0.001), size)
+		grid = _build_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, raw_data)
 	Probing.add("gh_grid", tp)
 	tp = Time.get_ticks_usec()
 	# The new way: a fade puts the new field into the texture not shown and flips which one the shaders read
 	# as the field shown (one upload); without a fade the field shown's texture is updated in place.
 	var into_other := new_way and fade > 0.0 and _on and _image != null and _texture != null
 	if fade > 0.0:
-		_begin_fade(fade)
+		_begin_fade(fade, not native_apply)
 	elif _fading:
 		_end_fade()
 	Probing.add("gh_fade", tp)
@@ -272,6 +280,7 @@ static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float
 	tp = Time.get_ticks_usec()
 	_image = heights
 	_floats = floats
+	_raw_data = raw_data
 	_channels = channels
 	_size = size
 	_origin = origin
@@ -293,8 +302,11 @@ static func _apply_field(heights: Image, origin: Vector2, tiles_per_texel: float
 	_set_grid(grid, fade > 0.0)  # (before the range's walk, which holds nodes over the new grid)
 	Probing.add("gh_blocks", tp)
 	tp = Time.get_ticks_usec()
-	_measure(heights, given)
+	_measure(heights, given, raw_data)
 	Probing.add("gh_range", tp)
+	if t_apply > 0:
+		Probing.stamp_count("ground_apply")
+		Probing.stamp_add("ground_apply", t_apply)
 
 
 ## --gh-async-grid=off: the main thread waits for the block grid's job inside set_field (`w_gh_wait`, 12.8-21.9 ms
@@ -320,11 +332,13 @@ static func _async_submit(heights: Image, origin: Vector2, tiles_per_texel: floa
 		return true
 	var out := [null]
 	var size := Vector2i(heights.get_width(), heights.get_height())
-	var job := _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, out)
+	var raw_data: PackedByteArray = heights.get_data() if native_apply else PackedByteArray()
+	var job := _start_grid(heights, origin, maxf(tiles_per_texel, 0.001), size, out, raw_data)
 	if job < 0:
 		return false
 	field["job"] = job
 	field["out"] = out
+	field["raw_data"] = raw_data
 	_pend = field
 	var tree := Engine.get_main_loop() as SceneTree
 	if tree != null and not _gh_polling:
@@ -369,7 +383,8 @@ static func _gh_finish() -> void:
 	var f := _pend
 	_pend = {}
 	var tp := Time.get_ticks_usec()
-	_apply_field(f["heights"], f["origin"], float(f["tpt"]), f["given"], float(f["fade"]), f["grid"], int(f.get("staged", -1)))
+	var preset_data: PackedByteArray = f.get("raw_data", PackedByteArray())
+	_apply_field(f["heights"], f["origin"], float(f["tpt"]), f["given"], float(f["fade"]), f["grid"], int(f.get("staged", -1)), preset_data)
 	Probing.add("gh_async_apply", tp)
 	async_applied += 1
 	if not _queued.is_empty():
@@ -487,13 +502,13 @@ static func _unflip() -> void:
 
 ## The new way's block grid built on a job thread (GroundBlocksNative.build_par, its rows over --terrain-threads
 ## threads) while the texture is sent; the job's id (-1: no grid wanted, or no library) and its grid in out[0].
-static func _start_grid(heights: Image, origin: Vector2, step: float, size: Vector2i, out: Array) -> int:
+static func _start_grid(heights: Image, origin: Vector2, step: float, size: Vector2i, out: Array, raw_data := PackedByteArray()) -> int:
 	var lib := _blocks()
 	if lib == null or not (hill_blocks or version_blocks):
 		return -1
 	var format := heights.get_format()
 	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
-	var data := heights.get_data()  # the job's own copy (copy on write)
+	var data: PackedByteArray = raw_data if not raw_data.is_empty() else heights.get_data()  # the job's own copy (copy on write)
 	if not lib.has_method(&"build_par"):  # an older library: built here, as before
 		out[0] = lib.call(&"build", data, channels, size, origin, step, BLOCK)
 		return -1
@@ -512,9 +527,12 @@ static func clear() -> void:
 	if _fading:
 		_end_fade()
 	_async_drop()
+	_stop_prune_blocks()
 	_on = false
 	_image = null
 	_floats = PackedFloat32Array()
+	_raw_data = PackedByteArray()
+	_prev_raw_data = PackedByteArray()
 	_channels = 1
 	_sync_sampler()
 	_field += 1  # a measuring still running is for a field gone
@@ -528,12 +546,13 @@ static func clear() -> void:
 ## The field shown now becomes the one faded from (flat ground when none), and the texture it was
 ## in is kept for the fade; the new field goes into the spare texture (set_field). A fade begun
 ## while another runs starts from the field coming in (its last few frames skipped).
-static func _begin_fade(seconds: float) -> void:
+static func _begin_fade(seconds: float, sync_now := true) -> void:
 	if _on and _image != null and _texture != null and set_mode != "old":
 		# --ground-set (new): the field shown stays where it is and is faded from; set_field puts the new one
 		# into the other texture and flips f3d_ground_flip. No copy, no global texture set again.
 		_prev_image = _image
 		_prev_floats = _floats
+		_prev_raw_data = _raw_data
 		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
@@ -555,6 +574,7 @@ static func _begin_fade(seconds: float) -> void:
 				RenderingServer.global_shader_parameter_set(GLOBAL_PREV, _prev_texture)
 		_prev_image = _image
 		_prev_floats = _floats
+		_prev_raw_data = _raw_data
 		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
@@ -568,6 +588,7 @@ static func _begin_fade(seconds: float) -> void:
 		_prev_texture = _texture
 		_prev_image = _image
 		_prev_floats = _floats
+		_prev_raw_data = _raw_data
 		_prev_channels = _channels
 		_prev_origin = _origin
 		_prev_step = _step
@@ -579,6 +600,7 @@ static func _begin_fade(seconds: float) -> void:
 	else:
 		_prev_image = null
 		_prev_floats = PackedFloat32Array()
+		_prev_raw_data = PackedByteArray()
 		_prev_channels = 1
 		_prev_step = 0.0
 		RenderingServer.global_shader_parameter_set(GLOBAL_PREV_RECT, Vector4(0.0, 0.0, 0.0, 0.0))
@@ -601,7 +623,8 @@ static func _begin_fade(seconds: float) -> void:
 		var tree := Engine.get_main_loop() as SceneTree
 		if tree != null and not tree.process_frame.is_connected(_fade_on):
 			tree.process_frame.connect(_fade_on)
-	_sync_sampler()
+	if sync_now:
+		_sync_sampler()
 
 
 ## Once a frame while fading: how far the new field has come.
@@ -627,6 +650,7 @@ static func _end_fade() -> void:
 	_mix = 1.0
 	_prev_image = null
 	_prev_floats = PackedFloat32Array()
+	_prev_raw_data = PackedByteArray()
 	_prev_channels = 1
 	_prev_step = 0.0
 	_sync_sampler()
@@ -694,7 +718,7 @@ static func grow(box: AABB) -> AABB:
 ## are any and kept so as they change: for nodes whose bounds are known (a chunk's MultiMeshes), in
 ## place of the margin, which grows them every way. A node given bounds here gets them only here.
 ## An empty `flat` gives the node its own bounds back (and the margin).
-static func cull_box(node: GeometryInstance3D, flat: AABB) -> void:
+static func cull_box(node: GeometryInstance3D, flat: AABB, known_low := -1) -> void:
 	if flat.size == Vector3.ZERO:
 		if not node.has_meta(META_FLAT):
 			return
@@ -704,7 +728,7 @@ static func cull_box(node: GeometryInstance3D, flat: AABB) -> void:
 			_set_margin(node, cull_margin())
 		return
 	node.set_meta(META_FLAT, flat)
-	node.set_meta(META_LOW, _sits_low(node))
+	node.set_meta(META_LOW, (known_low > 0) if known_low >= 0 else _sits_low(node))
 	_set_margin(node, 0.0)
 	node.custom_aabb = _hill_box(node, flat)
 
@@ -718,11 +742,12 @@ static func holding() -> bool:
 ## A MeshInstance3D's bounds from its mesh, grown by the hills (cull_box); its own again while flat.
 ## Called when its mesh changes.
 ## `known` is the mesh's bounds when the caller has them from a worker (no synchronous get_aabb on the main thread).
-static func hold_mesh(node: MeshInstance3D, known := AABB()) -> void:
+## `known_low`: 0 = known not ground_low (skips material scan), 1 = ground_low, -1 = inspect materials.
+static func hold_mesh(node: MeshInstance3D, known := AABB(), known_low := -1) -> void:
 	if holding() and node.mesh != null:
-		cull_box(node, known if known.size != Vector3.ZERO else node.mesh.get_aabb())
+		cull_box(node, known if known.size != Vector3.ZERO else node.mesh.get_aabb(), known_low)
 	else:
-		cull_box(node, AABB())
+		cull_box(node, AABB(), known_low)
 
 
 ## Rounds the range out and, when that changed, gives every drawn node room for it: those made
@@ -769,7 +794,8 @@ static func _set_range(lo: float, hi: float) -> void:
 	if walk_old:
 		_walk_step(grows or flat)
 	else:
-		_walk_step(flat, GROW_USEC if grows else walk_usec)
+		var grow_budget := NATIVE_GROW_USEC if native_apply else GROW_USEC
+		_walk_step(flat, grow_budget if grows else walk_usec)
 	if _walk_at < _walk.size() and not tree.process_frame.is_connected(_walk_on):
 		tree.process_frame.connect(_walk_on)
 
@@ -798,7 +824,8 @@ static func _walk_step(all: bool, budget := -1) -> void:
 
 
 static func _walk_on() -> void:
-	_walk_step(false, GROW_USEC if not walk_old and _walk_at < _walk.size() and _growing else walk_usec)
+	var grow_budget := NATIVE_GROW_USEC if native_apply else GROW_USEC
+	_walk_step(false, grow_budget if not walk_old and _walk_at < _walk.size() and _growing else walk_usec)
 
 
 ## A node added while there are hills: given room, and known for the next walk.
@@ -873,12 +900,12 @@ static func _set_margin(g: GeometryInstance3D, want: float) -> void:
 ## player builds, and each measuring was a 15 ms high-priority job beside the belts' own. The first
 ## field measured gives everything room for REACH until its heights are measured; a later one keeps
 ## the last field's range meanwhile.
-static func _measure(heights: Image, given: Variant = null) -> void:
+static func _measure(heights: Image, given: Variant = null, raw_data := PackedByteArray()) -> void:
 	_field += 1
 	if given is Vector2 and is_finite(given.x) and is_finite(given.y):
 		_use_range(given.x, given.y)
 		return
-	var data := heights.get_data()
+	var data: PackedByteArray = raw_data if not raw_data.is_empty() else heights.get_data()
 	var channels := 3 if heights.get_format() == Image.FORMAT_RGBF else 1
 	if heights.get_width() * heights.get_height() <= MEASURE_NOW:
 		var r := _range_of(data, channels)
@@ -1050,8 +1077,12 @@ static func _sync_sampler() -> void:
 		lib.call(&"clear_field")
 		return
 	var has_prev := _prev_image != null
-	lib.call(&"set_field", true, _image.get_data(), _channels_of(_image), _origin, _step, _size,
-		_prev_image.get_data() if has_prev else PackedByteArray(),
+	var cur_data: PackedByteArray = _raw_data if not _raw_data.is_empty() else _image.get_data()
+	var prev_data: PackedByteArray = PackedByteArray()
+	if has_prev:
+		prev_data = _prev_raw_data if not _prev_raw_data.is_empty() else _prev_image.get_data()
+	lib.call(&"set_field", true, cur_data, _channels_of(_image), _origin, _step, _size,
+		prev_data,
 		_channels_of(_prev_image) if has_prev else 1,
 		_prev_origin, _prev_step, _prev_size)
 
@@ -1062,13 +1093,14 @@ static func _blocks_hold() -> bool:
 
 
 ## A field's block grid (empty when neither switch wants it or there is no library).
-static func _build_grid(heights: Image, origin: Vector2, step: float, size: Vector2i) -> Dictionary:
+static func _build_grid(heights: Image, origin: Vector2, step: float, size: Vector2i, raw_data := PackedByteArray()) -> Dictionary:
 	var lib := _blocks()
 	if lib == null or not (hill_blocks or version_blocks):
 		return {}
 	var format := heights.get_format()
 	var channels := 3 if format == Image.FORMAT_RGBF else (2 if format == Image.FORMAT_RGF else 1)
-	return lib.call(&"build", heights.get_data(), channels, size, origin, step, BLOCK)
+	var data: PackedByteArray = raw_data if not raw_data.is_empty() else heights.get_data()
+	return lib.call(&"build", data, channels, size, origin, step, BLOCK)
 
 
 ## The field shown's grid becomes `grid` (empty: flat): blocks whose heights changed step their version and
@@ -1208,28 +1240,93 @@ static func _low_material(m: Material) -> bool:
 ## drop freed nodes, moved ones and repeats.
 static var _block_adds := 0
 static var _block_prune_at := 8192
+const PRUNE_BLOCKS_USEC := 500
+static var _prune_keys: Array = []
+static var _prune_at := 0
+static var _prune_total := 0
 
 
 static func _prune_blocks() -> void:
+	if native_apply:
+		_start_prune_blocks()
+		return
 	var total := 0
 	for k: Vector2i in _block_nodes.keys():
-		var kept: Array = []
-		var here := {}
-		for node: Variant in _block_nodes[k]:
-			if not is_instance_valid(node):
-				continue
-			var r: Variant = (node as Node).get_meta(META_BLOCKS, null)
-			var id := (node as Object).get_instance_id()
-			if r is Rect2i and (r as Rect2i).has_point(k) and not here.has(id):
-				here[id] = true
-				kept.append(node)
-		if kept.is_empty():
-			_block_nodes.erase(k)
-		else:
-			_block_nodes[k] = kept
-			total += kept.size()
+		total += _prune_one_block(k)
 	_block_adds = total
 	_block_prune_at = maxi(8192, total * 2)
+
+
+static func _prune_one_block(k: Vector2i) -> int:
+	var list: Variant = _block_nodes.get(k)
+	if list == null:
+		return 0
+	var kept: Array = []
+	var here := {}
+	for node: Variant in list as Array:
+		if not is_instance_valid(node):
+			continue
+		var r: Variant = (node as Node).get_meta(META_BLOCKS, null)
+		var id := (node as Object).get_instance_id()
+		if r is Rect2i and (r as Rect2i).has_point(k) and not here.has(id):
+			here[id] = true
+			kept.append(node)
+	if kept.is_empty():
+		_block_nodes.erase(k)
+		return 0
+	_block_nodes[k] = kept
+	return kept.size()
+
+
+static func _start_prune_blocks() -> void:
+	if _prune_at < _prune_keys.size():
+		return
+	_prune_keys = _block_nodes.keys()
+	_prune_at = 0
+	_prune_total = 0
+	if _prune_keys.is_empty():
+		_block_adds = 0
+		_block_prune_at = 8192
+		return
+	_block_prune_at = maxi(_block_prune_at, _block_adds + 4096)
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree == null:
+		_prune_blocks_step(1 << 30)
+		return
+	if not tree.process_frame.is_connected(_prune_blocks_on):
+		tree.process_frame.connect(_prune_blocks_on)
+
+
+static func _prune_blocks_on() -> void:
+	_prune_blocks_step(PRUNE_BLOCKS_USEC)
+
+
+static func _prune_blocks_step(budget_usec: int) -> void:
+	var t0 := Time.get_ticks_usec()
+	var n := _prune_keys.size()
+	while _prune_at < n:
+		var k: Vector2i = _prune_keys[_prune_at]
+		_prune_at += 1
+		_prune_total += _prune_one_block(k)
+		if (_prune_at & 15) == 0 and Time.get_ticks_usec() - t0 >= budget_usec:
+			return
+	_block_adds = _prune_total
+	_block_prune_at = maxi(8192, _prune_total * 2)
+	_stop_prune_blocks()
+
+
+static func _stop_prune_blocks() -> void:
+	_prune_keys = []
+	_prune_at = 0
+	_prune_total = 0
+	var tree := Engine.get_main_loop() as SceneTree
+	if tree != null and tree.process_frame.is_connected(_prune_blocks_on):
+		tree.process_frame.disconnect(_prune_blocks_on)
+
+
+## Whether a sliced _prune_blocks pass is still draining across frames (tests).
+static func pruning_blocks() -> bool:
+	return _prune_at < _prune_keys.size()
 
 
 ## Nodes over blocks `keys` held again, a slice a frame (`grows`: the bigger slice, their room may have grown).
@@ -1298,8 +1395,9 @@ static func _walk_block(k: Vector2i, seen: Dictionary, sliced: bool) -> void:
 ## culling box follows them). Off by default (night-perf iteration 7: the spikes went, worst 2.8 ms, but the
 ## slices' 1.5 ms frames added frames over 16.7 ms on the fly). Off: walked and the first GROW_USEC slice held in
 ## set_field's frame, as before.
-static var blocks_slice := Switches.value("--gh-blocks-slice", "off") == "on"
+static var blocks_slice := Switches.on("--gh-blocks-slice", native_apply)
 const BLOCKS_SLICE_USEC := 1500
+const NATIVE_BLOCKS_SLICE_USEC := 1000
 ## Changed blocks still to walk (sliced), from _rk_at on, and the ids queued from them (-> index in _re).
 static var _rk: Array = []
 static var _rk_at := 0
@@ -1315,10 +1413,11 @@ static func _re_start() -> void:
 static func _re_on() -> void:
 	if blocks_slice and (_rk_at < _rk.size() or _re_grow):
 		var tq := Time.get_ticks_usec()
-		_re_step(BLOCKS_SLICE_USEC)
+		_re_step(NATIVE_BLOCKS_SLICE_USEC if native_apply else BLOCKS_SLICE_USEC)
 		Probing.add("gh_b_slice", tq)
 		return
-	_re_step(GROW_USEC if _re_grow else walk_usec)
+	var grow_budget := NATIVE_GROW_USEC if native_apply else GROW_USEC
+	_re_step(grow_budget if _re_grow else walk_usec)
 
 
 static func _re_step(budget: int) -> void:
@@ -1372,11 +1471,13 @@ static func tile_step() -> float:
 
 ## The height under a world point (x east, z south), in tiles. The same sum as the shaders'.
 static func at(x: float, z: float) -> float:
-	if not _on or _floats.is_empty():
+	if not _on or _image == null:
 		return 0.0
 	var lib := _blocks()
 	if lib != null:
 		return float(lib.call(&"sample_at", x, z, _mix))
+	if _floats.is_empty():
+		return 0.0
 	var h := _at_in_floats(_floats, _channels, _origin, _step, _size, x, z)
 	if _mix < 1.0:
 		var p := _at_in_floats(_prev_floats, _prev_channels, _prev_origin, _prev_step, _prev_size, x, z) if not _prev_floats.is_empty() else 0.0
@@ -1390,8 +1491,14 @@ static func at(x: float, z: float) -> float:
 static func sample_state() -> Array:
 	var on := _on and _image != null
 	var prev := on and _prev_image != null
-	return [on, _image.get_data() if on else PackedByteArray(), _image.get_format() if on else Image.FORMAT_RF,
-		_origin, _step, _size, _prev_image.get_data() if prev else PackedByteArray(),
+	var cur_data: PackedByteArray = PackedByteArray()
+	if on:
+		cur_data = _raw_data if not _raw_data.is_empty() else _image.get_data()
+	var prev_data: PackedByteArray = PackedByteArray()
+	if prev:
+		prev_data = _prev_raw_data if not _prev_raw_data.is_empty() else _prev_image.get_data()
+	return [on, cur_data, _image.get_format() if on else Image.FORMAT_RF,
+		_origin, _step, _size, prev_data,
 		_prev_image.get_format() if prev else Image.FORMAT_RF, _prev_origin, _prev_step, _prev_size]
 
 
@@ -1404,12 +1511,14 @@ static func mix_now() -> float:
 ## ground without its cliffs' terraces, how near a cliff 0-1). A field of one channel gives its
 ## height twice; one of one or two channels 0 for the third.
 static func at3(x: float, z: float) -> Vector3:
-	if not _on or _floats.is_empty():
+	if not _on or _image == null:
 		return Vector3.ZERO
 	var lib := _blocks()
 	if lib != null:
 		var g_nat: Vector3 = lib.call(&"sample_at3", x, z, _mix)
 		return g_nat
+	if _floats.is_empty():
+		return Vector3.ZERO
 	var g := _at3_in_floats(_floats, _channels, _origin, _step, _size, x, z)
 	if _mix < 1.0:
 		var p := _at3_in_floats(_prev_floats, _prev_channels, _prev_origin, _prev_step, _prev_size, x, z) if not _prev_floats.is_empty() else Vector3.ZERO
@@ -1459,23 +1568,51 @@ static func terrace_near(x: float, z: float) -> float:
 	return d
 
 
+## The shelf behind Nauvis's thin cliffs (the shaders' cliff_shelf, with the same three numbers), a model's part below
+## CLIFF_SHELF_FROM: `y` is a code there, from CLIFF_SHELF_LIP (in the drawn ground) to CLIFF_SHELF_TOP (just under the
+## level of the high ground). With next to no terrace it stays buried.
+const CLIFF_SHELF_FROM := -0.5
+const CLIFF_SHELF_TOP := -0.6
+const CLIFF_SHELF_LIP := -1.0
+
+
+static func cliff_shelf(y: float, high: float, low: float, terrace: float) -> float:
+	var share := clampf((y - CLIFF_SHELF_LIP) / (CLIFF_SHELF_TOP - CLIFF_SHELF_LIP), 0.0, 1.0)
+	var top := lerpf(high - 0.1 - 0.06 * terrace, maxf(high - 0.1, low + terrace - 0.03), share)
+	return lerpf(low + y, top, smoothstep(0.1, 0.3, terrace))
+
+
 ## Where a cliff's vertex `y` tiles over its model's ground stands (the shaders' cliff_seat): on the
 ## low ground, grown with a terrace taller than 2 tiles (never smaller than Factorio's), never more
 ## than 0.1 tile under the high ground. Flat ground or no cliffs near: low + y, as before.
 static func cliff_seat(y: float, high: float, low: float, terrace: float) -> float:
+	if y < CLIFF_SHELF_FROM:
+		return cliff_shelf(y, high, low, terrace)
 	var f := maxf(1.0, terrace * 0.5)
 	return maxf(low + y * f, high - 0.1)
 
 
+## As cliff_seat for a cliff with a low scree foot (the shaders' cliff_wall_seat): 0 to 1 tile over the model's
+## ground it rides just over the drawn ground, so a terrace's ramp in front of the face stays under it; not from 0.7
+## of the way up the terrace on (rock buried behind the face).
+static func cliff_wall_seat(y: float, high: float, low: float, terrace: float) -> float:
+	if y < CLIFF_SHELF_FROM:
+		return cliff_shelf(y, high, low, terrace)
+	var f := maxf(1.0, terrace * 0.5)
+	var over := 0.04 + 0.3 * y if y >= 0.0 and y <= 1.0 and high - low <= 0.7 * terrace else -0.1
+	return maxf(low + y * f, high + over)
+
+
 ## The drawn height of a cliff model's point at world (x, z), `y` tiles over its model's ground: the
-## CPU twin of the shaders' ground_lift_cliff (--cliff-fit=off: on the low ground, as before).
-static func cliff_lift(x: float, y: float, z: float) -> float:
+## CPU twin of the shaders' ground_lift_cliff (--cliff-fit=off: on the low ground, as before). `scree`: of
+## ground_lift_cliff_wall (a material's cliff_wall: the generated wall, Placeholders' Nauvis pieces).
+static func cliff_lift(x: float, y: float, z: float, scree := false) -> float:
 	if not _on or _image == null:
 		return y
 	var g := at3(x, z)
 	if not cliff_fit:
 		return y + g.y
-	return cliff_seat(y, g.x, g.y, terrace_near(x, z))
+	return cliff_wall_seat(y, g.x, g.y, terrace_near(x, z)) if scree else cliff_seat(y, g.x, g.y, terrace_near(x, z))
 
 
 ## How near a cliff the ground is (0-1, a field's third channel), as the terrain's tint reads it.

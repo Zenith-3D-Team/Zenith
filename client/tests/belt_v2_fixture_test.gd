@@ -6,6 +6,13 @@ extends SceneTree
 ##       [--margin=<ticks>] [--stations=A,U,...] [--out=<file.json>] [--min-same=<pct>] [--compare-only]
 ##       [--key=<lane key>] [--lines=<n>] [--coherence] [--flag=<an adapter switch, e.g. --belt-v2-ring-seam=off>]
 ##       [--no-ie] (the recorded ie / pku left out; fed by default, as the live client)
+##       [--fail-fast | --no-fail-fast] [--ff-warmup=<scored ticks, 300>] [--max-ticks=<scored ticks>]
+##
+## With a pass limit (--min-same) the run stops as soon as it has failed: at the first ledger break, or a same % that
+## stays FF_MARGIN points under the limit for FF_HOLD scored ticks (counted once --ff-warmup ticks are scored and 500
+## reads compared: the running total can still recover from less). At the end the exact limit decides.
+## --no-fail-fast: the whole stream, for the full numbers. --fail-fast without a limit: stops on a ledger break. --max-ticks cuts the run short: INVALID (exit 3),
+## never a pass.
 ##
 ## The fixture (tools/belt_truth.py --record, art-src/belt-fixtures/<name>, git-ignored): `stream.bin` (every datagram
 ## the bridge sent the recorded client), `fixture.json` (each station's tick window) and per station
@@ -18,7 +25,7 @@ extends SceneTree
 ## --compare-only: the engine runs free from its snapshots (reads classified, nothing written). --key: that lane's
 ## truth and engine items every 30 ticks. --lines=<n>: the n lines with the most item-ticks off.
 ## Nothing is drawn. Exit 0 also when the fixture isn't there (SKIP); 1 on a ledger break or, with --min-same, a
-## same % under it.
+## same % under it; 3 when --max-ticks cut a run that had not failed.
 
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
@@ -79,6 +86,17 @@ var gpu_parity := false
 var gp_frames := 3
 var gp_max_ticks := 0
 var gp_ticks_done := 0
+## (the stop rules, the header above) scored ticks so far, and why the run stopped early
+var fail_fast := false
+var ff_warmup := 300
+var ff_min_same := -1.0
+var ff_reason := ""
+var ff_under := -1  # the scored tick the same % has been clearly under the limit since (-1: it isn't)
+const FF_MARGIN := 2.0
+const FF_HOLD := 300
+var max_ticks := 0
+var max_cut := false
+var scored_ticks := 0
 var gp_watch_uid := -1
 var gp_total_frames := 0
 var gp_tp_checked_frames := 0
@@ -219,6 +237,8 @@ func _init() -> void:
 	var out_path := ""
 	var min_same := -1.0
 	var compare_only := false
+	var ff_asked := false
+	var ff_off := false
 	for a in args.slice(1):
 		if a == "--router-parity":
 			par_rt = RefCounted.new()  # (made below)
@@ -282,6 +302,14 @@ func _init() -> void:
 			min_same = a.get_slice("=", 1).to_float()
 		elif a == "--compare-only":
 			compare_only = true
+		elif a == "--fail-fast":
+			ff_asked = true
+		elif a == "--no-fail-fast":
+			ff_off = true
+		elif a.begins_with("--ff-warmup="):
+			ff_warmup = maxi(0, a.get_slice("=", 1).to_int())
+		elif a.begins_with("--max-ticks="):
+			max_ticks = maxi(0, a.get_slice("=", 1).to_int())
 		elif a == "--score-window":
 			score_window = true
 		elif a.begins_with("--score-window="):
@@ -377,6 +405,8 @@ func _init() -> void:
 		else:
 			push_warning("belt_v2_fixture_test: unknown argument %s ignored" % a)
 			print("belt_v2_fixture_test: WARNING unknown argument %s ignored" % a)
+	fail_fast = not ff_off and (ff_asked or min_same >= 0.0)
+	ff_min_same = min_same
 	if not NativeLibrary.ensure() or not ClassDB.class_exists("BeltLinesNative"):
 		print("belt_v2_fixture_test: SKIP (no native library with BeltLinesNative)")
 		quit(0)
@@ -593,6 +623,36 @@ func _shift_chain(state: Dictionary, keys: Dictionary, chain: Array, first: int,
 	return true
 
 
+## The scored tick since which the same % has been clearly under the limit, or -1 (min_same < 0: no limit). `since`:
+## what the call before returned. It counts only after the warm-up: the first reads after a load are not the run's.
+static func under_since(since: int, min_same: float, warmup: int, scored: int, compared: int, same: float) -> int:
+	if min_same < 0.0 or scored < warmup or compared < 500 or same >= min_same - FF_MARGIN:
+		return -1
+	return since if since >= 0 else scored
+
+
+## Why a run with these numbers has already failed, or "".
+static func stop_reason(breaks: int, since: int, min_same: float, scored: int, same: float) -> String:
+	if breaks > 0:
+		return "ledger_breaks %d at scored tick %d" % [breaks, scored]
+	if since >= 0 and scored - since >= FF_HOLD:
+		return "same %.2f%% under %.2f%% - %.0f since scored tick %d" % [same, min_same, FF_MARGIN, since]
+	return ""
+
+
+## Whether the rest of the stream is left out.
+func _should_stop() -> bool:
+	if gp_max_ticks > 0 and gp_ticks_done >= gp_max_ticks:
+		return true
+	if fail_fast and ff_reason == "":
+		var same: float = ad.same_pct()
+		ff_under = under_since(ff_under, ff_min_same, ff_warmup, scored_ticks, int(ad.counters.get("compared", 0)), same)
+		ff_reason = stop_reason(int(ad.counters.get("ledger_breaks", 0)), ff_under, ff_min_same, scored_ticks, same)
+	if max_ticks > 0 and scored_ticks >= max_ticks:
+		max_cut = true
+	return ff_reason != "" or max_cut
+
+
 ## The recorded stream through the adapter, as belt_items.gd hands `bs` over; scored as it goes. Returns the updates.
 func _feed(path: String) -> int:
 	var data := FileAccess.get_file_as_bytes(path)
@@ -601,7 +661,7 @@ func _feed(path: String) -> int:
 	var parts_k := -1
 	var updates := 0
 	while o + 16 <= data.size():
-		if gp_max_ticks > 0 and gp_ticks_done >= gp_max_ticks:
+		if _should_stop():
 			return updates
 		var ln := data.decode_u32(o)
 		if o + 16 + ln > data.size():
@@ -623,14 +683,18 @@ func _feed(path: String) -> int:
 					_update(parts)
 					updates += 1
 					parts = []
+					if _should_stop():
+						break
 				_update([msg])
 				updates += 1
+				if _should_stop():
+					break
 				continue
 			if k != parts_k and not parts.is_empty():
 				_update(parts)
 				updates += 1
 				parts = []
-				if gp_max_ticks > 0 and gp_ticks_done >= gp_max_ticks:
+				if _should_stop():
 					break
 			parts_k = k
 			parts.append(msg)
@@ -638,9 +702,9 @@ func _feed(path: String) -> int:
 				_update(parts)
 				updates += 1
 				parts = []
-				if gp_max_ticks > 0 and gp_ticks_done >= gp_max_ticks:
+				if _should_stop():
 					break
-	if not parts.is_empty() and not (gp_max_ticks > 0 and gp_ticks_done >= gp_max_ticks):
+	if not parts.is_empty() and not _should_stop():
 		_update(parts)
 		updates += 1
 	return updates
@@ -1234,6 +1298,7 @@ func _score(upto_limit: int = -1) -> int:
 		if score_window and score_from >= 0 and t >= score_from and t <= score_to:
 			score_win_scored += 1
 		_score_tick(want[t], t)
+		scored_ticks += 1
 	eng.call("step_to", now)
 	if draw_on:
 		_draw_score(kept)
@@ -2658,8 +2723,13 @@ func _report(fx: Dictionary, updates: int, run_ms: int, out_path: String, min_sa
 		print("  score-window [%d..%d]: pre-route scored %d, window scored %d, window unscored %d" % [
 			score_from, score_to, score_pre_scored, score_win_scored, score_win_unscored])
 		fail = fail or score_win_unscored > 0 or (score_from >= 0 and score_win_scored == 0)
-	print("belt_v2_fixture_test: %s" % ("FAIL" if fail else "PASS"))
-	quit(1 if fail else 0)
+	if ff_reason != "":
+		print("  stopped early: %s (--no-fail-fast for the full numbers)" % ff_reason)
+		fail = true
+	elif max_cut:
+		print("  stopped early: --max-ticks=%d (scored %d)" % [max_ticks, scored_ticks])
+	print("belt_v2_fixture_test: %s" % ("FAIL" if fail else "INVALID" if max_cut else "PASS"))
+	quit(1 if fail else 3 if max_cut else 0)
 
 func _rc_engine_seq(line: int, uid: int, t: int) -> Array:
 	var out := []

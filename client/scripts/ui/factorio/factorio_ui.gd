@@ -82,6 +82,7 @@ const MapView := preload("res://scripts/ui/factorio/map_view.gd")
 const ZoomChargeBar := preload("res://scripts/ui/factorio/zoom_charge_bar.gd")
 const MapSearch := preload("res://scripts/ui/factorio/map_search.gd")
 const Controls := preload("res://scripts/player/controls.gd")
+const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const ItemPicker := preload("res://scripts/ui/factorio/item_picker.gd")
 const AltOverlay := preload("res://scripts/ui/factorio/alt_overlay.gd")
 const EntityInfo := preload("res://scripts/ui/factorio/entity_info.gd")
@@ -94,15 +95,19 @@ const ScheduleDialogs := preload("res://scripts/ui/factorio/schedule_dialogs.gd"
 const StatsWindow := preload("res://scripts/ui/factorio/stats_window.gd")
 const ShortcutBar := preload("res://scripts/ui/factorio/shortcut_bar.gd")
 const Alerts := preload("res://scripts/ui/factorio/alerts.gd")
+const AlertArrows := preload("res://scripts/ui/factorio/alert_arrows.gd")
 const NightVisionIcon := preload("res://scripts/ui/factorio/night_vision_icon.gd")
 const PerfWarning := preload("res://scripts/ui/factorio/perf_warning.gd")
 const FpsUps := preload("res://scripts/ui/factorio/fps_ups.gd")
 const TrainsWindow := preload("res://scripts/ui/factorio/trains_window.gd")
 const TrainWindow := preload("res://scripts/ui/factorio/train_window.gd")
 const DeathScreen := preload("res://scripts/ui/factorio/death_screen.gd")
+const WinScreen := preload("res://scripts/ui/factorio/win_screen.gd")
+const GoalFrame := preload("res://scripts/ui/factorio/goal_frame.gd")
 const PlayersWindow := preload("res://scripts/ui/factorio/players_window.gd")
 const ModelChooser := preload("res://scripts/ui/factorio/model_chooser.gd")
 const ModGui := preload("res://scripts/ui/factorio/mod_gui.gd")
+const ModShortcuts := preload("res://scripts/ui/factorio/mod_shortcuts.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
@@ -113,17 +118,21 @@ const FlyingItems := preload("res://scripts/ui/factorio/flying_items.gd")
 const PinsHud := preload("res://scripts/ui/factorio/pins_hud.gd")
 const EquipmentGrid := preload("res://scripts/ui/factorio/equipment_grid.gd")
 const PlannerUi := preload("res://scripts/ui/factorio/planner_ui.gd")
+const PlatformWindows := preload("res://scripts/ui/factorio/platform_windows.gd")
 const SpaceMap := preload("res://scripts/ui/factorio/space_map.gd")
 const Factoriopedia := preload("res://scripts/ui/factorio/factoriopedia.gd")
 const PinnedPage := preload("res://scripts/ui/factorio/pinned_page.gd")
 const NetworksWindow := preload("res://scripts/ui/factorio/networks_window.gd")
 const TechSlot := preload("res://scripts/ui/factorio/tech_slot.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
+const SurfaceCover := preload("res://scripts/ui/factorio/surface_cover.gd")
 const Info := preload("res://scripts/ui/factorio/info_text.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const RemoteFrame := preload("res://scripts/ui/factorio/remote_frame.gd")
 const BonusesWindow := preload("res://scripts/ui/factorio/bonuses_window.gd")
 const AlertsConfig := preload("res://scripts/ui/factorio/alerts_config.gd")
+const AlertOverview := preload("res://scripts/ui/factorio/alert_overview.gd")
 const AchievementsWindow := preload("res://scripts/ui/factorio/achievements_window.gd")
 const PermissionsWindow := preload("res://scripts/ui/factorio/permissions_window.gd")
 const DebugMenu := preload("res://scripts/ui/factorio/debug_menu.gd")
@@ -182,11 +191,16 @@ var stats: StatsWindow
 var trains_window: TrainsWindow
 ## The blueprint library (B), blueprint and planner windows (planner_ui.gd).
 var planners: PlannerUi
+var platform_windows := PlatformWindows.new()
 var space_map: SpaceMap
 var shortcuts: ShortcutBar
 var alerts: Alerts
+var alert_arrows: AlertArrows
 ## Factorio's respawn screen while the character is dead, and the players list.
 var death_screen: DeathScreen
+var win_screen: WinScreen
+## The scenario's goal, top left.
+var goal_frame: GoalFrame
 var players_window: PlayersWindow
 var model_chooser: ModelChooser
 var mod_gui: ModGui
@@ -206,12 +220,16 @@ var pedia: Factoriopedia
 var networks: NetworksWindow
 ## The remote view was started by the logistic networks window (it ends when that closes).
 var _networks_remote := false
+## The map view was opened by the logistic networks window, which closes it again (--networks-map).
+var _networks_map := false
 ## Factorio's "Remote view" frame round the map and the world seen from afar (remote_frame.gd).
 var remote_frame: RemoteFrame
 ## Factorio's game-wide windows opened from its tool bar (open_global): bonuses, alerts
 ## configuration, achievements, permissions, tips and tricks.
 var bonuses: BonusesWindow
 var alerts_config: AlertsConfig
+## What a click on an alert opens (alert_overview.gd).
+var alert_overview: AlertOverview
 var achievements: AchievementsWindow
 var permissions: PermissionsWindow
 var tips: TipsWindow
@@ -238,6 +256,10 @@ var to_map_bar: ZoomChargeBar = null
 ## The same bar for wheeling in at the closest zoom into first person, and out of it (--zoom-in-first-person).
 var to_fp_bar: ZoomChargeBar = null
 var _far_zoom_rig: Object = null
+## --loco-remote=off: a locomotive's window opens over the world where the player stands, as before.
+var loco_remote_on := Switches.on("--loco-remote")
+## The locomotive whose window started the remote view, 0 none.
+var _loco_remote := 0
 ## The mover remote view follows (remote_follow), 0 none.
 var _remote_follow := 0
 ## R4: locomotive unit currently being driven remotely (0 none) and its surface (0 character's).
@@ -248,19 +270,18 @@ var remote_drive_si := 0
 ## the hub, not the character. INF when not in a hub.
 var hub_at := Vector2.INF
 var _remote_label: Label
-var _surface_cover: ColorRect = null
-var _surface_cover_si := -1
-var _surface_cover_timer := 0.0
+var _surface_cover: SurfaceCover = null
 ## Runs a console command (main.gd: over RCON when the client started the server); see chat_window.gd.
 var run_command := Callable()
 ## Callable() -> bool: whether run_command reaches the server's console now (main.gd).
 var has_rcon := Callable()
+var save_world := Callable()  # /server-save (console_commands.gd)
 ## player_input.gd: its `cursor_item` and `hold(item)`. Untyped to avoid a preload cycle.
 var player: Node = null
 ## The HUD's status line: shown while not connected, otherwise only with F4.
 var status_label: Label = null
 var debug_overlay := false
-## Placed by layout() with the rest: the help (hud.gd, F1), the driving line, and main.gd's
+## Placed by layout() with the rest: the help (hud.gd), the driving line, and main.gd's
 ## platform panel (Space Age).
 var help_label: RichTextLabel = null
 ## The help's first line shown while it scrolls (the wheel over it, scroll_help).
@@ -286,6 +307,11 @@ static var stack_hand := not (Switches.has("--hand-stack=all"))
 ## B1: a quickbar key on an empty slot pipettes the world under the mouse too (_quickbar_key);
 ## `--quick-pipette=window`: only an item hovered in a window, as before.
 static var quick_pipette_world := not Switches.has("--quick-pipette=window")
+## The logistic networks window opens on the map view, as Factorio's (the logistic areas lit, a chosen network
+## in the middle). --networks-map=off: over the remote view of the world, as before.
+static var networks_map := Switches.on("--networks-map")
+## GUI pixels per tile the map shows a network at: zoomed out, so its area is seen.
+const NETWORKS_MAP_ZOOM := 1.0
 ## --ui-layout-dirty=on (the default) | off: layout() runs on a frame when what it reads (sizes, visibility, the window and
 ## panels' rects, the scale) differs from the last run's, and at least every UI_LAYOUT_EVERY frames. Off: every frame.
 static var layout_dirty := not Switches.has("--ui-layout-dirty=off")
@@ -342,6 +368,9 @@ var _auto_sort_containers_setting := true
 var _sort_due := false
 var _sort_pending := false
 var _sort_sent_ms := -100000
+## No sorting of the main inventory before this time (msec): a blueprint made with Alt+B is on its way into a slot.
+const SORT_HOLD_MS := 3000
+var _sort_hold_until := 0
 var _sort_counts := {}
 var _main_sig := 0
 var _trash_due := false
@@ -408,6 +437,9 @@ func _ready() -> void:
 	pins_hud.ui = self
 	add_child(pins_hud)
 	map_view.pin_click = pins_hud.map_pin
+	alert_arrows = AlertArrows.new()
+	alert_arrows.ui = self
+	add_child(alert_arrows)
 	minimap = Minimap.new()
 	minimap.cache = map_cache
 	minimap.model = model
@@ -440,7 +472,7 @@ func _ready() -> void:
 		var proto = world.protos.entity(id) if world != null else null
 		return proto.name if proto != null else ""
 	# A map tag's icon is any signal, as Factorio's: the tag dialog's last slot asks the chooser.
-	map_view.dialog.choose_icon = func(chosen: Callable) -> void: picker.choose(["item", "fluid", "virtual"], chosen)
+	map_view.dialog.choose_icon = func(chosen: Callable) -> void: picker.choose(SignalKit.kinds("map_tag"), chosen)
 	remote_frame = RemoteFrame.new()
 	remote_frame.map_view = map_view
 	add_child(remote_frame)
@@ -466,14 +498,20 @@ func _ready() -> void:
 	remote_frame.info_panel.drop_chosen.connect(_frame_drop)
 	remote_frame.info_panel.drop_cancelled.connect(func() -> void: _frame_drop(""))
 	var other_surface := func(si: int) -> void:
+		if _is_space_platform(si):
+			_enter_platform_3d(si)
+			return
 		if remote and si != viewing_si:
-			end_remote_view()
+			end_remote_view(true)
 			map_view.open(true)
 			map_view.show_surface(si)
 	map_view.surface_chosen.connect(other_surface)
-	# A surface chosen in the Surfaces panel while the space map shows: its map instead.
+	# A surface chosen in the Surfaces panel while the space map shows: its map (or 3D for a platform) instead.
 	var from_space := func(si: int) -> void:
 		if space_map.is_open():
+			if _is_space_platform(si):
+				_enter_platform_3d(si)
+				return
 			open_space_map(false)
 			open_map(true)
 			map_view.show_surface(si)
@@ -507,16 +545,21 @@ func _ready() -> void:
 	shortcuts.pressed.connect(_on_shortcut)
 	add_child(shortcuts)
 	model.research_changed.connect(func() -> void: shortcuts.update_unlocks(model.techs))
+	model.mod_shortcuts_changed.connect(shortcuts.update_mods)
 
 	alerts = Alerts.new()
 	alerts.model = model
 	alerts.show_at.connect(remote_view)
 	alerts.show_on_surface.connect(func(at: Vector2, si: int) -> void:
+		if _is_space_platform(si):
+			_enter_platform_3d(si, at)
+			return
 		if remote:
-			end_remote_view()
+			end_remote_view(true)
 		open_map(true)
 		map_view.look_at_on(si, at))
 	alerts.say.connect(hud_message)
+	alerts.hover_changed.connect(alert_arrows.show_entries)
 	minimap.alerts = alerts
 	map_view.alerts = alerts
 	add_child(alerts)
@@ -551,11 +594,26 @@ func _ready() -> void:
 	window.grid_clicked.connect(_on_grid_clicked)
 	add_child(window)
 	screen.slot_clicked.connect(_on_machine_slot)
+	screen.items_panel_toggled.connect(func(on: bool) -> void:
+		if window.remote_items_panel == null:
+			return
+		if on and screen.is_open() and screen.is_remote_view():
+			var on_ghost_pick := func(item_name: String, quality: String) -> void:
+				if player == null:
+					return
+				hand = {}
+				player.hold(item_name)
+				if player.get("cursor_quality") != null:
+					player.cursor_quality = quality if quality != "" else "normal"
+			window.remote_items_panel.open_for_ghost(on_ghost_pick, _unlocked_qualities)
+		else:
+			window.remote_items_panel.close())
 	var on_screen_open := func(open: bool) -> void:
 		if not open and str(_shift_drag.get("side", "")) == "machine":
 			_end_shift_drag()
 		if not open:
 			_clear_screen_sorts()
+		_loco_window_remote(open)
 	screen.opened_changed.connect(on_screen_open)
 	screen.slots_updated.connect(_note_screen_slots)
 	var on_open_network := func(id: int) -> void:
@@ -578,6 +636,7 @@ func _ready() -> void:
 	research = ResearchWindow.new()
 	research.model = model
 	research.close_requested.connect(close_all)
+	research.refused.connect(hud_refuse)
 	add_child(research)
 
 	stats = StatsWindow.new()
@@ -602,6 +661,9 @@ func _ready() -> void:
 	add_child(model_chooser)
 	screen.open_model = func(u: int, proto_name: String, proto_type: String) -> void:
 		model_chooser.open(u, proto_name, proto_type, player.get("world") if player != null else null)
+	screen.open_pedia = func(proto_name: String) -> void:
+		if pedia != null and proto_name != "":
+			pedia.open_page("entity", proto_name)
 	# Mods' windows from the real player's GUI (mod_gui.lua), beside Zenith's own windows.
 	mod_gui = ModGui.new()
 	mod_gui.anchors = {"controller_gui": window, "entity": screen}
@@ -609,6 +671,11 @@ func _ready() -> void:
 		var hud = get_parent()
 		if hud != null and hud.has_method("show_message"):
 			hud.show_message(text)
+	# What its minimaps and cameras look at: the 3D world and the map as Zenith has them now.
+	mod_gui.seen = func() -> Dictionary:
+		return {"world": player.get("world") if player != null else null, "movers": player.get("movers") if player != null else null,
+			"si": viewing_si if viewing_si != 0 else model.character_si, "cache": map_cache, "map_si": model.shown_surface(),
+			"me": character_on_map() if model.map_si == 0 else []}
 	add_child(mod_gui)
 	model.mod_gui_received.connect(mod_gui.handle)
 	# Factorio's own icon at the top left, where mods put their buttons in Factorio: the same as
@@ -645,9 +712,17 @@ func _ready() -> void:
 	fps_ups = FpsUps.new()
 	add_child(fps_ups)
 	move_child(perf_warning, factorio_button.get_index() + 1)
+	goal_frame = GoalFrame.new()
+	goal_frame.model = model
+	add_child(goal_frame)
+	move_child(goal_frame, mini(window.get_index(), factorio_button.get_index()))  # under every window
 	death_screen = DeathScreen.new()
 	death_screen.model = model
+	death_screen.shown.connect(close_body_windows)
 	add_child(death_screen)
+	win_screen = WinScreen.new()
+	win_screen.model = model
+	add_child(win_screen)
 	space_map = SpaceMap.new()
 	space_map.model = model
 	space_map.close_requested.connect(func() -> void: open_space_map(false))
@@ -655,12 +730,9 @@ func _ready() -> void:
 	add_child(space_map)
 	# Full screen where the map view is, under the HUD and the Remote view frame, as Factorio's.
 	move_child(space_map, map_view.get_index() + 1)
-	_surface_cover = ColorRect.new()
-	_surface_cover.name = "SurfaceSwitchCover"
-	_surface_cover.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	_surface_cover.color = Color(0.0, 0.0, 0.0, 1.0)
-	_surface_cover.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_surface_cover.visible = false
+	_surface_cover = SurfaceCover.new()
+	_surface_cover.world_of = func(): return player.get("world") if player != null else null
+	_surface_cover.wanted = func() -> int: return viewing_si if viewing_si != 0 else model.character_si
 	add_child(_surface_cover)
 	move_child(_surface_cover, map_view.get_index())
 	map_view.space_map_requested.connect(func() -> void: open_space_map(true))
@@ -672,10 +744,14 @@ func _ready() -> void:
 
 	bonuses = BonusesWindow.new()
 	alerts_config = AlertsConfig.new()
+	alert_overview = AlertOverview.new()
+	alert_overview.alerts = alerts
+	alert_overview.pins = pins_hud.pins
+	alerts.overview_requested.connect(open_global.bind("alert_overview"))
 	achievements = AchievementsWindow.new()
 	permissions = PermissionsWindow.new()
 	tips = TipsWindow.new()
-	for w in [bonuses, alerts_config, achievements, permissions, tips]:
+	for w in [bonuses, alerts_config, alert_overview, achievements, permissions, tips]:
 		w.model = model
 		add_child(w)
 	alerts_config.alerts = alerts
@@ -731,20 +807,46 @@ func _ready() -> void:
 	var on_pedia_index := func() -> void:
 		if picker != null and picker.is_open():
 			picker.refresh()
+		if window != null and window.remote_items_panel != null and window.remote_items_panel.is_open():
+			window.remote_items_panel.refresh()
 	model.pedia_index_changed.connect(on_pedia_index)
+	picker.signal_index = func() -> Array: return model.signal_index
+	picker.signal_groups = func() -> Array: return model.signal_groups
+	picker.ask_signals = model.request_signal_index
+	picker.qualities = func() -> Array: return model.planners.unlocked_qualities()
+	model.signal_index_changed.connect(picker.refresh)
+	if window.remote_items_panel != null:
+		window.remote_items_panel.items = picker.items
+		window.remote_items_panel.fluids = picker.fluids
+		window.remote_items_panel.entities = picker.entities
+		window.remote_items_panel.tiles = picker.tiles
+		window.remote_items_panel.map_entities = picker.map_entities
+		window.remote_items_panel.pedia_groups = picker.pedia_groups
+		window.remote_items_panel.pedia_index = picker.pedia_index
+		window.remote_items_panel.on_open = on_picker_open
 	add_child(picker)
 	planners = PlannerUi.new()
 	planners.ui = self
 	add_child(planners)
 	Slot.picture_for = planners.tip_picture  # a blueprint's tooltip draws its picture (K11)
 	Slot.picture_protos = _protos
+	RichText.armor_of = _armor_of
 	quickbar.record_view = planners.pin_view  # I3: a record slot shows its record as it is now
 	planners.library.changed.connect(quickbar.refresh)
 	model.planners.library_listed.connect(func(_src: String) -> void: quickbar.refresh())
 	move_child(picker, -1)  # the item chooser over the planner windows
+	platform_windows.name = "PlatformWindows"
+	platform_windows.plain = func(n: String) -> String: return str(MapView._plain_name(n)[0])
+	add_child(platform_windows)
+	map_view.platform_windows = platform_windows
+	screen.platform_windows = platform_windows
 	screen.model = model
+	model.planet_changed.connect(screen.refresh_chooser)
 	screen.picker = picker
+	chat.picker = picker
+	map_view.dialog.picker = picker
 	screen.held_item = held_item
+	screen.held_quality = held_quality
 	screen.stop_names = stop_names
 	screen.open_stats = func(kind: String, target: Dictionary) -> void: stats.toggle(kind, target)
 	screen.remote_follow = remote_follow
@@ -760,6 +862,7 @@ func _ready() -> void:
 			return ""
 		return await run_command.call(command)
 	chat.console.has_rcon = func() -> bool: return has_rcon.is_valid() and bool(has_rcon.call())
+	chat.console.save_world = func() -> bool: return save_world.is_valid() and bool(save_world.call())
 
 	# Its own layer, over the HUD and add-ons' windows, which the add-on host leaves shown when the
 	# interface is hidden (F11): the menu opens over a clean shot too, and is gone again when closed.
@@ -894,11 +997,8 @@ func _ready() -> void:
 
 func _process(delta: float) -> void:
 	var t0_ui := Time.get_ticks_usec()
-	if _surface_cover != null and _surface_cover.visible:
-		_surface_cover_timer -= delta
-		if _surface_cover_timer <= 0.0:
-			_surface_cover.visible = false
-			_surface_cover_si = -1
+	if _surface_cover != null:
+		_surface_cover.step(delta)
 	var iv: int = Kit.ItemIcons.ModelPacks.icons_version
 	if iv != _last_icons_version:
 		_last_icons_version = iv
@@ -922,7 +1022,7 @@ func _process(delta: float) -> void:
 	held = held_item()
 	_push_spent(held)
 	_auto_sort()
-	quickbar.set_held(held)
+	quickbar.set_held(held, _held_quality())
 	quickbar.set_held_record(planners.held_pin() if planners != null and UiModel.quickbar_records else {})
 	# Factorio marks only a stack picked up whole (not a split, nor a one-item stack's right click).
 	var hand_slot := [hand["role"], hand["index"], int(hand["n"])] if not hand.is_empty() and hand["role"] != "grid" and not hand.get("nohand", false) else []
@@ -930,8 +1030,9 @@ func _process(delta: float) -> void:
 		# The builds sent used the hand's stack up: its mark is on the stack the cursor refills from.
 		var at: int = model.shown_hand()
 		hand_slot = ["main", at, 0] if at > 0 else []
-	window.set_hand_slot(hand_slot if not hand_slot.is_empty() and not MACHINE_ROLES.has(hand["role"]) else [])
-	screen.set_hand_slot(hand_slot if not hand_slot.is_empty() and MACHINE_ROLES.has(hand["role"]) else [])
+	var hand_is_machine := not hand_slot.is_empty() and _is_machine_slot(str(hand["role"]), int(hand.get("unit", 0)))
+	window.set_hand_slot(hand_slot if not hand_slot.is_empty() and not hand_is_machine else [])
+	screen.set_hand_slot(hand_slot if hand_is_machine else [])
 	weapons.set_hand_slot(hand_slot if not hand_slot.is_empty() and WEAPON_ROLES.has(hand["role"]) else [])
 	Slot.spreading = not _spread.is_empty() or not _shift_drag.is_empty()
 	cursor.item = held
@@ -1001,11 +1102,11 @@ func _layout_scalars() -> PackedFloat32Array:
 	return PackedFloat32Array([size.x, size.y, float(Kit.px(100)), minimap.side_px(), minimap.max_side,
 		minimap.offset_left, minimap.offset_top,
 		float(shortcuts.shown_count()), float(craft_queue.entry_count()), 1.0 if map_open() else 0.0,
-		remote_frame.title_bottom() if remote_frame != null else -1.0, float(pp.get_instance_id()) if pp != null else 0.0])
+		mod_gui.top_end(), remote_frame.title_bottom() if remote_frame != null else -1.0, float(pp.get_instance_id()) if pp != null else 0.0])
 
 
 func _watch_layout() -> void:
-	for c: Control in [weapons, quickbar, side_menu, minimap, remote_frame, factorio_button, perf_warning, shortcuts,
+	for c: Control in [weapons, quickbar, side_menu, minimap, remote_frame, factorio_button, perf_warning, goal_frame, shortcuts,
 			alerts, night_icon, entity_info, craft_queue, cursor_label, status_label, help_label, pins_hud.list,
 			pins_hud.dialog, map_view.panel, remote_frame.info_panel if remote_frame != null else null]:
 		if c != null:
@@ -1047,6 +1148,7 @@ func _layout_signature() -> Array:
 		remote_frame.info_panel.is_visible_in_tree() if remote_frame != null else false,
 		remote_frame.info_panel.get_global_rect().end.y if remote_frame != null and remote_frame.info_panel.is_visible_in_tree() else 0.0,
 		factorio_button != null and factorio_button.visible, perf_warning != null and perf_warning.visible,
+		mod_gui.top_end() if mod_gui != null else 0.0, goal_frame.text if goal_frame != null else "", goal_frame.get_combined_minimum_size() if goal_frame != null else Vector2.ZERO,
 		platform_panel != null and is_instance_valid(platform_panel) and platform_panel.visible,
 		platform_panel.get_combined_minimum_size() if platform_panel != null and is_instance_valid(platform_panel) else Vector2.ZERO,
 		shortcuts.shown_count(), shortcuts.get_combined_minimum_size(), alerts.get_combined_minimum_size(), alerts.visible, night_icon.get_combined_minimum_size(),
@@ -1117,9 +1219,26 @@ func layout() -> void:
 		if perf_warning != null:
 			perf_warning.position = factorio_button.position + (Vector2(Kit.px(Kit.SLOT + 4), 0.0) if factorio_button.visible else Vector2.ZERO)
 			row_shown = row_shown or perf_warning.visible
+		if status_label != null:  # its first line starts beside the button, not under it
+			status_label.position.x = Kit.px(8 + Kit.SLOT + 8) if factorio_button.visible and not in_frame else Kit.px(12)
 		var under := factorio_button.position.y + factorio_button.get_combined_minimum_size().y + Kit.px(4) if in_frame and row_shown else 0.0
 		remote_frame.left_top = under
 		networks.set_top(under)
+	# The scenario's goal under that row and mods' buttons, mods' own column under it. The remote view's Surfaces
+	# panel has the corner while it is open.
+	var goal_end := 0.0
+	if goal_frame != null:
+		goal_frame.visible = goal_frame.text != "" and corner_top == 0.0
+		if goal_frame.visible:
+			var goal_top := maxf(float(Kit.px(56)), mod_gui.top_end() + Kit.px(4))
+			if status_label != null and status_label.visible:
+				goal_top = maxf(goal_top, status_label.get_global_rect().end.y + Kit.px(4))
+			goal_frame.reset_size()
+			goal_frame.position = Vector2(Kit.px(8), goal_top)
+			goal_end = goal_top + goal_frame.size.y + Kit.px(4)
+		var row_end := maxf(float(Kit.px(56)), mod_gui.top_end() + Kit.px(4))
+		var goal_height := goal_frame.get_combined_minimum_size().y + Kit.px(4) if goal_frame.text != "" else 0.0
+		mod_gui.set_left_top(maxf(float(Kit.px(56)), goal_end), row_end + goal_height if goal_height > 0.0 else float(Kit.px(56)))
 	if minimap.visible:  # a short window: the minimap shrinks to stay above the quickbar
 		var room := floorf(bottom.position.y - m - side_menu.minimap_slot.get_global_rect().position.y)
 		if room != minimap.max_side:
@@ -1207,6 +1326,7 @@ func layout() -> void:
 	var y := m
 	if status_label != null and status_label.visible:
 		y = status_label.get_global_rect().end.y + Kit.px(4)
+	y = maxf(y, goal_end)
 
 	if help_label != null:
 		var w := minf(Kit.px(HELP_WIDTH), right_edge - 2.0 * m)
@@ -1224,7 +1344,7 @@ func layout() -> void:
 func _fit_shortcuts(room: Rect2) -> void:
 	var alert_h := float(Kit.px(Kit.SLOT) + Kit.px(4))
 	var needs := PackedVector2Array()
-	for cols in range(2, ShortcutBar.SHORTCUTS.size() + 1):
+	for cols in range(2, shortcuts.count() + 1):
 		shortcuts.set_columns(cols)
 		needs.append(shortcuts.get_combined_minimum_size())
 	var res: Dictionary = _nat().ui_fit_shortcuts(room, needs, shortcuts.shown_count(), alert_h)
@@ -1234,7 +1354,7 @@ func _fit_shortcuts(room: Rect2) -> void:
 
 ## The help in `room`: its width, the font smaller when it doesn't fit, and when even the smallest
 ## doesn't, the room's height with a scroll bar, the mouse wheel over it scrolling it (scroll_help).
-## Too little room hides it, leaving F1's visibility alone.
+## Too little room hides it, leaving its setting alone.
 func _fit_help(room: Rect2) -> void:
 	var full := str(help_label.get_meta("full_bbcode", help_label.text))
 	var key := [room, full]
@@ -1303,6 +1423,12 @@ func held_item() -> String:
 	return str(player.cursor_item) if player != null else ""
 
 
+## The quality of the item the cursor holds.
+func held_quality() -> String:
+	var quality = player.get("cursor_quality") if player != null else null
+	return str(quality) if quality != null and str(quality) != "" else "normal"
+
+
 ## How many the cursor holds: the picked-up stack (or the part of it), else all in the inventory.
 func hand_count() -> int:
 	var held := held_item()
@@ -1315,7 +1441,7 @@ func hand_count() -> int:
 			return 1
 		if hand.has("await"):
 			return int(hand["count"])
-		var stack := _stack(hand["role"], int(hand["index"]))
+		var stack := _hand_stack()
 		if stack.get("item", "") == held:
 			var n := int(stack["count"])
 			return mini(n, int(hand["n"])) if int(hand["n"]) > 0 else n
@@ -1387,7 +1513,7 @@ func build_slot() -> int:
 	return model.shown_hand()
 
 
-## Ctrl+wheel changed the held item's quality (player_input.gd cycle_quality): a whole stack held
+## Alt+wheel changed the held item's quality (player_input.gd cycle_quality): a whole stack held
 ## gives way to the biggest stack of the item in that quality, as Factorio's cursor swaps stacks; with
 ## none of it the hand keeps its stack (the bridge builds what there is).
 func hand_quality_changed(quality: String) -> void:
@@ -1438,6 +1564,8 @@ func shift_wheel_leaks(up: bool) -> bool:
 func _check_hand(held: String) -> void:
 	if hand.is_empty():
 		return
+	if hand.has("took") and (not screen.is_open() or screen.unit != int(hand["took"])):
+		hand.erase("took")  # its building's window is gone: opened again from afar, the stack asks like any other (_on_machine_slot)
 	if hand.has("await"):
 		# Taken from a machine and on its way into the inventory (_pick_up): held meanwhile.
 		if held != "" and model.stack_at("main", int(hand["index"])).get("item", "") == held:
@@ -1453,14 +1581,14 @@ func _check_hand(held: String) -> void:
 		if held == "" or model.equipment_at(str(hand["kind"]), hand["cell"]).get("name", "") != held:
 			hand = {}
 		return
-	if MACHINE_ROLES.has(hand["role"]) and not screen.is_open():
+	if _is_machine_slot(str(hand["role"]), int(hand.get("unit", 0))) and not screen.is_open():
 		_drop_hand()
 		return
 	if hand.has("merge"):
 		# A click put the held stack onto a stack of the same item: what didn't fit stays in the
 		# cursor, as in Factorio. The mod answers with the target's new count.
 		var target: Array = hand["merge"]
-		var now := int(_stack(target[0], int(target[1])).get("count", 0))
+		var now := int(_stack(target[0], int(target[1]), int(target[2])).get("count", 0))
 		if now != int(hand["before"]):
 			var fitted := now - int(hand["before"])
 			hand.erase("merge")
@@ -1469,7 +1597,7 @@ func _check_hand(held: String) -> void:
 				if int(hand["n"]) <= 0:
 					_drop_hand()
 					return
-			elif _stack(hand["role"], int(hand["index"])).get("item", "") != held:
+			elif _hand_stack().get("item", "") != held:
 				_drop_hand()  # all of it fitted
 				return
 		elif Time.get_ticks_msec() - int(hand["at"]) > 3000:
@@ -1477,7 +1605,7 @@ func _check_hand(held: String) -> void:
 	if player != null and str(player.get("cursor_tool")) != "":
 		hand = {}
 		return
-	if held == "" or (hand["role"] != "main" and _stack(hand["role"], int(hand["index"])).get("item", "") != held):
+	if held == "" or (hand["role"] != "main" and _hand_stack().get("item", "") != held):
 		var was_weapon := WEAPON_ROLES.has(hand["role"])
 		hand = {}
 		if was_weapon and held != "" and player != null and str(player.get("cursor_tool")) == "":
@@ -1535,6 +1663,11 @@ func _note_inventory_change() -> void:
 			_trash_due = true
 
 
+## The qualities the force has, for the quality row of the remote view's item window (planner_model.gd).
+func _unlocked_qualities() -> Array:
+	return model.planners.unlocked_qualities() if model != null else []
+
+
 func _note_screen_slots() -> void:
 	if not screen.is_open() or screen.unit == 0:
 		_clear_screen_sorts()
@@ -1568,11 +1701,27 @@ func _note_screen_slots() -> void:
 
 func _has_gap(slots: Array, role: String) -> bool:
 	var cargo_filters: Array = []
-	if role == "cargo":
+	var filtered: bool = screen.FILTERED_ROLES.has(role)
+	if filtered:
 		cargo_filters.resize(slots.size())
 		for i in slots.size():
-			cargo_filters[i] = screen.wagon_filter(i + 1)
-	return bool(_nat().ui_has_gap(slots, role, model.main_filters, cargo_filters))
+			cargo_filters[i] = screen.slot_filter(i + 1)
+	# (The library looks at the filters of "cargo" only; a trunk's are the same.)
+	return bool(_nat().ui_has_gap(slots, "cargo" if filtered else role, model.main_filters, cargo_filters))
+
+
+## Alt+B's selection was sent, or answered with the new blueprint's slot, whose window opens next.
+func hold_sorting() -> void:
+	_sort_hold_until = Time.get_ticks_msec() + SORT_HOLD_MS
+
+
+## Sorting would move a stack that is known by its main slot: a new blueprint on its way, one having new contents
+## selected, or one open in a window that writes it back to that slot.
+func _main_slot_in_use() -> bool:
+	if Time.get_ticks_msec() < _sort_hold_until or planners.editing():
+		return true
+	var reselecting: Variant = player.get("reselect_slot") if player != null else null
+	return reselecting is int and int(reselecting) != 0
 
 
 ## J12: sends the bridge a `sort` of the main inventory, character trash, and open container/entity
@@ -1590,8 +1739,8 @@ func _auto_sort() -> void:
 		if bool(st["pending"]) and now - int(st["sent_ms"]) > SORT_ANSWER_MS:
 			st["pending"] = false
 	var blocked_by_window := window.is_open() and Switches.has("--auto-sort-open=old")
-	var busy := not hand.is_empty() or not _spread.is_empty() or not _shift_drag.is_empty()
-	if auto_sort and _sort_due and not _sort_pending and not blocked_by_window and not busy:
+	var busy := not hand.is_empty() or not _spread.is_empty() or not _shift_drag.is_empty() or planners.page_on_its_way()
+	if auto_sort and _sort_due and not _sort_pending and not blocked_by_window and not busy and not _main_slot_in_use():
 		if model.knows_slots("main") and now - _sort_sent_ms >= SORT_GAP_MS:
 			_sort_due = false
 			_sort_pending = true
@@ -1763,12 +1912,34 @@ func picked(msg: Dictionary) -> void:
 	Sfx.play_ui(str(sound[0]), float(sound[1]), "pickup/" + first_item)
 
 
-func _stack(role: String, index: int) -> Dictionary:
-	return screen.stack_at(role, index) if MACHINE_ROLES.has(role) else model.stack_at(role, index)
+func _is_machine_slot(role: String, unit: int) -> bool:
+	return unit != 0 or MACHINE_ROLES.has(role)
 
 
-func _knows_slots(role: String) -> bool:
-	return screen.knows_slots(role) if MACHINE_ROLES.has(role) else model.knows_slots(role)
+func _stack(role: String, index: int, unit := 0) -> Dictionary:
+	return screen.stack_at(role, index) if _is_machine_slot(role, unit) else model.stack_at(role, index)
+
+
+## The slot the cursor's stack is held on. With its unit: a platform hub's `trash` is not the character's.
+func _hand_stack() -> Dictionary:
+	return _stack(hand["role"], int(hand["index"]), int(hand.get("unit", 0)))
+
+
+## Whether the held stack lies in the character's own slots (not in a building's, nor equipment in a grid).
+func _hand_is_carried() -> bool:
+	return str(hand["role"]) != "grid" and not _is_machine_slot(str(hand["role"]), int(hand.get("unit", 0)))
+
+
+func _knows_slots(role: String, unit := 0) -> bool:
+	return screen.knows_slots(role) if _is_machine_slot(role, unit) else model.knows_slots(role)
+
+
+## At a death the windows of the body close: a machine's and the character's own. The map and the game-wide
+## windows stay (whether Factorio closes those isn't known).
+func close_body_windows() -> void:
+	if screen.unit != 0:
+		screen.close()
+	window.open_crafting(false)
 
 
 ## E with nothing hovered: Factorio's inventory, or closes whatever is open.
@@ -1777,6 +1948,15 @@ func toggle_inventory() -> void:
 		close_all()
 	else:
 		window.open_crafting(true)
+
+
+## The character's window on a tab ("Logistics" once it is researched, "Character", "Crafting"), in place of
+## whatever else is open.
+func open_character_tab(tab: String) -> void:
+	if not window.crafting_open or screen.unit != 0 or window.side != null:
+		close_all()
+		window.open_crafting(true)
+	window.show_tab(tab)
 
 
 func open_research(on: bool) -> void:
@@ -1805,14 +1985,14 @@ func _on_research_done(done: Array, more: int, tick: int) -> void:
 
 
 func is_open() -> bool:
-	return window.is_open() or research.is_open() or stats.is_open() or trains_window.is_open() or players_window.visible or model_chooser.visible or planners.is_open() or space_map.is_open() or pedia.is_open() or networks.is_open() 		or bonuses.is_open() or alerts_config.is_open() or achievements.is_open() or permissions.is_open() or tips.is_open()
+	return window.is_open() or research.is_open() or stats.is_open() or trains_window.is_open() or players_window.visible or model_chooser.visible or planners.is_open() or space_map.is_open() or pedia.is_open() or networks.is_open() 		or platform_windows.is_open() or bonuses.is_open() or alerts_config.is_open() or alert_overview.is_open() or achievements.is_open() or permissions.is_open() or tips.is_open()
 
 
 ## Opens (or closes) one of Factorio's game-wide windows by name: "bonuses", "alerts" (the alerts
 ## configuration), "achievements", "permissions", "tips". Factorio opens them from its side menu
 ## (permissions from its /permissions command). One at a time, as in Factorio.
 func open_global(which: String) -> void:
-	var windows := {"bonuses": bonuses, "alerts": alerts_config, "achievements": achievements, "permissions": permissions, "tips": tips}
+	var windows := {"bonuses": bonuses, "alerts": alerts_config, "alert_overview": alert_overview, "achievements": achievements, "permissions": permissions, "tips": tips}
 	for other in windows:
 		if other != which and windows[other].is_open():
 			windows[other].open(false)
@@ -1821,10 +2001,24 @@ func open_global(which: String) -> void:
 		w.toggle()
 
 
+## The armour item the player of that name wears ("" none), for rich text's [armor=name].
+func _armor_of(player_name: String) -> String:
+	for p: Dictionary in model.players:
+		if str(p["name"]) == player_name:
+			return str(p["armor"])
+	return ""
+
+
+## The game's keys on or off (main.gd set_game_input): off while one of Zenith's menus is over the game.
+func set_game_keys(on: bool) -> void:
+	set_process_unhandled_input(on)
+	win_screen.set_process_shortcut_input(on)
+
+
 ## Typing in a text field (the chat, a search): the keys aren't controls.
 func typing() -> bool:
 	var focus := get_viewport().gui_get_focus_owner()
-	return focus is LineEdit or focus is TextEdit
+	return focus is LineEdit or focus is TextEdit or (picker != null and picker.writing())
 
 
 ## Settings → Interface → In the game: which HUD parts show and auto-sort preferences.
@@ -1976,6 +2170,15 @@ func _grey_undo() -> void:
 func _on_shortcut(name: String) -> void:
 	if player == null:
 		return
+	if name.begins_with("mod:"):
+		var does := ""
+		for m: Dictionary in ModShortcuts.shortcuts:
+			if m["name"] == name.trim_prefix("mod:"):
+				does = m["does"]
+		if does == "":
+			hud_message(ModShortcuts.USE_IN_FACTORIO)
+			return
+		name = does
 	match name:
 		"undo":
 			player.undo()
@@ -1984,7 +2187,7 @@ func _on_shortcut(name: String) -> void:
 		"copy", "cut", "blueprint", "decon", "copper-wire", "red-wire", "green-wire":
 			player.hold_tool(name)
 		"paste":
-			if model.clipboard.is_empty():
+			if not model.can_paste():
 				return
 			player.hold_tool("paste")
 		"upgrade":
@@ -2030,6 +2233,11 @@ func _update_space_frame() -> void:
 	if panel_ok and map_view.platforms != platform_panel:
 		map_view.platforms = platform_panel
 		space_map.platforms = platform_panel
+		platform_windows.panel = platform_panel
+		if platform_panel.has_signal("list_changed") and not platform_panel.list_changed.is_connected(map_view.refresh_surfaces):
+			platform_panel.list_changed.connect(map_view.refresh_surfaces)
+			platform_panel.deletion_ordered.connect(func(platform_name: String, by: String) -> void:
+				model.console_line(PlatformWindows.deleted_line(platform_name, by)))
 		map_view.refresh_surfaces()
 	map_view.set_space_open(space_map.is_open())
 	var info := {}
@@ -2076,14 +2284,61 @@ func _watched_platform() -> int:
 	return -1
 
 
-## A planet (by name) or platform (by index) from the space map: its surface in the map view,
-## through the map's surface switcher.
+func _is_space_platform(si: int) -> bool:
+	var actual_si := si if si > 0 else model.character_si
+	return actual_si > 0 and int(model.map_surface(actual_si).get("pf", 0)) != 0
+
+
+func _enter_platform_3d(si: int, at := Vector2.ZERO) -> void:
+	var target_si := si if si > 0 else model.character_si
+	var has_rig := player != null and player.get("rig") != null
+	# A train driven or followed from afar stays behind: the view would go on after it, and WASD to it.
+	stop_remote_drive()
+	_remote_follow = 0
+	if space_map.is_open():
+		open_space_map(false)
+	model.set_map_surface(target_si)
+	if target_si != model.character_si:
+		var cmd := {"t": "view", "si": target_si, "x": roundi(at.x * 256), "y": roundi(at.y * 256)}
+		viewing_si = target_si
+		_surface_cover.ask(cmd)
+		if has_rig:
+			remote_view(at)
+		else:
+			open_map(true)
+			map_view.show_surface(target_si)
+	else:
+		if viewing_si != 0:
+			viewing_si = 0
+			_surface_cover.ask({"t": "view", "si": 0})
+		if map_view.is_open():
+			map_view.open(false)
+		if in_hub():
+			if has_rig:
+				remote_view(at)
+			else:
+				open_map(true)
+				map_view.show_surface(target_si)
+		elif remote:
+			end_remote_view()
+	var rig = player.get("rig") if player != null else null
+	if remote and rig != null and rig.has_method("in_factorio_view") and not rig.in_factorio_view():
+		rig.enter_map_view()
+		_map_factorio_view = true
+
+
+## A planet (by name) or platform (by index) from the space map: its surface in the map view
+## (or directly in 3D remote view for a space platform), through the map's surface switcher.
 func show_place(planet: String, platform: int) -> void:
 	for entry in model.map_surfaces:
 		if (planet != "" and str(entry["planet"]) == planet) or (platform != 0 and int(entry["pf"]) == platform):
-			open_space_map(false)
-			open_map(true)
-			map_view.show_surface(int(entry["si"]))
+			var si := int(entry["si"])
+			if platform != 0 or _is_space_platform(si):
+				_enter_platform_3d(si)
+			else:
+				open_space_map(false)
+				open_map(true)
+				map_view.show_surface(si)
 			return
 	hud_message("There's nothing to see there yet" if planet != "" else "That platform isn't built yet")
 
@@ -2117,8 +2372,6 @@ func remote_browse_key(event: InputEvent) -> bool:
 			return map_view.step_surface(int(spec[1]))
 	for spec in [["browse_back", -1], ["browse_forward", 1]]:
 		if Controls.pressed(event, spec[0]) and map_view.is_open():
-			if player != null and player.has_method("alt_clicked"):
-				player.alt_clicked()  # letting go of Alt then doesn't toggle Alt-mode
 			map_view.browse(int(spec[1]))
 			return true
 	return false
@@ -2145,11 +2398,14 @@ func minimap_look() -> Vector2:
 
 
 ## Factorio 2.0's remote view: the camera goes to a point of the map and the world loads around it
-## (the client subscribes to chunks around wherever the camera looks).
+## (the client subscribes to chunks around wherever the camera looks). A train or vehicle followed until now isn't any
+## more, or the next frame would go back to it (remote_follow() names it after this); one being driven from here is.
 func remote_view(at: Vector2) -> void:
 	var rig = player.get("rig") if player != null else null
 	if rig == null:
 		return
+	if remote_drive_unit == 0:
+		_remote_follow = 0
 	if _remote_anchor == null:
 		_remote_anchor = Node3D.new()
 		_remote_anchor.name = "RemoteView"
@@ -2195,9 +2451,40 @@ func remote_follow(unit: int, at: Vector2) -> void:
 	_remote_follow = unit
 
 
+## Factorio opens a locomotive's window in remote view, the map behind the panel and the train in the
+## middle of it, and closing the window goes back. Not for one opened from the map or remote view (there
+## already), nor from a hub, a vehicle or while driving a train from afar.
+func _loco_window_remote(open: bool) -> void:
+	if not open:
+		# `unit` is 0 when the window closes, else it goes on to another entity, clicked in the remote view: that one's
+		# closing still goes back.
+		if screen.unit != 0:
+			return
+		if _loco_remote != 0 and remote and remote_drive_unit == 0:
+			end_remote_view()
+		_loco_remote = 0
+		return
+	if not loco_remote_on or remote or map_view.is_open() or remote_drive_unit != 0 or hub_at != Vector2.INF:
+		return
+	if screen.proto_type() != "locomotive" or player == null or player.get("rig") == null:
+		return
+	var avatar = player.get("avatar")
+	if avatar != null and avatar.get("vehicle") != null and int(avatar.get("vehicle")) != 0:
+		return
+	var tr = screen._last.get("tr")
+	var pos = (tr as Dictionary).get("pos") if tr is Dictionary else null
+	if not (pos is Array and (pos as Array).size() >= 2):
+		return
+	remote_follow(screen.unit, Vector2(int(pos[0]), int(pos[1])) / 256.0)
+	_loco_remote = screen.unit
+
+
 func _on_remote_drive_changed(unit: int) -> void:
 	if unit == 0 and remote_drive_unit != 0:
 		stop_remote_drive(false)
+	elif unit != 0 and remote_drive_unit == 0:
+		# Begun by a message sent before this side stopped (a save ends the drive): nobody would ever let go of that seat.
+		Bridge.send({"t": "drive", "rd": 0, "a": 0, "s": 0})
 
 
 ## R4: enters remote view following locomotive `unit` at `at` (tiles) and starts driving it remotely.
@@ -2206,8 +2493,7 @@ func start_remote_drive(unit: int, at: Vector2) -> void:
 		return
 	if map_view.is_open() and model.map_si > 0 and model.map_si != model.character_si:
 		viewing_si = model.map_si
-		_mask_surface_switch(viewing_si)
-		Bridge.send({"t": "view", "si": viewing_si, "x": roundi(at.x * 256.0), "y": roundi(at.y * 256.0)})
+		_surface_cover.ask({"t": "view", "si": viewing_si, "x": roundi(at.x * 256.0), "y": roundi(at.y * 256.0)})
 	remote_follow(unit, at)
 	remote_drive_unit = unit
 	remote_drive_si = viewing_si
@@ -2237,24 +2523,21 @@ func stop_remote_drive(send := true) -> void:
 		screen._rebuild_now()
 
 
-func _mask_surface_switch(target_si: int) -> void:
-	if _surface_cover == null or target_si <= 0:
-		return
-	var world = player.get("world") if player != null else null
-	if world != null and int(world.get("surface_index")) == target_si:
-		return
-	_surface_cover_si = target_si
-	_surface_cover_timer = 2.0
-	_surface_cover.visible = true
-
-
+## The world was reset for surface `si` (main.gd).
 func on_surface_arrived(si: int) -> void:
-	if _surface_cover == null or not _surface_cover.visible:
-		return
-	if _surface_cover_si == -1 or _surface_cover_si == si or (_surface_cover_si == 0 and si == model.character_si):
-		_surface_cover.visible = false
-		_surface_cover_si = -1
-		_surface_cover_timer = 0.0
+	_surface_cover.arrived(si)
+
+
+## The character's own surface `si` came while another was watched, with no view asked for: the bridge has left
+## that view (the platform was deleted or destroyed, or the character came to the surface watched).
+func view_lost(si: int) -> void:
+	if viewing_si != 0 and viewing_si != si:
+		end_remote_view()
+
+
+## Surface `si` answers a view already left (surface_cover.gd).
+func surface_late(si: int) -> bool:
+	return _surface_cover.late(si)
 
 
 func _follow_remote() -> void:
@@ -2274,12 +2557,11 @@ func _zoom_into_world(at: Vector2) -> void:
 	var si: int = model.map_si
 	if si > 0 and si != model.character_si:
 		viewing_si = si
-		_mask_surface_switch(si)
-		Bridge.send({"t": "view", "si": si, "x": roundi(at.x * 256), "y": roundi(at.y * 256)})
+		_surface_cover.ask({"t": "view", "si": si, "x": roundi(at.x * 256), "y": roundi(at.y * 256)})
 	remote_view(at)
 	var rig = player.get("rig") if player != null else null
 	if remote and rig != null and rig.has_method("in_factorio_view") and not rig.in_factorio_view():
-		rig.toggle_factorio_view()
+		rig.enter_map_view()
 		_map_factorio_view = true
 	# Zooming back out goes to the map again (issue #4) when auto-swap is enabled, at Settings > Camera >
 	# Zoom out to the map at (240 tiles by default; off by default so the top-bar toggle switches 2D/3D).
@@ -2426,15 +2708,20 @@ func in_hub() -> bool:
 	return hub_at != Vector2.INF
 
 
+## The bridge refused the `view` of another surface (the player's permission group): the world stays the character's.
+func view_refused() -> void:
+	if viewing_si != 0:
+		end_remote_view()
+
+
 func end_remote_view(keep_surface := false) -> void:
+	_loco_remote = 0  # (left by hand: a later window's closing has nothing of the locomotive's to go back from)
 	stop_remote_drive()
 	# In a hub there is no character to go back to: back to the hub instead.
 	if hub_at != Vector2.INF:
 		if viewing_si != 0:
 			viewing_si = 0
-			if not keep_surface:
-				_mask_surface_switch(model.character_si)
-			Bridge.send({"t": "view", "si": 0})
+			_surface_cover.ask({"t": "view", "si": 0}, not keep_surface)
 		if not keep_surface and model.map_si != 0:
 			model.set_map_surface(0)
 		_remote_follow = 0
@@ -2444,9 +2731,7 @@ func end_remote_view(keep_surface := false) -> void:
 	_remote_follow = 0
 	if viewing_si != 0:
 		viewing_si = 0
-		if not keep_surface:
-			_mask_surface_switch(model.character_si)
-		Bridge.send({"t": "view", "si": 0})
+		_surface_cover.ask({"t": "view", "si": 0}, not keep_surface)
 	if not keep_surface and model.map_si != 0:
 		model.set_map_surface(0)
 	var rig = player.get("rig") if player != null else null
@@ -2454,8 +2739,8 @@ func end_remote_view(keep_surface := false) -> void:
 		rig.target = player.get("avatar")
 		rig.set("in_remote", false)
 		rig.set("map_handoff_distance", INF)
-		if _map_factorio_view and rig.has_method("leave_factorio_view"):
-			rig.leave_factorio_view()
+		if _map_factorio_view and rig.has_method("leave_map_view"):
+			rig.leave_map_view()
 	_map_factorio_view = false
 	remote = false
 	_remote_label.visible = false
@@ -2506,12 +2791,47 @@ func close_all() -> void:
 	players_window.visible = false
 	model_chooser.close()
 	planners.close_all()
+	platform_windows.close()
 	open_space_map(false)
 	pedia.open(false)
 	networks.open(false)
-	for w in [bonuses, alerts_config, achievements, permissions, tips]:
+	for w in [bonuses, alerts_config, alert_overview, achievements, permissions, tips]:
 		w.open(false)
 	picker.close()
+
+
+## E, Factorio's "Confirm window": presses the confirm button of the open window that has one (undo, import
+## string, blueprint; map tag when no window covers the map). False when none is open. A chooser over one closes
+## alone, so E never throws the window's changes away. The question before a platform is deleted E only puts away:
+## whether Factorio's E would delete there isn't known.
+func confirm_top() -> bool:
+	if not bool(Settings.get_value("interface", "e_confirms")):
+		return false
+	if platform_windows.asks():
+		platform_windows.close()
+		return true
+	var planner: bool = planners.has_confirm()
+	if not planner and (is_open() or not map_view.is_open() or not map_view.dialog.is_open()):
+		return false
+	if picker.is_open():
+		picker.close()
+	elif planner:
+		planners.confirm()
+	else:
+		map_view.dialog.confirm()
+	return true
+
+
+## A press beside the text field being typed in, of a window E confirms, ends the typing: E is then the
+## window's again.
+func _leave_field(mb: InputEventMouseButton) -> void:
+	if not planners.has_confirm() and not map_view.dialog.is_open():
+		return
+	var field := get_viewport().gui_get_focus_owner()
+	if not (field is LineEdit or field is TextEdit) or Rect2(Vector2.ZERO, field.size).has_point(field.make_canvas_position_local(mb.position)):
+		return
+	if planners.is_ancestor_of(field) or map_view.dialog.is_ancestor_of(field):
+		field.release_focus()
 
 
 ## Esc: closes the topmost thing the HUD has open (a chooser, the chat, a blueprint window, the
@@ -2532,21 +2852,30 @@ func escape() -> bool:
 		perf_warning.set_open(false)
 	elif debug_menu.escape():
 		pass
+	elif platform_windows.is_open():
+		platform_windows.close()
 	elif planners.escape():
 		pass
 	elif pins_hud.escape():
 		pass
+	elif map_view.close_part():
+		pass
+	elif screen.is_open() and screen.cancel_bar_setting():
+		pass
+	elif map_view.is_open() and (is_open() or screen.unit != 0):  # the windows lie over the map
+		close_all()
 	elif map_view.escape():
 		minimap.set_map_open(space_map.is_open())
 	elif remote_drive_unit != 0 and (is_open() or screen.unit != 0):
+		screen.drop_number()
 		close_all()
 	elif remote_drive_unit != 0:
 		stop_remote_drive()
 	elif remote and not _at_hub():
+		screen.drop_number()
 		end_remote_view()
-	elif screen.is_open() and screen.cancel_bar_setting():
-		pass
 	elif is_open() or screen.unit != 0:
+		screen.drop_number()
 		close_all()
 	else:
 		return false
@@ -2616,8 +2945,16 @@ func _unhandled_input(event: InputEvent) -> void:
 		stats.toggle("kill")
 	elif Controls.pressed(event, "logistic_networks"):
 		networks.toggle()
+	elif Controls.pressed(event, "toggle_trains"):
+		trains_window.open(not trains_window.is_open())
 	elif Controls.pressed(event, "toggle_factoriopedia"):
 		pedia.open(not pedia.is_open())
+	elif Controls.pressed(event, "open_logistics"):
+		open_character_tab("Logistics")
+	elif Controls.pressed(event, "open_character_info"):
+		open_character_tab("Character")
+	elif Controls.pressed(event, "open_crafting"):
+		open_character_tab("Crafting")
 	elif Controls.pressed(event, "toggle_console"):
 		chat.open(key.physical_keycode == KEY_SLASH)
 	elif Controls.pressed(event, "focus_search") and map_view.is_open() and MapSearch.on and not window.is_open():
@@ -2636,6 +2973,10 @@ func _unhandled_input(event: InputEvent) -> void:
 		planners.toggle_library()
 	elif Controls.pressed(event, "rotate_quickbars"):
 		model.swap_quickbars()
+	elif Controls.pressed(event, "next_quickbar"):
+		model.select_quickbar_page(model.quickbar_page % 10 + 1)
+	elif Controls.pressed(event, "previous_quickbar"):
+		model.select_quickbar_page((model.quickbar_page + 8) % 10 + 1)
 	else:
 		handled = false
 		for i in 10:
@@ -2646,6 +2987,12 @@ func _unhandled_input(event: InputEvent) -> void:
 			if Controls.pressed(event, "quickbar_%d" % (i + 1)):
 				handled = true
 				_quickbar_key(i)
+				break
+			if Controls.pressed(event, "quickbar_secondary_%d" % (i + 1)):
+				handled = true
+				var page := model.quickbar_upper_page()
+				if str(model.quickbar_page_items(page)[i]) != "" or _slot_record(page, i):
+					_on_page_slot_clicked(page, i, MOUSE_BUTTON_LEFT)
 				break
 	if handled:
 		get_viewport().set_input_as_handled()
@@ -2664,7 +3011,11 @@ var _prefetched_items := {}
 var _prefetch_fp := ""
 
 
-## Asks for the pages of what the inventory holds, so their tooltips have the stats at once.
+## The character's inventories the tool bar in the corner shows (weapon_hud.gd).
+const WORN_ROLES := ["armor", "guns", "ammo"]
+
+
+## Asks for the pages of what the inventory holds and the character wears, so their tooltips have the stats at once.
 func _prefetch_items() -> void:
 	if UiModel.slots_refresh_lean:
 		var fp := str(model.get("_pedia_fp"))
@@ -2672,9 +3023,16 @@ func _prefetch_items() -> void:
 			_prefetch_fp = fp
 			_prefetched_items.clear()
 		var asked := 0
+		# (`counts` is the main inventory's: worn armour, guns and ammo aren't in it.)
+		var items: Array = []
+		for role: String in WORN_ROLES:
+			for stack: Dictionary in model.slots_of(role):
+				items.append(str(stack.get("item", "")))
 		for item_v in model.counts:
-			var item := str(item_v)
-			if item == "" or int(model.counts[item_v]) <= 0 or _prefetched_items.has(item):
+			if int(model.counts[item_v]) > 0 and not _prefetched_items.has(str(item_v)):
+				items.append(str(item_v))
+		for item: String in items:
+			if item == "" or _prefetched_items.has(item):
 				continue
 			_prefetched_items[item] = true
 			if model.pedia_pages.has("item/" + item):
@@ -2733,7 +3091,8 @@ func _input(event: InputEvent) -> void:
 			else:
 				var s := _slot_under(motion.position)
 				if s != null:
-					_spread_to(s.slot_role, s.slot_index, screen.unit if MACHINE_ROLES.has(s.slot_role) else 0)
+					var s_u := screen.unit if (screen.is_open() and screen.is_ancestor_of(s)) else 0
+					_spread_to(s.slot_role, s.slot_index, s_u if _is_machine_slot(s.slot_role, s_u) else 0)
 	if not _shift_drag.is_empty():
 		var sd_up := event as InputEventMouseButton
 		var sd_key := event as InputEventKey
@@ -2751,6 +3110,8 @@ func _input(event: InputEvent) -> void:
 				if s != null:
 					_shift_drag_to(s)
 	var mb := event as InputEventMouseButton
+	if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+		_leave_field(mb)
 	if mb == null or not mb.pressed or mb.button_index != MOUSE_BUTTON_LEFT or not mb.alt_pressed or not mouse_over_gui():
 		return
 	if alt_click(get_viewport().gui_get_hovered_control()):
@@ -2766,7 +3127,7 @@ func alt_click(c: Node) -> bool:
 			break
 		if c is Slot and ((c as Slot).item != "" or (c as Slot).filter_item != ""):
 			var s := c as Slot
-			open_pedia("item", s.item if s.item != "" else s.filter_item)
+			open_pedia(SignalKit.pedia_kind(s.signal_type) if s.item != "" else "item", s.item if s.item != "" else s.filter_item)
 			break
 		if c is Factoriopedia.LinkSlot:
 			return false
@@ -2800,21 +3161,33 @@ func place_in_chat(at: Vector2) -> bool:
 ## A gps link in the chat: clicked, it looks there (on this surface) and pings the map; posted, it
 ## pings the map.
 func _on_gps(at: Vector2, surface: String, clicked: bool) -> void:
-	model.ping(at)
-	if not clicked:
+	if not at.is_finite() or absf(at.x) > 1e6 or absf(at.y) > 1e6:
 		return
 	var here := ""
+	var si := -1  # the one shown, for a tag without a surface or a list not here yet
 	for s in model.map_surfaces:
+		if str(s["name"]) == surface:
+			si = int(s["si"])
 		if int(s["si"]) == model.character_si:
 			here = str(s["name"])
+	if surface == "" or si >= 0 or model.map_surfaces.is_empty():
+		model.ping(at, si)
+	if not clicked:
+		return
 	if surface != "" and here != "" and surface != here:
 		hud_message("That is on %s" % surface)
 		return
 	remote_view(at)
 
 
-## Looks at a position on a surface (index; 0: any): remote view on the character's own surface.
+## Looks at a position on a surface (index; 0: any): on the map view (--networks-map; any surface), else in a
+## remote view on the character's own surface.
 func _look_on_surface(at: Vector2, si: int) -> void:
+	if networks_map and networks.is_open() and not remote:
+		_networks_on_map()
+		map_view.look_at_on(0 if si == model.character_si else si, at)
+		map_view.zoom = NETWORKS_MAP_ZOOM
+		return
 	if si != 0 and model.character_si != 0 and si != model.character_si:
 		hud_message("That network is on another surface")
 		return
@@ -2822,9 +3195,26 @@ func _look_on_surface(at: Vector2, si: int) -> void:
 	remote_view(at)
 
 
-## Factorio 2.1 shows the logistic networks window in the remote view: opening it starts one (at
-## the character until a network is chosen), closing it ends the one it started.
+## Factorio 2.1 shows the logistic networks window in the remote view: opening it opens the map view (at
+## the character until a network is chosen; --networks-map=off: the world seen from afar), closing it ends it.
 func _networks_in_remote() -> void:
+	_light_networks()
+	if _networks_map:
+		if not networks.is_open():
+			_networks_map = false
+			if map_view.is_open():
+				open_map(false)
+		elif remote:  # zoomed from the map into the world: the remote view is the window's now
+			_networks_map = false
+			_networks_remote = true
+		elif not map_view.is_open():  # M or Esc closed the map: the window goes with it
+			_networks_map = false
+			networks.open(false)
+		return
+	if networks_map and networks.is_open() and not remote and not map_view.is_open():
+		_networks_on_map()
+		_light_networks()
+		return
 	if networks.is_open() and not remote and not map_view.is_open():
 		_networks_remote = true
 		var me := character_on_map()
@@ -2833,6 +3223,24 @@ func _networks_in_remote() -> void:
 		_networks_remote = false
 		if remote:
 			end_remote_view()
+
+
+## The map view under the logistic networks window, opened if it isn't, with the logistic areas shown whatever
+## the map view's own switch says.
+func _networks_on_map() -> void:
+	if not map_view.is_open():
+		open_space_map(false)
+		_networks_map = true
+		open_map(true)
+		map_view.zoom = NETWORKS_MAP_ZOOM
+
+
+## The logistic areas are lit on the map while the networks window is over it, its own opening or M's.
+func _light_networks() -> void:
+	var lit := networks_map and networks.is_open() and map_view.is_open()
+	if map_view.layers.force_logistic != lit:
+		map_view.layers.force_logistic = lit
+		map_view.layers.dirty_all(true)
 
 
 ## A message over the world, through the HUD (whose label this window doesn't own).
@@ -2844,9 +3252,26 @@ func hud_message(text: String) -> void:
 		hud.show_message(text)
 
 
+## model.request_slot(), and why nothing happens with a bridge that is too old for it.
+func _request_slot(target: Dictionary, role: String, slot: int, item: String, quality: String, count: int, clear: bool, remove: bool) -> void:
+	if not model.request_slot(target, role, slot, item, quality, count, clear, remove):
+		hud_refuse("The server's bridge mod is too old for this: update it to 0.3.4")
+
+
+## A refused action's words where Factorio writes them (hud.gd show_refusal), without the sound.
+func hud_refusal(text: String) -> void:
+	var hud = get_parent()
+	while hud != null and not hud.has_method("show_refusal"):
+		hud = hud.get_parent()
+	if hud != null:
+		hud.show_refusal(text)
+	else:
+		hud_message(text)
+
+
 ## A refused action said over the world, with Factorio's cannot_build (v032-snd-w2b; --action-sounds).
 func hud_refuse(text: String) -> void:
-	hud_message(text)
+	hud_refusal(text)
 	ActionSounds.refuse_sound(ActionSounds.REFUSE, true, text)
 
 
@@ -2870,7 +3295,7 @@ func _quickbar_key(index: int) -> void:
 	elif quick_pipette_world and player != null and player.has_method("quick_pipette"):
 		var item: String = player.quick_pipette()
 		if item != "":
-			model.pin(index, item)
+			model.pin(index, item, _held_quality())
 
 
 ## Holds the slot's item for building, or puts the hand back (Q's clear cursor) when it holds that
@@ -2879,7 +3304,7 @@ func _select(index: int) -> void:
 	if _slot_record(model.quickbar_page, index):
 		_select_record(model.quickbar_record_at(index))
 		return
-	_select_item(str(model.quickbar[index]))
+	_select_item(str(model.quickbar[index]), model.quickbar_quality(model.quickbar_page, index))
 
 
 ## I3: whether slot index of page p holds a blueprint-library record (--quickbar-records=off: never).
@@ -2909,24 +3334,30 @@ func _pin_held(page: int, index: int, held: String) -> void:
 	if not rec.is_empty():
 		model.pin_record(page, index, rec)
 	elif page == model.quickbar_page:
-		model.pin(index, held)
+		model.pin(index, held, _held_quality())
 	else:
-		model.pin_on_page(page, index, held)
+		model.pin_on_page(page, index, held, _held_quality())
 
 
-## `quality` is the pin's: Factorio 2.x's quickbar slots carry one, Zenith's pins don't yet, so a pin
-## means normal.
-func _select_item(item: String, quality := "normal") -> void:
+## The cursor's quality, for a pin.
+func _held_quality() -> String:
+	var q = player.get("cursor_quality") if player != null else null
+	return str(q) if q is String and q != "" else "normal"
+
+
+## `quality` is the pin's, "" for one that names none (saved before pins did): that one means normal.
+func _select_item(item: String, pinned := "") -> void:
 	if item == "" or player == null:
 		return
-	if held_item() == item:
+	var quality := pinned if pinned != "" else "normal"
+	if held_item() == item and (pinned == "" or pinned == _held_quality()):
 		clear_cursor()
 		return
 	hand = {}
 	# L7: one stack of it comes into the hand, as Factorio's quickbar takes one from the inventory
 	# (the hand on its slot), of the pin's quality only (a bigger stack of another quality made the
 	# next builds that quality). With none of that quality, the item alone at that quality, as
-	# before L7 (a ghost cursor for what builds; Ctrl+wheel picks another quality's stack).
+	# before L7 (a ghost cursor for what builds; Alt+wheel picks another quality's stack).
 	if stack_hand and model.knows_slots("main") and pick_from_inventory(item, quality, true):
 		return
 	# Factorio's "Pick ghost item if no items are available" off: a buildable item with none in the
@@ -2997,7 +3428,7 @@ func _on_page_slot_clicked(page: int, index: int, button_index: int) -> void:
 		elif has_rec:
 			_select_record(model.quickbar_record(page, index))
 		else:
-			_select_item(item)
+			_select_item(item, model.quickbar_quality(page, index))
 
 
 ## A slot of the character's inventories. Shift (Ctrl: every one of the item) moves the stack into
@@ -3052,7 +3483,7 @@ func _on_character_slot(role: String, index: int, button_index: int, shift: bool
 		planners.open_slot(index)
 		return
 	if shift or ctrl:
-		_transfer(role, index, stack, button_index, ctrl, screen.unit if screen.is_open() else 0)
+		_transfer(role, index, stack, button_index, ctrl, screen.unit if screen.is_open() else 0, true)
 		return
 	_click_slot(role, index, stack, button_index, 0)
 
@@ -3063,14 +3494,14 @@ func _transfer_char_slot(role: String, index: int, button_index: int) -> void:
 		model.put_equipment(_equipment_target(), index)
 		_play_move_sfx(str(stack["item"]))
 		return
-	_transfer(role, index, stack, button_index, false, screen.unit if screen.is_open() else 0)
+	_transfer(role, index, stack, button_index, false, screen.unit if screen.is_open() else 0, true)
 
 
 ## Factorio's Shift and Ctrl clicks on a slot, to "the other inventory" (the open machine, or the
 ## character from it; with nothing open, the main inventory and the gun, ammo and armour slots):
 ## Shift this stack (right click: half of it), Ctrl every stack of the item, or of everything from
-## an empty slot (right click: half of each). The mod does the moving (`xfer`).
-func _transfer(role: String, index: int, stack: Dictionary, button_index: int, ctrl: bool, unit: int) -> void:
+## an empty slot (right click: half of each). The mod does the moving (`xfer`). `own`: a slot of the character's.
+func _transfer(role: String, index: int, stack: Dictionary, button_index: int, ctrl: bool, unit: int, own := false) -> void:
 	if button_index != MOUSE_BUTTON_LEFT and button_index != MOUSE_BUTTON_RIGHT:
 		return
 	if stack.is_empty() and not ctrl:
@@ -3078,21 +3509,22 @@ func _transfer(role: String, index: int, stack: Dictionary, button_index: int, c
 	if stack.is_empty() and unit == 0:
 		return  # "everything" needs another inventory to go to
 	var half := button_index == MOUSE_BUTTON_RIGHT
-	var to_trash := unit == 0 and role == "main" and window.is_open() and window.current_tab() == "Logistics"
-	model.xfer(role, index, ("allhalf" if half else "all") if ctrl else ("half" if half else "stack"), unit, to_trash)
+	var is_hub_remote := unit > 0 and screen.is_open() and screen.proto_type() == "space-platform-hub" and screen.is_remote_view()
+	var to_trash := (unit == 0 and role == "main" and window.is_open() and window.current_tab() == "Logistics") \
+		or (is_hub_remote and role == "chest")
+	model.xfer(role, index, ("allhalf" if half else "all") if ctrl else ("half" if half else "stack"), unit, to_trash, own)
 	if role == "armor" and inv_move_sfx and not stack.is_empty():
 		Sfx.play_utility("armor_remove")  # Shift+click takes the armour off (W4)
 	else:
 		_play_move_sfx(str(stack.get("item", "")), true)
 
 
-## Factorio's middle click on an inventory slot: filter it to its item (or the held one), or clear
-## the filter it has.
-## Middle click on an open cargo wagon's slot: the slot's item (or the held one) becomes its
-## filter, a click on a filtered slot of that item clears it, an empty slot asks which item.
-func _toggle_wagon_filter(index: int, slot_item: String) -> void:
+## Middle click on a slot of an open cargo wagon or of a car's, tank's or spidertron's trunk: the slot's
+## item (or the held one) becomes its filter, a click on a filtered slot of that item clears it, an
+## empty slot asks which item.
+func _toggle_open_filter(index: int, slot_item: String) -> void:
 	var unit: int = screen.unit
-	var current: String = screen.wagon_filter(index)
+	var current: String = screen.slot_filter(index)
 	var item: String = slot_item if slot_item != "" else held_item()
 	if current != "" and (item == "" or item == current):
 		model.set_slot_filter(index, "", unit)
@@ -3105,7 +3537,7 @@ func _toggle_wagon_filter(index: int, slot_item: String) -> void:
 
 ## I1: Factorio's copy-inventory-filter (Shift+right click) and paste-inventory-filter (Shift+left
 ## click) on an empty slot (on a stack those are its stack transfers): the mod keeps the slot's filter,
-## none too, and pastes it onto another slot, of the inventory or an open cargo wagon. Not with a
+## none too, and pastes it onto another slot, of the inventory, an open cargo wagon or a trunk. Not with a
 ## stack picked up (its click puts the stack down).
 func _filter_clip(role: String, index: int, button_index: int, unit: int) -> void:
 	if not inv_filter_copy or not hand.is_empty():
@@ -3116,6 +3548,8 @@ func _filter_clip(role: String, index: int, button_index: int, unit: int) -> voi
 		model.paste_slot_filter(role, index, unit)
 
 
+## Factorio's middle click on an inventory slot: filter it to its item (or the held one), or clear
+## the filter it has.
 func _toggle_filter(index: int) -> void:
 	var current: String = model.main_filters.get(index, "")
 	var stack := model.stack_at("main", index)
@@ -3179,6 +3613,22 @@ func _slot_of(item: String) -> int:
 		if model.main_slots[i].get("item", "") == item:
 			return i + 1
 	return 0
+
+
+## The empty main slot a stack of `item` goes to: one without a filter, else one filtered for it; 0 when neither.
+## Factorio refuses a slot filtered for something else, and the filters sent don't say their quality: one for the
+## normal item refuses an uncommon stack.
+func _free_slot(item: String) -> int:
+	var filtered := 0
+	for i in model.main_slots.size():
+		if model.main_slots[i].get("item", "") != "":
+			continue
+		var filter: String = model.main_filters.get(i + 1, "")
+		if filter == "":
+			return i + 1
+		if filter == item and filtered == 0:
+			filtered = i + 1
+	return filtered
 
 
 ## Where Shift+click sends equipment: the open vehicle's grid, else the armour's; "" with neither.
@@ -3262,25 +3712,56 @@ func _update_equipment_shortcuts() -> void:
 ## A slot of the open machine. Shift (Ctrl: all of that item) takes the stack into the inventory.
 func _on_machine_slot(role: String, index: int, item: String, count: int, button_index: int, shift: bool, ctrl: bool) -> void:
 	if button_index == MOUSE_BUTTON_MIDDLE:
-		if role == "cargo" and index > 0 and not screen.far():
-			_toggle_wagon_filter(index, item)
+		if screen.FILTERED_ROLES.has(role) and index > 0 and not screen.far():
+			_toggle_open_filter(index, item)
 		return
-	# From the remote view out of reach, as Factorio 2.x: a module held and clicked into a module
-	# slot is asked for, right click takes the request back (F6).
-	if role == "modules" and index > 0 and screen.far():
+	# Remote view (Bug 8): ghost delivery requests (`insert_plan`) and bot removals (`removal_plan`).
+	# Space platform hub intra-moves between `chest` and `trash` still use direct hub move/xfer when cursor isn't holding a ghost item.
+	var is_hub_role := screen.proto_type() == "space-platform-hub" and (role == "chest" or role == "trash")
+	# An item the character carries asks like one it doesn't, as every item in Factorio's remote view does. A stack taken
+	# out of this building by hand (it is in reach then) goes back by hand.
+	var held := held_item()
+	var by_hand := not hand.is_empty() and not is_hub_role and screen.unit != 0 \
+		and (int(hand.get("unit", 0)) == screen.unit or int(hand.get("took", 0)) == screen.unit)
+	var ghost_held := held != "" and not by_hand and (hand.is_empty() or _hand_is_carried())
+	var handle_remote_req := screen.is_remote_view() and index > 0 and not by_hand and (
+		role == "modules"
+		or (not is_hub_role)
+		or ghost_held
+		or (button_index == MOUSE_BUTTON_RIGHT and not shift and not ctrl and not screen.slot_insert_request(role, index).is_empty())
+	)
+	if handle_remote_req:
 		var target := {"u": screen.unit}
-		if button_index == MOUSE_BUTTON_RIGHT:
-			model.request_module(target, "", "normal", index, true)
-		elif model.is_module(held_item()) and item == "":
-			var quality = player.get("cursor_quality") if player != null else null
-			model.request_module(target, held_item(), str(quality) if quality is String else "normal", index)
-		elif item == "":
-			hud_refuse("Hold a module to ask for it here")
-		else:
-			hud_refuse("Out of reach")
-		return
+		var cursor_q_v = player.get("cursor_quality") if player != null else null
+		var cursor_q := str(cursor_q_v) if cursor_q_v is String and str(cursor_q_v) != "" else "normal"
+		if ghost_held and not hand.is_empty():
+			cursor_q = str(_hand_stack().get("quality", cursor_q))
+		var has_ins_req := not screen.slot_insert_request(role, index).is_empty()
+		if button_index == MOUSE_BUTTON_RIGHT and not shift and not ctrl and (role == "modules" or not ghost_held):
+			if has_ins_req:
+				_request_slot(target, role, index, "", "normal", 0, true, false)
+			elif held != "":
+				pass  # only an empty hand has the robots take something out
+			elif item != "":
+				_request_slot(target, role, index, "", "normal", 0, false, true)
+			elif role == "modules":
+				_request_slot(target, role, index, "", "normal", 0, true, false)
+			return
+		if ghost_held and not shift and not ctrl:
+			if role == "modules" and not model.is_module(held):
+				hud_refuse("Hold a module to ask for it here")
+				return
+			var req_n := 1 if (role == "modules" or button_index == MOUSE_BUTTON_RIGHT) else maxi(1, _stack_size_of(held))
+			_request_slot(target, role, index, held, cursor_q, req_n, false, false)
+			return
+		if role == "modules":
+			if item == "":
+				hud_refuse("Hold a module to ask for it here")
+			else:
+				hud_refuse("Out of reach")
+			return
 	if shift or ctrl:
-		if role == "cargo" and index > 0 and item == "" and shift and not ctrl and not screen.far():
+		if screen.FILTERED_ROLES.has(role) and index > 0 and item == "" and shift and not ctrl and not screen.far():
 			_filter_clip(role, index, button_index, screen.unit)
 		if index > 0:
 			if shift and not ctrl and (button_index == MOUSE_BUTTON_LEFT or button_index == MOUSE_BUTTON_RIGHT):
@@ -3318,6 +3799,16 @@ func _transfer_machine_slot(role: String, index: int, button_index: int) -> void
 	_transfer(role, index, stack, button_index, false, screen.unit)
 
 
+func _stack_size_of(item_name: String) -> int:
+	var p = _protos()
+	if p != null and p.has_method("item_stack_size"):
+		return int(p.item_stack_size(item_name))
+	var d: Dictionary = model.pedia_data("item", item_name) if model != null else {}
+	if d.has("ss"):
+		return maxi(1, int(d["ss"]))
+	return 50
+
+
 func _shift_drag_to(s: Slot) -> void:
 	if _shift_drag.is_empty():
 		return
@@ -3325,7 +3816,8 @@ func _shift_drag_to(s: Slot) -> void:
 	var index := s.slot_index
 	if role == "" or index <= 0:
 		return
-	var side := "machine" if MACHINE_ROLES.has(role) else "char"
+	var s_in_machine := screen.is_open() and screen.is_ancestor_of(s)
+	var side := "machine" if _is_machine_slot(role, screen.unit if s_in_machine else 0) else "char"
 	if side != str(_shift_drag["side"]):
 		return
 	var key := "%s:%d" % [role, index]
@@ -3368,7 +3860,8 @@ func _click_slot(role: String, index: int, stack: Dictionary, button_index: int,
 		return
 	var from_role: String = hand["role"]
 	var from_index := int(hand["index"])
-	if from_role == role and from_index == index:
+	var from_u := int(hand.get("unit", 0))
+	if from_role == role and from_index == index and (role != "trash" or from_u == unit):
 		if button_index == MOUSE_BUTTON_RIGHT and int(hand["n"]) > 1:
 			hand["n"] = int(hand["n"]) - 1  # one back into its own slot
 			_play_put_sfx(held, role)
@@ -3379,59 +3872,68 @@ func _click_slot(role: String, index: int, stack: Dictionary, button_index: int,
 			_play_put_sfx(held, role)
 			_drop_hand()  # back where it came from
 		return
-	if not (_knows_slots(from_role) and _knows_slots(role)):
+	if not (_knows_slots(from_role, from_u) and _knows_slots(role, unit)):
 		# An old mod: no moves by slot, only take and put.
-		if MACHINE_ROLES.has(role) and from_role == "main":
+		if _is_machine_slot(role, unit) and from_role == "main":
 			screen.put(held, hand_count())
 			_play_move_sfx(held)
-		elif MACHINE_ROLES.has(from_role) and role == "main":
+		elif _is_machine_slot(from_role, from_u) and role == "main":
 			screen.take(from_role, held, hand_count())
 			_play_move_sfx(held)
 		_drop_hand()
 		return
-	var u := int(hand["unit"]) if MACHINE_ROLES.has(from_role) else unit
+	var u := from_u if _is_machine_slot(from_role, from_u) else unit
 	var same: bool = not stack.is_empty() and str(stack["item"]) == held
 	if button_index == MOUSE_BUTTON_RIGHT:
 		if stack.is_empty() or same:
-			_place_one(role, index, u)
-			_spread = {"button": MOUSE_BUTTON_RIGHT, "item": held, "visited": [[role, index]]}
+			_place_one(role, index, unit)
+			_spread = {"button": MOUSE_BUTTON_RIGHT, "item": held, "visited": [[role, index, unit]]}
 		return
 	if button_index != MOUSE_BUTTON_LEFT:
 		return
 	var weapon_swap := weapon_slot_pick and (WEAPON_ROLES.has(from_role) or WEAPON_ROLES.has(role))
-	if not stack.is_empty() and not same and not MACHINE_ROLES.has(from_role) and not hand.get("nohand", false) and not weapon_swap:
+	if not stack.is_empty() and not same and not _is_machine_slot(from_role, from_u) and not hand.get("nohand", false) and not weapon_swap:
 		# A different item, with the held stack's hand in the character's inventory: Factorio (2.1.23)
 		# puts the held stack back in its hand slot and picks up the clicked one, so nothing moves.
 		_pick_up(role, index, unit, str(stack["item"]), 0, int(stack["count"]))
-		if MACHINE_ROLES.has(role):
+		if _is_machine_slot(role, unit):
 			hand["nohand"] = true
 		return
 	var total := hand_count()
-	var origin_left := int(_stack(from_role, from_index).get("count", 0)) - total
-	model.move(from_role, from_index, role, index, int(hand["n"]), u)
+	var took := int(hand.get("took", 0))
+	var origin_left := int(_stack(from_role, from_index, from_u).get("count", 0)) - total
+	model.move(from_role, from_index, role, index, int(hand["n"]), u, from_u == 0, unit == 0)
 	_play_put_sfx(held, role)
 	if same:
 		# Onto the same item: as much as fits; the rest stays in the cursor (_check_hand).
-		hand["merge"] = [role, index]
+		hand["merge"] = [role, index, unit]
 		hand["before"] = int(stack["count"])
 		hand["at"] = Time.get_ticks_msec()
 	elif not stack.is_empty() and int(hand["n"]) == 0:
 		# Swapped: the other stack is now where the cursor's came from, and in the cursor.
-		hand = {"role": from_role, "index": hand["index"], "n": 0, "unit": hand["unit"]}
+		hand = {"role": from_role, "index": hand["index"], "n": 0, "unit": hand["unit"], "took": unit if unit != 0 else took}
 		player.hold(str(stack["item"]))
-		if MACHINE_ROLES.has(from_role):
+		if _is_machine_slot(from_role, from_u):
 			hand["nohand"] = true
 	else:
 		_drop_hand()
-		if stack.is_empty():
+		# (No drag from a trash slot onto the other owner's of the same number: the spread knows a slot by role and number.)
+		if stack.is_empty() and not (from_role == role and from_index == index):
 			_spread = {"button": MOUSE_BUTTON_LEFT, "item": held, "total": total, "origin": [from_role, from_index],
-				"origin_left": maxi(origin_left, 0), "unit": u, "slots": [[role, index]], "added": [total]}
+				"origin_left": maxi(origin_left, 0), "unit": u, "slots": [[role, index]], "added": [total],
+				"origin_unit": from_u, "took": took, "own": []}
+			if from_u == 0:
+				_spread["own"].append([from_role, from_index])
+			if unit == 0:
+				_spread["own"].append([role, index])
 
 
-## Right click with a stack held: one of it into this slot.
+## Right click with a stack held: one of it into this slot (`unit`: the open building's, 0 for the character's).
 func _place_one(role: String, index: int, unit: int) -> void:
 	var held := held_item()
-	model.move(hand["role"], int(hand["index"]), role, index, 1, unit)
+	var from_u := int(hand.get("unit", 0))
+	model.move(hand["role"], int(hand["index"]), role, index, 1,
+		from_u if _is_machine_slot(hand["role"], from_u) else unit, from_u == 0, unit == 0)
 	_play_put_sfx(held, role)
 	if int(hand["n"]) > 1:
 		hand["n"] = int(hand["n"]) - 1
@@ -3443,15 +3945,15 @@ func _place_one(role: String, index: int, unit: int) -> void:
 ## spreads what the cursor held at the first slot evenly over every slot crossed (what doesn't
 ## divide stays in the cursor), the right button puts one in each.
 func _spread_to(role: String, index: int, unit: int) -> void:
-	var stack := _stack(role, index)
+	var stack := _stack(role, index, unit)
 	if not stack.is_empty() and str(stack["item"]) != str(_spread["item"]):
 		return
 	if int(_spread["button"]) == MOUSE_BUTTON_RIGHT:
 		var visited: Array = _spread["visited"]
-		if visited.has([role, index]) or hand.is_empty() or held_item() != str(_spread["item"]):
+		if visited.has([role, index, unit]) or hand.is_empty() or held_item() != str(_spread["item"]):
 			return
-		visited.append([role, index])
-		if [hand["role"], int(hand["index"])] != [role, index]:
+		visited.append([role, index, unit])
+		if [hand["role"], int(hand["index"])] != [role, index] or (role == "trash" and int(hand.get("unit", 0)) != unit):
 			_place_one(role, index, unit)
 		return
 	var origin: Array = _spread["origin"]
@@ -3459,10 +3961,16 @@ func _spread_to(role: String, index: int, unit: int) -> void:
 		_spread["added"] as Array, origin, role, index, stack.is_empty())
 	if bool(res["skip"]):
 		return
+	if int(_spread["unit"]) == 0:
+		_spread["unit"] = unit  # begun on the character's slots, now on the open building's
 	var u := int(_spread["unit"])
+	var own: Array = _spread["own"]  # the character's own slots among them
+	if unit == 0:
+		own.append([role, index])
 	for mv in res["moves"] as Array:
 		var m_arr: Array = mv
-		model.move(str(m_arr[0]), int(m_arr[1]), str(m_arr[2]), int(m_arr[3]), int(m_arr[4]), u)
+		model.move(str(m_arr[0]), int(m_arr[1]), str(m_arr[2]), int(m_arr[3]), int(m_arr[4]), u,
+			own.has([str(m_arr[0]), int(m_arr[1])]), own.has([str(m_arr[2]), int(m_arr[3])]))
 	if int(res["moved_items"]) > 0:
 		_play_move_sfx(str(_spread["item"]))
 	_spread["slots"] = res["slots"]
@@ -3472,7 +3980,7 @@ func _spread_to(role: String, index: int, unit: int) -> void:
 	if rest > 0:
 		# What doesn't divide evenly is held again (it went back to the slot it came from).
 		hand = {"role": origin[0], "index": int(origin[1]), "n": rest if int(_spread["origin_left"]) > 0 else 0,
-			"unit": u if MACHINE_ROLES.has(origin[0]) else 0}
+			"unit": int(_spread["origin_unit"]), "took": int(_spread["took"])}
 		if player != null:
 			player.hold(str(_spread["item"]))
 	elif back > 0 or not hand.is_empty():
@@ -3506,11 +4014,13 @@ func clear_cursor() -> void:
 	_spread = {}
 	var held := held_item()
 	var had_hand := not hand.is_empty()
-	if had_hand and MACHINE_ROLES.has(hand["role"]) and screen.is_open():
+	var hand_u := int(hand.get("unit", 0)) if had_hand else 0
+	var is_hub_remote_hand := had_hand and hand_u > 0 and screen.is_open() and screen.proto_type() == "space-platform-hub" and screen.is_remote_view()
+	if had_hand and _is_machine_slot(str(hand["role"]), hand_u) and screen.is_open() and not is_hub_remote_hand:
 		# Taken from a machine: Factorio's clear cursor puts it in the character's inventory.
 		var n := int(hand["n"])
 		if n > 0:
-			var free := _slot_of("")
+			var free := _free_slot(held)
 			if free > 0:
 				model.move(hand["role"], int(hand["index"]), "main", free, n, int(hand["unit"]))
 		else:
@@ -3569,11 +4079,11 @@ func slot_pipette() -> bool:
 
 
 ## Q over this slot: its stack into the cursor (a slot of the character's), or the item's first
-## stack from the inventory, or with none a ghost cursor of what it builds; an item that builds
-## nothing (ammo, plates) is only named as missing.
+## stack from the inventory, or with none a ghost cursor of the item, as Factorio (one that builds
+## nothing, ammo or a plate, shows no building and leaves clicks opening what is under the mouse).
 func pipette_slot(s: Slot) -> bool:
 	var item := s.item if s.item != "" else s.filter_item
-	if item == "" or player == null:
+	if item == "" or player == null or SignalKit.MORE.has(s.signal_type):
 		return false
 	if s.slot_role != "" and s.item != "" and not MACHINE_ROLES.has(s.slot_role):
 		var stack := model.stack_at(s.slot_role, s.slot_index)
@@ -3583,13 +4093,26 @@ func pipette_slot(s: Slot) -> bool:
 	if pick_from_inventory(item):
 		return true
 	var w = player.get("world")
-	if w != null and w.protos.placed_entity(item) != null and bool(Settings.get_value("interface", "pick_ghost_cursor")):
+	# (An item by name: not a fluid's or a virtual signal's, a recipe that makes no item of its name, or a planner.)
+	if w != null and w.protos.item_ids.has(item) and (s.signal_type == "" or s.signal_type == "item") \
+			and not item in ["blueprint", "blueprint-book", "deconstruction-planner", "upgrade-planner"] \
+			and bool(Settings.get_value("interface", "pick_ghost_cursor")):
 		hand = {}
 		player.hold(item)
 		hud_message("None in the inventory: builds ghosts")
 		return true
 	hud_refuse("You have no %s" % Kit.pretty(item))
 	return true
+
+
+## Alt+B made a blueprint in main slot `slot`: it goes into the hand, unless that holds something by now.
+## The inventory may still have to show it there, hence "await".
+func hold_new_blueprint(slot: int) -> void:
+	if player == null or held_item() != "" or str(player.get("cursor_tool")) != "" \
+			or not bool(Settings.get_value("interface", "new_blueprint_in_hand")):
+		return
+	hand = {"role": "main", "index": slot, "n": 0, "unit": 0, "await": Time.get_ticks_msec(), "count": 1}
+	player.hold("blueprint")
 
 
 func _pick_up(role: String, index: int, unit: int, item: String, n: int, count := 0) -> void:
@@ -3605,21 +4128,25 @@ func _pick_up(role: String, index: int, unit: int, item: String, n: int, count :
 		# The cursor's quality is its stack's (L7): what a build from it places, and the quality of
 		# the stack it refills from first.
 		player.cursor_quality = str(model.stack_at("main", index).get("quality", "normal"))
-	if MACHINE_ROLES.has(role) and model.knows_slots("main") and screen.knows_slots(role):
+	var is_hub_remote_pick := unit > 0 and screen.is_open() and screen.proto_type() == "space-platform-hub" and screen.is_remote_view() and (role == "chest" or role == "trash")
+	if is_hub_remote_pick:
+		# Bug 7: intra-hub move between chest and trash stays held on the hub slot (never staged in char main).
+		pass
+	elif _is_machine_slot(role, unit) and model.knows_slots("main") and screen.knows_slots(role):
 		# I7: Factorio's cursor owns the stack it took from a chest or machine: it stays held when the
 		# window closes or the character walks away, and goes back into the inventory, not the
 		# chest. The bridge's character has no cursor, so the stack moves into a free inventory
 		# slot now and is held from there. With the inventory full it stays in the machine, held
 		# while its window is open, as before.
-		var free := _slot_of("")
+		var free := _free_slot(item)
 		if free > 0:
 			model.move(role, index, "main", free, n, unit)
 			hand = {"role": "main", "index": free, "n": 0, "unit": 0, "await": Time.get_ticks_msec(),
-				"count": n if n > 0 else count}
+				"count": n if n > 0 else count, "took": unit}
 	elif weapon_slot_pick and WEAPON_ROLES.has(role) and model.knows_slots("main") and model.knows_slots(role):
 		# P5: stage a stack picked up from guns/ammo/armor into a free main slot (remembering
 		# origin for Q/cancel return); when main is full, hand stays in that role.
-		var free := _slot_of("")
+		var free := _free_slot(item)
 		if free > 0:
 			model.move(role, index, "main", free, n, unit)
 			hand = {"role": "main", "index": free, "n": 0, "unit": 0, "await": Time.get_ticks_msec(),
@@ -3774,6 +4301,8 @@ func _load_sample() -> void:
 
 func _on_graphics_list() -> void:
 	if is_inside_tree():
+		shortcuts.update_mods()  # (the mods' own words are found by now too)
+		shortcuts.refresh_mod_icons()
 		_redraw_all(self)
 
 

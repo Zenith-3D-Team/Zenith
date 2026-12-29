@@ -26,6 +26,39 @@ func _check(cond: bool, what: String) -> void:
 		print("FAIL: ", what)
 
 
+## LocaleNames.core_text and scenario_text: the player's language, then English; a scenario's keys stand before any [section].
+func _folder_texts(dir: String) -> void:
+	var data := dir.path_join("install")
+	var files := {
+		"core/locale/en/core.cfg": "[a]\nk=one\nonly=english\n[b]\nk=two\n",
+		"core/locale/xx/core.cfg": "[a]\nk=eins\n",
+		"base/scenarios/s/locale/en/s.cfg": "top=first\\nsecond\n[later]\ntop=no\nunder=x\n",
+	}
+	for path: String in files:
+		DirAccess.make_dir_recursive_absolute(data.path_join(path).get_base_dir())
+		var file := FileAccess.open(data.path_join(path), FileAccess.WRITE)
+		file.store_string(files[path])
+		file.close()
+	ItemIcons.factorio_data_dir()
+	var was_dir: String = ItemIcons.data_dir
+	var was_language: String = LocaleNames.language
+	ItemIcons.data_dir = data
+	LocaleNames.language = "xx"
+	LocaleNames.forget_texts()
+	_check(LocaleNames.core_text("a.k") == "eins" and LocaleNames.core_text("a.only") == "english" and LocaleNames.core_text("b.k") == "two"
+		and LocaleNames.core_text("a.none") == "" and LocaleNames.core_text("none.k") == "", "core's texts by section, English behind the language")
+	_check(LocaleNames.scenario_text("s", "top") == "first\nsecond" and LocaleNames.scenario_text("s", "under") == ""
+		and LocaleNames.scenario_text("none", "top") == "", "a scenario's keys before the first section")
+	LocaleNames.language = "en"
+	_check(LocaleNames.core_text("a.k") == "one", "another language is read without asking: %s" % LocaleNames.core_text("a.k"))
+	ItemIcons.data_dir = ""
+	LocaleNames.forget_texts()
+	_check(LocaleNames.core_text("a.k") == "", "no install, no text")
+	ItemIcons.data_dir = was_dir
+	LocaleNames.language = was_language
+	LocaleNames.forget_texts()
+
+
 func _initialize() -> void:
 	var fixture := ProjectSettings.globalize_path("res://").path_join("../tools/mod_tests/fixtures").path_join(MOD).simplify_path()
 	var dir := ProjectSettings.globalize_path("user://mod_files_test")
@@ -85,6 +118,10 @@ func _initialize() -> void:
 	_set_mods({MOD: "1.0.0"})
 	_check(LocaleNames.item("zenith-test-gizmo") == "Zenith test gizmo" and LocaleNames.entity("zenith-test-crate") == "Zenith test crate",
 		"names from the mod's locale in its zip: %s, %s" % [LocaleNames.item("zenith-test-gizmo"), LocaleNames.entity("zenith-test-crate")])
+	_check(LocaleNames.localise(["zenith-test-notice", "pressure"]) == "The pressure is too high." and LocaleNames.lookup("", "zenith-test-notice") == "The __1__ is too high.",
+		"a key before the file's first section: %s" % LocaleNames.localise(["zenith-test-notice", "pressure"]))
+	_check(LocaleNames.lookup("mod-setting-name", "zenith-test-setting") == "Zenith test setting\nin two lines" and LocaleNames.lookup("mod-setting-name", "nope") == ""
+		and LocaleNames.localise(["nope"]) == "Unknown key: \"nope\"", "a text by section and key, none for one there isn't")
 	if ItemIcons.factorio_data_dir() != "":
 		_check(LocaleNames.item("iron-plate") == "Iron plate", "the game's own names stay")
 	ModFiles.prepare()
@@ -121,6 +158,7 @@ func _initialize() -> void:
 		_check(ModFiles.load_image("base/graphics/icons/iron-plate.png") != null, "the same in icons.json's form")
 	else:
 		print("no Factorio install: built-in mods not checked")
+	_folder_texts(dir)
 	ModFiles.close_all()
 	ModFiles.extra_dirs = []
 	# The test's lambda, kept in a static: freed after this script it would crash Godot on quit.

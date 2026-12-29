@@ -43,6 +43,10 @@ public:
 	// Packed ArrayMesh arrays (ARRAY_VERTEX, ARRAY_COLOR) for ground-level area & cover marks.
 	// Returns an empty Array when no triangles are emitted.
 	Array build_area_mesh(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step) const;
+	// Like build_area_mesh, but when p_hills_on and p_max_quads > 0 adaptively coarsens hill subdivision
+	// so large multi-roboport networks stay within ~p_max_quads quads without dropping any coverage rect.
+	Array build_area_mesh_capped(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step,
+			int64_t p_max_quads) const;
 
 	// Non-overlapping trapezoid row union of turret range rings: [[centre, range, min_range, turn, dir], ...].
 	PackedVector2Array union_rows(const Array &p_list, float p_band_max) const;
@@ -58,6 +62,8 @@ public:
 			int64_t p_cap, bool p_show_joints, bool p_collect_lists);
 	Dictionary pipeline_step(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
 			int64_t p_deadline_usec, int64_t p_max_step);
+	Dictionary pipeline_step_capped(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
+			int64_t p_deadline_usec, int64_t p_max_step, bool p_strict_deadline);
 	void pipeline_drop(int64_t p_job_id);
 	void pipeline_clear_cache();
 
@@ -109,6 +115,7 @@ private:
 		int32_t dir = 0;
 		int32_t pc = 0;
 		bool pc_mod = false;
+		bool mirrored = false;
 		Vector2 pos;
 		int32_t tx = 0;
 		int32_t ty = 0;
@@ -177,18 +184,22 @@ private:
 	static EntityKey _make_key(const Variant &p_key);
 	void _sync_world_protos(WorldPipeCache &p_cache, Object *p_world);
 	const PipeChunkCache *_ensure_chunk(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-			int32_t p_cx, int32_t p_cy);
+			int32_t p_cx, int32_t p_cy, bool *r_rebuilt = nullptr);
 	void _note_chunk(PipelineJob &p_job, const Dictionary &p_chunks, Vector2 p_at,
 			Dictionary &r_new_chunks);
 	const PipeEntity *_pipe_at_tile(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-			int32_t p_tx, int32_t p_ty);
+			int32_t p_tx, int32_t p_ty, bool *r_rebuilt = nullptr);
 	const PipeEntity *_at_tile(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-			int32_t p_tx, int32_t p_ty, bool p_tank_only);
+			int32_t p_tx, int32_t p_ty, bool p_tank_only, bool *r_rebuilt = nullptr);
 	bool _tanks_round(WorldPipeCache &p_cache, const Dictionary &p_chunks,
-			int32_t p_tx, int32_t p_ty);
+			int32_t p_tx, int32_t p_ty, bool *r_rebuilt = nullptr);
 	void _tank_ports_for(const PipelineJob &p_job, const PipeEntity &p_tank,
 			std::vector<std::pair<Vector2i, Vector2i>> &r_ports) const;
 	bool _extract_pipe_entity(const WorldPipeCache &p_cache, const Variant &p_rec_var, PipeEntity &r_out) const;
+	Array _build_area_mesh_impl(const Array &p_area_marks, float p_lift, bool p_hills_on, float p_tile_step,
+			int64_t p_max_quads) const;
+	Dictionary _pipeline_step_impl(int64_t p_job_id, const Variant &p_owner_dict, const Variant &p_flood_ref,
+			int64_t p_deadline_usec, int64_t p_max_step, bool p_strict_deadline);
 };
 
 } // namespace godot

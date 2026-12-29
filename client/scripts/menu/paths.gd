@@ -9,6 +9,8 @@ extends RefCounted
 const Settings := preload("res://scripts/menu/settings.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const Programs := preload("res://scripts/menu/programs.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const NATIVE_CLASS := &"MenuCoreNative"
 
 static var _nat: RefCounted = null
@@ -22,6 +24,13 @@ static func _native() -> RefCounted:
 	return _nat
 
 const EXE := "bin/x64/factorio.exe"
+## Off Windows the client searches as the launcher does (launcher/app/scripts/core/factorio.gd: the same folders in
+## the same order; keep the two lists alike). Steam's folder under the home folder: the usual places, Flatpak's, Snap's.
+const STEAMS := [".steam/steam", ".steam/root", ".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+	".var/app/com.valvesoftware.Steam/data/Steam", "snap/steam/common/.local/share/Steam", "Library/Application Support/Steam"]
+## A Factorio that isn't Steam's: the download from factorio.com unpacked, and GOG's installer.
+const ALONE := ["factorio", "Factorio", "Games/factorio", "Games/Factorio", "Downloads/factorio", "GOG Games/Factorio/game"]
+const WINDOWS_ONE := "This is Factorio for Windows, which Steam runs through Proton. Zenith needs the one for Linux: in Steam, open Factorio's Properties, Compatibility, and switch off the forced compatibility tool."
 
 
 ## Where the mod and server folders are: the repo checkout the client runs from (client/..), or in
@@ -114,7 +123,9 @@ static func download_saves_dir() -> String:
 static func move_from_install(install: String) -> void:
 	var old_saves := install.path_join("server/saves")
 	var new_saves := user_data_dir.path_join("saves")
-	if DirAccess.dir_exists_absolute(old_saves) and not _has_zip(new_saves):
+	# (Empty since its worlds were moved among Factorio's, combine_saves.gd: those beside the program are from long ago.)
+	var moved := FileAccess.file_exists(user_data_dir.path_join("saves-moved.json")) or str(Settings.get_value("factorio", "saves_combined")) != ""
+	if DirAccess.dir_exists_absolute(old_saves) and not _has_zip(new_saves) and not moved:
 		_copy_tree(old_saves, new_saves, func(f: String) -> bool: return f.ends_with(".zip"))
 	var old_mods := install.path_join("server/data/mods")
 	var new_mods := user_data_dir.path_join("server-data/mods")
@@ -124,11 +135,11 @@ static func move_from_install(install: String) -> void:
 		if dir != null:
 			for f in dir.get_files():
 				if f.ends_with(".zip") or f == "mod-list.json" or f == "mod-settings.dat":
-					DirAccess.copy_absolute(old_mods.path_join(f), new_mods.path_join(f))
+					SafeFile.copy(old_mods.path_join(f), new_mods.path_join(f), true, "%s, copied from %s" % [f, old_mods])
 		# The Mods window's choices (mod_choices.gd), beside the mods folder.
 		var choices := install.path_join("server/data/zenith-mods.json")
 		if FileAccess.file_exists(choices):
-			DirAccess.copy_absolute(choices, user_data_dir.path_join("server-data/zenith-mods.json"))
+			SafeFile.copy(choices, user_data_dir.path_join("server-data/zenith-mods.json"), true, "which mods are on")
 
 
 static func _has_zip(dir_path: String) -> bool:
@@ -152,18 +163,105 @@ static func _copy_tree(from: String, to: String, keep: Callable) -> void:
 	DirAccess.make_dir_recursive_absolute(to)
 	for f in dir.get_files():
 		if keep.call(f) and not FileAccess.file_exists(to.path_join(f)):
-			DirAccess.copy_absolute(from.path_join(f), to.path_join(f))
+			SafeFile.copy(from.path_join(f), to.path_join(f), false, "%s, copied from %s" % [f, from])
 	for sub in dir.get_directories():
 		_copy_tree(from.path_join(sub), to.path_join(sub), keep)
 
 
-## The player's own Factorio mods folder (beside Factorio's saves), or "".
+## The player's own Factorio mods folder, or "": the first of factorio_mods_dirs(), else the first
+## of Factorio's places that has a mods folder at all.
 static func factorio_mods_dir() -> String:
+	var held := factorio_mods_dirs()
+	if not held.is_empty():
+		return held[0]
+	for mods in _mods_places():
+		if DirAccess.dir_exists_absolute(mods):
+			return mods
+	return ""
+
+
+## Every mods folder of Factorio's places that holds a mod, the system's first: a save's mods are
+## linked from all of them, the first one's file winning.
+static func factorio_mods_dirs() -> Array[String]:
+	var out: Array[String] = []
+	for mods in _mods_places():
+		if DirAccess.dir_exists_absolute(mods) and (not DirAccess.get_directories_at(mods).is_empty() or _has_zip(mods)):
+			out.append(mods)
+	return out
+
+
+## Where a mods folder may be: beside Factorio's saves; the system's, saves or no saves; then the
+## `write-data` of the install's config.ini, and the install itself for a zip package.
+static func _mods_places() -> Array[String]:
+	var places: Array[String] = []
 	var saves := factorio_saves_dir()
-	if saves == "":
-		return ""
-	var mods := saves.get_base_dir().path_join("mods")
-	return mods if DirAccess.dir_exists_absolute(mods) else ""
+	if saves != "":
+		places.append(saves.get_base_dir())
+	var appdata := OS.get_environment("APPDATA")
+	if appdata != "":
+		places.append(appdata.replace("\\", "/").path_join("Factorio"))
+	places.append_array(_home_write_dirs())
+	places.append_array(_install_write_dirs(factorio_exe()))
+	var out: Array[String] = []
+	for place in places:
+		var mods := place.path_join("mods").simplify_path()
+		if not out.has(mods):
+			out.append(mods)
+	return out
+
+
+## Saves folders the install names beside factorio_saves_dir(): a zip package's own, or a moved
+## `write-data`'s. The load screen lists them too.
+static func factorio_other_saves_dirs() -> Array[String]:
+	var out: Array[String] = []
+	var main := factorio_saves_dir().simplify_path()
+	for dir in _install_write_dirs(factorio_exe()):
+		var saves := dir.path_join("saves").simplify_path()
+		if saves != main and not out.has(saves) and DirAccess.dir_exists_absolute(saves):
+			out.append(saves)
+	return out
+
+
+## The write-data folders the install's own files name, as Factorio reads them: config.ini's
+## `write-data` (found through config-path.cfg), then the install for a zip package.
+static func _install_write_dirs(exe: String) -> Array[String]:
+	var dirs: Array[String] = []
+	if exe == "":
+		return dirs
+	var keys: GDScript = load("res://scripts/player/factorio_keys.gd")  # (it preloads this script)
+	var exe_dir := exe.get_base_dir()
+	for config in keys.candidates(exe):
+		if not FileAccess.file_exists(config):
+			continue
+		var said: String = keys.cfg_value(FileAccess.get_file_as_string(config), "write-data")
+		# config_dir() fills Factorio's placeholders, for config-path.cfg's key.
+		var dir: String = keys.config_dir("config-path=" + said, exe_dir, keys.system_write_dir())
+		if dir != "":
+			dirs.append(dir)
+		break
+	var install := exe_dir.path_join("../..").simplify_path()
+	var cfg := install.path_join("config-path.cfg")
+	if FileAccess.file_exists(cfg) and keys.cfg_value(FileAccess.get_file_as_string(cfg), "use-system-read-write-data-directories") == "false":
+		dirs.append(install)
+	return dirs
+
+
+## Steam in a sandbox on Linux has a home folder of its own, and the Factorio it runs keeps its
+## files there.
+const SANDBOX_HOMES: Array[String] = [".var/app/com.valvesoftware.Steam", "snap/steam/common"]
+
+
+## Factorio's write-data folders under HOME: Linux's, macOS's, then the sandboxed Steams'.
+static func _home_write_dirs() -> Array[String]:
+	var dirs: Array[String] = []
+	var home := OS.get_environment("HOME")
+	if home == "":
+		return dirs
+	dirs.append(home.path_join(".factorio"))
+	dirs.append(home.path_join("Library/Application Support/factorio"))
+	for sandbox in SANDBOX_HOMES:
+		dirs.append(home.path_join(sandbox).path_join(".factorio"))
+	return dirs
 
 
 ## The name this PC's Factorio plays multiplayer games under (player-data.json's service-username in
@@ -225,10 +323,8 @@ static func factorio_saves_dir() -> String:
 	var appdata := OS.get_environment("APPDATA")
 	if appdata != "":
 		candidates.append(appdata.replace("\\", "/").path_join("Factorio/saves"))
-	var home := OS.get_environment("HOME")
-	if home != "":
-		candidates.append(home.path_join(".factorio/saves"))
-		candidates.append(home.path_join("Library/Application Support/factorio/saves"))
+	for dir in _home_write_dirs():
+		candidates.append(dir.path_join("saves"))
 	for dir in candidates:
 		if DirAccess.dir_exists_absolute(dir):
 			return dir
@@ -289,21 +385,76 @@ static func no_factorio() -> bool:
 static func _search_factorio_exe() -> String:
 	if no_factorio():
 		return ""
+	if OS.get_name() != "Windows":
+		return unix_factorio_exe(OS.get_environment("HOME"))
 	var candidates: Array[String] = []
 	var data := ItemIcons.factorio_data_dir()
 	if data != "":
 		candidates.append(data.path_join("..").simplify_path().path_join(EXE))
 	for lib in _steam_libraries():
 		candidates.append(lib.path_join("steamapps/common/Factorio").path_join(EXE))
-		# Linux and macOS (the unsupported downloads): Steam's own folder names there.
-		candidates.append(lib.path_join("steamapps/common/Factorio/bin/x64/factorio"))
-		candidates.append(lib.path_join("steamapps/common/Factorio/factorio.app/Contents/MacOS/factorio"))
 	candidates.append("C:/Program Files/Factorio".path_join(EXE))
-	candidates.append(OS.get_environment("HOME").path_join("factorio/bin/x64/factorio"))
-	candidates.append("/Applications/factorio.app/Contents/MacOS/factorio")
 	for c in candidates:
 		if FileAccess.file_exists(c):
 			return c
+	return ""
+
+
+## Linux's and macOS's Steam folders under `home`, each followed by the libraries in its libraryfolders.vdf.
+static func unix_steam_libraries(home: String) -> Array[String]:
+	var out: Array[String] = []
+	for sub: String in STEAMS:
+		var steam := home.path_join(sub)
+		out.append(steam)
+		out.append_array(ItemIcons._steam_libraries(steam.path_join("steamapps/libraryfolders.vdf")))
+	return out
+
+
+## The Factorio for this system (never a factorio.exe): Steam's libraries, then the standalone folders, the download
+## for servers only when there is no other. "" when there is none.
+static func unix_factorio_exe(home: String) -> String:
+	for lib in unix_steam_libraries(home):
+		for sub: String in ["bin/x64/factorio", "factorio.app/Contents/MacOS/factorio"]:
+			var found := lib.path_join("steamapps/common/Factorio").path_join(sub)
+			if FileAccess.file_exists(found):
+				return found
+	var alone: Array[String] = []
+	for sub: String in ALONE:
+		alone.append(home.path_join(sub).path_join("bin/x64/factorio"))
+	alone.append_array(["/opt/factorio/bin/x64/factorio", "/Applications/factorio.app/Contents/MacOS/factorio"])
+	var servers := ""
+	for c in alone:
+		if FileAccess.file_exists(c):
+			var data := c.get_base_dir().path_join("../../data").simplify_path()
+			if c.get_base_dir().ends_with("Contents/MacOS"):
+				data = c.get_base_dir().path_join("../data").simplify_path()
+			var server_only := FileAccess.file_exists(data.path_join("base/info.json")) \
+					and not DirAccess.dir_exists_absolute(data.path_join("core/graphics")) \
+					and not DirAccess.dir_exists_absolute(data.path_join("base/graphics"))
+			if not server_only:
+				return c
+			servers = c if servers == "" else servers
+	return servers
+
+
+## Whether Steam's folders under `home` hold Factorio for Windows and there is none for this system.
+static func only_proton(home: String) -> bool:
+	if unix_factorio_exe(home) != "":
+		return false
+	for lib in unix_steam_libraries(home):
+		if FileAccess.file_exists(lib.path_join("steamapps/common/Factorio").path_join(EXE)):
+			return true
+	return false
+
+
+## What is wrong with `exe` (factorio_exe()'s answer), when it is that only the Windows one is there; "" otherwise.
+static func proton_problem(exe: String) -> String:
+	if OS.get_name() == "Windows":
+		return ""
+	if exe.to_lower().ends_with(".exe"):
+		return WINDOWS_ONE
+	if exe == "" and not no_factorio() and only_proton(OS.get_environment("HOME")):
+		return WINDOWS_ONE
 	return ""
 
 
@@ -333,8 +484,13 @@ static func _exe_in(path: String) -> String:
 	path = _absolute(path)
 	if FileAccess.file_exists(path):
 		return path
-	for sub in [EXE, "x64/factorio.exe", "factorio.exe", "bin/x64/factorio", "Contents/MacOS/factorio",
-			"factorio.app/Contents/MacOS/factorio"]:
+	var subs := [EXE, "x64/factorio.exe", "factorio.exe", "bin/x64/factorio", "Contents/MacOS/factorio",
+			"factorio.app/Contents/MacOS/factorio"]
+	if OS.get_name() != "Windows":
+		# This system's own program first.
+		subs = ["bin/x64/factorio", "Contents/MacOS/factorio", "factorio.app/Contents/MacOS/factorio", EXE,
+				"x64/factorio.exe", "factorio.exe"]
+	for sub: String in subs:
 		if FileAccess.file_exists(path.path_join(sub)):
 			return path.path_join(sub)
 	return path  # missing: the launcher reports it with this path
@@ -357,15 +513,10 @@ static func _steam_libraries() -> Array[String]:
 	if no_factorio():
 		return out
 	if OS.get_name() != "Windows":
-		var home := OS.get_environment("HOME")
-		for steam in [home.path_join(".steam/steam"), home.path_join(".local/share/Steam"),
-				home.path_join("Library/Application Support/Steam")]:
-			out.append(steam)
-			out.append_array(ItemIcons._steam_libraries(steam.path_join("steamapps/libraryfolders.vdf")))
-		return out
+		return unix_steam_libraries(OS.get_environment("HOME"))
 	var steam := "C:/Program Files (x86)/Steam"
 	var output: Array = []
-	if OS.execute("reg", ["query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath"], output) == 0 and not output.is_empty():
+	if Programs.run("reg", ["query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath"], output) == 0 and not output.is_empty():
 		var m := RegEx.create_from_string("SteamPath\\s+REG_SZ\\s+(.+)").search(str(output[0]))
 		if m != null:
 			steam = m.get_string(1).strip_edges().replace("\\", "/")

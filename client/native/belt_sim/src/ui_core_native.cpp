@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui_core_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/json.hpp>
@@ -145,10 +146,10 @@ static bool is_icon_tag(const String &p_tag) {
 	static const char *const k_tags[] = {
 		"item", "fluid", "entity", "recipe", "technology", "virtual-signal", "tile",
 		"planet", "space-location", "quality", "item-group", "achievement",
-		"space-platform", "armor", "special-item", "img"
+		"space-platform", "armor", "special-item", "shortcut", "tip", "space-age", "img"
 	};
-	for (int i = 0; i < 16; ++i) {
-		if (p_tag == k_tags[i]) {
+	for (const char *known : k_tags) {
+		if (p_tag == known) {
 			return true;
 		}
 	}
@@ -807,11 +808,11 @@ static bool lua_sound_value(const LuaBraces &p_lt, const std::string &p_own,
 		std::string quoted = "\"" + s + "\"";
 		std::string mod_path;
 		if (lua_extract_file(quoted, mod_path)) {
-			r_out = Dictionary();
+			set_dict(r_out, Dictionary());
 			r_out[p_k_path] = String::utf8(mod_path.c_str());
 			r_out[p_k_volume] = 1.0;
 		} else {
-			r_out = Dictionary();
+			set_dict(r_out, Dictionary());
 		}
 		return true;
 	}
@@ -820,9 +821,9 @@ static bool lua_sound_value(const LuaBraces &p_lt, const std::string &p_own,
 			std::string body = p_lt.body(c.first);
 			std::string mod_path;
 			if (!lua_extract_file(body, mod_path)) {
-				r_out = Dictionary();
+				set_dict(r_out, Dictionary());
 			} else {
-				r_out = Dictionary();
+				set_dict(r_out, Dictionary());
 				r_out[p_k_path] = String::utf8(mod_path.c_str());
 				r_out[p_k_volume] = lua_extract_vol(body);
 			}
@@ -889,6 +890,7 @@ UiCoreNative::UiCoreNative() :
 		k_s("s"),
 		k_color("color"),
 		k_font("font"),
+		k_tip("tip"),
 		k_kind("kind"),
 		k_at("at"),
 		k_surface("surface"),
@@ -1044,17 +1046,20 @@ Array UiCoreNative::bp_icons(const Dictionary &p_record) const {
 	Array out;
 	if (list.get_type() == Variant::ARRAY) {
 		Array src = list;
-		std::vector<Dictionary> sorted;
+		std::vector<Variant> sorted; // (a sort moves them: dict_set.h)
 		sorted.reserve(src.size());
 		for (int64_t i = 0; i < src.size(); ++i) {
 			if (src[i].get_type() == Variant::DICTIONARY) {
 				sorted.push_back(src[i]);
 			}
 		}
-		std::stable_sort(sorted.begin(), sorted.end(), [](const Dictionary &a, const Dictionary &c) {
+		std::stable_sort(sorted.begin(), sorted.end(), [](const Variant &p_a, const Variant &p_c) {
+			const Dictionary a = p_a;
+			const Dictionary c = p_c;
 			return (int64_t)a.get("index", 0) < (int64_t)c.get("index", 0);
 		});
-		for (const Dictionary &d : sorted) {
+		for (const Variant &v : sorted) {
+			const Dictionary d = v;
 			if (d.get("signal", Variant()).get_type() == Variant::DICTIONARY) {
 				Dictionary sig = d["signal"];
 				Array entry;
@@ -1094,7 +1099,7 @@ void UiCoreNative::bp_set_icons(Dictionary p_record, const Array &p_list) const 
 		if (b.get("settings", Variant()).get_type() != Variant::DICTIONARY) {
 			b["settings"] = Dictionary();
 		}
-		holder = b["settings"];
+		set_dict(holder, b["settings"]);
 	}
 	if (out.is_empty()) {
 		holder.erase("icons");
@@ -1220,7 +1225,7 @@ Array UiCoreNative::bp_pages(const Dictionary &p_record) const {
 		"blueprint", "blueprint_book", "deconstruction_planner", "upgrade_planner"
 	};
 	Array bps = dict_list(bp_body(p_record).get("blueprints", Array()));
-	std::vector<std::pair<int64_t, Dictionary>> rows;
+	std::vector<std::pair<int64_t, Variant>> rows; // (a sort moves them: dict_set.h)
 	for (int64_t i = 0; i < bps.size(); ++i) {
 		Dictionary p = bps[i];
 		Dictionary inner;
@@ -1268,7 +1273,43 @@ void UiCoreNative::bp_set_pages(Dictionary p_record, const Array &p_list) const 
 	b["active_index"] = std::clamp<int64_t>(active, 0, hi);
 }
 
-static int bp_upgrade_rec(Dictionary p_record, const std::unordered_map<std::string, String> &p_map,
+// One of an upgrade planner's rules. from_quality "" takes any quality; to_quality "" keeps the entity's.
+struct BpUpgradeRule {
+	String from, from_quality, comparator, to, to_quality;
+};
+
+// Factorio's quality levels (quality.lua), unless the game sent its own.
+static int bp_quality_level(const Dictionary &p_levels, const String &p_name) {
+	if (p_levels.has(p_name)) {
+		return (int)(int64_t)p_levels[p_name];
+	}
+	if (p_name == "uncommon") return 1;
+	if (p_name == "rare") return 2;
+	if (p_name == "epic") return 3;
+	if (p_name == "legendary") return 5;
+	return 0;
+}
+
+static bool bp_quality_matches(const BpUpgradeRule &p_rule, const String &p_quality, const Dictionary &p_levels) {
+	if (p_rule.from_quality.is_empty()) {
+		return true;
+	}
+	const String &c = p_rule.comparator;
+	if (c.is_empty() || c == "=") {
+		return p_quality == p_rule.from_quality;
+	}
+	if (c == String::utf8("\u2260") || c == "!=") {
+		return p_quality != p_rule.from_quality;
+	}
+	const int have = bp_quality_level(p_levels, p_quality);
+	const int want = bp_quality_level(p_levels, p_rule.from_quality);
+	if (c == ">") return have > want;
+	if (c == "<") return have < want;
+	if (c == String::utf8("\u2265") || c == ">=") return have >= want;
+	return have <= want;
+}
+
+static int bp_upgrade_rec(Dictionary p_record, const std::vector<BpUpgradeRule> &p_rules, const Dictionary &p_levels,
 		const UiCoreNative *p_self, const StringName &p_k_name) {
 	int n = 0;
 	if (bp_kind_of(p_record) == "blueprint_book") {
@@ -1277,7 +1318,7 @@ static int bp_upgrade_rec(Dictionary p_record, const std::unordered_map<std::str
 		for (int64_t i = 0; i < pages.size(); ++i) {
 			Array p = pages[i];
 			Dictionary sub = p[1];
-			n += bp_upgrade_rec(sub, p_map, p_self, p_k_name);
+			n += bp_upgrade_rec(sub, p_rules, p_levels, p_self, p_k_name);
 			list.append(sub);
 		}
 		p_self->bp_set_pages(p_record, list);
@@ -1286,18 +1327,29 @@ static int bp_upgrade_rec(Dictionary p_record, const std::unordered_map<std::str
 	Array ents = dict_list(p_self->bp_body(p_record).get("entities", Array()));
 	for (int64_t i = 0; i < ents.size(); ++i) {
 		Dictionary e = ents[i];
-		String nm = String(e.get(p_k_name, ""));
-		auto it = p_map.find(nm.utf8().get_data());
-		if (it != p_map.end() && !it->second.is_empty()) {
-			e[p_k_name] = it->second;
-			n += 1;
+		const String nm = String(e.get(p_k_name, ""));
+		const String quality = String(e.get("quality", "normal"));
+		for (const BpUpgradeRule &rule : p_rules) {
+			if (rule.from != nm || !bp_quality_matches(rule, quality, p_levels)) {
+				continue;
+			}
+			if (!rule.to.is_empty()) {
+				e[p_k_name] = rule.to;
+				if (rule.to_quality == "normal") {
+					e.erase("quality");
+				} else if (!rule.to_quality.is_empty()) {
+					e["quality"] = rule.to_quality;
+				}
+				n += 1;
+			}
+			break;
 		}
 	}
 	return n;
 }
 
 int UiCoreNative::bp_upgrade(Dictionary p_record, const Dictionary &p_planner) const {
-	std::unordered_map<std::string, String> map;
+	std::vector<BpUpgradeRule> rules;
 	Variant st_v = bp_body(p_planner).get("settings", Variant());
 	Array mappers = st_v.get_type() == Variant::DICTIONARY ? dict_list(Dictionary(st_v).get("mappers", Array())) : Array();
 	for (int64_t i = 0; i < mappers.size(); ++i) {
@@ -1305,12 +1357,17 @@ int UiCoreNative::bp_upgrade(Dictionary p_record, const Dictionary &p_planner) c
 		if (m.get("from", Variant()).get_type() == Variant::DICTIONARY && m.get("to", Variant()).get_type() == Variant::DICTIONARY) {
 			Dictionary from_d = m["from"];
 			Dictionary to_d = m["to"];
-			String f = String(from_d.get(k_name, ""));
-			String t = String(to_d.get(k_name, ""));
-			map[f.utf8().get_data()] = t;
+			BpUpgradeRule rule;
+			rule.from = String(from_d.get(k_name, ""));
+			rule.from_quality = String(from_d.get("quality", ""));
+			rule.comparator = String(from_d.get("comparator", ""));
+			rule.to = String(to_d.get(k_name, ""));
+			rule.to_quality = String(to_d.get("quality", ""));
+			rules.push_back(rule);
 		}
 	}
-	return bp_upgrade_rec(p_record, map, this, k_name);
+	Variant levels = p_planner.get("zenith_quality_levels", Variant());
+	return bp_upgrade_rec(p_record, rules, levels.get_type() == Variant::DICTIONARY ? Dictionary(levels) : Dictionary(), this, k_name);
 }
 
 // ============================================================================
@@ -1358,13 +1415,13 @@ Array UiCoreNative::rich_parse(const String &p_text) const {
 	int64_t len = p_text.length();
 	int64_t at = 0;
 
-	auto emit_text = [&](const String &s) {
+	auto text_token = [&](const String &s) {
 		Dictionary d;
 		d[k_t] = "text";
 		d[k_s] = s;
 		d[k_color] = colors.empty() ? Variant() : colors.back();
 		d[k_font] = fonts.empty() ? String("") : fonts.back();
-		out.append(d);
+		return d;
 	};
 
 	int64_t pos = 0;
@@ -1440,8 +1497,17 @@ Array UiCoreNative::rich_parse(const String &p_text) const {
 				token[k_t] = tag;
 				token[k_id] = value.to_int();
 			}
+		} else if (tag == "tooltip") {
+			// [tooltip=text,locale-key]: a key has no comma, the text may.
+			int64_t comma = value.rfind(",");
+			known = comma > 0 && comma + 1 < value.length();
+			if (known) {
+				has_token = true;
+				set_dict(token, text_token(value.substr(0, comma)));
+				token[k_tip] = value.substr(comma + 1).strip_edges();
+			}
 		} else if (is_icon_tag(tag)) {
-			String nm = value;
+			String nm = tag == "space-age" ? tag : value;
 			String quality;
 			int64_t comma = value.find(",");
 			if (comma >= 0) {
@@ -1454,6 +1520,12 @@ Array UiCoreNative::rich_parse(const String &p_text) const {
 			String kind = tag;
 			if (tag == "img") {
 				int64_t slash = nm.find("/");
+				if (slash < 0) {
+					slash = nm.find(".");
+					if (slash > 0 && !is_icon_tag(nm.substr(0, slash))) {
+						slash = -1;
+					}
+				}
 				if (slash > 0) {
 					kind = nm.substr(0, slash);
 					nm = nm.substr(slash + 1);
@@ -1478,7 +1550,7 @@ Array UiCoreNative::rich_parse(const String &p_text) const {
 			continue;
 		}
 		if (open > at) {
-			emit_text(p_text.substr(at, open - at));
+			out.append(text_token(p_text.substr(at, open - at)));
 		}
 		if (has_token) {
 			out.append(token);
@@ -1497,7 +1569,7 @@ Array UiCoreNative::rich_parse(const String &p_text) const {
 		pos = at;
 	}
 	if (at < len) {
-		emit_text(p_text.substr(at));
+		out.append(text_token(p_text.substr(at)));
 	}
 	return out;
 }
@@ -1509,7 +1581,7 @@ bool UiCoreNative::rich_has_tags(const String &p_text) const {
 	Array toks = rich_parse(p_text);
 	for (int64_t i = 0; i < toks.size(); ++i) {
 		Dictionary tok = toks[i];
-		if (String(tok[k_t]) != "text" || tok[k_color].get_type() != Variant::NIL || !String(tok[k_font]).is_empty()) {
+		if (String(tok[k_t]) != "text" || tok[k_color].get_type() != Variant::NIL || !String(tok[k_font]).is_empty() || tok.has(k_tip)) {
 			return true;
 		}
 	}
@@ -1540,7 +1612,9 @@ String UiCoreNative::rich_plain(const String &p_text, const Callable &p_pretty_f
 		if (t == "text") {
 			out += String(tok[k_s]);
 		} else if (t == "icon") {
-			out += String("[") + call_pretty(p_pretty_fn, String(tok[k_name])) + String("]");
+			// A special-item's name is a whole blueprint string.
+			String nm = String(tok[k_kind]) == "special-item" ? String("blueprint") : String(tok[k_name]);
+			out += String("[") + call_pretty(p_pretty_fn, nm) + String("]");
 		} else if (t == "gps") {
 			Vector2 at = tok[k_at];
 			char buf[64];
@@ -2077,7 +2151,9 @@ PackedFloat64Array UiCoreNative::smooth_bar_advance(const PackedFloat64Array &p_
 	value += take;
 	w[6] -= take;
 	if (p_wraps) {
-		if (value >= 1.0) {
+		// Exactly 1 on a standing machine is a finished craft waiting for room (output full): it stays
+		// full, as Factorio shows it. A running one comes round to 0.
+		if (value > 1.0 || (value >= 1.0 && w[10] > 0.5)) {
 			value = std::fmod(value, 1.0);
 			w[5] = 0.0;
 		} else if (value < 0.0) {
@@ -2786,9 +2862,9 @@ Array UiCoreNative::map_search_unpack_found(const Dictionary &p_msg, const Calla
 
 Dictionary UiCoreNative::map_search_build(const Array &p_found, const Array &p_tags, const String &p_needle,
 		Vector2 p_centre, const Dictionary &p_picked, const Callable &p_pretty_fn, const Callable &p_plain_fn) const {
-	std::vector<Dictionary> production;
-	std::vector<Dictionary> others;
-	std::vector<Dictionary> stops;
+	std::vector<Variant> production; // (a sort moves them: dict_set.h)
+	std::vector<Variant> others;
+	std::vector<Variant> stops;
 
 	for (int64_t i = 0; i < p_found.size(); ++i) {
 		if (p_found[i].get_type() != Variant::DICTIONARY) continue;
@@ -2807,14 +2883,14 @@ Dictionary UiCoreNative::map_search_build(const Array &p_found, const Array &p_t
 		return p_plain_fn.is_valid() ? String(p_plain_fn.call(s)) : rich_plain(s, p_pretty_fn);
 	};
 
-	std::vector<Dictionary> tag_rows;
+	std::vector<Variant> tag_rows;
 	Array matched = map_search_tags_matching(p_tags, p_needle, p_pretty_fn);
 	for (int64_t i = 0; i < matched.size(); ++i) {
 		Dictionary tag = matched[i];
 		Vector2 at = tag.get(k_position, Vector2());
 		int found_grp = -1;
 		for (int g = 0; g < (int)production.size(); ++g) {
-			PackedVector3Array boxes = production[g].get(k_boxes, PackedVector3Array());
+			PackedVector3Array boxes = Dictionary(production[g]).get(k_boxes, PackedVector3Array());
 			for (int64_t bi = 0; bi < boxes.size(); ++bi) {
 				Vector3 b = boxes[bi];
 				if (std::abs(at.x - b.x) <= b.z * 0.5f + 2.0f && std::abs(at.y - b.y) <= b.z * 0.5f + 2.0f) {
@@ -2849,8 +2925,10 @@ Dictionary UiCoreNative::map_search_build(const Array &p_found, const Array &p_t
 		tag_rows.push_back(row);
 	}
 
-	auto sort_nearest = [&](std::vector<Dictionary> &vec) {
-		std::sort(vec.begin(), vec.end(), [&](const Dictionary &a, const Dictionary &b) {
+	auto sort_nearest = [&](std::vector<Variant> &vec) {
+		std::sort(vec.begin(), vec.end(), [&](const Variant &p_a, const Variant &p_b) {
+			const Dictionary a = p_a;
+			const Dictionary b = p_b;
 			Vector2 pa = a[k_at];
 			Vector2 pb = b[k_at];
 			return pa.distance_squared_to(p_centre) < pb.distance_squared_to(p_centre);
@@ -2862,8 +2940,8 @@ Dictionary UiCoreNative::map_search_build(const Array &p_found, const Array &p_t
 	sort_nearest(stops);
 
 	Array results;
-	auto push_all = [&](const std::vector<Dictionary> &vec) {
-		for (const Dictionary &d : vec) {
+	auto push_all = [&](const std::vector<Variant> &vec) {
+		for (const Variant &d : vec) {
 			results.append(d);
 		}
 	};
@@ -3871,7 +3949,7 @@ Dictionary UiCoreNative::ui_apply_recipe_details(const Array &p_rdet, const Dict
 		String subgroup;
 		String order;
 		String name;
-		Dictionary rec;
+		Variant rec; // (a Dictionary; the sort moves them: dict_set.h)
 	};
 
 	HashMap<String, String> group_orders;
@@ -3913,7 +3991,14 @@ Dictionary UiCoreNative::ui_apply_recipe_details(const Array &p_rdet, const Dict
 		rec[k_categories] = cats;
 		rec[k_hand] = is_hand;
 		rec[k_ingredients] = unpack_pairs(r[8]);
-		rec[k_products] = unpack_pairs(r[9]);
+		Array prods = unpack_pairs(r[9]);
+		if (r.size() > 10 && r[10].get_type() == Variant::ARRAY) { // their [chance, lowest, highest]
+			Array fine = r[10];
+			for (int64_t f = 0; f < std::min(prods.size(), fine.size()); ++f) {
+				Array(prods[f]).append(fine[f]);
+			}
+		}
+		rec[k_products] = prods;
 		rec[k_server_craftable] = cr;
 		rec[k_craftable] = cr;
 		recipes.append(rec);
@@ -3963,7 +4048,8 @@ Dictionary UiCoreNative::ui_apply_recipe_details(const Array &p_rdet, const Dict
 		const int64_t *found_gi = grp_idx.getptr(sr.group);
 		int64_t gi = found_gi != nullptr ? *found_gi : 0;
 		sr.gi = gi;
-		sr.rec[k_group_index] = gi;
+		Dictionary rec = sr.rec;
+		rec[k_group_index] = gi;
 	}
 	if (!groups.is_empty()) {
 		std::sort(sort_recs.begin(), sort_recs.end(), [](const SortRec &a, const SortRec &b) {
@@ -4311,6 +4397,9 @@ Dictionary UiCoreNative::ui_parse_eq(const Dictionary &p_msg) const {
 	g["movement_on"] = (int64_t)p_msg.get("mvon", 1) == 1;
 	g["night_vision"] = (int64_t)p_msg.get("nv", 0) == 1;
 	g["roboport_on"] = (int64_t)p_msg.get("rb", -1);
+	if (p_msg.has("rp")) {
+		g["roboports"] = p_msg["rp"]; // [max robots, charging spots, construction radius]; an older mod sends none
+	}
 	return g;
 }
 
@@ -4561,6 +4650,7 @@ Dictionary UiCoreNative::ui_parse_hinfo(const Dictionary &p_msg, int64_t p_now_m
 						row.append(String(r[0]));
 						row.append(String(r[1]));
 						row.append((int64_t)r[2]);
+						if (r.size() > 3) row.append((double)r[3]); // a product's chance
 						rows.append(row);
 					}
 				}

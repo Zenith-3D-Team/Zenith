@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -245,13 +246,32 @@ inline Vector2i sector_vec(int32_t sector) {
 			static_cast<int32_t>(std::lround(std::sin(a) * 256.0)));
 }
 
-inline int64_t distance_along_i(int32_t dx, int32_t dy, int32_t fx, int32_t fy) {
-	int64_t m = (static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy) * 65536LL;
-	int64_t dot = static_cast<int64_t>(dx) * fx + static_cast<int64_t>(dy) * fy;
+inline int64_t distance_along_i(int64_t dx, int64_t dy, int32_t fx, int32_t fy) {
+	int64_t m = (dx * dx + dy * dy) * 65536LL;
+	int64_t dot = dx * fx + dy * fy;
 	if (dot < 0) {
 		m += static_cast<int64_t>(WorldStoreNative::BEHIND) * dot * dot;
 	}
 	return m >> 16;
+}
+
+inline int64_t chunk_rank_with_lead_i(int64_t dx, int64_t dy, int32_t fx, int32_t fy, int32_t lx, int32_t ly, bool walk_mode = true) {
+	if (lx == 0 && ly == 0) {
+		return distance_along_i(dx, dy, fx, fy);
+	}
+	if (!walk_mode) {
+		// Exact base (3359b6087) formula for --stream-lookahead-walk=off rollback.
+		int64_t d2 = dx * dx + dy * dy;
+		return (d2 <= 4) ? d2 : (4 + distance_along_i(dx - static_cast<int64_t>(lx), dy - static_cast<int64_t>(ly), fx, fy));
+	}
+	int64_t cheb = std::max(std::llabs(dx), std::llabs(dy));
+	if (cheb <= 2) {
+		return distance_along_i(dx, dy, fx, fy);
+	}
+	int64_t f_max = 2LL * (std::min<int64_t>(std::llabs(static_cast<int64_t>(fx)), 100000LL) +
+			std::min<int64_t>(std::llabs(static_cast<int64_t>(fy)), 100000LL));
+	int64_t collar_base = 9LL + ((static_cast<int64_t>(WorldStoreNative::BEHIND) * f_max * f_max) >> 16);
+	return collar_base + distance_along_i(dx - static_cast<int64_t>(lx), dy - static_cast<int64_t>(ly), fx, fy);
 }
 
 constexpr int32_t kPipeStepX[4] = { 0, 1, 0, -1 };
@@ -821,8 +841,9 @@ int64_t WorldStoreNative::upsert_entity(int64_t id, int32_t proto_id, int32_t fx
 	e.pos_x = static_cast<float>(static_cast<double>(fx) / 256.0);
 	e.pos_y = static_cast<float>(static_cast<double>(fy) / 256.0);
 	e.dir = dir;
-	e.chunk_x = floor_div_chunk(e.pos_x);
-	e.chunk_y = floor_div_chunk(e.pos_y);
+	// (from the fixed-point place, as the bucket above: float32 pos_x can round onto the next chunk's edge)
+	e.chunk_x = floor_div_chunk(static_cast<double>(fx) / 256.0);
+	e.chunk_y = floor_div_chunk(static_cast<double>(fy) / 256.0);
 	e.tile_x = floor_tile(e.pos_x);
 	e.tile_y = floor_tile(e.pos_y);
 	e.flags = static_cast<uint32_t>(extra_flags);
@@ -954,6 +975,65 @@ PackedInt64Array WorldStoreNative::chunk_entities(int32_t cx, int32_t cy) const 
 	int64_t *w = out.ptrw();
 	for (size_t i = 0; i < bucket.size(); ++i) {
 		w[i] = slots_[bucket[i]].id;
+	}
+	return out;
+}
+
+PackedInt32Array WorldStoreNative::chunk_things(int32_t cx, int32_t cy, const PackedInt32Array &protos) const {
+	PackedInt32Array out;
+	auto cit = chunk_buckets_.find(pack_i32(cx, cy));
+	if (cit == chunk_buckets_.end() || protos.is_empty()) {
+		return out;
+	}
+	std::vector<int32_t> wanted(protos.ptr(), protos.ptr() + protos.size());
+	std::sort(wanted.begin(), wanted.end());
+	for (uint32_t slot : cit->second) {
+		const EntityEntry &e = slots_[slot];
+		if (!e.active || (e.flags & EF_HIDDEN) != 0 || !std::binary_search(wanted.begin(), wanted.end(), e.proto_id)) {
+			continue;
+		}
+		out.push_back(e.proto_id);
+		out.push_back(e.fx);
+		out.push_back(e.fy);
+		out.push_back(e.dir);
+	}
+	return out;
+}
+
+PackedInt32Array WorldStoreNative::nearest_things(const PackedInt32Array &places, const PackedInt32Array &protos, int32_t reach) const {
+	PackedInt32Array out;
+	const int64_t n = places.size() / 2;
+	out.resize(n * 3);
+	out.fill(0);
+	std::vector<int32_t> wanted(protos.ptr(), protos.ptr() + protos.size());
+	std::sort(wanted.begin(), wanted.end());
+	const int32_t *at = places.ptr();
+	int32_t *w = out.ptrw();
+	const auto chunk_of = [](int32_t fixed) { return static_cast<int32_t>(std::floor(fixed / 8192.0)); };
+	for (int64_t i = 0; i < n; ++i) {
+		const int32_t x = at[i * 2];
+		const int32_t y = at[i * 2 + 1];
+		int64_t near = static_cast<int64_t>(reach) * reach;
+		for (int32_t cy = chunk_of(y - reach); cy <= chunk_of(y + reach); ++cy) {
+			for (int32_t cx = chunk_of(x - reach); cx <= chunk_of(x + reach); ++cx) {
+				auto cit = chunk_buckets_.find(pack_i32(cx, cy));
+				if (cit == chunk_buckets_.end()) {
+					continue;
+				}
+				for (uint32_t slot : cit->second) {
+					const EntityEntry &e = slots_[slot];
+					const int64_t dx = e.fx - x;
+					const int64_t dy = e.fy - y;
+					const int64_t d = dx * dx + dy * dy;
+					if (d < near && e.active && (e.flags & EF_HIDDEN) == 0 && std::binary_search(wanted.begin(), wanted.end(), e.proto_id)) {
+						near = d;
+						w[i * 3] = e.proto_id;
+						w[i * 3 + 1] = e.fx;
+						w[i * 3 + 2] = e.fy;
+					}
+				}
+			}
+		}
 	}
 	return out;
 }
@@ -1933,8 +2013,12 @@ Array WorldStoreNative::sub_shift_rows(const Vector2i &old_center, const Vector2
 	return out;
 }
 
-PackedInt32Array WorldStoreNative::sub_prio_order(int32_t radius, int32_t sector, const Vector2i &lead) {
-	uint64_t key = (static_cast<uint64_t>(static_cast<uint16_t>(radius)) << 48) |
+PackedInt32Array WorldStoreNative::sub_prio_order(int32_t radius, int32_t sector, const Vector2i &lead, bool walk_mode) {
+	if (radius < 0 || radius > 512) {
+		return PackedInt32Array();
+	}
+	uint64_t key = (static_cast<uint64_t>(walk_mode ? 1 : 0) << 63) |
+			(static_cast<uint64_t>(static_cast<uint16_t>(radius)) << 48) |
 			(static_cast<uint64_t>(static_cast<uint16_t>(sector + 1)) << 32) |
 			(static_cast<uint64_t>(static_cast<uint16_t>(lead.x + 32768)) << 16) |
 			static_cast<uint64_t>(static_cast<uint16_t>(lead.y + 32768));
@@ -1953,19 +2037,10 @@ PackedInt32Array WorldStoreNative::sub_prio_order(int32_t radius, int32_t sector
 	std::vector<CellRank> cells;
 	cells.reserve(static_cast<size_t>(side) * side);
 	Vector2i fv = sector_vec(sector);
-	bool has_lead = (lead.x != 0 || lead.y != 0);
 	int32_t idx = 0;
 	for (int32_t dy = -radius; dy <= radius; ++dy) {
 		for (int32_t dx = -radius; dx <= radius; ++dx) {
-			int64_t r = 0;
-			if (has_lead) {
-				int64_t d2 = static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy;
-				r = (d2 <= 4) ? d2 : (4 + distance_along_i(dx - lead.x, dy - lead.y, fv.x, fv.y));
-			} else if (sector >= 0) {
-				r = distance_along_i(dx, dy, fv.x, fv.y);
-			} else {
-				r = static_cast<int64_t>(dx) * dx + static_cast<int64_t>(dy) * dy;
-			}
+			int64_t r = chunk_rank_with_lead_i(dx, dy, fv.x, fv.y, lead.x, lead.y, walk_mode);
 			cells.push_back({ r, idx++, dx, dy });
 		}
 	}
@@ -2215,6 +2290,8 @@ void WorldStoreNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("entity_count"), &WorldStoreNative::entity_count);
 	ClassDB::bind_method(D_METHOD("chunk_count"), &WorldStoreNative::chunk_count);
 	ClassDB::bind_method(D_METHOD("chunk_entities", "cx", "cy"), &WorldStoreNative::chunk_entities);
+	ClassDB::bind_method(D_METHOD("chunk_things", "cx", "cy", "protos"), &WorldStoreNative::chunk_things);
+	ClassDB::bind_method(D_METHOD("nearest_things", "places", "protos", "reach"), &WorldStoreNative::nearest_things);
 
 	ClassDB::bind_method(D_METHOD("pick_point", "x", "z"), &WorldStoreNative::pick_point);
 	ClassDB::bind_method(D_METHOD("recs_at", "x", "z"), &WorldStoreNative::recs_at);
@@ -2238,7 +2315,7 @@ void WorldStoreNative::_bind_methods() {
 			&WorldStoreNative::sub_ring_diff);
 	ClassDB::bind_method(D_METHOD("sub_shift_rows", "old_center", "new_center", "radius", "sub_rows"),
 			&WorldStoreNative::sub_shift_rows);
-	ClassDB::bind_method(D_METHOD("sub_prio_order", "radius", "sector", "lead"), &WorldStoreNative::sub_prio_order);
+	ClassDB::bind_method(D_METHOD("sub_prio_order", "radius", "sector", "lead", "walk_mode"), &WorldStoreNative::sub_prio_order, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("sub_square_rows", "center", "radius", "row_grid"), &WorldStoreNative::sub_square_rows);
 	ClassDB::bind_method(D_METHOD("lod_band_sweep", "center", "lo", "hi", "start_ring", "start_pos", "max_cells", "min_cx", "max_cx", "min_cy", "max_cy"),
 			&WorldStoreNative::lod_band_sweep, DEFVAL(-0x3fffffff), DEFVAL(0x3fffffff), DEFVAL(-0x3fffffff), DEFVAL(0x3fffffff));

@@ -13,6 +13,7 @@
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
+#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/variant/rect2.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/string_name.hpp>
@@ -105,6 +106,9 @@ public:
 	double prod_have_amount(const Array &p_slots, const Array &p_fluid_boxes,
 			const String &p_type, const String &p_name) const;
 	int prod_slot_of(bool p_knows_slots, const Array &p_slots, const String &p_name) const;
+	// The triangles lying wholly at or above min_y, as an index list (no indices: every three vertices a triangle).
+	PackedInt32Array prod_triangles_above(const PackedVector3Array &p_verts, const PackedInt32Array &p_indices,
+			double p_min_y) const;
 	Dictionary prod_fit_preview_camera(const AABB &p_box, Vector2 p_vp_size, Vector2 p_footprint,
 			int p_preview_height, double p_preview_tile) const;
 	Dictionary prod_sort_recipes(const Array &p_recipes, const Array &p_groups) const;

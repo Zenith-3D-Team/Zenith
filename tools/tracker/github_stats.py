@@ -13,7 +13,7 @@ development repo), per day.
 
 Rows:
   day       date, views, view_uniques, clones, clone_uniques, stars, forks, issues_opened,
-            issues_closed, commits, downloads (GitHub release files, running total on days a run
+            issues_closed, commits, downloads (GitHub release files without the launcher's, running total on days a run
             saw it), portal_downloads (the bridge mod on mods.factorio.com, likewise)
   release   tag, published, asset, platform, downloads
   referrer  referrer, views, uniques (the last 14 days)
@@ -63,11 +63,17 @@ def platform_of(asset):
     name = asset.lower()
     if name.startswith("factorio-3d-bridge"):
         return "Mod zip"
+    if name.startswith("zenith-launcher"):  # Zenith's releases carry it too: not a download of the game
+        return "Launcher"
     for key, label in (("windows-arm64", "Windows ARM64"), ("linux-arm64", "Linux ARM64"),
                        ("macos", "macOS"), ("windows", "Windows"), ("linux", "Linux")):
         if key in name:
             return label
     return "Other"
+
+
+def downloads_of(releases):
+    return sum(a["download_count"] for r in releases for a in r["assets"] if platform_of(a["name"]) != "Launcher")
 
 
 def commits_per_day():
@@ -105,7 +111,7 @@ def main():
             clones=c["count"], clone_uniques=c["uniques"])
 
     releases = gh(repo + "/releases", paginate=True)
-    downloads = sum(a["download_count"] for r in releases for a in r["assets"])
+    downloads = downloads_of(releases)
     history["downloads"][today] = downloads
     try:
         with urllib.request.urlopen(PORTAL, timeout=20) as r:

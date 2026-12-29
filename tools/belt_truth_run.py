@@ -6,6 +6,8 @@
     python tools/belt_truth.py --compare "<client switches A>" "<client switches B>"   (two runs, side by side)
     python tools/belt_truth.py --save <copy of a save> --at x,y [--surface nauvis] [--size 36]
     python tools/belt_truth.py --analyze <run dir>     (the report of a kept run again, no window)
+    python tools/belt_truth.py --release               (the belts' release test, belt_truth_release.py: red means no release)
+    python tools/belt_truth.py --judge <run dir>       (a kept run judged as the release test judges it)
 
 A scratch headless Factorio 2.1 (its own data folder, the worktree's bridge linked, ports 36900 UDP, 36901 game,
 36902 RCON; the client's UDP port is 36902 too, UDP beside RCON's TCP) builds the test track
@@ -38,6 +40,7 @@ import argparse
 import collections
 import copy
 import json
+import math
 import os
 import pathlib
 import re
@@ -53,6 +56,9 @@ sys.path.insert(0, str(ROOT / "tools"))
 import belt_truth_compare as C  # noqa: E402
 import belt_truth_session as S  # noqa: E402
 import belt_truth_track as T  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import run_folder  # noqa: E402
 
 C.LONE_REGIONS.update(T.LONE)  # (the Z-drop loop: gated on lone items vanishing)
 
@@ -450,12 +456,20 @@ def settings(path, window, low=True, fps_cap=0, vsync=False):
                       + (["fps_cap=%d" % fps_cap] if fps_cap else []) + ([] if vsync else ["vsync=false"]))
 
 
+def frame_cap_choice(a):
+    """The run's cap as tools/frame_cap.py has it (its line in the output and run.json)."""
+    auto = bool(getattr(a, "fps_auto", False))
+    c = frame_cap.choose("belts", "auto" if auto else getattr(a, "fps_cap", 0) or 0, getattr(a, "belt_speeds", None))
+    c.vsync = getattr(a, "vsync", "off") == "on"
+    return c
+
+
 def profile_choice(a):
     """The test_profile profile: bare (the test's low look) unless --profile shipped is asked for."""
     return "shipped" if getattr(a, "profile", None) == "shipped" else "bare"
 
 
-DEFAULT_FPS_CAP = 60
+RECORD_FPS_CAP = 60  # (--record; live runs: --fps-cap auto, tools/frame_cap.py "belts")
 RECORD_MARGIN = 1.0  # tiles round the camera's view the game's recorder reads
 BELOW_NORMAL = 0x4000  # (Windows' BELOW_NORMAL_PRIORITY_CLASS)
 
@@ -607,6 +621,8 @@ class Run:
         self.shared = False  # (--session shared: this run goes on through several passes, begin_pass)
         self.base_info = None
         self.first_out = self.out
+        self.tree = pathlib.Path(getattr(a, "tree", "") or ROOT)  # (--tree: the client and the bridge of another checkout)
+        self.live_judge = None  # (--release: belt_full_lanes.Watch, which ends a recording at its first certain hole)
 
     def rc(self, cmd, timeout=60.0):
         return self.server.rcon(cmd, timeout=timeout)
@@ -642,7 +658,7 @@ class Run:
         import scratch_server as ss
         save = None
         imp = None
-        if getattr(self.a, "parallel_import", "on") == "on" and not (ROOT / "client" / ".godot" / "imported").exists():
+        if self.tree == ROOT and getattr(self.a, "parallel_import", "on") == "on" and not (ROOT / "client" / ".godot" / "imported").exists():
             # (a fresh worktree: the import runs beside the server's start and the track's build, not after them)
             exe0 = godot_path(self.a.godot)
             imp = threading.Thread(target=ensure_import, args=(exe0,), daemon=True)
@@ -652,7 +668,7 @@ class Run:
             save = self.out / "save_copy.zip"
             shutil.copyfile(self.a.save, save)
         self.server = ss.ScratchServer(udp_port=PORTS[0], game_port=PORTS[1], rcon_port=PORTS[2], save_path=save,
-                                       mod_dir=ROOT / "mod" / "factorio-3d-bridge", keep_data=self.a.keep_data)
+                                       mod_dir=self.tree / "mod" / "factorio-3d-bridge", keep_data=self.a.keep_data)
         t0 = time.time()
         # (--client-early: the client boots while the server loads; only with nothing to wait for before its join:
         # no --bridge options, no import still running)
@@ -693,7 +709,9 @@ class Run:
         # (a fixture keeps them: what the bridge sent was made under these)
         self.info["bridge_state"] = {"f3d-bs": self.rc("/f3d-bs").strip(), "f3d-perf": self.rc("/f3d-perf").strip()}
         self.info["rects"] = {k: list(v) for k, v in self.rects().items()}
+        self._pick_cap(early)
         self.info["fps_cap"] = getattr(self.a, "fps_cap", 0) or 0
+        self.info["fps_cap_choice"] = frame_cap_choice(self.a).text()
         self.info["harness"] = {"recorder": getattr(self.a, "recorder", "on"), "client_log": getattr(self.a, "client_log", "full"),
                                 "priority": getattr(self.a, "priority", "normal"), "truth": "full" if self.delta() == 0 else "delta",
                                 "truth_every": self.every(), "recorder_mode": "lean" if self.lean() else "full",
@@ -718,9 +736,32 @@ class Run:
         if getattr(self.a, "bridge_stats", False):
             # (--bridge-stats: the bridge's module timings on, for /f3d-status after each station.)
             self.say("bridge stats: %s" % self.rc("/f3d-profile").strip()[:120])
+        if getattr(self.a, "level", None) is not None:
+            self.say(self.rc("/f3d-rate %d hold" % self.a.level).strip()[:160])
+            self.info["level_held"] = self.a.level
         self.say("client joined after %.0f s" % (time.time() - t1))
 
     t_client = None
+
+    def _pick_cap(self, early):
+        """--fps-cap auto: the cap follows the fastest belt in this run's regions (every tier when the client has started)."""
+        if getattr(self.a, "fps_auto", False) and not early:
+            self.a.belt_speeds = self.belt_speeds()
+            self.a.fps_cap = frame_cap.choose("belts", "auto", self.a.belt_speeds).cap
+        self.say("%s%s" % (frame_cap_choice(self.a).text(), " (before, the default was 60)"
+                           if getattr(self.a, "fps_auto", False) and self.a.fps_cap != 60 else ""))
+
+    def belt_speeds(self):
+        """The speeds (tiles a tick) of the belts in the run's regions, as the game has them; None when it doesn't say."""
+        areas = ",".join("{{%g,%g},{%g,%g}}" % tuple(r) for r in self.rects().values())
+        surface = getattr(self.a, "surface", "") if self.a.save else ""
+        said = self.rc("/sc local seen,out={},{} for _,s in pairs(game.surfaces) do if %s then for _,b in ipairs({%s}) do "
+                       "for _,e in ipairs(s.find_entities_filtered({area=b,type={'transport-belt','underground-belt','splitter','loader',"
+                       "'loader-1x1','linked-belt','lane-splitter'}})) do local v=e.prototype.belt_speed if v and not seen[v] then seen[v]=true "
+                       "out[#out+1]=string.format('%%.5f',v) end end end end end rcon.print('speeds '..table.concat(out,','))" % (
+                           "s.name==%s" % json.dumps(surface) if surface else "true", areas))
+        m = re.search(r"speeds ([\d.,]+)", said or "")
+        return sorted({float(x) for x in m.group(1).split(",") if x}) if m else None
 
     def begin_pass(self, out, label, client_args):
         """(--session shared) The next pass in this client and server: its own folder, report info and draw log (the
@@ -846,13 +887,15 @@ class Run:
             self.import_thread.join()
             exe = godot_path(self.a.godot)
         else:
-            exe = godot_exe(self.a.godot)
+            exe = godot_path(self.a.godot)
+            ensure_import(exe, self.tree / "client")
         PHASES["import_wait"] = round(time.time() - t_exe, 1)
         rect_arg = ";".join("%g,%g,%g,%g" % r for r in self.rects().values())
-        args = [exe, *getattr(self.a, "godot_arg", []), "--path", str(ROOT / "client"), "--audio-driver", "Dummy",
+        args = [exe, *getattr(self.a, "godot_arg", []), "--path", str(self.tree / "client"), "--audio-driver", "Dummy",
                 "--log-file", str((self.out / "godot.log").resolve()), "--",
                 "--factorio-port=%d" % PORTS[0], "--port=%d" % CLIENT_PORT, "--settings-file=%s" % cfg,
-                *profile["args"], "--camera=0,85,%.2f,ortho" % (self.a.size / 0.65), "--sky=@0",
+                *profile["args"], # (own: the player's camera)
+                *([] if getattr(self.a, "camera", "") == "own" else ["--camera=0,85,%.2f,ortho" % (self.a.size / 0.65)]), "--sky=@0",
                 # (a client at BelowNormal beside the scratch server starves while the PC is in use: 6-8 fps)
                 "--server-first=off",
                 "--belt-truth-log=%s" % self.log_file.as_posix(), "--belt-truth-rect=%s" % rect_arg,
@@ -861,7 +904,7 @@ class Run:
                 *(["--belt-truth-log-items=off"] if getattr(self.a, "client_log", "full") == "frames" else []),
                 *with_spike_log_args(self.client_args, self.out, getattr(self.a, "spike_log", "on"))]
         (self.out / "client_cmd_line.txt").write_text(" ".join(args), encoding="utf-8")
-        self.client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(self.out / "client.out", "w", encoding="utf-8", errors="replace"),
+        self.client = owner_game.open_window(args, cwd=str(self.tree), stdout=open(self.out / "client.out", "w", encoding="utf-8", errors="replace"),
                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **low_priority(self.a))
         limit_cpus(self.client, getattr(self.a, "affinity", 0))
         split_cpus(self.client, self.a, "client")
@@ -1052,6 +1095,11 @@ class Run:
         stop = {"stop": False}
         det = threading.Thread(target=self._detector, args=(st, stop, shots_dir), daemon=True)
         det.start()
+        watch = None
+        if self.live_judge and recorder:
+            watch = self.live_judge(so / ("%s_lanes.json" % name), truth, self.log_file, self.rects()[self.regions(st)[0]], self.regions(st),
+                                    follow=min(fbox) if fbox else (fscalar or None))
+            watch.start()
         t0 = time.time()
         if self.rec_t0 is None:
             self.rec_t0 = t0
@@ -1059,12 +1107,13 @@ class Run:
         drops, next_drop = 0, t0
         picking, next_pick = False, t0 + (zd.get("pick_every", 0.0) if zd else 0.0)
         # (the validity gate) the game's tick about every second over the measured window: its UPS, average and lowest
-        samples = [[time.time(), self.game_tick()]]
+        levels = []
+        samples = [self._sample(levels)]
         t_from = samples[0][1] + T.RECORD_LEAD  # (the recorder's first tick: its set-up stall and catch-up left out)
         tick_end = t_from + int(rec_s * 60)
         while True:
             if time.time() - samples[-1][0] >= getattr(self.a, "tick_poll_s", 1.0):
-                samples.append([time.time(), self.game_tick()])
+                samples.append(self._sample(levels))
                 if not recorder and samples[-1][1] >= tick_end:
                     break
             for tg in self.a.toggles:
@@ -1087,6 +1136,20 @@ class Run:
                     self.cmd("fpick", "off")
                     picking = False
                     next_pick += zd["pick_every"]
+            if watch is not None and watch.hit is not None:
+                # (the picture of the moment, the recorder's last ticks, then the end: a hole is a hole after one second or thirty)
+                h = watch.hit
+                self.cmd("shot", (shots_dir / ("%s_%s_hole.png" % (self.label or "run", st))).as_posix())
+                self.info["stopped_at"] = {k: float(h[k]) for k in ("t0", "t1", "most", "frames")}
+                self.say("stopped %.0f s into the recording: a hole of %.2f tiles on a lane that is full in Factorio, seen in %d frames" % (
+                    time.time() - t0, h["most"], h["frames"]))
+                time.sleep(1.5)
+                self.rc(T.sc("BT.rec = nil"))
+                break
+            if watch is not None and watch.error:
+                self.say("the live judge stopped (%s): the kept files are judged after the recording" % watch.error)
+                self.info["live_judge_error"] = watch.error
+                watch = None
             try:
                 if recorder and truth_done(truth, getattr(self.a, "truth_done_check", "tail")):
                     break
@@ -1097,7 +1160,9 @@ class Run:
             if time.time() - t0 > rec_s * 4 + 60:
                 raise SystemExit("FAIL: the recording didn't finish (the game far below 60 UPS?)")
             time.sleep(0.5)
-        samples.append([time.time(), self.game_tick()])
+        samples.append(self._sample(levels))
+        if watch is not None:
+            watch.stop = True
         if zd and zd.get("pick"):
             if picking:
                 self.cmd("fpick", "off")
@@ -1131,6 +1196,8 @@ class Run:
                                                     (list(T.WALK[st]) if st in T.WALK else None)}
         self.info["stations"][st]["ups_samples"] = [s for s in samples if s[1] >= t_from - 30]
         self.info["stations"][st]["recorder"] = recorder
+        if levels:
+            self.info["stations"][st]["rate_levels"] = levels
         if clip_path is not None and clip_path.exists():
             self.info["stations"][st]["clip"] = str(clip_path)
         u = ups_stats(self.info["stations"][st]["ups_samples"])
@@ -1186,6 +1253,18 @@ class Run:
             return int(self.rc("/sc rcon.print(game.tick)").strip().splitlines()[-1])
         except (ValueError, IndexError):
             return -1
+
+    level_lua = ""  # (belt_truth_release: Lua for the bridge's rate level, read with every UPS sample)
+
+    def _sample(self, levels):
+        """[now, the game's tick]; with `level_lua` the bridge's rate level at that tick goes to `levels` ([tick, level]; None: no answer)."""
+        if not self.level_lua:
+            return [time.time(), self.game_tick()]
+        said = self.rc("/sc __factorio-3d-bridge__ rcon.print('at '..game.tick..' level '..tostring(%s))" % self.level_lua) or ""
+        m = re.search(r"at (\d+) level (\d+)?", said)
+        tick = int(m[1]) if m else -1
+        levels.append([tick, int(m[2]) if m and m[2] else None])
+        return [time.time(), tick]
 
     def _toggle(self, tg, st, shots_dir):
         """A live switch at its time: the bridge's over RCON (/f3d-bs), the client's through the command file (the
@@ -1492,7 +1571,7 @@ def replay(a, out):
                 "--belt-truth-rect=%s" % ";".join("%g,%g,%g,%g" % tuple(r) for r in rects.values()),
                 "--belt-truth-cmd=%s" % cmd_file.as_posix(),
                 *with_spike_log_args(a.client_arg, out, getattr(a, "spike_log", "on"))]
-        client = subprocess.Popen(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
+        client = owner_game.open_window(args, cwd=str(ROOT), stdout=open(out / "client.out", "w", encoding="utf-8", errors="replace"),
                                   stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **low_priority(a))
         print("replay: %d datagrams, %.0f s; waiting for the client's hello" % (len(dgs), (dgs[-1][0] - dgs[0][0]) / 1e6), flush=True)
         t0 = time.time()
@@ -1563,7 +1642,7 @@ def analyze(out, a=None, quiet=False):
     if info.get("rects"):
         rects = {k: tuple(v) for k, v in info["rects"].items()}
     data = pathlib.Path(info["truth_dir"]) if info.get("truth_dir") else out  # (a fixture's replay: the recorded truth)
-    result = {"stations": {}, "rows": []}
+    result = {"stations": {}, "rows": [], "frame_cap": info.get("fps_cap_choice") or "purpose belts; cap %s" % (info.get("fps_cap") or "none")}
     every = getattr(a, "every", 1) if a else 1
     cap = info.get("fps_cap", 0) or 0
     for st in (info.get("stations") or {}):
@@ -1594,6 +1673,8 @@ def analyze(out, a=None, quiet=False):
         an = C.Analysis(lanes, ticks, items, st_frames, rws, rects, regions,
                         packed=(T.PACKED if st != "save" else ()), settle_s=0.0, every=every, segments=segs).run()
         rows = an.table()
+        more = not_judged(rows, an.frames, ticks, info["stations"][st].get("record_s"), info.get("recorded_validity") is not None)
+        v = dict(v, why=list(v["why"]) + more[0], drawn=more[1])
         if st in T.WALK or info["stations"][st].get("walk"):
             for r in rows:
                 r["region"] += " (walking)"
@@ -1628,7 +1709,7 @@ def analyze(out, a=None, quiet=False):
                 r["fps"] = round(fps, 1)
                 r["game_fps"] = round(gfps, 1)
                 reg = r["region"].replace(" (walking)", "")
-                um = C.unmeasured([l["speed"] for l in lanes.lines.values() if l["region"] == reg], gfps)
+                um = C.unmeasured([l["speed"] for l in lanes.lines.values() if l["region"] == reg], gfps, steps)
                 r["unmeasured"] = um
                 if um["all_motion"]:
                     r["backward"] = r["setbacks"] = r["spread_max"] = None
@@ -1640,9 +1721,10 @@ def analyze(out, a=None, quiet=False):
                                       "the slower lanes' only)" % "/".join(um["motion"])) if um["motion"] else "measured",
                         ("; frz%% unmeasured on %s lanes" % "/".join(um["frozen"])) if um["frozen"] else ""))
             if notes:
-                ev["unmeasured"] = ("at %.0f frames a game second (every tier needs %d: %s); " % (
-                    gfps, C.ALL_TIERS_FPS, "raise --fps-cap or run when the PC is quiet")) + "; ".join(notes)
+                ev["unmeasured"] = ("at %.0f frames a game second (every tier needs a cap of %d: %s); " % (
+                    gfps, frame_cap.belt_cap(None), "--fps-cap auto, or run when the PC is quiet")) + "; ".join(notes)
         ev["validity"] = validity_text(v)
+        ev["judged"] = C.drawn_text(v["drawn"], (v.get("ups") or {}).get("avg"), (v.get("fps") or {}).get("avg"))
         dc = C.draw_clock_offset_stats(an.frames, clocks) if clocks else None
         if dc is not None:
             ev["v2_draw_clock"] = "t - t2[0] median %.2f ticks, p95 %.2f (v2 %s clock t; + = behind, informational)" % (
@@ -1775,11 +1857,13 @@ def _record_metrics(out, info, result, saved, a=None):
 
 
 # --- the validity gate: a run that lags measures the harness, not the client -------------------------------
-# A run is valid only if the game held 59 UPS on average over the measured window and the client stayed at its cap:
-# at most 1% of its frames slower than 1.25x the cap's frame time. An invalid run gets no PASS or FAIL: its late
+# A run is valid only if the game held 59.5 UPS on average over the measured window and the client drew 58 frames a second
+# on average and 50 in every second, whatever its cap (one under 60 can't be judged), at most 1% of its frames slower than 1.25x the cap's frame time.
+# Whatever slows a run, a heavy log of its own too, shows there. An invalid run gets no PASS or FAIL: its late
 # updates desync the client and count holes the harness made (owner: "like 40 UPS and 20 FPS ... desync every time").
-UPS_MIN = 59.0
-SLOW_FRAME = 1.25  # (x the cap's frame time: a frame "under the cap")
+UPS_MIN = 59.5
+FPS_MIN, FPS_WORST, CAP_MIN = 58.0, 50.0, 60  # frames a second on average, in the worst whole second; the lowest cap that can be judged
+SLOW_FRAME = frame_cap.SLOW_FRAME  # (1.25 x the cap's frame time: a frame "under the cap")
 SLOW_SHARE_MAX = 1.0  # % of frames
 
 
@@ -1831,7 +1915,7 @@ def ups_stats(samples):
         return None
     avg = (s[-1][1] - s[0][1]) / (s[-1][0] - s[0][0])
     lows = [(b[1] - a[1]) / (b[0] - a[0]) for a, b in zip(s, s[1:]) if b[0] - a[0] >= 0.5]
-    return {"avg": round(avg, 1), "min": round(min(lows), 1) if lows else round(avg, 1), "n": len(s)}
+    return {"avg": round(avg, 1), "exact": avg, "min": round(min(lows), 1) if lows else round(avg, 1), "n": len(s)}
 
 
 def fps_stats(ms, cap):
@@ -1844,24 +1928,63 @@ def fps_stats(ms, cap):
     target = 1000.0 / (cap if cap else 60)  # uncapped: a frame is slow over 1.25 game ticks (20.8 ms)
     p99 = srt[min(len(srt) - 1, int(len(srt) * 0.99))]
     slow = sum(1 for x in ft if x > target * SLOW_FRAME)
-    return {"avg": round(1000.0 * len(ft) / max(1e-3, sum(ft)), 1), "low1": round(1000.0 / max(1e-3, p99), 1),
+    secs, at = [0] * int(sum(ft) / 1000.0 + 1e-6), 0.0  # (frames that ended in each whole second)
+    for x in ft:
+        at += x
+        k = math.ceil(at / 1000.0 - 1e-6) - 1
+        if 0 <= k < len(secs):
+            secs[k] += 1
+    return {"avg": round(1000.0 * len(ft) / max(1e-3, sum(ft)), 1), "worst_s": min(secs) if secs else None, "worst_at": secs.index(min(secs)) if secs else None, "low1": round(1000.0 / max(1e-3, p99), 1),
             "slow_pct": round(100.0 * slow / len(ft), 2), "over2x": sum(1 for x in ft if x > 2 * target),
             "frames": len(ft), "target_ms": round(target, 2)}
 
 
-def validity(ups, fps):
-    """The gate: [] when valid, else the reasons."""
+CAP_LOW = "a cap of %.0f frames a second: belts are judged at 60 or more"
+
+
+def held(ups, fps):
+    """Whether the game and the client kept their speed: [] or the reasons. What every live run of belts is held to."""
     why = []
     if ups is None:
         why.append("UPS unmeasured")
-    elif ups["avg"] < UPS_MIN:
-        why.append("UPS %.1f < %g" % (ups["avg"], UPS_MIN))
+    elif ups.get("exact", ups["avg"]) < UPS_MIN:
+        why.append("UPS %.2f on average < %g (its worst second %s)" % (ups.get("exact", ups["avg"]), UPS_MIN, C.fmt(ups.get("min"), "%.1f")))
     if fps is None:
-        why.append("fps unmeasured")
-    elif fps["slow_pct"] > SLOW_SHARE_MAX:
+        return why + ["fps unmeasured"]
+    cap = 1000.0 / fps["target_ms"]
+    if cap < CAP_MIN - 0.5:
+        return why + [CAP_LOW % cap]
+    if fps.get("avg") is not None and fps["avg"] < FPS_MIN:
+        why.append("%.1f fps on average < %.0f" % (fps["avg"], FPS_MIN))
+    if fps.get("worst_s") is not None and fps["worst_s"] < FPS_WORST:
+        why.append("%d fps in the worst second (no. %d) < %.0f" % (fps["worst_s"], fps["worst_at"] + 1, FPS_WORST))
+    return why
+
+
+def validity(ups, fps):
+    """The gate: [] when valid, else the reasons."""
+    why = held(ups, fps)
+    if fps is not None and fps["slow_pct"] > SLOW_SHARE_MAX:
         why.append("%.1f%% of frames under the cap (over %.1f ms; at most %g%%)" % (
             fps["slow_pct"], fps["target_ms"] * SLOW_FRAME, SLOW_SHARE_MAX))
     return why
+
+
+def not_judged(rows, frames, ticks, record_s=None, replay=False):
+    """([why the station's run is no verdict], its DrawnGate numbers): an area the game had nothing for was not compared
+    ("NO DATA"), a picture that stopped or jumped, or too little of the recording compared. frames: (.., drawn tick, ..,
+    .., wall ms); ticks: the game's record."""
+    areas = collections.defaultdict(int)
+    for r in rows:
+        areas[r["region"]] += r.get("game_items") or 0
+    why = ["no data of the game for %s: not compared" % name for name, n in areas.items() if not n]
+    first, last = (min(ticks), max(ticks)) if ticks else (0, 0)
+    gate = C.DrawnGate()
+    for f in frames:
+        if ticks and first <= f[1] <= last:
+            gate.add(f[1], None if replay or not f[4] else f[4] / 1000.0)
+    nums = gate.numbers(record_s or (last - first) / 60.0)
+    return why + C.drawn_why(nums), nums
 
 
 def station_validity(info, st, frames, cap):
@@ -1881,11 +2004,20 @@ def station_validity(info, st, frames, cap):
     return {"ups": ups, "fps": fps, "why": validity(ups, fps), "cap": cap}
 
 
+def too_slow_for_the_cap(v) -> str:
+    """For a PC that couldn't hold the cap while the game kept its speed: which belts the run was fast enough for ("": it
+    held it, or the game was slow, which lowers the frames too)."""
+    u, f, cap = (v or {}).get("ups"), (v or {}).get("fps"), (v or {}).get("cap")
+    if not (u and f and cap) or v.get("replay") or u["avg"] < UPS_MIN or f["slow_pct"] <= SLOW_SHARE_MAX:
+        return ""
+    return frame_cap.choose("belts", cap).belts_short(f["avg"])
+
+
 def validity_text(v):
     u, f = v.get("ups"), v.get("fps")
     us = "UPS %s avg, %s lowest second" % (C.fmt(u and u.get("avg"), "%.1f"), C.fmt(u and u.get("min"), "%.1f"))
-    fs = ("fps %.0f avg, %.0f 1%% low, %.2f%% frames under the cap, %d over 2x (cap %s)" % (
-        f["avg"], f["low1"], f["slow_pct"], f["over2x"], v.get("cap") or "none")) if f else "fps unmeasured"
+    fs = ("fps %.0f avg, %s worst second, %.0f 1%% low, %.2f%% frames under the cap, %d over 2x (cap %s)" % (
+        f["avg"], C.fmt(f.get("worst_s"), "%d"), f["low1"], f["slow_pct"], f["over2x"], v.get("cap") or "none")) if f else "fps unmeasured"
     if v.get("note"):
         return v["note"]
     return "%s; %s; %s%s" % (us, fs, "VALID" if not v["why"] else "INVALID: " + "; ".join(v["why"]),
@@ -2032,7 +2164,8 @@ def parse(argv):
     ap.add_argument("--settle-min", type=float, default=6.0, help="s at least at a station (settle-mode loaded)")
     ap.add_argument("--first-load-max", type=float, default=90.0, help="s at most for the first station's load")
     ap.add_argument("--stations", default="A,W,L,S,U", help="A packed rows, W the same with the character walking along "
-                    "them, L loops, S splitter + side-loads, U underground, sparse, stop-go, loader line")
+                    "them, L loops, S splitter + side-loads, U underground, sparse, stop-go, loader line; more on request: "
+                    "D drills, M machines, H hand takes, E lanes leading out, I inserters putting where others pick, Z, F, R")
     ap.add_argument("--shot-every", type=float, default=4.0)
     ap.add_argument("--client-arg", action="append", default=[], help="a client switch (repeatable)")
     ap.add_argument("--godot-arg", action="append", default=[], help="an option for Godot itself, before --path "
@@ -2108,6 +2241,8 @@ def parse(argv):
                     "(--bridge refused, a changed mod warned about) or a client change that asks the bridge for another "
                     "stream (hello capabilities, bfar: INVALID, exit 2) or relies on answers to new requests (bre...: "
                     "warned); judge those live")
+    ap.add_argument("--no-focus", action="store_true", help="--fixture: the replay's window opens without taking the "
+                    "focus from what is in front")
     ap.add_argument("--fixtures", action="store_true", help="list the fixtures kept")
     ap.add_argument("--repeat", type=int, default=1, help="--fixture: replays (and each --compare side) n times; the "
                     "spread is printed")
@@ -2116,12 +2251,13 @@ def parse(argv):
     ap.add_argument("--force", action="store_true", help="--record: replace a fixture of that name")
     ap.add_argument("--allow-invalid", action="store_true", help="--record: keep the fixture even when its live run "
                     "was INVALID (lagged; marked, every replay INVALID)")
-    ap.add_argument("--fps-cap", type=int, default=None, help="the client's frame cap (Settings > Graphics fps_cap; 0 = "
-                    "none). Default %d for live runs and --record (the owner uses the PC; at 60 frames a game second "
-                    "yellow and red belts' backs/setbk/spread are measured, blue and turbo shown unmeasured: --fps-cap "
-                    "%d measures every tier, motion needing under %.4f tile a frame); --fixture: 30, or more where 30 "
-                    "would take a replay over 8 minutes (a replay is measured at the recording's frames, not its own)"
-                    % (DEFAULT_FPS_CAP, C.ALL_TIERS_FPS, C.STEP_MAX_MOTION))
+    ap.add_argument("--fps-cap", type=frame_cap.asked, default=None, metavar="auto|N|0",
+                    help="the client's frame cap (Settings > Graphics fps_cap; 0 = none). auto, the default for live runs, "
+                    "follows the fastest belt in the test, as motion is measured under %.4f tile a frame: yellow %d, red %d, "
+                    "blue %d, turbo %d. Default for --record: %d, where only yellow belts' motion is measured. "
+                    "--fixture: 30, or more where 30 would take a replay over 8 minutes (a replay is measured at the "
+                    "recording's frames, not its own)" % ((C.STEP_MAX_MOTION,) + tuple(
+                        frame_cap.belt_cap([s]) for s in sorted(C.TIERS)) + (RECORD_FPS_CAP,)))
     ap.add_argument("--from-run", default="", help="--record: make the fixture from this kept run (--keep-stream) "
                     "instead of running again")
     ap.add_argument("--walk", default="", help="--save: the character walks x:<from>,<to>[,<tiles/s>] (or y:...) and "
@@ -2157,6 +2293,17 @@ def parse(argv):
                     "(breadth first, nearest first; the region's lines count towards the max)")
     ap.add_argument("--rect", default="", help="--save: the region x0,y0,x1,y1 (default: round --at, --size tall; "
                     "--record: what the camera shows, along the walk)")
+    ap.add_argument("--level", type=int, default=None, choices=(0, 1, 2, 3), help="the bridge's rate level held from the join on "
+                    "(/f3d-rate <n> hold), as Hold 60 sets it on a slow PC: what the belts look like at level 1 to 3 at 60 UPS")
+    ap.add_argument("--release", action="store_true", help="the belts' release test (belt_truth_release.py): the real client in a "
+                    "16:9 window with its default settings on the owner's bus, in every state of --states; one hole on a lane that "
+                    "is full in Factorio is FAIL and ends it. Red means no release")
+    ap.add_argument("--states", default="", help="--release: only these states, in this order (fresh,level3,level2,level1,rejoin,surface,walk,aged; "
+                    "after_slow only when named)")
+    ap.add_argument("--all-numbers", action="store_true", help="--release: every state recorded to its end although one failed")
+    ap.add_argument("--aged-s", type=float, default=1200.0, help="--release: how long after the join the state `aged` is recorded")
+    ap.add_argument("--tree", default="", help="--release: the checkout whose client and bridge are tested (default: this one)")
+    ap.add_argument("--judge", default="", help="a kept run folder judged as the release test judges it (no window)")
     test_profile.add_arguments(ap)
     a = ap.parse_args(argv)
     apply_client_preset(a, ap)
@@ -2167,10 +2314,16 @@ def parse(argv):
     C.FROZEN_SLACK = a.frozen_slack
     fixture_work = bool(a.record or a.fixture)
     set_ports(a.port_base if a.port_base is not None else (37600 if fixture_work else 36900))
+    a.cap_asked = a.fps_cap if isinstance(a.fps_cap, int) else None  # (--release: a player's settings unless a cap was named)
     a.lock_id = a.lock_id or ("belt-fixture" if fixture_work else BRANCH)
     if a.fps_cap is None and not a.fixture:
-        a.fps_cap = DEFAULT_FPS_CAP
+        a.fps_cap = RECORD_FPS_CAP if a.record else "auto"
+    a.fps_auto, a.belt_speeds = a.fps_cap == "auto" and not a.fixture, None
+    if a.fps_cap == "auto":  # (a live run: every tier until the game has told its belts, Run._pick_cap; a replay picks its own)
+        a.fps_cap = None if a.fixture else frame_cap.belt_cap(None)
     a.at_xy = tuple(float(v) for v in a.at.split(","))
+    if a.release and not a.save:
+        a.save = "standard"
     if a.save == "standard":
         import belt_truth_fixture as F
         found = F.standard_save()
@@ -2188,6 +2341,11 @@ def parse(argv):
             ap.error("--toggle: the target is bridge, client or rcon: %r" % tg)
         name, _, value = nv.partition("=")
         a.toggles.append({"t": float(t), "target": target, "name": name, "value": value})
+    if a.release:
+        import belt_truth_release
+        if "--record-s" not in [str(x).split("=")[0] for x in argv]:
+            a.record_s = 30.0
+        belt_truth_release.defaults(a)
     return a
 
 
@@ -2205,7 +2363,10 @@ def word(res):
     if not res.get("rows") and res.get("stations") and all("validity" in s for s in res["stations"].values()):
         return "MEASURED (harness cost only, no table: %s)" % ("valid" if res.get("valid") else "INVALID")
     if res.get("valid") is False or res.get("pass") is None:
-        return "INVALID"
+        # (a lagging run is no pass; what its gates found red stays in the word: it was lost here, and four red runs of one
+        # night were read as "no result")
+        red = sum(str(r.get("verdict_gates") or r.get("verdict") or "").startswith("FAIL") for r in res.get("rows") or [])
+        return "INVALID (and FAIL by its gates: %d of %d regions red)" % (red, len(res["rows"])) if red else "INVALID"
     return "PASS" if res["pass"] else "FAIL"
 
 
@@ -2225,16 +2386,21 @@ def print_result(res, title=""):
     print("session: %s" % (("shared (pass %s of %s, one client and server started once for the command)" % (
         ses.get("pass"), ses.get("of"))) if ses.get("mode") == "shared" else "per-run (this run started its own client%s)" % (
             "" if not ses.get("fixture") else " and the fixture's replay")))
+    for st, s in res["stations"].items():
+        print("[frame-cap] %s; station %s: %s" % (res.get("frame_cap", ""), st, validity_text(s["validity"]) if s.get("validity") else "not measured"))
+        if too_slow_for_the_cap(s.get("validity")):
+            print("[frame-cap] " + too_slow_for_the_cap(s["validity"]))
     print(C.gates_text())
-    print("Validity: the game's UPS >= %g on average over the measured window and at most %g%% of the client's frames "
-          "slower than %gx the cap's frame time; otherwise INVALID (no PASS/FAIL)" % (UPS_MIN, SLOW_SHARE_MAX, SLOW_FRAME))
+    print("Validity: the game's UPS >= %g on average over the measured window, the client's fps >= %.0f on average and >= %.0f "
+          "in every second, at most %g%% of its frames slower than %gx the cap's frame time; otherwise INVALID (no PASS/FAIL)" % (
+              UPS_MIN, FPS_MIN, FPS_WORST, SLOW_SHARE_MAX, SLOW_FRAME))
     if res["rows"]:
         print(C.format_table(res["rows"]))
     for st, s in res["stations"].items():
         for k, v in s["evidence"].items():
             print("  %s %s: %s" % (st, k, v))
     w = word(res)
-    if w == "INVALID":
+    if w.startswith("INVALID"):
         reasons = invalid_reasons(res)
         print("*** INVALID RUN — DO NOT TREAT AS PASS (%s) ***" % ("; ".join(reasons) or "validity gate failed"))
     print("RESULT: %s" % w)
@@ -2361,6 +2527,20 @@ def compare_repeated(a, base):
 
 def main(argv=None):
     a = parse(argv if argv is not None else sys.argv[1:])
+    if (a.release or a.judge) and not C.USE_NP:  # (the judge needs numpy: the same command with the main checkout's venv)
+        import belt_truth_fixture as F
+        return F.with_numpy(argv if argv is not None else sys.argv[1:])
+    if a.judge:
+        import belt_full_lanes as J
+        info = json.loads((pathlib.Path(a.judge) / "run.json").read_text())
+        st = next(iter(info.get("stations") or {"save": 0}))
+        got = J.judge_run(a.judge, "bt_%s" % st, regions=T.regions_of(st) if st != "save" else ("save",)).result()
+        print("\n".join(J.text(got)))
+        return {"PASS": 0, "FAIL": 1}.get(got["verdict"], 2)
+    if not (a.fixtures or a.analyze):  # (a list, and a kept run's report)
+        import test_telemetry
+        test_telemetry.refuse_if_locked()
+        owner_game.refuse()
     fast = getattr(a, "fast_analysis", "auto")
     if fast != "off" and not C.USE_NP and not a.fixtures and not a.replay:
         # (this Python has no numpy: the same command again with the main checkout's venv, as a fixture does; auto:
@@ -2401,7 +2581,11 @@ def main(argv=None):
     tel = _bt_telemetry_start(a)
     rc = 1
     try:
-        if (a.compare or a.repeat > 1) and getattr(a, "lock_hold", "run") == "run":
+        if a.release:
+            import belt_truth_release
+            with run_folder.fast(base) as out:
+                rc = belt_truth_release.main(a, out)
+        elif (a.compare or a.repeat > 1) and getattr(a, "lock_hold", "run") == "run":
             # (the window lock held across all the runs of the command: released between runs, another worker's run took
             # it for 2 minutes at a time; --lock-hold each = as before)
             lock = WindowLock(owner=getattr(a, "lock_id", "") or BRANCH, wait=a.lock_wait)
@@ -2410,12 +2594,14 @@ def main(argv=None):
             print("[phases] lock wait for the whole command: %.1f s" % (time.time() - t_lock), flush=True)
             HELD_LOCK[0] = lock
             try:
-                rc = live_main(a, base)
+                with run_folder.fast(base) as out:
+                    rc = live_main(a, out)
             finally:
                 HELD_LOCK[0] = None
                 lock.release()
         else:
-            rc = live_main(a, base)
+            with run_folder.fast(base) as out:
+                rc = live_main(a, out)
         return rc
     finally:
         if tel is not None:

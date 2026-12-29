@@ -60,6 +60,28 @@ func _trust(where: Array, by_id: Dictionary) -> void:
 	check(late.has("late-addon") and not AddonLoader.enabled(late["late-addon"]) and not Settings.has_value("addons", "late-addon")
 		and AddonLoader.enabled(late["test-addon"]), "trust: a later start doesn't migrate an add-on dropped in since")
 
+	# Cozy and Grim left the download after 0.3.3: in a file from then, one still installed stays on where its look is in use.
+	_write("user://addon-test/moved/cozy-shaders/addon.json", JSON.stringify({"id": "cozy-shaders", "name": "Cozy", "version": "1", "api": 1, "entry": "main.gd"}))
+	var from_033 := "user://trust-033.cfg"
+	_write(from_033, "[graphics]\nlook=\"cozy-shaders/look\"\n\n[meta]\naddons_off_by_default=true\n")
+	Settings.use_file(from_033)
+	var moved := where.duplicate()
+	moved.append([ProjectSettings.globalize_path("user://addon-test/moved"), "test"])
+	for m: Dictionary in AddonLoader.scan(moved):
+		if m["id"] == "cozy-shaders":
+			check(AddonLoader.enabled(m) and bool(Settings.get_value("addons", "cozy-shaders")), "trust: Cozy from a 0.3.3 download, its look in use, stays on")
+	_write("user://addon-test/moved/grim-industrial/addon.json", JSON.stringify({"id": "grim-industrial", "name": "Grim", "version": "1", "api": 1, "entry": "main.gd"}))
+	Settings.use_file(from_033)
+	for m: Dictionary in AddonLoader.scan(moved):
+		if m["id"] == "grim-industrial":
+			check(not AddonLoader.enabled(m), "trust: Grim installed after the first start is off until switched on")
+		elif m["id"] == "cozy-shaders":
+			check(AddonLoader.enabled(m), "trust: and Cozy, kept at the first start, stays on")
+	Settings.use_file("user://trust-033-fresh.cfg")
+	for m: Dictionary in AddonLoader.scan(moved):
+		if m["id"] == "cozy-shaders":
+			check(not AddonLoader.enabled(m), "trust: in a fresh settings file Cozy is off until switched on")
+
 	# The first start under the rule given --addons (a developer's launcher): the command-line add-on is
 	# on for that run only; the migration mustn't save it on, or a copy of it dropped into the add-ons
 	# folder later would start without being switched on.

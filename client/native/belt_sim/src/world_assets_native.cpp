@@ -503,6 +503,7 @@ String WorldAssetsNative::pack_family(const String &p_name) const {
 		{"inserter-arm-stack-", "stack-inserter"},
 		{"character-", "character"},
 		{"demolisher-", "demolisher"},
+		{"pump-wagon-arm-", "pump"},
 	};
 	static const std::pair<const char *, const char *> PART_FAMILIES[] = {
 		{"rocket-silo-rocket", "rocket-silo"},
@@ -510,6 +511,8 @@ String WorldAssetsNative::pack_family(const String &p_name) const {
 		{"small-stomper-shell", "small-stomper-pentapod"},
 		{"medium-stomper-shell", "medium-stomper-pentapod"},
 		{"big-stomper-shell", "big-stomper-pentapod"},
+		{"rail-ending", "straight-rail"},
+		{"elevated-rail-ending", "elevated-straight-rail"},
 	};
 	static const char *ALWAYS_SUFFIXES[] = {
 		"-entrance", "-output", "-input", "-sides", "-outer", "-inner", "-exit"
@@ -521,7 +524,7 @@ String WorldAssetsNative::pack_family(const String &p_name) const {
 		"-curve-right", "-curve-left", "-ending-up", "-t-right", "-t-down", "-t-left", "-gate-ns",
 		"-gate-ew", "-gate-n", "-gate-e", "-gate-s", "-gate-w", "-sparse", "-attack", "-corpse",
 		"-window", "-cross", "-pylon", "-start", "-south", "-t-up", "-east", "-west", "-rich",
-		"-fill", "-wet", "-nesw", "-nes", "-nsw", "-esw", "-new", "-old", "-end", "-ne", "-nw",
+		"-fill", "-wet", "-nesw", "-nes", "-nsw", "-esw", "-new", "-old", "-thin", "-end", "-ne", "-nw",
 		"-ns", "-es", "-ew", "-sw", "-n", "-e", "-s", "-w", "-1", "-2", "-3"
 	};
 
@@ -580,8 +583,8 @@ Array WorldAssetsNative::ordered_packs(const Array &p_found, const Array &p_orde
 	for (int i = 0; i < p_order.size(); ++i) {
 		listed.insert(to_utf8(canonical_pack_id(String(p_order[i]))));
 	}
-	std::vector<Dictionary> added;
-	std::vector<Dictionary> builtin_added;
+	std::vector<Variant> added; // (a sort moves them: dict_set.h)
+	std::vector<Variant> builtin_added;
 	for (int i = 0; i < p_found.size(); ++i) {
 		Dictionary p = p_found[i];
 		if (listed.find(to_utf8(String(p["id"]))) != listed.end()) {
@@ -593,16 +596,21 @@ Array WorldAssetsNative::ordered_packs(const Array &p_found, const Array &p_orde
 			added.push_back(p);
 		}
 	}
-	std::sort(added.begin(), added.end(), [](const Dictionary &a, const Dictionary &b) {
+	std::sort(added.begin(), added.end(), [](const Variant &p_a, const Variant &p_b) {
+		const Dictionary a = p_a;
+		const Dictionary b = p_b;
 		return String(a["title"]).naturalnocasecmp_to(String(b["title"])) < 0;
 	});
-	std::sort(builtin_added.begin(), builtin_added.end(), [](const Dictionary &a, const Dictionary &b) {
+	std::sort(builtin_added.begin(), builtin_added.end(), [](const Variant &p_a, const Variant &p_b) {
+		const Dictionary a = p_a;
+		const Dictionary b = p_b;
 		return builtin_order_index(String(a["id"])) < builtin_order_index(String(b["id"]));
 	});
 
 	Array out;
 	std::unordered_set<std::string> seen;
-	for (const Dictionary &p : added) {
+	for (const Variant &v : added) {
+		const Dictionary p = v;
 		out.append(p.duplicate());
 		seen.insert(to_utf8(String(p["id"])));
 	}
@@ -615,7 +623,8 @@ Array WorldAssetsNative::ordered_packs(const Array &p_found, const Array &p_orde
 			seen.insert(skey);
 		}
 	}
-	for (const Dictionary &p : builtin_added) {
+	for (const Variant &v : builtin_added) {
+		const Dictionary p = v;
 		out.append(p.duplicate());
 	}
 	std::unordered_set<std::string> off_ids;

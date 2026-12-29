@@ -32,7 +32,8 @@ def check_crafting_diff(c, hello):
 
     # 1. The craftable counts the client is sent against the game's own, with intermediates counted.
     give(iron_plate=10, copper_plate=10)
-    msgs = c.pump(2.5, every=hello)
+    # (Recipes a script unlocks are noticed with the next recipe details, every 600 ticks; research tells the bridge itself.)
+    msgs = c.pump(13, every=hello)
     sent = {}
     for m in live_lib.of_type(msgs, "craftable"):
         sent = {r[0]: r[1] for r in m.get("l", [])}

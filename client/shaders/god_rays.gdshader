@@ -66,7 +66,7 @@ void fragment() {
 
 	vec3 sd = normalize(sun_dir);
 	float low_sun_boost = mix(1.0, 1.8, twilight) * mix(1.4, 0.85, smoothstep(0.16, 0.72, max(sd.y, 0.0)));
-	float view_comfort = mix(1.0, 0.28, smoothstep(-0.55, -0.92, dir.y));
+	float view_comfort = mix(1.0, 0.28, 1.0 - smoothstep(-0.92, -0.55, dir.y));
 	float jitter = fract(52.9829189 * fract(dot(FRAGCOORD.xy, vec2(0.06711056, 0.00583715))));
 	vec3 total = vec3(0.0);
 
@@ -145,7 +145,7 @@ void fragment() {
 			vec4 sun_clip = PROJECTION_MATRIX * vec4(sun_view, 0.0);
 			vec2 sun_uv = (sun_clip.xy / max(sun_clip.w, 1e-4)) * 0.5 + 0.5;
 			float off_screen = max(max(-sun_uv.x, sun_uv.x - 1.0), max(-sun_uv.y, sun_uv.y - 1.0));
-			float screen_vis = smoothstep(0.65, 0.0, off_screen) * smoothstep(0.15, 0.45, -sun_view.z);
+			float screen_vis = (1.0 - smoothstep(0.0, 0.65, off_screen)) * smoothstep(0.15, 0.45, -sun_view.z);
 			if (screen_vis > 0.001) {
 				vec2 delta_uv = sun_uv - SCREEN_UV;
 				float dist_uv = length(delta_uv);

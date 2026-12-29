@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "menu_core_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -15,6 +16,25 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
+#endif
 
 using namespace godot;
 
@@ -69,7 +89,7 @@ inline void civil_from_days(int64_t z, int32_t &out_y, int32_t &out_m, int32_t &
 inline void put_section_key(Dictionary &out, const String &sec, const String &key, const Variant &val) {
 	Dictionary d;
 	if (out.has(sec) && out[sec].get_type() == Variant::DICTIONARY) {
-		d = out[sec];
+		set_dict(d, out[sec]);
 	} else {
 		out[sec] = d;
 	}
@@ -112,6 +132,7 @@ static const FactorioMapEntry FACTORIO_MAP[] = {
 	{"interface/show-inserter-arrows-when-detailed-info-is-on", "interface", "alt_inserter_arrows", FK_BOOL},
 	{"interface/show-pump-arrows-when-detailed-info-is-on", "interface", "alt_pump_arrows", FK_BOOL},
 	{"interface/show-machine-arrows-when-detailed-info-is-on", "interface", "alt_machine_arrows", FK_BOOL},
+	{"interface/show-combinator-settings-when-detailed-info-is-on", "interface", "alt_combinators", FK_BOOL},
 	{"interface/show-minimap", "map", "minimap", FK_BOOL},
 	{"interface/show-fluid-segment-visualization", "interface", "fluid_vis", FK_BOOL},
 	{"interface/show-fluid-segment-visualization-when-selected", "interface", "fluid_vis_selected", FK_BOOL},
@@ -662,7 +683,7 @@ Dictionary MenuCoreNative::mod_scan_folder_names(const PackedStringArray &p_file
 	auto put = [&out](const String &name, const String &ver, const String &at) {
 		Dictionary vers;
 		if (out.has(name) && out[name].get_type() == Variant::DICTIONARY) {
-			vers = out[name];
+			set_dict(vers, out[name]);
 		} else {
 			out[name] = vers;
 		}
@@ -850,51 +871,57 @@ String MenuCoreNative::saves_when_text(int64_t p_unix_time, int64_t p_now_unix, 
 }
 
 Array MenuCoreNative::saves_sort_entries(const Array &p_folders, const Array &p_saves) const {
-	std::vector<Dictionary> f_vec;
+	std::vector<Variant> f_vec; // (a sort moves them: dict_set.h)
 	f_vec.reserve((size_t)p_folders.size());
 	for (int i = 0; i < p_folders.size(); ++i) {
 		if (p_folders[i].get_type() == Variant::DICTIONARY) {
 			f_vec.push_back(p_folders[i]);
 		}
 	}
-	std::stable_sort(f_vec.begin(), f_vec.end(), [](const Dictionary &a, const Dictionary &b) {
+	std::stable_sort(f_vec.begin(), f_vec.end(), [](const Variant &p_a, const Variant &p_b) {
+		const Dictionary a = p_a;
+		const Dictionary b = p_b;
 		return String(a.get("name", "")).naturalnocasecmp_to(String(b.get("name", ""))) < 0;
 	});
 
-	std::vector<Dictionary> s_vec;
+	std::vector<Variant> s_vec;
 	s_vec.reserve((size_t)p_saves.size());
 	for (int i = 0; i < p_saves.size(); ++i) {
 		if (p_saves[i].get_type() == Variant::DICTIONARY) {
 			s_vec.push_back(p_saves[i]);
 		}
 	}
-	std::stable_sort(s_vec.begin(), s_vec.end(), [](const Dictionary &a, const Dictionary &b) {
+	std::stable_sort(s_vec.begin(), s_vec.end(), [](const Variant &p_a, const Variant &p_b) {
+		const Dictionary a = p_a;
+		const Dictionary b = p_b;
 		return (int64_t)a.get("modified", 0) > (int64_t)b.get("modified", 0);
 	});
 
 	Array out;
-	for (const Dictionary &d : f_vec) {
+	for (const Variant &d : f_vec) {
 		out.append(d);
 	}
-	for (const Dictionary &d : s_vec) {
+	for (const Variant &d : s_vec) {
 		out.append(d);
 	}
 	return out;
 }
 
 Array MenuCoreNative::saves_sort_list(const Array &p_saves) const {
-	std::vector<Dictionary> s_vec;
+	std::vector<Variant> s_vec;
 	s_vec.reserve((size_t)p_saves.size());
 	for (int i = 0; i < p_saves.size(); ++i) {
 		if (p_saves[i].get_type() == Variant::DICTIONARY) {
 			s_vec.push_back(p_saves[i]);
 		}
 	}
-	std::stable_sort(s_vec.begin(), s_vec.end(), [](const Dictionary &a, const Dictionary &b) {
+	std::stable_sort(s_vec.begin(), s_vec.end(), [](const Variant &p_a, const Variant &p_b) {
+		const Dictionary a = p_a;
+		const Dictionary b = p_b;
 		return (int64_t)a.get("modified", 0) > (int64_t)b.get("modified", 0);
 	});
 	Array out;
-	for (const Dictionary &d : s_vec) {
+	for (const Variant &d : s_vec) {
 		out.append(d);
 	}
 	return out;
@@ -944,7 +971,7 @@ void MenuCoreNative::map_gen_set_value(const Dictionary &p_settings, const Strin
 			at[key] = sub;
 			at = sub;
 		} else {
-			at = cur;
+			set_dict(at, cur);
 		}
 	}
 	at[parts[parts.size() - 1]] = p_value;
@@ -1164,8 +1191,13 @@ String MenuCoreNative::settings_recommended_preset(int32_t p_cores, const String
 	bool integrated = name.contains("intel") || name.contains("uhd") || name.contains("iris") ||
 			(name.contains("radeon") && !name.contains("rx")) || name.contains("vega") || name.contains("llvmpipe");
 	bool big = name.contains("rtx 40") || name.contains("rtx 50") || name.contains("rx 7") || name.contains("rx 9");
+	// The Steam Deck's built-in GPU as Linux names it ("AMD Custom GPU 0405 (RADV VANGOGH)"; its OLED's code name is
+	// sephiroth): neither "radeon" nor "vega" is in it, and its four cores with eight threads gave High.
+	bool deck = name.contains("vangogh") || name.contains("sephiroth");
 	int32_t pick = 2;
-	if (integrated) {
+	if (deck) {
+		pick = 0;
+	} else if (integrated) {
 		pick = (p_cores >= 8) ? 1 : 0;
 	} else if (p_cores < 8) {
 		pick = 1;
@@ -1665,6 +1697,264 @@ Array MenuCoreNative::packs_filter_keys(const PackedStringArray &p_keys, const S
 	return names;
 }
 
+#ifdef _WIN32
+static String system_error() {
+	const DWORD code = GetLastError();
+	wchar_t text[512] = { 0 };
+	DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, text, 511, nullptr);
+	while (n > 0 && (text[n - 1] == L'\r' || text[n - 1] == L'\n' || text[n - 1] == L' ')) {
+		text[--n] = 0;
+	}
+	return n > 0 ? String(text) : String("error ") + String::num_int64((int64_t)code);
+}
+
+// Paths over 260 characters need the \\?\ form, which takes back slashes only.
+static Char16String system_path(const String &p_path) {
+	String path = p_path.replace("/", "\\");
+	if (path.length() > 240 && !path.begins_with("\\\\")) {
+		path = String("\\\\?\\") + path;
+	}
+	return path.utf16();
+}
+
+String MenuCoreNative::file_replace(const String &p_from, const String &p_to) const {
+	const Char16String from = system_path(p_from);
+	const Char16String to = system_path(p_to);
+	if (MoveFileExW((const wchar_t *)from.get_data(), (const wchar_t *)to.get_data(),
+				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+		return String();
+	}
+	return system_error();
+}
+
+String MenuCoreNative::file_flush(const String &p_path) const {
+	const Char16String path = system_path(p_path);
+	HANDLE h = CreateFileW((const wchar_t *)path.get_data(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		return system_error();
+	}
+	const String said = FlushFileBuffers(h) ? String() : system_error();
+	CloseHandle(h);
+	return said;
+}
+
+String MenuCoreNative::file_move(const String &p_from, const String &p_to) const {
+	const Char16String from = system_path(p_from);
+	const Char16String to = system_path(p_to);
+	// Neither MOVEFILE_REPLACE_EXISTING nor MOVEFILE_COPY_ALLOWED.
+	if (!MoveFileExW((const wchar_t *)from.get_data(), (const wchar_t *)to.get_data(), MOVEFILE_WRITE_THROUGH)) {
+		switch (GetLastError()) {
+			case ERROR_ALREADY_EXISTS:
+			case ERROR_FILE_EXISTS:
+				return "there";
+			case ERROR_NOT_SAME_DEVICE:
+				return "drive";
+			default:
+				return system_error();
+		}
+	}
+	file_flush(p_to); // (its new name goes to the disk with it)
+	return String();
+}
+
+String MenuCoreNative::file_times(const String &p_from, const String &p_to) const {
+	const Char16String from = system_path(p_from);
+	const Char16String to = system_path(p_to);
+	const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+	HANDLE h = CreateFileW((const wchar_t *)from.get_data(), FILE_READ_ATTRIBUTES, share, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		return system_error();
+	}
+	FILETIME written;
+	String said = GetFileTime(h, nullptr, nullptr, &written) ? String() : system_error();
+	CloseHandle(h);
+	if (!said.is_empty()) {
+		return said;
+	}
+	h = CreateFileW((const wchar_t *)to.get_data(), FILE_WRITE_ATTRIBUTES, share, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (h == INVALID_HANDLE_VALUE) {
+		return system_error();
+	}
+	said = SetFileTime(h, nullptr, nullptr, &written) ? String() : system_error();
+	CloseHandle(h);
+	return said;
+}
+
+String MenuCoreNative::file_id(const String &p_path) const {
+	const Char16String path = system_path(p_path);
+	HANDLE h = CreateFileW((const wchar_t *)path.get_data(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr); // (the flag: folders too)
+	if (h == INVALID_HANDLE_VALUE) {
+		return String();
+	}
+	String id;
+	FILE_ID_INFO info;
+	BY_HANDLE_FILE_INFORMATION old;
+	if (GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info))) {
+		id = String::num_uint64((uint64_t)info.VolumeSerialNumber, 16) + ":";
+		for (int i = 0; i < 16; i++) {
+			id += String::num_uint64(info.FileId.Identifier[i], 16).lpad(2, "0");
+		}
+	} else if (GetFileInformationByHandle(h, &old)) { // (FAT, some network drives)
+		id = String::num_uint64(old.dwVolumeSerialNumber, 16) + ":" + String::num_uint64(((uint64_t)old.nFileIndexHigh << 32) | old.nFileIndexLow, 16);
+	}
+	CloseHandle(h);
+	return id;
+}
+
+bool MenuCoreNative::file_in_cloud(const String &p_path) const {
+	const Char16String path = system_path(p_path);
+	const DWORD is = GetFileAttributesW((const wchar_t *)path.get_data());
+	// Offline, recall on open, recall on data access. (By number: older headers lack the last two.)
+	return is != INVALID_FILE_ATTRIBUTES && (is & (0x1000 | 0x40000 | 0x400000)) != 0;
+}
+
+String MenuCoreNative::link_make(const String &p_link, const String &p_target) const {
+	const Char16String link = system_path(p_link);
+	// What a junction holds: the target twice, as the system opens it (\??\C:\...) and as it is shown.
+	const Char16String shown = p_target.replace("/", "\\").trim_suffix("\\").utf16();
+	const Char16String opened = (String("\\??\\") + String::utf16(shown.get_data())).utf16();
+	const size_t shown_bytes = (size_t)shown.length() * 2;
+	const size_t opened_bytes = (size_t)opened.length() * 2;
+	// Tag, data length, reserved; then the four offsets and lengths, and the two texts, each with its end.
+	const size_t data_bytes = 8 + opened_bytes + 2 + shown_bytes + 2;
+	if (8 + data_bytes > MAXIMUM_REPARSE_DATA_BUFFER_SIZE) {
+		return "the folder's path is too long";
+	}
+	std::vector<uint8_t> buffer(8 + data_bytes, 0);
+	const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+	const uint16_t head[6] = { (uint16_t)data_bytes, 0, 0, (uint16_t)opened_bytes, (uint16_t)(opened_bytes + 2), (uint16_t)shown_bytes };
+	std::memcpy(buffer.data(), &tag, 4);
+	std::memcpy(buffer.data() + 4, head, sizeof(head));
+	std::memcpy(buffer.data() + 16, opened.get_data(), opened_bytes);
+	std::memcpy(buffer.data() + 16 + opened_bytes + 2, shown.get_data(), shown_bytes);
+	if (!CreateDirectoryW((const wchar_t *)link.get_data(), nullptr)) {
+		return system_error();
+	}
+	HANDLE h = CreateFileW((const wchar_t *)link.get_data(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+			FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+	String said;
+	if (h == INVALID_HANDLE_VALUE) {
+		said = system_error();
+	} else {
+		DWORD back = 0;
+		if (!DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buffer.data(), (DWORD)buffer.size(), nullptr, 0, &back, nullptr)) {
+			said = system_error();
+		}
+		CloseHandle(h);
+	}
+	if (!said.is_empty()) {
+		RemoveDirectoryW((const wchar_t *)link.get_data()); // the empty folder made above
+	}
+	return said;
+}
+#else
+static String flush_path(const char *p_path, int p_flags) {
+	const int fd = ::open(p_path, p_flags);
+	if (fd < 0) {
+		return String(std::strerror(errno));
+	}
+#ifdef F_FULLFSYNC
+	int done = ::fcntl(fd, F_FULLFSYNC); // macOS: fsync alone leaves it in the drive's memory
+	if (done != 0) {
+		done = ::fsync(fd);
+	}
+#else
+	const int done = ::fsync(fd);
+#endif
+	const String said = done == 0 ? String() : String(std::strerror(errno));
+	::close(fd);
+	return said;
+}
+
+String MenuCoreNative::file_replace(const String &p_from, const String &p_to) const {
+	const CharString from = p_from.utf8();
+	const CharString to = p_to.utf8();
+	if (std::rename(from.get_data(), to.get_data()) != 0) {
+		return String(std::strerror(errno));
+	}
+	const CharString dir = p_to.get_base_dir().utf8();
+	flush_path(dir.get_data(), O_RDONLY); // the new name itself; some file systems can't, and the file is whole
+	return String();
+}
+
+String MenuCoreNative::file_flush(const String &p_path) const {
+	const CharString path = p_path.utf8();
+	return flush_path(path.get_data(), O_RDONLY);
+}
+
+String MenuCoreNative::file_move(const String &p_from, const String &p_to) const {
+	const CharString from = p_from.utf8();
+	const CharString to = p_to.utf8();
+#ifdef __APPLE__
+	int done = ::renamex_np(from.get_data(), to.get_data(), RENAME_EXCL);
+#else
+	int done = (int)::syscall(SYS_renameat2, AT_FDCWD, from.get_data(), AT_FDCWD, to.get_data(), 1u /* RENAME_NOREPLACE */);
+#endif
+	if (done != 0 && (errno == ENOSYS || errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP)) {
+		// A file system that can't: a second name for the same file, which is refused where there is one, and then the first name goes.
+		done = ::link(from.get_data(), to.get_data());
+		if (done == 0 && ::unlink(from.get_data()) != 0) {
+			const String said = std::strerror(errno);
+			::unlink(to.get_data());
+			return said;
+		}
+	}
+	if (done != 0) {
+		return errno == EEXIST ? String("there") : errno == EXDEV ? String("drive") : String(std::strerror(errno));
+	}
+	const CharString into = p_to.get_base_dir().utf8();
+	const CharString out_of = p_from.get_base_dir().utf8();
+	flush_path(into.get_data(), O_RDONLY); // (the new name first)
+	flush_path(out_of.get_data(), O_RDONLY);
+	return String();
+}
+
+String MenuCoreNative::file_times(const String &p_from, const String &p_to) const {
+	const CharString from = p_from.utf8();
+	const CharString to = p_to.utf8();
+	struct stat was;
+	if (::stat(from.get_data(), &was) != 0) {
+		return String(std::strerror(errno));
+	}
+	struct timespec times[2];
+	times[0].tv_sec = 0;
+	times[0].tv_nsec = UTIME_OMIT;
+#ifdef __APPLE__
+	times[1] = was.st_mtimespec;
+#else
+	times[1] = was.st_mtim;
+#endif
+	return ::utimensat(AT_FDCWD, to.get_data(), times, 0) == 0 ? String() : String(std::strerror(errno));
+}
+
+String MenuCoreNative::file_id(const String &p_path) const {
+	const CharString path = p_path.utf8();
+	struct stat is;
+	if (::stat(path.get_data(), &is) != 0) {
+		return String();
+	}
+	return String::num_uint64((uint64_t)is.st_dev, 16) + ":" + String::num_uint64((uint64_t)is.st_ino, 16);
+}
+
+bool MenuCoreNative::file_in_cloud(const String &p_path) const {
+#ifdef __APPLE__
+	const CharString path = p_path.utf8();
+	struct stat is;
+	return ::stat(path.get_data(), &is) == 0 && (is.st_flags & 0x40000000) != 0; // SF_DATALESS
+#else
+	return false;
+#endif
+}
+
+String MenuCoreNative::link_make(const String &p_link, const String &p_target) const {
+	const CharString link = p_link.utf8();
+	const CharString target = p_target.utf8();
+	return ::symlink(target.get_data(), link.get_data()) == 0 ? String() : String(std::strerror(errno));
+}
+#endif
+
 void MenuCoreNative::_bind_methods() {
 	// RCON
 	ClassDB::bind_method(D_METHOD("rcon_encode_packet", "id", "kind", "body"), &MenuCoreNative::rcon_encode_packet);
@@ -1688,6 +1978,13 @@ void MenuCoreNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("saves_when_text", "unix_time", "now_unix", "bias_minutes"), &MenuCoreNative::saves_when_text);
 	ClassDB::bind_method(D_METHOD("saves_sort_entries", "folders", "saves"), &MenuCoreNative::saves_sort_entries);
 	ClassDB::bind_method(D_METHOD("saves_sort_list", "saves"), &MenuCoreNative::saves_sort_list);
+	ClassDB::bind_method(D_METHOD("file_replace", "from", "to"), &MenuCoreNative::file_replace);
+	ClassDB::bind_method(D_METHOD("file_flush", "path"), &MenuCoreNative::file_flush);
+	ClassDB::bind_method(D_METHOD("file_move", "from", "to"), &MenuCoreNative::file_move);
+	ClassDB::bind_method(D_METHOD("file_times", "from", "to"), &MenuCoreNative::file_times);
+	ClassDB::bind_method(D_METHOD("file_id", "path"), &MenuCoreNative::file_id);
+	ClassDB::bind_method(D_METHOD("file_in_cloud", "path"), &MenuCoreNative::file_in_cloud);
+	ClassDB::bind_method(D_METHOD("link_make", "link", "target"), &MenuCoreNative::link_make);
 
 	// Map gen
 	ClassDB::bind_method(D_METHOD("map_gen_strip_comments", "d"), &MenuCoreNative::map_gen_strip_comments);

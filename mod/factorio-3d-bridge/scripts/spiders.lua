@@ -10,6 +10,7 @@
 local transport = require("scripts.transport")
 local world = require("scripts.world")
 local puppet = require("scripts.puppet")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -67,10 +68,26 @@ function M.query(cmd)
     local ps = tonumber(field(e, "autopilot_patrol_size", 0)) or 0
     local ft = field(e, "follow_target", nil)
     local fu, fx, fy = 0, 0, 0
-    if ft and ft.valid then
+    if ft and ft.valid and not teams.hides(ft, true) then
       fu, fx, fy = ft.unit_number or 0, world.fixed(ft.position.x), world.fixed(ft.position.y)
     end
     l[#l + 1] = { e.unit_number, points, ps, fu, fx, fy, rgb(field(e, "color", nil)) }
+  end
+  -- One asked about that is gone (destroyed, mined, another force's now): an empty record, or the
+  -- client goes on drawing its last waypoints.
+  local found = {}
+  for _, rec in ipairs(l) do
+    found[rec[1]] = true
+  end
+  for i, u in ipairs(type(cmd.l) == "table" and cmd.l or {}) do
+    if i > MAX then
+      break
+    end
+    local n = math.floor(tonumber(u) or 0)
+    if n > 0 and not found[n] then
+      found[n] = true
+      l[#l + 1] = { n, {}, 0, 0, 0, 0, rgb(nil) }
+    end
   end
   transport.send_now({ t = "spd", l = l })
 end
@@ -82,7 +99,7 @@ local function follow_target(cmd, e)
     return nil
   end
   local t = game.get_entity_by_unit_number(math.floor(n))
-  if t and t.valid and t ~= e and t.surface == e.surface then
+  if t and t.valid and t ~= e and t.surface == e.surface and not teams.hides(t) then
     return t
   end
   return nil
@@ -101,6 +118,21 @@ local function patrol(e, k)
   return (pcall(function() e.autopilot_patrol_size = #dests - k + 1 end))
 end
 
+-- Those of `list` on the surface the click was made on: the one the remote view shows, else the
+-- character's. The point means nothing on another surface.
+local function on_shown_surface(list)
+  local c = puppet.get()
+  local si = storage.f3d.view_si
+  local shown = si and game.get_surface(si) or (c and c.surface)
+  local out = {}
+  for _, e in ipairs(list) do
+    if e.surface == shown then
+      out[#out + 1] = e
+    end
+  end
+  return out
+end
+
 -- {l = [unit, ...], x, y (fixed), q? (0/1), f? (unit), pk? (1-based)}: Factorio's click with the
 -- remote: the selected spidertrons walk there (their old waypoints dropped), or with q (Shift) it is
 -- added to each one's queue. Several spidertrons keep their formation round the point, as the game's
@@ -110,6 +142,10 @@ function M.go(cmd)
   local list = spiders_of(cmd.l)
   if #list == 0 then
     return puppet.refuse_any("No spidertron selected")
+  end
+  list = on_shown_surface(list)
+  if #list == 0 then
+    return puppet.refuse_any("No spidertron selected on this surface")
   end
   local x, y = (tonumber(cmd.x) or 0) / 256, (tonumber(cmd.y) or 0) / 256
   local cx, cy = 0, 0

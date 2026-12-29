@@ -22,7 +22,7 @@ const BUTTONS := [
 	["production", 1, "Production statistics", "production_statistics"],
 	["bonuses", 2, "Bonuses", ""],
 	["factoriopedia", 10, "Factoriopedia", "toggle_factoriopedia"],
-	["trains", 4, "Trains", ""],
+	["trains", 4, "Trains", "toggle_trains"],
 	["achievements", 5, "Achievements", ""],
 	["tips", 3, "Tips and tricks", ""],
 	["logistic_networks", 9, "Logistic networks", "logistic_networks"],

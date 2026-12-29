@@ -71,7 +71,11 @@ def main():
                          " --belt-verify-atomic' for the after)")
     ap.add_argument("--lock-owner", default="belt-gsum")
     ap.add_argument("--bridge-extra", default="", help="--client: more /f3d-bs commands, ';' between (e.g. 'grp_nopc on;grp_norun on')")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Belt lane groups against none", "belt_gsum_live", now=a.now, turn_wait=a.turn_wait)
     if a.client:
         return client_run(a)
     out = pathlib.Path(a.out)
@@ -266,4 +270,5 @@ def client_run(a):
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

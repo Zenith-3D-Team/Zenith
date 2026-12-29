@@ -201,10 +201,32 @@ func _disk_cache() -> void:
 	var pic2 := [Image.create_empty(8, 8, false, Image.FORMAT_RGB8).save_png_to_buffer(), "image/png"]
 	ModelTextures._made(pic2, false)
 	check(ModelTextures.cache_writes == writes, "--tex-cache=off: nothing written")
-	# prune_cache: the oldest go once past the limit; half-written files of a stopped Zenith go.
+	# prune_cache: the oldest go once past the limit; half-written files of a stopped Zenith go. Told to stop (quitting
+	# waits for it), it removes nothing.
+	var dir := ProjectSettings.globalize_path(ModelTextures.CACHE_DIR)
+	var pictures := func() -> Array:
+		return Array(DirAccess.get_files_at(dir)).filter(func(n: String) -> bool: return n.begins_with(ModelTextures.CACHE_PREFIX))
+	for i in 3:
+		var extra := FileAccess.open(dir.path_join("%sprune-test-%d" % [ModelTextures.CACHE_PREFIX, i]), FileAccess.WRITE)
+		extra.store_string("picture")
+		extra.close()
+	var before: Array = pictures.call()
+	ModelTextures.prune_stop = true
 	ModelTextures.prune_cache(1)
-	var left := Array(DirAccess.get_files_at(ProjectSettings.globalize_path(ModelTextures.CACHE_DIR))).filter(
-		func(n: String) -> bool: return n.begins_with(ModelTextures.CACHE_PREFIX))
+	ModelTextures.prune_stop = false
+	check(before.size() >= 3 and pictures.call() == before, "a prune told to stop removes nothing: %s" % [pictures.call()])
+	ModelLibrary._pruned_at = ModelTextures.cache_writes
+	var until_stopped := func() -> void:
+		var give_up := Time.get_ticks_msec() + 5000
+		while not ModelTextures.prune_stop and Time.get_ticks_msec() < give_up:
+			OS.delay_msec(1)
+	ModelLibrary._prune_task = ModelLibrary.JobPool.submit(until_stopped, ModelLibrary.JobPool.FAR, "model picture cache")
+	var asked := Time.get_ticks_msec()
+	ModelLibrary.wait_prune()
+	check(Time.get_ticks_msec() - asked < 2000 and ModelLibrary._prune_task < 0 and not ModelTextures.prune_stop and ModelLibrary._pruned_at != ModelTextures.cache_writes,
+		"quitting stops a prune that is running, and it is made again later")
+	ModelTextures.prune_cache(1)
+	var left: Array = pictures.call()
 	check(left.size() <= 1, "prune_cache keeps the cache under its size: %s" % [left])
 	ModelTextures._shared.clear()
 
@@ -215,11 +237,11 @@ func _fallbacks() -> void:
 	check(ModelTextures.read_glb("res://nothing.gltf").is_empty(), "a .gltf isn't read once (Godot's reader reads it)")
 	var doc := {"images": [{"uri": "a.png"}], "textures": [{"source": 0}]}
 	check(not ModelTextures.can_wire({"doc": doc, "bin_at": 28, "bytes": PackedByteArray()}), "an outside picture: not wired")
-	doc = {"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}], "extensionsUsed": ["KHR_materials_pbrSpecularGlossiness"]}
+	doc = {"bufferViews": [{"buffer": 0}], "images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}], "extensionsUsed": ["KHR_materials_pbrSpecularGlossiness"]}
 	check(not ModelTextures.can_wire({"doc": doc, "bin_at": 28, "bytes": PackedByteArray()}), "spec-gloss: not wired")
-	doc = {"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}]}
+	doc = {"bufferViews": [{"buffer": 0}], "images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}]}
 	check(ModelTextures.can_wire({"doc": doc, "bin_at": 28, "bytes": PackedByteArray()}), "an own PNG: wired")
-	doc = {"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"extensions": {"KHR_texture_basisu": {"source": 0}}}]}
+	doc = {"bufferViews": [{"buffer": 0}], "images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"extensions": {"KHR_texture_basisu": {"source": 0}}}]}
 	check(not ModelTextures.can_wire({"doc": doc, "bin_at": 28, "bytes": PackedByteArray()}), "a texture without a source: not wired")
 
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "factorio_ui_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/basis.hpp>
@@ -1486,11 +1487,13 @@ String FactorioUiNative::stats_value_text(double p_v, int p_side, const String &
 	if (p_kind == "electric") {
 		return (p_side == 2) ? fmt_si(p_v, "J") : fmt_si(p_v / 60.0, "W");
 	}
+	// Totals go past 32 bits (a long game's water), as far as a double holds whole numbers.
+	const int64_t whole = (int64_t)std::llround(std::fmin(std::fmax(p_v, -9.0e15), 9.0e15));
 	if (p_is_all) {
-		return fmt_count_text(safe_roundi(p_v));
+		return fmt_count_text(whole);
 	}
 	if (p_v >= 1000.0) {
-		return fmt_count_text(safe_roundi(p_v)) + String("/m");
+		return fmt_count_text(whole) + String("/m");
 	}
 	char buf[64];
 	std::snprintf(buf, sizeof(buf), "%.1f", p_v);
@@ -1574,6 +1577,32 @@ int FactorioUiNative::prod_slot_of(bool p_knows_slots, const Array &p_slots, con
 		}
 	}
 	return 0;
+}
+
+PackedInt32Array FactorioUiNative::prod_triangles_above(const PackedVector3Array &p_verts,
+		const PackedInt32Array &p_indices, double p_min_y) const {
+	const Vector3 *verts = p_verts.ptr();
+	const int32_t *indices = p_indices.ptr();
+	const int64_t vert_count = p_verts.size();
+	const bool indexed = !p_indices.is_empty();
+	const int64_t corners = indexed ? p_indices.size() : vert_count;
+	std::vector<int32_t> kept;
+	kept.reserve((size_t)corners);
+	for (int64_t t = 0; t + 2 < corners; t += 3) {
+		int32_t tri[3];
+		bool above = true;
+		for (int64_t c = 0; c < 3; ++c) {
+			tri[c] = indexed ? indices[t + c] : (int32_t)(t + c);
+			above = above && tri[c] >= 0 && tri[c] < vert_count && (double)verts[tri[c]].y >= p_min_y;
+		}
+		if (above) {
+			kept.insert(kept.end(), tri, tri + 3);
+		}
+	}
+	PackedInt32Array out;
+	out.resize((int64_t)kept.size());
+	std::copy(kept.begin(), kept.end(), out.ptrw());
+	return out;
 }
 
 Dictionary FactorioUiNative::prod_fit_preview_camera(const AABB &p_box, Vector2 p_vp_size,
@@ -1939,17 +1968,17 @@ Dictionary FactorioUiNative::preview_frame_math(const AABB &p_box, double p_fov_
 			}
 			double fill_safe = (p_fill > 0.0) ? p_fill : 0.78;
 			dist = std::max(dist * took / fill_safe, radius * 1.2);
-			placed = compute_place_camera(centre, dist, radius, p_tilt_deg, p_fov_deg, p_vp_size, Vector2(), p_pan_limit);
+			set_dict(placed, compute_place_camera(centre, dist, radius, p_tilt_deg, p_fov_deg, p_vp_size, Vector2(), p_pan_limit));
 		}
 	}
 	if (p_is_sprite && p_vp_size.y > 0.0f && p_px_per_tile > 0.0 && p_picture_zoom > 0.0) {
 		dist = std::max(dist, (double)p_vp_size.y / (2.0 * std::tan(half_v) * p_picture_zoom * p_px_per_tile));
-		placed = compute_place_camera(centre, dist, radius, p_tilt_deg, p_fov_deg, p_vp_size, Vector2(), p_pan_limit);
+		set_dict(placed, compute_place_camera(centre, dist, radius, p_tilt_deg, p_fov_deg, p_vp_size, Vector2(), p_pan_limit));
 	}
 
 	Vector2 final_pan = p_pan;
 	if (p_tilt_deg != p_default_tilt || p_zoom != 1.0 || p_pan != Vector2()) {
-		placed = compute_place_camera(centre, dist * p_zoom, radius, p_tilt_deg, p_fov_deg, p_vp_size, p_pan, p_pan_limit);
+		set_dict(placed, compute_place_camera(centre, dist * p_zoom, radius, p_tilt_deg, p_fov_deg, p_vp_size, p_pan, p_pan_limit));
 		final_pan = placed["pan"];
 	}
 
@@ -2250,6 +2279,7 @@ void FactorioUiNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("prod_weight_text", "grams"), &FactorioUiNative::prod_weight_text);
 	ClassDB::bind_method(D_METHOD("prod_have_amount", "slots", "fluid_boxes", "type", "name"), &FactorioUiNative::prod_have_amount);
 	ClassDB::bind_method(D_METHOD("prod_slot_of", "knows_slots", "slots", "name"), &FactorioUiNative::prod_slot_of);
+	ClassDB::bind_method(D_METHOD("prod_triangles_above", "verts", "indices", "min_y"), &FactorioUiNative::prod_triangles_above);
 	ClassDB::bind_method(D_METHOD("prod_fit_preview_camera", "box", "vp_size", "footprint", "preview_height", "preview_tile"), &FactorioUiNative::prod_fit_preview_camera);
 	ClassDB::bind_method(D_METHOD("prod_sort_recipes", "recipes", "groups"), &FactorioUiNative::prod_sort_recipes);
 	ClassDB::bind_method(D_METHOD("prod_filter_recipes", "rows", "query", "group", "group_count", "columns", "recipe_name_fn"), &FactorioUiNative::prod_filter_recipes, DEFVAL(Callable()));

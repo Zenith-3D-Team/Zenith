@@ -62,6 +62,9 @@ local JOBS = {
   wires = { tier = 2, max = 120, phase = 23, slack = 12, price = 0.9, cost = 460 }, -- tracker's look for changed wires
   seg = { tier = 2, max = 8, phase = 1 },     -- demolishers' segments (planets.lua)
   en = { tier = 2, max = 40, phase = 7, slack = 3, price = 0.2, cost = 10 },     -- enemies attacking
+  -- (wr: its phase is past those from 9 to 45 below, and at 30 ticks a round, waiting its one tick too, none of the same
+  -- client's. Its units are searches; 1 a search is a guess until tools/ui_reference/probe.py has timed find_nearest_enemy.)
+  wr = { tier = 2, max = 120, phase = 55, slack = 1, price = 1, cost = 10 },     -- worms that rise (enemies.lua)
   life = { tier = 2, max = 240, phase = 43, slack = 20, price = 0.3, cost = 250 }, -- plants, spawners, frozen machines (planets.lua): ~30 ms a run on the owner's save
   al = { tier = 2 },      -- the alerts' pass over the force's machines (alerts.lua): only a factor on how often a pass starts
   ac = { tier = 2 },      -- Alt-mode's chest contents (alt_mode.lua): only a factor on how often a round starts
@@ -72,6 +75,18 @@ local JOBS = {
   gi = { tier = 3, max = 120, phase = 29, slack = 6, price = 0.1, cost = 10 },   -- items on the ground
   rc = { tier = 2, max = 40, phase = 13, slack = 6, price = 0.1, cost = 10 },    -- robots' cargo
   rb = { tier = 3, max = 16, phase = 9 },                                        -- robot flight updates (event-driven + heartbeat)
+  -- (Those that watch the world for what no event tells. Their phases lie 9 apart, 9, 18, 27, 36, 45, and a client's slot
+  -- moves all of its own back by 0 to 7. So from level 3 on, where four clients and more are served, no two of these jobs
+  -- fall on one tick, whoever's they are, nor any of them on one divisible by 60, where what goes by game.tick alone runs;
+  -- one client's never meet at any level.)
+  trees = { tier = 2, max = 240, phase = 9 },  -- whether trees changed (tree_watch.lua): a slice of one chunk a run
+  sk = { tier = 2, max = 120, phase = 18 },    -- what sticks to creatures (stickers.lua): one search
+  ld = { tier = 2, max = 480, phase = 27 },    -- generators' loads and the wind (smoke_data.lua): one search
+  mk = { tier = 2, max = 240, phase = 36 },    -- scorch marks (shots.lua): a count, seldom a search
+  look = { tier = 4, phase = 45 },             -- a chunk's tiles, plants, remains (world.lua look_unseen): never slower, it asks the budget
+  -- Speakers whose circuit is watched (speakers.lua). A song's notes last one tick, so this one goes by the load alone (the
+  -- client's own `rate`, the governor), not by mp.lua's floor, which comes with every fourth player and with standing still.
+  spk = { tier = 3, max = 2, phase = 1, load = true },
   pol = { tier = 3, max = 1200, phase = 53, slack = 30, price = 0.02, cost = 15 }, -- chunks' pollution (pollution.lua)
 }
 
@@ -91,6 +106,14 @@ end
 
 function M.level()
   return M.level_of(storage.f3d)
+end
+
+-- The level job `name` of state `s` goes by: without mp.lua's floor for one marked `load`.
+local function level_for(name, s)
+  if JOBS[name].load then
+    return s.rate_hold and (s.rate or 0) or math.max(s.rate or 0, s.gov_level or 0)
+  end
+  return M.level_of(s)
 end
 
 -- {l}: the client's slow-down level, 0 (normal) to MAX_LEVEL. While the level is held from the console
@@ -148,7 +171,15 @@ local PACE_JOBS = {
   pol = { tier = 2 },
 }
 
+-- (belts_after, perf.lua) The order with belts last: what a player sees least gives way first, at level 1, and the
+-- belt updates keep their own tier. docs/leads/belts.md lists every job by cost and by what is seen.
+local ORDER_TIERS = { life = 1, wires = 1, pol = 1, trees = 1, ld = 1, mk = 1, bs = 3 }
+
 local function tier_of(name)
+  local o = ORDER_TIERS[name]
+  if o and perf.on("belts_after") and perf.on("call_pace") then
+    return o
+  end
   local t = BELT_TIERS[name]
   if t and perf.on("belts_last") then
     return t
@@ -173,6 +204,9 @@ local function near_yields()
 end
 
 local function factor_at(name, level)
+  if level <= 0 then  -- (no job slows down at level 0: asked some twenty times a tick)
+    return 1
+  end
   local over = level - tier_of(name) + 1
   if over <= 0 then
     return 1
@@ -189,13 +223,13 @@ end
 -- (or twice its interval, as it always did). `cap`: the caller's own longest period in ticks (belt_sim.lua's
 -- period_max switch for `bs`), never under the interval; nil or 0, the job's max.
 local function period_at(name, interval, level, double, cap)
-  local max_p = max_of(name)
   local p = interval
-  if factor_at(name, level) > 1 then
-    p = math.max(interval, math.min(interval * factor_at(name, level), max_p))
+  local factor = factor_at(name, level)
+  if factor > 1 then
+    p = math.max(interval, math.min(interval * factor, max_of(name)))
   end
   if double then
-    p = math.max(p, math.min(p * 2, math.max(max_p, interval * 2)))
+    p = math.max(p, math.min(p * 2, math.max(max_of(name), interval * 2)))
   end
   if cap and cap > 0 then
     p = math.max(interval, math.min(p, cap))
@@ -233,7 +267,7 @@ end
 
 local function due_at(name, interval, double, cap, near)
   local s = storage.f3d
-  local level = near and 0 or M.level_of(s)
+  local level = near and 0 or level_for(name, s)
   local now, p = on_ticks(name, interval, level, double, cap)
   local t = game.tick
   local ease_ticks = perf.on("call_pace") and EASE_TICKS_PACE or EASE_TICKS
@@ -263,7 +297,11 @@ local function due_at(name, interval, double, cap, near)
   end
   s.rate_jobs = s.rate_jobs or {}
   local j = s.rate_jobs[key]
-  s.rate_jobs[key] = { prev = j and j.last or t - p, last = t }
+  if j then
+    j.prev, j.last = j.last, t
+  else
+    s.rate_jobs[key] = { prev = t - p, last = t }
+  end
   return true
 end
 

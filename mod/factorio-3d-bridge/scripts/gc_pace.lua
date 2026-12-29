@@ -42,11 +42,12 @@ local AHEAD = 1.5
 local stopped = false
 local last_kb = nil   -- the heap after the last tick's steps
 local rate = 0        -- KB allocated a tick, smoothed
-local base_kb = nil   -- about what is live: the heap a cycle's end left, smoothed (reset with the switch)
+local base_kb = nil   -- about what is live: the heap a cycle's end left, smoothed (reset with the switch and by the ceiling)
 local sweep_kb = nil  -- KB allocated since this cycle's sweep began (its first step that freed), nil before
 local waiting = false -- between cycles (T.pause > 0)
+local rescue_kb = 0   -- the heap the last restart saw (0: none since the switch or a finished cycle)
 
--- Sentinels: a table and one with a finalizer, made just before each step and kept until the next. Lua 5.2
+-- Sentinels: a table and one with a finalizer, made before a tick's steps and kept until the next tick's. Lua 5.2
 -- starts its sweep (entersweep) by freeing at once every dead object at the head of its lists of objects, the
 -- newest first: everything the bridge threw away while the cycle marked, 18-26 ms in one step. With the
 -- newest object alive that starts nowhere, and the rest is swept in the steps after, as the others.
@@ -62,29 +63,47 @@ function M.stop()
     stopped = false
   end
   last_kb, rate, base_kb, sweep_kb, waiting = nil, 0, nil, nil, false
+  rescue_kb = 0
 end
 
 -- The safety valve: with the collector stopped the heap must not run away when ticks stop (paused, a long load) or one
--- tick allocates far beyond the budget. Above CEIL_MULT times the paced base (or CEIL_KB, whichever is lower) the
--- collector is restarted; the next paced tick stops it again and takes over. One `count` call, module-local.
+-- tick allocates far beyond the budget. Above CEIL_MULT times the paced base (or CEIL_KB, whichever is lower, but
+-- never under twice the heap a cycle starts at) the collector is restarted; the next paced tick stops it again and takes
+-- over. One `count` call, module-local.
+-- The base is forgotten then: only a paced cycle's end sets it, and none ends while the ceiling holds the pacing off.
+-- Kept, a base far under what is live (an idle server's before a client's square loads, or a cycle's estimate too low)
+-- held it off for good: Lua's collector ran every other tick, with its long steps in whatever code allocated. Real
+-- Factorio, walking: every run ended so, at a base of 1-7 MB with 32 live. Without a base the ceiling is CEIL_KB, or
+-- twice the heap the last restart saw.
+-- A fixed CEIL_KB alone locked the same way with much live: a cycle starts at pause times the base, so from about 410 MB
+-- live (256 with gc_short off) the ceiling lay under that start, and over 512 MB live under the live data itself: a
+-- restart every other tick and no paced tick between. So with a base the ceiling stays twice the start (a cycle needs
+-- room to run in), and each restart without one doubles the room, so restarts cannot follow each other for good.
+-- (Lua 5.2's atomic step stays one step, and grows with the heap: no ceiling changes that.)
 local CEIL_KB = 512 * 1024
 local CEIL_MULT = 4
 M.counts.rescues = 0
 
 function M.ceiling()
-  local c = CEIL_KB
-  if base_kb and base_kb * CEIL_MULT < c then
-    c = base_kb * CEIL_MULT
+  if base_kb then
+    local start = base_kb * math.max(pause_now(), T.pause_short)
+    return math.max(math.min(base_kb * CEIL_MULT, CEIL_KB), start * 2)
   end
-  return c
+  return math.max(CEIL_KB, rescue_kb * 2)
 end
 
 -- Cheap check for code that runs between ticks (packets, commands). True if it restarted the collector.
 function M.guard()
-  if stopped and collectgarbage("count") > M.ceiling() then
+  if not stopped then
+    return false
+  end
+  local kb = collectgarbage("count")
+  if kb > M.ceiling() then
+    rescue_kb = kb
     collectgarbage("restart")
     stopped = false
     M.counts.rescues = M.counts.rescues + 1
+    base_kb, sweep_kb, waiting = nil, nil, false
     return true
   end
   return false
@@ -144,8 +163,10 @@ function M.tick(on)
   if sweeping then
     free_max = free_max * T.sweep_free
   end
+  -- (One pair a tick: nothing is allocated between the steps, so it stays the newest through all of them. A pair
+  -- a step was ~90 a tick, each a finalizer to run: 7-10 KB of the collector's own garbage a tick.)
+  sentinel, sentinel_fin = {}, setmetatable({}, GC_MT)
   while (sweeping or work < work_max) and freed < free_max and n < most do
-    sentinel, sentinel_fin = {}, setmetatable({}, GC_MT)
     local before = collectgarbage("count")
     done = collectgarbage("step", step)
     local after = collectgarbage("count")
@@ -168,6 +189,7 @@ function M.tick(on)
     -- (What is live: the heap now less what was made while it swept, none of which this cycle could free.)
     local now = math.max(1024, collectgarbage("count") - (sweep_kb or 0))
     sweep_kb = nil
+    rescue_kb = 0
     waiting = pause_now() > 0
     -- (Down at once, up a quarter of the way a cycle: the live data grows as the square loads.)
     if not base_kb or now < base_kb then

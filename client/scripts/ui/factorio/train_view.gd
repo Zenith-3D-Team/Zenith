@@ -49,6 +49,11 @@ var _waited := 0.0
 
 static var _frame := -1
 static var _used := 0
+## --train-arrow=off: the marker is the orange dot, as before.
+static var arrow_on := not preload("res://scripts/switches.gd").has("--train-arrow=off")
+## unit -> [position, heading] as last heard: cards are made again with every list, and a train the client
+## doesn't draw is heading the way it has moved since.
+static var _heard := {}
 
 
 func _init() -> void:
@@ -63,6 +68,13 @@ func _ready() -> void:
 	_marker.draw.connect(func() -> void:
 		if not _live_now:
 			var c := _marker.size * 0.5
+			var way := marker_heading()
+			if arrow_on and way != Vector2.ZERO:
+				var shape := arrow_points(c, way, float(Kit.px(14)))
+				_marker.draw_colored_polygon(shape, Color8(255, 166, 0))
+				shape.append(shape[0])
+				_marker.draw_polyline(shape, Color(0, 0, 0, 0.8), float(Kit.px(2)), true)
+				return
 			var r := float(Kit.px(5))
 			_marker.draw_circle(c, r + Kit.px(2), Color(0, 0, 0, 0.7))
 			_marker.draw_circle(c, r, Color8(255, 166, 0)))
@@ -103,9 +115,40 @@ func _make_view() -> void:
 func show_train(new_unit: int, at: Vector2) -> void:
 	unit = new_unit
 	target = at
+	heard(unit, at)
 	if not _placed:
 		_at = at
 		_placed = true
+
+
+## Notes where a train is (tiles): a quarter tile or more since last time is the way it goes.
+static func heard(of_unit: int, at: Vector2) -> void:
+	if of_unit == 0:
+		return
+	var was: Array = _heard.get(of_unit, [])
+	if was.is_empty():
+		_heard[of_unit] = [at, Vector2.ZERO]
+		return
+	var moved: Vector2 = at - (was[0] as Vector2)
+	if moved.length() >= 0.25:
+		_heard[of_unit] = [at, moved.normalized()]
+
+
+## The way the train points on the picture (x east, y south), ZERO when nothing says: the drawn
+## locomotive's yaw, else the way it has moved.
+func marker_heading() -> Vector2:
+	if movers != null and is_instance_valid(movers) and movers.has_method("yaw_of") and _live() != null:
+		var yaw: float = movers.yaw_of(unit)
+		return Vector2(-sin(yaw), -cos(yaw))
+	var was: Array = _heard.get(unit, [])
+	return was[1] if not was.is_empty() else Vector2.ZERO
+
+
+## An arrow `length` long about `c`, pointing `way`, its tail notched.
+static func arrow_points(c: Vector2, way: Vector2, length: float) -> PackedVector2Array:
+	var side := way.orthogonal() * length * 0.6
+	var tail := c - way * length * 0.6
+	return PackedVector2Array([c + way * length * 0.8, tail + side, c - way * length * 0.15, tail - side])
 
 
 func _live() -> Variant:
@@ -148,6 +191,8 @@ func _process(delta: float) -> void:
 	_timer -= delta
 	if _timer > 0.0 or not _on_screen():
 		return
+	if arrow_on and not use_3d:
+		_marker.queue_redraw()
 	if not use_3d:
 		# 2D chart view under the marker, asked for now and then.
 		_timer = REFRESH

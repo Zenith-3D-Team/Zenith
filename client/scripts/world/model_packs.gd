@@ -2,7 +2,8 @@ extends RefCounted
 ## Model packs: every model Zenith draws comes from one, found by file name (<prototype-name>.glb
 ## or .gltf). Zenith's own are three built-in packs in res://assets/models/packs/, by default in
 ## this order (FUE5: FUE5's textured models; Wube3DP: Wube's printable models converted;
-## Placeholders: Zenith's own, built from Factorio's sprites), then Factorio (FACTORIO_ID: the
+## Placeholders: Zenith's own, built from Factorio's sprites, with Nauvis's trees, rocks, cliffs and
+## plants and optional ground textures for every planet), then Factorio (FACTORIO_ID: the
 ## player's install itself, nothing of it in this repo: each entity's own picture on a card facing
 ## Factorio's camera, sprite_standins.gd; each item its icon card; the install's icons). The models
 ## folder beside Zenith
@@ -69,9 +70,10 @@ extends RefCounted
 ## (e.g. `dirt-1-normal.png`, `dirt-1-height.png`) layer onto Factorio's or the pack's own albedo.
 ## Same order and switches as the icons, a choice kept as "tile:<name>"; a pack below the Factorio
 ## pack gives only what Factorio and mods lack. Packs carry their authors' own pictures, never
-## Factorio's. A pack of tiles alone is a pack too. --pack-tiles=off, or Settings > Graphics' "Ground
-## textures from model packs" off, leaves them out (tiles_on); --pack-tile-pbr=off disables only the
-## companion PBR maps.
+## Factorio's. A pack of tiles alone is a pack too. They are off by default: Settings > Graphics' "Ground
+## textures from model packs" (or --pack-tiles=on for a run) uses them (tiles_on); --pack-tile-pbr=off
+## disables only the companion PBR maps. Placeholders has Zenith's own for Nauvis, the other planets
+## and space platforms (tiles/).
 ##
 ## A pack may carry decoratives and grass too, in a `decoratives/` folder at its top or one folder
 ## down (loose packs use top `decoratives/`): flat ground clutter, upright plants, and 3D raised
@@ -79,7 +81,7 @@ extends RefCounted
 ## and optional `pack.json` `"decoratives"` overrides (`scale`, `size`, `shift`, `layer`, `grass`,
 ## `grass_height`, `grass_style`, `hide`). Same order and switches as tiles, a choice kept as
 ## "decor:<name>". --pack-decoratives=off, or Settings > Graphics' "Decoratives from model packs" off,
-## leaves them out (decor_on).
+## leaves them out (decor_on). Placeholders has Zenith's own Nauvis grass, plants, rocks and stumps.
 ##
 ## A pack that holds a copy of any of the install's own files is refused whole, its card red saying
 ## why (pack_check.gd; the owner's rule). A new or changed pack is checked on the worker first and is
@@ -102,7 +104,9 @@ const SafeDelete := preload("res://scripts/safe_delete.gd")  # never through a l
 const Switches := preload("res://scripts/switches.gd")
 const Motion := preload("res://scripts/world/model_motion.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 const MODEL_EXTS := ["glb", "gltf"]
 const INFO_FILE := "pack.json"
@@ -117,6 +121,8 @@ const ARG_ID := "arg"
 const BUILTIN_DIR := "res://assets/models/packs/"
 const BUILTIN := ["fue5", "wube3dp", "placeholders", "factorio"]
 const BUILTIN_PREFIX := "builtin:"
+## A running add-on's model folder (addon.json "model_pack"): "addon:<add-on id>".
+const ADDON_PREFIX := "addon:"
 ## FUE5's adapted models (built-in top pack in default order).
 const FUE5_ID := "builtin:fue5"
 ## Wube's adapted 3D-printable models.
@@ -148,22 +154,23 @@ const SUFFIXES := ["-straight-vertical-single", "-straight-horizontal", "-corner
 	"-corner-down-left", "-corner-up-right", "-corner-up-left", "-gate-single-n", "-gate-single-e", "-gate-single-s", "-gate-single-w", "-ending-right", "-ending-down", "-ending-left",
 	"-curve-right", "-curve-left", "-ending-up", "-t-right", "-t-down", "-t-left", "-gate-ns", "-gate-ew", "-gate-n", "-gate-e", "-gate-s", "-gate-w", "-sparse", "-attack", "-corpse",
 	"-window", "-cross", "-pylon", "-start", "-south", "-t-up", "-east", "-west", "-rich", "-fill", "-wet", "-nesw", "-nes", "-nsw",
-	"-esw", "-new", "-old", "-end", "-ne", "-nw", "-ns", "-es", "-ew", "-sw", "-n", "-e", "-s", "-w", "-1", "-2", "-3"]
+	"-esw", "-new", "-old", "-thin", "-end", "-ne", "-nw", "-ns", "-es", "-ew", "-sw", "-n", "-e", "-s", "-w", "-1", "-2", "-3"]
 const ALWAYS_SUFFIXES := ["-entrance", "-output", "-input", "-sides", "-outer", "-inner", "-exit"]
 ## Parts with names of their own that belong to a building's family (the Model packs window lists
 ## them under it, a choice for it takes them too): name prefix -> family. A cargo bay's edge pieces;
 ## an inserter arm's parts under the inserter its set is named for (inserter_arms.gd ARM_FAMILIES:
 ## the basic set is the burner and fast inserters' arm too, one model shared, so it follows the
 ## inserter's choice); the character's armour looks, gun and corpse; a demolisher's head, segments
-## and tail (one family for the three sizes, which scale the same models).
+## and tail (one family for the three sizes, which scale the same models); a pump's arm to a wagon.
 const PREFIX_FAMILIES := {"cargo-bay-": "cargo-bay", "inserter-arm-basic-": "inserter", "inserter-arm-long-": "long-handed-inserter",
 	"inserter-arm-bulk-": "bulk-inserter", "inserter-arm-stack-": "stack-inserter", "character-": "character",
-	"demolisher-": "demolisher"}
+	"demolisher-": "demolisher", "pump-wagon-arm-": "pump"}
 ## Whole models of a building's part, pose or remains: name -> family. The silo's rocket, the landed
-## cargo pod, the stompers' shells (their corpses).
+## cargo pod, the stompers' shells (their corpses), the buffer stop at a track's open end.
 const PART_FAMILIES := {"rocket-silo-rocket": "rocket-silo", "cargo-pod-container": "cargo-pod",
 	"small-stomper-shell": "small-stomper-pentapod", "medium-stomper-shell": "medium-stomper-pentapod",
-	"big-stomper-shell": "big-stomper-pentapod"}
+	"big-stomper-shell": "big-stomper-pentapod",
+	"rail-ending": "straight-rail", "elevated-rail-ending": "elevated-straight-rail"}
 ## Variants, the one rule for every model, item model (`items/`) and icon: `<name>-<n>` (n = 1, 2, 3...)
 ## and `<name>` itself are the variants of `<name>` (variant_base, variants_in), whatever the number and
 ## whether or not a pack has the plain one; the Model packs window shows them as one entry. A numbered
@@ -182,6 +189,8 @@ const PROTO_INDEX := "res://data/icons.json"
 const COUNT_KEYS := {"models": "count", "items": "item_count", "icons": "icon_count", "tiles": "tile_count", "decoratives": "decor_count"}
 ## How deep a pack's folders are searched for models.
 const MAX_DEPTH := 12
+## The least and the most a pack's "tones" may dim or brighten a model.
+const TONE_RANGE := Vector2(0.05, 6.0)
 ## A half-unpacked copy (".part-<process>") older than this, in seconds, was left by a Zenith that
 ## stopped; a newer one may be another Zenith's at work.
 const PART_AGE := 3600
@@ -252,8 +261,11 @@ static var sounds_on := arg_on("--pack-sounds")
 ## Goes up whenever the ground tiles in use may have changed (the order, a switch, a "tile:" choice,
 ## tiles_on, tile_pbr_on): terrain_textures.gd drops and reloads its layers on it.
 static var tiles_version := 0
-## Whether packs' ground textures are used at all (--pack-tiles=off; Settings > Graphics sets it).
-static var tiles_on := arg_on("--pack-tiles")
+## Whether packs' ground textures are used at all (--pack-tiles=on|off; Settings > Graphics sets it).
+static var tiles_on := Switches.on("--pack-tiles", false)
+## Nobody has chosen: tiles_on follows the look, on while a pack of its own (look_own_ids) in use has ground
+## textures, and then only that pack's are used; what it has none for stays Factorio's (follow_look_tiles()).
+static var tiles_by_look := false
 ## Whether companion -normal / -height / -roughness maps in tiles/ are used (--pack-tile-pbr=off).
 static var tile_pbr_on := arg_on("--pack-tile-pbr")
 ## Goes up whenever the decoratives in use may have changed (the order, a switch, a "decor:" choice,
@@ -262,7 +274,7 @@ static var decor_version := 0
 ## Whether packs' decoratives and grass are used at all (--pack-decoratives=off; Settings > Graphics sets it).
 static var decor_on := arg_on("--pack-decoratives")
 ## Whether 3D decorative models (.glb/.gltf in decoratives/) are used (--decor-models=off; Settings > Graphics sets it).
-static var decor_models_on := arg_on("--decor-models")
+static var decor_models_on := Switches.on("--decor-models")
 ## Ignore pack.json motion overrides with --pack-animations=off.
 static var pack_animations := Switches.on("--pack-animations")
 ## --fue5-pbr=off: draw FUE5 with Factorio shading instead of its pack.json PBR shading.
@@ -287,6 +299,9 @@ const PREFERRED_LOGISTIC_CHESTS := {
 	"requester-chest": true,
 }
 static var prefer_builtin_logistic_chests := not Switches.has("--logistic-chest-models=old")
+## Keep the silo and the vehicle together. Their door opening and clamp positions are matched.
+const PREFERRED_ROCKET_MODELS := {"rocket-silo": true, "rocket-silo-rocket": true}
+static var prefer_builtin_rocket := not Switches.has("--rocket-models=old")
 ## Built-in models rebuilt in Placeholders that replace Wube3DP by default (staying below custom packs and FUE5)
 ## unless --wube3dp-models=old.
 const PREFERRED_OVER_WUBE3DP := {
@@ -301,11 +316,25 @@ static var prefer_foundry_over_wube3dp := not Switches.has("--wube3dp-models=old
 ## The packs chosen for model families whatever the order (the Model packs window): family -> pack
 ## id. Replaced, never changed in place (read on workers); set_choices().
 static var choices := {}
+## The running add-ons' model folders (addon_host.gd): add-on id -> {dir, title}. Replaced, never
+## changed in place. --addon-models=off: add-ons' models aren't used.
+static var addon_packs := {}
+static var addon_models_on := Switches.on("--addon-models")
+
+## A pack whose pack.json names an add-on's look ("<add-on id>/<look>") is left out, not listed anywhere, while that
+## add-on is off or not installed; its place, switch and choices stay saved. --hide-look-packs=off: always listed.
+static var hide_look_packs := Switches.on("--hide-look-packs")
+## The add-ons that are on, by id (addon_host.gd); null until one said (tests, tools): nothing is left out.
+static var addons_on: Variant = null
+static var hidden_ids := {}  # the packs left out, by id: kept in the saved order and off (keep_absent_addons)
+static var look_owners := {}  # the add-ons whose looks the packs found name, left out or not
 ## Per-pack disabled entries: canonical pack id -> Dictionary {choice_key: true}. Replaced wholesale.
 static var disabled := {}
 ## Active look-paired pack ids (synced by model_library.gd sync_look_packs): let active look packs
 ## override built-in DEFAULT_MODEL_CHOICES unless the player picked a non-builtin pack.
 static var look_pack_ids: Array[String] = []
+## The look's own packs, also while "Model packs follow look" is off and look_pack_ids is empty: for its ground.
+static var look_own_ids: Array[String] = []
 ## Per-pack and per-model PBR shading overrides set in the Model packs window
 ## (settings.cfg [model_packs] pbr_packs / pbr_models). Replaced wholesale, never changed in place.
 static var pbr_packs := {}  # canonical pack id -> bool (true: "pbr", false: "factorio")
@@ -367,7 +396,7 @@ static func _try_update_while_busy(dir: String, order: Array, off: Array, extra:
 	var candidate: Array = []
 	if extra != "":
 		candidate.append(folder_pack(_norm(extra), extra_first))
-	candidate.append_array(ordered(scan(next_models_dir) + builtin_packs(), order, off))
+	candidate.append_array(arranged(scan(next_models_dir) + _addon_found() + builtin_packs(), order, off))
 	if candidate.size() != cur_by_id.size():
 		return false
 	var reordered: Array = []
@@ -416,7 +445,7 @@ static func configure(dir: String, order: Array, off: Array, extra := "", extra_
 	packs = []
 	if extra != "":
 		packs.append(folder_pack(_norm(extra), extra_first))
-	packs.append_array(ordered(scan(models_dir) + builtin_packs(), order, off))
+	packs.append_array(arranged(scan(models_dir) + _addon_found() + builtin_packs(), order, off))
 	var install := PackCheck.install_dir()
 	var install_stamp := PackCheck.install_stamp(install)
 	var jobs: Array = []
@@ -492,7 +521,9 @@ static func _check_job(p: Dictionary, install: String, install_stamp: String) ->
 		stamp = str(p["cache"]).get_file()
 	else:
 		files = PackCheck.pack_files(str(p["root"]), p["kind"] == "loose")
-		stamp = PackCheck.folder_stamp(files, str(ProjectSettings.get_setting("application/config/version", "")) if is_builtin(p) else "")
+		# (Outside an exported game somebody may work on a built-in pack: its files' times count, as a folder's.)
+		stamp = PackCheck.folder_stamp(files,
+			PackCheck.build_stamp(OS.get_executable_path()) if is_builtin(p) and OS.has_feature("template") else "")
 	p["check_stamp"] = stamp
 	var copies: Variant = PackCheck.known(str(p["id"]), stamp, install_stamp)
 	if copies is Array:
@@ -521,6 +552,34 @@ static func refused(p: Dictionary) -> bool:
 ## The log's line for a refused pack.
 static func refusal_line(p: Dictionary) -> String:
 	return "[models] %s (%s) not loaded, it contains Factorio's own files: %s" % [p["title"], where(p), PackCheck.detail(p["copies"])]
+
+
+## A pack's picture from its file, null when it can't be read. A built-in pack's (res://) is read from its bytes:
+## its .import says "keep", so an exported game has the file itself, and Image.load_from_file warns about every
+## res:// path. Only a picture exported as an imported texture alone is read back from the renderer.
+## Safe on a worker.
+static func load_image(path: String) -> Image:
+	if not path.begins_with("res://"):
+		return Image.load_from_file(path)
+	if not FileAccess.file_exists(path):
+		var tex := load(path) as Texture2D
+		return tex.get_image() if tex != null else null
+	var bytes := FileAccess.get_file_as_bytes(path)
+	var image := Image.new()
+	var err := ERR_FILE_UNRECOGNIZED
+	match path.get_extension().to_lower():
+		"png": err = image.load_png_from_buffer(bytes)
+		"webp": err = image.load_webp_from_buffer(bytes)
+		"jpg", "jpeg": err = image.load_jpg_from_buffer(bytes)
+	return image if err == OK else null
+
+
+## What a cache kept on disk or in memory knows a file by: its size and modified time. A file inside an
+## exported game has no time (Godot gives 0), so its content's hash stands in: the next version's picture of the same
+## name and size is not mistaken for this one's. Safe on a worker.
+static func file_stamp(path: String) -> String:
+	var time := FileAccess.get_modified_time(path)
+	return "%d:%s" % [FileAccess.get_size(path), str(time) if time > 0 else FileAccess.get_md5(path)]
 
 
 ## The packs in a models folder, unordered: its loose models, its folders with models in them and
@@ -603,8 +662,8 @@ static func builtin_packs() -> Array:
 			_take_icons(p, _index_icons(root, 0))  # none ship any (Factorio's are read from the install)
 			_take_sounds(p, _index_sounds(root, 0))  # nor sounds
 			var builtin_tmaps := {}
-			_take_tiles(p, _index_tiles(root, 0, builtin_tmaps), builtin_tmaps)  # nor tiles
-			_take_decoratives(p, _index_decoratives(root, 0))  # Placeholders ships 3D models for raised decoratives
+			_take_tiles(p, _index_tiles(root, 0, builtin_tmaps), builtin_tmaps)  # Placeholders has every planet's
+			_take_decoratives(p, _index_decoratives(root, 0))  # and Nauvis's grass, plants, rocks and stumps
 			_take_info(p, _read_info(root, 0))
 			_builtin.append(p)
 	var out: Array = []
@@ -712,7 +771,7 @@ static func _factorio_pack() -> Dictionary:
 	_rebuild_sprites()
 	var p := _pack(FACTORIO_ID, "builtin", "Factorio", "", "factorio:", {})
 	p["virtual"] = true
-	_take_info(p, {"name": "Factorio", "author": "Wube Software", "icon_image": FACTORIO_LOGO,
+	_take_info(p, {"name": "Factorio", "author": "Wube Software", "icon_image": FACTORIO_LOGO, "homepage": "https://www.factorio.com/",
 		"credit": "© Wube Software · from your install",
 		"description": "Factorio's own pictures, read from your install: buildings, belts and trees as their sprites on cards (cardboard cutouts), items as their icons. Nothing of Wube's is copied into Zenith."})
 	p["count"] = _sprites.size()
@@ -909,6 +968,108 @@ static func ordered(found: Array, order: Array, off: Array) -> Array:
 	return out
 
 
+## The running add-ons' folders; true when they differ from the ones in use (configure() again then).
+static func set_addon_packs(map: Dictionary) -> bool:
+	if map == addon_packs:
+		return false
+	addon_packs = map.duplicate(true)
+	return true
+
+
+## The running add-ons' folders as packs (those with anything in them).
+static func _addon_found() -> Array:
+	var out: Array = []
+	var ids := addon_packs.keys()
+	ids.sort()
+	for id: String in ids:
+		var entry: Dictionary = addon_packs[id]
+		var dir := _norm(str(entry.get("dir", "")))
+		if not DirAccess.dir_exists_absolute(dir):
+			continue
+		var p := folder_pack(dir, true)
+		p["id"] = ADDON_PREFIX + id
+		p["kind"] = "addon"
+		if str((p["info"] as Dictionary).get("name", "")) == "":
+			p["title"] = str(entry.get("title", id))
+			p["short"] = p["title"]
+		out.append(p)
+	return out
+
+
+## ordered(), then an add-on's pack the saved order doesn't have yet put just above the Factorio pack
+## (not on top, as a new pack of the folder's: the player's packs stay over it, its models over the
+## sprite cards). One whose pack.json names a look starts off, as Cozy.zip does: its look switches it
+## on (model_library.gd sync_look_packs), not the add-on being on.
+static func arranged(found: Array, order: Array, off: Array) -> Array:
+	var out := ordered(_shown(found), order, off)
+	var fresh: Array = out.filter(func(p: Dictionary) -> bool: return str(p["kind"]) == "addon" and not order.has(str(p["id"])))
+	for p: Dictionary in fresh:
+		out.erase(p)
+		if str((p["info"] as Dictionary).get("look", "")).strip_edges() != "":
+			p["on"] = false
+	if not fresh.is_empty():
+		var at := out.size()
+		for i in out.size():
+			if str(out[i]["id"]) == FACTORIO_ID:
+				at = i
+				break
+		for i in fresh.size():
+			out.insert(at + i, fresh[i])
+	return out
+
+
+## The add-on whose look pack `p` is paired with, "" for none (a player's own pack, one of a look of Zenith's).
+static func look_owner(p: Dictionary) -> String:
+	var look := str((p.get("info", {}) as Dictionary).get("look", "")).strip_edges().to_lower()
+	return look.get_slice("/", 0) if look.contains("/") else ""
+
+
+## `found` without the packs of looks whose add-on is off (hidden_ids says which).
+static func _shown(found: Array) -> Array:
+	var out: Array = []
+	for p: Dictionary in found:
+		var owner := look_owner(p) if str(p["kind"]) not in ["arg", "builtin"] else ""
+		if owner != "":
+			look_owners[owner] = true
+		if owner != "" and hide_look_packs and addons_on != null and not (addons_on as Dictionary).has(owner):
+			hidden_ids[str(p["id"])] = true
+		else:
+			hidden_ids.erase(str(p["id"]))
+			out.append(p)
+	return out
+
+
+## The add-ons on now; true when that changes which packs are listed (configure() again then).
+static func set_addons_on(ids: Array) -> bool:
+	var now := {}
+	for id: Variant in ids:
+		now[str(id).to_lower()] = true
+	var before: Variant = addons_on
+	addons_on = now
+	return hide_look_packs and look_owners.keys().any(func(owner: String) -> bool:
+		return (before == null or (before as Dictionary).has(owner)) != now.has(owner))
+
+
+## `now` (ids to save) with the add-on packs of `saved` that aren't there now (their add-on off, or
+## not started yet) kept after what was before them, so their place in the order lasts. `present`: the
+## ids of the packs there are (saved_order()). One of those missing from `now` is meant to be: it was
+## switched on, so it leaves the list of those off.
+static func keep_absent_addons(now: Array, saved: Array, present: Array) -> Array:
+	var out := now.duplicate()
+	for i in saved.size():
+		var id := str(saved[i])
+		if not (id.begins_with(ADDON_PREFIX) or hidden_ids.has(canonical_id(id))) or out.has(id) or present.has(id):
+			continue
+		var at := 0
+		for j in range(i - 1, -1, -1):
+			var before := out.find(str(saved[j]))
+			if before >= 0:
+				at = before + 1
+				break
+		out.insert(at, id)
+	return out
+
+
 ## Whether a pack keeps its place and stays on (a --models pack, for its run).
 static func fixed(p: Dictionary) -> bool:
 	return p["kind"] == "arg"
@@ -924,7 +1085,7 @@ static func listed(dir: String, order: Array, off: Array) -> Array:
 		running[p["id"]] = p
 		if p["kind"] == "arg":
 			out.append(p.duplicate())
-	for p: Dictionary in ordered(scan(_norm(dir)) + builtin_packs(), order, off):
+	for p: Dictionary in arranged(scan(_norm(dir)) + _addon_found() + builtin_packs(), order, off):
 		var now: Dictionary = running.get(p["id"], {})
 		p["new"] = now.is_empty() and models_dir != ""
 		if not now.is_empty():
@@ -1011,7 +1172,8 @@ static func preferred_placeholder_pack(file: String) -> Dictionary:
 	var key := file.to_lower()
 	var want_asm := prefer_builtin_assemblers and PREFERRED_PLACEHOLDERS.has(key)
 	var want_log := prefer_builtin_logistic_chests and PREFERRED_LOGISTIC_CHESTS.has(key)
-	if not want_asm and not want_log:
+	var want_rocket := prefer_builtin_rocket and PREFERRED_ROCKET_MODELS.has(key)
+	if not want_asm and not want_log and not want_rocket:
 		return {}
 	var fam := family(key)
 	for p: Dictionary in active():
@@ -1209,6 +1371,53 @@ static func _apply_aliases(p: Dictionary) -> void:
 		p["decor_count"] = seen_decor.size()
 
 
+## Takes a model, item model or decorative file that can't be read out of its pack, so that the next pack with one
+## draws it.
+## The pack has it again once its folder is looked at again. `version` and `decor_version` go up at the next
+## left_poll(), once for all files left out until then. Main thread. False when no pack in use had it.
+static func leave_out(path: String) -> bool:
+	var p := pack_of(path)
+	var left := false
+	for key: String in ["found_models", "found_items"]:
+		var found: Dictionary = p.get(key, {})
+		if not path in found.values():
+			continue
+		found = found.duplicate()  # (a built-in pack's is shared, builtin_packs())
+		for file: String in found.keys():
+			if str(found[file]) == path:
+				found.erase(file)
+		p[key] = found
+		left = true
+	_left_models = _left_models or left
+	var decor: Dictionary = p.get("found_decoratives", {})
+	for name: String in decor.keys():
+		if path in decor[name]:
+			var rest: Array = (decor[name] as Array).filter(func(file: Variant) -> bool: return str(file) != path)
+			decor = decor.duplicate()
+			if rest.is_empty():
+				decor.erase(name)
+			else:
+				decor[name] = rest
+			p["found_decoratives"] = decor
+			_left_decor = true
+			left = true
+	if left:
+		_apply_aliases(p)
+	return left
+
+
+static var _left_models := false
+static var _left_decor := false
+
+
+## Counts what leave_out() took out since the last call as one change of the packs.
+static func left_poll() -> void:
+	version += int(_left_models)
+	decor_version += int(_left_decor)
+	_left_models = false
+	_left_decor = false
+
+
 static func _read_numbered_protos() -> Dictionary:
 	var out := {}
 	var f := FileAccess.open(PROTO_INDEX, FileAccess.READ)
@@ -1242,8 +1451,17 @@ static func pack(id: String) -> Dictionary:
 	return {}
 
 
-## Sets active look-paired pack ids (returns true if changed and bumps `version`).
-static func set_look_pack_ids(ids: Array[String]) -> bool:
+## Sets active look-paired pack ids (returns true if changed and bumps `version`). `own`: the look's own packs where
+## they differ, "Model packs follow look" being off.
+static func set_look_pack_ids(ids: Array[String], own: Array[String] = ids) -> bool:
+	var owned: Array[String] = []
+	for id_s: String in own:
+		owned.append(canonical_id(id_s))
+	if owned != look_own_ids:
+		look_own_ids = owned
+		if tiles_by_look and tiles_on:
+			tiles_version += 1  # another look's ground, maybe with no pack switched
+		_settle_tiles()
 	var out: Array[String] = []
 	for id_s: String in ids:
 		var cid := canonical_id(id_s)
@@ -1266,11 +1484,18 @@ static func choice(file: String) -> String:
 	var id := str(c.get(fam, ""))
 	if id == "" or pack(id).is_empty() or is_item_disabled(id, fam):
 		return ""
-	if id.begins_with("builtin:") and not look_pack_ids.is_empty():
-		for lp: String in look_pack_ids:
-			if not is_item_disabled(lp, fam) and (find_in(lp, file) != "" or find_in(lp, fam) != ""):
-				return ""
+	if id.begins_with("builtin:") and look_pack_draws(file):
+		return ""
 	return id
+
+
+## Whether a pack of the look in use (look_pack_ids) has model `file` or its family's, not switched off there.
+static func look_pack_draws(file: String) -> bool:
+	if look_pack_ids.is_empty():
+		return false
+	var fam := family(file)
+	return look_pack_ids.any(func(lp: String) -> bool:
+		return not is_item_disabled(lp, fam) and (find_in(lp, file) != "" or find_in(lp, fam) != ""))
 
 
 ## The packs chosen for families (family -> pack id; an empty id or a pack of the order's own
@@ -1624,6 +1849,42 @@ static func _shading_match(per: Dictionary, f: String) -> String:
 	return ""
 
 
+## One of pack.json's "tones" as a gain a channel, TONE_RANGE at most; ZERO for anything that is none.
+static func _tone(value: Variant) -> Vector3:
+	var parts: Array = value if value is Array else [value, value, value]
+	if parts.size() != 3:
+		return Vector3.ZERO
+	var out := Vector3.ZERO
+	for i in 3:
+		if not (parts[i] is float or parts[i] is int):
+			return Vector3.ZERO
+		out[i] = clampf(float(parts[i]), TONE_RANGE.x, TONE_RANGE.y)
+	return out
+
+
+## The gain a channel (linear light) the pack of `path` asks for its model `file`: by the model's name, by its plain
+## name when it is a numbered variant, or by a pattern (`cliff-*-thin*`), the longest first. ONE for none.
+static func tone(path: String, file: String) -> Vector3:
+	var tones: Dictionary = (pack_of(path).get("info", {}) as Dictionary).get("tones", {})
+	if tones.is_empty():
+		return Vector3.ONE
+	var key := file.get_slice("@", 0).to_lower()
+	var base := variant_base(key)
+	for name: String in [key, base]:
+		if tones.has(name):
+			return tones[name]
+	var best := ""
+	for pattern: String in tones:
+		if pattern.contains("*") and pattern.length() > best.length() and key.match(pattern):
+			best = pattern
+	return tones[best] if best != "" else Vector3.ONE
+
+
+## Whether the pack of `path` says its model `file` keeps its own paint ("own_paint").
+static func own_paint(path: String, file: String) -> bool:
+	return file.get_slice("@", 0).to_lower() in ((pack_of(path).get("info", {}) as Dictionary).get("own_paint", []) as Array)
+
+
 ## Resolve on the main thread before dispatching a GLB job. The owner of the
 ## actual asset supplies its motion, including explicit @pack choices and aliases.
 static func animation_profile(path: String, model: String) -> Dictionary:
@@ -1691,6 +1952,8 @@ static func in_use() -> Dictionary:
 		pref_sets.append(PREFERRED_PLACEHOLDERS)
 	if prefer_builtin_logistic_chests:
 		pref_sets.append(PREFERRED_LOGISTIC_CHESTS)
+	if prefer_builtin_rocket:
+		pref_sets.append(PREFERRED_ROCKET_MODELS)
 	for pset: Dictionary in pref_sets:
 		for name: String in pset:
 			if out.has(name):
@@ -1807,13 +2070,7 @@ static func icon_choice(name: String) -> String:
 
 ## An icon file as a square picture (the middle square of one that isn't), or null.
 static func icon_image(path: String) -> Image:
-	var image: Image = null
-	if path.begins_with("res://") and not FileAccess.file_exists(path):
-		var tex := load(path) as Texture2D  # imported only, in an exported game
-		if tex != null:
-			image = tex.get_image()
-	else:
-		image = Image.load_from_file(path)
+	var image := load_image(path)
 	if image == null or image.is_empty():
 		return null
 	if image.is_compressed():
@@ -1918,11 +2175,41 @@ static func set_sounds_on(on: bool) -> void:
 
 
 ## Packs' ground textures on or off (Settings > Graphics' "Ground textures from model packs";
-## --pack-tiles=off wins for the run). terrain_textures.gd reloads its layers when it changes.
+## --pack-tiles=on or =off wins for the run). terrain_textures.gd reloads its layers when it changes.
 static func set_tiles_on(on: bool) -> void:
-	if on != tiles_on:
-		tiles_on = on
+	_put_tiles(on, false)
+
+
+## Nobody has chosen: the ground follows the look (tiles_by_look), also when the look or its pack changes later.
+static func follow_look_tiles() -> void:
+	_put_tiles(look_has_tiles(), true)
+
+
+## Whether a pack of the look's own, in use and above Factorio's, has ground textures.
+static func look_has_tiles() -> bool:
+	if look_own_ids.is_empty():
+		return false
+	for p: Dictionary in active():
+		if p["id"] == FACTORIO_ID and factorio_usable():
+			return false
+		if bool(p["replaces"]) and look_own_ids.has(str(p["id"])) and not tile_names(p).is_empty():
+			return true
+	return false
+
+
+static func _put_tiles(on: bool, by_look: bool) -> void:
+	# On either way is another ground too: by the look only its own packs' textures are used.
+	var changed := on != tiles_on or (on and by_look != tiles_by_look)
+	tiles_on = on
+	tiles_by_look = by_look
+	if changed:
 		tiles_version += 1
+
+
+## The look's packs or the packs in use changed.
+static func _settle_tiles() -> void:
+	if tiles_by_look:
+		follow_look_tiles()
 
 
 ## Companion tile PBR maps (-normal, -height, -roughness) on or off (--pack-tile-pbr=off).
@@ -1979,7 +2266,7 @@ static func _match_spec(cfg_root: Variant, item_name: String) -> Dictionary:
 
 
 ## Per-tile overrides from pack.json's "tiles" section (`size`, `count`, `roughness`, `specular`,
-## `normal_strength`, `height_strength`, `normal_flip_x`, `normal_flip_y`), matching `*` wildcards
+## `normal_strength`, `height_strength`, `normal_flip_x`, `normal_flip_y`, `prefer_pbr`, `relief_depth`, `relief_anchor`, `paving_edge`), matching `*` wildcards
 ## (shortest first) then the exact tile name; {} for none.
 static func tile_spec(p: Dictionary, tile_name: String) -> Dictionary:
 	if p.is_empty():
@@ -1988,7 +2275,8 @@ static func tile_spec(p: Dictionary, tile_name: String) -> Dictionary:
 
 
 ## The ground texture source a pack gives for `tile_name`: {"files", "maps", "pack", "spec"}, or {}
-## for Factorio's/mod's own. Follows the pack order and "tile:<name>" choices; Factorio's own wins
+## for Factorio's/mod's own. Follows the pack order (only the look's own packs while tiles_by_look) and
+## "tile:<name>" choices; Factorio's own wins
 ## above packs below it unless `past_factorio` is true (Factorio and mods have no picture). Note
 ## that a higher pack providing albedo alone returns maps={} (never mixes lower packs' maps onto
 ## its albedo), while a PBR-only pack returns files=[] and non-empty maps so TerrainTextures layers
@@ -2018,6 +2306,8 @@ static func tile_source(tile_name: String, past_factorio := false) -> Dictionary
 				if p["id"] == FACTORIO_ID:
 					if not past_factorio and factorio_usable():
 						return {}
+					continue
+				if tiles_by_look and not look_own_ids.has(str(p["id"])):
 					continue
 				var files := tile_in(p, key)
 				var maps := tile_maps_in(p, key) if tile_pbr_on else {}
@@ -2127,7 +2417,7 @@ static func decor_models_in(p: Dictionary, decor_name: String) -> Array:
 
 
 ## Per-decorative overrides from pack.json's "decoratives" section (`scale`, `size`, `shift`,
-## `layer`, `grass`, `grass_height`, `grass_style`, `hide`), matching `*` wildcards then exact name.
+## `layer`, `grass`, `grass_height`, `grass_style`, `ground`, `model_colour`, `model_triangles`, `cast_shadow`, `hide`), matching `*` wildcards then exact name.
 static func decor_spec(p: Dictionary, decor_name: String) -> Dictionary:
 	if p.is_empty():
 		return {}
@@ -2364,7 +2654,9 @@ static func items_in_use() -> Dictionary:
 	for p: Dictionary in active():
 		for name: String in p.get("items", {}):
 			if not out.has(name):
-				out[name] = item_source(name)["pack"]
+				var src := item_source(name)
+				if not src.is_empty():  # (its model may be switched off in every pack that has it)
+					out[name] = src["pack"]
 	return out
 
 
@@ -2427,6 +2719,8 @@ static func size_poll() -> void:
 
 static func _read_sizes(paths: Array) -> void:
 	for f: String in paths:
+		if Workers.quitting:
+			return
 		var fa := FileAccess.open(f, FileAccess.READ)
 		var n := fa.get_length() if fa != null else 0
 		_sizes_mutex.lock()
@@ -2437,7 +2731,7 @@ static func _read_sizes(paths: Array) -> void:
 ## Quit: the size job waited for.
 static func size_wait() -> void:
 	if _sizes_task >= 0:
-		JobPool.finish(_sizes_task)
+		JobPool.let_go(_sizes_task)
 		_sizes_task = -1
 
 
@@ -2461,6 +2755,15 @@ static func wait() -> void:
 	var until := Time.get_ticks_msec() + WORKER_WAIT
 	while _busy and Time.get_ticks_msec() < until:
 		OS.delay_msec(2)
+
+
+## Quit: unpacking and checking dropped, not waited for: a zip half unpacked is thrown away and unpacked at the next start,
+## and what a check hasn't finished isn't kept.
+static func leave() -> void:
+	if _task >= 0:
+		JobPool.let_go(_task)
+		_task = -1
+	_busy = false
 
 
 ## How far the worker is with zip pack `id`: [files unpacked, files in it], [0, 0] before it starts.
@@ -2560,6 +2863,8 @@ static func where(p: Dictionary) -> String:
 			return str(p["source"]).get_file() + "/"
 		"arg":
 			return "--models"
+		"addon":
+			return "add-on %s" % str(p["id"]).trim_prefix(ADDON_PREFIX)
 		"builtin":
 			return "your Factorio install" if p["id"] == FACTORIO_ID else "built in"
 	return "the folder's top"
@@ -2645,6 +2950,7 @@ static func _activate() -> void:
 	sounds_version += 1
 	tiles_version += 1
 	decor_version += 1
+	_settle_tiles()
 
 
 ## The worker's results taken in, on the main thread.
@@ -2667,8 +2973,10 @@ static func _apply() -> void:
 					if refused(p):
 						push_warning(refusal_line(p))
 						continue
-			if not r.has("models"):
-				continue  # a folder's check alone
+			if not r.has("models"):  # a check alone: a folder's, or an unpacked zip's
+				print("[models] %s (%s): checked%s" % [p["title"], where(p),
+					" in %.1f s, in use" % (float(r["msec"]) / 1000.0) if bool(p["on"]) else ", switched off"])
+				continue
 			p["problem"] = r["problem"]
 			if r["problem"] == "":
 				_take_models(p, r["models"], r["items"])
@@ -2695,11 +3003,14 @@ static func _unpack_all(jobs: Array, stale: Array) -> void:
 			DirAccess.remove_absolute(dir + USED_SUFFIX)
 	var results: Array = []
 	for job: Dictionary in jobs:
+		if Workers.quitting:
+			return
+		var t0 := Time.get_ticks_msec()
 		if not job.has("zip"):
 			var copies := PackCheck.find_copies(job["files"], str(job["install"]))
-			results.append({"id": job["id"], "problem": "", "copies": copies, "check": job["check"], "install_stamp": job["install_stamp"]})
+			results.append({"id": job["id"], "problem": "", "copies": copies, "check": job["check"], "install_stamp": job["install_stamp"],
+				"msec": Time.get_ticks_msec() - t0})
 			continue
-		var t0 := Time.get_ticks_msec()
 		var why := unzip(str(job["zip"]), str(job["cache"]), str(job["id"]))
 		var models := {}
 		var items := {}
@@ -2760,6 +3071,9 @@ static func unzip(zip: String, dest: String, id := "") -> String:
 		if rel.ends_with("/"):
 			DirAccess.make_dir_recursive_absolute(target)
 			continue
+		if Workers.quitting:
+			why = "Zenith is closing"
+			break
 		var entry: PackedInt64Array = entries[name]
 		var bytes := ModFiles.zip_entry(f, entry)
 		if bytes.size() != entry[3]:
@@ -2772,6 +3086,9 @@ static func unzip(zip: String, dest: String, id := "") -> String:
 			break
 		out.store_buffer(bytes)
 		out.close()
+		if not SafeFile.is_whole(target, bytes.size()):
+			why = "it can't be unpacked to %s: is the disk full?" % part
+			break
 		done += 1
 		if id != "":
 			_mutex.lock()
@@ -3398,9 +3715,17 @@ static func _parse_info(text: String) -> Dictionary:
 	var animations := Motion.parse(data.get("animations"))
 	if not animations.is_empty():
 		out["animations"] = animations
+	# Where this pack's rocket mesh sits below the deck, even without scripted motion.
+	var sink: Variant = data.get("rocket_sink")
+	if (sink is float or sink is int) and sink >= 0 and sink <= Motion.LAUNCH.sink[1]:
+		out["rocket_sink"] = float(sink)
 	# "ore_scatter": false, a pack's numbered ore models left alone (model_library.gd ore_rocks).
 	if data.get("ore_scatter") is bool:
 		out["ore_scatter"] = data["ore_scatter"]
+	# "no_pipe_covers": prototypes Factorio draws no pipe covers on (pipe_covers.gd model_for).
+	if data.get("no_pipe_covers") is Array:
+		out["no_pipe_covers"] = (data["no_pipe_covers"] as Array).map(func(n: Variant) -> String:
+			return str(n).strip_edges().to_lower())
 	# "shading": "pbr", the pack's textured materials drawn as their files say; "factorio" (or none), with
 	# Zenith's Factorio-style balance (shading()).
 	if data.get("shading") is String:
@@ -3414,6 +3739,19 @@ static func _parse_info(text: String) -> Dictionary:
 				per[str(k).strip_edges().to_lower()] = v
 		if not per.is_empty():
 			out["shading_models"] = per
+	# "tones": {"<model, * allowed>": gain | [red, green, blue]}, how much brighter a model is drawn than its file
+	# (linear light; model_tones.gd). "own_paint": models a player's colour isn't laid on (a turret Factorio doesn't tint).
+	if data.get("tones") is Dictionary:
+		var tones := {}
+		for k: Variant in (data["tones"] as Dictionary):
+			var gain := _tone(data["tones"][k])
+			if gain != Vector3.ZERO and str(k).strip_edges() != "":
+				tones[str(k).strip_edges().to_lower()] = gain
+		if not tones.is_empty():
+			out["tones"] = tones
+	if data.get("own_paint") is Array:
+		out["own_paint"] = (data["own_paint"] as Array).map(func(n: Variant) -> String:
+			return str(n).strip_edges().to_lower())
 	# "belt_lane_offset", "belt_item_height" (tiles): where the pack's belt carries its items (belt_lane_inset.gd).
 	# (Left out of this list before, the keys never reached the client: lanes stayed at Factorio's 0.234.)
 	for key in ["belt_lane_offset", "belt_item_height"]:
@@ -3467,16 +3805,28 @@ static func _parse_info(text: String) -> Dictionary:
 			var hsv: Variant = entry.get("height_strength")
 			if hsv is int or hsv is float:
 				spec["height_strength"] = clampf(float(hsv), 0.0, 4.0)
+			var depth: Variant = entry.get("relief_depth")
+			if depth is int or depth is float:
+				spec["relief_depth"] = clampf(float(depth), 0.0, 0.12)
+			var anchor: Variant = entry.get("relief_anchor")
+			if anchor is int or anchor is float:
+				spec["relief_anchor"] = clampf(float(anchor), 0.0, 1.0)
 			if entry.get("normal_flip_x") is bool:
 				spec["normal_flip_x"] = entry["normal_flip_x"]
 			if entry.get("normal_flip_y") is bool:
 				spec["normal_flip_y"] = entry["normal_flip_y"]
+			if entry.get("prefer_pbr") is bool:
+				spec["prefer_pbr"] = entry["prefer_pbr"]
+			if entry.get("paving_edge") is bool:
+				spec["paving_edge"] = entry["paving_edge"]
 			if not spec.is_empty():
 				tiles_cfg[pat] = spec
 		if not tiles_cfg.is_empty():
 			out["tiles"] = tiles_cfg
 	# "decoratives": {"<decor pattern, * allowed>": {"scale": f, "size": f | [w, h], "shift": [dx, dy],
-	#   "layer": str, "grass": bool, "grass_height": f, "grass_style": "auto"|"tuft"|"bush"|"carpet", "hide": bool}}
+	#   "layer": str, "grass": bool, "grass_height": f, "grass_style": "auto"|"tuft"|"bush"|"carpet"|"meadow",
+	#   "ground": "factorio" (Factorio's own pictures lie under the 3D plants), "model_colour": [r, g, b] (0-1, the
+	#   models' mean colour in linear light: they are brought to Factorio's plant's), "hide": bool}}
 	if data.get("decoratives") is Dictionary:
 		var decor_cfg := {}
 		for k: Variant in (data["decoratives"] as Dictionary):
@@ -3509,13 +3859,25 @@ static func _parse_info(text: String) -> Dictionary:
 					spec["layer"] = lyr
 			if entry.get("grass") is bool:
 				spec["grass"] = entry["grass"]
+			if entry.get("cast_shadow") is bool:
+				spec["cast_shadow"] = entry["cast_shadow"]
+			var budget: Variant = entry.get("model_triangles")
+			if budget is int or budget is float:
+				spec["model_triangles"] = clampi(int(budget), 1, 1000000)
 			var ghv: Variant = entry.get("grass_height")
 			if ghv is int or ghv is float:
 				spec["grass_height"] = clampf(float(ghv), 0.05, 2.0)
 			if entry.get("grass_style") is String:
 				var st := str(entry["grass_style"]).strip_edges().to_lower()
-				if st in ["auto", "tuft", "bush", "carpet"]:
+				if st in ["auto", "tuft", "bush", "carpet", "meadow"]:
 					spec["grass_style"] = st
+			if str(entry.get("ground", "")) == "factorio":
+				spec["ground"] = "factorio"
+			var mcv: Variant = entry.get("model_colour")
+			if mcv is Array and (mcv as Array).size() >= 3:
+				var mca := mcv as Array
+				if (mca[0] is int or mca[0] is float) and (mca[1] is int or mca[1] is float) and (mca[2] is int or mca[2] is float):
+					spec["model_colour"] = [clampf(float(mca[0]), 0.0, 1.0), clampf(float(mca[1]), 0.0, 1.0), clampf(float(mca[2]), 0.0, 1.0)]
 			if entry.get("hide") is bool:
 				spec["hide"] = entry["hide"]
 			if not spec.is_empty():
@@ -3525,7 +3887,25 @@ static func _parse_info(text: String) -> Dictionary:
 	var licence: Variant = data.get("licence", data.get("license"))
 	if licence != null:
 		out["licence"] = str(licence)
+	if web_page(data.get("homepage")) != "":
+		out["homepage"] = web_page(data["homepage"])
 	return out
+
+
+## A pack's own page (pack.json "homepage": its site, a Patreon, a repository), or "" when it isn't an https address
+## the browser can be given as it is.
+static func web_page(value: Variant) -> String:
+	if not value is String or str(value).length() > 2048:
+		return ""
+	return str(value) if RegEx.create_from_string("^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?([/?#][!-~]*)?\\z").search(str(value)) != null else ""
+
+
+## What a link to a page is called: the site's name for the known ones, else its host (its end, when that is long: who it
+## belongs to is there).
+static func site_name(url: String) -> String:
+	var host := url.trim_prefix("https://").get_slice("/", 0).get_slice("?", 0).get_slice("#", 0).to_lower().trim_prefix("www.")
+	return str({"patreon.com": "Patreon", "github.com": "GitHub", "printables.com": "Printables", "factorio.com": "Factorio", "ko-fi.com": "Ko-fi",
+		"youtube.com": "YouTube", "discord.gg": "Discord"}.get(host, host if host.length() <= 30 else "…" + host.right(29)))
 
 
 static func _norm(path: String) -> String:

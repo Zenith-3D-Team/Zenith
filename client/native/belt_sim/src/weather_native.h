@@ -3,7 +3,8 @@
 // Native heavy CPU work for the Immersive Weather add-on:
 // - Procedural PCM DSP audio sample synthesis (puddle spray loop, heavy/light impacts, storm wind roar/rush)
 //   and PackedFloat32Array -> 16-bit PCM / AudioStreamWAV helpers.
-// - Exact CPU mirror of weather_surface.gdshaderinc FBM puddle depth & 20-float MultiMesh buffer packing.
+// - CPU mirror of weather_surface.gdshaderinc FBM puddle depth in the shader's 32-bit numbers (without the soil's
+//   small hollows) & 20-float MultiMesh buffer packing.
 // - Jagged lightning bolt midpoint displacement & indexed ribbon triangle mesh generation.
 
 #include <godot_cpp/classes/audio_stream_wav.hpp>
@@ -64,8 +65,10 @@ public:
 	double hash12(double p_x, double p_y) const;
 	double vnoise(double p_x, double p_y) const;
 	double fbm3(double p_x, double p_y) const;
+	// p_is_floor: 1 on paving, where the shader's puddles reach a little further; 0 on soil, and when it isn't known
+	// (never water where none is drawn).
 	double puddle_depth_at(double p_x, double p_z, double p_puddle_amt, double p_puddle_scale,
-			double p_hill_nrm_y = 1.0) const;
+			double p_hill_nrm_y = 1.0, double p_is_floor = 0.0) const;
 	PackedFloat32Array puddle_depth_batch(const PackedVector2Array &p_xz, double p_puddle_amt,
 			double p_puddle_scale, const PackedFloat32Array &p_hill_nrm_y = PackedFloat32Array()) const;
 

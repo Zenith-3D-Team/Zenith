@@ -7,6 +7,7 @@ extends SceneTree
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const DistantHorizon := preload("res://scripts/world/distant_horizon.gd")
 const LodData := preload("res://scripts/world/lod_data.gd")
+const LodCache := preload("res://scripts/world/lod_cache.gd")
 const BehindCull := preload("res://scripts/world/behind_cull.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
@@ -87,6 +88,7 @@ func _run() -> void:
 		return
 
 	_test_section_sync()
+	_test_shores_beside()
 	_test_lod0_visibility_and_mask()
 	_test_schedule_and_want_scan()
 	_test_bake_from_world_chunk()
@@ -117,6 +119,91 @@ func _make_protos() -> ProtoDB:
 		[5, "boiler-rect", "boiler", -1.0, -2.0, 1.0, 2.0, 180, 120, 80, 2, 4],
 	])
 	return db
+
+
+## Regions of the far cache, some of them not read yet.
+class HalfReadCache extends RefCounted:
+	var read := {}
+	var asked: Array = []
+
+	func is_region_loaded(rx: int, ry: int) -> bool:
+		return read.has(Vector2i(rx, ry))
+
+	func request_region(rx: int, ry: int) -> void:
+		asked.append(Vector2i(rx, ry))
+
+	func get_chunk(_cx: int, _cy: int) -> Variant:
+		return null
+
+
+func _coarse_section(dh: DistantHorizon, key: Vector3i) -> DistantHorizon.SectionState:
+	var st := DistantHorizon.SectionState.new()
+	st.key = key
+	st.level = key.x
+	st.sx = key.y
+	st.sy = key.z
+	st.sec_chunks = 8
+	st.cell_tiles = 8.0
+	st.grid_n = 32
+	st.has_data = true
+	st.dirty = false
+	dh._sections[key] = st
+	return st
+
+
+## The coarser rings' cells depend on the chunks beside a section (far_shore.h): it waits for theirs to be read, and is
+## drawn again when the tiles of one of them change, not when only a building there does.
+func _test_shores_beside() -> void:
+	var dh := DistantHorizon.new()
+	_free_nodes.append(dh)
+	dh.enabled = true
+	dh.radius_chunks = 64
+	dh.quality = "medium"
+	var pal := LodData.LodPalette.new()
+	pal.tile_kind = PackedByteArray([0, 0, 1])
+	dh._palette = pal
+	var left := _coarse_section(dh, Vector3i(1, 0, 0))
+	var own := _coarse_section(dh, Vector3i(1, 1, 0))
+	var chunk := func(tile: int, building: int) -> LodData.LodChunk:
+		var c := LodData.LodChunk.new()
+		c.cx = 8
+		c.cy = 3
+		c.res = 4
+		c.tiles.resize(64)
+		c.tiles.fill(1)
+		c.tiles[0] = tile
+		c.protos.resize(64)
+		c.protos[5] = building
+		c.flags.resize(64)
+		return c
+	dh.set_chunk(chunk.call(2, 0))
+	_check(own.dirty and left.dirty, "a chunk with water on a section's edge: the section beside it is drawn again too")
+	own.dirty = false
+	left.dirty = false
+	dh.set_chunk(chunk.call(2, 1))
+	_check(own.dirty and not left.dirty, "only a building new in it: not the one beside it")
+	own.dirty = false
+	var other: LodData.LodChunk = chunk.call(2, 1)
+	other.tiles[1] = 2
+	dh.set_chunk(other)
+	_check(left.dirty, "its water changed: the one beside it as well")
+	# A region beside the section still on the disk: the section waits for it.
+	var was := LodCache.async_io
+	LodCache.async_io = true
+	var cache := HalfReadCache.new()
+	cache.read[Vector2i(0, 0)] = true
+	dh._cache = cache
+	dh._cache_configured = true
+	dh._cached_region_revs = {Vector2i(0, 0): 1, Vector2i(1, 0): 1}
+	_check(dh._section_has_pending_cache_reads(own) and cache.asked.has(Vector2i(1, 0)), "a section waits for the region beside it")
+	_check(not dh._section_has_pending_cache_reads(left), "one away from that region doesn't")
+	own.cell_tiles = 4.0
+	_check(not dh._section_has_pending_cache_reads(own), "nor one with the chunks' own cells")
+	own.cell_tiles = 8.0
+	cache.read[Vector2i(1, 0)] = true
+	_check(not dh._section_has_pending_cache_reads(own), "read: it goes on")
+	LodCache.async_io = was
+	dh._cache = null
 
 
 func _test_section_sync() -> void:

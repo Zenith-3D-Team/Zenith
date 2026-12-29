@@ -516,15 +516,30 @@ func _test_hover_highlight_cache() -> void:
 	input._update_highlights()
 	check(input.highlight_rebuilds == 2, "Hover cache invalidates when hovered entity rotates")
 
+	# Walking out of reach of it with the mouse still draws its corners again (orange-red), once; and back.
+	input.character_at_for_test = Vector2(4.0, 4.0)
+	input._update_highlights()
+	var rb_near: int = input.highlight_rebuilds
+	input.character_at_for_test = Vector2(40.0, 4.0)
+	input._update_highlights()
+	check(input.highlight_rebuilds == rb_near + 1 and input._hl_too_far, "Walking out of reach redraws the corners")
+	input._update_highlights()
+	check(input.highlight_rebuilds == rb_near + 1, "Standing there hits the cache")
+	input.character_at_for_test = Vector2(4.0, 4.0)
+	input._update_highlights()
+	check(input.highlight_rebuilds == rb_near + 2 and not input._hl_too_far, "Walking back redraws them")
+	input.character_at_for_test = Vector2.INF
+
 	# Held build item: sub-tile mouse move hits cache; tile change or R rotation invalidates.
 	input.hovered = null
 	input.hold("test-box-entity")
 	input.ground = Vector2(5.2, 5.2)
 	input._update_highlights()
 	var rb_held: int = input.highlight_rebuilds
+	var hits_held: int = input.highlight_cache_hits
 	input.ground = Vector2(5.8, 5.8)  # same snapped tile (5.5, 5.5)
 	input._update_highlights()
-	check(input.highlight_rebuilds == rb_held and input.highlight_cache_hits == 3,
+	check(input.highlight_rebuilds == rb_held and input.highlight_cache_hits == hits_held + 1,
 		"Held entity sub-tile jitter hits cache (%d == %d)" % [input.highlight_rebuilds, rb_held])
 
 	input.build_dir = 4

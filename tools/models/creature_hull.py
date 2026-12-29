@@ -13,7 +13,7 @@ Spawners and their corpses have one picture each, so they are measured as heaps 
 east-west columns that each match the sprite's outline, and the green egg sacs found in it.
 
 Writes tools/models/creature_profiles.py (numbers only, nothing of the images; the models in
-vulcanus.py and gleba.py loft through the rings) and, for looking at, the hulls to the
+vulcanus.py and gleba_pentapods_old.py loft through the rings) and, for looking at, the hulls to the
 git-ignored art-src/turntable/creatures-sa/. Needs the venv and a Factorio install.
 """
 

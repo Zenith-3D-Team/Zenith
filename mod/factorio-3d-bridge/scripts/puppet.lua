@@ -10,7 +10,11 @@ local tracker = require("scripts.tracker")
 local takeover = require("scripts.takeover")
 local as_player = require("scripts.as_player")
 local perf = require("scripts.perf")
+local conditions = require("scripts.surface_conditions")
+local stacks = require("scripts.stacks")
 local rate = require("scripts.rate")
+local teams = require("scripts.map_teams")
+local name_tag = require("scripts.name_tag")
 
 local M = {}
 
@@ -46,8 +50,7 @@ local STARTER_KIT = {
 }
 
 local HOLD_TICKS = 30      -- a walk, mine or pickup command lasts this long unless the client repeats it
-local REACH_SLACK = 1.5    -- reach is measured to the entity's edge in-game; we measure to its centre
-local PICKUP_SLACK = 0.5   -- the same for picking up items on the ground
+local REACH_SLACK = 1.5    -- (only where the game's own check can't answer: M.can_reach)
 local PICKUPS_PER_TICK = 2 -- (/f3d-perf belt_pickup off: the ground only, as before)
 -- F with belt_pickup (issue #18): every item in range a tick, as Factorio; this many at most (a bus's first tick).
 local PICKS_PER_TICK = 16
@@ -66,8 +69,18 @@ M.message = message
 -- client plays with it (Factorio's cannot_build). UDP only, nothing kept in storage. M.message stays for
 -- plain information (confirmations, status, errors of the bridge itself): silent.
 local REFUSE_SOUND = "cannot_build"
-local function refuse(text)
-  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND })
+local refusal_words = require("scripts.refusal_words")
+-- Factorio's words for an English refusal that names none itself (refusal_words.lua).
+local function words_for(text)
+  return refusal_words.ls(text, function(name)
+    local item = prototypes.item[name]
+    return item and item.localised_name
+  end)
+end
+
+-- `ls`: the same in Factorio's own words, a LocalisedString the client reads from the player's install.
+local function refuse(text, ls)
+  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND, ls = ls or words_for(text) })
 end
 M.refuse = refuse
 
@@ -75,7 +88,7 @@ M.refuse = refuse
 -- not researched, ...): `rf` = 1 tells the client it is one of these, silent with --action-sounds=build.
 -- The install's utility sounds have no other refusal sound, so cannot_build for all. UDP only.
 local function refuse_any(text)
-  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND, rf = 1 })
+  transport.send_now({ t = "msg", text = text, s = REFUSE_SOUND, rf = 1, ls = words_for(text) })
 end
 M.refuse_any = refuse_any
 
@@ -163,6 +176,65 @@ local function distance(a, b)
   return math.sqrt(dx * dx + dy * dy)
 end
 
+-- How far `p` is from the box {{left, top}, {right, bottom}}: 0 inside it. Factorio's reach counts to an entity's
+-- edge, not its middle.
+function M.box_distance(p, left, top, right, bottom)
+  local dx = math.max(left - p.x, 0, p.x - right)
+  local dy = math.max(top - p.y, 0, p.y - bottom)
+  return math.sqrt(dx * dx + dy * dy)
+end
+
+-- Where the character stood in the last TRAIL ticks (s.trail: {tick, x, y, surface index}, a ring; s.trail_of: whose places
+-- they are, for another character's count nothing): the client draws it
+-- some ticks late and the player's click takes its time to get here, so a walking character is further on than the one
+-- the player clicked with. Factorio's reach, not a hair more, counts from where it is or from where the game had it at
+-- the tick the client was drawing (the command's `dk`). A client that doesn't say the tick (from before): the last
+-- LAG_TICKS of them.
+local TRAIL = 60
+local LAG_TICKS = 6
+local drawn_tick -- the command's being handled now (session.lua dispatch); nil between commands
+
+function M.acts_at(tick)
+  tick = tonumber(tick)
+  drawn_tick = tick and tick >= 0 and tick <= game.tick and math.floor(tick) or nil
+end
+
+local function note_place(c, s)
+  if s.trail_of ~= c.unit_number then
+    s.trail, s.trail_of = {}, c.unit_number
+  end
+  s.trail = s.trail or {}
+  local i, p = game.tick % TRAIL + 1, c.position
+  local e = s.trail[i] or {}
+  e[1], e[2], e[3], e[4] = game.tick, p.x, p.y, c.surface.index
+  s.trail[i] = e
+end
+
+-- How far a box {left, top, right, bottom} is from the character, as above.
+function M.reach_to(c, left, top, right, bottom)
+  local best = M.box_distance(c.position, left, top, right, bottom)
+  local trail = storage.f3d.trail
+  if trail and storage.f3d.trail_of == c.unit_number then
+    local si = c.surface.index
+    for tick = drawn_tick or game.tick - LAG_TICKS, drawn_tick or game.tick do
+      local e = trail[tick % TRAIL + 1]
+      if e and e[1] == tick and e[4] == si then
+        best = math.min(best, M.box_distance({ x = e[2], y = e[3] }, left, top, right, bottom))
+      end
+    end
+  end
+  return best
+end
+
+-- Whether a building or tile of w x h tiles at `at` is within the character's build distance: its nearest edge counts,
+-- as the client's cursor turns red (player_input.gd _in_reach); that it is the edge isn't measured in the game.
+-- `now`: from where the character is at this tick alone.
+function M.in_build_reach(c, at, w, h, now)
+  local left, top, right, bottom = at.x - w / 2, at.y - h / 2, at.x + w / 2, at.y + h / 2
+  return (now and M.box_distance(c.position, left, top, right, bottom) or M.reach_to(c, left, top, right, bottom))
+    <= c.build_distance
+end
+
 -- Walking supports 8 of the 16 directions: the even ones.
 local function walk_direction(d)
   return (math.floor(d / 2 + 0.5) * 2) % 16
@@ -173,6 +245,51 @@ local function create_character(surface, near, force)
   return surface.create_entity({ name = "character", position = position, force = force })
 end
 
+-- session.lua's (it requires this module): own_aside(s, gone) lets the bridge's own character wait for the client whose it
+-- is, own_back(s) gives the first client the one that waits for it, first_state() is the first client's state.
+local own_aside, own_back, first_state = nil, nil, nil
+function M.bind_parking(aside_fn, back_fn, first_fn)
+  own_aside, own_back, first_state = aside_fn, back_fn, first_fn
+end
+
+-- A save the bridge played on a server with nobody to stand in for is played in single-player now, by `p`: the world
+-- is theirs, so back on a server it is decided again who to play as (takeover.choose, `alone`). Once a save, and
+-- only the player of a single-player game, never one who joined a server.
+local function played_alone(s, p)
+  if not s.owner_checked or s.owner_index or s.owner_pick == 0 then
+    return
+  end
+  if s.guest then
+    own_aside(s, true) -- (a visitor's character, not the world's: takeover.lua rule 6)
+  end
+  s.owner_checked = nil
+  s.alone = p.index
+  s.respawn, s.death = nil, nil -- (its own character's death is over: they are stood in for where they are)
+  takeover.copy_quickbar(s.quickbar, p)
+  if s.puppet and s.puppet.valid and s.puppet == p.character then
+    -- The save's added lines gave them the bridge's character (first_player.lua): theirs to log off with (M.get).
+    s.played_for = p.index
+    s.own_character = nil
+  end
+end
+
+-- Whether a character is still in the world. A logged-off player's isn't, and what 2.1 does with a LuaEntity of
+-- one isn't documented: should it stay valid, it is the player's, not the bridge's to empty or remove.
+local function in_world(c)
+  local ok, there = pcall(function()
+    if M.vehicle(c) or M.hub(c) or M.pod(c) then
+      return true
+    end
+    for _, e in pairs(c.surface.find_entities_filtered({ type = "character", position = c.position, radius = 1 })) do
+      if e == c then
+        return true
+      end
+    end
+    return false
+  end)
+  return ok and there
+end
+
 -- The player whose character the bridge plays (see takeover.lua), deciding once per game.
 function M.owner()
   local s = storage.f3d
@@ -180,14 +297,43 @@ function M.owner()
     return nil -- a second client plays a character of its own (session.lua)
   end
   if not game.is_multiplayer() then
-    return game.get_player(1) -- single-player (hybrid mode): always the player
+    -- Single-player (hybrid mode): always the player who is there. Player 1 may be a friend who joined once.
+    local first = game.get_player(1)
+    if first and first.connected then
+      return first
+    end
+    for _, p in pairs(game.players) do
+      if p.connected then
+        return p
+      end
+    end
+    return nil
   end
   if not s.owner_checked then
-    s.owner_checked = true
-    local p = takeover.choose(s)
+    local p, c = takeover.choose(s), s.client
     s.owner_index = p and p.index or nil
+    -- (Nobody, and no client is there to say who it is: not decided yet. A command or an event asked.)
+    s.owner_checked = (p or c or s.owner_pick == 0) and true or nil
+    -- (Chosen without a name to go by: again once this session says one. `true`: before any client was there.)
+    s.unnamed = s.owner_checked and not takeover.hello_name(s) and (c and c.sid or true) or nil
+    if c and not p and s.owner_pick ~= 0 and not s.guest and not (s.puppet and s.puppet.valid) and perf.on("zenith_join")
+        and takeover.anybody() then
+      s.guest = { sid = c.sid, cid = c.cid, pn = c.pn } -- (whose the character is that it gets now: takeover.lua rule 6)
+    end
   end
   return s.owner_index and game.get_player(s.owner_index) or nil
+end
+
+-- The name of the player M.owner gives, without deciding it (session.lua named_first), or nil.
+function M.owner_name()
+  local s = storage.f3d
+  local p
+  if s.owner_checked then
+    p = s.owner_index and game.get_player(s.owner_index)
+  else
+    p = takeover.choose(s)
+  end
+  return p and p.name or nil
 end
 
 -- Decide again who to play as (after /f3d-player, the setting, or a player joining or leaving).
@@ -197,6 +343,13 @@ function M.recheck(choose_again)
   if choose_again then
     s.owner_checked = nil
   end
+end
+
+-- Whether the first client, of this name, only plays somebody else's character while they are away (session.lua
+-- cid_rank): it isn't theirs to keep. (The owner on another PC, with another id, is known by the name.)
+local function only_visits(s, name)
+  local cid, first = s.client.cid, s.cids and s.cids[1]
+  return name ~= s.cid_pn and ((first ~= nil and first ~= cid) or (first == nil and s.cid_pn ~= nil))
 end
 
 -- L13: the player who joins with this Zenith's own Factorio takes over the character the client
@@ -224,7 +377,15 @@ function M.claim(index)
   if s.owner_pick == 0 or M.owner() then
     return false -- the bridge plays a save's player (or this one already), or was told to play none
   end
+  if only_visits(s, name) then
+    return false
+  end
+  if s.client.cid and not (s.cids and s.cids[1]) then
+    s.cids = { s.client.cid }
+  end
+  s.cid_pn, s.cid_sure = name, true
   local made = s.made_player
+  s.guest = nil
   s.zenith_owner = p.index
   s.owner_index = p.index
   s.owner_checked = true
@@ -235,22 +396,125 @@ function M.claim(index)
   return true
 end
 
+-- The hello's name against whom the bridge plays for (takeover.lua, rule 3): chosen before this session said a name, or
+-- another player than the one of its name, it is decided again. A character of the bridge's own that was there before isn't
+-- given up for a mere name (claim), nor is what somebody chose.
+local function by_name(s)
+  local name = takeover.hello_name(s)
+  if s.extra or not game.is_multiplayer() then
+    return false
+  end
+  local open = s.unnamed ~= nil and (s.unnamed == true or s.unnamed == s.client.sid)
+  s.unnamed = not name and open and s.client.sid or nil
+  if not name or not s.owner_checked or takeover.explicit(s) then
+    return false
+  end
+  local own, now = takeover.named(name), M.owner()
+  if open and (now or own) or now and own and own.index ~= now.index then
+    M.recheck(true)
+    return true
+  end
+  return false
+end
+
+-- The name of the player the bridge plays for when that is somebody else than the asking Zenith's: in the game right now
+-- under another name than its hello's. Nobody shares their character with them, unless it was chosen so.
+function M.somebody_elses(name)
+  local s = storage.f3d
+  if s.extra or not name or not s.owner_checked or not game.is_multiplayer() or not perf.on("zenith_join")
+      or takeover.explicit(s) then
+    return nil
+  end
+  local p = s.owner_index and game.get_player(s.owner_index)
+  return p and p.connected and p.name ~= name and p.name or nil
+end
+
+-- Whether the first place would play the save's own player of that name: the bridge stands in for one there (or has nobody
+-- yet, or a visitor), and nobody chose whom.
+function M.plays_named(name)
+  local s = storage.f3d
+  return perf.on("zenith_join") and (s.owner_index or not s.owner_checked or s.guest or s.unnamed == true)
+    and not takeover.explicit(s) and takeover.named(name) ~= nil
+end
+
 -- The client's hello named its Factorio's account (a new session, or another name): a player of
--- that name already in the game (they joined before this Zenith connected) is claimed now.
+-- that name already in the game (they joined before this Zenith connected) is claimed now, and one of a save is played.
 function M.claim_named()
   local s = storage.f3d
   local name = s.client and s.client.pn
-  if type(name) ~= "string" or name == "" then
-    return false
+  local p = nil
+  if type(name) == "string" and name ~= "" then
+    s.client.ask_split = true
+    p = game.get_player(name)
+  end
+  return p ~= nil and M.claim(p.index) or by_name(s)
+end
+
+-- The player of this Zenith's name is away with a character of their own, and the bridge plays another: a save an
+-- older bridge left split, a world hosted from Factorio, or a friend who joined once and left. The save doesn't say
+-- which, so nothing changes; the client is told once for each such player how to put the two together. Told at the
+-- first step they walk (M.walk): a message shows for some seconds, and before that the loading screen may hide it.
+-- A client beside the first is told too (noted as -index): only the first place plays the save's players, and /f3d-player
+-- would put them together with the character somebody else plays there.
+local function tell_split()
+  local s = storage.f3d
+  local name = s.client and s.client.pn
+  local first = s.extra and first_state() or s
+  if type(name) ~= "string" or name == "" or first.owner_pick == 0 or not game.is_multiplayer()
+      or not perf.on("zenith_join") then
+    return
   end
   local p = game.get_player(name)
-  return p ~= nil and M.claim(p.index)
+  local note = p and (s.extra and -p.index or p.index)
+  if not p or p.connected or (first.split_told and first.split_told[note]) then
+    return
+  end
+  if s.extra and (first.owner_index == p.index or not takeover.named(name)) or not s.extra and M.owner() then
+    return
+  end
+  if not s.extra and only_visits(s, name) then
+    return -- (a friend with a character of their own, playing the host's: that one isn't theirs to take)
+  end
+  first.split_told = first.split_told or {}
+  first.split_told[note] = true
+  if s.extra then
+    message(p.name .. " is in this world with a character of their own. You have a new one, and theirs keeps everything: "
+      .. (first.owner_index and not takeover.explicit(first)
+        and "another Zenith has the place that plays this world's players. /f3d-first " .. p.name .. " gives it to you."
+        or "it waits for them in Factorio."))
+    return
+  end
+  message(p.name .. " is in this world with a character of their own, and Zenith plays another one. If both are yours, "
+    .. "/f3d-player " .. p.name .. " puts them together.")
+end
+
+-- A Zenith that says no name plays a player who is in the game (they joined, or were chosen before): it goes on, for they
+-- may be the same person, but is told what to do if they aren't. Once for each stay and player (session.lua tick).
+function M.tell_shared()
+  local s = storage.f3d
+  local c = s.client
+  if c.pn or not s.owner_index or c.shared_told == s.owner_index or not game.is_multiplayer() or takeover.explicit(s) then
+    return
+  end
+  local p = game.get_player(s.owner_index)
+  if p and p.connected then
+    c.shared_told = s.owner_index
+    message(p.name .. " is in the game, and this Zenith plays the same character: it knows no account name. If that isn't "
+      .. "you, /f3d-player none gives you one of your own, or start Zenith with --factorio-player=<your name>.")
+  end
 end
 
 -- The player whose things the bridge's own character holds while they are away, or nil.
 function M.held_for()
   local s = storage.f3d
   return s.held_for and game.get_player(s.held_for) or nil
+end
+
+-- The player whose alerts the client being served sees: the one in its character, or whose character it stands in for,
+-- or else (the first client only) the one the bridge plays for. nil for a character no player has.
+function M.alert_player()
+  local c = M.get()
+  return c and M.player_of(c) or M.held_for() or M.owner()
 end
 
 -- A player claimed as this Zenith's (M.claim) gets the bridge's own character itself: its place,
@@ -277,33 +541,213 @@ local function hand_over(player, own, fresh, new)
   return true
 end
 
--- The character the client controls:
+-- save_back.lua's (it requires this module): gives a new stand-in what the one before it had, puts a character into a
+-- platform's hub, and calls a character's own robots home.
+local restore_handed, into_hub, recall_robots = nil, nil, nil
+function M.bind_restore(fn, hub_fn, robots_fn)
+  restore_handed, into_hub, recall_robots = fn, hub_fn, robots_fn
+end
+
+-- What a stand-in holds goes back to the player it stood in for (`stand_in` false: from the bridge's own character, to one
+-- with a place of their own). "whole": an away player has the character itself, logged off where it is with its health,
+-- vehicle or hub, as in save_back.lua. "things": all moved, to the LuaPlayer (and their place too) or onto the character
+-- they have; the body is empty. False, and nothing moved, while they can't take it: in the game without a character (dead,
+-- choosing where to respawn), or away without inventories (left while dead), or it flies in a rocket or a pod.
+local function give_back(body, player, stand_in)
+  if player.connected then
+    if not player.character then
+      return false
+    end
+    takeover.move_all(body, player.character, player.character)
+    return "things"
+  end
+  takeover.leave_view(player)
+  local left = takeover.left_with(player)
+  if left == nil or (stand_in and M.pod(body)) then
+    return false
+  end
+  if stand_in then
+    recall_robots(body)
+    if not left then
+      local ok, err = pcall(function()
+        -- (Factorio gives a player only a character on their own surface.)
+        if player.physical_surface_index ~= body.surface.index then
+          assert(player.teleport(body.position, body.surface), "they couldn't be moved to " .. body.surface.name)
+        end
+        player.set_controller({ type = defines.controllers.character, character = body })
+      end)
+      if ok then
+        return "whole"
+      end
+      log("[Zenith] " .. player.name .. " gets the things without the character: " .. tostring(err))
+    end
+  end
+  takeover.move_all(body, player, body)
+  if stand_in then
+    pcall(player.teleport, body.position, body.surface)
+  end
+  return "things"
+end
+
+-- The stand-ins that wait for such a player (`s.owed`, {c, index, stand_in}), looked at each tick a client is served and
+-- when somebody joins, leaves or respawns. (The list is taken out first: giving back may raise one of those.)
+local function give_owed(s)
+  local owed = s.owed
+  s.owed = nil
+  for _, e in ipairs(owed or {}) do
+    local p = e.c.valid and game.get_player(e.index)
+    local given = p and give_back(e.c, p, e.stand_in)
+    if p and not given then
+      s.owed = s.owed or {}
+      s.owed[#s.owed + 1] = e
+    elseif given ~= "whole" and e.c.valid then
+      takeover.absorb(e.c) -- (what is left, all of it for a player deleted from the save, lies on the ground)
+    end
+  end
+end
+
+-- A death is the player's who died: whoever the bridge plays next stands where they are. The one who died is away, and is
+-- back where they would have respawned.
+local function death_over(s, owner)
+  local who = s.held_for or (not s.respawn and s.played_for) or nil
+  if not (s.respawn or s.death) or who == (owner and owner.index) then
+    return
+  end
+  local p = s.respawn and s.held_for and game.get_player(s.held_for)
+  local there = p and not p.connected and game.get_surface(s.respawn.surface)
+  if there then
+    pcall(function() p.teleport(p.force.get_spawn_position(there), there) end)
+  end
+  s.respawn, s.death = nil, nil
+end
+
+-- Whom the bridge plays for has changed, or may have: the character it goes on with, or nil.
+-- - A stand-in for somebody else, or the character of a world somebody else played alone: they get everything back first.
+--   With nobody to play for now, the bridge goes on in the same place (second: {surface, position, hub}, where a new
+--   character of its own goes when the player has that one).
+-- - Somebody's own character, which it played while they were here, isn't the bridge's to empty or remove: only let go
+--   of. (Theirs logs off with them and comes back when they do.)
+local function let_go(s, old, owner)
+  local whose = s.held_for
+  if not whose and owner and old and old == s.own_character and not s.guest and M.player_of(old) == nil
+      and in_world(old) then
+    whose = s.alone -- (the bridge's own, in the world of the player who played it alone: played_alone)
+  end
+  if whose and not (owner and owner.index == whose) then
+    local stand_in = s.held_for ~= nil
+    s.held_for = nil
+    local before = old and game.get_player(whose)
+    if not before then
+      s.own_character = old or s.own_character -- (that player was deleted from the save: nobody else's things)
+      return old
+    end
+    local place = { surface = old.surface, position = old.position, hub = M.hub(old) }
+    local given = give_back(old, before, stand_in)
+    if not given then
+      s.owed = s.owed or {}
+      s.owed[#s.owed + 1] = { c = old, index = whose, stand_in = stand_in }
+      return nil
+    elseif given == "whole" then
+      return nil, not owner and place or nil
+    elseif owner then
+      takeover.absorb(old)
+      return nil
+    end
+    s.own_character = old
+    return old
+  end
+  local theirs = old and not s.held_for and (M.player_of(old) ~= nil or s.played_for ~= nil
+    or (owner and not owner.connected and not in_world(old)))
+  if not theirs or (owner and owner.connected and owner.character == old) then
+    return old
+  end
+  if M.player_of(old) then
+    pcall(function() old.walking_state = { walking = false, direction = old.direction } end)
+  end
+  return nil
+end
+
+-- Whether the bridge's own character is somebody else's than `owner`, played from now on: a visitor's (takeover.lua rule 6)
+-- or another Zenith's than the one that plays (session.lua cid_rank). It waits for that one, with everything; only one of
+-- the same person is put together with the player's.
+local function not_theirs(s, owner)
+  if s.cid_pn == owner.name then
+    return false
+  elseif s.guest or not game.is_multiplayer() or s.alone == owner.index then
+    return s.guest ~= nil
+  end
+  local first = s.cids and s.cids[1]
+  return first ~= nil and not (s.client and s.client.cid == first)
+end
+
+-- The requests of the bridge's character that died (on_died) go onto the one that comes after it, `c`, which holds
+-- the things of player `index`. The bridge's own go in place of what c asks for when c is the bridge's own too (`new`),
+-- else beside it: a player may have set up theirs since. Another player's, who is away, go to them.
+local function requests_after_death(s, c, index, new)
+  local saved = s.dead_requests
+  s.dead_requests = nil
+  if not saved then
+    return
+  end
+  if not saved.held and not new then
+    takeover.join_requests(c, saved)
+  elseif not saved.held or saved.held == index then
+    takeover.put_requests(c, saved)
+  else
+    local before = game.get_player(saved.held)
+    if before and not before.connected then
+      takeover.put_requests(before, saved)
+    end
+  end
+end
+
+-- M.get's choice, made again:
 -- - the owner's own character while they are connected (single-player, hybrid mode, or a player
 --   who joined the server with the real game); a stand-in's things move back onto it first;
 -- - while the owner is away, the bridge's stand-in holding their things, where they were;
 -- - with no owner (a new map), the bridge's own character with a starter kit, as before.
-function M.get()
-  local s = storage.f3d
-  -- A save moving between a server and single-player decides again.
-  local mp = game.is_multiplayer()
-  if s.puppet and s.puppet.valid and (s.owner_checked or not mp) and not s.recheck and s.was_mp == mp then
-    return s.puppet
-  end
+local function choose_character(s, handed, mp)
   s.recheck = nil
   s.was_mp = mp
   local owner = M.owner()
   local old = s.puppet and s.puppet.valid and s.puppet or nil
   s.puppet = nil
+  if not mp and not owner then
+    s.recheck = true -- single-player, its player not there yet: nothing changes hands until they are
+    s.puppet = old
+    return old
+  end
   if owner and not owner.connected and s.claimed and s.claimed.index == owner.index then
     -- Claimed (L13) but gone again before taking the character: the bridge goes on with its own.
     s.claimed, s.zenith_owner, s.owner_index = nil, nil, nil
     owner = nil
   end
+  death_over(s, owner)
+  give_owed(s)
+  local place
+  old, place = let_go(s, old, owner)
+  if owner then
+    if old and old == s.own_character and not s.held_for and not_theirs(s, owner) then
+      own_aside(s, not mp)
+      old = nil
+    end
+    s.guest = nil
+  end
+  for i, e in ipairs(not old and owner and s.owed or {}) do
+    if e.index == owner.index then
+      old, s.held_for = e.c, owner.index -- played again before they had a character to take it all back
+      table.remove(s.owed, i)
+      break
+    end
+  end
 
   if owner and owner.connected then
     local c = owner.character
-    if not c and old and s.held_for == owner.index then
-      s.puppet = old -- they have no character yet (dead, or still in the menu): keep standing in
+    if not c and old then
+      -- They have no character yet (dead, or still in the menu): the bridge keeps the one it has, and looks again on the
+      -- next call.
+      s.puppet = old
+      s.recheck = true
       return old
     end
     -- The player who joined with this Zenith's Factorio (L13) takes over the client's character.
@@ -324,16 +768,19 @@ function M.get()
     s.claimed = nil
     -- A player joining a new map takes over the bridge's own character's things and place too,
     -- so swapping between the real game and the client (C7) carries on where the client was.
-    if not handed and old and c and old ~= c
-        and (s.held_for == owner.index or (not s.held_for and s.own_character == old)) then
+    if not handed and old and c and old ~= c then
       takeover.move_all(old, c, c)
       pcall(c.teleport, old.position, old.surface)
       pcall(old.destroy)
     end
     if c then
+      requests_after_death(s, c, owner.index)
       s.held_for = nil
       s.own_character = nil
       s.played_for = owner.index
+      if not mp then
+        played_alone(s, owner)
+      end
     end
     s.puppet = c -- nil while dead: wait for the respawn
     if c and c ~= old then
@@ -347,17 +794,14 @@ function M.get()
       s.puppet = old
       return old
     end
-    -- Their own character, which the bridge played while they were here, left the world with them
-    -- (logged off): it isn't the bridge's to empty or remove, and comes back when they do.
-    if old and s.played_for == owner.index then
-      old = nil
-    end
     if M.waiting_to_respawn() then
       return nil
     end
     -- Stand in for the owner where their character was (after a death: at the spawn).
     local surface = owner.physical_surface or game.get_surface(1)
     local at = owner.physical_position or { x = 0, y = 0 }
+    local hub = not s.respawn and takeover.hub_of(owner) or nil -- (they sit in a platform's hub)
+    takeover.leave_view(owner) -- (after hub_of, which goes by the view too)
     surface, at = M.respawn_place(surface, at, owner.force)
     local c = create_character(surface, at, owner.force)
     if not c then
@@ -365,30 +809,28 @@ function M.get()
       return old
     end
     takeover.move_all(owner, c, c)
+    requests_after_death(s, c, owner.index)
     pcall(function() c.color = owner.color end)
     s.played_for = nil
     if old then
-      local before = s.held_for and game.get_player(s.held_for)
-      if before and not before.connected then
-        takeover.move_all(old, before, old)
+      if s.own_character == old and s.alone ~= owner.index then
+        takeover.copy_quickbar(s.quickbar, owner) -- (played_alone copied it for `alone`)
       end
       takeover.absorb(old, c)
     end
     s.held_for = owner.index
     s.puppet = c
+    if handed and restore_handed then
+      restore_handed(s, c, handed)
+    elseif hub and into_hub and c.surface.index == hub.surface.index then
+      into_hub(c, hub)
+    end
     mark_inv_dirty(true)
     return c
   end
 
-  -- No owner: the bridge's own character. Hand anything held for someone back first.
+  -- No owner: the bridge's own character.
   s.played_for = nil
-  if old and s.held_for then
-    local before = game.get_player(s.held_for)
-    if before and not before.connected then
-      takeover.move_all(old, before, old)
-    end
-    s.held_for = nil
-  end
   if old then
     s.puppet = old
     return old
@@ -399,16 +841,26 @@ function M.get()
   if M.waiting_to_respawn() then
     return nil
   end
-  local surface = game.get_surface(settings.global["f3d-surface"].value) or game.get_surface(1)
-  local force = game.forces.player
-  local at = force.get_spawn_position(surface)
   local respawning = s.respawn ~= nil
+  local waited = not respawning and own_back(s) or nil
+  if waited then
+    s.own_character = waited -- (its own from before it played somebody: /f3d-player none)
+    s.puppet = waited
+    mark_inv_dirty(true)
+    return waited
+  end
+  local surface = place and place.surface or game.get_surface(settings.global["f3d-surface"].value) or game.get_surface(1)
+  local force = game.forces.player
+  local at = place and place.position or force.get_spawn_position(surface)
   surface, at = M.respawn_place(surface, at, force)
   local character = create_character(surface, at, force)
   if not character then
     return nil
   end
-  if settings.global["f3d-starter-kit"].value then
+  if place and place.hub and place.hub.valid then
+    into_hub(character, place.hub)
+  end
+  if settings.global["f3d-starter-kit"].value and not place then
     -- After a death the game gives its respawn items only, not the new player's kit.
     for _, stack in pairs(respawning and RESPAWN_KIT or STARTER_KIT) do
       if prototypes.item[stack.name] then
@@ -416,10 +868,39 @@ function M.get()
       end
     end
   end
+  requests_after_death(s, character, nil, true)
   s.own_character = character
   s.puppet = character
+  -- In the colour chosen for the one before it (logistics.lua set_char_color), which died or went.
+  local chosen = s.own_color
+  if chosen and pcall(function() character.color = { r = chosen.r, g = chosen.g, b = chosen.b, a = 1 } end) then
+    chosen.u = character.unit_number
+  end
   mark_inv_dirty(true)
   return character
+end
+
+-- The character the client controls, or nil.
+function M.get()
+  local s = storage.f3d
+  -- Given back to the away player while the game is saved (save_back.lua): nobody until the file is
+  -- written, then a stand-in again.
+  local handed = s.handed
+  if handed then
+    if game.tick < handed.tick then
+      return nil
+    end
+    s.handed = nil
+    s.recheck = true
+  end
+  -- A save moving between a server and single-player decides again.
+  local mp = game.is_multiplayer()
+  if s.puppet and s.puppet.valid and (s.owner_checked or not mp) and not s.recheck and s.was_mp == mp then
+    return s.puppet
+  end
+  local c = choose_character(s, handed, mp)
+  name_tag.update(s)
+  return c
 end
 
 -- The surface a command works on: while the remote view shows another surface, what may be done
@@ -497,6 +978,19 @@ function M.on_died(e)
   -- A connected player's character is respawned by the game; only the bridge's own waits here.
   if not M.player_of(e) then
     s.respawn = { tick = game.tick + respawn_ticks(e), surface = surface.index }
+    -- What it requests isn't the body's: an away player's goes to them at once, as they may play in Factorio or be
+    -- saved before the next stand-in takes it from them. Kept here: the bridge's own, and that of a player who is
+    -- here without a character (until they have one: M.register, M.get).
+    local held = s.held_for and game.get_player(s.held_for) or nil
+    s.dead_requests = nil
+    if held and not held.connected then
+      takeover.copy_requests(e, held)
+    else
+      s.dead_requests = takeover.saved_requests(e)
+      if s.dead_requests then
+        s.dead_requests.held = held and held.index or nil
+      end
+    end
   end
 end
 
@@ -528,7 +1022,7 @@ function M.respawn_left()
   if s.respawn then
     return math.max(0, s.respawn.tick - game.tick)
   end
-  local owner = game.is_multiplayer() and M.owner() or game.get_player(1)
+  local owner = M.owner()
   if owner and owner.connected and not owner.character then
     local ok, left = pcall(function() return owner.ticks_to_respawn end)
     local ok2, controller = pcall(function() return owner.controller_type end)
@@ -565,7 +1059,7 @@ function M.respawn()
     end
     return
   end
-  local owner = game.is_multiplayer() and M.owner() or game.get_player(1)
+  local owner = M.owner()
   if owner and owner.connected and not owner.character then
     local ok, left = pcall(function() return owner.ticks_to_respawn end)
     if not (ok and left and left > 0) then
@@ -576,6 +1070,8 @@ end
 
 function M.reset()
   local s = storage.f3d
+  -- (building.lua, tiles.lua: a new client counts its drags from 1 again.)
+  s.built_stroke, s.tile_refused = nil, nil
   s.walk = nil
   s.me_now = nil
   s.mining = nil
@@ -589,13 +1085,11 @@ function M.reset()
   end
 end
 
--- Module-local weak entity cache for O(1) unit lookups across repeated hovers/commands.
--- Never touches `storage`, so multiplayer peers remain bit-for-bit deterministic.
-local target_by_unit = setmetatable({}, { __mode = "v" })
-
--- Finds the entity the client clicked: by unit number when it has one, otherwise by
--- prototype and exact position (the same identity the client uses).
-function M.find_target(surface, cmd)
+-- The entity the client clicked: by unit number when it has one, otherwise by
+-- prototype and exact position (the same identity the client uses). Found from the game alone, the same on every
+-- peer: what a command starts goes in storage, so an entity remembered here from an earlier command (a peer that has
+-- just joined has none, and Lua's collector empties a weak table when it likes) may not decide it.
+local function find_entity(surface, cmd)
   local fx, fy = tonumber(cmd.x), tonumber(cmd.y)
   if not fx or not fy then
     return nil
@@ -604,9 +1098,11 @@ function M.find_target(surface, cmd)
   local unit = tonumber(cmd.u) or 0
   local name = registry.entity_name(tonumber(cmd.p) or 0)
   if unit > 0 then
-    local cached = target_by_unit[unit]
-    if cached and cached.valid and cached.surface == surface and cached.unit_number == unit then
-      return cached
+    -- What moves (vehicles, rolling stock, characters: the get-by-unit-number flag) wherever it is by now; the
+    -- rest stands where the client saw it.
+    local ok, by_unit = pcall(game.get_entity_by_unit_number, math.floor(unit))
+    if ok and by_unit and by_unit.valid and by_unit.surface == surface then
+      return by_unit
     end
     local tight = { area = { { x - 0.25, y - 0.25 }, { x + 0.25, y + 0.25 } } }
     if name then
@@ -615,7 +1111,6 @@ function M.find_target(surface, cmd)
     local near = surface.find_entities_filtered(tight)
     for _, e in pairs(near) do
       if e.unit_number == unit then
-        target_by_unit[unit] = e
         return e
       end
     end
@@ -624,7 +1119,6 @@ function M.find_target(surface, cmd)
     local found = surface.find_entities_filtered({ area = { { x - 3, y - 3 }, { x + 3, y + 3 } } })
     for _, e in pairs(found) do
       if e.unit_number == unit then
-        target_by_unit[unit] = e
         return e
       end
     end
@@ -632,7 +1126,6 @@ function M.find_target(surface, cmd)
       local wide = surface.find_entities_filtered({ area = { { x - 12, y - 12 }, { x + 12, y + 12 } }, name = name })
       for _, e in pairs(wide) do
         if e.unit_number == unit then
-          target_by_unit[unit] = e
           return e
         end
       end
@@ -646,6 +1139,12 @@ function M.find_target(surface, cmd)
     end
   end
   return nil
+end
+
+-- That entity, or nil where the client may not know of it (map_teams.lua: another team's, out of sight).
+function M.find_target(surface, cmd)
+  local e = find_entity(surface, cmd)
+  return e and not teams.hides(e) and e or nil
 end
 
 ---------------------------------------------------------------------------------------------
@@ -662,6 +1161,10 @@ function M.walk(cmd)
   local s = storage.f3d
   local d = tonumber(cmd.d)
   local a = tonumber(cmd.a)
+  if s.client and s.client.ask_split and (a or d and d >= 0) then
+    s.client.ask_split = nil
+    tell_split()
+  end
   -- One of the 16 directions or a stop: a huge d ("1e999" is inf) made walk_direction NaN, which
   -- the tick then wrote into walking_state, outside any pcall.
   if d and d >= 16 then
@@ -698,6 +1201,24 @@ function M.walk(cmd)
   end
 end
 
+-- Whether the character's own mining takes a resource's category (its prototype's `mining_categories`, read back as
+-- `resource_categories`, and what a mod gave this one): coal and calcite, but not tungsten ore, which needs the big
+-- mining drill.
+local function hand_takes(c, e)
+  local category = e.prototype.resource_category
+  local ok, cats = pcall(function() return c.prototype.resource_categories end)
+  if not ok or type(cats) ~= "table" or cats[category] then
+    return true
+  end
+  local okm, more = pcall(function() return c.character_additional_mining_categories end)
+  for _, name in pairs(okm and more or {}) do
+    if name == category then
+      return true
+    end
+  end
+  return false
+end
+
 local function can_hand_mine(c, e)
   if not (e.valid and e.minable) then
     return false, "Can't mine that"
@@ -710,7 +1231,7 @@ local function can_hand_mine(c, e)
     return false, "Can't mine that"
   end
   if e.type == "resource" then
-    if props.required_fluid or e.prototype.infinite_resource then
+    if props.required_fluid or e.prototype.infinite_resource or not hand_takes(c, e) then
       return false, "This needs a mining drill"
     end
     for _, product in pairs(props.products or {}) do
@@ -719,13 +1240,16 @@ local function can_hand_mine(c, e)
       end
     end
   end
-  if e.type ~= "resource" then
-    -- The game's own check, measured to the entity's edge: a big entity's centre may be 14 tiles off.
-    if not M.can_reach(c, e) then
-      return false, "Out of reach"
-    end
-  elseif distance(c.position, e.position) > c.resource_reach_distance + REACH_SLACK then
+  -- The game's own check, measured to the entity's collision box; for ore, trees and rocks within the character's
+  -- resource reach. Measured in 2.1.28: a player-less character's own mining stops where this does (ore 2.7 tiles and
+  -- its 0.1 from the middle). No slack for walking: the character stands while it mines.
+  if not M.can_reach(c, e) then
     return false, "Out of reach"
+  end
+  -- (As the player, its mod hears of it: as_player.lua.)
+  local bare = not as_player.player(c) and stacks.taken_bare(e)
+  if bare then
+    return false, bare
   end
   return true
 end
@@ -931,7 +1455,9 @@ function M.pickup_stop()
   end
 end
 
--- Hand-mining one unit of ore: products go to the inventory, the patch shrinks by one.
+-- Hand-mining one unit of ore: products go to the inventory, the patch shrinks by one. The game counts what its own
+-- character mines in the force's production statistics; this isn't its mining, player or none, so the bridge counts it
+-- (and never something the game has counted: that ore came off the patch another way).
 local function mine_resource(c, e)
   local products = e.prototype.mineable_properties.products or {}
   for _, product in pairs(products) do
@@ -941,11 +1467,20 @@ local function mine_resource(c, e)
     end
   end
   for _, product in pairs(products) do
-    c.insert({ name = product.name, count = product.amount or product.amount_min or 1 })
+    local made = product.amount or product.amount_min or 1
+    local n = c.insert({ name = product.name, count = made })
+    if n < made then -- (can_insert says yes with room for one: the rest goes on the ground, not away)
+      c.surface.spill_item_stack({ position = c.position, stack = { name = product.name, count = made - n } })
+      mark_gi_dirty()
+    end
+    local counted = made - (product.ignored_by_stats or 0)
+    if counted > 0 then
+      c.force.get_item_production_statistics(c.surface).on_flow(product.name, counted)
+    end
   end
   if e.amount > 1 then
     e.amount = e.amount - 1
-    tracker.changed(e)
+    tracker.everyone(tracker.changed, e)
   else
     e.deplete() -- raises on_resource_depleted, which sends the removal
   end
@@ -1055,12 +1590,12 @@ local function finish_mining_now(c, e, force)
   if mined ~= nil then
     return mined, (not mined) and "Inventory full" or nil
   end
-  local removal = tracker.removal_message(e)
+  local gone = tracker.leaving({ e }, true)
   if perf.on("mined_tell") then
-    tracker.removing(e)
+    tracker.everyone(tracker.removing, e)
   end
   if perf.on("mined_neighbours") then
-    tracker.neighbours_change(e)
+    tracker.everyone(tracker.neighbours_change, e)
   end
   -- Read before mining: a mined entity is invalid afterwards, and any read of it throws.
   local was_ground_item = e.type == "item-entity"
@@ -1076,12 +1611,7 @@ local function finish_mining_now(c, e, force)
   if was_ground_item or force then
     mark_gi_dirty()
   end
-  if removal and not e.valid then
-    if removal.u and storage.f3d and storage.f3d.turret_colors then
-      storage.f3d.turret_colors[removal.u] = nil
-    end
-    transport.send_reliable_priority(removal, math.floor(removal.x / 8192), math.floor(removal.y / 8192))
-  end
+  gone()
   return true
 end
 
@@ -1142,8 +1672,14 @@ function M.rotate(cmd)
       return M.refuse("Out of reach")
     end
     -- by_player raises on_player_rotated_entity for other mods (as_player.lua).
-    e.rotate({ reverse = cmd.rev == 1 or cmd.rev == true, by_player = as_player.by(c) })
-    tracker.rotated(e) -- an underground's other end turns with it (J23)
+    local by = as_player.by(c)
+    e.rotate({ reverse = cmd.rev == 1 or cmd.rev == true, by_player = by })
+    -- (An underground's other end turns with it, J23.)
+    if by then
+      tracker.rotated(e) -- the event told the others
+    else
+      tracker.everyone(tracker.rotated, e)
+    end
   end
 end
 
@@ -1184,10 +1720,12 @@ function M.craft(cmd)
   if not can_hand_craft(c, recipe) then
     return refuse_any("This recipe cannot be crafted by hand.")
   end
+  local forbidden = conditions.cant_craft(c.surface, name)
+  if forbidden then
+    return refuse_any(forbidden)
+  end
   -- Shift+click crafts all the inventory allows (hundreds of gears), so no small cap: only a sanity one.
   local count = math.max(1, math.min(100000, math.floor(tonumber(cmd.n) or 1)))
-  -- The queue grows here, not by crafting: crafting.lua looks at it afresh (see count_crafts).
-  storage.f3d.craft_seen = nil
   if c.begin_crafting({ recipe = name, count = count, silent = true }) == 0 then
     refuse_any("Missing ingredients for " .. name)
   else
@@ -1316,12 +1854,33 @@ local function send_state(c, s, urgent)
     if oko and type(ori) == "number" then
       msg.vo = math.floor((ori % 1) * 1000 + 0.5) % 1000
     end
+    -- pas 1: in it but not its driver (a second seat or a wagon), so the keys drive nothing.
+    -- (get_driver gives the character, or the player when a player sits in it.)
+    local okd, drives = pcall(function()
+      if v.type:find("wagon", 1, true) then
+        return false -- (nobody drives from a wagon: driving.lua)
+      end
+      local d = v.get_driver()
+      if d == nil or d == c then
+        return d == c
+      end
+      -- A player in the seat: its character. Another character's entity has no such key.
+      local okp, its = pcall(function() return d.object_name == "LuaPlayer" and d.character end)
+      return okp and its == c
+    end)
+    if okd and not drives then
+      msg.pas = 1
+    end
   end
   local hub = M.hub(c)
   if hub then
     msg.hub = hub.unit_number or 0
   end
   pod_fields(c, s, msg)
+  -- While the remote view shows another surface, no `surface` says where the character goes.
+  if s.view_si then
+    msg.csi = c.surface.index
+  end
   if s.mining and s.mining.entity.valid and not s.mining.paused then
     local mp = s.mining.entity.position
     msg.m = math.floor(s.mining.progress / s.mining.time * 100)
@@ -1466,7 +2025,7 @@ local function send_recipes(c, s)
   local sig = table.concat(names, ",")
   if sig ~= s.recipes_sig then
     s.recipes_sig = sig
-    transport.send_reliable({ t = "recipes", l = names })
+    transport.send_list(transport.send_reliable, { t = "recipes" }, names)
   end
 end
 
@@ -1766,7 +2325,7 @@ local function tick_pick_items(c, p)
     return
   end
   local pos = c.position
-  local r = c.item_pickup_distance + PICKUP_SLACK
+  local r = c.item_pickup_distance
   local picked, belts, seen = {}, {}, {}
   local taken = 0
   for _, cand in ipairs(pick_candidates(c, pos, r)) do
@@ -1841,7 +2400,7 @@ local function tick_pickup(c, s)
     return
   end
   local pos = c.position
-  local r = c.item_pickup_distance + PICKUP_SLACK
+  local r = c.item_pickup_distance
   local found = c.surface.find_entities_filtered({
     area = { { pos.x - r, pos.y - r }, { pos.x + r, pos.y + r } },
     type = "item-entity",
@@ -1866,6 +2425,9 @@ end
 
 function M.tick()
   local s = storage.f3d
+  if s.owed then
+    give_owed(s)
+  end
   local c = M.get()
   if not c then
     s.me_now = nil
@@ -1875,6 +2437,7 @@ function M.tick()
     return
   end
   s.death = nil
+  note_place(c, s)
   -- The sweep first, so the tick its point reaches something to mine the character stands (J26).
   sweep(c, s)
   tick_walk(c, s)
@@ -1918,7 +2481,7 @@ end
 
 -- Whether the character can reach an entity to open it or move items in and out: the game's own
 -- check (LuaControl::can_reach_entity, measured to the entity's edge) when it answers, otherwise
--- the same centre distance as mining.
+-- by the distance to its centre.
 function M.can_reach(c, e)
   local ok, reach = pcall(function() return c.can_reach_entity(e) end)
   if ok and type(reach) == "boolean" then
@@ -1935,17 +2498,41 @@ function M.invalidate()
   mark_inv_dirty(true)
 end
 
+-- Each tick (control.lua), with a client or without: single-player is noted once (played_alone). Loading a save there
+-- raises no event, and the player made in a new one has their character by their first tick.
+function M.alone_tick()
+  local s = storage.f3d
+  if s.owner_checked and not s.owner_index and s.owner_pick ~= 0 and not game.is_multiplayer() then
+    local p = M.owner()
+    if p then
+      played_alone(s, p)
+    end
+  end
+end
+
 -- A player joining or leaving may hand the character over (see M.get).
 function M.register()
-  local function again()
+  local function again(event)
     M.recheck(false)
+    -- A player's requests that wait since their stand-in died (on_died): before they change them.
+    local s = storage.f3d
+    if s.dead_requests and s.dead_requests.held == event.player_index then
+      local p = game.get_player(event.player_index)
+      if p and (p.character or not p.connected) then
+        requests_after_death(s, p.character or p, p.index)
+      end
+    end
+    give_owed(s)
   end
   -- Who was just created (freeplay gave them its starting kit), for M.claim.
   script.on_event(defines.events.on_player_created, function(event)
     storage.f3d.made_player = { index = event.player_index, tick = game.tick }
   end)
   script.on_event(defines.events.on_player_joined_game, function(event)
-    M.recheck(false)
+    again(event)
+    if storage.f3d.held_for == event.player_index and not storage.f3d.client then
+      M.get() -- no Zenith is connected that would do it on its next tick: they get their things now
+    end
     M.claim(event.player_index)
   end)
   script.on_event(defines.events.on_player_left_game, again)
@@ -1954,23 +2541,26 @@ function M.register()
     if event.setting == "f3d-player" then
       storage.f3d.owner_pick = nil
       M.recheck(true)
+    elseif event.setting == "f3d-name-tag" then
+      name_tag.update(storage.f3d)
     end
   end)
 end
 
 -- /f3d-player [name | index | none]: lists the players, or picks whose character to play.
-function M.player_command(cmd)
+-- `client`: from Zenith's own console (takeover.picked).
+function M.player_command(cmd, client)
   local s = storage.f3d
   local arg = cmd.parameter and cmd.parameter:match("^%s*(.-)%s*$") or ""
   if arg == "none" then
-    s.owner_pick = 0
+    s.owner_pick, s.client_pick = 0, client or nil
     M.recheck(true)
   elseif arg ~= "" then
     local p = game.get_player(tonumber(arg) or arg)
     if not p then
       return { "[Zenith] no player " .. arg }
     end
-    s.owner_pick = p.index
+    s.owner_pick, s.client_pick = p.index, client or nil
     M.recheck(true)
   end
   if arg ~= "" then
@@ -1984,7 +2574,10 @@ function M.send_initial()
   if c then
     local s = storage.f3d
     if s.own_character == c then
-      takeover.no_crash_site() -- the bridge plays this world before anyone joined it (L13)
+      -- The bridge plays this world before anyone joined it (L13).
+      if not takeover.make_crash_site(c) then
+        takeover.no_crash_site()
+      end
     end
     M.invalidate()
     send_inventory(c, s)

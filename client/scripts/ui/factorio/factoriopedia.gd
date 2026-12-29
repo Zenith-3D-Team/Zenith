@@ -22,10 +22,14 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Info := preload("res://scripts/ui/factorio/info_text.gd")
+const SurfaceConditions := preload("res://scripts/ui/factorio/surface_conditions.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const TechSlot := preload("res://scripts/ui/factorio/tech_slot.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const ResearchWindow := preload("res://scripts/ui/factorio/research_window.gd")
+const BlueprintPicture := preload("res://scripts/ui/factorio/blueprint_picture.gd")
+const TerrainTextures := preload("res://scripts/world/terrain_textures.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
 signal close_requested
 ## The page's "Open in the technology screen" (and a click on an Unlocked by card).
@@ -52,6 +56,9 @@ const SECTION_LINE := Color8(36, 35, 36)
 ## The chosen group's tab and the shown thing's slot (measured on Factorio's).
 const SELECTED_TAB := Color8(241, 191, 100)
 const SELECTED_SLOT := Color8(255, 160, 0)
+const SPAWN_COLORS := [Color(0.32, 0.78, 0.98), Color(0.96, 0.68, 0.25), Color(0.42, 0.88, 0.45),
+	Color(0.95, 0.42, 0.48), Color(0.75, 0.55, 0.96), Color(0.95, 0.9, 0.35)]
+static var _tile_previews := {}
 
 
 ## A slot-sized button showing a thing's icon (and a count), linking to its page.
@@ -282,7 +289,7 @@ func open(on: bool) -> void:
 	if on:
 		model.request_pedia_index()
 		if unresearched_toggle:
-			Bridge.send({"t": "pedia_locked"})  # the save's choice, and what is locked now (research moves on)
+			Bridge.send({"t": "pedia_locked", "all": 1})  # the save's choice, and what is locked now (research moves on)
 		if _tabs.get_child_count() == 0:
 			_on_index()
 		if kind == "" and not model.pedia_index.is_empty():
@@ -341,6 +348,7 @@ func show_page(new_kind: String, name: String, remember := true) -> void:
 		for row in grid_rows():
 			for b in row_things(row):
 				_mark(b)
+	_evolution_in = 0.0
 	if kind == "technology":
 		model.forget_pedia_page(kind, thing)  # its level and progress move on with research
 	_build_page()
@@ -361,9 +369,17 @@ func _update_nav() -> void:
 		_forward.disabled = _at >= _history.size() - 1
 
 
-func _process(_delta: float) -> void:
+const EVOLUTION_EVERY := 2.0  # seconds between two asks for an open planet page's evolution factor
+var _evolution_in := 0.0
+
+
+func _process(delta: float) -> void:
 	if visible:
 		_layout()
+		_evolution_in -= delta
+		if kind == "planet" and _evolution_in <= 0.0:
+			_evolution_in = EVOLUTION_EVERY
+			model.ask_evolution(thing)
 	if _dirty and visible:
 		_dirty = false
 		_build_page()
@@ -406,8 +422,10 @@ func set_hide_locked(hide: bool) -> void:
 	hide_locked = hide
 	if _unresearched != null:
 		_unresearched.set_pressed_no_signal(not hide)
-	Bridge.send({"t": "pedia_locked", "hide": 1 if hide else 0})
+	Bridge.send({"t": "pedia_locked", "hide": 1 if hide else 0, "all": 1})
 	_fill_grid()
+	if visible and kind != "":
+		_dirty = true
 
 
 ## `plock` (in parts): the save's choice and, while it hides, the locked index entries.
@@ -432,6 +450,8 @@ func _on_locked(msg: Dictionary) -> void:
 	if _unresearched != null:
 		_unresearched.set_pressed_no_signal(not hide_locked)
 	_fill_grid()
+	if visible and kind != "":
+		_dirty = true
 
 
 # --- the left side ------------------------------------------------------------------------------
@@ -518,6 +538,7 @@ func _fill_grid() -> void:
 		var b := LinkSlot.new()
 		b.setup(str(e["kind"]), str(e["name"]))
 		b.pressed.connect(show_page.bind(str(e["kind"]), str(e["name"])))
+		_style_slot(b)
 		_mark(b)
 		row.add_child(b)
 		n += 1
@@ -543,6 +564,15 @@ static func _pad_row(row: GridContainer) -> int:
 	for i in (COLUMNS - row.get_child_count() % COLUMNS) % COLUMNS:
 		row.add_child(Kit.empty_cell())
 	return ceili(row.get_child_count() / float(COLUMNS))
+
+
+## Whether an entry is locked for the force (shown as a red slot when unresearched things are visible).
+func _is_locked(k: String, n: String) -> bool:
+	return _locked.has(k + "/" + n)
+
+
+func _style_slot(b: LinkSlot) -> void:
+	b.theme_type_variation = "FRedSlotButton" if (not hide_locked and _is_locked(b.kind, b.thing)) else "FSlotButton"
 
 
 ## Factorio's orange slot for the thing the page shows.
@@ -597,6 +627,8 @@ func _kinds_text(d: Dictionary) -> String:
 			kinds.append("Fluid")
 		"space-location":
 			kinds.append("Space location")
+		"space-connection":
+			kinds.append("Space connection")
 		_:
 			kinds.append(kind.capitalize())
 	return "/".join(kinds)
@@ -644,6 +676,8 @@ func _build_page() -> void:
 			_tile_page(d)
 		"planet", "space-location":
 			_location_page(d)
+		"space-connection":
+			_connection_page(d)
 		"quality":
 			_quality_page(d)
 	var desc := Info.description(kind, thing) if not kind in ["planet", "space-location"] else ""
@@ -658,12 +692,13 @@ func _item_page(d: Dictionary) -> void:
 	var lines: Array = []
 	if d.get("entity") is Dictionary:
 		var e: Dictionary = d["entity"]
-		_picture()
+		_picture(str(d.get("place", thing)), _list(e.get("size")))
 		lines = _entity_stats(e)
 		lines.append_array(_item_stats(d))
 		lines.append_array(_resistances(e))
 		_stat_box(lines)
 		_energy_box(e)
+		_conditions(Info.construction_lines(e))
 	else:
 		var plain := d.duplicate()
 		plain.erase("res")  # listed under "Resistances" below, as an entity's are
@@ -689,7 +724,7 @@ func _item_page(d: Dictionary) -> void:
 	if d.has("burnt"):
 		_name_rows("Burnt result", "item", [d["burnt"]])
 	if d.has("rocket"):
-		_amount_rows("Rocket launch products", d["rocket"])
+		_amount_rows("Rocket launch products", d["rocket"], d.get("rocket_detail"))
 	if own != "":
 		_tech_cards("Unlocked by", model.pedia_data("recipe", own).get("unlocked", []))
 
@@ -711,11 +746,12 @@ func _fluid_page(d: Dictionary) -> void:
 
 
 func _entity_page(d: Dictionary) -> void:
-	_picture()
+	_picture(thing, _list(d.get("size")))
 	var lines := _entity_stats(d)
 	lines.append_array(_resistances(d))
 	_stat_box(lines)
 	_energy_box(d)
+	_conditions(Info.construction_lines(d))
 	if not d.get("mine", []).is_empty():
 		var sec := _amount_rows("Mining results", d["mine"], d.get("mine_detail", []))
 		if d.has("mtime") and sec != null:
@@ -772,6 +808,7 @@ func _technology_page(d: Dictionary) -> void:
 
 
 func _tile_page(d: Dictionary) -> void:
+	_tile_picture(d)
 	var lines: Array = []
 	if d.has("walk"):
 		lines.append(["Walking speed: %s%%" % Info.num(float(d["walk"]) * 100.0)])
@@ -787,7 +824,7 @@ func _tile_page(d: Dictionary) -> void:
 		_name_rows("Offshore pumps give", "fluid", [d["fluid"]])
 	_slot_grid("Placed by", "item", d.get("items", []))
 	if not d.get("mine", []).is_empty():
-		_amount_rows("Mining results", d["mine"])
+		_amount_rows("Mining results", d["mine"], d.get("mine_detail"))
 
 
 func _location_page(d: Dictionary) -> void:
@@ -797,15 +834,14 @@ func _location_page(d: Dictionary) -> void:
 	if desc != "":
 		lines.append([desc])
 	var props: Dictionary = d.get("props", {}) if d.get("props") is Dictionary else {}
-	for p in ["gravity", "pressure", "magnetic-field", "solar-power", "day-night-cycle"]:
-		if props.has(p):
-			var spec: Array = Info.PROPERTIES[p]
-			lines.append(["%s: %s %s" % [spec[0], Info.num(float(props[p]) * float(spec[2])), spec[1]]])
-	for p in props:
-		if not Info.PROPERTIES.has(p):
-			lines.append(["%s: %s" % [Kit.pretty(str(p)), Info.num(float(props[p]))]])
+	var names: Array = props.keys()
+	names.sort()  # Factorio's order: by inner name, the day first
+	for p in names:
+		lines.append(["%s: %s" % [Info.property_name(str(p)), Info.property_value(str(p), float(props[p]), _list(d.get("times")).has(p))]])
 	if d.has("solar") and float(d["solar"]) > 0.0:
-		lines.append(["Solar power in space: %s%%" % Info.num(float(d["solar"]))])
+		lines.append(["%s: %s" % [Info.property_name("solar-power-in-space"), Info.property_value("solar-power-in-space", float(d["solar"]))]])
+	if int(model.evolution.get(thing, -1)) >= 0:  # four places, as Factorio's /evolution
+		lines.append(["%s: %.4f" % [LocaleNames.words("gui-space-locations.evolution-factor", "Evolution factor"), int(model.evolution[thing]) / 10000.0]])
 	_stat_box(lines)
 	var links: Array = []
 	var lengths: Array = []
@@ -819,6 +855,116 @@ func _location_page(d: Dictionary) -> void:
 		for i in mini(links.size(), grid.get_child_count()):
 			var b := grid.get_child(i) as LinkSlot
 			b.tip_lines = [[lengths[i]]]
+	for only in [["Exclusive recipes", "recipe", "only_recipes",
+				LocaleNames.words("factoriopedia.exclusive-recipes-tooltip", "Listed recipes can be used only on this surface.")],
+			["Exclusive entities", "entity", "only_entities",
+				LocaleNames.words("factoriopedia.exclusive-entities-tooltip", "Listed entities can be built only on this surface.")]]:
+		if not _list(d.get(only[2])).is_empty():
+			_slot_grid(only[0], only[1], d[only[2]])
+			var head := _last_section().get_child(0) as Label
+			head.tooltip_text = only[3]
+			head.mouse_filter = Control.MOUSE_FILTER_PASS
+	_slot_grid("Contains", "entity", d.get("contains"))
+	_slot_grid("Asteroids", "entity", d.get("asteroids"))
+	_tech_cards("Unlocked by", d.get("unlocked"))
+
+
+func _connection_page(d: Dictionary) -> void:
+	var lines: Array = []
+	if d.has("length"):
+		lines.append(["Length: %s km" % Kit.count_text(int(d["length"]))])
+	var from_name := str(d.get("from", ""))
+	var to_name := str(d.get("to", ""))
+	if from_name != "":
+		lines.append(["From: %s" % Info.display_name("planet", from_name)])
+	if to_name != "":
+		lines.append(["To: %s" % Info.display_name("planet", to_name)])
+	_stat_box(lines)
+	var spawns := _list(d.get("spawns"))
+	if not spawns.is_empty():
+		_spawn_graph(spawns, from_name, to_name)
+		var asteroids: Array = []
+		var tips: Array = []
+		for s in spawns:
+			if not (s is Array and (s as Array).size() >= 3):
+				continue
+			asteroids.append([str(s[0]), str(s[1])])
+			var peak := 0.0
+			for pt in _list(s[2]):
+				if pt is Array and (pt as Array).size() >= 2:
+					peak = maxf(peak, float(pt[1]))
+			tips.append("Peak spawn chance: %s%%" % Info.num(peak * 100.0))
+		_slot_grid("Asteroids", "entity", asteroids)
+		if not asteroids.is_empty():
+			var grid := _last_section().get_child(1)
+			for i in mini(asteroids.size(), grid.get_child_count()):
+				var b := grid.get_child(i) as LinkSlot
+				b.tip_lines = [[str(tips[i])]]
+	var endpoints: Array = []
+	for loc in [from_name, to_name]:
+		if loc != "":
+			endpoints.append(loc)
+	_slot_grid("Connections", "planet", endpoints)
+
+
+func _spawn_graph(spawns: Array, from_name: String, to_name: String) -> void:
+	var sec := _section("Asteroid spawn graph")
+	var graph := Control.new()
+	graph.name = "SpawnGraph"
+	graph.custom_minimum_size = Kit.pxv(PAGE_WIDTH - 24, 152)
+	graph.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var peak := 0.0
+	for s in spawns:
+		if s is Array and (s as Array).size() >= 3:
+			for pt in _list(s[2]):
+				if pt is Array and (pt as Array).size() >= 2:
+					peak = maxf(peak, float(pt[1]))
+	if peak <= 0.0:
+		peak = 0.01
+	var font := Kit.font("regular")
+	var fsize := maxi(10, Kit.px(11))
+	var from_label := Info.display_name("planet", from_name) if from_name != "" else "0%"
+	var to_label := Info.display_name("planet", to_name) if to_name != "" else "100%"
+	var paint := func() -> void:
+		var w := graph.size.x
+		var h := graph.size.y
+		graph.draw_rect(Rect2(Vector2.ZERO, graph.size), STAT_BG)
+		var pad_l := float(Kit.px(8))
+		var pad_r := float(Kit.px(8))
+		var pad_t := float(Kit.px(18))
+		var pad_b := float(Kit.px(20))
+		var gw := maxf(1.0, w - pad_l - pad_r)
+		var gh := maxf(1.0, h - pad_t - pad_b)
+		var grid_col := Color(1, 1, 1, 0.08)
+		for i in 5:
+			var gx := pad_l + gw * (float(i) / 4.0)
+			graph.draw_line(Vector2(gx, pad_t), Vector2(gx, pad_t + gh), grid_col, 1.0)
+		for i in 4:
+			var gy := pad_t + gh * (float(i) / 3.0)
+			graph.draw_line(Vector2(pad_l, gy), Vector2(pad_l + gw, gy), grid_col, 1.0)
+		var si := 0
+		for s in spawns:
+			if not (s is Array and (s as Array).size() >= 3):
+				continue
+			var col: Color = SPAWN_COLORS[si % SPAWN_COLORS.size()]
+			si += 1
+			var pts := PackedVector2Array()
+			for pt in _list(s[2]):
+				if pt is Array and (pt as Array).size() >= 2:
+					var dist := clampf(float(pt[0]), 0.0, 1.0)
+					var prob := clampf(float(pt[1]) / peak, 0.0, 1.0)
+					pts.append(Vector2(pad_l + dist * gw, pad_t + (1.0 - prob) * gh))
+			if pts.size() >= 2:
+				graph.draw_polyline(pts, col, maxf(1.5, float(Kit.px(2))), true)
+			for p in pts:
+				graph.draw_circle(p, maxf(2.5, float(Kit.px(3))), col)
+		if font != null:
+			graph.draw_string(font, Vector2(pad_l, pad_t - float(Kit.px(4))), "%s%%" % Info.num(peak * 100.0), HORIZONTAL_ALIGNMENT_LEFT, -1, fsize, Kit.DISABLED_TEXT)
+			graph.draw_string(font, Vector2(pad_l, h - float(Kit.px(5))), from_label, HORIZONTAL_ALIGNMENT_LEFT, gw * 0.5, fsize, Kit.DISABLED_TEXT)
+			graph.draw_string(font, Vector2(pad_l + gw * 0.5, h - float(Kit.px(5))), to_label, HORIZONTAL_ALIGNMENT_RIGHT, gw * 0.5, fsize, Kit.DISABLED_TEXT)
+		graph.draw_rect(Rect2(Vector2.ZERO, graph.size), Color8(25, 24, 25), false, 1.0)
+	graph.draw.connect(paint)
+	sec.add_child(graph)
 
 
 func _quality_page(d: Dictionary) -> void:
@@ -839,7 +985,7 @@ func _quality_page(d: Dictionary) -> void:
 func _entity_stats(e: Dictionary) -> Array:
 	var out: Array = []
 	var health_at := 0
-	for line in Info.entity_lines(e):
+	for line in Info.entity_lines(e, false, false):
 		var text := str(line[0]) if line is Array else str(line)
 		if text.begins_with("Energy consumption") or text.begins_with("Drain:") or text.begins_with("Health:") or text.begins_with("  "):
 			continue
@@ -900,7 +1046,11 @@ func _margin(l: int, t: int, r: int, b: int) -> MarginContainer:
 	return m
 
 
-## A section of the page: its heading (none for ""), a dark line between it and the last one.
+## Headings whose words the game keeps elsewhere.
+const HEADINGS := {"Rocket launch products": "description.rocket-launch-products", "Effects": "gui-technology-preview.effects"}
+
+
+## A section of the page: its heading (none for "") in the player's Factorio's words, a dark line between it and the last one.
 func _section(title: String) -> VBoxContainer:
 	if _page.get_child_count() > 0:
 		var line := ColorRect.new()
@@ -908,6 +1058,8 @@ func _section(title: String) -> VBoxContainer:
 		line.custom_minimum_size.y = Kit.px(2)
 		line.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		_page.add_child(line)
+	if title != "":  # (Factorio's keys are its own headings' words; what it has no heading for stays ours)
+		title = LocaleNames.words(str(HEADINGS.get(title, "factoriopedia." + title.to_lower().replace(" ", "-"))), title)
 	var m := _margin(12, 10, 12, 12)
 	var box := VBoxContainer.new()
 	box.add_theme_constant_override("separation", Kit.px(4))
@@ -928,14 +1080,18 @@ func _last_section() -> VBoxContainer:
 	return _section("")
 
 
-## The entity's (or planet's) picture on Factorio's chequered background (its icon: the client has
-## no entity pictures to draw).
-func _picture() -> void:
+## The entity's picture on Factorio's chequered background: real entity sprite when available,
+## falling back to its icon when there is no install/sheet for it.
+func _picture(entity_name: String = "", entity_size: Array = []) -> void:
 	var m := _margin(12, 12, 12, 0)
 	var pic := Control.new()
 	pic.name = "Picture"
 	pic.custom_minimum_size = Kit.pxv(PAGE_WIDTH - 24, 152)
+	pic.clip_contents = true
 	pic.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var ename := entity_name if entity_name != "" else thing
+	var bw := maxf(1.0, float(entity_size[0])) if entity_size.size() >= 1 else 2.0
+	var bh := maxf(1.0, float(entity_size[1])) if entity_size.size() >= 2 else bw
 	var tex := RichText.icon(kind, thing)
 	var paint := func() -> void:
 		var cell := float(Kit.px(38))
@@ -951,9 +1107,62 @@ func _picture() -> void:
 				col += 1
 			y += cell
 			row += 1
-		if tex != null:
+		var k := minf((pic.size.x - float(Kit.px(28))) / (bw + 0.6), (pic.size.y - float(Kit.px(24))) / (bh + 0.6))
+		k = clampf(k, float(Kit.px(12)), float(Kit.px(64)))
+		if not BlueprintPicture.draw_sprite(pic, ename, 0, pic.size * 0.5, k, Color.WHITE) and tex != null:
 			var side := minf(pic.size.y - Kit.px(24), float(Kit.px(112)))
 			pic.draw_texture_rect(tex, Rect2((pic.size - Vector2(side, side)) * 0.5, Vector2(side, side)), false)
+	pic.draw.connect(paint)
+	m.add_child(pic)
+	_page.add_child(m)
+
+
+static func _tile_preview(tile_name: String) -> Texture2D:
+	if _tile_previews.has(tile_name):
+		return _tile_previews[tile_name] as Texture2D
+	var img := TerrainTextures.preview_image(tile_name)
+	var tex: Texture2D = ImageTexture.create_from_image(img) if img != null and not img.is_empty() else null
+	_tile_previews[tile_name] = tex
+	return tex
+
+
+## A tile's ground swatch picture: real tiled Factorio terrain texture when available,
+## falling back to its map colour with tile grid lines.
+func _tile_picture(d: Dictionary) -> void:
+	var m := _margin(12, 12, 12, 0)
+	var pic := Control.new()
+	pic.name = "Picture"
+	pic.custom_minimum_size = Kit.pxv(PAGE_WIDTH - 24, 128)
+	pic.clip_contents = true
+	pic.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var tex := _tile_preview(thing)
+	var raw_col := _list(d.get("color"))
+	var base_col := Color(float(raw_col[0]), float(raw_col[1]), float(raw_col[2])) if raw_col.size() >= 3 else Color8(68, 72, 68)
+	var paint := func() -> void:
+		if tex != null:
+			var step := float(Kit.px(64))
+			var y := 0.0
+			while y < pic.size.y:
+				var x := 0.0
+				while x < pic.size.x:
+					pic.draw_texture_rect(tex, Rect2(x, y, step, step), false)
+					x += step
+				y += step
+		else:
+			var cell := float(Kit.px(32))
+			var y := 0.0
+			var row := 0
+			while y < pic.size.y:
+				var x := 0.0
+				var col := 0
+				while x < pic.size.x:
+					var c := base_col if (row + col) % 2 == 0 else base_col.darkened(0.08)
+					pic.draw_rect(Rect2(x, y, minf(cell, pic.size.x - x), minf(cell, pic.size.y - y)), c)
+					x += cell
+					col += 1
+				y += cell
+				row += 1
+		pic.draw_rect(Rect2(Vector2.ZERO, pic.size), Color8(25, 24, 25), false, 1.0)
 	pic.draw.connect(paint)
 	m.add_child(pic)
 	_page.add_child(m)
@@ -1050,7 +1259,17 @@ func _recipe_parts(recipe: String, d: Dictionary) -> void:
 		ing = _section("Ingredients")
 	_time_line(ing, float(d.get("time", 0.5)), "Crafting time")
 	_amount_rows("Products", d.get("prod", []), d.get("prod_detail", []))
+	_conditions(SurfaceConditions.tip_lines("crafting-surface-conditions", SurfaceConditions.parse(d.get("sc"))))
 	_slot_grid("Made in", "entity", d.get("made_in", []))
+
+
+## Surface conditions as a section of their own: tip_lines, the heading first.
+func _conditions(lines: Array) -> void:
+	if lines.is_empty():
+		return
+	var sec := _section(str(lines[0][0]))
+	for line: Array in lines.slice(1):
+		sec.add_child(_line(line))
 
 
 ## The rule and "⏱ 0.5 s Crafting time" under a list.
@@ -1097,8 +1316,12 @@ func _amount_rows(title: String, rows, detail = []) -> VBoxContainer:
 		var b := LinkSlot.new()
 		b.setup(str(target[0]), n)
 		b.pressed.connect(show_page.bind(str(target[0]), n))
+		_style_slot(b)
 		row.add_child(b)
-		var amount := Kit.label(Info.amount_text(float(p[2]), fine[i] if i < fine.size() else []))
+		var own: Array = fine[i] if i < fine.size() and fine[i] is Array else []
+		if own.size() > 3:
+			b.tip_lines = [[Info.extra_text(own)]]
+		var amount := Kit.label(Info.amount_text(float(p[2]), own))
 		amount.add_theme_font_override("font", Kit.font("bold"))
 		amount.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 		row.add_child(amount)
@@ -1114,18 +1337,20 @@ static func _list(v) -> Array:
 	return v if v is Array else []
 
 
-## A section of slots ten wide, the last row filled with empty slots.
+## A section of slots ten wide, the last row filled with empty slots. `list`: names, or [kind, name] each.
 func _slot_grid(title: String, link_kind: String, list, recipe_tips := false) -> void:
 	var names := _list(list)
 	if names.is_empty():
 		return
 	var sec := _section(title)
 	var grid := Kit.slot_grid(COLUMNS)
-	for n in names:
-		var target := page_of(link_kind, str(n))
+	for entry in names:
+		var n := str(entry[1]) if entry is Array else str(entry)
+		var target := page_of(str(entry[0]) if entry is Array else link_kind, n)
 		var b := LinkSlot.new()
 		b.setup(str(target[0]), str(n))
 		b.pressed.connect(show_page.bind(str(target[0]), str(n)))
+		_style_slot(b)
 		if recipe_tips and ResearchWindow.effect_recipe_tips and model != null:
 			var m := model
 			var recipe := str(n)
@@ -1155,6 +1380,7 @@ func _name_row(link_kind: String, n: String, text: String) -> Control:
 	var b := LinkSlot.new()
 	b.setup(str(target[0]), n)
 	b.pressed.connect(show_page.bind(str(target[0]), n))
+	_style_slot(b)
 	row.add_child(b)
 	var l := Kit.label(text if text != "" else Info.display_name(str(target[0]), n))
 	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER

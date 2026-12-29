@@ -27,8 +27,10 @@ const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const BeltVerifyStats := preload("res://scripts/world/belt_verify_stats.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const ReplayHash := preload("res://scripts/debug/replay_hash.gd")
 
 const NATIVE_CLASS := "BeltLinesNative"
+const NATIVE_NEEDS := [NATIVE_CLASS, "BeltAsksNative"]  # an older library may lack the later one
 ## --belt-engine=v1|v2 (v2, the default from 0.3.3; v1 the Permanent fallback). Read once at start (not live: switching moves every network).
 static var engine_v2 := true
 ## True after read_flags() has loaded startup CLI flags; prevents periodic callers (e.g. Bridge._send_hello) from clobbering set_live().
@@ -169,6 +171,16 @@ static var drain_tier := true
 ## --belt-v2-join-speed=off: a side item joining a faster main lane lands by the side lane's step (model.py's rule, the
 ## G8 pairs 18% item-ticks off on some faster-main layouts); on (default): by the main lane's, measured on every tier pair
 static var join_speed := true
+## --belt-v2-ug-join=on: a side belt's item joins an underground's visible half by the measured rule (docs/BELT-RULES.md
+## section 5); off (default): it waits at its lane's end until the game says it went in
+static var ug_join := false
+## --belt-v2-side-back=on: a read of a side belt that still has an item the client already let onto the belt it feeds moves
+## it back; off: such an item is lost when the side belt's read comes before the other belt's.
+static var side_back := false
+## --belt-v2-side-step=on: a side item landing on a belt of another speed goes on by what is left of its step times the two
+## speeds' ratio, rounded down, and an item exactly level with the side lane is in its way (measured, docs/BELT-RULES.md
+## section 5); off: by --belt-v2-join-speed, and such an item isn't.
+static var side_step := false
 ## --belt-v2-tier-limit=old: at a tier change whose slower line's tail is in the way, the engine converted the leftover
 ## step from the place already limited by that tail, so the item landed 4-8 too far back and the packed tail behind it
 ## with it; on (default): converted from the item's free step, then limited (G1 two_tier: every speed-down join exact).
@@ -197,6 +209,12 @@ static var gone_all := false
 ## (--belt-v2-gone-backdate=on|off, bus round 9) an input read's crossing dated by the next item's walk: it crossed
 ## (64 - the read front's place) / speed ticks before the read (with --belt-v2-fate-past-hold); off: at the read
 static var gone_backdate := false
+## (--belt-v2-cross-kept=on|off) an item a splitter input's read still shows on the input had not crossed by that read: a
+## crossing the engine made by itself is taken back, unless its picture is out already (drawn_tick)
+static var cross_kept := false
+## (--belt-v2-cross-date=on|off, with cross-kept) items gone from a splitter's input between two reads: each gets the
+## latest tick both reads allow instead of the first one alone the read's
+static var cross_date := false
 ## (--belt-v2-hold-keep-ticks=<n>, bus round 8) the keep rule by time: a read whose front is still walking up from a slot
 ## back, under n ticks of its line's speed after a crossing, ends the hold; 0 = by place (--belt-v2-hold-keep-pos)
 static var hold_keep_ticks := 0
@@ -242,7 +260,7 @@ static var ef_order_held := true
 static var ef_no_cap := true
 ## (--belt-v2-ef-hold-obs=on|off, default off) while BeltLinesNative.has_ef_pending(), defer queuing next observe_wire_async in _held.
 static var ef_hold_obs := false
-## (--belt-v2-ef-handback-seed=on|off, Compatibility, default on, owner bp-fix-frozen-client, graduate 0.3.4)
+## (no switch any more) 
 ## On -2 FLOW handback (ticks > 0), seed front_seen[key].tick = start + ticks so sink_quiet_out = 7 guards END_SINK.
 static var ef_handback_seed := true
 ## (--belt-v2-ef-sync-join=<ticks>, default 0) use sync schedule() only for the first N ticks after join/rebuild.
@@ -288,6 +306,10 @@ static var sink_guess_backdate := true
 ## END_SINK boundary lanes from assuming sink_free=true or keeping stale front_seen across rebuilds until draining
 ## is observed; on restores legacy optimistic sink_free=true guessing.
 static var sink_guess_new := false
+## --belt-v2-sink-hold-rebuild=on|off: Experimental switch (default on = as before), only with sink-guess-new off; on holds every
+## non-loader lane leading out at each rebuild of the lines till a read confirms it drains, a moving one too (packed belts piled up
+## at chunk edges). off: such a lane keeps moving.
+static var sink_hold_rebuild := true
 ## --belt-v2-sink-trace=<file>: the engine appends one text line per start guess, keep, sink read and hold/let-go to the file (a debugging
 ## trace for the station S shift storm); empty (default) = none
 static var sink_trace := ""
@@ -523,6 +545,17 @@ static var row_holds := true
 ## free = OBS_ROW only ends old holds, never opens HOLD_OPEN (rely on SplitSide::cross() + OBS_HELD + ABSENT_OUT);
 ## off = legacy BUS_ROW_HOLDS.
 static var row_flow := true
+## --belt-v2-names-leave=on|off (off by default = before; docs/SWITCHES.md has the numbers for and against): a packed run renamed by places: names that leave it at one end don't come back at the other, those places
+## get unknown names
+static var names_leave := false
+## --belt-v2-shift-room=on|off (off by default = before; docs/SWITCHES.md has the numbers for and against): the room a read's shift backwards tears into a packed run is filled
+static var shift_room := false
+## --belt-v2-stand-fill=on|off (off by default = before; docs/SWITCHES.md): a belt read twice with the same items at the same
+## places shows that the lane stood: the room ahead of them is filled
+static var stand_fill := false
+## --belt-v2-ring-far=on|off (on by default, off = 0.3.4; docs/SWITCHES.md): a full loop of belts is not moved as a whole by the
+## distance of a name that is wrong, only the belt that was read is written
+static var ring_far := true
 static var row_flow_adaptive := false
 static var row_flow_free := false
 static var row_flow_stand := false
@@ -536,6 +569,13 @@ static var no_stack := true
 ## --belt-v2-packed-quiet=<n>|off (wave 2/3; default 48 in 1/256 tile, 0/off = disabled): suppress small sub-threshold
 ## phase shifts (|d| <= n or |r| <= n) on packed splitter-input / joined splitter-input bus chains (0 untch).
 static var packed_quiet := 48
+static var take_side := true
+static var take_part := true
+## (--belt-v2-take-order=old|game, old default = as before) game: a hand's item is chosen after the tick's belt walk, as the
+## game does it; old: from the belt as it stood the tick before (an item that rolled in on the pick's tick is never the one taken)
+static var take_order_game := false
+## --belt-v2-put-side=on|off (off by default: right by the game, but no recording gained by it): a hand's put with no spot learned goes on the lane the game puts on
+static var put_side := false
 ## --belt-v2-shift-quiet=<n>|off (alt/v2s-stS; default 8 in 1/256 tile, 0/off = before): a read whose items are all the
 ## engine's and all off by the same |d| <= n is not a shift (a sub-tick phase after a splitter hand-over).
 static var shift_quiet := 0
@@ -545,54 +585,70 @@ static var wall_quiet := 4
 ## --belt-v2-shift-no-overlap=on|off (default on): ignore covered-item anchors on the read piece inside shift_span and
 ## drop unshifted/stale items colliding within < GAP of shifted/added OUT_SHIFT targets.
 static var shift_no_overlap := true
-## (--belt-v2-whole-carry-guard=on|off, Experimental, default on, grad 0.3.4): restore keep_move [0, L.length) +
+## (no switch any more) restore keep_move [0, L.length) +
 ## >= GAP/2 collision guard on OUT_WHOLE off-piece carries.
 static var whole_carry_guard := true
-## (--belt-v2-sink-shift-cap=on|off, Experimental, default on, grad 0.3.4): cap interior non-loader END_SINK packed
+## (no switch any more) cap interior non-loader END_SINK packed
 ## shifts far beyond normal travel (d < -max(4*GAP, 12*speed), all.front().place + d < 0, pi != front) without
 ## running try_packed() OUT_RELABEL on END_SINK; skip BUS_SHIFT_FRONT+FILL together only on unheld unobserved non-loader END_SINK.
 static var sink_shift_cap := true
-## (--belt-v2-sink-shift-rehold=on|off, Experimental, owner belt-v2, default on, grad 0.3.4): allow EV_SINK(mode=0)
+## (no switch any more) allow EV_SINK(mode=0)
 ## re-hold on non-loader END_SINK when a packed shift is an exact whole-slot backward shift (d >= GAP, d % GAP == 0,
 ## E.size() >= 2, R.size() == E.size(), matched shifted items) even with non-empty xs/ms (stop-go front shift).
 static var sink_shift_rehold := true
-## (--belt-v2-sink-mid-free=on|off, Experimental, default on, grad 0.3.4): free a held END_SINK SHAPE_LOADER line when
+## (no switch any more) free a held END_SINK SHAPE_LOADER line when
 ## a packed read on an interior piece shows block-0 items moving strictly forward.
 static var sink_mid_free := true
 ## (--belt-v2-row-flow-bp=on|off, Experimental, default off, grad 0.3.4): on OBS_ROW with row_flow=on, suppress
 ## deferred o.tick + 7 HOLD_OPEN when all valid target outputs are verified free-flowing (default off: falsifier
 ## regressed place% +0.028 pp on bus-stand-v2).
 static var row_flow_bp := false
-## (--belt-v2-cross-piece-ask=on|off, Experimental, default on, grad 0.3.4): enqueue lvl=5 ask when OUT_WHOLE /
+## (no switch any more) enqueue lvl=5 ask when OUT_WHOLE /
 ## OUT_SHIFT empties or pulls items from an unread same-line piece Q not covered in the same batch.
 static var cross_piece_ask := true
-## (--belt-v2-rw-coalesce=on|off, Diagnostic, default off, grad 0.3.4): coalesce log_rewrites() per (tick, key)
+## (no switch any more) coalesce log_rewrites() per (tick, key)
 ## within a batch before emitting to st.rw.
 static var rw_coalesce := false
-## (--belt-v2-pc-escalate=on|off, Experimental, default on, grad 0.3.4): prevent premature _inflight_asks erase on
+## (no switch any more) prevent premature _inflight_asks erase on
 ## unverified pc, require t_pc > sent, preserve attempts across escalation, and emit lvl=5 on UID/pf/hash mismatch.
 static var pc_escalate := true
-## (--belt-v2-temp-ttl=<ticks>|off, Experimental, default 240, grad 0.3.4): track first-seen tick per unresolved
+## (no switch any more) track first-seen tick per unresolved
 ## PROV_TEMP UID; once persistent >= temp_ttl ticks, emit a deduplicated throttled lvl=5 ask for its holding piece.
 static var temp_ttl := 240
-## (--belt-v2-hidden-gap=on|off, Experimental, default on, grad 0.3.4): allow observed_gap on over-capacity
+## (no switch any more) allow observed_gap on over-capacity
 ## SHAPE_HIDDEN pieces (e.g. len=256 kind=4 lines carrying 20 items spaced 12..13) and preserve across rebuild/compose.
 static var hidden_gap := true
-## (--belt-v2-ew-budget=on|off, Experimental, default on, grad 0.3.4): bound isolated ew (OBS_WALL) front-UID
+## (no switch any more) bound isolated ew (OBS_WALL) front-UID
 ## transitions on non-loader END_SINK lines to a 1-slot EV_SINK(mode=2) budget instead of unbounded mode=1.
 static var ew_budget := true
-## (--belt-v2-packed-no-dup=on|off, Experimental, default on, grad 0.3.4): in try_packed(), skip slots whose
+## (--belt-v2-creep-budget=on|off, Compatibility, default on): a lane leading out of the loaded belts that a read shows
+## creeping (slower than half the belt's speed since the read before) goes only as far as that read shows; off = it runs free.
+static var creep_budget := true
+static var edge_names := true
+## (no switch any more) in try_packed(), skip slots whose
 ## shift source src = q + k is already placed by R (rset) instead of minting duplicate temp_uid()s.
 static var packed_no_dup := true
-## (--belt-v2-same-line-keep=on|off, Experimental, default on, grad 0.3.4): in handle_same_line_case_b(),
+## (no switch any more) in handle_same_line_case_b(),
 ## preserve unread packed same-line neighbor item count via temp_uid() + lvl=5 ask when displaced < stolen.
 static var same_line_keep := true
-## (--belt-v2-ring-wrap=on|off, Experimental, default on, grad 0.3.4): on closed loops (L.next_line == li),
+## (no switch any more) on closed loops (L.next_line == li),
 ## normalize shift deltas to shortest signed ring delta mod L.length and wrap shifted places mod L.length.
 static var ring_wrap := true
 ## --belt-v2-row-mid=<percent>|on|off (v2s-frz; default 25; 0/off = before): an OBS_ROW naming a new front lets the old front cross that percent
 ## of the way from the row's `since` to the row's tick (on = 50) instead of right after `since`.
 static var row_mid := 25
+## --belt-v2-row-since-max=<ticks>|off (Compatibility, default 6; off/0 = before): a splitter row's `since` (when the old front was
+## last seen) counts as at most this many ticks old, so a front the bridge hadn't read for a while doesn't let the belt run free.
+static var row_since_max := 6
+## --belt-v2-asks-each-job=on|off (Compatibility, default on; off = before): the lanes the engine wants read again are handed
+## over with each finished job. Before, they could be taken only while the engine's thread was idle: with a big base in view
+## that is almost never, so they piled up for minutes and then 10,000 were asked for in one frame. Only lanes in view
+## (`ask_view`), at most ASKS_A_TAKE of them at a time: the rest is let go. Seven in ten were for belts nobody sees, and
+## asking for them all cost the game 0.5 ms a tick without a gap fewer; a lane still wrong is wanted again.
+static var asks_each_job := true
+const ASKS_A_TAKE := 128
+## The ground in view, in tiles (belt_items.gd, once a job); without an area every lane counts as in view.
+var ask_view := Rect2()
 ## --belt-v2-capture-coalesce=<ticks>|off (v2-bus-frozen; default 24, off/0 = before): with --belt-v2-async a job with more
 ## plain jobs queued behind it leaves the drawing's capture to the next one while that one's capture still reaches back
 ## within <ticks> of the tables' tick (BeltLinesNative.set_capture_coalesce; at most the rewind window - 4). On the bus
@@ -615,7 +671,7 @@ var _reask := {}  # key -> the tick its re-ask is due (load_reask)
 ## Keys asked by load_reask since the caller last cleared it (the fixture test answers these).
 var reask_sent := {}
 var _fresh_more := {}  # key -> [[tick, items], ..] (fresh_reads_all) a fresh piece's newer reads of this update
-const BUS_FIX_NAMES := {"sink-keep": 1, "relabel-line": 2, "relabel-swap": 4, "read-rekind": 8, "temp-back": 16, "rekind-shift": 32, "rekind-ahead": 64, "rekind-best": 128, "shift-front": 256, "shift-fill": 512, "row-fates": 1024, "row-fates-since": 2048, "row-holds": 4096, "row-flow": 8192, "shift-packed": 16384, "no-stack": 32768, "row-flow-free": 65536, "row-flow-stand": 131072, "row-flow-adaptive": 262144}
+const BUS_FIX_NAMES := {"sink-keep": 1, "relabel-line": 2, "relabel-swap": 4, "read-rekind": 8, "temp-back": 16, "rekind-shift": 32, "rekind-ahead": 64, "rekind-best": 128, "shift-front": 256, "shift-fill": 512, "row-fates": 1024, "row-fates-since": 2048, "row-holds": 4096, "row-flow": 8192, "shift-packed": 16384, "no-stack": 32768, "row-flow-free": 65536, "row-flow-stand": 131072, "row-flow-adaptive": 262144, "row-hint-fronts": 524288, "row-teach": 1048576, "wall-rename": 2097152, "read-slip": 4194304, "names-leave": 8388608, "shift-far": 16777216, "shift-touch": 33554432, "shift-room": 67108864, "stand-fill": 134217728, "ring-far": 268435456}
 const LOG_MSEC := 30000
 ## A lane asked for again (`bre`) at most once in this many ticks.
 const ASK_TICKS := 60
@@ -786,6 +842,9 @@ static func read_flags(args: PackedStringArray) -> void:
 	ring_shift = 3
 	drain_tier = true
 	join_speed = true
+	ug_join = Switches.on_in(args, "--belt-v2-ug-join", false)
+	side_back = Switches.on_in(args, "--belt-v2-side-back", false)
+	side_step = Switches.on_in(args, "--belt-v2-side-step", false)
 	tier_limit = true
 	hold_front = false
 	hold_end_all = true
@@ -794,6 +853,8 @@ static func read_flags(args: PackedStringArray) -> void:
 	hold_keep_any = true
 	gone_all = false
 	gone_backdate = false
+	cross_kept = false
+	cross_date = false
 	hold_keep_ticks = 0
 	hold_trickle = false
 	in_prio_game = true
@@ -814,6 +875,7 @@ static func read_flags(args: PackedStringArray) -> void:
 	sink_start_free = false
 	sink_guess_backdate = true
 	sink_guess_new = false
+	sink_hold_rebuild = true
 	sink_trace = ""
 	put_backdate = true
 	new_backdate = 12
@@ -878,9 +940,17 @@ static func read_flags(args: PackedStringArray) -> void:
 	row_flow_adaptive = false
 	row_flow_free = false
 	row_flow_stand = false
+	names_leave = false
+	shift_room = false
+	stand_fill = false
+	ring_far = true
 	shift_packed = true
 	no_stack = true
 	packed_quiet = 48
+	take_side = true
+	take_part = true
+	take_order_game = false
+	put_side = false
 	shift_quiet = 0
 	wall_quiet = 4
 	shift_no_overlap = true
@@ -895,10 +965,14 @@ static func read_flags(args: PackedStringArray) -> void:
 	temp_ttl = 240
 	hidden_gap = true
 	ew_budget = true
+	creep_budget = true
+	edge_names = true
 	packed_no_dup = true
 	same_line_keep = true
 	ring_wrap = true
 	row_mid = 25
+	row_since_max = 6
+	asks_each_job = true
 	capture_coalesce = 24
 	fresh_reads_all = true
 	load_reask = 0
@@ -949,6 +1023,14 @@ static func read_flags(args: PackedStringArray) -> void:
 			_bus_flag("row-flow-adaptive", rfv == "adaptive")
 			_bus_flag("row-flow-free", rfv == "free")
 			_bus_flag("row-flow-stand", rfv == "stand")
+		elif a.begins_with("--belt-v2-names-leave="):
+			_bus_flag("names-leave", a.get_slice("=", 1) == "on")
+		elif a.begins_with("--belt-v2-shift-room="):
+			_bus_flag("shift-room", a.get_slice("=", 1) == "on")
+		elif a.begins_with("--belt-v2-stand-fill="):
+			_bus_flag("stand-fill", a.get_slice("=", 1) == "on")
+		elif a.begins_with("--belt-v2-ring-far="):
+			_bus_flag("ring-far", a.get_slice("=", 1) != "off")
 		elif a.begins_with("--belt-v2-shift-packed="):
 			_bus_flag("shift-packed", a.get_slice("=", 1) != "off")
 		elif a.begins_with("--belt-v2-no-stack="):
@@ -962,6 +1044,8 @@ static func read_flags(args: PackedStringArray) -> void:
 			sink_guess_backdate = a.get_slice("=", 1) != "off"
 		elif a.begins_with("--belt-v2-sink-guess-new="):
 			sink_guess_new = a.get_slice("=", 1) == "on"
+		elif a.begins_with("--belt-v2-sink-hold-rebuild="):
+			sink_hold_rebuild = a.get_slice("=", 1) != "off"
 		elif a.begins_with("--belt-v2-sink-trace="):
 			sink_trace = a.substr(a.find("=") + 1)
 		elif a.begins_with("--belt-v2-must-room="):
@@ -980,6 +1064,10 @@ static func read_flags(args: PackedStringArray) -> void:
 		elif a.begins_with("--belt-v2-row-mid="):
 			var rmv := a.get_slice("=", 1)
 			row_mid = 0 if rmv == "off" else (50 if rmv == "on" else clampi(rmv.to_int(), 0, 100))
+		elif a.begins_with("--belt-v2-row-since-max="):
+			row_since_max = maxi(0, a.get_slice("=", 1).to_int())  # (off: 0)
+		elif a.begins_with("--belt-v2-asks-each-job="):
+			asks_each_job = a.get_slice("=", 1) != "off"
 		elif a.begins_with("--belt-v2-shift-front="):
 			_bus_flag("shift-front", a.get_slice("=", 1) != "off")
 			_bus_flag("shift-fill", a.get_slice("=", 1) == "fill")
@@ -1212,6 +1300,10 @@ static func read_flags(args: PackedStringArray) -> void:
 			drop_now = true
 		elif a == "--belt-v2-drop-now=off":
 			drop_now = false
+		elif a == "--belt-v2-take-order=game" or a == "--belt-v2-take-order=old":
+			take_order_game = a.ends_with("=game")
+		elif a.begins_with("--belt-v2-put-side="):
+			put_side = a.get_slice("=", 1) == "on"
 		elif a == "--belt-v2-predict-takes=on":
 			predict_takes = true
 		elif a == "--belt-v2-predict-takes=off":
@@ -1240,10 +1332,6 @@ static func read_flags(args: PackedStringArray) -> void:
 			ef_hold_obs = true
 		elif a == "--belt-v2-ef-hold-obs=off":
 			ef_hold_obs = false
-		elif a == "--belt-v2-ef-handback-seed" or a == "--belt-v2-ef-handback-seed=on":
-			ef_handback_seed = true
-		elif a == "--belt-v2-ef-handback-seed=off":
-			ef_handback_seed = false
 		elif a.begins_with("--belt-v2-ef-sync-join="):
 			var jsv := a.get_slice("=", 1)
 			ef_sync_join = 0 if jsv == "off" else maxi(0, jsv.to_int())
@@ -1251,6 +1339,10 @@ static func read_flags(args: PackedStringArray) -> void:
 			gone_backdate = true
 		elif a == "--belt-v2-gone-backdate=off":
 			gone_backdate = false
+		elif a == "--belt-v2-cross-kept=on" or a == "--belt-v2-cross-kept=off":
+			cross_kept = a.ends_with("=on")
+		elif a == "--belt-v2-cross-date=on" or a == "--belt-v2-cross-date=off":
+			cross_date = a.ends_with("=on")
 		elif a == "--belt-v2-gone-all=on":
 			gone_all = true
 		elif a == "--belt-v2-gone-all=off":
@@ -1340,36 +1432,10 @@ static func read_flags(args: PackedStringArray) -> void:
 			lane_splitter_v2 = a.get_slice("=", 1) != "off"
 		elif a.begins_with("--belt-v2-linked-belt="):
 			linked_belt_v2 = a.get_slice("=", 1) != "off"
-		elif a == "--belt-v2-whole-carry-guard=on" or a == "--belt-v2-whole-carry-guard=off":
-			whole_carry_guard = a.ends_with("=on")
-		elif a == "--belt-v2-sink-shift-cap=on" or a == "--belt-v2-sink-shift-cap=off":
-			sink_shift_cap = a.ends_with("=on")
-		elif a == "--belt-v2-sink-shift-rehold=on" or a == "--belt-v2-sink-shift-rehold=off":
-			sink_shift_rehold = a.ends_with("=on")
-		elif a == "--belt-v2-sink-mid-free=on" or a == "--belt-v2-sink-mid-free=off":
-			sink_mid_free = a.ends_with("=on")
 		elif a == "--belt-v2-row-flow-bp=on" or a == "--belt-v2-row-flow-bp=off":
 			row_flow_bp = a.ends_with("=on")
-		elif a == "--belt-v2-cross-piece-ask=on" or a == "--belt-v2-cross-piece-ask=off":
-			cross_piece_ask = a.ends_with("=on")
-		elif a == "--belt-v2-rw-coalesce=on" or a == "--belt-v2-rw-coalesce=off":
-			rw_coalesce = a.ends_with("=on")
-		elif a == "--belt-v2-pc-escalate=on" or a == "--belt-v2-pc-escalate=off":
-			pc_escalate = a.ends_with("=on")
-		elif a == "--belt-v2-temp-ttl=off":
-			temp_ttl = 0
-		elif a.begins_with("--belt-v2-temp-ttl="):
-			temp_ttl = maxi(0, a.get_slice("=", 1).to_int())
-		elif a == "--belt-v2-hidden-gap=on" or a == "--belt-v2-hidden-gap=off":
-			hidden_gap = a.ends_with("=on")
-		elif a == "--belt-v2-ew-budget=on" or a == "--belt-v2-ew-budget=off":
-			ew_budget = a.ends_with("=on")
-		elif a == "--belt-v2-packed-no-dup=on" or a == "--belt-v2-packed-no-dup=off":
-			packed_no_dup = a.ends_with("=on")
-		elif a == "--belt-v2-same-line-keep=on" or a == "--belt-v2-same-line-keep=off":
-			same_line_keep = a.ends_with("=on")
-		elif a == "--belt-v2-ring-wrap=on" or a == "--belt-v2-ring-wrap=off":
-			ring_wrap = a.ends_with("=on")
+		elif a == "--belt-v2-creep-budget=on" or a == "--belt-v2-creep-budget=off":
+			creep_budget = a.ends_with("=on")
 
 
 ## Reads startup flags only if read_flags() has not yet run (so periodic callers do not overwrite live toggles).
@@ -1382,16 +1448,25 @@ static func read_flags_once(args: PackedStringArray) -> void:
 static func wanted() -> bool:
 	if not engine_v2:
 		return false
-	if not ClassDB.class_exists(NATIVE_CLASS):
-		push_warning("belt-v2: --belt-engine=v2 needs the native library (BeltLinesNative): v1 runs")
+	var missing := missing_native()
+	if missing != "":
+		push_warning("belt-v2: --belt-engine=v2 needs the native library (%s): v1 runs" % missing)
 		return false
 	return true
+
+
+## The first class of `needs` that the native library loaded hasn't got, "" when they are all there.
+static func missing_native(needs: Array = NATIVE_NEEDS) -> String:
+	for needed: String in needs:
+		if not ClassDB.class_exists(needed):
+			return needed
+	return ""
 
 
 ## Whether Belt v2 is active for `args` (default Switches.args()): true by default and with `--belt-engine=v2` (or `engine_v2`
 ## read as true without a later `--belt-engine=v1`) and the native library present; false with `--belt-engine=v1`.
 static func v2_active_for(args: PackedStringArray = Switches.args()) -> bool:
-	if not NativeLibrary.ensure():
+	if not NativeLibrary.ensure() or missing_native() != "":
 		return false
 	var v2 := engine_v2
 	for a: String in args:
@@ -1423,6 +1498,8 @@ func _init() -> void:
 		_rt.call("set_stopped_v2", stopped_v2)
 	if _rt.has_method("set_lane_splitter_v2"):
 		_rt.call("set_lane_splitter_v2", lane_splitter_v2)
+	if _rt.has_method("set_ug_join"):
+		_rt.call("set_ug_join", ug_join)
 	if _rt.has_method("set_linked_belt_v2"):
 		_rt.call("set_linked_belt_v2", linked_belt_v2)
 	_has_async = eng.has_method("observe_wire_async")
@@ -1446,6 +1523,8 @@ func _init() -> void:
 		eng.call("set_scoped_order", scoped_order)
 	if eng.has_method("set_scoped_events"):
 		eng.call("set_scoped_events", scoped_events)
+	if eng.has_method("set_take_after_walk"):
+		eng.call("set_take_after_walk", take_order_game)
 	if eng.has_method("set_sched_order"):
 		eng.call("set_sched_order", sched_order)
 
@@ -1473,6 +1552,9 @@ func _init() -> void:
 		eng.call("set_drain_tier", drain_tier)
 	if eng.has_method("set_join_speed"):
 		eng.call("set_join_speed", join_speed)
+	if eng.has_method("set_side_back"):
+		eng.call("set_side_back", side_back)
+		eng.call("set_side_step", side_step)
 	if eng.has_method("set_tier_join_free"):
 		eng.call("set_tier_join_free", tier_limit)
 	if eng.has_method("set_hold_front"):
@@ -1495,6 +1577,8 @@ func _init() -> void:
 		eng.call("set_sink_guess_backdate", sink_guess_backdate)
 	if eng.has_method("set_sink_guess_new"):
 		eng.call("set_sink_guess_new", sink_guess_new)
+	if eng.has_method("set_sink_hold_rebuild"):
+		eng.call("set_sink_hold_rebuild", sink_hold_rebuild)
 	if eng.has_method("set_sink_trace") and sink_trace != "":
 		eng.call("set_sink_trace", sink_trace)
 	if eng.has_method("set_must_room"):
@@ -1509,6 +1593,10 @@ func _init() -> void:
 		eng.call("set_in_prio_game", in_prio_game)
 	if eng.has_method("set_gone_backdate"):
 		eng.call("set_gone_backdate", gone_backdate)
+	if eng.has_method("set_cross_kept"):
+		eng.call("set_cross_kept", cross_kept)
+	if eng.has_method("set_cross_date"):
+		eng.call("set_cross_date", cross_date)
 	if eng.has_method("set_gone_all"):
 		eng.call("set_gone_all", gone_all)
 	if eng.has_method("set_put_backdate"):
@@ -1588,6 +1676,11 @@ func _init() -> void:
 		eng.call("set_outprio_simple", outprio == "simple")
 	if eng.has_method("set_bus_fix"):
 		eng.call("set_bus_fix", bus_fix_mask())
+	if eng.has_method("set_hsw_take_side"):
+		eng.call("set_hsw_take_side", take_side)
+		eng.call("set_hsw_put_side", put_side)
+	if eng.has_method("set_hsw_take_part"):
+		eng.call("set_hsw_take_part", take_part)
 	if eng.has_method("set_packed_quiet"):
 		eng.call("set_packed_quiet", packed_quiet)
 	if eng.has_method("set_shift_quiet"):
@@ -1618,6 +1711,10 @@ func _init() -> void:
 		eng.call("set_hidden_gap", hidden_gap)
 	if eng.has_method("set_ew_budget"):
 		eng.call("set_ew_budget", ew_budget)
+	if eng.has_method("set_creep_budget"):
+		eng.call("set_creep_budget", creep_budget)
+	if eng.has_method("set_edge_names"):
+		eng.call("set_edge_names", edge_names)
 	if eng.has_method("set_packed_no_dup"):
 		eng.call("set_packed_no_dup", packed_no_dup)
 	if eng.has_method("set_same_line_keep"):
@@ -1626,6 +1723,10 @@ func _init() -> void:
 		eng.call("set_ring_wrap", ring_wrap)
 	if eng.has_method("set_row_mid"):
 		eng.call("set_row_mid", row_mid)
+	if eng.has_method("set_row_since_max"):
+		eng.call("set_row_since_max", row_since_max)
+	if eng.has_method("set_asks_each_job"):
+		eng.call("set_asks_each_job", asks_each_job)
 
 
 ## (M2 bus round) one bus switch by name, on or off
@@ -1665,6 +1766,14 @@ static func _bus_flag(name: String, on: bool) -> void:
 			row_flow_free = on
 		"row-flow-stand":
 			row_flow_stand = on
+		"names-leave":
+			names_leave = on
+		"shift-room":
+			shift_room = on
+		"stand-fill":
+			stand_fill = on
+		"ring-far":
+			ring_far = on
 		"shift-packed":
 			shift_packed = on
 		"no-stack":
@@ -1708,6 +1817,20 @@ static func bus_fix_mask() -> int:
 		m |= int(BUS_FIX_NAMES["row-flow-free"])
 	if row_flow_stand:
 		m |= int(BUS_FIX_NAMES["row-flow-stand"])
+	m |= int(BUS_FIX_NAMES["row-hint-fronts"])
+	m |= int(BUS_FIX_NAMES["row-teach"])
+	m |= int(BUS_FIX_NAMES["wall-rename"])
+	m |= int(BUS_FIX_NAMES["read-slip"])
+	if names_leave:
+		m |= int(BUS_FIX_NAMES["names-leave"])
+	if shift_room:
+		m |= int(BUS_FIX_NAMES["shift-room"])
+	if stand_fill:
+		m |= int(BUS_FIX_NAMES["stand-fill"])
+	if ring_far:
+		m |= int(BUS_FIX_NAMES["ring-far"])
+	m |= int(BUS_FIX_NAMES["shift-far"])
+	m |= int(BUS_FIX_NAMES["shift-touch"])
 	if shift_packed:
 		m |= int(BUS_FIX_NAMES["shift-packed"])
 	if no_stack:
@@ -1863,6 +1986,8 @@ func _needs_idle(parts: Array) -> bool:
 
 
 func route_now(parts: Array) -> Array:
+	if ReplayHash.on:
+		ReplayHash.given("bs%d" % parts.size(), [parts])
 	if _sync_inflight:
 		eng.call("wait")
 		_take_sync()
@@ -1985,12 +2110,24 @@ func route_now(parts: Array) -> Array:
 	var dem_n := int(_rt.call("demoted_count"))
 	if sync_async and hold_busy and _async() and v2_changed and dem_n == 0 and debug_key < 0 and patch_mode == 1 \
 			and bool(_rt.call("pc_ok")) and eng.has_method("patch_async") and int(eng.call("line_count")) > 0:
+		var pre_pushed := {}
+		if meta_sink.is_valid():
+			var pre_keys_a: PackedInt64Array = _rt.call("changed_keys")
+			if not pre_keys_a.is_empty():
+				meta_sink.call(Array(pre_keys_a))
+				for pk: int in pre_keys_a:
+					pre_pushed[pk] = true
 		var tpa0 := Time.get_ticks_usec()
 		var pr: Array = eng.call("run_patch_async", _rt, k, _jn, outprio == "observed", snap_tick, load_reask)
 		var pkeys_a: PackedInt64Array = pr[0]
 		patch_keys = pkeys_a
 		if meta_sink.is_valid() and not pkeys_a.is_empty():
-			meta_sink.call(Array(pkeys_a))
+			var rem_a: Array = []
+			for pk: int in pkeys_a:
+				if not pre_pushed.has(pk):
+					rem_a.append(pk)
+			if not rem_a.is_empty():
+				meta_sink.call(rem_a)
 		if int(pr[3]) != 0:
 			counters["junction_skips"] = int(counters.get("junction_skips", 0)) + 1
 		else:
@@ -2029,6 +2166,13 @@ func route_now(parts: Array) -> Array:
 	# 6. v2 made again where its lanes changed
 	var tpa := Time.get_ticks_usec()
 	if v2_changed:
+		var pre_pushed_s := {}
+		if meta_sink.is_valid() and patch_mode == 1:
+			var pre_keys_s: PackedInt64Array = _rt.call("changed_keys")
+			if not pre_keys_s.is_empty():
+				meta_sink.call(Array(pre_keys_s))
+				for pk: int in pre_keys_s:
+					pre_pushed_s[pk] = true
 		var sr_sync: Array = eng.call("run_v2_sync", _rt, k, _jn, outprio == "observed", snap_tick, patch_mode, load_reask, debug_key)
 		var did := int(sr_sync[0])
 		counters["lines"] = int(sr_sync[1])
@@ -2050,7 +2194,12 @@ func route_now(parts: Array) -> Array:
 		else:
 			patch_keys = pkeys
 			if meta_sink.is_valid() and not pkeys.is_empty():
-				meta_sink.call(Array(pkeys))
+				var rem_s: Array = []
+				for pk: int in pkeys:
+					if not pre_pushed_s.has(pk):
+						rem_s.append(pk)
+				if not rem_s.is_empty():
+					meta_sink.call(rem_s)
 			counters["patches"] += 1
 			counters["patch_pieces"] += pkeys.size()
 			patch_gen += 1
@@ -2072,9 +2221,10 @@ func route_now(parts: Array) -> Array:
 	var tend := Time.get_ticks_usec()
 	if tend - t0 > 33000 and _slow_routes < 10:
 		_slow_routes += 1
-		print("[belt-v2] update on the main thread %.1f ms: before collect %.1f, collect %.1f, observe %.1f, patch/rebuild %.1f, v1 %.1f (lines %d, v2 changed %s, moved to v1 %d)" % [
-			float(tend - t0) / 1000.0, float(tcol - t0) / 1000.0, float(tob - tcol) / 1000.0, float(tpa - tob) / 1000.0,
-			float(tv1 - tpa) / 1000.0, float(tend - tv1) / 1000.0, int(eng.call("line_count")), str(v2_changed), dem_n])
+		if not Switches.pipe_warm_complete() or log_periodic:
+			print("[belt-v2] update on the main thread %.1f ms: before collect %.1f, collect %.1f, observe %.1f, patch/rebuild %.1f, v1 %.1f (lines %d, v2 changed %s, moved to v1 %d)" % [
+				float(tend - t0) / 1000.0, float(tcol - t0) / 1000.0, float(tob - tcol) / 1000.0, float(tpa - tob) / 1000.0,
+				float(tv1 - tpa) / 1000.0, float(tend - tv1) / 1000.0, int(eng.call("line_count")), str(v2_changed), dem_n])
 	counters["usec"] += Time.get_ticks_usec() - t0
 	counters["usec_max"] = maxi(int(counters["usec_max"]), Time.get_ticks_usec() - t0)
 	return v1_parts
@@ -2233,6 +2383,8 @@ func process(now_msec: int) -> void:
 		var tb := Time.get_ticks_usec()
 		var is_busy := bool(eng.call("busy"))
 		_pt("busy", tb)
+		if ReplayHash.on:
+			ReplayHash.given("busy" if is_busy else "idle", [newest])
 		if is_busy:
 			pass  # (the worker steps to its update's tick itself)
 		else:
@@ -2246,6 +2398,8 @@ func process(now_msec: int) -> void:
 			var cur_t := tick_nowait() if step_async else int(eng.call("tick"))
 			_pt("tick_done", ttd)
 			var behind := newest >= 0 and cur_t < newest
+			if behind and ReplayHash.on:
+				ReplayHash.given("behind", [cur_t])
 			if behind:
 				var tsq := Time.get_ticks_usec()
 				if step_async and eng.has_method("observe_wire_async"):
@@ -2401,6 +2555,10 @@ func log_summary_once() -> bool:
 		return false
 	_shutdown_logged = true
 	print(log_line())
+	if Switches.pipe_warm_complete() and not edge_log and not log_periodic and _ef_wait_n > 0:
+		var ef_line := ef_wait_line()
+		if ef_line != "":
+			print(ef_line)
 	return true
 
 
@@ -2560,85 +2718,28 @@ func _bump_ask_topo() -> void:
 
 
 func _clear_inflight_from_parts(parts: Array) -> void:
-	if _inflight_asks.is_empty():
-		return
-	for m: Dictionary in parts:
-		var raw_sl: Variant = m.get("sl")
-		if raw_sl is PackedInt64Array or raw_sl is Array:
-			var n_sl: int = raw_sl.size()
-			var i := 0
-			while i + 2 < n_sl:
-				var key := int(raw_sl[i])
-				var t_sl := int(raw_sl[i + 1])
-				var cnt := int(raw_sl[i + 2])
-				if cnt < 0 or i + 3 + cnt * 4 > n_sl:
-					break
-				if _inflight_asks.has(key):
-					var e_sl: Dictionary = _inflight_asks[key]
-					if t_sl >= int(e_sl["sent"]):
-						_inflight_asks.erase(key)
-				i += 3 + cnt * 4
-		var raw_gr: Variant = m.get("gr")
-		if raw_gr is PackedInt64Array or raw_gr is Array:
-			var n_gr: int = raw_gr.size()
-			var i := 0
-			while i + 5 < n_gr:
-				var t_gr := int(raw_gr[i + 1])
-				var key := int(raw_gr[i + 4])
-				var cnt := int(raw_gr[i + 5])
-				if cnt < 0 or i + 6 + cnt * 4 > n_gr:
-					break
-				if _inflight_asks.has(key):
-					var e_gr: Dictionary = _inflight_asks[key]
-					if t_gr >= int(e_gr["sent"]):
-						_inflight_asks.erase(key)
-				i += 6 + cnt * 4
-		var pc_tick_by_key: Dictionary = {}
-		var raw_pc: Variant = m.get("pc")
-		if raw_pc is PackedInt64Array or raw_pc is Array:
-			var n_pc: int = raw_pc.size()
-			for i in range(0, n_pc - 4, 5):
-				var k_pc := int(raw_pc[i])
-				var t_pc := int(raw_pc[i + 1])
-				pc_tick_by_key[k_pc] = maxi(int(pc_tick_by_key.get(k_pc, -1)), t_pc)
-				if _inflight_asks.has(k_pc):
-					var e_pc: Dictionary = _inflight_asks[k_pc]
-					if pc_escalate:
-						if int(e_pc["level"]) <= 3 and t_pc > int(e_pc["sent"]):
-							e_pc["pc_replied"] = true
-							e_pc["pc_tick"] = t_pc
-					elif int(e_pc["level"]) <= 3 and t_pc >= int(e_pc["sent"]):
-						_inflight_asks.erase(k_pc)
-		var raw_pu: Variant = m.get("pu")
-		if raw_pu is PackedInt64Array or raw_pu is Array:
-			var n_pu: int = raw_pu.size()
-			for i in range(0, n_pu - 2, 3):
-				var k_pu := int(raw_pu[i])
-				if _inflight_asks.has(k_pu):
-					var e_pu: Dictionary = _inflight_asks[k_pu]
-					var t_pu := int(pc_tick_by_key.get(k_pu, -1))
-					if pc_escalate:
-						if int(e_pu["level"]) <= 3 and t_pu > int(e_pu["sent"]):
-							e_pu["pc_replied"] = true
-							e_pu["pc_tick"] = t_pu
-					elif int(e_pu["level"]) <= 3 and t_pu >= int(e_pu["sent"]):
-						_inflight_asks.erase(k_pu)
-		var raw_dl: Variant = m.get("dl")
-		if raw_dl is PackedInt64Array or raw_dl is Array:
-			var n_dl: int = raw_dl.size()
-			for i in n_dl:
-				_inflight_asks.erase(int(raw_dl[i]))
+	if not _inflight_asks.is_empty():
+		_asks_native().call("clear_inflight", parts, _inflight_asks, pc_escalate)
 
 
-func _add_ask_candidate(candidates: Dictionary, order: Array, key: int, lvl: int) -> void:
-	if key <= 0 or not has_v2(key):
-		return
-	var c_lvl := clampi(lvl, 1, 5)
-	if candidates.has(key):
-		candidates[key] = maxi(int(candidates[key]), c_lvl)
-	else:
-		candidates[key] = c_lvl
-		order.append(key)
+## BeltAsksNative's static functions (belt_asks_native.h).
+static func _asks_native() -> Object:
+	if _asks_nat == null and NativeLibrary.ensure():
+		_asks_nat = ClassDB.instantiate(&"BeltAsksNative")
+	return _asks_nat
+
+
+static var _asks_nat: RefCounted = null
+
+
+## The engine's own requests (`flat`: key, level, ... with `leveled`, else keys), those that go out (asks_each_job).
+func _wire_asks(flat: PackedInt64Array, leveled: bool) -> PackedInt64Array:
+	var step := 2 if leveled else 1
+	if not asks_each_job or (flat.size() <= ASKS_A_TAKE * step and not ask_view.has_area()):
+		return flat
+	var out: PackedInt64Array = _asks_native().call("wire_asks", flat, leveled, _rt, ask_view, ASKS_A_TAKE)
+	counters["wire_asks_left"] = int(counters.get("wire_asks_left", 0)) + (flat.size() - out.size()) / step
+	return out
 
 
 func _collect_asks() -> Dictionary:
@@ -2654,13 +2755,13 @@ func _collect_asks() -> Dictionary:
 						reask_sent[key] = true
 						counters["reasked"] = int(counters.get("reasked", 0)) + 1
 		if _jn and eng.has_method("take_wire_asks"):
-			var wa: PackedInt64Array = eng.call("take_wire_asks")
+			var wa := _wire_asks(eng.call("take_wire_asks"), false)
 			for key: int in wa:
 				if has_v2(key) and k_since(key):
 					a.append(key)
 					counters["asked"] += 1
 		if det_split and eng.has_method("take_wire_asks_leveled"):
-			var wal_off: PackedInt64Array = eng.call("take_wire_asks_leveled")
+			var wal_off := _wire_asks(eng.call("take_wire_asks_leveled"), true)
 			for i in range(0, wal_off.size() - 1, 2):
 				var key := int(wal_off[i])
 				if has_v2(key) and k_since(key):
@@ -2669,80 +2770,25 @@ func _collect_asks() -> Dictionary:
 		last_ask_levels = PackedInt64Array()
 		return {"l": a, "lv": PackedInt64Array()}
 
-	var now := maxi(0, newest)
-	var candidates: Dictionary = {}
-	var order: Array = []
 	var has_leveled := eng.has_method("take_wire_asks_leveled")
 	var legacy_asks := asks
 	asks = PackedInt64Array()
-	var differ_lvl := 2 if has_leveled else 5
-	for key: int in legacy_asks:
-		_add_ask_candidate(candidates, order, key, differ_lvl)
-	if not _reask.is_empty():
-		for key: int in _reask.keys():
-			if int(_reask[key]) <= newest:
-				_reask.erase(key)
-				if has_v2(key):
-					reask_sent[key] = true
-					counters["reasked"] = int(counters.get("reasked", 0)) + 1
-					_add_ask_candidate(candidates, order, key, 5)
-	if has_leveled:
-		var wal: PackedInt64Array = eng.call("take_wire_asks_leveled")
-		for i in range(0, wal.size() - 1, 2):
-			_add_ask_candidate(candidates, order, int(wal[i]), int(wal[i + 1]))
-	if _jn and eng.has_method("take_wire_asks"):
-		var wa: PackedInt64Array = eng.call("take_wire_asks")
-		for key: int in wa:
-			_add_ask_candidate(candidates, order, key, 5)
-
-	var stale_keys: Array = []
-	for key: int in _inflight_asks.keys():
-		var entry: Dictionary = _inflight_asks[key]
-		if int(entry["topo"]) != _ask_topo or not has_v2(key):
-			stale_keys.append(key)
-			continue
-		var attempts := int(entry["attempts"])
-		var recovery_ticks := mini(120, 30 * (1 << mini(2, maxi(0, attempts - 1))))
-		if now - int(entry["sent"]) >= recovery_ticks:
-			if attempts < MAX_ASK_RECOVERY_ATTEMPTS:
-				_add_ask_candidate(candidates, order, key, 5)
-			elif not candidates.has(key):
-				stale_keys.append(key)
-	for sk: int in stale_keys:
-		_inflight_asks.erase(sk)
-
-	var out_keys := PackedInt64Array()
-	var out_lv := PackedInt64Array()
-	for key: int in order:
-		var req_lvl := int(candidates[key])
-		if _inflight_asks.has(key):
-			var entry: Dictionary = _inflight_asks[key]
-			if int(entry["topo"]) == _ask_topo:
-				var prev_lvl := int(entry["level"])
-				var replied := pc_escalate and bool(entry.get("pc_replied", false))
-				if req_lvl > prev_lvl or replied:
-					var next_att := (maxi(1, int(entry["attempts"])) + 1) if replied else (maxi(1, int(entry["attempts"])) if pc_escalate else 1)
-					var next_lvl := 5 if replied else req_lvl
-					_inflight_asks[key] = {"sent": now, "attempts": next_att, "level": next_lvl, "topo": _ask_topo}
-					out_keys.append(key)
-					out_lv.append(next_lvl)
-					counters["asked"] += 1
-					continue
-				var attempts := int(entry["attempts"])
-				var recovery_ticks := mini(120, 30 * (1 << mini(2, maxi(0, attempts - 1))))
-				if now - int(entry["sent"]) < recovery_ticks:
-					continue
-				var next_attempts := attempts + 1
-				var esc_lvl := 5 if next_attempts >= 2 else clampi(maxi(prev_lvl, req_lvl), 1, 5)
-				_inflight_asks[key] = {"sent": now, "attempts": next_attempts, "level": esc_lvl, "topo": _ask_topo}
-				out_keys.append(key)
-				out_lv.append(esc_lvl)
-				counters["asked"] += 1
-				continue
-		_inflight_asks[key] = {"sent": now, "attempts": 1, "level": req_lvl, "topo": _ask_topo}
-		out_keys.append(key)
-		out_lv.append(req_lvl)
-		counters["asked"] += 1
+	var due := PackedInt64Array()
+	for key: int in _reask.keys():
+		if int(_reask[key]) <= newest:
+			_reask.erase(key)
+			if has_v2(key):
+				reask_sent[key] = true
+				counters["reasked"] = int(counters.get("reasked", 0)) + 1
+				due.append(key)
+	var known: bool = asks_each_job and ask_view.has_area()  # _wire_asks looked every one of them up
+	var wal := _wire_asks(eng.call("take_wire_asks_leveled"), true) if has_leveled else PackedInt64Array()
+	var wa := _wire_asks(eng.call("take_wire_asks"), false) if _jn and eng.has_method("take_wire_asks") else PackedInt64Array()
+	var round_of: Array = _asks_native().call("collect", _inflight_asks, _rt, legacy_asks, 2 if has_leveled else 5, due, wal, wa, known,
+		maxi(0, newest), _ask_topo, pc_escalate, MAX_ASK_RECOVERY_ATTEMPTS)
+	var out_keys: PackedInt64Array = round_of[0]
+	var out_lv: PackedInt64Array = round_of[1]
+	counters["asked"] += out_keys.size()
 	last_ask_levels = out_lv
 	return {"l": out_keys, "lv": out_lv}
 
@@ -2835,6 +2881,8 @@ func hsw_stats() -> Dictionary:
 
 ## Routes `hsw` hand swing/take/blocked/landed/gone forecasts (stride 11, optional `z == 1` deltas) into BeltLinesNative::hsw_batch().
 func route_hsw(msg: Dictionary, inserters: Array = [], dropped_units: PackedInt64Array = PackedInt64Array()) -> int:
+	if ReplayHash.on:
+		ReplayHash.given("hsw", [msg, inserters, dropped_units])
 	if not eng.has_method("hsw_batch"):
 		return 0
 	for du: int in dropped_units:
@@ -2882,6 +2930,8 @@ func k_since(key: int) -> bool:
 ## lane on v2 become `put` events on their tick. Records are read as BeltItems' job reads them (`z` 1: deltas); every record
 ## comes three times, kept once by tick and id. Returns how many were put.
 func route_ie(msg: Dictionary) -> int:
+	if ReplayHash.on:
+		ReplayHash.given("ie", [msg])
 	if ie_mode == "off" or v2_count() == 0:
 		return 0
 	var list: Variant = msg.get("l")
@@ -2915,7 +2965,7 @@ func route_ie(msg: Dictionary) -> int:
 			if batch:
 				ev.append_array(tk)
 			else:
-				eng.call("take_hand", tk[1], tk[2], tk[7], int(tk[5]), int(tk[6]))
+				eng.call("take_hand", tk[1], tk[2], tk[7], int(tk[5]), int(tk[6]), int(tk[3]))
 			continue
 		if v[0] != 6 or (v[1] != 0 and ie_mode != "all") or not has_v2(v[3]):
 			continue
@@ -2979,13 +3029,18 @@ func _ie_hand(v: PackedInt64Array) -> PackedInt64Array:
 	_hand_count[unit] = v[3]
 	if v[0] != 1 or v[8] == 0:
 		return PackedInt64Array()
+	# (v[5]: the ticks the pick may have been before v[2]. The engine leaves a take to a lane read made in between, which has the
+	# item off already; one known less closely than that is left to the lane's next read.)
+	if v[5] > 2:
+		counters["ie_takes_late"] = int(counters.get("ie_takes_late", 0)) + 1
+		return PackedInt64Array()
 	var n := v[3] - last if last >= 0 and v[3] > last else 1
 	var pair := _hand_lanes(v[8], float(v[6]), float(v[7]))
 	if pair.is_empty():
 		counters["ie_takes_skip"] += 1
 		return PackedInt64Array()
-	# [type 7 hand take, tick, piece, 0, 0, kind, count, second piece] (schedule_async's record)
-	return PackedInt64Array([7, v[2], int(pair[0]), 0, 0, v[4], n, int(pair[1]) if pair.size() > 1 else -1])
+	# [type 7 hand take, tick, piece, within, 0, kind, count, second piece] (schedule_async's record)
+	return PackedInt64Array([7, v[2], int(pair[0]), maxi(0, v[5]), 0, v[4], n, int(pair[1]) if pair.size() > 1 else -1])
 
 
 ## (--belt-v2-predict-takes) The lanes on v2 of belt `unit` an inserter's hand at (hx, hy) (1/256 tile) can take from,
@@ -3026,6 +3081,8 @@ static func _seg_d2(px: float, py: float, ax: float, ay: float, bx: float, by: f
 ## (--belt-v2-pick-now) `drawn`: the tick v2 draws now (belt_lines_draw.gd last_drawn): each take is also made on the tick
 ## after it (at once on the screen), unless that is past the game's tick or further back than the engine's window holds.
 func route_pku(msg: Dictionary, drawn := -1.0) -> int:
+	if ReplayHash.on:
+		ReplayHash.given("pku", [msg, drawn])
 	if ie_mode == "off" or v2_count() == 0:
 		return 0
 	var l: Variant = msg.get("l")
@@ -3174,6 +3231,8 @@ func _route_ef_now(msg: Dictionary) -> int:
 
 
 func _route_ef_batch(msgs: Array) -> int:
+	if ReplayHash.on:
+		ReplayHash.given("ef", [msgs])
 	if not edge_flow or v2_count() == 0 or msgs.is_empty():
 		return 0
 	var ev := PackedInt64Array()
@@ -3246,8 +3305,20 @@ func _route_ef_batch(msgs: Array) -> int:
 	return n
 
 
+func ef_wait_line(now := Time.get_ticks_msec()) -> String:
+	if _ef_wait_n <= 0 or _ef_wait_us.is_empty():
+		return ""
+	var a := _ef_wait_us.duplicate()
+	a.sort()
+	var secs := maxf(0.001, float(now - _ef_wait_t0) / 1000.0)
+	return "[v2-efwait] mode %s n %d msgs/s %.2f p50 %d p99 %d max %d us total %.2f ms/s" % [edge_sched, _ef_wait_n,
+		float(_ef_wait_n) / secs, a[a.size() / 2], a[mini(a.size() - 1, int(a.size() * 0.99))], a[a.size() - 1],
+		float(_ef_wait_sum) / 1000.0 / secs]
+
+
 ## (spike log / stutter probe) One `ef` message's scheduling call in microseconds: the probe part `v2_ef_wait` and the run's list;
-## `[v2-efwait]` (cumulative since the first message) printed every 10 s: n, per second, p50 / p99 / max us, total ms a second.
+## `[v2-efwait]` (cumulative since the first message) printed every 10 s when legacy or explicit debug log is on
+## (under `--pipe-warm-complete=on`, deferred to shutdown summary to avoid Windows `--log-file` flush stalls).
 func _ef_wait_note(us: int) -> void:
 	Probing.add("v2_ef_wait", Time.get_ticks_usec() - us)
 	Probing.count("v2_ef_msgs")
@@ -3264,12 +3335,8 @@ func _ef_wait_note(us: int) -> void:
 	_ef_wait_n += 1
 	if now - _ef_wait_print >= 10000:
 		_ef_wait_print = now
-		var a := _ef_wait_us.duplicate()
-		a.sort()
-		var secs := maxf(0.001, float(now - _ef_wait_t0) / 1000.0)
-		print("[v2-efwait] mode %s n %d msgs/s %.2f p50 %d p99 %d max %d us total %.2f ms/s" % [edge_sched, _ef_wait_n,
-			float(_ef_wait_n) / secs, a[a.size() / 2], a[mini(a.size() - 1, int(a.size() * 0.99))], a[a.size() - 1],
-			float(_ef_wait_sum) / 1000.0 / secs])
+		if not Switches.pipe_warm_complete() or edge_log or log_periodic:
+			print(ef_wait_line(now))
 
 
 ## (open-hold) a closed run's distance noted for its lane (the last EDGE_HIST, capped at EDGE_HIST_MAX_KEYS).

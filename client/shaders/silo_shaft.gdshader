@@ -6,6 +6,7 @@ render_mode cull_back;
 
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 
 uniform float fire_glow = 0.0;
 uniform float ember_glow = 0.0;
@@ -95,4 +96,5 @@ void fragment() {
 	METALLIC = mix(0.08, 0.55, max(rib, ring_ridge));
 	AO = shaft_ao;
 	AO_LIGHT_AFFECT = 0.9;
+	EMISSION += LAMP_DAY_EMISSION * shaft_ao;  // (its hollow as dark as by day)
 }

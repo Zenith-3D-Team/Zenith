@@ -4,6 +4,7 @@ shader_type spatial;
 
 #include "res://shaders/belt_path.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 #include "res://shaders/icon_lod.gdshaderinc"
 #include "res://shaders/mover_records.gdshaderinc"
 
@@ -136,4 +137,5 @@ void fragment() {
 	ALPHA = c.a;
 	ALPHA_SCISSOR_THRESHOLD = 0.5;
 	ROUGHNESS = 0.9;
+	EMISSION += LAMP_DAY_EMISSION;
 }

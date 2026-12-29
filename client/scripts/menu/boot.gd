@@ -16,6 +16,7 @@ const StallWatchdog := preload("res://scripts/debug/stall_watchdog.gd")
 
 const MAIN_SCENE := "res://scenes/main.tscn"
 const SETTINGS_PATH := "res://scripts/menu/settings.gd"
+const SUN_SHADOWS_PATH := "res://scripts/world/sun_shadows.gd"
 const SHADER_WARMUP_PATH := "res://scripts/world/shader_warmup.gd"
 const RENDER_WARM_PATH := "res://scripts/world/render_warm.gd"
 const LOGO_PATH := "res://assets/branding/logo.png"
@@ -38,6 +39,12 @@ const BTN_DISABLED := Color8(100, 100, 100)
 const BTN_BORDER := Color8(40, 40, 40)
 const BTN_TEXT := Color8(28, 28, 28)
 
+## Shown while this start compiles shaders (the first one, or the first after an update), and on any other whose
+## warm-up has taken LONG_WARM_SEC already.
+const FIRST_START_TEXT := ("The first start, or the first after an update, takes longest: several minutes on an older "
+	+ "graphics card. The screen may stand still for up to a minute at a time; it is still working.")
+const LONG_WARM_SEC := 4.0
+
 const BOOT_COLD_FPS := 30
 const BOOT_UNFOCUSED_FPS := 15
 const BOOT_WARM_FPS := 60
@@ -48,7 +55,7 @@ const SKIP_WARNING_TEXT := ("Skipping now means the remaining shaders compile wh
 
 static var priority_runner_override: Callable = Callable()
 
-enum State { LOAD_MAIN, APPLY_WINDOW, WARM_SHADERS, WARM_RENDER, PRE_HANDOFF, HANDOFF, FINISH, DONE }
+enum State { LOAD_MAIN, APPLY_WINDOW, WARM_SHADERS, WARM_RENDER, PRE_HANDOFF, HANDOFF, FINISH, DONE, CLOSING }
 
 var _state := State.LOAD_MAIN
 var _start_msec := 0
@@ -60,11 +67,14 @@ var _will_cold_compile := false
 var _safe_compile := true
 var _window_focused := true
 var _warmup_ran := false
+var _compiles := false  # ShaderRefresh.needs_compile() at start: this boot really compiles shaders
 var _shader_warm_started := false
 var _render_warm_started := false
 var _apply_window_frames := 0
 var _pre_handoff_frames := 0
 var _finish_frames := 0
+var _closing_msec := 0
+var _warm_state_msec := 0  # when the warm-up began (Time.get_ticks_msec)
 
 var _priority_requested := false
 var _priority_lowered := false
@@ -86,6 +96,8 @@ var _countdown := true
 
 var _boot_cam: Camera3D = null
 var _boot_sun: DirectionalLight3D = null
+var _boot_env: WorldEnvironment = null
+var _boot_lights: Array[OmniLight3D] = []
 var _warm_holder: Node3D = null
 
 var _overlay: CanvasLayer = null
@@ -96,6 +108,7 @@ var _bar_fill_style: StyleBoxFlat = null
 var _detail_label: Label = null
 var _time_label: Label = null
 var _safety_label: Label = null
+var _first_start_label: Label = null
 var _cancel_btn: Button = null
 var _skip_btn: Button = null
 var _skip_warning: VBoxContainer = null
@@ -200,6 +213,12 @@ func _ready() -> void:
 	if ShaderRefresh.restart_if_new_build():
 		ShaderRefresh.wait_for_child(self)
 		return
+	_open()
+
+
+func _open() -> void:
+	# The window's cross and Alt+F4 come to _notification alone; else Godot ends right behind it, with no closing screen.
+	get_tree().auto_accept_quit = false
 	StallWatchdog.start()
 	StallWatchdog.mark("boot: ready")
 	_start_msec = Time.get_ticks_msec()
@@ -208,6 +227,7 @@ func _ready() -> void:
 	_skip_allowed = skip_allowed_for(user_args)
 	var warm_all_flag := "--warm-shaders=all" in user_args
 	var needs := ShaderRefresh.needs_compile()
+	_compiles = needs
 	var incremental := delta_warm_on_for(user_args) and not warm_all_flag and needs and ShaderRefresh.is_incremental_compile()
 	_will_cold_compile = not ("--warm-shaders=off" in user_args) and ((needs and not incremental) or warm_all_flag)
 	_apply_boot_fps_cap()
@@ -216,7 +236,8 @@ func _ready() -> void:
 	_setup_3d_rig()
 	_build_ui()
 	_update_safety_label()
-	var err := ResourceLoader.load_threaded_request(MAIN_SCENE, "PackedScene", true)
+	var workers: GDScript = load("res://scripts/world/workers.gd")
+	var err: Error = workers.load_request(MAIN_SCENE, "PackedScene", true)
 	if err != OK:
 		_fallback_to_main()
 
@@ -224,6 +245,14 @@ func _ready() -> void:
 func _process(_delta: float) -> void:
 	_poll_priority_job()
 	_update_skip_ui()
+	if _in_warm_state():
+		_hold_warmups_while(DisplayServer.get_name() != "headless" and not DisplayServer.window_can_draw())
+	_step()
+	# After the step: the line is painted the frame before the warm-up's first (and longest) compile.
+	_update_first_start_label()
+
+
+func _step() -> void:
 	match _state:
 		State.LOAD_MAIN:
 			_step_load_main()
@@ -242,6 +271,8 @@ func _process(_delta: float) -> void:
 			if _finish_frames >= 2:
 				_state = State.DONE
 				queue_free()
+		State.CLOSING:
+			_step_closing()
 		State.DONE:
 			pass
 
@@ -261,6 +292,63 @@ func _setup_3d_rig() -> void:
 	_warm_holder = Node3D.new()
 	_warm_holder.name = "WarmHolder"
 	add_child(_warm_holder)
+
+
+## The boot line shows while a start that compiles shaders, or whose warm-up is long, is warming (and not after Skip).
+static func first_start_line_shown(compiles: bool, state: State, skipped: bool, warm_sec := 0.0) -> bool:
+	return (compiles or warm_sec >= LONG_WARM_SEC) and not skipped and (state == State.WARM_SHADERS or state == State.WARM_RENDER)
+
+
+func _update_first_start_label() -> void:
+	if _warm_state_msec == 0 and _in_warm_state():
+		_warm_state_msec = Time.get_ticks_msec()
+	if _first_start_label != null:
+		var warm_sec := (Time.get_ticks_msec() - _warm_state_msec) / 1000.0 if _warm_state_msec > 0 else 0.0
+		_first_start_label.visible = first_start_line_shown(_compiles, _state, _skipped, warm_sec)
+
+
+## The night's lamp shadows while the warm-up draws: a shadow's pipelines are built only for the kinds a light has
+## drawn with, and the character's light (dual paraboloid; --lantern-shadow=cube its cube) is first drawn after
+## joining. The sun casts too while shadows are on. `--render-warm-env=off`: neither, as before.
+func _setup_prepass_lights(settings_script: Script) -> void:
+	if not _boot_lights.is_empty() or _render_warm_script == null or not bool(_render_warm_script.call(&"env_match_on")):
+		return
+	if _boot_sun != null:
+		_boot_sun.shadow_enabled = int(settings_script.call(&"shadow_size")) > 0
+	var modes: Array[int] = [OmniLight3D.SHADOW_DUAL_PARABOLOID]
+	if "--lantern-shadow=cube" in OS.get_cmdline_user_args():
+		modes.append(OmniLight3D.SHADOW_CUBE)
+	for mode in modes:
+		var light := OmniLight3D.new()
+		light.name = "BootLampShadow%d" % mode
+		light.shadow_enabled = true
+		light.omni_shadow_mode = mode as OmniLight3D.ShadowMode
+		light.omni_range = 6.0
+		light.position = Vector3(0.0, 1.0, 1.0)
+		add_child(light)
+		_boot_lights.append(light)
+
+
+func _drop_prepass_lights() -> void:
+	for light in _boot_lights:
+		_drop_node(light)
+	_boot_lights.clear()
+
+
+## Ambient occlusion on while the warm-up draws: the renderer builds a shader's depth pass with normals and
+## roughness (the world's first pass with it on) only once something has drawn that way, and the warm-up's
+## meshes are gone by the time the world asks. `--render-warm-env=off`: no environment, as before.
+func _setup_prepass_env(settings_script: Script) -> void:
+	if _boot_env != null or _render_warm_script == null or not bool(_render_warm_script.call(&"env_match_on")):
+		return
+	var env := Environment.new()
+	settings_script.call(&"apply_ssao", env)
+	if not env.ssao_enabled:
+		return
+	_boot_env = WorldEnvironment.new()
+	_boot_env.name = "BootEnvironment"
+	_boot_env.environment = env
+	add_child(_boot_env)
 
 
 func _build_ui() -> void:
@@ -368,6 +456,16 @@ func _build_ui() -> void:
 	_time_label.add_theme_font_size_override("font_size", 14)
 	_time_label.custom_minimum_size = Vector2(520, 0)
 	vbox.add_child(_time_label)
+
+	_first_start_label = Label.new()
+	_first_start_label.name = "FirstStartLabel"
+	_first_start_label.text = FIRST_START_TEXT
+	_first_start_label.visible = false
+	_first_start_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_first_start_label.custom_minimum_size = Vector2(520, 0)
+	_first_start_label.add_theme_color_override("font_color", SUB_TEXT)
+	_first_start_label.add_theme_font_size_override("font_size", 12)
+	vbox.add_child(_first_start_label)
 
 	var btn_row := HBoxContainer.new()
 	btn_row.alignment = BoxContainer.ALIGNMENT_END
@@ -492,9 +590,14 @@ func _update_safety_label() -> void:
 		return
 	if _safe_compile and (_cold_compile or _will_cold_compile):
 		_safety_label.visible = true
-		_safety_label.text = "Background priority (reduced pace while unfocused)" if not _window_focused else "Background priority — safe to use other apps"
+		_safety_label.text = "Background priority (reduced pace while unfocused)" if not _window_focused else safe_text(OS.get_name())
 	else:
 		_safety_label.visible = false
+
+
+## (_hold_warmups_while) What stops the warm-up is said too: only on Windows is a covered window still drawn for sure.
+static func safe_text(os_name: String) -> String:
+	return "Background priority — safe to use other apps" + (" (waits while minimised)" if os_name == "Windows" else " (waits while hidden)")
 
 
 func _begin_lower_priority() -> void:
@@ -651,6 +754,12 @@ func _step_load_main() -> void:
 			if settings_script != null and is_inside_tree():
 				settings_script.call(&"load_settings")
 				settings_script.call(&"apply_window", get_tree().root)
+				var shadows_script := ResourceLoader.load(SUN_SHADOWS_PATH) as Script
+				if shadows_script != null:  # (before the warm-up: a filter set later throws its pipelines away)
+					shadows_script.call(&"prepare_filter", str(settings_script.call(&"get_value", "graphics", "shadows")),
+						str(settings_script.call(&"get_value", "graphics", "look")), OS.get_cmdline_user_args())
+				_setup_prepass_env(settings_script)
+				_setup_prepass_lights(settings_script)
 				if DisplayServer.get_name() != "headless":
 					if _safe_compile:
 						DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_ENABLED)
@@ -839,6 +948,7 @@ func _step_pre_handoff() -> void:
 
 func _handoff() -> void:
 	_handed_off = true
+	get_tree().auto_accept_quit = true  # as Godot starts: the menu turns it off again, a game without one ends by it
 	_cancel_priority_job()
 	StallWatchdog.mark("boot: handoff")
 	if _warmup_ran and not _skipped:
@@ -858,6 +968,9 @@ func _handoff() -> void:
 	_boot_cam = null
 	_drop_node(_boot_sun)
 	_boot_sun = null
+	_drop_node(_boot_env)
+	_boot_env = null
+	_drop_prepass_lights()
 
 	if _bar_fill_style != null:
 		_bar_fill_style.bg_color = BAR_FILL_GREEN
@@ -873,6 +986,7 @@ func _handoff() -> void:
 	var main_script := main_node.get_script() as Script
 	if main_script != null:
 		main_script.set(&"booted_from_screen", true)
+		main_script.set(&"boot_compiled", _compiles and not _skipped)
 		if (_priority_lowered or _priority_requested) and main_script.get(&"boot_priority_lowered") != null:
 			main_script.set(&"boot_priority_lowered", true)
 			main_script.set(&"boot_priority_was", _priority_was)
@@ -892,6 +1006,8 @@ func _drop_node(node: Node) -> void:
 
 
 func _fallback_to_main() -> void:
+	_handed_off = true
+	get_tree().auto_accept_quit = true
 	_state = State.DONE
 	set_process(false)
 	_cancel_priority_job()
@@ -900,17 +1016,78 @@ func _fallback_to_main() -> void:
 	_drop_node(_warm_holder)
 	_drop_node(_boot_cam)
 	_drop_node(_boot_sun)
+	_drop_node(_boot_env)
+	_drop_prepass_lights()
+	_change_to_main()
+
+
+func _change_to_main() -> void:
 	get_tree().change_scene_to_file.call_deferred(MAIN_SCENE)
 
 
 func _quit_requested() -> void:
 	if _handed_off:
 		return
-	_state = State.DONE
-	set_process(false)
+	var guard: GDScript = load("res://scripts/menu/exit_guard.gd")
+	if _state == State.CLOSING:  # asked again: no more waiting
+		guard.call("end_now", "closed again while closing")
+		return
 	_cancel_priority_job()
 	StallWatchdog.stop()
 	ShaderRefresh.QuitTrace.note("boot screen Cancel")
+	var workers: GDScript = load("res://scripts/world/workers.gd")
+	if not bool(workers.get("settles")):
+		_quit_now(guard)
+		return
+	workers.call("quit_began")
+	_state = State.CLOSING
+	_closing_msec = Time.get_ticks_msec()
+	printerr("[quit] closing screen: waiting up to %d s for the shaders already begun" % (int(guard.get("BOOT_MSEC")) / 1000))
+	# (While nothing is said to be saved, which is until the tree has ended, the guard waits up to its SAVES_MSEC instead.)
+	guard.call("arm", int(guard.get("BOOT_MSEC")) + int(guard.get("GRACE_MSEC")))
+	_hold_warmups()
+	_update_skip_ui()
+	_set_progress(0.0, "Closing Zenith…", "Finishing the shaders already begun. Close again to stop at once.")
+	if _time_label != null:
+		_time_label.text = ""
+
+
+## Minimised (on macOS and Wayland also a window wholly covered or put to sleep), nothing is drawn, so objects would come
+## and go without their pipelines and count as warmed: both warm-ups stand still until the window is back.
+func _hold_warmups_while(minimised: bool) -> void:
+	for node: Node in [_shader_warm, _render_warm]:
+		if node != null and is_instance_valid(node):
+			node.process_mode = Node.PROCESS_MODE_DISABLED if minimised else Node.PROCESS_MODE_INHERIT
+
+
+## Asks for no new pipelines from here on. Nothing is freed: freeing a shader waits for all its pipelines, in one frame.
+func _hold_warmups() -> void:
+	for node: Node in [_shader_warm, _render_warm]:
+		if node == null or not is_instance_valid(node):
+			continue
+		node.process_mode = Node.PROCESS_MODE_DISABLED
+		for vp in node.find_children("*", "SubViewport", true, false):
+			(vp as SubViewport).render_target_update_mode = SubViewport.UPDATE_DISABLED
+	if _warm_holder != null:
+		_warm_holder.visible = false
+
+
+## A look a frame: ends normally once no pipeline waits for a worker, or cuts it off after BOOT_MSEC.
+func _step_closing() -> void:
+	var guard: GDScript = load("res://scripts/menu/exit_guard.gd")
+	if bool((load("res://scripts/world/workers.gd") as GDScript).call("all_begun")):
+		_quit_now(guard)
+	elif Time.get_ticks_msec() - _closing_msec >= int(guard.get("BOOT_MSEC")):
+		_state = State.DONE
+		set_process(false)
+		if not bool(guard.call("end_now", "closed on the loading screen, pipelines still waiting after %d ms" % (Time.get_ticks_msec() - _closing_msec))):
+			get_tree().quit(0)
+
+
+func _quit_now(guard: GDScript) -> void:
+	_state = State.DONE
+	set_process(false)
+	guard.call("arm")
 	get_tree().quit(0)
 
 

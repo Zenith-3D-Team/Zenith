@@ -62,6 +62,7 @@ def run_handshake_and_world(c):
     player_and_ui.check_ui_parity(c, hello)
     player_and_ui.check_input(c, hello)
     building_and_planners.check_planners(c, hello)
+    building_and_planners.check_big_book(c, hello)
     machines_and_vehicles.check_circuits(c, hello)
 
     # --- walking -------------------------------------------------------------------------------
@@ -394,8 +395,10 @@ def run_handshake_and_world(c):
             before = orientations(msgs, car)
             msgs = c.pump(1.0, every=(0.15, {"t": "drive", "a": 1, "s": 1}))
             after = orientations(msgs, car)
-            turn = (after[-1] - before[-1] + 500) % 1000 - 500 if before and after else 0
-            live_lib.report(turn > 20, "drive s=1 steers the car right (clockwise)", f"orientation {before[-1:]} -> {after[-1:]}")
+            # Added up from message to message: a second at full lock is more than half a turn.
+            seen = before[-1:] + after
+            turn = sum((b - a + 500) % 1000 - 500 for a, b in zip(seen, seen[1:])) if before else 0
+            live_lib.report(turn > 20, "drive s=1 steers the car right (clockwise)", f"orientation {before[-1:]} -> {after[-1:]}, turned {turn}")
             c.pump(2.5, every=(0.15, {"t": "drive", "a": 2, "s": 0}))
             live_lib.report(abs(c.me.get("vs", 999)) <= 2, "drive a=2 brakes to a stop", f"vs {c.me.get('vs')}")
             c.send({"t": "drive", "a": 0, "s": 0})
@@ -455,7 +458,8 @@ def run_handshake_and_world(c):
         return found[-1] if found else None
 
     live_lib.mod_lua("storage.f3d.slots_sig = nil")
-    msgs = c.pump(0.8, every=hello)
+    # An unchanged inventory is read again only every 120 ticks (inventory.lua, SAFETY_TICKS).
+    msgs = c.pump(3.5, every=hello, until=lambda m: m.get("t") == "slots")
     sl = latest(msgs, "slots")
     main = sl["l"].get("main", []) if sl else []
     totals = {}
@@ -604,7 +608,7 @@ def run_handshake_and_world(c):
         live_lib.mod_lua(f"for _, n in pairs({{ {', '.join(repr(n) for n in unlocked)} }}) do game.forces.player.technologies[n].researched = false end")
 
     # --- building: turning, fast-replace, rails, rolling stock, quality --------------------------------
-    # Checks can_fast_replace, create_entity{fast_replace = true, spill = false} without a player
+    # Checks can_fast_replace, create_entity{fast_replace = true, character = the bridge's own}
     # (and that it raises no destroy event, so the mod's own del is the only one), the rail item's
     # place_result / rails in 2.1, build_grid_size, LuaEntity.quality and quality in create_entity.
     live_lib.mod_lua('local c = storage.f3d.puppet for _, s in pairs({{"transport-belt", 3}, {"fast-transport-belt", 2}, {"rail", 5}, {"locomotive", 1}}) do c.insert({name = s[1], count = s[2]}) end '
@@ -888,9 +892,10 @@ def run_handshake_and_world(c):
         # 30 ticks (tracker.lua wire_strips), so it sees each wire within 4 s, measured from the wires
         # it last sent. The poles wired themselves as they were built, then the script cut them: first
         # the client's view of both (their last add or upd) is waited for to show the cut, then the
-        # wire goes back and both must be updated. Each wait up to 6 s; a fixed 0.8 s passed only when
-        # the poles' strip happened to come next, and wiring them back before the bridge had looked
-        # left nothing to send.
+        # wire goes back and both must be updated. Each wait ends when the bridge has looked at every
+        # strip since (live_lib.wait_for_wires), not after some seconds: on a slow PC 240 ticks take
+        # longer than 4 s, and a slow game makes the bridge look less often (rate.lua). Wiring them
+        # back before the bridge had looked left nothing to send.
         view = {}
 
         def note(ms):
@@ -898,13 +903,8 @@ def run_handshake_and_world(c):
                 if m.get("t") in ("add", "upd") and m["e"][0] in (pole_a, pole_b):
                     view[m["e"][0]] = (m["e"][5:] or [{}])[0].get("w", [])
 
-        def wait_for(cond):
-            until = time.time() + 6.0
-            while time.time() < until and not cond():
-                note(c.pump(0.5, every=hello))
-            return cond()
         note(msgs)
-        cut = wait_for(lambda: pole_a in view and pole_b in view and pole_b not in view[pole_a] and pole_a not in view[pole_b])
+        cut = live_lib.wait_for_wires(c, hello, note, lambda: pole_a in view and pole_b in view and pole_b not in view[pole_a] and pole_a not in view[pole_b])
         cut_view = dict(view)
         view.clear()
         # By the entities kept in storage: get_entity_by_unit_number doesn't find poles.
@@ -912,7 +912,7 @@ def run_handshake_and_world(c):
                 f"local a, b = by[{pole_a}], by[{pole_b}] "
                 "rcon.print(tostring(a.get_wire_connector(defines.wire_connector_id.pole_copper, true).connect_to("
                 "b.get_wire_connector(defines.wire_connector_id.pole_copper, true))))")
-        wired = wait_for(lambda: pole_b in view.get(pole_a, []) and pole_a in view.get(pole_b, []))
+        wired = live_lib.wait_for_wires(c, hello, note, lambda: pole_b in view.get(pole_a, []) and pole_a in view.get(pole_b, []))
         live_lib.report(cut and wired, "a wire cut and added again by script between two existing poles updates both within the "
                "bridge's look for wires (4 s)", f"cut {cut_view}, then {view}")
     else:

@@ -76,13 +76,17 @@
 -- `pipeline`), one entity a fluid segment: the alerts' pass reads pipes, pipes to ground and storage tanks too
 -- (a quarter of a machine's cost each), and a pipe built or removed near the focus has its pipeline read the next
 -- tick (alerts.lua); off: no such alert, the pass as before.
+-- expansion_alerts: biters building a base on a charted chunk are Factorio's "Enemy expansion base detected"
+-- alert (`al` `expansion`); off: no such alert, as before.
+-- magazine_bars: a part-used magazine's rounds are in its slot (the worn element), for Factorio's green bar on
+-- every ammo slot, vehicles' too; off: only the tool bar's, as before.
+-- owner_alerts: unclaimed cargo, blocked platform tiles and mixed fluids from the owner's LuaPlayer.get_alerts
+-- (`al`); off: none, as before.
 --
 -- The twelfth list:
 -- under_clear (M2): an underground belt or pipe-to-ground the character builds that completes a pair mines the plain
 -- belts or pipes between its ends into the character (their items too), as Factorio's player build does
--- (building.lua clear_between), and an underground fast-replacing a belt or pipe hands it and its items to the
--- character instead of deleting the items; off: both left as before (the belts between stay, the items on a
--- replaced end deleted).
+-- (building.lua clear_between); off: the belts between stay.
 -- alt_ammo_fuel (K1's leftover): with alt_machines, the ammo turrets and locomotives round the focus are read in
 -- the same rounds for the ammo and fuel Alt-mode draws over them (alt_mode.lua); off: machines and labs alone.
 --
@@ -265,7 +269,7 @@ M.OPTIONS = { chunk_text = true, far_lanes = true, wire_strips = true, lightning
   stock_replace = true,
   undo_wires_tiles = true, net_icons = true, ghost_info = true,
   refresh_dedupe = true, send_once = true, drop_read_now = true, pip_movers = true,
-  fast_take_fuel = true, stream_no_lock = true }
+  fast_take_fuel = true, stream_no_lock = true, expansion_alerts = true, magazine_bars = true, owner_alerts = true }
 M.ORDER = { "chunk_text", "far_lanes", "wire_strips", "lightning_planets", "states_near", "requeue_slices",
   "records_by_prototype", "alerts_quiet", "one_search", "dec_distance", "chart_same", "status_near", "mined_now",
   "put_lanes", "belts_last", "belt_pickup", "alt_machines", "mined_tell", "research_chain", "zenith_join",
@@ -278,13 +282,47 @@ M.ORDER = { "chunk_text", "far_lanes", "wire_strips", "lightning_planets", "stat
   "budget_account", "spread_bursts", "near_rate_yield", "bs_budget_yield", "robot_sched", "splitter_fix", "paste_any_type",
   "st_low_power",
   "stock_replace", "undo_wires_tiles", "net_icons", "ghost_info",
-  "refresh_dedupe", "send_once", "pip_movers", "fast_take_fuel", "stream_no_lock" }
+  "refresh_dedupe", "send_once", "pip_movers", "fast_take_fuel", "stream_no_lock", "expansion_alerts", "magazine_bars", "owner_alerts" }
 
 -- clip_history (QOL-GAPS B3): Ctrl+C / Ctrl+X keep the last 20 copies, and `clip_cycle` (Shift+mouse wheel while
 -- pasting) steps through them; Alt+B leaves the clipboard alone, and a copy of nothing keeps the last copy. Off: one
 -- clipboard, as before.
 M.OPTIONS.clip_history = true
 M.ORDER[#M.ORDER + 1] = "clip_history"
+-- pole_clear_circuit: Shift+click on a pole without copper cables removes its red and green wires (wiring.lua), as
+-- Factorio's "remove pole cables" does. Off: only copper cables are ever removed.
+M.OPTIONS.pole_clear_circuit = true
+M.ORDER[#M.ORDER + 1] = "pole_clear_circuit"
+-- paste_modes (Permanent, not performance): `paste` builds in the mode and flip it asks for, as a held blueprint: a
+-- click only where nothing is in the way, Shift marks trees and rocks, Ctrl+Shift buildings too. Off: always
+-- forced, never flipped, each paste its own undo entry, as before.
+M.OPTIONS.paste_modes = true
+M.ORDER[#M.ORDER + 1] = "paste_modes"
+-- decon_super (Permanent, not performance): `decon` with `sf` 1 (Ctrl+Shift with a deconstruction planner) marks
+-- super-forced, as Factorio. Off: it takes marks away, as Shift does and as before.
+M.OPTIONS.decon_super = true
+M.ORDER[#M.ORDER + 1] = "decon_super"
+-- remote_artillery (Experimental, not performance): the artillery remote fires at another surface the map or the
+-- remote view shows (`throw` `si`). Off until it is seen whether Factorio does. Clients hear of it as they join.
+M.OPTIONS.remote_artillery = false
+M.ORDER[#M.ORDER + 1] = "remote_artillery"
+-- map_decon_tint (Experimental, not performance; map.lua): the map tints what is marked for deconstruction with
+-- Factorio's chart_deconstruct_tint. Off (the default) until it is compared with Factorio's own map.
+M.OPTIONS.map_decon_tint = false
+M.ORDER[#M.ORDER + 1] = "map_decon_tint"
+-- machine_state (Permanent, not performance): a client whose hello says `mst` hears what each machine near is doing
+-- (its status) and how fast it runs, on change only (machine_state.lua, `mst`; with states_near). Off: none read or
+-- sent, as before.
+M.OPTIONS.machine_state = true
+M.ORDER[#M.ORDER + 1] = "machine_state"
+-- old_client_note (Permanent, not performance): a Zenith older than this bridge (its hello lacks `clp`: 0.3.3) is told
+-- once per player, in chat, to update Zenith. Off: nothing said, as before.
+M.OPTIONS.old_client_note = true
+M.ORDER[#M.ORDER + 1] = "old_client_note"
+-- worm_rise (Permanent, not performance): that client also hears which worms near are raised, for any enemy in their
+-- prepare range (enemies.lua, `mst` code 12). Off: none searched for; the client raises them for its character only.
+M.OPTIONS.worm_rise = true
+M.ORDER[#M.ORDER + 1] = "worm_rise"
 -- alt_now (Q list, Alt-mode chest icons): with Alt-mode on, a chest or machine whose contents a known action changed
 -- (a take or put through its window, Ctrl+click, Z, Factorio's own window in hybrid play, a build such as a fast
 -- replace, a removal) is read on the next tick and its `ac` / `am` row sent then (alt_mode.lua M.touch). Off: only
@@ -301,6 +339,13 @@ M.ORDER[#M.ORDER + 1] = "engine_flip"
 -- safety refresh (bfar_safety).
 M.OPTIONS.bfar_rounds = false
 M.ORDER[#M.ORDER + 1] = "bfar_rounds"
+-- stickers: what sticks to creatures, characters and vehicles near the focus (burning, slowed, acid) sent to a
+-- client that says hello `sk` 1 (stickers.lua). Off: none, as before.
+M.OPTIONS.stickers = true
+M.ORDER[#M.ORDER + 1] = "stickers"
+-- drawings: mods' drawings in the world (drawings.lua) read for a client that says hello `dr` 1. Off: none.
+M.OPTIONS.drawings = true
+M.ORDER[#M.ORDER + 1] = "drawings"
 -- pedia_turret (Q3x turret tooltips): a turret's Factoriopedia page (pedia.lua) carries its attack as `tur`
 -- (shots a second, minimum range, ammo categories, an electric/fluid turret's own damage, fluids, manual range),
 -- for the turret lines of the client's item, recipe and hover tooltips. Off: no `tur`, as before.
@@ -342,10 +387,23 @@ M.ORDER[#M.ORDER + 1] = "forced_ghost"
 -- Off: discovered only by count_check / chunk refresh.
 M.OPTIONS.cliff_destroy = true
 M.ORDER[#M.ORDER + 1] = "cliff_destroy"
+-- blast_ground (Nauvis, atomic-ground and blast-plants): the ground a blast changed (burnt tiles, blown-up cliffs, cleared
+-- grass) sent within a second (blasts.lua), and the periodic refresh looks at a chunk's tiles and decoratives too, for
+-- what a script changed. Off: only the chunk refresh, which sees no more than counts, as before.
+M.OPTIONS.blast_ground = true
+M.ORDER[#M.ORDER + 1] = "blast_ground"
 -- undo_planners_rich (Q8-Q10): undo handles post-robot upgrades/decons, ghosts, tiles, cancel-reversals, and
 -- manual fast-replace upgrades/downgrades. Off: old history.marks without rich reversal or fast-replace undo.
 M.OPTIONS.undo_planners_rich = true
 M.ORDER[#M.ORDER + 1] = "undo_planners_rich"
+-- area_slices (area_jobs.lua): marking, upgrading and copying more than 64 x 64 tiles, and undoing it, go a slice at a time
+-- under the work budget. Off: the whole of it in one tick, as before.
+M.OPTIONS.area_slices = true
+M.ORDER[#M.ORDER + 1] = "area_slices"
+-- ghost_undo (Permanent, not performance): ghosts put down by a plain click or drag can be undone (`hist`), a drag as
+-- one, as in Factorio. Off: only those of the forced modes, as before.
+M.OPTIONS.ghost_undo = true
+M.ORDER[#M.ORDER + 1] = "ghost_undo"
 -- loco_forward_drive (Q19): manual train driving accelerates in the facing direction of the occupied locomotive
 -- (inverting riding_state acceleration when in a back_mover). Off: raw accel to riding_state.
 M.OPTIONS.loco_forward_drive = true
@@ -354,7 +412,33 @@ M.ORDER[#M.ORDER + 1] = "loco_forward_drive"
 -- and fluids across all fluid wagons. Off: hovered carriage only.
 M.OPTIONS.train_hover_all = true
 M.ORDER[#M.ORDER + 1] = "train_hover_all"
+-- life_sp: how many units each spawner near the focus has out (`sp`, planets.lua), once a second. Off (the
+-- default): not read or sent, as Factorio shows no such number and the client draws none.
+M.OPTIONS.life_sp = false
+M.ORDER[#M.ORDER + 1] = "life_sp"
+-- belt_fresh: the freshness of spoiling items on belts (`bf`, belt_items.lua), their lanes read in full every
+-- update for it. Off (the default): not sent, as Factorio shows freshness in slots and tooltips only; such a lane
+-- is held like any other until its first item is due to spoil.
+M.OPTIONS.belt_fresh = false
+M.ORDER[#M.ORDER + 1] = "belt_fresh"
+-- recipe_conditions (Permanent, not performance): a recipe the surface's conditions forbid (Space Age) is refused, in a
+-- machine and by hand, and `rdet` `sc` tells the client which ones to grey out. Off: neither, as before.
+M.OPTIONS.recipe_conditions = true
+M.ORDER[#M.ORDER + 1] = "recipe_conditions"
+-- enter_reach (Permanent, not performance): Enter gets into a vehicle whose box is within the character prototype's
+-- enter_vehicle_distance (driving.lua). Off: within 5 tiles from centre to centre, as before.
+M.OPTIONS.enter_reach = true
+M.ORDER[#M.ORDER + 1] = "enter_reach"
 
+-- plat_damage: on a space platform, the damaged foundation (`ptd`, hull.lua) and the tiles the platform lost, which
+-- raise no event (world.lua hull_check). Off: neither is looked for; a lost tile stays drawn until its chunk is sent
+-- again for another reason.
+M.OPTIONS.plat_damage = true
+M.ORDER[#M.ORDER + 1] = "plat_damage"
+-- plat_ejected: the items drifting away from a platform after they were thrown overboard (`pej`, hull.lua). Off: not
+-- read or sent.
+M.OPTIONS.plat_ejected = true
+M.ORDER[#M.ORDER + 1] = "plat_ejected"
 
 -- refresh_dedupe (the streaming round): the belts and pipes beside what was built or removed are read and sent once
 -- at the end of tracker's on_tick step, with their final shape, not once per neighbour that changed, and none that
@@ -476,6 +560,19 @@ end
 M.OPTIONS.event_gate = true
 M.ORDER[#M.ORDER + 1] = "event_gate"
 
+-- event_gate_exact (only looked at while event_gate is on): the gate without its delays. What raises no event
+-- (items put on the ground by a script, robot counts, a train driven by hand, a plant or a demolisher a script
+-- made, a slot moved in the inventory) is looked for at the cadence of event_gate off, so nothing is told later
+-- than with the gate off; what the gate keeps is the send of an unchanged list (ground items, trains, the
+-- network: those go at the gate's own waits). Off: the gate as it was.
+M.OPTIONS.event_gate_exact = false
+M.ORDER[#M.ORDER + 1] = "event_gate_exact"
+
+-- Whether a look may wait for an event or a safety round: event_gate without event_gate_exact.
+function M.gate_waits()
+  return M.on("event_gate") and not M.on("event_gate_exact")
+end
+
 -- ins_per_client (multiplayer): inserters.lua keeps each client's hands, schedule, events and square by the client
 -- (docs/multiplayer/mp-share-area.md, phase 1). Off: one set, made again whenever another client is served, as
 -- before (with two or more clients the square's search started again every tick and no client got a hand).
@@ -570,6 +667,62 @@ M.ORDER[#M.ORDER + 1] = "budget_periodic_cap"
 M.OPTIONS.call_pace = true
 M.ORDER[#M.ORDER + 1] = "call_pace"
 
+-- belts_after (Experimental, owner: belts, off, graduate or remove at 0.3.5; needs call_pace; rate.lua ORDER_TIERS,
+-- belt_sim_options.lua view_level and queue_level): belts give way last. The belts on screen feel no slow-down until
+-- level 3 (then level 1's), their edge and queue caps likewise, and the jobs a player sees least slow from level 1.
+-- Off: as before. Off by default until a window run shows the game holds 60 UPS with it.
+M.OPTIONS.belts_after = false
+M.ORDER[#M.ORDER + 1] = "belts_after"
+
+-- crash_site (Permanent, not performance: takeover.lua make_crash_site): a new server world the bridge plays before
+-- anyone joined starts with Factorio's crashed ship, its wrecks and their loot, unless something is built near the
+-- spawn. Off: no crash site is made there (`no_crash_site`).
+M.OPTIONS.crash_site = true
+M.ORDER[#M.ORDER + 1] = "crash_site"
+
+-- team_sight (Permanent, not performance: map_teams.lua, docs/decisions/MAP-OTHER-FORCES.md): on a server with
+-- more than one team, what the client gets of another team is what Factorio would show its force: live in sight, as
+-- last seen out of sight, no ghosts. Off: everything of every force, as before. No effect with one team.
+M.OPTIONS.team_sight = true
+M.ORDER[#M.ORDER + 1] = "team_sight"
+
+-- nests_seen (Permanent, not performance: nests.lua, docs/decisions/NESTS-NOT-SEEN.md): a nest or worm biters build
+-- where your force does not see it is shown once the force sees or charts the ground, as in Factorio, with one team
+-- too. Off: at once, as before.
+M.OPTIONS.nests_seen = true
+M.ORDER[#M.ORDER + 1] = "nests_seen"
+
+-- chart_gate (Permanent, not performance: map_teams.lua, docs/decisions/GROUND-NOT-EXPLORED.md): what a client is sent
+-- follows its force's chart, with one team too: ground is sent once somebody of the force has explored it or sees it,
+-- and generated round the characters, ahead of them. Off: the view distance alone decides, as before.
+M.OPTIONS.chart_gate = true
+M.ORDER[#M.ORDER + 1] = "chart_gate"
+
+-- relay_commands (Permanent, not performance: console.lua): console commands that change the game are taken from a client
+-- of the relay in a multiplayer game. Off (the default): only those in permissions.lua PLAYER_COMMANDS, which change nothing.
+M.OPTIONS.relay_commands = false
+M.ORDER[#M.ORDER + 1] = "relay_commands"
+
+-- The switches that show what Factorio hides or let others in: in a multiplayer game an admin sets them (session.lua
+-- perf_command).
+local SHOWS_HIDDEN = { "team_sight", "nests_seen", "chart_gate", "relay_commands" }
+
+-- The one of them that `/f3d-perf <param>` would set, or nil.
+function M.sets_hidden(param)
+  for _, name in ipairs(SHOWS_HIDDEN) do
+    if tostring(param or ""):find(name .. "[%s=]+%S") then
+      return name
+    end
+  end
+  return nil
+end
+
+-- world_notices (Compatibility: loaded.lua): the belt simulation is told at once of what is built, rotated,
+-- set, teleported or researched and of items put in or taken by hand, and the hands and observations kept are
+-- forgotten with it. Off: none of these is told, as up to 0.3.3 (a look-up that never found its module).
+M.OPTIONS.world_notices = true
+M.ORDER[#M.ORDER + 1] = "world_notices"
+
 -- 0.3.3 bridge optimizations (default on from 0.3.3, prof_034 is the off-by-default diagnostic; off for a session
 -- with the "Zenith (belt v1)" launch file; opt_034_master=off forces all off):
 M.OPTIONS.opt_034_master = true
@@ -578,6 +731,24 @@ for _, k in ipairs({ "prof_034", "obs_cache_034", "lod_opt_034", "map_inval_034"
   M.OPTIONS[k] = k ~= "prof_034"
   M.ORDER[#M.ORDER + 1] = k
 end
+
+-- shared_revs (Experimental, owner: bridge, default: false, graduate: 0.3.5): keep one shared
+-- chunk-revision table (`storage.f3d_revs[si][k]`) for all clients in the save, seeded from
+-- existing per-client `revs` on migration/toggle and mutated once per event (first client only)
+-- so late joiners never receive stale `same` after edits. Off: per-client `storage.f3d.revs`.
+M.OPTIONS.shared_revs = false
+M.ORDER[#M.ORDER + 1] = "shared_revs"
+
+-- rev_extra_events (Experimental, owner: bridge, default: false, graduate: 0.3.5): bump chunk
+-- revisions on additional Factorio 2.1 world-mutating events (`on_chunk_deleted`,
+-- `on_surface_cleared`, `on_surface_deleted`, `on_surface_imported`, `on_biter_base_built`,
+-- `on_trigger_created_entity`, `on_area_cloned`, `on_brush_cloned`, `on_pre_ghost_deconstructed`,
+-- `on_pre_ghost_upgraded`, `on_blueprint_settings_pasted`, `watch_wires`/`watch_wire_strip`,
+-- unconditionally on `on_pre_robot_exploded_cliff` and `script_raised_teleported` even when
+-- `cliff_destroy` / `circuit_ev_034` are off, plus decorative signature checks on `same`/`kept`).
+-- Off: legacy.
+M.OPTIONS.rev_extra_events = false
+M.ORDER[#M.ORDER + 1] = "rev_extra_events"
 
 -- Master runtime gate for the 0.3.3 /f3d-perf bridge optimizations.
 function M.exp(name)

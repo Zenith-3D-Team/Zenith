@@ -3,6 +3,7 @@
 // see-through surfaces, blended).
 #include "res://shaders/belt_path.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 #include "res://shaders/item_pbr.gdshaderinc"
 #include "res://shaders/mover_records.gdshaderinc"
 
@@ -12,6 +13,8 @@ uniform float roughness = 0.8;
 uniform float exposure = 1.0;
 uniform bool use_picture = false;
 uniform sampler2D picture : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool picture_nearest = false;  // the file's sampler asks for texel by texel (model_textures.gd set_nearest)
+uniform sampler2D picture_tex_nearest : source_color, filter_nearest_mipmap, repeat_enable;
 // Multi-surface item LOD band (item_models.gd dressed_lod, item_cards.gd): when lod_min_sq or
 // lod_max_sq is > 0, instances outside [lod_min_sq, lod_max_sq) from active_lod_cam collapse in vertex()
 // using one belt_place() call per vertex, so detailed glass/multi-surface meshes only rasterize close up.
@@ -30,9 +33,19 @@ uniform vec3 lod_albedo_mean = vec3(1.0);
 uniform bool use_own_rm = false;
 
 varying float v_lod_detail;
+#ifdef ITEM_OWN
+varying float v_model_y;  // the height in the model, for item_glass
+#endif
+
+vec4 item_picture(vec2 uv) {
+	return picture_nearest ? texture(picture_tex_nearest, uv) : texture(picture, uv);
+}
 
 void vertex() {
 	v_lod_detail = 1.0;
+#ifdef ITEM_OWN
+	v_model_y = VERTEX.y;
+#endif
 	if (belt_base == -2) {
 		bool hide = (f3d_belt_clock < INSTANCE_CUSTOM.w);
 		vec3 o = MODEL_MATRIX[3].xyz;
@@ -161,7 +174,7 @@ void vertex() {
 void fragment() {
 #ifdef ITEM_OWN
 	// A surface of a modeller's item model with its file's own material (item_own.gdshader).
-	vec4 tex = use_picture ? texture(picture, UV) : vec4(1.0);
+	vec4 tex = use_picture ? item_picture(UV) : vec4(1.0);
 	float own_a = color.a * COLOR.a * tex.a;
 #ifdef ITEM_BLEND
 	ALPHA = own_a;  // item_own_blend.gdshader: blended in the transparent pass
@@ -170,10 +183,18 @@ void fragment() {
 		discard;
 	}
 #endif
-	if (use_picture && lod_fade_albedo && v_lod_detail < 0.999) {
+#ifdef ITEM_OWN
+	bool fade_picture = lod_fade_albedo && !flask_part;
+#else
+	bool fade_picture = lod_fade_albedo;
+#endif
+	if (use_picture && fade_picture && v_lod_detail < 0.999) {
 		tex.rgb = mix(lod_albedo_mean, tex.rgb, v_lod_detail);
 	}
 	ALBEDO = color.rgb * COLOR.rgb * tex.rgb * exposure;
+	if (glass_lit) {
+		ALBEDO = item_glass(v_model_y, normalize(NORMAL), VIEW, INV_VIEW_MATRIX);
+	}
 	NORMAL = item_pbr_normal_scale(NORMAL, VERTEX, UV, TANGENT, BINORMAL, v_lod_detail);
 	vec2 own_rm = item_pbr_surface(UV);
 	if (lod_roughness >= 0.0 && v_lod_detail < 0.999) {
@@ -186,7 +207,7 @@ void fragment() {
 #else
 	vec3 albedo = color.rgb * COLOR.rgb;
 	if (use_picture) {
-		vec3 pic = texture(picture, UV).rgb;
+		vec3 pic = item_picture(UV).rgb;
 		if (lod_fade_albedo && v_lod_detail < 0.999) {
 			pic = mix(lod_albedo_mean, pic, v_lod_detail);
 		}
@@ -226,4 +247,5 @@ void fragment() {
 		}
 #endif
 	}
+	EMISSION += LAMP_DAY_EMISSION;
 }

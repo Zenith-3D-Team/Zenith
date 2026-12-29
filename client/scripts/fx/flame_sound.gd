@@ -14,6 +14,7 @@ extends Node
 ## turret, every 0.5 s from the character, no begin or end from the character).
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
+const RealTime := preload("res://scripts/util/real_time.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const Switches := preload("res://scripts/switches.gd")
 
@@ -50,11 +51,17 @@ class Gun:
 	var loop_due := -1.0  # seconds until the middle loop starts (after the begin sound)
 
 
+## Plays nothing (fx.gd's picture without sound).
+var silent := false
+## fx.gd's; the game's own `Sfx.instance` without one.
+var sfx: Node = null
 var _guns := {}  # key -> Gun
 
 
 ## `key` (a turret's unit, "hand") fires now at `at` (the nozzle, flat world as sprite_fx's cards).
 func firing(key: Variant, at: Vector3, kind := "turret") -> void:
+	if silent:
+		return
 	var g: Gun = _guns.get(key)
 	if g == null:
 		g = Gun.new()
@@ -92,10 +99,11 @@ func _exit_tree() -> void:
 
 
 func _sfx():
-	return Sfx.instance
+	return sfx if sfx != null else Sfx.instance
 
 
 func _process(delta: float) -> void:
+	delta = RealTime.delta(delta)  # (goes on under a paused menu)
 	if _guns.is_empty():
 		return
 	var sfx = _sfx()

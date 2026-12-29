@@ -8,7 +8,7 @@ extends RefCounted
 ##
 ## Factorio keeps a player's pins in the save (LuaPlayer::add_pin, get_pins), but the bridge's
 ## character has no player of its own on a headless server, so the client keeps them, per save (the
-## welcome's `sid`, Bridge.save_id) in user://pins.cfg. A pinned vehicle, wagon or character is kept
+## welcome's `wid`, Bridge.save_id) in user://pins.cfg. A pinned vehicle, wagon or character is kept
 ## by its unit number and asked after once a second (`pin_q`, answered by `pinp`), so its pin follows
 ## it anywhere; one the bridge says is gone loses its pin. A pinned building stays where it was.
 ##
@@ -18,6 +18,8 @@ signal changed
 
 const Switches := preload("res://scripts/switches.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
+const MINE := "your map pins"  # for the player, when the file can't be written or read
 
 static var on := Switches.on("--pins")
 ## Where the pins are kept (the UI test points it elsewhere).
@@ -61,13 +63,12 @@ func use_save(sid: String = "") -> void:
 	if sid == "":
 		changed.emit()
 		return
-	var cfg := ConfigFile.new()
-	if cfg.load(save_path) == OK:
-		for rec in cfg.get_value(sid, "pins", []):
-			if rec is Array and rec.size() >= 11:
-				list.append({"i": int(rec[0]), "at": Vector2(float(rec[1]), float(rec[2])), "si": int(rec[3]), "u": int(rec[4]),
-					"p": str(rec[5]), "m": bool(rec[6]), "h": float(rec[7]), "lbl": str(rec[8]), "av": bool(rec[9]), "pd": int(rec[10])})
-				_next = maxi(_next, int(rec[0]) + 1)
+	var cfg := SafeFile.read_cfg(save_path, MINE, true)
+	for rec in cfg.get_value(sid, "pins", []):
+		if rec is Array and rec.size() >= 11:
+			list.append({"i": int(rec[0]), "at": Vector2(float(rec[1]), float(rec[2])), "si": int(rec[3]), "u": int(rec[4]),
+				"p": str(rec[5]), "m": bool(rec[6]), "h": float(rec[7]), "lbl": str(rec[8]), "av": bool(rec[9]), "pd": int(rec[10])})
+			_next = maxi(_next, int(rec[0]) + 1)
 	changed.emit()
 
 
@@ -75,8 +76,7 @@ func _save() -> void:
 	changed.emit()
 	if _sid == "" or _sid == "-":
 		return
-	var cfg := ConfigFile.new()
-	cfg.load(save_path)
+	var cfg := SafeFile.read_cfg(save_path, MINE, true)
 	var rows: Array = []
 	for pin: Dictionary in list:
 		var at: Vector2 = pin["at"]
@@ -86,7 +86,7 @@ func _save() -> void:
 			cfg.erase_section(_sid)
 	else:
 		cfg.set_value(_sid, "pins", rows)
-	cfg.save(save_path)
+	SafeFile.write_cfg(save_path, cfg, MINE)
 
 
 ## Pins a place (unit 0) or an entity (its unit number and prototype name; `mover`: it moves, so

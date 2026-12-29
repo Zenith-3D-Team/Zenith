@@ -35,6 +35,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 TOOLS = os.path.join(REPO, "tools")
 sys.path.insert(0, TOOLS)
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import stop_on  # noqa: E402
 import test_profile  # noqa: E402
 SERVER_LOG = os.path.join(REPO, "server", "data", "factorio-current.log")
 
@@ -54,8 +57,9 @@ PRESET_KEYS = {  # client/scripts/menu/settings.gd PRESETS (0.3.0)
 }
 
 # ---- Windows process helpers (no psutil) ----
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-psapi = ctypes.WinDLL("psapi", use_last_error=True)
+WINDOWS = sys.platform == "win32"  # (elsewhere only its command line is made and read, by the tests and --dry-run)
+k32 = ctypes.WinDLL("kernel32", use_last_error=True) if WINDOWS else None
+psapi = ctypes.WinDLL("psapi", use_last_error=True) if WINDOWS else None
 
 
 class MEMSTAT(ctypes.Structure):
@@ -80,8 +84,9 @@ class PE32(ctypes.Structure):
                 ("szExeFile", ctypes.c_wchar * 260)]
 
 
-k32.OpenProcess.restype = wt.HANDLE
-k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+if WINDOWS:
+    k32.OpenProcess.restype = wt.HANDLE
+    k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
 
 
 def free_gb():
@@ -152,7 +157,7 @@ def gpu_mem(pids):
 
 
 def kill_tree(pid):
-    if pid:
+    if pid and pid > 0:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
 
 
@@ -206,7 +211,7 @@ def steps_for(n, idle_min, first_in_save, scale=1.0, reps=1):
             s.append({"do": "key", "key": "Alt"})
             wait(5)
         phase("views")
-        for k in ["F5", "F5", "F6", "F6", "F7", "F7"]:
+        for k in ["F5", "F5", "F6", "F6"]:
             s.append({"do": "key", "key": k})
             wait(12)
         phase("ui")
@@ -297,6 +302,15 @@ def client_cmd(a, session_dir, settings, steps_path, frames):
         "--soak-rcon=%d" % a.rcon] + a.client_arg
 
 
+def stop_watch(a):
+    """What ends a session and the soak at once: a SCRIPT ERROR, and with --stop-ups UPS under it for 30 s (from
+    3 minutes in: a save loads and a client joins first). None with --keep-going."""
+    if a.keep_going:
+        return None
+    limits = [stop_on.Limit("ups=%g:30" % a.stop_ups, True, stop_on.INVALID)] if a.stop_ups else []
+    return stop_on.Watch([stop_on.SCRIPT_ERROR], limits=limits, warmup=180.0, time_field="unix")
+
+
 class Session:
     def __init__(self, a, idx, preset, save_name, save_path, idle_min, first_in_save, reps=1):
         self.a, self.idx, self.preset, self.save_name, self.reps = a, idx, preset, save_name, reps
@@ -330,7 +344,7 @@ class Session:
                               os.path.join(REPO, "server", "run-server.ps1"), "-Save", copy, "-UdpPort", str(a.udp),
                               "-GamePort", str(a.game_port), "-RconPort", str(a.rcon)] + (["-Factorio", a.factorio] if a.factorio else []),
                              stdout=open(os.path.join(self.dir, "server.out.log"), "w"), stderr=subprocess.STDOUT,
-                             creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+                             creationflags=subprocess.CREATE_NO_WINDOW)  # (normal priority, as it is played)
         self.server = p
         self.record_pid("server-launcher", p.pid)
         while time.time() - t0 < 300:
@@ -363,7 +377,11 @@ class Session:
             f.write(text)
         settings = os.path.join(self.dir, "settings.cfg")
         write_settings(settings, self.preset, {})
+        self.cap = frame_cap.choose("soak", a.fps_cap)
+        self.result["frame_cap"] = self.cap.text()
         frames = os.path.join(self.dir, "frames.jsonl")
+        watch = stop_watch(a)
+        ups_rows = stop_on.Follow(os.path.join(self.dir, "ups.jsonl"))
         ups = subprocess.Popen([a.python, os.path.join(TOOLS, "profile_log.py"), os.path.join(self.dir, "ups.jsonl"),
                                 "--port", str(a.rcon), "--minutes", "600"], cwd=REPO,
                                stdout=open(os.path.join(self.dir, "ups.out.log"), "w"), stderr=subprocess.STDOUT,
@@ -376,11 +394,12 @@ class Session:
         spikes = os.path.join(user, "debug", "spikes.log")
         if os.path.exists(spikes):
             os.remove(spikes)
-        cmd = client_cmd(a, self.dir, settings, steps_path, frames)
+        cmd = self.cap.apply(client_cmd(a, self.dir, settings, steps_path, frames))
         t0 = time.time()
-        client = subprocess.Popen(cmd, cwd=REPO, env=env, stdout=open(os.path.join(self.dir, "client.out.log"), "w"),
+        client = owner_game.open_window(cmd, cwd=REPO, env=env, stdout=open(os.path.join(self.dir, "client.out.log"), "w"),
                                   stderr=subprocess.STDOUT)
         self.record_pid("godot-console", client.pid)
+        output = stop_on.Follow(os.path.join(self.dir, "client.out.log"), from_start=True)
         limit = (10 + 20 * self.reps + self.idle_min) * 60
         last_mem = last_gpu = 0.0
         proc_log = open(os.path.join(self.dir, "proc.jsonl"), "a", encoding="utf-8")
@@ -388,6 +407,12 @@ class Session:
         min_free = 99.0
         while True:
             code = client.poll()
+            hit = stop_on.first_hit(watch, output, ups_rows) if watch else None
+            if hit:
+                status = "stopped: " + hit[1]
+                self.result["stopped"] = hit[0]
+                self.log("%s after %.0f s: %s" % ("INVALID" if hit[0] == stop_on.INVALID else "FAIL", time.time() - t0, hit[1]))
+                break
             if code is not None:
                 self.result["client_exit"] = code
                 break
@@ -434,7 +459,26 @@ class Session:
         except OSError:
             pass
         self.log("end: %s after %.0f s" % (status, time.time() - t0))
+        self.result["frame_cap"] = self.cap_line(frames)
+        self.log(self.result["frame_cap"])
         return self.result
+
+    def cap_line(self, frames):
+        """The session's cap line: the frames of the played phases (not the start and the join) and the game's mean UPS in them."""
+        def lines(path):
+            out = []
+            for text in read_shared(path).splitlines():
+                try:
+                    out.append(json.loads(text))
+                except ValueError:
+                    pass
+            return out
+        sums = [d for d in lines(frames) if d.get("k") == "sum"]
+        ms = [f / 10.0 for d in sums if d.get("phase") not in ("boot", "join") for f in d.get("frames", [])]
+        joined = max([d.get("unix", 0.0) for d in sums if d.get("phase") in ("boot", "join")], default=None)
+        ups = [d["ups"] for d in lines(os.path.join(self.dir, "ups.jsonl")) if d.get("ups") and joined and d["unix"] - 10.0 >= joined]
+        line = self.cap.result(frames_ms=ms, ups=sum(ups) / len(ups) if ups else None, no_ups="not measured in play")
+        return line if ups else line + " (UPS unknown, so not a valid run)"
 
     def other_surface(self):
         """The index of another surface than the character's (a planet or platform), or 0."""
@@ -489,9 +533,20 @@ def main():
     ap.add_argument("--time-scale", type=float, default=1.0, help="waits shortened by this factor (a trial run)")
     ap.add_argument("--client-arg", action="append", default=[], help="another client switch (repeatable)")
     ap.add_argument("--godot-arg", action="append", default=[], help="an engine argument before -- (e.g. --rendering-driver=d3d12)")
+    ap.add_argument("--stop-ups", type=float, default=0.0, help="end the soak when UPS stays under this for 30 s (0: not)")
+    ap.add_argument("--keep-going", action="store_true", help="run on after a SCRIPT ERROR (the default ends the soak there)")
     ap.add_argument("--dry-run", action="store_true", help="print the profile, the first session's client command and steps")
+    frame_cap.add_argument(ap, "soak", "before 0.3.4 no cap with V-Sync on, so the screen's rate")
     test_profile.add_arguments(ap)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    if not a.dry_run:
+        test_telemetry.refuse_if_locked()
+        owner_game.refuse()
+        test_telemetry.perf_turn("Soak", "soak", now=a.now, turn_wait=a.turn_wait)
+        if not WINDOWS:
+            sys.exit("The soak runs on Windows only (--dry-run works everywhere)")
     a.udp, a.game_port, a.rcon, a.client_port = a.port_base, a.port_base + 1, a.port_base + 2, a.port_base + 3
     if not a.godot:
         import check  # noqa: E402  (the repo's Godot lookup)
@@ -503,6 +558,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     a.client_profile = soak_profile(a)
     print(a.client_profile["line"], flush=True)
+    print(frame_cap.choose("soak", a.fps_cap).text(), flush=True)
     if a.dry_run:
         d = os.path.join(a.out, "sessions", "01-dry-run")
         print("client: " + subprocess.list2cmdline(client_cmd(a, d, os.path.join(d, "settings.cfg"), os.path.join(d, "steps.json"),
@@ -516,6 +572,7 @@ def main():
     seen = set()
     idx = a.first_index - 1
     long_done = False
+    stopped = 0
     while time.time() < deadline - 15 * 60 and idx - a.first_index + 1 < a.max_sessions:
         entry = plan[(idx - a.first_index + 1) % len(plan)]
         preset, save = entry[0], entry[1]
@@ -546,11 +603,14 @@ def main():
                 s.stop_server()
         with open(os.path.join(a.out, "soak.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(res) + "\n")
-        if os.path.exists(os.path.join(a.out, "STOP")):
+        stopped = res.get("stopped", 0)
+        if stopped or os.path.exists(os.path.join(a.out, "STOP")):
             break
         time.sleep(10)
-    print("soak done", flush=True)
+    print("soak stopped at a failure" if stopped else "soak done", flush=True)
+    return stopped
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    sys.exit(test_telemetry.run_main(main))

@@ -45,6 +45,11 @@ func add(msg: Dictionary) -> Dictionary:
 	return out
 
 
+## How many parts of the unfinished set are in.
+func have() -> int:
+	return _parts.size()
+
+
 func reset() -> void:
 	_parts = {}
 	_count = 0

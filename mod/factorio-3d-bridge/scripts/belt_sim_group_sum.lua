@@ -746,6 +746,9 @@ function M.dissolved(g, id)
   if g.hr_dirty then
     g.hr_dirty[id] = nil
   end
+  if g.glastgre then
+    g.glastgre[id] = nil
+  end
 end
 
 -- The ring's entry at `i` if its group lives, else it is taken out (the last moved in); returns id or nil and the

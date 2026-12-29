@@ -2754,9 +2754,14 @@ func _track2b_streaming_and_prep() -> void:
 	# counted live when a live message's marking is on) a chunk under 512 instances is built on the main thread.
 	pw._dirty_live.erase(Vector2i(2, 0))
 	pw._live_prep.erase(Vector2i(2, 0))
-	# (A frame of its own, as the first build above: the frame's build budget may be spent by now.)
-	await get_tree().process_frame
-	pw._rebuild_dirty()
+	# (Frames of its own until it is on a worker, as the first build above: a slow frame's build budget can
+	# run out before its buildings are collected, which is no fault of the cancelling.)
+	for _f in 300:
+		await get_tree().process_frame
+		if not pw._prep_jobs.has(Vector2i(2, 0)):
+			pw._rebuild_dirty()
+		if pw._prep_jobs.has(Vector2i(2, 0)):
+			break
 	if not pw._prep_jobs.has(Vector2i(2, 0)):
 		print("ChunkPrepJob cancel: not on a worker: dirty %s, partial %s, jobs %s, building %s" % [pw._dirty.keys(), pw._partial, pw._prep_jobs.keys(), ucv.building])
 	var cancelled_ok := pw._prep_jobs.has(Vector2i(2, 0))
@@ -4133,6 +4138,7 @@ func _view_belt_radius() -> void:
 	Settings.set_value("graphics", "hold_ups", true, false)
 	lanes.view_target = 48
 	var gov := UpsGovernor.new()
+	gov.recover_fast = false
 	add_child(gov)
 	gov.set_process(false)
 	gov.lanes = lanes

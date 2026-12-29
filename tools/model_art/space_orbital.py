@@ -1,18 +1,21 @@
 """Batch 010 — Space Age Orbital, Gleba & Rail generators for the Foundry pack.
 
 Builds 5 Factorio 2.1 HR-matched models in Z-up tile space (+X east, +Y north, +Z up):
-  - asteroid-collector (3x3 edge turret, under-deck chute, bevel gear bay & collectors.gd arm)
+  - asteroid-collector (3x3 edge intake and articulated collectors.gd arm)
   - thruster           (4x5+ turbopump spine, heat-blued bell nozzle, flame/plume & 4 Zenith ports)
   - agricultural-tower (3x3 conservatory dome, NE octagonal mast & rotating crane turret)
-  - biolab             (5x5 fleshy dome in geodesic cage, pumping bellows, 4 dipping vials & vats)
+  - biolab             (5x5 fleshy dome in geodesic cage, pumping bellows, five-vial carousel & vats)
   - train-stop         (2x2 east cabinet, lattice truss mast & cantilevered west rail gantry)
 """
-from math import atan2, cos, pi, radians, sin, sqrt, tau
+from math import cos, pi, radians, sin, tau
 from pathlib import Path
 
+import finish
+from asteroid_collector import build_asteroid_collector
+from biolab import build_biolab
 from fittings import coupling
-from forge import Model, O, Z, add, basis, cross, dot, mul, rotate, sub, unit
-from mechanisms import check_gear_mesh, curved_pipe, gear_wheel, motor_housing
+from forge import Model, Z, sub
+from mechanisms import curved_pipe, gear_wheel
 from power_grid import _bellows_hose, _lerp, _uv_sphere
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -74,174 +77,11 @@ def _dome_ribs(part, mat, center, rx, rz, n_ribs=6, segs=7, r_tube=0.024):
         part.pipe(mat, pts, r_tube, n=6)
 
 
-def _cable(part, mat, pts, r=0.020, n=5):
-    """Thin rounded wire/cable along polyline."""
-    if len(pts) >= 2:
-        part.pipe(mat, pts, r, n=n)
-
-
 def _rivet_row(part, mat, p0, p1, count, r=0.018):
     for i in range(count):
         t = i / max(1, count - 1)
         q = _lerp(p0, p1, t)
         part.box(mat, q, (r * 1.6, r * 1.6, r * 1.6))
-
-
-def _bevel_gear(part, center, axis, r_base, r_tip, thick, n_teeth=12, mat="rustic_steel", hub_mat="iron"):
-    """Compact conical bevel-gear wheel for exposed gimbal gearboxes."""
-    w = unit(axis)
-    u, v = basis(w)
-    p0 = add(center, mul(w, -thick * 0.5))
-    p1 = add(center, mul(w, thick * 0.5))
-    part.cyl(mat, p0, p1, r_base, n_teeth, r2=r_tip)
-    part.cyl(hub_mat, add(center, mul(w, -thick * 0.72)), add(center, mul(w, thick * 0.72)), r_tip * 0.55, 8)
-    for i in range(n_teeth):
-        a = i * tau / n_teeth
-        dir_r = add(mul(u, cos(a)), mul(v, sin(a)))
-        a0 = add(p0, mul(dir_r, r_base * 0.94))
-        a1 = add(p1, mul(dir_r, r_tip * 0.98))
-        part.beam(mat, a0, a1, r_base * 0.19, thick * 0.22, up=dir_r)
-
-
-# ---------------------------------------------------------------------------
-# 1. Asteroid Collector (3x3 edge turret + under-deck chute + collectors.gd arm)
-# ---------------------------------------------------------------------------
-
-COLLECTOR_HEAD_REST = (0.02, 1.50, 1.15)  # Godot: (0.02, 1.15, -1.50)
-COLLECTOR_LINK_REST = (0.02, 1.47, 0.50)  # Godot: (0.02, 0.50, -1.47)
-COLLECTOR_LINK_NAMES = "abcdefghijklmnopqrstuvwx"
-
-
-def build_asteroid_collector():
-    """Factorio 2.1 HR asteroid-collector: deck gimbal turret, chute & collectors.gd arm."""
-    m = Model("asteroid-collector", seconds=2.0)
-    b = m.body
-
-    # Dark octagon steel deck base flush on space platform edge (Z=0..0.18).
-    deck = _octagon(1.42, 1.42, 0.34, 0.0, 0.0)
-    b.prism("charcoal", deck, (0.0, 0.0, 0.14))
-    b.box("iron", (0.0, 0.0, 0.18), (2.46, 2.46, 0.08))
-
-    # Under-deck overhanging intake chute (+Y north off platform edge, down to Z=-2.70).
-    chute_profile = [
-        (0.55, 0.16), (2.06, 0.16), (2.06, -1.78),
-        (1.48, -2.42), (1.02, -2.70), (0.55, -1.96),
-    ]
-    chute_pts = [(-0.84, y, z) for y, z in chute_profile]
-    b.prism("iron", chute_pts, (1.68, 0.0, 0.0))
-
-    # Weathered oxide/terracotta riveted vent bands on chute front & sides.
-    for z0, z1 in ((-0.26, -0.74), (-0.86, -1.30), (-1.42, -1.74)):
-        b.box("rust_smooth", (0.0, 2.08, (z0 + z1) * 0.5), (1.60, 0.05, z0 - z1))
-        _rivet_row(b, "rustic_steel", (-0.70, 2.11, z0 - 0.06), (0.70, 2.11, z0 - 0.06), 5)
-    for sx in (-1, 1):
-        b.box("rust_smooth", (sx * 0.87, 1.54, -0.92), (0.06, 0.88, 1.14))
-        for k in range(3):
-            for j in range(3):
-                b.box("charcoal", (sx * 0.905, 1.28 + j * 0.25, -0.58 - k * 0.30), (0.02, 0.11, 0.11))
-
-    # Chute top intake throat & side louvered deflector plates.
-    b.box("black", (0.0, 1.72, 0.17), (1.36, 0.52, 0.04))
-    b.box("rustic_steel", (0.0, 2.02, 0.22), (1.68, 0.18, 0.18), bevel=0.02)
-    for sx in (-1, 1):
-        b.box("gunmetal", (sx * 1.02, 1.64, -0.30), (0.32, 0.56, 1.24), bevel=0.02)
-        for k in range(4):
-            b.box("charcoal", (sx * 1.19, 1.44 + k * 0.13, -0.28), (0.03, 0.06, 0.96))
-
-    # Lower asteroid collection scoop lip hanging at chute bottom.
-    b.box("gunmetal", (-0.04, 2.16, -1.44), (1.66, 0.44, 0.18), bevel=0.02)
-    b.box("black", (-0.04, 2.12, -1.34), (1.42, 0.32, 0.04))
-    for sx in (-0.84, 0.72):
-        b.box("gunmetal", (sx, 2.16, -1.08), (0.12, 0.44, 0.84), bevel=0.02)
-    b.box("rustic_steel", (-0.04, 2.34, -1.16), (1.66, 0.10, 0.66), bevel=0.02)
-
-    # Recessed intake collar on north deck edge.
-    b.box("charcoal", (0.02, 1.48, 0.52), (1.24, 0.56, 0.78))
-    b.box("gunmetal", (0.02, 1.66, 0.80), (1.42, 0.26, 0.38), bevel=0.03)
-
-    # Curved riveted cream/enamel armored hood over central reel mechanism.
-    b.box("rustic_enamel", (0.03, 0.46, 0.72), (1.46, 1.66, 0.96), bevel=0.04)
-    b.cyl("rustic_enamel", (0.03, -0.34, 1.18), (0.03, 1.32, 1.18), 0.78, 14)
-    b.box("rustic_enamel", (0.03, 0.68, 1.90), (0.84, 0.92, 0.14), bevel=0.02)
-    b.box("rustic_steel", (0.03, -0.35, 1.54), (1.12, 0.12, 0.38), bevel=0.02)
-    for y_rib in (-0.18, 0.50, 1.18):
-        b.cyl("iron", (0.03, y_rib - 0.025, 1.18), (0.03, y_rib + 0.025, 1.18), 0.795, 14, caps=False)
-        _rivet_row(b, "rustic_steel", (-0.54, y_rib, 1.82), (0.60, y_rib, 1.82), 4)
-    _rivet_row(b, "rustic_steel", (-0.34, 0.28, 1.98), (0.40, 0.28, 1.98), 4)
-    _rivet_row(b, "rustic_steel", (-0.34, 1.08, 1.98), (0.40, 1.08, 1.98), 4)
-
-    # Twin corner sensor lamp turrets (NW & NE upper shoulders).
-    for sx in (-1, 1):
-        gx, gy, gz = sx * 0.68, 0.88, 1.58
-        b.box("iron", (gx, gy, gz - 0.08), (0.22, 0.22, 0.18))
-        b.cyl("rustic_brass", (gx, gy, gz), (gx, gy + 0.12, gz + 0.04), 0.10, 10)
-        b.cyl("arc", (gx, gy + 0.12, gz + 0.04), (gx, gy + 0.20, gz + 0.06), 0.075, 10)
-
-    # Side armored hydraulic cheek shrouds, actuator cylinders & drive housings (matches ref-east/west).
-    for sx in (-1, 1):
-        x = sx * 0.98
-        b.box("charcoal", (x, 0.04, 0.42), (0.42, 2.16, 0.54))
-        b.box("gunmetal", (x, -0.18, 0.88), (0.36, 1.62, 0.44), bevel=0.04)
-        b.box("rustic_enamel", (x * 0.96, 0.16, 1.24), (0.30, 1.18, 0.32), bevel=0.04)
-        # Dual horizontal hydraulic stabilizer cylinders & steel actuator shaft.
-        b.cyl("iron", (x * 1.05, -0.84, 0.82), (x * 1.05, 0.32, 0.82), 0.12, 10)
-        b.cyl("rustic_steel", (x * 1.05, -1.04, 0.82), (x * 1.05, 0.52, 0.82), 0.065, 8)
-        # Side louvered motor canister + brass pulley hub.
-        b.cyl("iron", (x * 1.06, -0.52, 0.56), (x * 1.06, 0.02, 0.56), 0.22, 10)
-        b.cyl("rustic_copper", (x * 1.06, -0.46, 0.56), (x * 1.06, -0.04, 0.56), 0.232, 10, caps=False)
-        b.cyl("rustic_brass", (x * 1.12, -0.82, 0.38), (x * 1.18, -0.82, 0.38), 0.16, 10)
-        b.box("gunmetal", (x * 0.88, 1.30, 0.66), (0.20, 0.34, 1.02), bevel=0.02)
-        b.cyl("rustic_steel", (x * 0.80, 1.30, 1.18), (x * 1.00, 1.30, 1.18), 0.16, 10)
-
-    # Open south/front bevel-gear gimbal gearbox bay (distinctive silhouette in ref-north/east).
-    b.box("black", (0.02, -0.84, 0.44), (1.32, 0.88, 0.52))
-    for sx in (-1, 1):
-        b.box("gunmetal", (sx * 0.66 + 0.02, -0.84, 0.58), (0.12, 0.96, 0.84), bevel=0.02)
-        _rivet_row(b, "rustic_steel", (sx * 0.66 + 0.02, -1.32, 0.24), (sx * 0.66 + 0.02, -1.32, 0.92), 4)
-    # Exposed meshing bevel gears inside front bay.
-    _bevel_gear(b, (-0.26, -0.84, 0.56), (0, 1, 0), 0.25, 0.19, 0.12, n_teeth=12, mat="rustic_steel", hub_mat="iron")
-    _bevel_gear(b, (0.30, -0.84, 0.60), (0, 1, 0), 0.28, 0.22, 0.12, n_teeth=14, mat="rustic_steel", hub_mat="iron")
-    _bevel_gear(b, (0.02, -0.78, 0.98), (0, 0, 1), 0.22, 0.15, 0.14, n_teeth=12, mat="gunmetal", hub_mat="iron")
-    _bevel_gear(b, (0.02, -0.58, 0.64), (0, 1, 0), 0.22, 0.16, 0.14, n_teeth=12, mat="gunmetal", hub_mat="iron")
-    b.cyl("iron", (0.02, -1.16, 0.72), (0.02, -0.40, 0.72), 0.06, 8)
-    b.box("iron", (0.02, -1.24, 0.26), (1.36, 0.14, 0.20))
-
-    # Braided crimson umbilical hoses & thin red/green sensor wires.
-    _bellows_hose(b, "hose_crimson", [(-1.26, 0.28, 0.34), (-1.26, -0.56, 0.34), (-0.98, -1.20, 0.28), (-0.56, -1.32, 0.28)], 0.095, segs=8, amp=0.14)
-    _bellows_hose(b, "hose_crimson", [(0.48, -1.32, 0.28), (1.00, -1.24, 0.32), (1.28, -0.74, 0.38), (1.24, 0.18, 0.42)], 0.095, segs=8, amp=0.14)
-    _bellows_hose(b, "hose_crimson", [(-1.02, 0.56, 1.02), (-0.78, 0.88, 1.38), (-0.54, 0.96, 1.48)], 0.065, segs=7, amp=0.14)
-    _bellows_hose(b, "hose_crimson", [(1.02, 0.56, 1.02), (0.82, 0.88, 1.38), (0.58, 0.96, 1.48)], 0.065, segs=7, amp=0.14)
-    _cable(b, "rustic_green", [(-0.78, 0.72, 1.24), (-0.82, 0.18, 1.24), (-0.68, -0.42, 0.92)], r=0.020)
-    _cable(b, "rustic_red", [(-0.74, 0.72, 1.18), (-0.78, 0.18, 1.18), (-0.64, -0.42, 0.88)], r=0.018)
-
-    # Articulated collector arm parts (collectors.gd + anim_native.cpp contract: NO baked clip).
-    hx, hy, hz = COLLECTOR_HEAD_REST
-    head = m.part("anim_reach_collector_head", pivot=COLLECTOR_HEAD_REST)
-    head.box("rustic_enamel", (hx, hy - 0.05, hz), (0.40, 0.30, 0.26), bevel=0.03)
-    head.box("iron", (hx, hy - 0.05, hz - 0.12), (0.30, 0.24, 0.06))
-    head.box("iron", (hx, hy + 0.12, hz + 0.02), (0.14, 0.16, 0.12))
-    head.cyl("rustic_steel", (hx, hy + 0.14, hz + 0.02), (hx, hy + 0.56, hz + 0.02), 0.070, 8, r2=0.020)
-    head.cyl("rustic_brass", (hx, hy + 0.10, hz + 0.02), (hx, hy + 0.18, hz + 0.02), 0.090, 8)
-
-    for side, sx in (("l", -1), ("r", 1)):
-        piv = (hx + sx * 0.17, hy + 0.05, hz)
-        claw = m.part("anim_reach_collector_claw_" + side, pivot=piv)
-        knuckle = (hx + sx * 0.17, hy + 0.05, hz)
-        bend = (hx + sx * 0.24, hy + 0.30, hz + 0.02)
-        tip = (hx + sx * 0.06, hy + 0.52, hz + 0.03)
-        claw.beam("rustic_enamel", knuckle, bend, 0.09, 0.12)
-        claw.beam("rustic_steel", bend, tip, 0.07, 0.10)
-        claw.beam("rustic_brass", (hx + sx * 0.13, hy + 0.12, hz), (hx + sx * 0.17, hy + 0.30, hz + 0.01), 0.03, 0.08)
-        claw.beam("rustic_brass", (hx + sx * 0.17, hy + 0.30, hz + 0.01), (hx + sx * 0.07, hy + 0.48, hz + 0.02), 0.028, 0.07)
-
-    lx, ly, lz = COLLECTOR_LINK_REST
-    for ch in COLLECTOR_LINK_NAMES:
-        link = m.part("anim_reach_collector_link_" + ch, pivot=COLLECTOR_LINK_REST)
-        link.box("rustic_enamel", (lx, ly, lz), (0.34, 0.34, 0.22))
-        link.box("iron", (lx, ly - 0.04, lz + 0.11), (0.28, 0.20, 0.07))
-        link.cyl("rustic_steel", (lx - 0.19, ly + 0.15, lz + 0.03), (lx + 0.19, ly + 0.15, lz + 0.03), 0.065, 6)
-
-    return m
 
 
 # ---------------------------------------------------------------------------
@@ -256,193 +96,348 @@ THRUSTER_PORTS = (
 )
 
 
-def _tilted_bell_pt(pt):
-    """Apply thruster bell tilt: -20 deg around X, then translate (0, -3.07, -0.98)."""
-    x, y, z = rotate(pt, (radians(-20.0), 0.0, 0.0))
-    return (x, y - 3.07, z - 0.98)
+# The level jet ends at 17.47, just inside the existing 17.5-tile envelope.
+EXHAUST_LENGTH = 12.4
+
+
+def _bell(t, radius=0.0, angle=0.0):
+    """Coaxial throat, liner and jet. South is -Y here and +Z in Godot."""
+    return (radius * cos(angle), -3.07 - t, -0.25 + radius * sin(angle))
+
+
+def _thruster_frame(b, profile):
+    # A recessed mounting shoe, leaving the outside edges open around all
+    # four ports. The sprung front crossmember carries the pump housing.
+    b.prism("black", _octagon(1.64, 2.34, 0.52, cy=0.08), (0, 0, 0.14))
+    b.prism("iron", _octagon(1.16, 2.17, 0.35, cy=0.12, z=0.13), (0, 0, 0.52))
+    for face, normal in THRUSTER_PORTS:
+        coupling(b, face, normal, profile, horizontal=True)
+        side, y = normal[0], face[1]
+        b.cyl("iron", (1.80 * side, y, 0.5), (0.79 * side, y, 0.5), 0.282, 12, caps=False)
+        colour = "rustic_red" if side * (y - 1) < 0 else "rustic_blue"
+        b.cyl(colour, (1.52 * side, y, 0.5), (1.67 * side, y, 0.5), 0.29, 12, caps=False)
+        # Pressed elbows seat behind the flange. Leave the mouth open all
+        # the way to the joint plane, even with the upper cover fitted.
+        b.cyl("iron",(side*1.399,y,.50),(side*1.399,y,.891),.302,8,r2=.255)
+        b.cyl("fulgora_cream",(side*1.399,y,.877),(side*1.47,y,1.03),.265,8,r2=.172)
+        b.cyl("gunmetal",(side*1.47,y,1.028),(side*1.47,y,1.071),.118,6)
+    for side in (-1, 1):
+        x = side * 1.45
+        b.box("black", (x, 1.0, 0.36), (0.51, 1.72, 0.48))
+        b.box("iron", (x, -1.13, 0.30), (0.49, 2.58, 0.43), bevel=0.065)
+        b.beam("gunmetal", (side * 1.03, 2.36, 0.89), (side * 1.69, 1.36, 0.52), 0.13, 0.14)
+        # The outside rails carry the side trunnions down to the skirt.
+        # Split them at the two plumbing stations, as on the mounting shoe.
+        edge = 1.82*side
+        for lo,hi in ((.483,1.512),(-2.067,-.489)):
+            b.box("iron",(edge,(lo+hi)/2,.318),(.257,hi-lo,.492))
+            for y in (lo+.143,hi-.143):
+                b.box("gunmetal",(edge,y,.59),(.273,.167,.125),rot=(0,0,.16*side))
+                b.cyl("black",(edge,y,.637),(edge,y,.69),.055,5)
+        b.beam("iron",(edge,-2.494,.382),(side*1.651,-3.778,-.23),.21,.23)
+        b.beam("gunmetal",(edge,-2.42,.373),(side*1.68,-3.21,.132),.099,.128)
+        b.beam("gunmetal",(edge,-2.022,.337),(edge,-2.555,.337),.206,.22)
+        # Each rebound spring is trapped between two heavy lugs on the spine.
+        cx = 0.77 * side
+        b.cyl("black", (cx, 1.51, 1.22), (cx, 2.36, 1.22), 0.139, 8)
+        for i in range(5):
+            y = 1.65 + 0.137 * i
+            b.cyl("gunmetal", (cx, y, 1.22), (cx, y + 0.072, 1.22), 0.204, 8)
+        for y in (1.57, 2.35):
+            b.box("fulgora_cream", (cx, y, 0.944), (0.54, 0.155, 0.89), bevel=0.036)
+            b.cyl("iron", (cx, y, 1.37), (cx, y, 1.44), 0.086, 6)
+
+
+def _turbopump(model, side):
+    # Small impellers below the armoured motor, partly covered by the
+    # cross-feed lines. Keep both hubs visible along the shaft axis.
+    b = model.body
+    x, y = 1.32 * side, 0.96
+    b.cyl("iron", (x, y, 0.42), (x, y, 0.81), 0.465, 14, r2=0.427)
+    b.cyl("black", (x, y, 0.80), (x, y, 0.84), 0.38, 14)
+    b.ring("gunmetal", (x, y, 0.8), (x, y, 0.942), 0.428, 0.348, 16)
+    rotor = model.part("anim_spin_fan" if side < 0 else "anim_spin_rotor", (x, y, 0.86))
+    rotor.cyl("iron", (x, y, 0.84), (x, y, 0.948), 0.114, 10)
+    rotor.cyl("steel", (x, y, 0.946), (x, y, 0.97), 0.069, 6)
+    # Outlet vanes turn back against the impeller rotation. A thin swept
+    # backing disc closes the gaps beneath them without filling the inlet.
+    rotor.cyl("black",(x,y,.843),(x,y,.855),.331,12)
+    for i in range(4):
+        a = tau*i/4
+        u,v = x+.388*cos(a),y+.388*sin(a)
+        b.cyl("rustic_steel",(u,v,.937),(u,v,.972),.031,5)
+    for i in range(7):
+        a = i * tau / 7
+
+        def vane(r, da, z):
+            ang = a + side * da
+            return x + r * cos(ang), y + r * sin(ang), z
+        blade = [vane(.089,0,.882),vane(.199,.051,.868),
+                 vane(.328,.295,.855),vane(.317,.546,.902),
+                 vane(.193,.302,.914),vane(.089,.292,.924)]
+        rotor.prism("steel" if i == 0 else "rustic_steel", blade, (0, 0, 0.018))
+    for dy in (-1, 1):
+        curved_pipe(b, "iron",
+                    [(side * 1.54, y + dy, 0.67), (side * 1.59, y + 0.45 * dy, 0.95),
+                     (side * 1.48, y + 0.30 * dy, 1.036), (side * 0.71, y + 0.19 * dy, 1.10)],
+                    0.064, 6, bend_steps=2, flanges=False)
+
+
+def _thruster_spine(b):
+    # Unequal castings and service looms break up the symmetry of the two
+    # pressure circuits. The high point is a rounded, riveted split cover.
+    b.prism("black", _octagon(0.88, 1.22, 0.24, cy=0.93, z=0.58), (0, 0, 0.49))
+    b.cyl("fulgora_cream", (-0.035, 0.26, 1.12), (-0.035, 2.20, 1.12), 0.537, 14, r2=0.418)
+    b.cyl("enamel", (-0.45, 0.06, 1.07), (-0.45, 1.56, 1.07), 0.405, 12, r2=0.33)
+    b.box("fulgora_cream", (-0.33, 0.60, 1.18), (1.11, 1.20, 0.51), bevel=0.117)
+    b.box("fulgora_cream", (0.04, 1.12, 1.559), (0.49, 1.69, 0.145), bevel=0.038)
+    for side in (-1, 1):
+        x = 0.04 + side * 0.177
+        _rivet_row(b, "gunmetal", (x, 0.46, 1.639), (x, 1.77, 1.639), 6, 0.034)
+    b.cyl("iron", (0.56, 0.16, 1.17), (0.56, 1.72, 1.17), 0.224, 10)
+    for y in (0.23, 0.68, 1.22, 1.53):
+        b.cyl("gunmetal", (0.56, y, 1.17), (0.56, y + 0.106, 1.17), 0.261, 10)
+    for i, material in enumerate(("rustic_red", "green", "rustic_blue")):
+        dy = i * 0.115
+        curved_pipe(b, material,
+                    [(-1.78, 0.03, 0.72), (-1.57, 0.12 + dy, 0.93),
+                     (-1.14, -0.02 + dy, 1.085), (-0.938, 0.08 + dy, 1.318),
+                     (-0.808, 0.35 + dy, 1.46), (-0.35, 0.53 + dy, 1.40)],
+                    0.037, 6, bend_steps=2, flanges=False)
+    b.beam("iron", (-0.817, 0.303, 1.430), (-0.817, 0.623, 1.430), 0.097, 0.142)
+    b.beam("iron", (-1.73, -0.087, 0.779), (-1.70, 0.214, 0.812), 0.088, 0.136)
+    # Slotted cover on the oxidizer return, next to the spring seat.
+    b.box("iron",(1.109,1.819,1.063),(.283,.434,.103),rot=(0,0,.341))
+    for i in range(5):
+        b.box("rustic_steel",(1.166-.028*i,1.674+.074*i,1.125),(.224,.031,.047),rot=(0,0,.341))
+    # Three hose unions on the front of the casting, each with a crimped
+    # ferrule and a corresponding supply line to the lower valve block.
+    unions = [(-0.56, 0.143, 1.14, -0.45, "iron"), (-0.13, 0.196, 1.14, -0.62, "conduit"),
+              (0.36, 0.238, 1.24, -0.71, "iron")]
+    for x, r, z, end, pipe_material in unions:
+        b.cyl("iron", (x, 0.37, z), (x, end, z), r, 10)
+        for y in (end, end + 0.23, end + 0.46):
+            b.cyl("steel" if y == end else "gunmetal", (x, y, z), (x, y + 0.105, z), r * 1.13, 10)
+        b.cyl("black", (x, end - 0.11, z), (x, end, z), r * 0.72, 9)
+        curved_pipe(b, pipe_material,
+                    [(x, end, z), (x, -1.04, z), (x + 0.098, -1.30, z - 0.08), (x, -1.73, 0.83)],
+                    r * 0.61, 8, bend_steps=2, flanges=False)
+    curved_pipe(b, "rustic_blue",
+                [(0.49, 1.32, 1.29), (0.78, 1.02, 1.40), (0.804, 0.11, 1.33),
+                 (0.71, -0.49, 1.19), (0.38, -1.25, 1.33), (0.37, -1.62, 1.19), (0.69, -2.05, 0.91)],
+                0.042, 6, bend_steps=2, flanges=False)
+    for side in (-1, 1):
+        x = side * 0.961
+        b.cyl("black", (x, -1.44, 0.707), (x, 0.545, 0.707), 0.183, 9)
+        b.cyl("rustic_steel", (x, -1.04, 0.707), (x, -0.92, 0.707), 0.229, 9)
+        b.cyl("gunmetal", (x, -0.44, 0.707), (x, -0.27, 0.707), 0.213, 9)
+        b.beam("iron", (side * 1.69, 1.55, 0.55), (side * 1.70, -0.345, 0.62), 0.115, 0.122)
+        b.pipe("rubber", [(side * 1.18, 0.12, 0.78), (side * 1.00, -0.34, 0.97),
+                (side * 0.875, -0.66, 0.966), (side * 0.706, -0.83, 0.832),
+                (side * 0.693, -1.25, 0.91)], 0.047, 6)
+
+
+def _gimbal(b, side):
+    # Suspended armature, gimbal bearings and twin thrust sleeves.
+    x = side * 1.44
+    b.beam("iron", (x, -2.26, 0.32), (side * 1.46, -3.92, -0.47), 0.32, 0.34)
+    b.beam("fulgora_cream", (x, -2.02, 0.73), (side * 1.25, -3.77, 0.28), 0.32, 0.22)
+    b.cyl("iron", (side * 1.59, -3.84, -0.40), (side * 1.29, -3.84, -0.40), 0.253, 10)
+    b.cyl("steel", (side * 1.56, -3.84, -0.40), (side * 1.62, -3.84, -0.40), 0.161, 8)
+    start, end = (side * 1.53, -2.09, 0.55), (side * 1.55, -4.27, -0.24)
+    b.cyl("gunmetal", start, _lerp(start, end, 0.64), 0.122, 8)
+    b.cyl("steel", _lerp(start, end, 0.62), end, 0.074, 8, caps=False)
+    b.cyl("black", _lerp(start, end, 0.56), _lerp(start, end, 0.64), 0.139, 8)
+    b.cyl("black", (x, -0.53, 0.58), (x, -2.34, 0.58), 0.24, 10)
+    for y in (-0.74, -1.13, -1.57):
+        b.cyl("gunmetal", (x, y, 0.58), (x, y + 0.18, 0.58), 0.281, 10)
+    b.cyl("black", (side * 0.91, -2.42, 0.61), (side * 1.84, -2.42, 0.61), 0.17, 10)
+    for i in range(5):
+        u = side * (1.125 + i * 0.15)
+        b.cyl("gunmetal", (u, -2.42, 0.61), (u + 0.079 * side, -2.42, 0.61), 0.226, 10)
+    for u in (0.964, 1.839):
+        b.box("fulgora_cream", (side * u, -2.42, 0.539), (0.182, 0.576, 0.615), bevel=0.047)
+        b.cyl("iron", (side * u, -2.42, 0.845), (side * u, -2.42, 0.919), 0.121, 6)
+    # Swept feed line from the barrel to the side-mounted servo's elbow.
+    b.cyl("iron", (side * 0.42, -1.36, 0.80), (side * 1.44, -1.36, 0.80), 0.205, 10)
+    for u in (0.61, 0.80, 1.21):
+        b.cyl("gunmetal", (u * side, -1.36, 0.80), ((u + 0.082) * side, -1.36, 0.80), 0.251, 10)
+    curved_pipe(b, "conduit" if side > 0 else "rustic_steel",
+                [(1.25 * side, -1.36, 0.80), (1.53 * side, -1.38, 0.94),
+                 (1.71 * side, -1.60, 0.91), (1.72 * side, -1.91, 0.62), (1.49 * side, -2.12, 0.57)],
+                0.135, 8, bend_steps=2, flanges=False)
+    b.cyl("iron", (1.72 * side, -1.68, 0.846), (1.72 * side, -1.83, 0.701), 0.178, 8)
+
+
+def _combustor(b):
+    # A low-speed return manifold lies across the gimbal with a single
+    # offset pressure vessel. The discharge drops into the bell throat.
+    b.cyl("iron", (0, -1.63, 0.24), _bell(-0.53), 0.54, 16, r2=0.61)
+    b.cyl("rustic_steel", _bell(-0.65), _bell(0.08), 0.90, 20)
+    b.beam("iron", (0, -1.15, 0.55), (0, -3.79, 0.28), 1.76, 0.71)
+    b.beam("rustic_steel", (0, -1.66, 0.84), (0, -3.67, 0.62), 1.38, 0.22)
+    _uv_sphere(b, "enamel", (-0.324, -2.22, 1.015), 0.334, segs=14, rings=7, scale=(1, 1.97, 0.93))
+    b.cyl("gunmetal", (-0.324, -2.39, 1.015), (-0.324, -2.32, 1.015), 0.339, 14)
+    inlet = [(-0.331 - 0.641 * t, -1.84 + 1.105 * t, 1.138 + 0.232 * sin(pi * t) - 0.47 * t * t)
+             for t in (i / 18 for i in range(19))]
+    _bellows_hose(b, "conduit", inlet, 0.154, segs=9, amp=0.083)
+    b.cyl("iron", inlet[0], inlet[2], 0.189, 10)
+    for side in (-1, 1):
+        _gimbal(b, side)
+        b.beam("fulgora_cream", (side * 0.91, -2.36, 0.65), (side * 1.18, -3.90, 0.25), 0.39, 0.30)
+        b.box("iron", (side * 0.893, -2.44, 0.755), (0.42, 0.65, 0.25), bevel=0.061)
+        b.cyl("steel", (side * 0.893, -2.44, 0.85), (side * 0.893, -2.44, 0.93), 0.103, 6)
+        dx = side * 0.158
+        curved_pipe(b, "conduit",
+                    [(0.373 + dx, -1.34, 0.91), (0.373 + dx, -1.94, 1.123),
+                     (0.373 + dx, -2.40, 1.10), (0.194 + dx, -2.71, 1.041),
+                     (0.032 + dx, -2.99, 0.927), (0.032 + dx, -3.26, 0.60)],
+                    0.094, 8, bend_steps=2, flanges=False)
+        for y, x, z in [(-2.03, 0.373, 1.121), (-2.87, 0.091, 0.979)]:
+            b.cyl("gunmetal", (x + dx, y, z), (x + dx, y - 0.102, z - 0.019), 0.128, 8)
+        x = side * 0.935
+        b.beam("iron", (x, -2.53, 0.81), (x * 1.27, -3.67, 0.41), 0.126, 0.137)
+        b.beam("gunmetal", (x, -2.55, 0.786), (x * 1.24, -3.55, 0.432), 0.082, 0.084)
+        b.beam("gunmetal", (x, -2.73, 0.75), (x * 0.65, -3.32, 0.71), 0.136, 0.131)
+        b.box("fulgora_cream", (side * 0.487, -3.11, 0.81), (0.19, 0.42, 0.196), bevel=0.042)
+        b.cyl("iron", (side * 0.487, -3.044, 0.88), (side * 0.487, -3.044, 0.935), 0.075, 6)
+    b.box("gunmetal", (0, -3.18, 0.734), (1.18, 0.20, 0.18), bevel=0.029)
+    _rivet_row(b, "steel", (-0.489, -3.18, 0.829), (0.489, -3.18, 0.829), 5, 0.043)
+
+
+def _bell_shell(b, flame):
+    # The liner and the regenerative cooling shell have opposite windings.
+    faces = 28
+    profile = [(0, 0.84), (0.29, 0.953), (0.76, 1.285),
+               (1.36, 1.598), (1.84, 1.814), (2, 1.88)]
+    for j, ((t, r), (s, q)) in enumerate(zip(profile, profile[1:])):
+        for i in range(faces):
+            a, h = tau * i / faces, tau * (i + 1) / faces
+            b.face("iron" if j < 4 else "rustic_steel",
+                   [_bell(t, r, a), _bell(t, r, h), _bell(s, q, h), _bell(s, q, a)])
+            lining = "black" if j < 3 or i % 3 == 0 else "iron"
+            b.face(lining, [_bell(t, r - 0.08, h), _bell(t, r - 0.08, a),
+                            _bell(s, q - 0.08, a), _bell(s, q - 0.08, h)])
+    b.ring("iron", _bell(1.973), _bell(2.007), 1.903, 1.80, faces)
+    for t, r in (profile[1], profile[2], profile[3]):
+        b.cyl("rustic_steel", _bell(t - 0.04), _bell(t + 0.04), r + 0.023, faces, r2=r + 0.079, caps=False)
+    for i in range(28):
+        a = i * tau / 28
+        b.beam("iron", _bell(0.265, 0.846, a), _bell(1.895, 1.731, a), 0.044, 0.069)
+    b.cyl("black", _bell(0.034), _bell(0.143), 0.81, 24)
+    b.ring("iron", _bell(0.121), _bell(0.172), 0.717, 0.598, 24)
+    flame.cyl("lamp", _bell(0.142), _bell(0.156), 0.598, 24)
+    flame.ring("lamp", _bell(0.143), _bell(0.157), 0.78, 0.741, 24)
+    for i in range(10):
+        a = pi / 2 + i * tau / 10
+        b.pipe("conduit", [_bell(t, r + 0.05, a) for t, r in profile[:4]], 0.063, 6)
+        b.beam("iron", _bell(0.18, 0.974, a), _bell(1.098, 1.719, a), 0.292, 0.22, up=(0, -1, 0))
+        _nozzle_shield(b, a)
+
+
+def _nozzle_shield(b, a):
+    """Keep all ten petal tips in one plane perpendicular to the jet."""
+    top = max(0, sin(a))
+    end = 2.40
+    # Widen the cold root, pinch in the trailing corners of the blued tip.
+    rows = [(0.67, 1.37 + 0.29 * top, 0.209),
+            (1.10, 1.69 + 0.16 * top, 0.254), (1.54, 1.89 + 0.095 * top, 0.247),
+            (1.65 + (end - 1.65) * 0.56, 1.991, 0.211),
+            (end - 0.159, 1.985, 0.201), (end - 0.06, 1.965, 0.182), (end, 1.937, 0.152)]
+    prev = None
+    for j, (t, r, w) in enumerate(rows):
+        arc = [a - w, a, a + w]
+        row = [_bell(t, r, h) for h in arc] + [_bell(t, r - 0.068, h) for h in reversed(arc)]
+        if not j:
+            b.face("iron", row[::-1])
+        else:
+            mat = ("fulgora_cream" if top > 0.0 else "rustic_steel", "gunmetal", "iron",
+                   "cap_steel", "rustic_purple", "rustic_blue")[j - 1]
+            for k in range(6):
+                b.face(mat if k < 2 else "iron", [prev[k], prev[(k + 1) % 6], row[(k + 1) % 6], row[k]])
+        prev = row
+    b.face("rustic_blue", prev)
+    # Slightly recessed stiffener straps and a keeper hinge on each shield.
+    ridge = 1.69 + 0.16 * top
+    b.beam("gunmetal", _bell(0.82, 1.43 + 0.25 * top, a),
+           _bell(1.80, 1.966, a), 0.078, 0.114, up=(0, -1, 0))
+    b.beam("fulgora_cream" if top > 0 else "rustic_steel",
+           _bell(1.10, ridge - 0.022, a - 0.205), _bell(1.10, ridge - 0.022, a + 0.205),
+           0.145, 0.108, up=(0, -1, 0))
+    # Bolted pivot lugs at the cold end of each petal.
+    for da in (-0.119, 0.119):
+        rad = ridge + 0.018
+        b.cyl("steel", _bell(1.10, rad - 0.027, a + da), _bell(1.10, rad + 0.067, a + da), 0.047, 6)
+
+
+def _exhaust(m):
+    # One shared indexed sleeve, anchored at the exit. Leave the upstream
+    # end open; the downstream tip closes the view when looking up the axis.
+    from forge import godot
+    p = m.part("anim_glow_orbital", pivot=_bell(2))
+    vertices, indices = p.groups["orbital"]
+    ribs = 20
+    stations = [(-0.5, 1.33), (0, 1.59), (1.2, 1.75), (4, 1.45), (7, 1.12), (10, 0.72), (EXHAUST_LENGTH, 0.035)]
+    profile = [stations[0]]
+    for (s, r), (t, q) in zip(stations, stations[1:]):
+        n = max(1, round((t - s) * 2))
+        profile.extend((s + (t - s) * i / n, r + (q - r) * i / n) for i in range(1, n + 1))
+    for j, (s, r) in enumerate(profile):
+        for i in range(ribs + 1):
+            a = i * tau / ribs
+            pos = godot(sub(_bell(2 + s, r, a), p.pivot))
+            normal = godot(sub(_bell(0, 1, a), _bell(0)))
+            vertices.append((pos, normal, (i / ribs, (s + 0.5) / (EXHAUST_LENGTH + 0.5))))
+            if i and j:
+                d = len(vertices) - 1
+                b = d - ribs - 1
+                indices.extend([b - 1, b, d, b - 1, d, d - 1])
+    start = len(vertices) - ribs - 1
+    for i in range(1, ribs - 1):
+        indices.extend([start, start + i, start + i + 1])
+
+
+class _Thruster(Model):
+    def save(self, path):
+        # The flow shader needs axial coordinates throughout the plume,
+        # including half a tile inside the bell. Do not atlas these UVs.
+        from forge import GLB
+
+        class EngineGLB(GLB):
+            def compact_uv(self, uv):
+                if self.flow:
+                    return uv[0], ((EXHAUST_LENGTH + 0.5) * uv[1] - 0.5) / EXHAUST_LENGTH
+                return super().compact_uv(uv)
+
+            def material(self, key):
+                if key != "orbital":
+                    return super().material(key)
+                materials = self.doc["materials"]
+                materials.append(dict(name=key, alphaMode="BLEND", emissiveFactor=[0.21, 0.48, 1.0],
+                                      pbrMetallicRoughness=dict(baseColorFactor=[0.04, 0.08, 0.22, 0.29],
+                                                                metallicFactor=0.0, roughnessFactor=1.0)))
+                return len(materials) - 1
+
+        grid = finish.GRID
+        indices = {int(grid * u) + grid * int(grid * v) for p in self.parts
+                   for key, (verts, _) in p.groups.items() if key != "orbital" for _, _, (u, v) in verts}
+        glb = EngineGLB(tuple(sorted(indices)))
+        for p in self.parts:
+            glb.flow = "orbital" in p.groups
+            glb.part(p, None, 0)
+        glb.save(Path(path))
 
 
 def build_thruster(profile="zenith"):
-    """Factorio 2.1 HR thruster: space-platform turbopump spine, ribbed bell & 4 Zenith ports."""
-    m = Model("thruster", seconds=2.13)
-    b = m.body
-
-    # 4 exact Factorio 2.1 fluid ports (W/E at Y=+2.0 and Y=0.0, Zenith horizontal=True).
-    for face, normal in THRUSTER_PORTS:
-        coupling(b, face, normal, profile, horizontal=True)
-        # Elbow manifold feeding inward from port coupling into turbopump spine.
-        nx, ny = normal
-        in_x = face[0] - nx * 0.25
-        mid_x = face[0] - nx * 0.72
-        curved_pipe(
-            b, "gunmetal",
-            [(in_x, face[1], 0.50), (mid_x, face[1], 0.50), (mid_x * 0.68, face[1] - 0.24, 0.78)],
-            0.13, n=8, bend_r=0.14, flange_mat="iron",
-        )
-
-    # Space-platform structural rails & side equipment frames (stay strictly inside |X| <= 1.96).
-    b.box("charcoal", (0.0, 0.10, 0.06), (2.56, 4.66, 0.12))
-    b.box("iron", (0.0, 2.08, 0.44), (2.28, 0.54, 0.72), bevel=0.03)
-    for sx in (-1, 1):
-        b.box("iron", (sx * 1.66, -1.78, 0.34), (0.50, 1.88, 0.52), bevel=0.03)
-        b.box("gunmetal", (sx * 1.48, 1.28, 0.30), (0.48, 0.48, 0.44), bevel=0.03)
-        b.box("iron", (sx * 1.32, 0.08, 0.36), (0.54, 1.88, 0.56), bevel=0.03)
-        # Vertical heat-exchanger drums & lateral frame ribs along sides.
-        for k in range(3):
-            b.cyl("rustic_steel", (sx * 1.34, -0.58 + k * 0.58, 0.60), (sx * 1.34, -0.58 + k * 0.58, 0.84), 0.12, 8)
-        for k in range(6):
-            b.cyl("charcoal", (sx * 1.50, -2.56 + k * 0.30, 0.62), (sx * 1.88, -2.56 + k * 0.30, 0.62), 0.12, 8)
-
-    # Twin north helical gimbal shock absorbers (Y=+2.12, X=+-0.58).
-    for sx in (-1, 1):
-        gx, gy = sx * 0.58, 2.12
-        b.cyl("iron", (gx, gy, 0.52), (gx, gy, 1.18), 0.13, 8)
-        for k in range(5):
-            zk = 0.58 + k * 0.11
-            b.cyl("rustic_steel", (gx, gy, zk), (gx, gy, zk + 0.06), 0.23, 12)
-
-    # Main central turbopump housing & riveted cream/tan dorsal spine.
-    spine_pts = [
-        (-0.98, -1.58, 0.10), (0.98, -1.58, 0.10), (1.22, 0.18, 0.10),
-        (1.08, 1.86, 0.10), (-1.08, 1.86, 0.10), (-1.22, 0.18, 0.10),
-    ]
-    b.prism("charcoal", spine_pts, (0.0, 0.0, 0.78))
-    hood_pts = [
-        (-0.56, 0.36, 0.84), (0.56, 0.36, 0.84), (0.84, 1.02, 0.84),
-        (0.92, 1.86, 0.84), (-0.92, 1.86, 0.84), (-0.84, 1.02, 0.84),
-    ]
-    b.prism("rustic_enamel", hood_pts, (0.0, 0.0, 0.16))
-    b.box("rustic_enamel", (0.0, 0.94, 1.06), (0.50, 1.66, 0.22), bevel=0.04)
-    for sx in (-1, 1):
-        _rivet_row(b, "rustic_steel", (sx * 0.60, 1.76, 1.01), (sx * 0.74, 0.74, 1.01), 5)
-        _rivet_row(b, "rustic_steel", (sx * 0.28, 1.70, 1.18), (sx * 0.28, 0.20, 1.18), 6)
-        b.box("rustic_steel", (sx * 0.88, 1.48, 0.92), (0.18, 0.58, 0.22))
-
-    # Central cream preburner dome & metallic turbopump manifold cylinders.
-    _uv_sphere(b, "rustic_enamel", (-0.14, -0.88, 0.96), 0.32, segs=12, rings=6, scale=(0.95, 1.38, 0.65))
-    b.cyl("rustic_steel", (-0.14, -0.44, 0.96), (-0.14, -0.32, 0.96), 0.15, 10)
-    for x, y0, y1, z, r in (
-        (-0.54, -0.30, 0.56, 0.98, 0.12), (0.34, -0.10, 0.88, 1.02, 0.13),
-        (0.74, -0.78, 0.20, 0.92, 0.10), (-0.92, -0.58, 0.20, 0.90, 0.095),
-    ):
-        b.cyl("gunmetal", (x, y0, z), (x, y1, z), r, 8)
-        b.cyl("iron", (x, y0, z), (x, y0 + 0.06, z), r * 1.25, 8)
-        b.cyl("iron", (x, y1 - 0.06, z), (x, y1, z), r * 1.25, 8)
-
-    # Corner header tanks with blued steel caps (NW/NE/SW/SE).
-    for x, y in ((-1.42, 0.86), (1.42, 0.86), (-1.46, -0.92), (1.46, -0.92)):
-        b.cyl("gunmetal", (x, y, 0.24), (x, y, 0.86), 0.28, 12)
-        b.cyl("rustic_blue", (x, y, 0.86), (x, y, 0.93), 0.23, 12)
-
-    # Copper/brown corrugated fuel hoses & instrumentation cables over spine.
-    for pts, rad in (
-        ([(-1.18, 0.82, 0.72), (-0.60, 0.52, 1.12), (-0.20, -0.18, 1.06), (-0.10, -0.88, 0.92)], 0.088),
-        ([(1.18, 0.96, 0.72), (0.70, 0.58, 1.12), (0.30, -0.18, 1.06), (0.14, -0.88, 0.92)], 0.088),
-        ([(-0.28, -0.48, 1.12), (-0.24, -1.36, 0.94), (-0.38, -1.86, 0.64)], 0.075),
-        ([(0.28, -0.48, 1.12), (0.34, -1.36, 0.94), (0.48, -1.86, 0.64)], 0.075),
-        ([(1.22, 0.10, 0.80), (0.98, -0.15, 1.08), (0.58, -0.20, 1.04)], 0.082),
-    ):
-        _bellows_hose(b, "hose_brown", pts, rad, segs=7, amp=0.14)
-    _cable(b, "arc", [(0.58, 1.56, 1.06), (0.54, 0.80, 1.10), (0.44, -0.20, 1.06), (0.18, -1.16, 0.94)], r=0.022)
-    _cable(b, "rustic_red", [(-1.18, 0.80, 0.84), (-0.74, 0.60, 0.98), (-0.38, 0.40, 0.98)], r=0.022)
-    _cable(b, "arc", [(-1.18, 0.96, 0.88), (-0.78, 0.86, 1.06), (-0.28, 0.68, 1.06)], r=0.022)
-
-    # South cream gimbal bracket band & actuator coils above nozzle throat.
-    b.box("rustic_enamel", (0.0, -1.92, 0.42), (2.68, 0.64, 0.66), bevel=0.04)
-    _rivet_row(b, "rustic_steel", (-1.22, -2.25, 0.64), (1.22, -2.25, 0.64), 10)
-    for sx in (-1, 1):
-        b.box("iron", (sx * 1.04, -1.88, 0.82), (0.38, 0.38, 0.22))
-        b.cyl("rustic_steel", (sx * 1.04, -1.88, 0.93), (sx * 1.04, -1.88, 1.02), 0.10, 8)
-        # Sloping heavy side support trusses onto bell throat.
-        b.beam("iron", (sx * 1.66, -2.85, 0.28), (sx * 1.72, -4.16, 0.08), 0.28, 0.20)
-    b.prism("iron", [(-1.72, -3.92, 0.88), (-1.72, -3.72, 1.38), (-1.72, -2.20, 0.74), (-1.72, -2.20, 0.10), (-1.72, -3.20, 0.10)], (3.44, 0.0, 0.0))
-
-    # Massive ribbed regenerative-cooled bell nozzle hanging south & tilted 20 deg up toward viewer.
-    n_seg, bell_len = 5, 2.00
-    n_circ = 24
-    def bell_rad(s):
-        return 0.88 + 1.00 * (s ** 1.55)
-
-    bell_rings_out = []
-    bell_rings_in = []
-    for i in range(n_seg + 1):
-        s = i / n_seg
-        yb = -bell_len * s
-        r_out = bell_rad(s)
-        r_in = r_out - 0.08
-        ring_o, ring_i = [], []
-        for k in range(n_circ):
-            a = k * tau / n_circ
-            ca, sa = cos(a), sin(a)
-            ring_o.append(_tilted_bell_pt((r_out * ca, yb, r_out * sa)))
-            ring_i.append(_tilted_bell_pt((r_in * ca, yb, r_in * sa)))
-        bell_rings_out.append(ring_o)
-        bell_rings_in.append(ring_i)
-        # Circumferential steel stiffening hoop on bell exterior.
-        if i > 0:
-            r_band = r_out + 0.045
-            b_pts_a, b_pts_b = [], []
-            for k in range(n_circ):
-                a = k * tau / n_circ
-                ca, sa = cos(a), sin(a)
-                b_pts_a.append(_tilted_bell_pt((r_band * ca, yb + 0.045, r_band * sa)))
-                b_pts_b.append(_tilted_bell_pt((r_band * ca, yb - 0.045, r_band * sa)))
-            for k in range(n_circ):
-                kn = (k + 1) % n_circ
-                b.face("rustic_steel", [b_pts_a[k], b_pts_b[k], b_pts_b[kn], b_pts_a[kn]])
-
-    for i in range(n_seg):
-        ro0, ro1 = bell_rings_out[i], bell_rings_out[i + 1]
-        ri0, ri1 = bell_rings_in[i], bell_rings_in[i + 1]
-        for k in range(n_circ):
-            kn = (k + 1) % n_circ
-            b.face("iron", [ro0[k], ro1[k], ro1[kn], ro0[kn]])
-            b.face("charcoal", [ri0[kn], ri1[kn], ri1[k], ri0[k]])
-    # Lip rim connecting outer & inner bell shells.
-    for k in range(n_circ):
-        kn = (k + 1) % n_circ
-        b.face("gunmetal", [bell_rings_out[-1][k], bell_rings_in[-1][k], bell_rings_in[-1][kn], bell_rings_out[-1][kn]])
-
-    # Internal cooling channel ribs inside mouth.
-    for k in range(16):
-        a = k * tau / 16
-        ca, sa = cos(a), sin(a)
-        b.beam("gunmetal", _tilted_bell_pt((1.18 * ca, -0.82, 1.18 * sa)),
-               _tilted_bell_pt((1.76 * ca, -1.94, 1.76 * sa)), 0.055, 0.075)
-    # Deep throat plate & hot glow ring.
-    b.cyl("iron", _tilted_bell_pt((0.0, 0.08, 0.0)), _tilted_bell_pt((0.0, -0.16, 0.0)), 0.88, 16)
-    b.cyl("hot", _tilted_bell_pt((0.0, -0.16, 0.0)), _tilted_bell_pt((0.0, -0.22, 0.0)), 0.82, 16)
-
-    # Heat-blued petaled deflector shields around nozzle perimeter (3 top, 2 side, 2 bottom).
-    d_dir = unit((0.0, -0.60, -0.80))
-    chambers = []
-    petal_specs = (
-        (-0.94, (-3.88, 1.28), 0.72), (-0.04, (-3.88, 1.34), 0.72), (0.90, (-3.88, 1.28), 0.72),
-        (-1.68, (-4.28, 0.20), 1.85), (1.68, (-4.28, 0.20), 1.85),
-        (-0.78, (-5.42, -1.58), 0.42), (0.46, (-5.42, -1.58), 0.42),
-    )
-    for px, (py0, pz0), plen in petal_specs:
-        p0 = (px, py0, pz0)
-        p_mid = add(p0, mul(d_dir, plen * 0.65))
-        p_tip = add(p0, mul(d_dir, plen))
-        b.cyl("gunmetal", p0, p_mid, 0.24, 8, r2=0.29)
-        b.cyl("rustic_blue", p_mid, p_tip, 0.30, 8, r2=0.31)
-        chambers.append(p_tip)
-    for px in (-0.94, -0.04, 0.90):
-        b.box("rustic_enamel", (px, -3.54, 1.34), (0.60, 0.54, 0.44), bevel=0.04)
-        b.pipe("gunmetal", [(px * 0.8, -2.20, 0.50), (px, -3.28, 1.08), (px, -3.84, 1.28)], 0.075, 6)
-
-    # Glowing flame & subtle nozzle-mouth plume (tucked cleanly at bell throat so heat-blued nozzle reads!).
-    flame = m.part("anim_glow_flame")
-    flame.cyl("molten", _tilted_bell_pt((0.0, -0.22, 0.0)), _tilted_bell_pt((0.0, -0.32, 0.0)), 0.80, 16)
-    for c_pt in chambers:
-        flame.cyl("arc", c_pt, add(c_pt, mul(d_dir, 0.06)), 0.25, 8)
-
-    plume = m.part("anim_glow_plume")
-    p_start = _tilted_bell_pt((0.0, -0.50, 0.0))
-    plume.cyl("cyan", p_start, add(p_start, (0.0, -1.35, 0.0)), 0.58, 12, r2=0.10, caps=False)
-    plume.cyl("arc", p_start, add(p_start, (0.0, -1.05, 0.0)), 0.36, 10, r2=0.06, caps=False)
-
+    """Four side couplings, two driven turbopumps and a deck-mounted, cooled bell."""
+    m = _Thruster("thruster", seconds=2.13)
+    _thruster_frame(m.body, profile)
+    for side in (-1, 1):
+        _turbopump(m, side)
+    _thruster_spine(m.body)
+    _combustor(m.body)
+    _bell_shell(m.body, m.part("anim_glow_flame"))
+    _exhaust(m)
     return m
 
 
@@ -596,167 +591,6 @@ def build_agricultural_tower():
 
 
 # ---------------------------------------------------------------------------
-# 4. Biolab (5x5 organic dome + geodesic cage, pumping bellows & 4 dipping vials)
-# ---------------------------------------------------------------------------
-
-def build_biolab():
-    """Factorio 2.1 HR biolab: fleshy dome in steel geodesic cage, bellows, vials & vats."""
-    m = Model("biolab", seconds=2.667)
-    b = m.body
-
-    cx, cy, zb = 0.0, -0.12, 0.46
-    rx, hz = 1.78, 1.18
-
-    # Heavy octagonal/circular pewter & iron plinth ring.
-    _revolved(b, "bio_pewter", (cx, cy), [(2.02, 0.0), (2.02, 0.30), (1.90, zb), (0.0, zb)], segs=20)
-    _revolved(b, "iron", (cx, cy), [(2.05, 0.14), (2.05, 0.24)], segs=20)
-
-    # Central fleshy organic dome + recessed bio-luminescent pockets.
-    _uv_sphere(b, "biolab_flesh", (cx, cy, zb), rx - 0.06, segs=18, rings=6, z_clip=zb, scale=(1.0, 1.0, (hz - 0.06) / (rx - 0.06)))
-    for i in range(12):
-        a = i * 2.39996
-        el = 0.18 + 0.62 * (i / 12.0)
-        r = (rx - 0.16) * cos(el)
-        lz = zb + (hz - 0.14) * sin(el)
-        mat = "biolab_flesh" if i % 3 else "biolab_flesh_dark"
-        _uv_sphere(b, mat, (cx + r * cos(a), cy + r * sin(a), lz), 0.32, segs=8, rings=4, scale=(1.0, 1.0, 0.62))
-
-    # Geodesic steel lattice cage (8 meridians + 2 latitude rings + riveted hubs).
-    def on_dome(a, el, out=0.06):
-        return (
-            cx + (rx + out) * cos(el) * cos(a),
-            cy + (rx + out) * cos(el) * sin(a),
-            zb + (hz + out) * sin(el),
-        )
-
-    for k in range(8):
-        a = radians(k * 45.0 + 22.5)
-        b.pipe("steel", [on_dome(a, radians(e)) for e in range(0, 91, 15)], 0.052, n=6)
-        q_foot = on_dome(a, radians(6), 0.05)
-        b.box("bio_pewter", q_foot, (0.22, 0.06, 0.30), rot=(0, 0, a + pi * 0.5))
-        q_mid = on_dome(a, radians(40), 0.08)
-        b.box("steel", q_mid, (0.16, 0.05, 0.16), rot=(0, 0, a + pi * 0.5))
-    for el_deg in (25.0, 55.0):
-        el = radians(el_deg)
-        b.pipe("steel", [on_dome(radians(k * 22.5), el) for k in range(17)], 0.048, n=5)
-        for k in range(8):
-            a = radians(k * 45.0 + 22.5)
-            q = on_dome(a, el, 0.09)
-            b.cyl("rustic_steel", (q[0], q[1], q[2] - 0.04), (q[0], q[1], q[2] + 0.04), 0.095, 8)
-    b.cyl("steel", (cx, cy, zb + hz + 0.04), (cx, cy, zb + hz + 0.16), 0.16, 10)
-
-    # Milky opalescent culture bulbs recessed in geodesic cells (anim_glow_biolab static glow mesh).
-    glow = m.part("anim_glow_biolab")
-    for a_deg, el in ((30, 0.55), (110, 0.50), (200, 0.60), (300, 0.45), (250, 0.25), (160, 0.85), (0, 0.15)):
-        ar = radians(a_deg)
-        r = rx * cos(el)
-        _uv_sphere(glow, "biolab_bulb", (cx + r * cos(ar), cy + r * sin(ar), zb + hz * sin(el) + 0.02), 0.15, segs=8, rings=4, scale=(1.0, 1.0, 0.7))
-
-    # NW centrifuge column + 4 dipping violet-purple culture vial arms.
-    qx, qy = -0.95, 1.65
-    b.box("charcoal", (qx + 0.05, qy + 0.08, 0.54), (1.28, 1.16, 1.08), bevel=0.04)
-    b.box("charcoal", (-1.80, 1.74, 0.30), (0.70, 1.08, 0.60), bevel=0.04)
-    _revolved(b, "bio_pewter", (qx, qy), [(0.30, 1.08), (0.30, 1.44), (0.20, 1.58), (0.20, 2.08), (0.27, 2.14), (0.27, 2.30), (0.0, 2.35)], segs=12)
-    b.cyl("rustic_steel", (qx - 0.58, qy - 0.54, 1.08), (qx - 0.58, qy - 0.54, 1.38), 0.24, 10)
-
-    vial_specs = (
-        ("VialFW", (-0.64, -0.34, 1.85), (-0.474, 0.0, -0.880), 0.0),
-        ("VialFE", (0.64, -0.34, 1.85), (-0.474, 0.0, 0.880), 0.25),
-        ("VialBW", (-0.34, 0.30, 2.00), (0.673, 0.0, -0.740), 0.50),
-        ("VialBE", (0.34, 0.30, 2.00), (0.673, 0.0, 0.740), 0.75),
-    )
-    for vname, (ex, ey, ez), ax_g, ph in vial_specs:
-        # Convert Godot rotation axis (gx, gy, gz) -> Z-up (gx, -gz, gy).
-        ax_z = (ax_g[0], -ax_g[2], ax_g[1])
-        piv = (qx, qy, ez - 0.05)
-        vp = m.part(vname, pivot=piv, axis=ax_z,
-                    motion=lambda t, ph=ph: (ZERO, -0.58 * (0.5 - 0.5 * cos(tau * t + ph * tau))))
-        end_pt = (qx + ex, qy + ey, ez)
-        vp.beam("rustic_steel", piv, end_pt, 0.06, 0.06)
-        _uv_sphere(vp, "biolab_vial", (end_pt[0], end_pt[1], end_pt[2] + 0.10), 0.18, segs=8, rings=5)
-
-    # NE undulating/pumping frosted-silicone bellows chamber (Bellows part).
-    bx, by, bz = 1.30, 1.85, 1.72
-    a_bel = (bx - 0.55, by - 0.10, bz - 0.25)
-    b_bel = (bx + 0.55, by + 0.10, bz + 0.30)
-    mid_bel = _lerp(a_bel, b_bel, 0.5)
-    b.box("charcoal", (bx + 0.16, by + 0.04, (bz - 0.25) * 0.5), (1.82, 0.86, bz - 0.25), bevel=0.04)
-    _bellows_hose(b, "biolab_bellows", [a_bel, mid_bel], 0.38, segs=12, amp=0.14)
-    # Fixed inner collar & rear gear behind dome.
-    b.cyl("bio_pewter", add(a_bel, (-0.06, -0.01, -0.03)), add(a_bel, (0.04, 0.01, 0.02)), 0.42, 12)
-    b.cyl("iron", (0.30, 1.92, 1.50), (0.30, 2.00, 1.50), 0.22, 12)
-    b.cyl("rustic_steel", (0.80, 1.60, 1.72), (0.80, 1.60, 1.86), 0.28, 10)
-
-    stroke_vec = mul(unit(sub(a_bel, b_bel)), 0.18)
-    bellows = m.part("Bellows", pivot=b_bel, axis=Z,
-                     motion=lambda t: (mul(stroke_vec, 0.5 - 0.5 * cos(tau * t)), 0.0))
-    _bellows_hose(bellows, "biolab_bellows", [_lerp(a_bel, b_bel, 0.46), b_bel], 0.41, segs=12, amp=0.14)
-    bellows.cyl("bio_pewter", add(b_bel, (-0.04, -0.01, -0.02)), add(b_bel, (0.06, 0.01, 0.03)), 0.43, 12)
-    bellows.beam("rustic_steel", (bx + 0.68, by, bz + 0.30), (bx + 0.94, by - 0.05, bz + 0.70), 0.08, 0.08)
-    bellows.beam("rustic_steel", (bx + 0.94, by - 0.05, bz + 0.70), (bx + 1.08, by - 0.20, bz + 0.45), 0.06, 0.06)
-    bellows.beam("rustic_steel", (bx + 0.94, by - 0.05, bz + 0.70), (bx + 1.08, by + 0.14, bz + 0.45), 0.06, 0.06)
-
-    # East machinery stack + gears.
-    b.box("charcoal", (2.08, 0.85, 0.82), (0.66, 2.08, 1.64), bevel=0.04)
-    b.box("bio_pewter", (2.08, -0.20, 0.92), (0.56, 0.04, 1.04))
-    for gz in (0.64, 0.94, 1.24):
-        b.cyl("rustic_copper", (2.10, -0.24, gz), (2.10, -0.20, gz), 0.11, 8)
-    gear_wheel(b, (2.08, 1.30, 1.68), Z, 12, 0.034, 0.06, 0.10, spokes=4, rim_mat="bio_pewter", face_mat="iron", hub_mat="rustic_steel")
-    gear_wheel(b, (2.12, 0.72, 1.68), Z, 10, 0.028, 0.05, 0.06, spokes=0, rim_mat="rustic_copper", face_mat="iron", hub_mat="rustic_steel")
-
-    # South machinery deck + SE fan cooler cabinet (spinning CoolerFan) + blue/green culture vats.
-    b.box("charcoal", (0.0, -2.18, 0.15), (4.56, 1.34, 0.30), bevel=0.03)
-    b.box("bio_pewter", (1.78, -2.50, 0.68), (1.14, 0.72, 1.34), bevel=0.04)
-    b.box("iron", (1.84, -2.87, 0.70), (0.76, 0.04, 0.76))
-    b.box("grille", (1.84, -2.88, 0.70), (0.64, 0.04, 0.64))
-    fan = m.part("CoolerFan", pivot=(1.84, -2.90, 0.70), axis=(0, 1, 0), motion=lambda t: (ZERO, 3 * tau * t))
-    fan.cyl("rustic_steel", (1.84, -2.91, 0.70), (1.84, -2.87, 0.70), 0.07, 8)
-    for k in range(5):
-        fan.box("rustic_steel", (1.84, -2.89, 0.70), (0.08, 0.02, 0.54), rot=(0, k * pi / 5, 0))
-    b.cyl("rustic_steel", (1.75, -2.64, 1.54), (1.75, -2.24, 1.54), 0.28, 12)
-    b.cyl("charcoal", (1.75, -2.66, 1.54), (1.75, -2.64, 1.54), 0.22, 10)
-
-    # 4 perimeter culture vats + canisters + braided peristaltic tubes.
-    # Vat 1: SE tilted blue vat.
-    b.cyl("blue", (1.06, -0.96, 0.94), (1.74, -0.72, 0.94), 0.19, 10)
-    b.cyl("rustic_steel", (0.98, -0.99, 0.94), (1.08, -0.95, 0.94), 0.22, 10)
-    b.cyl("rustic_steel", (1.72, -0.73, 0.94), (1.82, -0.69, 0.94), 0.22, 10)
-    # Vat 2: S-SE vertical blue vat.
-    b.cyl("blue", (1.26, -2.74, 0.06), (1.26, -2.74, 0.78), 0.14, 10)
-    b.cyl("rustic_steel", (1.26, -2.74, 0.0), (1.26, -2.74, 0.10), 0.16, 10)
-    b.cyl("rustic_steel", (1.26, -2.74, 0.74), (1.26, -2.74, 0.84), 0.16, 10)
-    # Vat 3: SW upright dark-green culture vat + tall verdigris canister.
-    b.cyl("verdigris", (-2.14, -1.54, 0.0), (-2.14, -1.54, 0.30), 0.28, 10)
-    b.cyl("rustic_green", (-2.14, -1.54, 0.30), (-2.14, -1.54, 0.76), 0.27, 10)
-    b.cyl("verdigris", (-2.14, -1.54, 0.76), (-2.14, -1.54, 1.00), 0.28, 10)
-    _revolved(b, "verdigris", (-0.80, -2.68), [(0.24, 0.0), (0.29, 0.06), (0.29, 1.78), (0.20, 1.84), (0.0, 1.84)], segs=12)
-    b.cyl("iron", (-0.80, -2.68, 0.15), (-0.80, -2.68, 0.22), 0.30, 12)
-    b.cyl("iron", (-0.80, -2.68, 1.64), (-0.80, -2.68, 1.71), 0.30, 12)
-    # Vat 4: SW angled dark-green vat capsule + green reservoir.
-    b.cyl("verdigris", (-1.58, -2.02, 0.32), (-2.04, -2.62, 0.32), 0.28, 10)
-    b.box("rustic_green", (-1.42, -2.18, 0.40), (0.72, 0.66, 0.78), bevel=0.03)
-    b.box("rustic_green", (-1.42, -2.18, 0.36), (0.56, 0.50, 0.56))
-    b.box("bio_pewter", (-0.20, -2.66, 0.30), (0.48, 0.42, 0.60), bevel=0.02)
-    b.box("bio_pewter", (0.74, -2.62, 0.34), (0.58, 0.46, 0.68), bevel=0.02)
-    b.box("charcoal", (-1.94, -0.14, 0.35), (0.68, 2.24, 0.70), bevel=0.04)
-
-    # Braided peristaltic hoses feeding canisters into brain dome + fleshy base roots.
-    for pa, pb in (
-        ((-2.14, -1.54, 1.00), (-1.40, -0.90, 1.00)),
-        ((-0.80, -2.68, 1.84), (-0.60, -1.60, 1.30)),
-        ((-2.08, -0.30, 0.60), (-1.74, 0.0, 0.90)),
-    ):
-        mid_p = (0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), max(pa[2], pb[2]) + 0.34)
-        _bellows_hose(b, "rubber", [pa, _lerp(pa, mid_p, 0.5), mid_p, _lerp(mid_p, pb, 0.5), pb], 0.082, segs=6, amp=0.14)
-
-    for fx, fy, fs in ((-1.92, 0.40, 0.32), (-1.68, -1.00, 0.36), (-1.92, 1.28, 0.32),
-                       (1.98, -0.80, 0.32), (-1.20, -1.58, 0.32), (0.60, -1.82, 0.28), (-0.20, -2.06, 0.32)):
-        _uv_sphere(b, "biolab_flesh_dark" if fx < -1.4 else "biolab_flesh", (fx, fy, fs * 0.75), fs, segs=7, rings=4, scale=(1.2, 1.0, 0.7))
-
-    return m
-
-
-# ---------------------------------------------------------------------------
 # 5. Train Stop (2x2 east cabinet, lattice mast & cantilevered west rail gantry)
 # ---------------------------------------------------------------------------
 
@@ -868,7 +702,7 @@ def main():
     for name, fn in BUILDERS:
         model = fn()
         swatches = {
-            int(8 * u) + 8 * int(8 * v)
+            int(finish.GRID * u) + finish.GRID * int(finish.GRID * v)
             for part in model.parts
             for verts, _ in part.groups.values()
             for _, _, (u, v) in verts

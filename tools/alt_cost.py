@@ -47,7 +47,11 @@ def main():
     ap.add_argument("--legacy-alt", action="store_true")
     ap.add_argument("--max-load", type=float, default=300.0)
     ap.add_argument("--label", default="")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     args = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Cost of Alt-mode", "alt_cost", now=args.now, turn_wait=args.turn_wait)
     rcon.PORT = args.rcon_port
     live_check.FACTORIO_PORT, live_check.CLIENT_PORT = args.factorio_port, args.client_port
     rcon.run("/c rcon.print('ok')")
@@ -136,4 +140,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

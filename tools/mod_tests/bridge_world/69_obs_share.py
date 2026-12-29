@@ -257,8 +257,9 @@ def run_obs_parity(share_on, align_mod=120):
                 "t": "hello", "v": 1, "sid": "obs-par", "w": 1, "z": 0, "b": 1, "rb": 1, "ie": 1, "rci": 1,
                 **({"bin": protocol.WIRE_VERSION} if BINARY else {}),
             })
-        if step_i == 43:
-            # Schedule an alerts spot check on the tick fluids_power finishes pw strip 4 + triggers al_near
+        if step_i >= 30:
+            # Alerts spot checks also on the tick fluids_power finishes pw strip 4 + triggers al_near (which one that is
+            # goes by the jobs' phases)
             lua.execute("""
             local s = storage.f3d
             s.al_spots = s.al_spots or {}
@@ -484,6 +485,8 @@ check(all(bool(al_pick_res[i]) for i in range(1, 6)),
 
 
 # 6. pollution.lua: pol_cache same-tick hits, idle_skips, delta_skips, total_skips & on/off parity
+# (With /f3d-perf pol_spread off, where the same tick's reads are kept: 99_pollution_spread.py has it on.)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "pol_spread off"}))
 lua.execute("""
 F_os_saved_chunks = game.surfaces[1].get_chunks
 F_os_saved_charted = F.charted
@@ -583,6 +586,7 @@ try:
     end""")()
     check(bool(pol_fast_ok) is True, "pollution pol_cache zero-total skip, instant wakeup & same-tick cache hit")
 finally:
+    F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "pol_spread default"}))
     F.pollution = lua.eval("{}")
     lua.execute("game.surfaces[1].get_chunks = F_os_saved_chunks; F.charted = F_os_saved_charted; F_os_saved_chunks = nil; F_os_saved_charted = nil")
 

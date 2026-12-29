@@ -34,6 +34,9 @@ func _init() -> void:
 		_test_model_skin_native(ma)
 		_test_model_textures_native(ma)
 		_test_belt_lods_native(ma)
+		_test_one_source_pictures(ma)
+		_test_skin_picture_size(ma)
+		_test_belt_lod_stray_corner(ma)
 		_test_belt_caps_and_return_native(ma)
 		_run_benchmarks(tg, ma)
 	print("MODEL TEX NATIVE: %d checks, %d failed" % [checks, fails])
@@ -121,6 +124,17 @@ func _test_terrain_tex_gen(tg: RefCounted) -> void:
 	tg.call(&"tint_image_rgb", tint_img, Color(0.5, 0.5, 0.5, 1.0))
 	check(absf(tint_img.get_pixel(0, 0).a - 0.5) < 0.01 and absf(tint_img.get_pixel(0, 0).r - 0.4) < 0.01,
 		"tint_image_rgb scales RGB and preserves alpha")
+
+	# swamp_layer: the picture shows where its alpha is high, the rest is water, together the wanted average
+	var swamp := Image.create_empty(64, 64, false, Image.FORMAT_RGBA8)
+	swamp.fill(Color8(60, 90, 40, 40))
+	swamp.fill_rect(Rect2i(0, 0, 32, 16), Color8(60, 90, 40, 255))
+	tg.call(&"swamp_layer", swamp, Color8(62, 63, 26), 0.44, 0.89)
+	var out := swamp.get_pixel(5, 5)
+	var wet := swamp.get_pixel(50, 50)
+	check(out.g8 > 80 and out.a8 == 255 and wet.a8 == 255, "swamp_layer shows the picture where it is solid: %s" % out)
+	check(absf((out.r8 + 7.0 * wet.r8) / 8.0 - 62.0) < 1.5 and absf((out.g8 + 7.0 * wet.g8) / 8.0 - 63.0) < 1.5
+		and absf((out.b8 + 7.0 * wet.b8) / 8.0 - 26.0) < 1.5, "swamp_layer averages the wanted colour: %s %s" % [out, wet])
 
 
 func _test_nature_tex_gen(tg: RefCounted) -> void:
@@ -244,6 +258,63 @@ func _test_belt_lods_native(ma: RefCounted) -> void:
 	var mid_i: PackedInt32Array = mid_s[Mesh.ARRAY_INDEX]
 	check(mid_v.size() > (flat[0][Mesh.ARRAY_VERTEX] as PackedVector3Array).size() and mid_i.size() % 3 == 0,
 		"belt_lod_build mid has finer tessellation than flat")
+
+
+## A picture that names its bytes twice over, or lies outside the file's own chunk, is left to Godot's reader:
+## the native texture path only takes what gltf_check has counted.
+func _test_one_source_pictures(ma: RefCounted) -> void:
+	var file := PackedByteArray()
+	file.resize(64)
+	var plain := {"buffers": [{"byteLength": 16}], "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}],
+		"images": [{"bufferView": 0, "mimeType": "image/png"}], "textures": [{"source": 0}]}
+	check(bool(ma.call(&"tex_can_wire", plain, 28, false)), "a picture in the binary chunk is wired")
+	check((ma.call(&"tex_extract_glb_images", plain, file, 28, true)["images"] as Dictionary).has(0),
+		"a picture in the binary chunk is taken")
+	var named_twice := plain.duplicate(true)
+	named_twice["images"][0]["uri"] = "data:image/png;base64,"
+	var own_buffer := plain.duplicate(true)
+	own_buffer["buffers"][0]["uri"] = "data:application/octet-stream;base64,"
+	var other_buffer := plain.duplicate(true)
+	other_buffer["buffers"].append({"byteLength": 16, "uri": "data:application/octet-stream;base64,"})
+	other_buffer["bufferViews"][0]["buffer"] = 1
+	for case: Array in [["a uri and a view", named_twice], ["buffer 0 a uri", own_buffer], ["a second buffer", other_buffer]]:
+		check(not bool(ma.call(&"tex_can_wire", case[1], 28, false)), "not wired: %s" % case[0])
+		check((ma.call(&"tex_extract_glb_images", case[1], file, 28, true)["images"] as Dictionary).is_empty(),
+			"not taken from the chunk: %s" % case[0])
+
+
+## Bones times frames beyond any model's: no animation picture is made (hundreds of MB).
+func _test_skin_picture_size(ma: RefCounted) -> void:
+	var joints: Array = []
+	joints.resize(1400)
+	joints.fill(0)
+	var bin := PackedFloat32Array([0.0, 140.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]).to_byte_array()
+	var doc := {"nodes": [{}], "skins": [{"joints": joints}],
+		"bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 8}, {"buffer": 0, "byteOffset": 8, "byteLength": 24}],
+		"accessors": [{"bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR"},
+			{"bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3"}],
+		"animations": [{"samplers": [{"input": 0, "output": 1}],
+			"channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}]}
+	var out: Dictionary = ma.call(&"skin_bake", doc, bin, false)
+	check(int(out.get("joints", 0)) == 1400 and not bool(out.get("animated", true)) and not out.has("image"),
+		"skin_bake leaves a skin with too many bones and frames still")
+
+
+## One corner far from a belt model doesn't make a grid of its own size.
+func _test_belt_lod_stray_corner(ma: RefCounted) -> void:
+	var verts := PackedVector3Array([Vector3(-20, 0.2, -20), Vector3(20, 0.2, -20), Vector3(20, 0.2, 20), Vector3(-20, 0.2, 20)])
+	var surf := []
+	surf.resize(Mesh.ARRAY_MAX)
+	surf[Mesh.ARRAY_VERTEX] = verts
+	surf[Mesh.ARRAY_NORMAL] = PackedVector3Array([Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP])
+	surf[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2.ZERO, Vector2.RIGHT, Vector2.ONE, Vector2.DOWN])
+	surf[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2, 0, 2, 3])
+	var box := AABB(Vector3(-20, 0, -20), Vector3(40, 0.3, 40))
+	var flat: Array = ma.call(&"belt_lod_build", "x", false, box, [surf], [[false, false]])
+	var made := 0
+	if flat.size() == 1 and not (flat[0] as Array).is_empty():
+		made = (flat[0][Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+	check(made > 0 and made <= 64 * 64 * 6 + 1000, "belt_lod_build keeps its grid small (%d corners)" % made)
 
 
 func _test_belt_caps_and_return_native(ma: RefCounted) -> void:

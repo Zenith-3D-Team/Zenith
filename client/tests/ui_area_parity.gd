@@ -1,6 +1,298 @@
 extends "res://tests/ui_test_base.gd"
 ## UI test sections: parity.
 
+const SafeFile := preload("res://scripts/util/safe_file.gd")
+
+
+## Two Zeniths on one PC, both in a world: what each does to My blueprints is a change to what is in the file now.
+func _two_libraries(blueprint: Dictionary) -> void:
+	var named := func(label: String, kind := "") -> Dictionary:
+		var r: Dictionary = blueprint.duplicate(true) if kind == "" else BpString.empty(kind)
+		BpString.body(r)["label"] = label
+		return r
+	var labels := func(list: Array) -> Array: return list.map(func(r: Dictionary) -> String: return BpString.label(r))
+	DirAccess.remove_absolute(BpLibrary.save_path)
+	var first := BpLibrary.new()
+	first.add([], named.call("a"))
+	first.add([], named.call("book", "blueprint_book"))
+	first.add([1], named.call("p1"))
+	var second := BpLibrary.new()
+	first.add([], named.call("c"))
+	second.add([], named.call("d"))
+	check(labels.call(BpLibrary.new().records) == ["a", "book", "c", "d"], "two Zeniths each add a blueprint: both are kept: %s" % [labels.call(BpLibrary.new().records)])
+	first.add([1], named.call("p2"))
+	second.add([1], named.call("p3"))
+	check(labels.call(BpLibrary.new().list_at([1])) == ["p1", "p2", "p3"], "and a page each into the same book: %s" % [labels.call(BpLibrary.new().list_at([1]))])
+	# The first takes "a" away; the second still shows it, so its places are one off.
+	first.remove([], 0)
+	var moved: Array = []
+	second.reread.connect(func(where: Callable) -> void: moved.append_array([where.call([2], true), where.call([0], true), where.call([1, 2], true)]))
+	check(second.set_record([3], named.call("d2")) == [2] and labels.call(BpLibrary.new().records) == ["book", "c", "d2"],
+		"an edit goes to its record, wherever it is by now: %s" % [labels.call(BpLibrary.new().records)])
+	check(moved == [[1], null, [0, 2]], "and an open window learns where its record is: %s" % [moved])
+	first.catch_up()
+	second.set_record([1], named.call("c, by the second"))
+	var at := first.set_record([1], named.call("c, by the first"))
+	check(at == [3] and labels.call(BpLibrary.new().records) == ["book", "c, by the second", "d2", "c, by the first"],
+		"both edit one record: both versions are there: %s" % [labels.call(BpLibrary.new().records)])
+	second.remove([], 1)
+	first.catch_up()
+	second.set_record([1], named.call("d3"))
+	first.remove([], 1)
+	check(labels.call(BpLibrary.new().records) == ["book", "d3", "c, by the first"], "a record the other has changed isn't deleted unseen: %s" % [labels.call(BpLibrary.new().records)])
+	second.catch_up()
+	first.move([], 2, 0)
+	second.into_book([], 1, 0)
+	check(labels.call(BpLibrary.new().records) == ["c, by the first", "book"] and labels.call(BpLibrary.new().list_at([1])) == ["p1", "p2", "p3", "d3"],
+		"moved by one, put into a book by the other: %s" % [labels.call(BpLibrary.new().records)])
+	first.catch_up()
+	second.remove([], 1)
+	check(first.add([1], named.call("late")) == [1] and labels.call(BpLibrary.new().records) == ["c, by the first", "late"], "a page for a book that is gone goes to the top")
+
+
+## The library's file is locked as the game starts and free again by the time an edit is kept in it: the window goes on
+## with its copy, not with one of the file's own records.
+func _copy_into_held(pl, blueprint: Dictionary) -> void:
+	var labels := func(list: Array) -> Array: return list.map(func(r: Dictionary) -> String: return BpString.label(r))
+	var named := func(label: String) -> Dictionary:
+		var r: Dictionary = blueprint.duplicate(true)
+		BpString.body(r)["label"] = label
+		return r
+	var was: String = BpLibrary.save_path
+	BpLibrary.save_path = "user://test-held-library.json"
+	DirAccess.remove_absolute(BpLibrary.save_path)
+	var full := BpLibrary.new()
+	for label: String in ["A", "B", "C"]:
+		full.add([], named.call(label))
+	SafeFile.locked_for_test = SafeFile.real_path(BpLibrary.save_path)
+	pl.library.load_file()
+	SafeFile.locked_for_test = ""
+	var source := {"kind": "slot", "slot": 3, "no": 5}
+	pl._keep_copy(named.call("copy"), source, "The item is gone")
+	pl._on_saved(named.call("copy, changed"), source)
+	check(labels.call(BpLibrary.new().records) == ["A", "B", "C", "copy, changed"], "a copy kept in a library that was locked takes nobody's place: %s" % [labels.call(BpLibrary.new().records)])
+	pl._on_deleted(source)
+	check(labels.call(BpLibrary.new().records) == ["A", "B", "C"], "and Delete takes only the copy: %s" % [labels.call(BpLibrary.new().records)])
+	SafeFile.untold()
+	for beside: String in ["", SafeFile.SPARE]:
+		DirAccess.remove_absolute(BpLibrary.save_path + beside)
+	BpLibrary.save_path = was
+	pl.library.load_file()
+
+
+## A string of 160,000 characters: a few parts at a time, as they arrive, whatever is asked meanwhile behind it.
+func _big_upload(m) -> void:
+	var pm = m.planners
+	pm._writes.clear()
+	sent()
+	var heard: Array = []
+	var numbers := func(out: Array) -> Array: return out.map(func(c): return int(c.get("part", 0)))
+	var text := "0" + "x".repeat(pm.PART * 20 - 1)
+	m.handle({"t": "quals", "l": [["normal", 0, 1]], "up": 1})
+	var q: int = pm.write(5, text, func(_r, _t, info): heard.append(info), 70)
+	pm.export_stack(5, Callable())
+	pm.delete(6)
+	var out := sent()
+	check(numbers.call(out) == [1, 2, 3, 4, 5, 6, 7, 8] and out.all(func(c): return c.get("t") == "bp_set" and c.get("a") == 1 and c.get("no") == 70),
+		"a big book goes 8 parts at a time, and what is asked meanwhile waits: %s" % [numbers.call(out)])
+	var up := {"t": "bp_up", "q": q, "id": int(out[0].get("id", 0))}
+	up["w"] = 5
+	m.handle(up)
+	check(numbers.call(sent()) == [9, 10, 11, 12], "the next go as the first arrive")
+	pm.advance(0.0, 600.0)
+	check(sent().is_empty() and heard.is_empty(), "a game that is paused or saving isn't sent more, nor given up")
+	pm.advance(pm.STILL + 0.1, 2.1)
+	check(numbers.call(sent()) == [5, 6, 7, 8, 9, 10, 11, 12], "parts that got lost go again")
+	up["w"] = 1
+	m.handle(up)
+	check(numbers.call(sent()) == [1, 2, 3, 4, 5, 6, 7, 8], "an older save loaded meanwhile: from its first missing part")
+	up["w"] = 17
+	m.handle(up)
+	check(numbers.call(sent()) == [17, 18, 19, 20], "up to the last")
+	m.handle({"t": "bp_ok", "q": q, "i": 5, "item": "blueprint-book", "no": 71})
+	out = sent()
+	check(heard.size() == 1 and heard[0].get("no") == 71 and not heard[0].has("err") and out.map(func(c): return c.get("t")) == ["bp_get", "bp_del"],
+		"answered: the writer hears of it, and the line goes on in its order: %s %s" % [heard, out])
+	# Never answered: whoever wrote it hears that it failed, and the line goes on.
+	heard.clear()
+	pm.write(5, text, func(_r, _t, info): heard.append(info), 71)
+	pm.set_page(7, 2)
+	for i in pm.TRIES + 1:
+		pm.advance(pm.STILL + 0.1, 2.1)
+	out = sent()
+	check(heard.size() == 1 and str(heard[0].get("err", "")) != "" and str(out[-1].get("t")) == "bp_page", "no answer: it has failed, and is said to")
+	# An older bridge says nothing of parts: as fast as it reads them, and all again when no answer comes.
+	m.handle({"t": "quals", "l": [["normal", 0, 1]]})
+	heard.clear()
+	q = pm.write(5, text, func(_r, _t, info): heard.append(info))
+	var got: Array = numbers.call(sent())
+	check(got.size() == 8, "an older bridge: 8 parts at first: %s" % [got])
+	for i in 12:
+		pm.advance(1.0 / 60.0, 1.0 / 60.0)
+	check(got + numbers.call(sent()) == range(1, 21), "then two a tick")
+	pm.advance(pm.STILL_BLIND + 0.1, 5.1)
+	check(numbers.call(sent()) == [1, 2, 3, 4, 5, 6, 7, 8], "and all of them again when it doesn't answer")
+	m.handle({"t": "bp_ok", "q": q, "i": 5, "item": "blueprint-book"})
+	check(heard.size() == 1 and not heard[0].has("err") and pm._line.is_empty(), "its answer ends it")
+
+
+## Another Zenith changes My blueprints behind an open library window: what is dragged, deleted or clicked is what the
+## window shows, and never another record.
+func _library_behind_window(pl, blueprint: Dictionary) -> void:
+	var lib = pl.library
+	var win = pl.library_window
+	var named := func(label: String, note := "") -> Dictionary:
+		var r: Dictionary = blueprint.duplicate(true)
+		BpString.body(r)["label"] = label
+		BpString.body(r)["description"] = note
+		return r
+	var notes := func(list: Array) -> Array: return list.map(func(r: Dictionary) -> String: return str(BpString.body(r).get("description", "")))
+	var fresh := func(list: Array) -> void:
+		DirAccess.remove_absolute(BpLibrary.save_path)
+		lib.load_file()
+		for r: Dictionary in list:
+			lib.add([], r)
+	var was: String = BpLibrary.save_path
+	BpLibrary.save_path = "user://test-shown-library.json"
+	fresh.call([named.call("First"), named.call("Second"), named.call("Third")])
+	pl.open_library(true)
+	check(win.record_slots().size() == 3 and _texts(win).has("First"), "(the library's window shows three)")
+	BpLibrary.new().remove([], 0)
+	win._dropped(1, win._owner, 0)  # "Second" onto "First", which is gone: it is the first already
+	check(win.record_slots().size() == 2 and not _texts(win).has("First") and _texts(win).has("Second"),
+		"a drag that moves nothing: the window shows what the other Zenith left all the same: %s" % [_texts(win)])
+	# Three without a name, the last deleted by the other: the drag of it takes none of the others.
+	fresh.call([named.call("", "1"), named.call("", "2"), named.call("", "3")])
+	BpLibrary.new().remove([], 2)
+	lib.move([], 2, 1)
+	check(notes.call(lib.records) == ["1", "2"], "a nameless blueprint that is gone is dragged: the others stay in their order: %s" % [notes.call(lib.records)])
+	fresh.call([named.call("", "1"), named.call("", "2"), BpString.empty("blueprint_book")])
+	BpLibrary.new().remove([], 1)
+	check(not lib.into_book([], 1, 2) and lib.records.size() == 2 and lib.list_at([1]).is_empty(), "or onto a book: none of the others goes into it")
+	# Deleted here after the other changed it: it stays, and that is said.
+	var said: Array = []
+	var hear := func() -> void: said.append(1)
+	lib.not_deleted.connect(hear)
+	BpLibrary.new().set_record([0], named.call("", "changed"))
+	pl._on_deleted({"kind": "library", "path": [0]})
+	check(notes.call(lib.records)[0] == "changed" and said.size() == 1, "a record the other has changed isn't deleted, and the player hears of it")
+	lib.not_deleted.disconnect(hear)
+	pl.open_library(false)
+	DirAccess.remove_absolute(BpLibrary.save_path)
+	BpLibrary.save_path = was
+	lib.load_file()
+	sent()
+
+
+## Orders that use a stack (a click with a blueprint, a planner's drag, Select new contents) while a big book is on its
+## way: after what is still to happen to that stack, and at once when that is nothing.
+func _orders_behind_upload(pl, input) -> void:
+	var pm = pl.model
+	var m = pl.ui.model
+	_forget_writes(pm)
+	sent()
+	m.handle({"t": "quals", "l": [["normal", 0, 1]], "up": 1})
+	var big := "0" + "x".repeat(pm.PART * 20 - 1)
+	var kinds := func(out: Array) -> Array: return out.map(func(c: Dictionary) -> Array: return [c.get("t"), int(c.get("to", c.get("i", 0)))])
+	var hold := func(item: String, slot: int) -> void:
+		input.hold("")
+		input.cursor_item = item
+		input.cursor_slot = slot
+	var q: int = pm.write(5, big, Callable(), 70)
+	pm.set_page(7, 2)
+	pm.write(3, "0filters", Callable(), 30)
+	sent()
+	hold.call("blueprint", 9)
+	input.place_blueprint(Vector2(10, 5), 0)
+	check(kinds.call(sent()) == [["blueprint", 9]], "a blueprint nothing is on its way to is placed at once")
+	hold.call("blueprint-book", 7)
+	input.place_blueprint(Vector2(10, 5), 0)
+	hold.call("deconstruction-planner", 3)
+	input._drag_from = Vector2(1, 1)
+	input.ground = Vector2(6, 4)
+	input._use_planner(false)
+	hold.call("blueprint", 5)
+	input.place_blueprint(Vector2(10, 5), 0)
+	input.hold_tool("blueprint")
+	input.reselect_slot = 5
+	input.reselect_no = 70
+	input._use_tool(false)
+	check(sent().is_empty(), "a book just turned to page 2, a planner with new filters, the book itself: their orders wait")
+	m.handle({"t": "bp_ok", "q": q, "i": 5, "item": "blueprint-book", "no": 71})
+	var out: Array = kinds.call(sent()).filter(func(c: Array) -> bool: return c[0] != "bp_get")  # (what is held is looked at)
+	check(out == [["bp_page", 7], ["bp_set", 3], ["blueprint", 7], ["decon", 3], ["blueprint", 5], ["copy", 5]],
+		"and go in the order they were given: %s" % [out])
+	# The game refuses the change: the old one isn't built instead. After a later one that did arrive it is.
+	q = pm.write(5, big, Callable(), 71)
+	hold.call("blueprint", 5)
+	input.place_blueprint(Vector2(10, 5), 0)
+	var later: int = pm.write(5, big, Callable(), 71)
+	input.place_blueprint(Vector2(20, 5), 0)
+	sent()
+	m.handle({"t": "bp", "q": q, "part": 1, "parts": 1, "s": "", "item": "", "i": 5, "err": "gone"})
+	var refused: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "blueprint")
+	m.handle({"t": "bp_ok", "q": later, "i": 5, "item": "blueprint", "no": 72})
+	var placed: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "blueprint")
+	check(refused.is_empty() and placed.size() == 1 and placed[0].get("x") == 20 * 256, "an order for a change that failed isn't given: %s %s" % [refused, placed])
+	input.hold("")
+	_forget_writes(pm)
+	sent()
+
+
+func _forget_writes(pm) -> void:
+	pm._writes.clear()
+	pm._line.clear()
+	pm._asked.clear()
+
+
+## Short strings the game doesn't answer: which are sent again, and which are a later version of another.
+func _unanswered_writes(m) -> void:
+	var pm = m.planners
+	_forget_writes(pm)
+	sent()
+	m.handle({"t": "quals", "l": [["normal", 0, 1]], "up": 1})
+	var heard := {}
+	var write := func(name: String, slot: int, no: int) -> int:
+		return pm.write(slot, "0" + name, func(_r: Dictionary, _t: String, info: Dictionary) -> void: heard[name] = info, no)
+	var names := func(out: Array) -> Array: return out.map(func(c: Dictionary) -> String: return str(c.get("s", "")).substr(1))
+	# x was in slot 5 and has moved; y lies there now.
+	write.call("x", 5, 70)
+	write.call("y", 5, 80)
+	sent()
+	pm.advance(pm.STILL + 0.1, 2.1)
+	check(names.call(sent()) == ["x", "y"] and heard.is_empty(), "two items that were in one slot: both changes are sent again")
+	var q: int = write.call("y2", 5, 80)
+	sent()
+	pm.advance(pm.STILL + 0.1, 2.1)
+	check(names.call(sent()) == ["x", "y2"] and heard.keys() == ["y"] and heard["y"].get("over") == true, "of two changes to one item the later: %s" % [heard])
+	# The item has a new number once a change is in it, which the next change names.
+	write.call("y3", 5, 80)
+	m.handle({"t": "bp_ok", "q": q, "i": 5, "item": "blueprint", "no": 81})
+	write.call("y4", 5, 81)
+	sent()
+	pm.advance(pm.STILL + 0.1, 2.1)
+	check(names.call(sent()) == ["x", "y4"] and heard.has("y3") and heard["y3"].get("over") == true, "also when its number has changed between them")
+	_forget_writes(pm)
+	# The cursor's stack: another record taken into it isn't a later version of the change, and is not written over.
+	heard.clear()
+	write.call("nudged", -1, 90)
+	write.call("taken", -1, -1)
+	sent()
+	pm.advance(pm.STILL + 0.1, 2.1)
+	check(names.call(sent()) == ["taken"] and heard.has("nudged") and heard["nudged"].get("over") == false, "another record taken into the cursor: the change before it is kept, not sent again: %s" % [heard])
+	_forget_writes(pm)
+	# An older bridge doesn't answer a refusal.
+	m.handle({"t": "quals", "l": [["normal", 0, 1]]})
+	heard.clear()
+	write.call("old", 5, 0)
+	write.call("cursor", -1, 0)
+	sent()
+	pm.advance(pm.STILL_BLIND + 0.1, 5.1)
+	check(names.call(sent()) == ["cursor"] and str(heard.get("old", {}).get("err", "")) != "", "an older bridge: a change for a slot isn't sent again, whatever lies there by now")
+	_forget_writes(pm)
+	sent()
+
+
 func _planners(hud: Hud, player: Node) -> void:
 	var ui = hud.ui
 	var m = ui.model
@@ -44,6 +336,9 @@ func _planners(hud: Hud, player: Node) -> void:
 	check(lib.records.size() == 3 and lib.list_at([1]).size() == 1, "a page dragged out of the book goes up a level")
 	var reloaded := BpLibrary.new()
 	check(reloaded.records.size() == 3 and BpString.label(reloaded.records[2]) == "Belt to chest", "the library is kept in user:// and read back")
+	_two_libraries(decoded)
+	lib.save()
+	_library_behind_window(pl, decoded)
 
 	# --- the window (B): tabs, take into the cursor, open books, the game's tab ---------------------
 	var ev := Controls.key_event(KEY_B)
@@ -110,6 +405,9 @@ func _planners(hud: Hud, player: Node) -> void:
 	m.planners.write(0, big)
 	var parts: Array = sent().filter(func(c): return c.get("t") == "bp_set")
 	check(parts.size() >= 2 and parts.all(func(c): return c.has("d") and int(c["parts"]) == parts.size()), "a long string goes to the mod in parts")
+	m.handle({"t": "bp_ok", "q": int(parts[0].get("q", 0)), "i": 80, "item": "blueprint"})
+	_big_upload(m)
+	_unanswered_writes(m)
 	m.handle({"t": "quals", "l": [["normal", 0, 1], ["uncommon", 1, 1], ["rare", 2, 0]]})
 	check(m.planners.unlocked_qualities() == ["normal", "uncommon"], "quals: the qualities the force has")
 	m.handle({"t": "hist", "h": 12, "what": "blueprint"})
@@ -132,6 +430,21 @@ func _planners(hud: Hud, player: Node) -> void:
 	comps[2].clicked.emit(MOUSE_BUTTON_LEFT, false)  # the inserter
 	(bw._sub["pencil"] as Button).pressed.emit()
 	check((bw._sub["edit"] as LineEdit).visible, "the pencil turns the name into a text box")
+	# Its icon button: the chooser takes the keyboard, which must not end the renaming.
+	await get_tree().process_frame
+	var name_icon := bw.find_child("BlueprintNameIconButton", true, false) as Button
+	check(name_icon != null, "the blueprint's name box has the icon button")
+	if name_icon != null:
+		name_icon.pressed.emit()
+		await get_tree().process_frame
+		await get_tree().process_frame
+		check(ui.picker.is_open() and (bw._sub["edit"] as LineEdit).visible, "the name stays a text box under the chooser")
+		var chosen: Callable = ui.picker._callback
+		ui.picker.close()
+		chosen.call("virtual", "signal-A")
+		await get_tree().process_frame
+		check((bw._sub["edit"] as LineEdit).visible and (bw._sub["edit"] as LineEdit).text.contains("[virtual-signal=signal-A]"),
+			"and gets the picked icon's tag: %s" % (bw._sub["edit"] as LineEdit).text)
 	(bw._sub["edit"] as LineEdit).text = "Edited"
 	(bw._sub["edit"] as LineEdit).text_submitted.emit("Edited")
 	check((bw._sub["caption"] as Label).text == "Edited", "Enter renames it")
@@ -163,11 +476,26 @@ func _planners(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	var bk = pl.book_window
 	var pages: Array = _slots_named(bk, "Page")
+	check(bk._sub["edit"].has_node("BookNameIconButton") and pl.planner_window._sub["edit"].has_node("PlannerNameIconButton")
+		and bk.picker == ui.picker, "a book's and a planner's name box have the icon button")
 	check(bk.is_open() and ui.window.side == bk and ui.window._char_caption.text == "Blueprint book" and pages.size() == 2 and pages[0].marked,
 		"a book is the right half of one window with the inventory, its pages listed, the active one framed")
 	check(_texts(bk).has("Second") and bk.find_child("AddPage", true, false) != null, "each page with its name, and an empty slot to add one")
 	bk._page_dropped(1, bk._owner, 0)
 	check(BpString.label(BpString.pages(bk.record)[0][1]) == "Second", "dragging a page reorders the book")
+	check(int(BpString.body(bk.record)["active_index"]) == 1, "the active page stays the same one when a page is dragged over it")
+	# A book with an empty slot: its active_index is the slot, not the place in the list.
+	var gappy: Dictionary = {"blueprint_book": {"item": "blueprint-book", "active_index": 2, "blueprints": [
+		{"index": 0, "blueprint": {"item": "blueprint", "label": "A"}},
+		{"index": 2, "blueprint": {"item": "blueprint", "label": "B"}}]}}
+	check(bk.active_at(gappy) == 1, "a book with an empty slot: the active page is found by its slot")
+	var real: Dictionary = bk.record
+	bk.record = gappy
+	bk.add_page({"blueprint": {"item": "blueprint", "label": "C"}})
+	check(BpString.pages(gappy).map(func(p: Array) -> int: return int(p[0])) == [0, 2, 3]
+		and int(BpString.body(gappy)["active_index"]) == 2, "a book written back keeps its empty slot")
+	bk.record = real
+	bk._show()
 	pages = _slots_named(bk, "Page")
 	pages[1].clicked.emit(MOUSE_BUTTON_RIGHT, false)
 	check(bw.is_open() and bk.is_open() and str(bw.source.get("kind")) == "page" and (bw._sub["caption"] as Label).text == "Belt to chest",
@@ -176,6 +504,21 @@ func _planners(hud: Hud, player: Node) -> void:
 	(bw.find_child("Save", true, false) as Button).pressed.emit()
 	check(not bw.is_open() and BpString.label(BpString.pages(bk.record)[1][1]) == "Page edited", "saving the page puts it back into the book")
 	check(sent_one("bp_set").is_empty(), "the book isn't written while it is open")
+	# Another page taken out while a page's window is open: the edit goes to its own page, not to the one now at its place.
+	var three: Dictionary = m.planners.empty("blueprint_book")
+	var page_c := decoded.duplicate(true)
+	BpString.body(page_c)["label"] = "Third"
+	BpString.set_pages(three, [decoded, page_b, page_c])
+	var two: Dictionary = bk.record
+	bk.record = three
+	bk._show()
+	_slots_named(bk, "Page")[1].clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	bk.remove_page(0)
+	bw._set_label("Second edited")
+	(bw.find_child("Save", true, false) as Button).pressed.emit()
+	var labels: Array = BpString.pages(bk.record).map(func(p: Array) -> String: return BpString.label(p[1]))
+	check(labels == ["Second edited", "Third"], "a page saved after the pages moved goes back to its own place: %s" % [labels])
+	bk.record = two
 	bk.view = "slots"
 	bk._show()
 	check(_slots_named(bk, "Page").size() == 2, "the large icons view shows the same pages")
@@ -190,10 +533,72 @@ func _planners(hud: Hud, player: Node) -> void:
 	sent()
 	_slots_named(bk, "Page")[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
 	var writes: Array = sent().filter(func(c): return c.get("t") == "bp_set")
+	check(writes.size() == 1 and writes[0].get("i") == 0 and BpString.label(BpString.decode(str(writes[0].get("s", "")))) == "Belt to chest"
+		and BpString.pages(bk.record).size() == 2,
+		"click on a page: it goes into a free inventory slot (bp_set 0), and stays in the book until it is there")
+	_slots_named(bk, "Page")[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent_one("bp_set").is_empty(), "a second click meanwhile makes no second one")
+	m.handle({"t": "bp_ok", "q": int(writes[0].get("q", 0)), "i": 5, "item": "blueprint", "no": 60})
+	var book_write := sent_one("bp_set")
 	check(BpString.pages(bk.record).size() == 1 and BpString.label(BpString.pages(bk.record)[0][1]) == "Second"
-		and int(BpString.body(bk.record)["active_index"]) == 0 and writes.any(func(c): return c.get("i") == 4)
-		and writes.any(func(c): return c.get("i") == -1 and BpString.label(BpString.decode(str(c.get("s", "")))) == "Belt to chest"),
-		"click on a page: the book loses it at once and the cursor gets it; the active page stays \"Second\"")
+		and int(BpString.body(bk.record)["active_index"]) == 1 and book_write.get("i") == 4
+		and BpString.pages(BpString.decode(str(book_write.get("s", "")))).size() == 1,
+		"then the book loses it and is written back, its slot left empty; the active page stays \"Second\"")
+	check(player.cursor_item == "blueprint" and player.cursor_slot == 0 and str(ui.hand.get("role", "")) == "main" and int(ui.hand.get("index", 0)) == 5,
+		"and the hand holds that inventory stack, not the library's (-1): %s" % [ui.hand])
+	# However the hand is emptied, the stack stays in the inventory: Q, an empty slot, another item, closing the window.
+	var with_page := [["blueprint", 1], ["deconstruction-planner", 1], ["upgrade-planner", 1], ["blueprint-book", 1], ["blueprint", 1]]
+	m.set_inventory_slots(with_page, 80)
+	ui._check_hand("blueprint")
+	var no_loss := func() -> bool:
+		return not sent().any(func(c): return c.get("t") in ["bp_del", "bp_set", "drop"])
+	var hold_page := func() -> void:
+		pl._hold_stack(5, "blueprint")
+		sent()
+	check(int(ui.hand.get("index", 0)) == 5 and not ui.hand.has("await"), "held on as the slots show it: %s" % [ui.hand])
+	ui.clear_cursor()
+	check(player.cursor_item == "" and ui.hand.is_empty() and no_loss.call(), "Q puts it back in its slot: nothing is destroyed")
+	hold_page.call()
+	click_main(ui, 12, MOUSE_BUTTON_LEFT)
+	var put_down := sent_one("move")
+	check(put_down.get("from") == "main" and put_down.get("fi") == 5 and put_down.get("to") == "main" and put_down.get("ti") == 12 and player.cursor_item == "",
+		"a click on an empty slot puts it there: %s" % [put_down])
+	hold_page.call()
+	click_main(ui, 2, MOUSE_BUTTON_LEFT)
+	check(player.cursor_item == "deconstruction-planner" and no_loss.call(), "picking up something else leaves it in its slot")
+	hold_page.call()
+	bk.close()
+	ui.close_all()
+	check(no_loss.call(), "and so does closing the window")
+	ui.clear_cursor()
+	# No free slot: the page stays in the book, the cursor gets a copy.
+	var full: Array = []
+	full.resize(80)
+	full.fill(["iron-plate", 100])
+	m.set_inventory_slots(full, 80)
+	pl.edit(book2, {"kind": "slot", "slot": 4})
+	sent()
+	_slots_named(bk, "Page")[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	writes = sent().filter(func(c): return c.get("t") == "bp_set")
+	check(writes.size() == 1 and writes[0].get("i") == -1 and BpString.pages(bk.record).size() == 2,
+		"with the inventory full the page stays in the book and the cursor gets a copy")
+	# The bridge says it could not (its last slot went meanwhile): the same.
+	m.set_inventory_slots(with_page, 80)
+	_slots_named(bk, "Page")[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	m.handle({"t": "bp", "q": int(sent_one("bp_set").get("q", 0)), "part": 1, "parts": 1, "s": "", "item": "", "i": 0, "err": "It couldn't be written there"})
+	check(sent_one("bp_set").get("i") == -1 and BpString.pages(bk.record).size() == 2, "nor does it leave the book when the bridge couldn't write it")
+	# A library's book (opened from the search): a copy, the book keeps its page.
+	pl.edit(book2, {"kind": "library", "path": [99]})
+	sent()
+	_slots_named(bk, "Page")[0].clicked.emit(MOUSE_BUTTON_LEFT, false)
+	writes = sent().filter(func(c): return c.get("t") == "bp_set")
+	check(writes.size() == 1 and writes[0].get("i") == -1 and BpString.pages(bk.record).size() == 2, "a page of a library's book is a copy")
+	bk.close()
+	m.set_inventory_slots(with_page.slice(0, 4), 80)
+	ui.hand = {}
+	player.hold("")
+	bk.remove_page(0)
+	sent()
 	# The book's upgrade button: an upgrade planner's mappings applied to every page.
 	var planner := {"upgrade_planner": {"item": "upgrade-planner", "settings": {"mappers": [
 		{"index": 0, "from": {"type": "entity", "name": "transport-belt"}, "to": {"type": "entity", "name": "fast-transport-belt"}}]}}}
@@ -213,6 +618,7 @@ func _planners(hud: Hud, player: Node) -> void:
 	m.handle({"t": "bp_ok", "q": 0, "i": 1, "item": "blueprint", "new": 1})
 	check(sent_one("bp_get").get("i") == 1, "and when the mod has filled it, its window opens again")
 	player.cursor_tool = ""
+	player.reselect_slot = 0
 	ui.close_all()
 	# Import string and a new book are on the shortcut bar, as in Factorio (not in the library).
 	check(ui.shortcuts._buttons.has("import") and ui.shortcuts._buttons.has("book") and pl.library_window.find_child("ImportString", true, false) == null,
@@ -286,14 +692,45 @@ func _planners(hud: Hud, player: Node) -> void:
 	pw.set_mapper(0, "to", "fast-transport-belt")
 	pw.set_mapper(15, "from", "inserter")
 	check(pw.find_child("Mapper16_from", true, false) != null, "filling the last row adds the next")
+	pw.set_mapper(1, "from", "inserter", "rare", "<")
+	pw.set_mapper(1, "to", "fast-inserter", "epic")
+	check(pw.mapper_side(1, "from") == {"type": "entity", "name": "inserter", "quality": "rare", "comparator": "<"}
+		and pw.mapper_side(1, "to") == {"type": "entity", "name": "fast-inserter", "quality": "epic"}, "a rule's qualities are kept")
+	pw.set_mapper(1, "from", "inserter", "rare", "")
+	check(not pw.mapper_side(1, "from").has("quality"), "any quality writes no quality")
+	pw.set_mapper(1, "from", "")
+	pw.set_mapper(1, "to", "")
 	ui.close_all()
 	st = BpString._plain(BpString.body(BpString.decode(str(sent_one("bp_set").get("s", ""))))["settings"])
 	check((st.get("mappers") as Array).size() == 2 and st.get("mappers")[0] == {"index": 0, "from": {"type": "entity", "name": "transport-belt"}, "to": {"type": "entity", "name": "fast-transport-belt"}},
 		"the mapper rules are written when it closes: %s" % [st.get("mappers")])
 
 	# --- Alt+B's area: the new blueprint's window opens; the upgrade shortcut gives a new planner ------------
+	player.hold("")
+	player.cursor_tool = ""
+	ui.hand = {}
+	sent()
 	m.handle({"t": "bp_ok", "q": 0, "i": 5, "item": "blueprint", "new": 1})
 	check(sent_one("bp_get").get("i") == 5, "a blueprint made from an area opens its window (asks for it)")
+	check(player.cursor_item == "blueprint" and pl.cursor_slot() == 5 and ui.hand_count() == 1, "A5: and it is in the hand, from its slot: %s" % [ui.hand])
+	ui._check_hand("blueprint")
+	var kept_waiting: bool = player.cursor_item == "blueprint" and pl.cursor_slot() == 5
+	m.set_inventory_slots([["blueprint", 1], 0, 0, 0, ["blueprint", 1]], 80)
+	ui._check_hand("blueprint")
+	check(kept_waiting and player.cursor_item == "blueprint" and pl.cursor_slot() == 5 and not ui.hand.has("await"),
+		"A5: it stays there while and after the inventory catches up, beside an older blueprint: %s" % [ui.hand])
+	pl._on_deleted({"kind": "slot", "slot": 5})
+	ui._check_hand(player.cursor_item)
+	check(player.cursor_item == "" and ui.hand.is_empty(), "A5: trashing it empties the hand, the older blueprint stays out of it: %s" % [ui.hand])
+	player.hold("iron-plate")
+	m.handle({"t": "bp_ok", "q": 0, "i": 5, "item": "blueprint", "new": 1})
+	check(player.cursor_item == "iron-plate" and ui.hand.is_empty(), "A5: something taken into the hand meanwhile is kept")
+	player.hold("")
+	Settings.set_value("interface", "new_blueprint_in_hand", false, false)
+	m.handle({"t": "bp_ok", "q": 0, "i": 5, "item": "blueprint", "new": 1})
+	check(player.cursor_item == "" and ui.hand.is_empty(), "A5: with interface/new_blueprint_in_hand off the hand stays empty")
+	Settings.set_value("interface", "new_blueprint_in_hand", true, false)
+	sent()
 	ui.close_all()
 	m.set_inventory_slots([], 80)
 	ui._on_shortcut("upgrade")
@@ -321,6 +758,7 @@ func _planners(hud: Hud, player: Node) -> void:
 	var input := PlayerInput.new()
 	input.world = world
 	input.hud = hud
+	input.rail_planner.pi = input  # (as its _ready does)
 	# The build reach is the character's own (cinfo's build: research and other mods add to it).
 	var info_before: Dictionary = hud.ui.model.character_info.duplicate()
 	hud.ui.model.character_info = {"build": 250}
@@ -328,6 +766,40 @@ func _planners(hud: Hud, player: Node) -> void:
 	hud.ui.model.character_info = {}
 	check(is_equal_approx(input.build_reach(), 10.0), "without cinfo yet: Factorio's base 10 tiles")
 	hud.ui.model.character_info = info_before
+	# E on a blueprint's window saves it; with the setting off it closes and the change is lost.
+	var e_ev := Controls.key_event(KEY_E)
+	e_ev.pressed = true
+	var e_results: Array = []
+	for on: bool in [true, false]:
+		Settings.set_value("interface", "e_confirms", on, false)
+		pl.edit({"blueprint": {"item": "blueprint", "label": "old", "entities": [{"entity_number": 1, "name": "wooden-chest", "position": {"x": 0.5, "y": 0.5}}]}},
+			{"kind": "slot", "slot": 1})
+		pl.bp_window._set_label("new")
+		sent()
+		input._unhandled_input(e_ev)
+		var written_back := sent_one("bp_set")
+		e_results.append([pl.bp_window.is_open(), BpString.label(BpString.decode(str(written_back["s"]))) if not written_back.is_empty() else ""])
+	Settings.set_value("interface", "e_confirms", true, false)
+	check(e_results == [[false, "new"], [false, ""]], "A5: E saves the blueprint's window, off: closes it unsaved: %s" % [e_results])
+	ui.close_all()
+	sent()
+	# Alt+B's new blueprint asks for its record once; the answer is the window's and the held one's.
+	ui.hand = {}
+	input.hold("")
+	ui.player = input
+	sent()
+	m.handle({"t": "bp_ok", "q": 0, "i": 5, "item": "blueprint", "new": 1})
+	var gets: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "bp_get")
+	check(gets.size() == 1 and gets[0].get("i") == 5 and input.cursor_item == "blueprint" and input.planner_slot() == 5,
+		"A5: a new blueprint in the hand is asked for once: %s" % [gets])
+	if not gets.is_empty():
+		m.handle({"t": "bp", "q": int(gets[0].get("q", 0)), "part": 1, "parts": 1, "s": FACTORIO_STRING, "item": "blueprint", "i": 5})
+	check(pl.bp_window.is_open() and BpString.kind(pl.held_record) == "blueprint", "A5: that answer opens its window and is the held blueprint")
+	ui.close_all()
+	ui.hand = {}
+	input.hold("")
+	ui.player = player
+	sent()
 	input.hold("deconstruction-planner", -1)
 	check(input.planner_slot() == -1 and sent_one("bp_get").get("i") == -1, "a planner held from the library is slot -1; its settings are fetched")
 	var area := Rect2(1, 1, 5, 3)
@@ -379,7 +851,7 @@ func _planners(hud: Hud, player: Node) -> void:
 	m.eprops = eprops_was
 	input.hold("wooden-chest")
 	input.cycle_quality(1)
-	check(input.cursor_quality == "uncommon", "Ctrl+wheel: the next quality the force has")
+	check(input.cursor_quality == "uncommon", "the next quality the force has")
 	input.cycle_quality(1)
 	check(input.cursor_quality == "uncommon", "and no further than it has")
 	input.hold("transport-belt")
@@ -500,6 +972,45 @@ func _planners(hud: Hud, player: Node) -> void:
 	var down := sent_one("upgrade")
 	check(down.get("down") == 1 and down.get("i") == 3 and down.get("x1") == 256 and down.get("cancel") == 0, "right-drag with an upgrade planner: downgrade (down 1)")
 	input._reverse_from = Vector2.INF
+	# Ctrl+Shift with a deconstruction planner marks (sf 1), Shift alone cancels; the keys are held to the end.
+	var shift_key := InputEventKey.new()
+	shift_key.keycode = KEY_SHIFT
+	shift_key.physical_keycode = KEY_SHIFT
+	shift_key.pressed = true
+	Input.parse_input_event(shift_key)
+	Input.flush_buffered_events()
+	var decons: Array = []
+	var box_red: Array = []  # whether the box while dragging has the colour of marking, not of cancelling
+	for ctrl: bool in [true, false]:
+		for tool_held: bool in [false, true]:
+			if tool_held:
+				input.hold_tool("decon")
+			else:
+				input.hold("deconstruction-planner", 2)
+			sent()
+			var down_at := InputEventMouseButton.new()
+			down_at.button_index = MOUSE_BUTTON_LEFT
+			down_at.pressed = true
+			down_at.shift_pressed = true
+			down_at.ctrl_pressed = ctrl
+			input.ground = Vector2(1, 1)
+			input.has_ground = true
+			input._mouse_button(down_at)
+			input.ground = Vector2(6, 4)
+			box_red.append(input.selection_color("decon", input.selecting_alt()) == PlayerInput.SELECT_COLORS["decon"])
+			var up_at := down_at.duplicate() as InputEventMouseButton
+			up_at.pressed = false
+			input._input(up_at)
+			var marked := sent_one("decon")
+			decons.append([int(marked.get("i", -9)), int(marked.get("cancel", -1)), int(marked.get("sf", 0))])
+	var shift_up := shift_key.duplicate() as InputEventKey
+	shift_up.pressed = false
+	Input.parse_input_event(shift_up)
+	Input.flush_buffered_events()
+	check(box_red == [true, true, false, false], "A5: and the box shows which while dragging, though Ctrl was let go: %s" % [box_red])
+	check(decons == [[2, 0, 1], [0, 0, 1], [2, 1, 0], [0, 1, 0]],
+		"A5: Ctrl+Shift+drag is super-forced deconstruction, Shift+drag cancels, planner and shortcut: %s" % [decons])
+	input.hold("")
 	input.has_ground = false
 	# The red delete button destroys an inventory planner (bp_del).
 	pl.edit(BpString.empty("deconstruction_planner"), {"kind": "slot", "slot": 2})
@@ -570,12 +1081,254 @@ func _planners(hud: Hud, player: Node) -> void:
 	ui.close_all()
 	sent()
 
+	# --- an open window saves and deletes by its item's own number (`no`), not by the slot it was in ------------
+	var own_book: Dictionary = m.planners.empty("blueprint_book")
+	BpString.set_pages(own_book, [decoded])
+	var open_book := func(no: int) -> void:
+		pl.open_slot(8)
+		var asked := sent_one("bp_get")
+		m.handle({"t": "bp", "q": int(asked.get("q", 0)), "part": 1, "parts": 1, "s": BpString.encode(own_book), "item": "blueprint-book", "i": 8, "no": no})
+	open_book.call(71)
+	bk.add_page(decoded)
+	bk.flush()
+	var by_no := sent_one("bp_set")
+	check(bk.is_open() and by_no.get("i") == 8 and by_no.get("no") == 71, "a book's changes go to the item of its number (bp_set no): %s %s" % [by_no.get("i"), by_no.get("no")])
+	m.handle({"t": "bp_ok", "q": int(by_no.get("q", 0)), "i": 7, "item": "blueprint-book", "no": 90})
+	bk.add_page(decoded)
+	bk.flush()
+	by_no = sent_one("bp_set")
+	check(by_no.get("i") == 7 and by_no.get("no") == 90, "the next ones to where it is now, under the number it has now: %s %s" % [by_no.get("i"), by_no.get("no")])
+	bk._delete.pressed.emit()
+	var del_no := sent_one("bp_del")
+	check(del_no.get("i") == 7 and del_no.get("no") == 90 and not bk.is_open(), "Delete names the item too: %s" % [del_no])
+	# The item is gone: the edit is kept as a copy in My blueprints, once, and the window goes on with the copy.
+	open_book.call(72)
+	var kept_before: int = lib.records.size()
+	bk.add_page(decoded)
+	bk.flush()
+	by_no = sent_one("bp_set")
+	var gone := func(cmd: Dictionary) -> void:
+		m.handle({"t": "bp", "q": int(cmd.get("q", 0)), "part": 1, "parts": 1, "s": "", "item": "", "i": 8, "err": "That item isn't in the inventory any more"})
+	gone.call(by_no)
+	check(lib.records.size() == kept_before + 1 and BpString.pages(lib.records[-1]).size() == 2,
+		"with the item gone the edited book is kept in My blueprints (%d -> %d)" % [kept_before, lib.records.size()])
+	bk.add_page(decoded)
+	ui.close_all()
+	check(sent_one("bp_set").is_empty() and lib.records.size() == kept_before + 1 and BpString.pages(lib.records[-1]).size() == 3,
+		"and further changes go into that copy")
+	lib.remove([], lib.records.size() - 1)
+	# A mod from before the numbers: by slot, as before.
+	open_book.call(0)
+	bk.add_page(decoded)
+	ui.close_all()
+	by_no = sent_one("bp_set")
+	m.handle({"t": "bp_ok", "q": int(by_no.get("q", 0)), "i": 8, "item": "blueprint-book"})
+	check(by_no.get("i") == 8 and by_no.get("no") == 0 and lib.records.size() == kept_before, "an older mod gets the slot, and nothing is copied")
+	# Select new contents names the blueprint, and a held blueprint's changes (blueprint_nudge.gd) its item.
+	input.hold_tool("blueprint")
+	input.reselect_slot = 8
+	input.reselect_no = 73
+	input._use_tool(false)
+	var into := sent_one("copy")
+	check(into.get("to") == 8 and into.get("no") == 73 and input.reselect_no == 0, "Select new contents: copy with the blueprint's number: %s" % [into])
+	pl.held_slot = 8
+	pl.held_no = 74
+	pl.write_held(decoded)
+	check(sent_one("bp_set").get("no") == 74, "a held blueprint's change goes to its item")
+	_orders_behind_upload(pl, input)
+	# The game never answers: the edit is sent again a few times, then kept in My blueprints; so is one still
+	# unconfirmed, or still in its window, when the world is left.
+	m.planners._writes.clear()
+	m.handle({"t": "quals", "l": [["normal", 0, 1]], "up": 1})
+	kept_before = lib.records.size()
+	open_book.call(75)
+	bk.add_page(decoded)
+	bk.flush()
+	var times := 0
+	for i in 12:
+		times += sent().filter(func(c): return c.get("t") == "bp_set" and c.get("no") == 75).size()
+		m.planners.advance(2.1, 2.1)
+	check(times > 1 and lib.records.size() == kept_before + 1 and BpString.pages(lib.records[-1]).size() == 2,
+		"an edit the game doesn't answer is sent again (%d times) and then kept in My blueprints (%d -> %d)" % [times, kept_before, lib.records.size()])
+	ui.close_all()
+	pl.held_slot = 9
+	pl.held_no = 76
+	pl.write_held(decoded)
+	open_book.call(77)
+	bk.add_page(decoded)
+	pl.leave()
+	check(lib.records.size() == kept_before + 3 and BpString.kind(lib.records[-2]) == "blueprint" and BpString.kind(lib.records[-1]) == "blueprint_book",
+		"leaving the world keeps what the game hasn't confirmed, and an open book's changes: %d -> %d" % [kept_before, lib.records.size()])
+	ui.close_all()
+	while lib.records.size() > kept_before:
+		lib.remove([], lib.records.size() - 1)
+	# An imported string the game doesn't take is in My blueprints; a record taken from there isn't doubled.
+	pl.import_to_cursor(FACTORIO_STRING)
+	m.planners.abandon("The game didn't answer")
+	check(lib.records.size() == kept_before + 1 and BpString.label(lib.records[-1]) == "Belt to chest", "a refused import is kept")
+	player.cursor_item = ""
+	pl.take({"kind": "library", "path": [lib.records.size() - 1]})
+	m.planners.abandon("The game didn't answer")
+	check(lib.records.size() == kept_before + 1 and player.cursor_item == "", "a record that isn't taken stays where it is, and nothing is held")
+	lib.remove([], lib.records.size() - 1)
+	_copy_into_held(pl, decoded)
+	sent()
+	_book_pages(ui, player, decoded)
+
 	input.hold("")
 	input.free()
 	world.chunks[Vector2i.ZERO].free()
 	world.free()
 	ui.close_all()
 	DirAccess.remove_absolute(BpLibrary.save_path)
+
+
+## The pages of a book in the inventory: one on its way into the hand and back again, and a page's own window while the
+## book changes behind it.
+func _book_pages(ui, player: Node, decoded: Dictionary) -> void:
+	var m = ui.model
+	var pl = ui.planners
+	var bk = pl.book_window
+	var bw = pl.bp_window
+	var lib = pl.library
+	var second := decoded.duplicate(true)
+	BpString.body(second)["label"] = "Second"
+	var book: Dictionary = m.planners.empty("blueprint_book")
+	BpString.set_pages(book, [decoded, second])
+	var labels := func(r: Dictionary) -> Array:
+		return BpString.pages(r).map(func(p: Array) -> String: return BpString.label(p[1]))
+	var in_cmd := func(cmd: Dictionary) -> Array: return labels.call(BpString.decode(str(cmd.get("s", ""))))
+	var empty_hand := func() -> void:
+		player.hold("")
+		player.cursor_tool = ""
+		ui.hand = {}
+	var open := func() -> void:
+		ui.close_all()
+		empty_hand.call()
+		pl._page_wait = 0
+		pl._put_wait = 0
+		pl.edit(book, {"kind": "slot", "slot": 3, "no": 30})
+		sent()
+	var wrote := func(cmd: Dictionary, slot: int, no: int, item: String) -> void:
+		m.handle({"t": "bp_ok", "q": int(cmd.get("q", 0)), "i": slot, "item": item, "no": no})
+	var click_page := func(i: int, button: int) -> void: _slots_named(bk, "Page")[i].clicked.emit(button, false)
+	var click_empty := func() -> void: bk.find_child("AddPage", true, false).clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var gave := func(cmd: Dictionary, no: int) -> void:
+		m.handle({"t": "bp", "q": int(cmd.get("q", 0)), "part": 1, "parts": 1, "s": BpString.encode(decoded), "item": "blueprint", "i": 5, "no": no})
+	var slots := [["blueprint", 1], ["iron-plate", 10], ["blueprint-book", 1]]
+	var slots_with := [["blueprint", 1], ["iron-plate", 10], ["blueprint-book", 1], 0, ["blueprint", 1]]
+
+	# The slots show the page before its answer is here: nothing is sorted, or the answer names another's slot.
+	var sorting: bool = ui.auto_sort
+	var sorts_due := func() -> bool:
+		ui.auto_sort = true
+		ui._sort_due = true
+		ui._sort_pending = false
+		ui._sort_sent_ms = -100000
+		ui._sort_hold_until = 0  # (Alt+B's three seconds, from the checks before)
+		ui._auto_sort()
+		ui.auto_sort = sorting
+		ui._sort_pending = false
+		return not sent_one("sort").is_empty()
+	m.set_inventory_slots(slots, 80)
+	open.call()
+	click_page.call(0, MOUSE_BUTTON_LEFT)
+	var out := sent_one("bp_set")
+	m.set_inventory_slots(slots_with, 80)
+	check(out.get("i") == 0 and not sorts_due.call(), "a page on its way: the inventory isn't sorted until it is in the hand")
+	wrote.call(out, 5, 60, "blueprint")
+	sent()
+	check(int(ui.hand.get("index", 0)) == 5 and not sorts_due.call(), "nor while it is held")
+	# The slot has another blueprint by the time it is looked at: that one isn't held.
+	pl.held_changed("blueprint", 5)
+	gave.call(sent_one("bp_get"), 60)
+	check(int(ui.hand.get("index", 0)) == 5 and pl.held_no == 60, "the page's own number: held on")
+	empty_hand.call()
+	check(not sorts_due.call(), "nor while the book is open: its window writes it back to its slot")
+	bk.close()
+	check(sorts_due.call(), "(and with the hand empty and the book closed it is sorted)")
+	pl._hold_stack(5, "blueprint", 60)
+	pl.held_changed("blueprint", 5)
+	gave.call(sent_one("bp_get"), 61)
+	check(ui.hand.is_empty() and player.cursor_item == "" and sent().is_empty(), "another number: the hand lets go of it, nothing is moved")
+
+	# The player picks up something else before the answer: that stays in the hand.
+	m.set_inventory_slots(slots, 80)
+	open.call()
+	click_page.call(0, MOUSE_BUTTON_LEFT)
+	out = sent_one("bp_set")
+	click_main(ui, 2, MOUSE_BUTTON_LEFT)
+	check(pl._page_wait > Time.get_ticks_msec() + 30000, "a slow answer is waited for, no second page is made")
+	wrote.call(out, 5, 60, "blueprint")
+	check(player.cursor_item == "iron-plate" and int(ui.hand.get("index", 0)) == 2 and labels.call(bk.record) == ["Second"],
+		"a late answer leaves the hand alone; the book has lost the page all the same: %s" % [ui.hand])
+
+	# Out of the book and back into it: one blueprint, in the book.
+	open.call()
+	click_page.call(0, MOUSE_BUTTON_LEFT)
+	wrote.call(sent_one("bp_set"), 5, 60, "blueprint")
+	wrote.call(sent_one("bp_set"), 3, 31, "blueprint-book")
+	m.set_inventory_slots(slots_with, 80)
+	ui._check_hand("blueprint")
+	sent()
+	click_empty.call()
+	var asked := sent_one("bp_get")
+	click_empty.call()
+	check(asked.get("i") == 5 and sent().is_empty(), "put into the book: the held blueprint is asked for, once")
+	gave.call(asked, 60)
+	var cmds := sent()
+	var book_write: Dictionary = cmds[0] if cmds.size() == 1 else {}
+	check(book_write.get("t") == "bp_set" and book_write.get("no") == 31 and in_cmd.call(book_write) == ["Second", "Belt to chest"],
+		"the book is written with it first, its stack is still there: %d" % cmds.size())
+	wrote.call(book_write, 3, 32, "blueprint-book")
+	var gone := sent_one("bp_del")
+	check(gone.get("i") == 5 and gone.get("no") == 60 and ui.hand.is_empty() and player.cursor_item == "",
+		"then the stack goes, by its number, and the hand is empty: %s" % [gone])
+	# The book could not be written: the stack stays.
+	open.call()
+	pl._hold_stack(5, "blueprint", 60)
+	var kept: int = lib.records.size()
+	click_empty.call()
+	gave.call(sent_one("bp_get"), 60)
+	m.handle({"t": "bp", "q": int(sent_one("bp_set").get("q", 0)), "part": 1, "parts": 1, "s": "", "item": "", "i": 3, "err": "gone"})
+	check(sent_one("bp_del").is_empty() and player.cursor_item == "blueprint" and lib.records.size() == kept + 1,
+		"a book that couldn't be written: the blueprint stays in the inventory and in the hand")
+	while lib.records.size() > kept:
+		lib.remove([], lib.records.size() - 1)
+	# A mod that knows no numbers: a copy, as before.
+	open.call()
+	pl._hold_stack(5, "blueprint")
+	click_empty.call()
+	gave.call(sent_one("bp_get"), 0)
+	ui.close_all()
+	check(sent_one("bp_del").is_empty(), "without a number nothing is destroyed")
+
+	# A page's window saved after the book's has closed: into the book as it is by then.
+	open.call()
+	click_page.call(1, MOUSE_BUTTON_RIGHT)
+	bk.remove_page(0)
+	bk.close()
+	wrote.call(sent_one("bp_set"), 3, 33, "blueprint-book")
+	bw._set_label("Second edited")
+	(bw.find_child("Save", true, false) as Button).pressed.emit()
+	book_write = sent_one("bp_set")
+	check(book_write.get("no") == 33 and in_cmd.call(book_write) == ["Second edited"],
+		"a page saved after its book was closed: the page taken out before stays out: %s" % [in_cmd.call(book_write)])
+
+	# The book's upgrade while a page's window is open: the page is still found.
+	open.call()
+	click_page.call(0, MOUSE_BUTTON_RIGHT)
+	pl.held_record = {"upgrade_planner": {"item": "upgrade-planner", "settings": {"mappers": [
+		{"index": 0, "from": {"type": "entity", "name": "transport-belt"}, "to": {"type": "entity", "name": "fast-transport-belt"}}]}}}
+	bk.upgrade_requested.emit()
+	pl.held_record = {}
+	bw._set_label("First edited")
+	(bw.find_child("Save", true, false) as Button).pressed.emit()
+	check(labels.call(bk.record) == ["First edited", "Second"], "a page saved after the book's upgrade replaces its page: %s" % [labels.call(bk.record)])
+	ui.close_all()
+	empty_hand.call()
+	m.planners._asked.clear()  # what was left unanswered here isn't asked again among the next checks' commands
+	sent()
 
 
 ## Factorio parity: the controls, windows and entity screens added for it.
@@ -671,8 +1424,10 @@ func _parity(hud: Hud, player: Node) -> void:
 	Settings.bind_slot("rotate_quickbars", 0, KEY_Y)
 	key(KEY_X)
 	await get_tree().process_frame
-	check(m.quickbar_page == 3 and m.quickbar_upper_page() == 7 and sent().is_empty(),
-		"once rotate_quickbars is rebound, X no longer swaps")
+	# Only the page: another command may go out in the same frame.
+	var swapped := sent_one("qb_page")
+	check(m.quickbar_page == 3 and m.quickbar_upper_page() == 7 and swapped.is_empty(),
+		"once rotate_quickbars is rebound, X no longer swaps (%s)" % [swapped])
 	key(KEY_Y)
 	await get_tree().process_frame
 	check(sent_one("qb_page").get("p") == 7 and m.quickbar_page == 7 and m.quickbar_upper_page() == 3,
@@ -975,10 +1730,12 @@ func _parity(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(_texts(screen).has("Fuel (any)") and _texts(screen).has("When:") and _find_button(screen, "+ Add interrupt station") != null,
 		"opening one shows its conditions and targets")
+	check((screen.get_node_or_null("InterruptEditDialog") != null) == ScheduleEditor.interrupt_window, "in a window of its own")
 	fold = screen.find_child("Fold1", true, false) as Button
 	if fold != null:
 		fold.pressed.emit()
 	await get_tree().process_frame
+	check(screen.get_node_or_null("InterruptEditDialog") == null, "the fold button closes the interrupt's window")
 	check(screen.has_meta("train_camera") and (screen.get_meta("train_camera") as Camera3D).position.x == 10.0, "a camera above the train")
 	var first_wait: Node = screen.find_child("Schedule", true, false).find_children("*", "PanelContainer", true, false).filter(func(n): return n.has_meta("drop"))[1]
 	first_wait.get_meta("drop").call(Vector2.ZERO, {"f3d_schedule": "stations:0", "from": 1})
@@ -1011,7 +1768,7 @@ func _parity(hud: Hud, player: Node) -> void:
 		remove_first.pressed.emit()
 	var removed := sent()
 	check(removed.size() == 2 and removed[0].get("t") == "set_schedule" and removed[0].get("records", [1, 2]).size() == 1
-		and removed[1].get("t") == "train_go" and removed[1].get("i") == 1,
+		and removed[1].get("t") == "train_go" and removed[1].get("i") == 1 and removed[1].get("keep") == 1,
 		"removing a station before the current one sends the train to the same stop at its new place: %s" % [removed])
 	check(ui.open_locomotive_train() == 1, "O3: the open locomotive's train is the one whose path the map draws: %d" % ui.open_locomotive_train())
 	await _train_dialogs(screen, ui)
@@ -1138,6 +1895,7 @@ func _parity(hud: Hud, player: Node) -> void:
 	ui.trains_window.open(false)
 	await _logic_windows(screen, ui)
 	await _logic2_windows(screen, ui)
+	await _kept_changes(screen, ui)
 	screen.close()
 	screen.protos = old_protos
 
@@ -1307,7 +2065,7 @@ func _train_dialogs(screen: MachineScreen, ui) -> void:
 	var temp_rail: Array = sent_one("train_temp").get("rail", []) if bool(on_map.call(ctrl_click, Vector2(12.5, -3.25), 2.0)) else []
 	check(temp_rail.map(func(v): return int(v)) == [3200, -832],
 		"S4: Ctrl+click asks for a temporary stop there (train_temp with r)")
-	check(not bool(on_map.call(click, Vector2(1, 1), 2.0)) and not bool(on_map.call(ping_click, Vector2(1, 1), 2.0)) and sent().is_empty(),
+	check(not bool(on_map.call(click, Vector2(1, 1), 2.0)) and not bool(on_map.call(ping_click, Vector2(1, 1), 2.0)) and nothing_sent(),
 		"S4: a plain click and Ctrl+Alt (Factorio's ping) are left to the map")
 	# The locomotive's camera: the ground under the click.
 	var holder := screen.find_child("TrainCamera", true, false) as SubViewportContainer
@@ -1480,7 +2238,19 @@ func _gear(hud: Hud, player: Node) -> void:
 	ui.close_all()
 	player.cursor_item = ""
 	ui.hand = {}
+	m.forget_pedia_page("item", "power-armor-mk2")
+	ui._prefetched_items.erase("power-armor-mk2")
+	sent()
 	m.handle({"t": "slots", "l": {"main": [["energy-shield-equipment", 2], 0, ["iron-plate", 10], 0], "armor": [["power-armor-mk2", 1]]}})
+	# The worn armour's page is asked for as it is put on: the first hover over its slot has the stats.
+	await get_tree().process_frame
+	check(sent().any(func(c: Dictionary) -> bool: return c.get("t") == "pedia" and c.get("kind") == "item" and c.get("name") == "power-armor-mk2"),
+		"the worn armour's stats are asked for before its slot is pointed at")
+	m.handle({"t": "pedia", "kind": "item", "name": "power-armor-mk2", "found": 1, "d": {"stack": 1, "grid": [10, 10], "bonus": 30, "res": [["physical", 10, 40], ["acid", 0, 70]]}})
+	var worn_tip: Control = ui.weapons._armor._make_custom_tooltip("")
+	var worn_texts: String = "|".join(_texts(worn_tip))
+	check(worn_texts.contains("10/40%") and worn_texts.contains("10×10"), "the worn armour's tooltip has its resistances and grid: %s" % worn_texts)
+	worn_tip.free()
 	m.handle({"t": "eq", "kind": "char", "u": 77, "w": 10, "h": 10, "sh": 30, "msh": 150, "bat": 5000000, "mbat": 100000000,
 		"gen": 750000, "mv": 300, "inv": 0, "mvon": 1, "nv": 1, "rb": 1, "l": [
 			["fission-reactor-equipment", 0, 0, 4, 4, "normal", 0, 0, 0, 0, 0],
@@ -1627,8 +2397,10 @@ func _gear(hud: Hud, player: Node) -> void:
 	hud.damage._process(0.0)
 	check(hud.damage.low == 0.0 and not hud.damage.visible, "healed: no tint")
 	# The respawn screen.
+	ui.window.open_crafting(true)
 	m.handle({"t": "dead", "left": 600, "x": 256, "y": 512})
 	await get_tree().process_frame
+	check(not ui.window.crafting_open, "dying closes the character's window")
 	check(ui.death_screen.visible and _texts(ui.death_screen).has("You died. Bad luck. Respawn in 10 seconds.")
 		and not ui.death_screen._button.visible and ui.death_screen.died_at == Vector2(1, 2), "dead: Factorio's respawn screen counts down")
 	m.handle({"t": "dead", "left": 0})
@@ -1750,6 +2522,15 @@ func _circuit_screens(screen: MachineScreen, ui) -> void:
 	await get_tree().process_frame
 	var mode := screen.find_child("SelectorMode", true, false) as OptionButton
 	check(mode != null and mode.item_count == CircuitPanel.SELECTOR_MODES.size(), "the selector lists every mode")
+	var no_quality := {"base": "2.1.0"}
+	var base_ops: Array = CircuitPanel.selector_modes(no_quality, "select").map(func(m): return m[0])
+	check(base_ops == ["select", "count", "random", "stack-size", "rocket-capacity", "time"],
+		"without the quality mod the selector hides the quality modes, keeps rocket capacity: %s" % [base_ops])
+	var kept: Array = CircuitPanel.selector_modes(no_quality, "quality-transfer").map(func(m): return m[0])
+	check(kept.has("quality-transfer") and not kept.has("quality-filter") and kept.size() == 7,
+		"a combinator already on a quality mode still shows that mode: %s" % [kept])
+	check(CircuitPanel.selector_modes({}, "select").size() == 9 and CircuitPanel.selector_modes({"quality": "2.1.0"}, "select").size() == 9,
+		"unknown mods or the quality mod active: all nine modes")
 	if mode != null:
 		mode.item_selected.emit(6)
 	check(sent_one("set_cb").get("cb", {}).get("operation") == "quality-transfer", "choosing a selector mode sends it")
@@ -1810,6 +2591,7 @@ func _circuit_screens(screen: MachineScreen, ui) -> void:
 		and screen._preview.get_index() == 2 and screen._preview.get_index() < screen._body.get_child_count() - 1,
 		"a programmable speaker's window has the entity preview under its network strip and status line, over its settings: child %d of %d"
 			% [screen._preview.get_index() if screen._preview != null else -1, screen._body.get_child_count()])
+	check(screen.find_child("SpeakerMessageIconButton", true, false) != null, "a speaker's alert message has the icon button")
 	var inst := screen.find_child("Instrument", true, false) as OptionButton
 	if inst != null:
 		inst.item_selected.emit(1)
@@ -1855,17 +2637,34 @@ func _circuit_screens(screen: MachineScreen, ui) -> void:
 	if add_msg != null:
 		add_msg.pressed.emit()
 	check(sent_one("set_panel").get("msgs", []).size() == 1, "a display panel gets a message with a condition")
+	var message: Control = (load("res://scripts/ui/factorio/entity_settings.gd") as GDScript).call("_message_row", screen, [{}], 0, Callable())
+	check(message.find_child("DisplayPanelMessageIconButton", true, false) != null, "a display panel's message has the icon button")
+	message.free()
 	var chart := _find_checkbox(screen, "Show tag in chart")
 	if chart != null:
 		chart.button_pressed = true
 	check(sent_one("set_panel").get("chart") == 1, "a display panel's Show tag in chart")
 	var text_box := screen.find_child("PanelText", true, false) as TextEdit
+	var panel_icon := screen.find_child("DisplayPanelIconButton", true, false) as Button
+	check(panel_icon != null, "a display panel's text has the icon button")
+	if panel_icon != null and text_box != null:
+		text_box.text = "Ore "
+		text_box.set_caret_column(4)
+		panel_icon.pressed.emit()
+		await get_tree().process_frame
+		check(screen._editing(), "the panel's text counts as being typed while the chooser is open (a rebuild would lose it)")
+		panel_icon.get_meta("put").call("item", "iron-ore")
+		ui.picker.close()
+		await get_tree().process_frame
+		check(screen._editing(), "and after the pick, with the keyboard back in it")
+		check(text_box.text == "Ore [item=iron-ore]", "the pick goes into the panel's text: %s" % text_box.text)
 	if text_box != null:
 		text_box.text = "Two lines"
 	var confirm := screen.find_child("Confirm", true, false) as Button
 	if confirm != null:
 		confirm.pressed.emit()
 	check(sent_one("set_panel").get("text") == "Two lines", "a display panel's text is sent with the green tick")
+	check(not screen._editing(), "and the tick ends the typing")
 
 
 ## The wire tools: what a click sends, reach, letting go, removing a pole's cables, drawing.
@@ -1915,23 +2714,21 @@ func _modded_planets(hud: Hud) -> void:
 	Graphics._want = "ui-test-planets"
 	Graphics._apply("ui-test-planets", {"icons": {"space-location": {"zenith-test-planet": icon, "zenith-test-edge": icon}}})
 	check(Panels.planet_icon("zenith-test-planet") != null and ui.space_map._planet_texture("zenith-test-planet") != null
-		and ui.stats._planet_texture("zenith-test-planet") != null and MainScript.planet_picture("zenith-test-planet") != null
+		and ui.stats._planet_texture("zenith-test-planet") != null and SpaceSkyScript.planet_picture("zenith-test-planet") != null
 		and ui.map_view._surface_icon("zenith-test-planet") != null,
 		"another mod's planet has its icon on the space map, the platform panel, the statistics, the map's surfaces and below a platform")
 	var main = MainScript.new()
 	main.hud = hud
-	main._space_material = ShaderMaterial.new()
-	main._space_material.shader = MainScript.SPACE_SKY
 	m.space_locations = []  # the solar system not here yet
 	sent()
-	main._show_planet("zenith-test-planet")
+	main.space_sky.show_planet("zenith-test-planet")
 	var before = main._space_material.get_shader_parameter("planet_on")
 	var asked := sent_one("smap")
 	m.handle({"t": "smap", "loc": [["zenith-test-planet", "planet", 0, 0, 1, 1], ["zenith-test-edge", "space-location", 0, 0, 1, 0]], "con": []})
-	main._show_planet("zenith-test-planet")
+	main.space_sky.show_planet("zenith-test-planet")
 	var planet_on = main._space_material.get_shader_parameter("planet_on")
 	var tex_on = main._space_material.get_shader_parameter("planet_tex_on")
-	main._show_planet("zenith-test-edge")
+	main.space_sky.show_planet("zenith-test-edge")
 	var edge_on = main._space_material.get_shader_parameter("planet_on")
 	check(before == 0.0 and asked.get("t") == "smap" and planet_on == 1.0 and tex_on == 1.0 and edge_on == 0.0,
 		"a modded planet shows below a platform once smap says it is a planet, a space location doesn't: %s %s %s %s %s"
@@ -1979,6 +2776,7 @@ func _space(hud: Hud, player: Node) -> void:
 	screen.handle(hub_msg)
 	await get_tree().process_frame
 	check(screen.is_open() and _texts(screen).has("Travelling: Nauvis → Vulcanus"), "a hub's screen shows the platform's trip")
+	check(_texts(screen).has("Orbital drop slots") and not _texts(screen).has("Trash slots"), "a hub's trash slots are Factorio's Orbital drop slots")
 	check(_texts(screen).any(func(t): return str(t).contains("Weight 1250 t") and str(t).contains("Thrusters 2 / 2 working")),
 		"its speed, weight and thrusters")
 	var pause := _find_button(screen, "Pause")
@@ -1997,7 +2795,9 @@ func _space(hud: Hud, player: Node) -> void:
 		prov.button_pressed = true
 	check(sent_one("set_hub").get("prov") == 1, "provide to other platforms")
 	var hub_columns := screen._columns.get_children().filter(func(c): return c.has_meta("extra_column"))
-	check(hub_columns.size() == 2, "the hub's window has Factorio's three columns")
+	check(hub_columns.size() == 1 and screen.find_child("HubLogisticsTab", true, false) != null
+		and screen.find_child("HubScheduleTab", true, false) != null,
+		"the hub's window has two columns with Logistics and Schedule tabs (Bug 4)")
 	var req: Node = null
 	for b in _all_buttons(screen):
 		if b.get("tip_title") == "Iron plate" and b.get("count") == 200:
@@ -2051,7 +2851,9 @@ func _space(hud: Hud, player: Node) -> void:
 	screen.close()
 	sent()
 
-	# --- a silo: parts, automatic launch, launch to a platform ---------------------------------------
+	# --- a silo: parts, automatic launch, launch to a platform: --silo-window=old, then Factorio's -------
+	var silo_new: bool = ProductionPanels.silo_as_factorio
+	ProductionPanels.silo_as_factorio = false
 	screen.request(601, {"t": "open", "u": 601, "p": 0, "x": 0, "y": 0})
 	sent()
 	screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": [["space-platform-starter-pack", 1]]},
@@ -2083,6 +2885,32 @@ func _space(hud: Hud, player: Node) -> void:
 	check(int(plat_cmd.get("u", 0)) == 601, "Build new space platform sends plat_new with silo unit: %s" % [plat_cmd])
 	var no_ride := _find_button(screen, "Ride")
 	check(no_ride != null and no_ride.disabled, "no ride to a platform still waiting for its starter pack (#10)")
+	# Space Age with none in orbit (pf 1), and a mod too old to say which silo it is: nothing to launch to, no button.
+	for more: Dictionary in [{"pf": 1}, {}]:
+		var rk := {"parts": 50, "need": 50, "st": "rocket_ready", "auto": 0, "sp": 0, "to": []}
+		rk.merge(more)
+		screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": [["iron-plate", 100]]},
+			"slots": {"input": [0, 0, 0], "rocket": [["iron-plate", 100], 0]}, "status": "working", "rk": rk})
+		await get_tree().process_frame
+		check(_find_button(screen, "Launch") == null and _texts(screen).has("No platform in orbit here"),
+			"no platform in orbit, the rocket ready (%s): no Launch without a destination" % [more])
+	# Base game (pf 0): no platform to aim at, so one plain Launch button sends silo_launch with no `to`.
+	screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": []},
+		"slots": {"input": [0, 0, 0], "rocket": [0, 0]}, "status": "working",
+		"rk": {"parts": 50, "need": 50, "st": "rocket_ready", "auto": 0, "sp": 0, "pf": 0, "to": []}})
+	await get_tree().process_frame
+	var plain := _find_button(screen, "Launch")
+	check(plain != null and not plain.disabled, "no platform: a plain Launch button, enabled with the rocket ready")
+	if plain != null:
+		plain.pressed.emit()
+	var plain_cmd := sent_one("silo_launch")
+	check(int(plain_cmd.get("u", 0)) == 601 and not plain_cmd.has("to"), "plain Launch sends silo_launch without a platform: %s" % [plain_cmd])
+	screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": []},
+		"slots": {"input": [0, 0, 0], "rocket": [0, 0]}, "status": "working",
+		"rk": {"parts": 10, "need": 50, "st": "building_rocket", "auto": 0, "sp": 0, "pf": 0, "to": []}})
+	await get_tree().process_frame
+	var plain_off := _find_button(screen, "Launch")
+	check(plain_off != null and plain_off.disabled, "no platform: Launch disabled while the rocket isn't ready")
 	screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "inv": {"input": [], "rocket": []},
 		"slots": {"input": [0, 0, 0], "rocket": [0, 0]}, "status": "working",
 		"rk": {"parts": 50, "need": 50, "st": "rocket_ready", "auto": 0, "sp": 0, "to": [[3, "Orbiter", "waiting_at_station"]]}})
@@ -2098,6 +2926,9 @@ func _space(hud: Hud, player: Node) -> void:
 		"Ride sends ride to the platform and closes the silo's screen: %s" % [rode])
 	screen.close()
 	sent()
+	ProductionPanels.silo_as_factorio = true
+	await _silo_as_factorio(screen)
+	ProductionPanels.silo_as_factorio = silo_new
 
 	# --- a landing pad, a collector, a crafter's recipe quality and effects ---------------------------
 	screen.request(602, {"t": "open", "u": 602, "p": 0, "x": 0, "y": 0})
@@ -2109,6 +2940,18 @@ func _space(hud: Hud, player: Node) -> void:
 	if set_req != null:
 		set_req.button_pressed = true
 	check(sent_one("set_pad").get("req") == 1, "a landing pad's circuit settings")
+	screen.close()
+	sent()
+	# With gui.cc the settings are only in the docked circuit connection window.
+	screen.request(602, {"t": "open", "u": 602, "p": 0, "x": 0, "y": 0})
+	sent()
+	screen.handle({"t": "gui", "u": 602, "p": 0, "kind": "pad", "inv": {"chest": [], "trash": []}, "slots": {"chest": [0], "trash": [0]},
+		"pad": {"sec": [], "cb": {"read": 1, "req": 0, "empty": 0}},
+		"cc": {"o": "cargo_landing_pad", "w": 1, "nets": {"r": 1, "g": 0}, "f": {"read_contents": true, "set_requests": false}}})
+	await get_tree().process_frame
+	var copies: Array = (screen.find_children("*", "CheckBox", true, false) + screen.circuit_dock.find_children("*", "CheckBox", true, false)).filter(
+		func(c: Node) -> bool: return (c as CheckBox).text == "Set requests" and not c.is_queued_for_deletion())
+	check(copies.size() == 1, "the pad's circuit settings show once: %d" % copies.size())
 	screen.close()
 	sent()
 	screen.request(603, {"t": "open", "u": 603, "p": 0, "x": 0, "y": 0})
@@ -2198,9 +3041,35 @@ func _space(hud: Hud, player: Node) -> void:
 	check(ui.space_map.selected == 5 and ui.remote_frame.info_panel.visible and _texts(ui.remote_frame.info_panel).has("Stopped at Nauvis")
 		and _texts(ui.remote_frame.info_panel).has(" 86.6 tons"),
 		"a click selects a platform: Factorio's panel under the tag icons (where, speed, mass): %s" % [_texts(ui.remote_frame.info_panel)])
+	var pf_rig_script := GDScript.new()
+	pf_rig_script.source_code = "extends Node3D\nvar target: Node3D = null\nvar in_remote := false\n"
+	pf_rig_script.reload()
+	var pf_rp_script := GDScript.new()
+	pf_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\nvar cursor_item := \"\"\nvar cursor_tool := \"\"\n"
+	pf_rp_script.reload()
+	var pf_real_player = ui.player
+	var pf_real_anchor = ui._remote_anchor
+	var pf_player: Node = pf_rp_script.new()
+	var pf_holder := Node3D.new()
+	add_child(pf_holder)
+	pf_player.rig = pf_rig_script.new()
+	pf_player.avatar = Node3D.new()
+	pf_holder.add_child(pf_player.rig)
+	pf_holder.add_child(pf_player.avatar)
+	add_child(pf_player)
+	ui.player = pf_player
 	if not spots.is_empty():
 		ui.space_map.click(spots[0][0])
-	check(not ui.space_map.is_open() and ui.map_view.is_open() and m.map_si == 4, "a second click looks at the platform in remote view")
+	check(not ui.space_map.is_open() and ui.remote and not ui.map_view.is_open() and m.map_si == 4,
+		"a second click opens the platform in 3D remote view automatically (Bug 1)")
+	check(int(ui._surface_cover._cmd.get("si", -1)) == 4, "the view asked for is sent again until the platform arrives")
+	ui._toggle_map_view_mode()
+	check(ui.map_view.is_open() and m.map_si == 4, "toggling view mode switches platform to 2D map")
+	check(int(ui._surface_cover._cmd.get("si", -1)) != 4, "leaving before the platform arrives drops the view asked for")
+	ui.player = pf_real_player
+	ui._remote_anchor = pf_real_anchor if is_instance_valid(pf_real_anchor) else null
+	pf_player.queue_free()
+	pf_holder.queue_free()
 	await get_tree().process_frame
 	await get_tree().process_frame
 	check(ui.remote_frame.info_panel.visible, "the map of a platform shows its panel too")
@@ -2305,11 +3174,11 @@ func _space(hud: Hud, player: Node) -> void:
 	sent()
 	m.handle({"t": "planet", "name": "space", "props": {"gravity": 0, "pressure": 0, "solar-power": 300}, "day": 25000, "always": 1,
 		"heat": [], "nb": [[42, "gravity", 0.1, 1000000000]]})
-	check(m.cant_build_reason(42) == "Can't build here: gravity is 0.0 m/s², it needs at least 0.1 m/s²" and m.cant_build_reason(7) == "",
+	check(m.cant_build_reason(42) == "Can't build here: gravity is 0 m/s², it needs at least 0.1 m/s²" and m.cant_build_reason(7) == "",
 		"planet.nb: why something can't be built here")
 	ui.toggle_inventory()
 	await get_tree().process_frame
-	check(_texts(ui.window).has("Space") and _texts(ui.window).has("Gravity") and _texts(ui.window).has("300%"),
+	check(_texts(ui.window).has("Space") and _texts(ui.window).has("Gravity") and _texts(ui.window).has("300 %"),
 		"the character screen shows the planet's properties")
 	ui.close_all()
 	m.handle({"t": "ach", "l": [["metallic-asteroid-chunk", 2560, -512, 0, 768]]})
@@ -2325,14 +3194,12 @@ func _space(hud: Hud, player: Node) -> void:
 	sky_main.platform_panel = sky_pp
 	sky_main._env = Environment.new()
 	sky_main._planet_sky_res = Sky.new()
-	sky_main._space_material = ShaderMaterial.new()
-	sky_main._space_material.shader = MainScript.SPACE_SKY
 	var plat_recs := [{"i": 1, "loc": "nauvis"}, {"i": 2, "loc": "vulcanus"}]
 	sky_pp.handle({"on": 0, "here": "nauvis", "dest": ["nauvis", "vulcanus", "gleba"], "l": plat_recs})
 	sky_main._space_platform = 1
 	sky_main._set_space(true)
 	sky_pp.handle({"on": 0, "here": "nauvis", "dest": ["nauvis", "vulcanus", "gleba"], "l": plat_recs})
-	sky_main._show_planet_for(sky_main._sky_platform())
+	sky_main.space_sky.show_for(sky_main._sky_platform())
 	var remote_planet_on = sky_main._space_material.get_shader_parameter("planet_on")
 	check(remote_planet_on == 1.0 and sky_main._sky_planet == "nauvis" and sky_pp.on == 0,
 		"remote viewing a platform from a planet keeps its planet in space even after plat arrives: on=%s sky=%s pp=%d"
@@ -2342,7 +3209,7 @@ func _space(hud: Hud, player: Node) -> void:
 	sky_main._space_platform = 2
 	sky_main._set_space(true)
 	sky_pp.handle({"on": 1, "dest": ["nauvis", "vulcanus", "gleba"], "l": plat_recs})
-	sky_main._show_planet_for(sky_main._sky_platform())
+	sky_main.space_sky.show_for(sky_main._sky_platform())
 	var other_planet_on = sky_main._space_material.get_shader_parameter("planet_on")
 	check(other_planet_on == 1.0 and sky_main._sky_planet == "vulcanus" and sky_pp.on == 1 and sky_pp.dropping_to == "gleba",
 		"remote viewing another platform while boarded shows the viewed platform's planet and preserves board state: on=%s sky=%s pp=%d drop=%s"
@@ -2350,13 +3217,13 @@ func _space(hud: Hud, player: Node) -> void:
 	sky_pp.free()
 	sky_main.free()
 	for loc in ["nauvis", "vulcanus"]:
-		if MainScript._planet_tasks.has(loc):
-			JobPool.task_finish(int(MainScript._planet_tasks[loc]), "world")
-			MainScript._planet_tasks.erase(loc)
-		MainScript._planet_lock.lock()
-		MainScript._planet_images.erase(loc)
-		MainScript._planet_lock.unlock()
-		MainScript._planet_maps.erase(loc)
+		if SpaceSkyScript._tasks.has(loc):
+			JobPool.task_finish(int(SpaceSkyScript._tasks[loc]), "world")
+			SpaceSkyScript._tasks.erase(loc)
+		SpaceSkyScript._lock.lock()
+		SpaceSkyScript._images.erase(loc)
+		SpaceSkyScript._lock.unlock()
+		SpaceSkyScript._maps.erase(loc)
 	var space_fog := RemoteFog.new()
 	add_child(space_fog)
 	space_fog.handle({"t": "cov", "si": 1, "l": [0, 0, 1], "x": 0, "y": 0, "cr": 32})
@@ -2389,6 +3256,13 @@ func _decider_live_cases() -> void:
 
 
 const ItemPicker := preload("res://scripts/ui/factorio/item_picker.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
+const SIGNAL_GROUPS := [["intermediate-products", "c"], ["signals", "y"], ["other", "z"]]
+## `sigx` rows: [type, name, group, subgroup, order].
+const SIGNAL_ROWS := [["item", "iron-plate", "intermediate-products", "raw-material", "a"], ["fluid", "water", "intermediate-products", "fluid", "a"],
+	["recipe", "uranium-processing", "intermediate-products", "uranium", "a"], ["virtual", "signal-everything", "signals", "special", "a"],
+	["virtual", "signal-each", "signals", "special", "b"], ["virtual", "signal-A", "signals", "letter", "a"], ["virtual", "my-mod-signal", "signals", "letter", "b"],
+	["virtual", "signal-item-parameter", "other", "parameters", "z"], ["quality", "rare", "other", "qualities", "c"]]
 const UndoConfirm := preload("res://scripts/ui/factorio/undo_confirm.gd")
 const PlannerWindow := preload("res://scripts/ui/factorio/planner_window.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
@@ -2430,7 +3304,7 @@ func _interrupts(screen: MachineScreen, ui, player: Node) -> void:
 		for typed in ["Refuel", "", "x".repeat(201)]:
 			field.text_submitted.emit(typed)
 			words.append(problem.text if problem.visible else "")
-	check(sent().is_empty() and words == ["This interrupt is already present in the schedule.", "Interrupt name cannot be empty.",
+	check(nothing_sent() and words == ["This interrupt is already present in the schedule.", "Interrupt name cannot be empty.",
 		"Interrupt name is too long."], "one already in the schedule, an empty and a too long name are refused in Factorio's words: %s" % [words])
 	if field != null:
 		field.text = "dep"
@@ -2464,7 +3338,7 @@ func _interrupts(screen: MachineScreen, ui, player: Node) -> void:
 	check(rename != null and rename.visible and rename.text == "Refuel", "the pencil opens the interrupt's name to edit")
 	if rename != null:
 		rename.text_submitted.emit("Depot")
-	check(sent().is_empty() and rename != null and rename.tooltip_text == "Interrupt names must be unique.",
+	check(nothing_sent() and rename != null and rename.tooltip_text == "Interrupt names must be unique.",
 		"a rename to a name the force uses is refused: Interrupt names must be unique.")
 	if rename != null:
 		rename.text_submitted.emit("Refuel 2")
@@ -2500,8 +3374,8 @@ func _interrupts(screen: MachineScreen, ui, player: Node) -> void:
 	check(first == {"type": "virtual", "name": "signal-item-parameter"}, "picking it sends the wildcard as the game stores it: %s" % [first])
 	check(ScheduleEditor.signal_kinds("fluid_count", {"wildcards": true}) == ["fluid", "parameter:fluid"]
 		and ScheduleEditor.signal_kinds("fuel_item_count_any", {"wildcards": true}) == ["item", "parameter:fuel"]
-		and ScheduleEditor.signal_kinds("circuit", {"wildcards": true}) == ["item", "fluid", "virtual", "parameters"]
-		and ScheduleEditor.signal_kinds("circuit", {}) == ["item", "fluid", "virtual"], "fluid, fuel and circuit conditions take theirs")
+		and ScheduleEditor.signal_kinds("circuit", {"wildcards": true}) == SignalKit.kinds("train") + ["parameters"]
+		and ScheduleEditor.signal_kinds("circuit", {}) == SignalKit.kinds("train"), "fluid, fuel and circuit conditions take theirs")
 	# A target stop typed with a wildcard's icon, as Factorio's station dialog takes a name.
 	var tfield := screen.find_child("InterruptStationName", true, false) as LineEdit
 	var icon := screen.find_child("InterruptStationIcon", true, false) as Button
@@ -2655,6 +3529,180 @@ func _picker_signals() -> void:
 	picker.queue_free()
 
 
+## The chooser on the bridge's signal index (`sigx`): tabs and rows as sent, the new kinds, the quality row; without an index
+## and with `--item-picker-signals=old` as before.
+func _signal_index_chooser() -> void:
+	var was := [ItemPicker.use_tabs, ItemPicker.use_index]
+	ItemPicker.use_tabs = true
+	ItemPicker.use_index = true
+	var rows: Array = []
+	var asked := []
+	var picker := ItemPicker.new()
+	picker.items = func() -> Array: return ["iron-plate", "copper-plate"]
+	picker.fluids = func() -> Array: return ["water"]
+	picker.entities = func() -> Array: return ["small-biter"]
+	picker.signal_index = func() -> Array: return rows
+	picker.signal_groups = func() -> Array: return SIGNAL_GROUPS
+	picker.ask_signals = func() -> void: asked.append(1)
+	picker.qualities = func() -> Array: return ["normal", "rare"]
+	add_child(picker)
+	var got: Array = []
+	var take_signal := func(sig: Dictionary) -> void: got.append(sig)
+	var shown := func() -> Array:
+		var out: Array = []
+		for c in picker._grid.get_children():
+			if c is Slot:
+				out.append((c as Slot).item)
+		return out
+	var pick := func(item: String) -> void:
+		for c in picker._grid.get_children():
+			if c is Slot and (c as Slot).item == item:
+				(c as Slot).clicked.emit(MOUSE_BUTTON_LEFT, false)
+				return
+	picker.choose(["item", "fluid", "virtual"], func(_t: String, _n: String) -> void: pass)
+	var before: Array = shown.call()
+	picker.choose_signal(SignalKit.kinds("condition"), take_signal)
+	check(shown.call() == before and not picker.offers_quality() and asked.size() == 2,
+		"signal index: without one the chooser is as before (no enemies, no quality row) and asks for it: %d and %d slots" % [before.size(), shown.call().size()])
+	picker.choose(["item"], func(_t: String, _n: String) -> void: pass)
+	check(asked.size() == 2, "signal index: a chooser for items alone doesn't ask")
+	picker.choose_signal(SignalKit.kinds("condition"), take_signal)
+	for r in SIGNAL_ROWS:
+		rows.append({"type": r[0], "name": r[1], "group": r[2], "sub": r[3]})
+	picker.refresh()
+	check(picker.offers_quality() and picker._tabs.get_child_count() == 3 and shown.call() == ["iron-plate", "water", "uranium-processing"],
+		"signal index: as it arrives the open chooser has its tabs and the quality row: %d %s" % [picker._tabs.get_child_count(), shown.call()])
+	if picker._tabs.get_child_count() == 3:
+		(picker._tabs.get_child(1) as Button).pressed.emit()
+	var letters := [picker._grid.get_child(Kit.COLUMNS), picker._grid.get_child(Kit.COLUMNS + 1)]
+	check(shown.call() == ["signal-everything", "signal-each", "signal-A", "my-mod-signal"] and letters.all(func(c) -> bool: return c is Slot)
+		and (letters[1] as Slot).item == "my-mod-signal", "signal index: a mod's signal is in its subgroup's row: %s" % [shown.call()])
+	if picker._tabs.get_child_count() == 3:
+		(picker._tabs.get_child(2) as Button).pressed.emit()
+	check(shown.call() == ["rare"], "signal index: the interrupts' wildcards stay out: %s" % [shown.call()])
+	pick.call("rare")
+	check(got == [{"type": "quality", "name": "rare"}] and not picker.visible, "signal index: a quality picked is a signal: %s" % [got])
+	got.clear()
+	# The quality row's choice goes with the signal, but not with what has no qualities.
+	for item: String in ["iron-plate", "water"]:
+		picker.choose_signal(SignalKit.kinds("condition"), take_signal)
+		picker._search.text = item.get_slice("-", 0)
+		picker._search.text_changed.emit(picker._search.text)
+		for b in picker._quality_host.find_children("*", "Button", true, false):
+			if (b as Button).tooltip_text == "Rare":
+				(b as Button).pressed.emit()
+				break
+		pick.call(item)
+	check(got == [{"type": "item", "name": "iron-plate", "quality": "rare"}, {"type": "fluid", "name": "water"}], "signal index: Rare, then iron plate: %s" % [got])
+	picker.choose_signal(SignalKit.kinds("condition"), take_signal, "", "rare")
+	check(picker.quality() == "rare", "signal index: the chooser opens at the signal's quality")
+	picker.choose_signal(SignalKit.kinds("constant") + ["parameters"], take_signal)
+	picker._search.text = "signal"
+	picker._search.text_changed.emit("signal")
+	check(shown.call().count("signal-item-parameter") == 1 and not shown.call().has("signal-each"), "signal index: a kind's own rules hold: %s" % [shown.call()])
+	ItemPicker.use_index = false
+	picker.choose_signal(SignalKit.kinds("condition"), take_signal)
+	check(shown.call() == before and not picker.offers_quality(), "--item-picker-signals=old: the chooser as before")
+	# A picture not read yet is read on a worker: the slot waits without it, and gets the swatch when there is none.
+	ItemPicker.use_index = true
+	rows.append({"type": "recipe", "name": "si-no-such-recipe", "group": "other", "sub": "qualities"})
+	picker.choose_signal(SignalKit.kinds("condition"), take_signal)
+	picker._search.text = "si-no-such"
+	picker._search.text_changed.emit("si-no-such")
+	var late := _slot_with(picker._grid, "si-no-such-recipe")
+	var waited: bool = late != null and late.picture_later
+	for i in 300:
+		if late == null or not late.picture_later:
+			break
+		await get_tree().process_frame
+	check(waited and not late.picture_later and late._picture() != null, "a chooser's picture comes from a worker, a swatch when there is none")
+	ItemPicker.use_tabs = was[0]
+	ItemPicker.use_index = was[1]
+	picker.queue_free()
+	# A signal's picture follows its type, not only its name.
+	ItemIcons.texture_for("si-test")
+	var pictures := [ImageTexture.create_from_image(Image.create(4, 4, false, Image.FORMAT_RGBA8)), ImageTexture.create_from_image(Image.create(4, 4, false, Image.FORMAT_RGBA8))]
+	ItemIcons._textures["si-test"] = pictures[0]
+	ItemIcons._kinds["recipe:si-test"] = pictures[1]
+	var slot := Slot.new()
+	slot.set_signal({"type": "recipe", "name": "si-test", "quality": "rare"})
+	check(slot._picture() == pictures[1] and slot.quality == "rare" and SignalKit.icon("item", "si-test") == pictures[0],
+		"a recipe's signal has the recipe's picture, the item of its name the item's")
+	slot.free()
+	ItemIcons._textures.erase("si-test")
+	ItemIcons._kinds.erase("recipe:si-test")
+	if ItemIcons.factorio_data_dir() != "":
+		check(SignalKit.icon("quality", "rare") != Kit.item_icon("rare") and SignalKit.label("quality", "rare") == "Rare", "a quality's picture comes from the install")
+	var holds := func(sig: Dictionary) -> bool: return CircuitPanel.condition_holds({"first_signal": sig, "comparator": "=", "constant": 2},
+		{"r": [["item", "iron-plate", 5], ["item", "iron-plate", 2, "rare"], ["recipe", "iron-plate", 9]]})
+	check(holds.call({"type": "item", "name": "iron-plate", "quality": "rare"}) and not holds.call({"name": "iron-plate"}),
+		"the green behind a condition tells a rare iron plate from a normal one and from the recipe")
+
+
+## The same in a decider's and a constant combinator's window: what is picked is what is sent.
+func _signal_index_windows(screen: MachineScreen, ui, gui: Callable) -> void:
+	var m = ui.model
+	var search := func(text: String) -> void:
+		ui.picker._search.text = text
+		ui.picker._search.text_changed.emit(text)
+	m.signal_index = []
+	m._signal_index_asked = -100000
+	gui.call("combinator", {"p": 26, "cb": {"conditions": [{"comparator": "<", "constant": 0}], "outputs": []}})
+	await get_tree().process_frame
+	var first := _find_slot_tip(screen, "Signal")
+	check(first != null, "signal index: the decider's first signal slot")
+	if first == null:
+		return
+	sent()
+	first.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent().filter(func(c) -> bool: return c.get("t") == "sig_index").size() == 1, "opening a signal chooser asks for the signal index")
+	m.handle({"t": "sigx", "part": 1, "parts": 2, "g": SIGNAL_GROUPS, "l": SIGNAL_ROWS.slice(0, 4)})
+	check(m.signal_index.is_empty(), "signal index: nothing until every part is there")
+	m.handle({"t": "sigx", "part": 2, "parts": 2, "l": SIGNAL_ROWS.slice(4)})
+	search.call("uranium")
+	var recipe := _slot_with(ui.picker._grid, "uranium-processing")
+	check(m.signal_index.size() == SIGNAL_ROWS.size() and recipe != null, "signal index: a recipe can be found in the open chooser")
+	if recipe != null:
+		recipe.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var cb: Dictionary = sent_one("set_cb").get("cb", {})
+	check(cb.get("conditions", [{}])[0].get("first_signal") == {"type": "recipe", "name": "uranium-processing"}, "a recipe picked on a decider is sent as one: %s" % [cb])
+	# A constant combinator's rare iron plate swapped for another signal keeps the quality its chooser shows.
+	var was_qualities: Callable = ui.picker.qualities
+	ui.picker.qualities = func() -> Array: return ["normal", "rare"]
+	gui.call("combinator", {"p": 39, "cb": {"enabled": true, "sections": [{"g": "", "on": 1, "m": 1, "s": [["item", "iron-plate", 10, "rare"]]}]}})
+	await get_tree().process_frame
+	var plate := _slot_with(screen, "iron-plate")
+	check(plate != null and plate.quality == "rare", "signal index: the constant combinator's slot has its quality")
+	if plate != null:
+		plate.clicked.emit(MOUSE_BUTTON_LEFT, false)
+		check(ui.picker.quality() == "rare", "signal index: its chooser opens at that quality")
+		search.call("my-mod")
+		var letter := _slot_with(ui.picker._grid, "my-mod-signal")
+		if letter != null:
+			letter.clicked.emit(MOUSE_BUTTON_LEFT, false)
+		cb = sent_one("set_cb").get("cb", {})
+		check(cb.get("sections", [{}])[0].get("s") == [["virtual", "my-mod-signal", 10.0, "rare"]], "signal index: the swapped signal goes out with it: %s" % [cb])
+	ui.picker.close()
+	# Water has no quality, also where the chooser shows none (an older bridge) and the plate's would be kept.
+	m.signal_index = []
+	gui.call("combinator", {"p": 39, "cb": {"enabled": true, "sections": [{"g": "", "on": 1, "m": 1, "s": [["item", "iron-plate", 11, "rare"]]}]}})
+	await get_tree().process_frame
+	plate = _slot_with(screen, "iron-plate")
+	if plate != null:
+		plate.clicked.emit(MOUSE_BUTTON_LEFT, false)
+		sent()
+		ui.picker._callback.call("fluid", "water")
+		ui.picker.close()
+		cb = sent_one("set_cb").get("cb", {})
+		check(cb.get("sections", [{}])[0].get("s") == [["fluid", "water", 11.0]], "a rare plate swapped for water goes out without a quality: %s" % [cb])
+	var signal_slot := Slot.new()
+	signal_slot.set_signal({"type": "recipe", "name": "iron-plate"})
+	check(not ui.pipette_slot(signal_slot), "Q over a recipe's signal takes no item of its name")
+	signal_slot.free()
+	ui.picker.qualities = was_qualities
+	m.signal_groups = []
+
+
 func _logic2_windows(screen: MachineScreen, ui) -> void:
 	const LogicWindows := preload("res://scripts/ui/factorio/logic_windows.gd")
 	const SpiderRemote := preload("res://scripts/player/spider_remote.gd")
@@ -2690,10 +3738,17 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	check(sent_one("set_vehicle").get("wi") == 1, "With gunner sends set_vehicle wi")
 	var rename := screen.find_child("Rename", true, false) as Button
 	var field := screen.find_child("VehicleNameField", true, false) as LineEdit
+	check(field != null and field.has_node("VehicleNameIconButton"), "a spidertron's name box has the icon button")
 	if rename != null and field != null:
 		rename.pressed.emit()
+		field.text = "Spider 2"
 		field.text_submitted.emit("Spider 2")
 	check(sent_one("set_vehicle").get("lbl") == "Spider 2", "the pencil renames the spidertron")
+	if rename != null and field != null:
+		rename.pressed.emit()
+		field.text = "Spider 3"
+		field.release_focus()
+	check(sent_one("set_vehicle").get("lbl") == "Spider 3", "a name typed and left without Enter is kept")
 	# Artillery: Auto targeting, no target priorities; the wagon too.
 	gui.call("turret", {"p": 30, "inv": {"turret_ammo": []}, "slots": {"turret_ammo": [0]}, "tgt": {"l": [], "ign": 0}, "art": 1})
 	await get_tree().process_frame
@@ -2721,6 +3776,12 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	if flush_button != null:
 		flush_button.pressed.emit()
 	check(sent_one("flush").get("pipe") == 1, "the pipeline's red button flushes the pipeline")
+	var visualize := _find_checkbox(screen, "Visualize pipeline")
+	check(visualize != null and LogicWindows.visualized_unit() == 0, "a storage tank has Visualize pipeline, unticked")
+	if visualize != null:
+		visualize.button_pressed = true
+		check(LogicWindows.visualized_unit() == screen.unit, "ticked, the world is asked for this tank's pipeline")
+		visualize.button_pressed = false
 	gui.call("other", {"p": 32, "fb": [["", 0, 100, 0]], "pl": ["", 0, 4800]})
 	await get_tree().process_frame
 	var empty_flush = screen.find_child("Flush0", true, false)
@@ -2758,6 +3819,10 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 		"first_signal_networks": {"red": false, "green": true}}, {"r": [["item", "coal", 9]]}), "an operand reads only the networks ticked beside it")
 	_decider_live_cases()
 	_picker_signals()
+	await _signal_index_chooser()
+	await _signal_index_windows(screen, ui, gui)
+	gui.call("combinator", {"p": 26, "cb": cond_cb, "sig": {"r": [], "g": [["virtual", "signal-T", 1300]], "gi": 26}})
+	await get_tree().process_frame
 	# The second operand is one signal-or-constant button: the chooser with its Constant row.
 	var operand := screen.find_child("SecondOperand", true, false) as Button
 	check(operand != null and operand.text == "1.1k", "the constant shows on the operand button, as Factorio writes it: %s" % [operand.text if operand != null else ""])
@@ -2787,6 +3852,7 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	await get_tree().process_frame
 	var group_field := screen.find_child("GroupField", true, false) as LineEdit
 	check(group_field != null and group_field.text == "Copper" and screen.find_child("Groups", true, false) != null, "the pencil opens Change train group")
+	check(group_field != null and group_field.has_node("TrainGroupIconButton"), "its name box has the icon button")
 	if group_field != null:
 		group_field.text = "Iron"
 		group_field.text_submitted.emit("Iron")
@@ -2823,7 +3889,7 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	rd_rig_script.source_code = "extends Node3D\nvar target: Node3D = null\n"
 	rd_rig_script.reload()
 	var rd_rp_script := GDScript.new()
-	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\nvar cursor_item := \"\"\nvar cursor_tool := \"\"\n"
+	rd_rp_script.source_code = "extends Node\nvar rig: Node3D = null\nvar avatar: Node3D = null\nvar movers = null\nvar cursor_item := \"\"\nvar cursor_tool := \"\"\n"
 	rd_rp_script.reload()
 	var rd_real_player = ui.player
 	var rd_player: Node = rd_rp_script.new()
@@ -2844,7 +3910,42 @@ func _logic2_windows(screen: MachineScreen, ui) -> void:
 	sent()
 	check(ui.escape() and ui.remote_drive_unit == 0 and int(sent_one("drive").get("rd", -1)) == 0 and ui.remote,
 		"R4: Esc stops remote driving while staying in remote view")
+	ui.model.remote_drive_changed.emit(900)
+	var rd_late := sent_one("drive")
+	check(int(rd_late.get("rd", -1)) == 0 and ui.remote_drive_unit == 0, "a drive the bridge began after this side stopped is ended: %s" % [rd_late])
+	ui.model.remote_drive_changed.emit(0)
+	check(sent_one("drive").is_empty(), "and one that has ended is not answered")
+	# A space platform chosen in the Surfaces panel while driving: the drive and the follow end first, and the
+	# view stays where it opens instead of going to the train's coordinates in empty space.
+	var rd_surfaces_was: Array = ui.model.map_surfaces
+	var rd_charts_was: Dictionary = ui.model.map_charts.duplicate()
+	var rd_tags_was: Array = ui.model.map_tags.duplicate()
+	var rd_pf_si: int = ui.model.character_si + 5
+	ui.model.map_surfaces = [{"si": rd_pf_si, "name": "platform-5", "planet": "", "platform": "Orbiter", "pf": 5}]
+	var rd_movers_script := GDScript.new()
+	rd_movers_script.source_code = "extends RefCounted\nfunc position_of(_unit: int) -> Variant:\n\treturn Vector3(300, 0, 200)\n"
+	rd_movers_script.reload()
+	rd_player.movers = rd_movers_script.new()
+	ui.start_remote_drive(900, Vector2(300, 200))
+	ui._follow_remote()
+	var rd_followed: bool = ui._remote_anchor.position == Vector3(300, 0, 200)
+	sent()
+	ui.map_view.surface_chosen.emit(rd_pf_si)
+	var rd_pf_sent: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") in ["drive", "view"])
+	ui._follow_remote()
+	check(rd_followed and ui.remote_drive_unit == 0 and screen.remote_drive_unit == 0 and ui._remote_follow == 0 and ui.remote
+		and ui.viewing_si == rd_pf_si and ui._remote_anchor.position == Vector3.ZERO and rd_pf_sent.size() == 2
+		and rd_pf_sent[0].get("t") == "drive" and int(rd_pf_sent[0].get("rd", -1)) == 0 and int(rd_pf_sent[1].get("si", 0)) == rd_pf_si,
+		"a space platform chosen while driving a train remotely ends the drive, and the view opens on the platform: %s %s"
+		% [ui._remote_anchor.position, rd_pf_sent])
 	ui.end_remote_view()
+	ui._surface_cover._cmd = {}  # no surface comes here: nothing asked again, nothing covered in the checks after
+	ui._surface_cover.lift()
+	ui.model.map_surfaces = rd_surfaces_was
+	ui.model.map_charts = rd_charts_was
+	ui.model.map_tags = rd_tags_was
+	ui.model.map_surfaces_changed.emit()
+	sent()
 	ui.player = rd_real_player
 	rd_player.queue_free()
 	rd_holder.queue_free()
@@ -2880,7 +3981,10 @@ func _logic_protos() -> ProtoDB:
 			[23, "roboport", "roboport"], [24, "small-electric-pole", "electric-pole"], [25, "power-switch", "power-switch"],
 			[26, "decider-combinator", "decider-combinator"], [27, "arithmetic-combinator", "arithmetic-combinator"],
 			[28, "tank", "car"], [29, "spidertron", "spider-vehicle"], [30, "artillery-turret", "artillery-turret"],
-			[31, "artillery-wagon", "artillery-wagon"], [32, "pipe", "pipe"], [33, "heat-pipe", "heat-pipe"]]:
+			[31, "artillery-wagon", "artillery-wagon"], [32, "pipe", "pipe"], [33, "heat-pipe", "heat-pipe"],
+			[34, "loader", "loader"], [35, "infinity-chest", "infinity-container"], [36, "infinity-pipe", "infinity-pipe"],
+			[37, "linked-chest", "linked-container"], [38, "electric-energy-interface", "electric-energy-interface"],
+			[39, "constant-combinator", "constant-combinator"]]:
 		rows.append([e[0], e[1], e[2], -0.5, -0.5, 0.5, 0.5, 120, 120, 120, 1, 1])
 	p.add_entities(rows)
 	return p
@@ -2890,11 +3994,247 @@ func _logic_protos() -> ProtoDB:
 ## train_window.gd, circuit_panel.gd, circuit_window.gd): what each control sends.
 
 
+## The machine windows' own faults (a review of 0.3.4): one check or two each.
+func _machine_windows(hud: Hud) -> void:
+	var ui = hud.ui
+	var screen: MachineScreen = hud.screen
+	var old_protos = screen.protos
+	var held_was: Callable = screen.held_item
+	screen.protos = _logic_protos()
+	screen.held_item = func() -> String: return ""
+	# 2: a request's editor stays through the window's next states.
+	var chest := {"slots": {"chest": [0, 0]}, "lg": {"mode": "requester"},
+		"lc": {"sec": [{"i": 1, "g": "", "on": 1, "m": 1, "man": 1, "f": [["iron-plate", "normal", 100, -1, "", -1]]}]}}
+	await _machine_open(screen, 953, 1, "container", chest)
+	var req := _machine_slot(screen, "iron-plate")
+	check(req != null, "M2: a requester chest shows its request")
+	if req != null:
+		req.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var editor := screen.find_child("RequestEditor", true, false) as Control
+	var moved := chest.duplicate(true)
+	moved["slots"] = {"chest": [["coal", 1], 0]}
+	_machine_state(screen, 953, 1, "container", moved)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(is_instance_valid(editor) and editor.is_visible_in_tree(), "M2: the open request editor is not rebuilt away by a delivery")
+	if is_instance_valid(editor):
+		(editor.find_child("CloseRequest", true, false) as Button).pressed.emit()
+		_machine_state(screen, 953, 1, "container", moved)
+		await get_tree().process_frame
+		check(_machine_slot(screen, "coal") != null, "M2: closed, the window catches up")
+	# 3: a chooser opened from one entity's slot goes with that entity.
+	await _machine_open(screen, 954, 34, "loader", {"ldr": {"n": 1, "f": [""], "m": "none"}})
+	var filter := _find_slot_tip(screen, "Filter")
+	if filter != null:
+		filter.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(ui.picker.is_open(), "M3: a loader's filter slot opens the chooser")
+	screen.request(955, {"t": "open", "u": 955, "p": 34, "x": 0, "y": 0})
+	check(not ui.picker.is_open(), "M3: another entity's window closes the chooser, so its pick can't go there")
+	ui.picker.close()
+	_machine_state(screen, 955, 34, "loader", {"ldr": {"n": 1, "f": [""], "m": "none"}})
+	await get_tree().process_frame
+	filter = _find_slot_tip(screen, "Filter")
+	if filter != null:
+		filter.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	screen.close()
+	check(not ui.picker.is_open(), "M3: closing the window closes the chooser")
+	var other := LineEdit.new()
+	add_child(other)
+	await _machine_open(screen, 956, 1, "container", {"slots": {"chest": [0]}})
+	ui.picker.choose(["item"], func(_t: String, _n: String) -> void: pass)
+	ui.picker.typing_in = other
+	screen.close()
+	check(ui.picker.is_open(), "M3: a chooser for another text field (the chat's) stays")
+	ui.picker.typing_in = null
+	ui.picker.close()
+	other.queue_free()
+	# 12: a platform with no destinations: Lua's empty table arrives as {}.
+	await _machine_open(screen, 957, 1, "hub", {"slots": {"chest": [0]}, "hub": {"n": "Nauvis One", "dest": {}, "sec": []}})
+	check(screen.find_child("HubScheduleTab", true, false) != null, "M12: a hub whose dest is an empty table builds its window")
+	# 21: a decider output switched to a constant and back before the game answers.
+	await _machine_open(screen, 958, 26, "combinator", {"cb": {"conditions": [{"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 5}],
+		"outputs": [{"signal": {"type": "virtual", "name": "signal-A"}, "copy_count_from_input": true}]}})
+	var out_const := screen.find_child("OutConst", true, false) as CheckBox
+	var out_input := screen.find_child("OutInput", true, false) as CheckBox
+	check(out_const != null and out_input != null, "M21: a decider's output radios")
+	if out_const != null and out_input != null:
+		out_const.button_pressed = true
+		var first: Dictionary = sent_one("set_cb").get("cb", {})
+		out_input.button_pressed = true
+		var back: Dictionary = sent_one("set_cb").get("cb", {})
+		check(first.get("outputs", [{}])[0].get("copy_count_from_input") == false and back.get("outputs", [{}])[0].get("copy_count_from_input") == true,
+			"M21: Input count clicked right after Constant is sent: %s" % [back])
+		out_const.button_pressed = true
+		check(sent_one("set_cb").get("cb", {}).get("outputs", [{}])[0].get("copy_count_from_input") == false, "M21: and Constant again")
+	# 22: the remote items panel closed by its own button lets go of the window's Items button.
+	await _machine_open(screen, 959, 1, "container", {"slots": {"chest": [0]}}, {"rv": 1})
+	var panel = ui.window.remote_items_panel
+	screen.items_button.button_pressed = true
+	check(panel.is_open(), "M22: Items opens the panel")
+	panel.close()
+	check(not screen.items_button.button_pressed, "M22: closing the panel unpresses Items, so one click opens it again")
+	# 23: the game left in the two frames a rebuilt window waits to put its scrolling back.
+	var lone := MachineScreen.new()
+	var holder := Control.new()
+	add_child(holder)
+	holder.add_child(lone)
+	await get_tree().process_frame
+	var scroll := ScrollContainer.new()
+	holder.add_child(scroll)
+	var bar := scroll.get_v_scroll_bar()
+	var before := bar.changed.get_connections().size()
+	lone._keep_scrolls([scroll], [5])
+	holder.remove_child(lone)
+	for i in 3:
+		await get_tree().process_frame
+	check(bar.changed.get_connections().size() == before, "M23: a window gone from the tree while it waits still lets the scroll bar go")
+	lone.free()
+	holder.queue_free()
+	# 2b: two requests removed one after the other with an editor open, no state in between: the first stays removed.
+	var iron := ["iron-plate", "normal", 100, -1, "", -1]
+	var coal := ["coal", "normal", 50, -1, "", -1]
+	var state := func(f: Array) -> Dictionary:
+		return {"slots": {"chest": [0]}, "lg": {"mode": "requester"}, "rk": {"st": "building", "parts": 0, "need": 50},
+			"lc": {"sec": [{"i": 1, "g": "", "on": 1, "m": 1, "man": 1, "n": f.size(), "f": f}]}}
+	var u := 960
+	for kind in ["container", "silo"]:
+		await _machine_open(screen, u, 1, kind, state.call([iron, coal]))
+		var a := _machine_slot(screen, "iron-plate")
+		var b := _machine_slot(screen, "coal")
+		check(a != null and b != null, "M2b %s: two requests" % kind)
+		if a != null and b != null:
+			a.clicked.emit(MOUSE_BUTTON_LEFT, false)
+			a.clicked.emit(MOUSE_BUTTON_RIGHT, false)
+			sent()
+			b.clicked.emit(MOUSE_BUTTON_RIGHT, false)
+			var second := sent_one("set_section")
+			check(not second.has("f") and str(second.get("was", [""])[0]) == "coal", "M2b %s: the second removal sends that request alone: %s" % [kind, second])
+			_machine_state(screen, u, 1, kind, state.call([]))
+			await get_tree().process_frame
+			await get_tree().process_frame
+			check(_machine_slot(screen, "iron-plate") == null and _machine_slot(screen, "coal") == null, "M2b %s: the window redraws after a removal" % kind)
+		u += 1
+	screen.close()
+	ui.picker.close()
+	screen.held_item = held_was
+	screen.protos = old_protos
+
+
+## Opens entity `u` of prototype `p` and hands the screen its first state.
+func _machine_slot(node: Node, item: String) -> Slot:
+	for s in node.find_children("*", "", true, false):
+		if s is Slot and s.item == item and not s.is_queued_for_deletion():
+			return s
+	return null
+
+
+func _machine_open(screen: MachineScreen, u: int, p: int, kind: String, extra := {}, cmd := {}) -> void:
+	var open := {"t": "open", "u": u, "p": p, "x": 0, "y": 0}
+	open.merge(cmd, true)
+	screen.request(u, open)
+	_machine_state(screen, u, p, kind, extra)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	sent()
+
+
+func _machine_state(screen: MachineScreen, u: int, p: int, kind: String, extra := {}) -> void:
+	var msg := {"t": "gui", "u": u, "p": p, "kind": kind, "inv": {}}
+	msg.merge(extra, true)
+	screen.handle(msg)
+
+
+## A loader's window and the map editor's entities' (editor_windows.gd): what each control sends.
+func _editor_windows(screen: MachineScreen, gui: Callable) -> void:
+	const EditorWindows := preload("res://scripts/ui/factorio/editor_windows.gd")
+	var held_was: Callable = screen.held_item
+	screen.held_item = func() -> String: return "iron-plate"
+	# (A drop-down list has a search field of Godot's own.)
+	var typed_fields := func() -> Array:
+		return screen._body.find_children("*", "LineEdit", true, false).filter(func(e: Node) -> bool: return e.has_meta("editor_field"))
+	# Types into the nth field of the open window and presses Enter; what that sends.
+	var type_in := func(field: int, text: String) -> Dictionary:
+		var fields: Array = typed_fields.call()
+		sent()
+		if field >= fields.size():
+			return {}
+		(fields[field] as LineEdit).text = text
+		(fields[field] as LineEdit).text_submitted.emit(text)
+		return sent_one("set_editor_entity")
+	sent()
+	gui.call("loader", {"p": 34, "ldr": {"n": 5, "f": ["", "coal", "", "", ""], "m": "none"}})
+	await get_tree().process_frame
+	var empty := _find_slot_tip(screen, "Filter")
+	if empty != null:
+		empty.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var set_slot := sent_one("set_loader")
+	check(set_slot.get("i") == 1 and set_slot.get("f") == "iron-plate" and set_slot.get("m") == "whitelist" and not screen.shows_inventory(),
+		"U6: a loader opens alone; a filter slot sets its item alone, and turns the filters on: %s" % [set_slot])
+	var mode_switch = screen.find_child("FilterMode", true, false)
+	if mode_switch != null:
+		mode_switch.pick("right")
+	check(sent_one("set_loader").get("m") == "blacklist", "U6: its Blacklist")
+	gui.call("container", {"p": 35, "slots": {"chest": [0, 0]}, "inf": {"f": [[2, "coal", 5, "at-most", "normal"]], "rm": 0}})
+	await get_tree().process_frame
+	check(screen.find_child("InfinityFilters", true, false) != null and type_in.call(0, "100").get("inf") == [2.0, "coal", 100.0, "at-most", "normal"],
+		"U6: an infinity chest's filter row; a count typed sends that one filter")
+	check(type_in.call(0, "many").is_empty(), "U6: what is no number is not sent")
+	var new_row := _find_slot_tip(screen, "Infinity filter")
+	if new_row != null:
+		new_row.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent_one("set_editor_entity").get("inf") == [3.0, "iron-plate", 1.0, "at-least"], "U6: the empty row makes a new filter, in the next slot")
+	# The row is rebuilt while the chooser is open; what is picked then still counts.
+	screen.held_item = func() -> String: return ""
+	if new_row != null:
+		new_row.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	gui.call("container", {"p": 35, "slots": {"chest": [["coal", 1], 0]}, "inf": {"f": [], "rm": 1}})
+	await get_tree().process_frame
+	await get_tree().process_frame
+	sent()
+	screen.picker._callback.call("item", "copper-plate")
+	screen.picker.close()
+	check(sent_one("set_editor_entity").get("inf") == [3.0, "copper-plate", 1.0, "at-least"], "U6: an item picked after the window was rebuilt is set")
+	screen.held_item = func() -> String: return "iron-plate"
+	gui.call("other", {"p": 36, "ipf": ["water", 50, "at-least", 15]})
+	await get_tree().process_frame
+	check(type_in.call(0, "12.5").get("ipf") == ["water", 12.5, "at-least", 15.0], "U6: an infinity pipe's percent")
+	check(type_in.call(0, "101").is_empty() and type_in.call(1, "90").get("ipf") == ["water", 12.5, "at-least", 90.0],
+		"U6: not over 100; its temperature, with the percent set just before (no answer came between)")
+	# A number still being typed isn't lost to the mode picked next, nor to closing the window.
+	var percent := typed_fields.call()[0] as LineEdit
+	percent.grab_focus()
+	percent.text = "60"
+	sent()
+	(screen.find_child("Mode", true, false) as OptionButton).item_selected.emit(2)
+	var both: Array = sent().map(func(c: Dictionary) -> Variant: return c.get("ipf"))
+	check(both == [["water", 60.0, "at-least", 90.0], ["water", 60.0, "exactly", 90.0]], "U6: a number typed, then a mode picked: both are kept: %s" % [both])
+	percent.grab_focus()
+	percent.text = "70"
+	screen.close()
+	var order: Array = sent().map(func(c: Dictionary) -> String: return str(c.get("t")))
+	check(order.slice(0, 2) == ["set_editor_entity", "close"], "U6: closing the window sends the number being typed first: %s" % [order])
+	screen.request(900, {"t": "open", "u": 900, "p": 1, "x": 0, "y": 0})
+	sent()
+	gui.call("container", {"p": 37, "slots": {"chest": [0, 0]}, "link": 4000000000})
+	await get_tree().process_frame
+	check(type_in.call(0, "4294967296").is_empty() and type_in.call(0, "7").get("link") == 7.0, "U6: a linked chest's link, 32 bits")
+	gui.call("other", {"p": 38, "eei": {"prod": 5e11 / 60.0, "use": 0, "buf": 1e10}})
+	await get_tree().process_frame
+	var shown: Array = screen._body.find_children("*", "LineEdit", true, false).map(func(e: LineEdit) -> String: return e.text)
+	check(shown == ["10G", "500G", "0"] and type_in.call(2, "60 MW").get("use") == 1000000.0 and not screen.shows_inventory(),
+		"U6: an electric energy interface's buffer, production and usage, a second as shown and a tick as sent: %s" % [shown])
+	check(EditorWindows.energy_of("20mj") == 2e7 and EditorWindows.energy_of("5") == 5.0 and EditorWindows.energy_of("-1") < 0.0
+		and EditorWindows.energy_of("x") < 0.0 and EditorWindows.energy_text(1500.0) == "1.5k", "U6: energies typed and shown")
+	screen.held_item = held_was
+	sent()
+
+
 func _logic_windows(screen: MachineScreen, ui) -> void:
 	var gui := func(kind: String, extra: Dictionary) -> void:
 		var msg := {"t": "gui", "u": 900, "p": 1, "kind": kind, "inv": {}}
 		msg.merge(extra, true)
 		screen.handle(msg)
+	await _editor_windows(screen, gui)
 	sent()
 	# A burner inserter: the hand, the fuel slot and its bar, updated without a rebuild.
 	gui.call("inserter", {"p": 21, "inv": {"fuel": [["coal", 2]]}, "slots": {"fuel": [["coal", 2]]}, "bu": 400,
@@ -2951,6 +4291,7 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	if add_desc != null:
 		add_desc.pressed.emit()
 	var desc_text := screen.find_child("DescriptionText", true, false) as TextEdit
+	check(desc_text != null and desc_text.has_node("CombinatorDescriptionIconButton"), "a description has the icon button")
 	if desc_text != null:
 		desc_text.text = "Doubles iron"
 	var desc_ok := screen.find_child("ConfirmDescription", true, false) as Button
@@ -2991,13 +4332,48 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	if pri != null:
 		pri.commit(80)
 	check(sent_one("set_stop").get("pri") == 80, "the priority slider")
+	# The card's arrow: the way a train has moved between two lists.
+	const TrainView := preload("res://scripts/ui/factorio/train_view.gd")
+	TrainView.heard(987, Vector2(0, 0))
+	TrainView.heard(987, Vector2(3, 0))
+	var view := TrainView.new()
+	view.unit = 987
+	check(view.marker_heading() == Vector2(1, 0) and TrainView.arrow_points(Vector2.ZERO, Vector2(1, 0), 10.0)[0] == Vector2(8, 0),
+		"a train card's arrow points the way the train went")
+	view.free()
+	# A locomotive's remote view, gone on to another entity: that window's closing is still to go back.
+	ui._loco_remote = 5
+	ui._loco_window_remote(false)
+	check(ui._loco_remote == 5, "another entity clicked from the locomotive's view keeps the way back")
+	ui._loco_remote = 0
+	# The stop's map button: remote view where the stop was opened.
+	var was_follow: Callable = screen.remote_follow
+	var was_target: Dictionary = screen.target
+	var looked: Array = []
+	screen.target = {"x": 2560, "y": 512}
+	screen.remote_follow = func(u: int, p: Vector2) -> void: looked.append([u, p])
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var show_map := screen.find_child("ShowOnMap", true, false) as Button
+	if show_map != null:
+		show_map.pressed.emit()
+	check(looked == [[0, Vector2(10, 2)]], "a train stop's map button looks at the stop: %s" % [looked])
+	screen.remote_follow = was_follow
+	screen.target = was_target
 	var rename := screen.find_child("Rename", true, false) as Button
 	var name_field := screen.find_child("StopNameField", true, false) as LineEdit
+	check(name_field != null and name_field.has_node("TrainStopNameIconButton"), "a train stop's name box has the icon button")
 	if rename != null and name_field != null:
 		rename.pressed.emit()
+		name_field.text = "Copper"  # (typed: the box sends what it holds again as it is left)
 		name_field.text_submitted.emit("Copper")
 	check(sent_one("set_stop").get("name") == "Copper", "the pencil renames the stop")
 	check(not sent_one("set_stop").has("all"), "a plain rename renames only this stop")
+	if rename != null and name_field != null:
+		rename.pressed.emit()
+		name_field.text = "Tin"
+		name_field.release_focus()
+	check(sent_one("set_stop").get("name") == "Tin", "a stop's name typed and left without Enter is kept")
 	# Wired, with "Set train limit" and "Set priority" on, the circuit rules: Factorio greys both controls out.
 	gui.call("stop", {"p": 17, "col": [242, 0, 0], "stop": {"name": "Iron", "limit": 3, "count": 1, "pri": 70, "train": 0, "trs": [],
 		"cb": {"wired": 1, "limit": 1, "pri": 1}}})
@@ -3101,7 +4477,7 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	gui.call("train", {"p": 15, "inv": {"cargo": [["iron-plate", 50]]}, "slots": {"cargo": [["iron-plate", 50], 0, 0, 0]}, "bar": 4, "wfl": [[1, "iron-plate"]],
 		"tr": {"id": 1, "state": "on_the_path", "manual": 0, "station": "", "dest": "Iron", "sched": {"current": 1, "group": "", "records": []}}})
 	await get_tree().process_frame
-	check(screen.wagon_filter(1) == "iron-plate" and screen.wagon_filter(2) == "", "a cargo wagon's filters (wfl) are read per slot")
+	check(screen.slot_filter(1) == "iron-plate" and screen.slot_filter(2) == "", "a cargo wagon's filters (wfl) are read per slot")
 	ui._on_machine_slot("cargo", 1, "iron-plate", 50, MOUSE_BUTTON_MIDDLE, false, false)
 	check(sent_one("inv_filter").get("item") == "", "middle click on the filtered slot clears it")
 	# Car: fuel and its bar, the gun over its ammo slot, the trunk.
@@ -3111,6 +4487,23 @@ func _logic_windows(screen: MachineScreen, ui) -> void:
 	var guns = screen.find_child("Guns", true, false)
 	check(guns != null and guns.get_child(0).get_child(0).item == "vehicle-machine-gun" and _texts(screen).has("Trunk") and screen.find_child("BurnerBar", true, false) != null,
 		"a car: fuel with its bar, the gun over its ammo, the trunk")
+	# Its trunk's slots take filters as a wagon's do, shown in the slots; Factorio gives a trunk no limit (no red X).
+	sent()
+	ui._on_machine_slot("trunk", 2, "coal", 5, MOUSE_BUTTON_MIDDLE, false, false)
+	wf = sent_one("inv_filter")
+	check(wf.get("i") == 2 and wf.get("item") == "coal" and int(wf.get("u", 0)) == screen.unit, "middle click on a trunk's slot filters it to its item: %s" % str(wf))
+	gui.call("vehicle", {"p": 20, "inv": {"fuel": [["coal", 5]], "trunk": [], "car_ammo": []}, "slots": {"fuel": [["coal", 5]], "car_ammo": [0],
+		"trunk": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}, "guns": ["vehicle-machine-gun"], "bu": 800, "wfl": [[2, "coal"]]})
+	await get_tree().process_frame
+	var trunk_slots: Array = screen.find_children("*", "", true, false).filter(func(n: Node) -> bool: return n is Slot and (n as Slot).slot_role == "trunk")
+	var trunk_filters: Array = trunk_slots.map(func(n: Node) -> String: return str((n as Slot).filter_item))
+	check(trunk_filters.size() == 10 and trunk_filters[1] == "coal" and trunk_filters.count("") == 9 and _find_slot_tip(screen, "Limit") == null,
+		"a trunk's filter shows in its slot alone, and there is no limit button: %s" % [trunk_filters])
+	sent()
+	ui._on_machine_slot("trunk", 2, "", 0, MOUSE_BUTTON_MIDDLE, false, false)
+	check(sent_one("inv_filter").get("item") == "", "middle click on the filtered trunk slot clears it")
+	ui._on_machine_slot("fuel", 1, "coal", 5, MOUSE_BUTTON_MIDDLE, false, false)
+	check(sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "inv_filter").is_empty(), "the fuel slot's middle click sends no trunk filter")
 	# Gun turret: the ammo row and target priorities; roboport rows.
 	gui.call("turret", {"p": 22, "inv": {"turret_ammo": []}, "slots": {"turret_ammo": [0]}, "tgt": {"l": [], "ign": 0}})
 	await get_tree().process_frame
@@ -3184,7 +4577,7 @@ func _wires(hud: Hud) -> void:
 	alt_r.pressed = true
 	check(Controls.pressed(alt_r, "give_red_wire") and not Controls.pressed(alt_r, "rotate"), "Alt+R gives red wire (not rotate)")
 	var e: Dictionary = world.entities
-	check(tool.click("red-wire", e[60], Vector2(2.5, 2.5)) == "" and sent().is_empty() and not tool.from.is_empty(),
+	check(tool.click("red-wire", e[60], Vector2(2.5, 2.5)) == "" and nothing_sent() and not tool.from.is_empty(),
 		"a first click takes the wire from the entity")
 	tool.update("red-wire", null, Vector2(3.5, 3.5), true)
 	check(tool._mesh.get_surface_count() == 1 and tool._ring_mesh.get_surface_count() == 1,
@@ -3195,10 +4588,10 @@ func _wires(hud: Hud) -> void:
 		"the second click connects them, with where it landed (the combinator's side)")
 	check((tool.from["rec"] as WorldMirror.Rec).unit == 61, "the wire then hangs from the second entity")
 	tool.click("red-wire", e[61], Vector2(4.5, 2.6))
-	check(tool.from.is_empty() and sent().is_empty(), "clicking it again lets go")
+	check(tool.from.is_empty() and nothing_sent(), "clicking it again lets go")
 	check(tool.click("copper-wire", e[64], Vector2(6.5, 2.5)) != "", "copper wire doesn't go on a lamp")
 	tool.click("copper-wire", e[62], Vector2(0.5, 6.5))
-	check(tool.click("copper-wire", e[63], Vector2(20.5, 6.5)) == "Wire can't reach that far" and sent().is_empty(), "a pole out of reach is refused")
+	check(tool.click("copper-wire", e[63], Vector2(20.5, 6.5)) == "Wire can't reach that far" and nothing_sent(), "a pole out of reach is refused")
 	check(tool.cancel() and tool.from.is_empty() and tool._ring_mesh.get_surface_count() == 0,
 		"right click lets go of the wire and clears its reach ring")
 	# The game measures from one connection point to the other (live: two constant combinators 10 tiles apart take a 9-tile wire,
@@ -3210,7 +4603,7 @@ func _wires(hud: Hud) -> void:
 	check(tool.click("red-wire", e[66], Vector2(12.5, 12.5)) == "" and sent_one("wire").get("b", {}).get("u") == 66, "10 tiles apart: sent to the game to decide")
 	tool.cancel()
 	tool.click("red-wire", e[65], Vector2(2.5, 12.5))
-	check(tool.click("red-wire", e[67], Vector2(14.5, 12.5)) == "Wire can't reach that far" and sent().is_empty(), "12 tiles apart: refused")
+	check(tool.click("red-wire", e[67], Vector2(14.5, 12.5)) == "Wire can't reach that far" and nothing_sent(), "12 tiles apart: refused")
 	tool.cancel()
 	tool.clear_cables(e[62])
 	check(sent_one("wire_clear").get("u") == 62, "Shift+click on a pole removes its cables")
@@ -3220,6 +4613,113 @@ func _wires(hud: Hud) -> void:
 	input.free()
 	tool.free()
 	_free_world(world)
+
+
+## The slots of the Logistics tab's sections that hold a request, and the first empty one.
+func _request_slots_of(w) -> Array:
+	return w._logistics.find_children("*", "Button", true, false).filter(func(b): return b is Slot and not b.is_queued_for_deletion())
+
+
+func _slot_of(w, item: String) -> Slot:
+	for s: Slot in _request_slots_of(w):
+		if s.item == item:
+			return s
+	return null
+
+
+## A change to one request sends that request alone (`was`, `now`) to a bridge that counts a section's requests (`n`);
+## a section cut to what an older bridge shows can't be changed.
+func _request_changes(hud: Hud) -> void:
+	var ui = hud.ui
+	var m: UiModel = ui.model
+	var w = ui.window
+	var clog := func(filters: Array, n: int) -> void:
+		var sec := {"i": 1, "g": "Main", "on": 1, "m": 1, "man": 1, "f": filters}
+		if n >= 0:
+			sec["n"] = n
+		m.handle({"t": "clog", "on": 1, "trash": 0, "lgs": ["Main"], "l": [], "sec": [sec]})
+	var iron := ["iron-plate", "normal", 100, -1, "", -1]
+	var wood := ["wood", "", 0, 0, "", -1]
+	clog.call([iron, wood], 450)
+	ui.toggle_inventory()
+	await get_tree().process_frame
+	(w._tab_buttons["Logistics"] as Button).pressed.emit()
+	await get_tree().process_frame
+	check(_texts(w._logistics).any(func(t): return str(t).begins_with("448 more requests")), "a section says how many of its requests it doesn't show")
+	sent()
+	_slot_of(w, "wood").clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	var gone := sent_one("set_section")
+	check(not gone.has("f") and not gone.has("now") and str(gone.get("was", [""])[0]) == "wood" and str(gone.get("was", ["", "x"])[1]) == "",
+		"removing a request sends that one alone: %s" % [gone])
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	await get_tree().process_frame
+	(w._logistics.find_child("MinBox", true, false) as LineEdit).text = "250"
+	_find_button(w._logistics, "Set").pressed.emit()
+	var changed := sent_one("set_section")
+	check(not changed.has("f") and int(changed.get("was", [0, 0, 0])[2]) == 100 and int(changed.get("now", [0, 0, 0])[2]) == 250,
+		"changing an amount sends that request before and after: %s" % [changed])
+	# A group shared with a combinator: its signal and its fluid are counted, but aren't requests.
+	clog.call([iron, wood], 4)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(_texts(w._logistics).any(func(t): return str(t).begins_with("2 more requests or signals")), "a section counts a shared group's signals and fluids")
+	_slot_of(w, "wood").clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	gone = sent_one("set_section")
+	check(not gone.has("f") and str(gone.get("was", [""])[0]) == "wood", "and a request taken away there is sent alone: %s" % [gone])
+	var add_was = w.screen.held_item
+	w.screen.held_item = func() -> String: return "coal"
+	clog.call([iron], 1)
+	await get_tree().process_frame
+	_slot_of(w, "").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var added := sent_one("set_section")
+	check(not added.has("f") and not added.has("was") and str(added.get("now", [""])[0]) == "coal", "adding one sends the new one alone: %s" % [added])
+	w.screen.held_item = add_was
+
+	# An open editor holds the tab's refresh: a request added, a group joined or the tab left closes it.
+	await get_tree().process_frame
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var coal := ["coal", "normal", 50, -1, "", -1]
+	clog.call([iron, coal], 2)
+	await get_tree().process_frame
+	check(w._logistics_editing() and _slot_of(w, "coal") == null, "an open request editor holds the tab's refresh")
+	(w._logistics.find_child("CloseRequest", true, false) as Button).pressed.emit()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(not w._logistics_editing() and _slot_of(w, "coal") != null, "its close button closes it, and what came meanwhile is drawn")
+	w.screen.held_item = func() -> String: return "wood"
+	clog.call([iron], 1)
+	await get_tree().process_frame
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	_slot_of(w, "").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	clog.call([iron, coal], 2)
+	await get_tree().process_frame
+	check(not w._logistics_editing() and _slot_of(w, "coal") != null, "a request added with an editor open: the answer is drawn")
+	w.screen.held_item = add_was
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	(w._logistics.find_child("GroupButton", true, false) as Button).pressed.emit()
+	_find_button(w._logistics.find_child("GroupEditor", true, false), "Main").pressed.emit()
+	w._logistics.get_viewport().gui_release_focus()
+	check(not w._logistics_editing(), "a group chosen closes an open request editor: it can't write the old requests over the group's")
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(w._logistics_editing(), "(an editor is open again)")
+	w.show_tab("Crafting")
+	w.show_tab("Logistics")
+	check(not w._logistics_editing(), "leaving the tab closes the editor")
+	sent()
+
+	# An older bridge: the whole list as before, but not when it may be cut.
+	clog.call([iron, wood], -1)
+	await get_tree().process_frame
+	_slot_of(w, "wood").clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	check(sent_one("set_section").get("f", []).size() == 1, "an older bridge gets the section's whole list")
+	var many: Array = []
+	for i in 100:
+		many.append(["iron-plate", "normal", i, -1, "", -1])
+	clog.call(many, -1)
+	await get_tree().process_frame
+	_slot_of(w, "iron-plate").clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	check(nothing_sent(), "a list an older bridge may have cut isn't written back")
+	ui.close_all()
 
 
 ## Phases 1-4 Logistics Network & Logistic Requests parity: character logistics tab, spidertron,
@@ -3293,7 +4793,7 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	if copper_slot != null:
 		copper_slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
 	await get_tree().process_frame
-	check(sent().is_empty(), "clicking a man=0 read-only request slot sends nothing")
+	check(nothing_sent(), "clicking a man=0 read-only request slot sends nothing")
 
 	# On-the-way tint when have + del >= eff_min, and satisfied tint when have >= eff_min.
 	m.handle({"t": "clog", "on": 1, "trash": 0, "lgs": ["Personal", "Mall"], "l": [],
@@ -3383,6 +4883,7 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	check(int(xfer_cmd.get("trash", 0)) == 1 and str(xfer_cmd.get("from", "")) == "main",
 		"Shift+click on main slot while Logistics tab open sends xfer trash=1: %s" % [xfer_cmd])
 	ui.close_all()
+	await _request_changes(hud)
 
 	# --- 2. Screen tests: Spidertron, Roboport, Ghost requester, Storage quality, Constant comb ---
 	var p := _logic_protos()
@@ -3535,6 +5036,15 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	var cb_mult: Dictionary = sent_one("set_cb").get("cb", {})
 	check(is_equal_approx(float(cb_mult.get("sections", [{}])[0].get("m", 0)), 3.5),
 		"editing constant combinator multiplier sends set_cb m=3.5")
+	check(not cb_grp.get("sections", [{}])[0].has("s") and not cb_mult.get("sections", [{}])[0].has("s") and not cb_mult.has("signals"),
+		"a section that joined a group sends no signals until the game's answer shows the group's: %s" % [cb_mult])
+	gui.call("combinator", {
+		"p": 35,
+		"cb": {"enabled": true, "sections": [{"g": "Science", "on": 1, "m": 3.5, "s": [["item", "iron-plate", 10, "rare"]]}]},
+		"lgs": ["Mall", "Science"],
+		"ql": ["normal", "uncommon", "rare"],
+	})
+	await get_tree().process_frame
 
 	var sig_grid := screen.find_child("Signals", true, false)
 	var sig0: Slot = sig_grid.get_child(0) as Slot if sig_grid != null and sig_grid.get_child_count() > 0 else null
@@ -3654,6 +5164,12 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	await get_tree().process_frame
 	check(loc_cnt != null and loc_cnt.text == "0 / 0" and loc_prev != null and loc_prev.disabled and loc_next != null and loc_next.disabled,
 		"empty {} lnet_locs shows 0 / 0 and disables cycling buttons")
+	# The network shown merges away while it is being renamed: the name typed must not go to another one.
+	ui.networks._start_rename()
+	m.handle({"t": "lnets", "l": [[9, 1, "nauvis", [1, 1], [1, 1], 1, 0, 0, 0, 0, 0, ""]]})
+	await get_tree().process_frame
+	check(ui.networks.selected == 9 and not ui.networks._renaming and loc_bar != null and not loc_bar.visible,
+		"a network that is gone takes its rename and found places with it")
 	ui.networks.show_at.disconnect(on_jump)
 	ui.networks.open(false)
 	await get_tree().process_frame
@@ -3698,6 +5214,8 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	check(screen.is_open(), "malformed/empty lc and lnet payloads render cleanly without crash")
 	screen.close_local()
 
+	await _machine_windows_parity(ui, screen, m)
+
 	# Restore shared test state.
 	ui.close_all()
 	screen.protos = old_protos
@@ -3706,6 +5224,247 @@ func _logistics_parity(hud: Hud, player: Node) -> void:
 	m.lnets.clear()
 	m.handle({"t": "clog", "on": 1, "trash": 0, "l": []})
 	sent()
+
+
+## Machine-window parity checks (gem-ui-machines): title bar Factoriopedia/search, red uncraftable/non-quality
+## recipes, empty mining drill productivity bar, vehicle trunk empty rows & blue filter tint, tank third-column
+## logistics panel, asteroid collector red X limit bar, preview pipe arrows & spawner health pips, and floating
+## Factorio logistic group / request popups.
+func _machine_windows_parity(ui, screen: MachineScreen, m) -> void:
+	var mp := _logic_protos()
+	mp.add_entities([
+		[40, "assembling-machine-1", "assembling-machine", -1.5, -1.5, 1.5, 1.5, 120, 120, 120, 3, 3],
+		[41, "electric-mining-drill", "mining-drill", -1.5, -1.5, 1.5, 1.5, 120, 120, 120, 3, 3],
+		[42, "asteroid-collector", "asteroid-collector", -1.5, -1.5, 1.5, 1.5, 120, 120, 120, 3, 3],
+		[43, "captive-biter-spawner", "assembling-machine", -2.5, -2.5, 2.5, 2.5, 120, 120, 120, 5, 5],
+	])
+	screen.protos = mp
+	var open_gui := func(kind: String, extra: Dictionary) -> void:
+		var msg := {"t": "gui", "u": 920, "p": 40, "kind": kind, "inv": {}}
+		msg.merge(extra, true)
+		screen.request(920, {"t": "open", "u": 920, "p": int(msg["p"]), "x": 0, "y": 0})
+		screen.handle(msg)
+
+	# 1. Title bar Factoriopedia & Search buttons + highlighting across machine & character inventory.
+	var pedia_calls: Array = []
+	var old_pedia: Callable = screen.open_pedia
+	screen.open_pedia = func(pname: String) -> void: pedia_calls.append(pname)
+	m.handle({"t": "slots", "l": {"main": [["iron-plate", 50], ["coal", 20], 0]}})
+	open_gui.call("crafter", {"p": 40, "recipe": "iron-gear-wheel",
+		"inv": {"input": [["iron-plate", 10]], "output": [["iron-gear-wheel", 5]]},
+		"slots": {"input": [["iron-plate", 10], 0], "output": [["iron-gear-wheel", 5]]},
+		"rl": ["iron-gear-wheel", "heavy-oil-cracking", "rocket-part"],
+		"ru": ["heavy-oil-cracking"], "rnq": ["rocket-part"],
+		"ql": ["normal", "rare"]})
+	await get_tree().process_frame
+	var pedia_btn := screen.find_child("PediaButton", true, false) as Button
+	var search_btn := screen.find_child("SearchButton", true, false) as Button
+	var search_box := screen.find_child("EntitySearch", true, false) as LineEdit
+	check(pedia_btn != null and pedia_btn.visible and search_btn != null and search_btn.visible
+		and search_box != null and not search_box.visible,
+		"entity window title bar has PediaButton and SearchButton with inline EntitySearch hidden")
+	if pedia_btn != null:
+		pedia_btn.pressed.emit()
+	check(pedia_calls == ["assembling-machine-1"], "clicking PediaButton opens Factoriopedia on open entity: %s" % [pedia_calls])
+	screen.open_pedia = old_pedia
+	if search_btn != null:
+		search_btn.pressed.emit()
+	check(search_box != null and search_box.visible, "clicking SearchButton reveals EntitySearch")
+	if search_box != null:
+		search_box.text = "plate"
+		search_box.text_changed.emit("plate")
+	await get_tree().process_frame
+	var m_iron := _slot_with(screen, "iron-plate")
+	var m_gear := _slot_with(screen, "iron-gear-wheel")
+	var c_iron := _slot_with(ui.window._grid, "iron-plate")
+	var c_coal := _slot_with(ui.window._grid, "coal")
+	check(m_iron != null and m_iron.search_state == 1 and m_gear != null and m_gear.search_state == -1
+		and c_iron != null and c_iron.search_state == 1 and c_coal != null and c_coal.search_state == -1,
+		"EntitySearch highlights matching slots and dims non-matching slots in both machine and character inventory (%s/%s/%s/%s)" % [
+			m_iron.search_state if m_iron != null else -9, m_gear.search_state if m_gear != null else -9,
+			c_iron.search_state if c_iron != null else -9, c_coal.search_state if c_coal != null else -9])
+	var esc := InputEventKey.new()
+	esc.physical_keycode = KEY_ESCAPE
+	esc.keycode = KEY_ESCAPE
+	esc.pressed = true
+	if search_box != null:
+		search_box.gui_input.emit(esc)
+	await get_tree().process_frame
+	check(search_box != null and search_box.text == "" and m_iron != null and m_iron.search_state == 0
+		and c_coal != null and c_coal.search_state == 0,
+		"Esc clears EntitySearch and restores slot highlights")
+	if search_box != null:
+		search_box.gui_input.emit(esc)
+	check(search_box != null and not search_box.visible, "second Esc hides EntitySearch")
+
+	# 2. Red tint on uncraftable (`ru`) and non-quality (`rnq`) recipes in the recipe chooser.
+	screen._picking = true
+	screen._pick_quality = "normal"
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var gear_slot := _slot_with(screen, "iron-gear-wheel")
+	var oil_slot := _slot_with(screen, "heavy-oil-cracking")
+	var rocket_slot := _slot_with(screen, "rocket-part")
+	check(gear_slot != null and gear_slot.theme_type_variation != "FRedSlotButton"
+		and oil_slot != null and oil_slot.theme_type_variation == "FRedSlotButton" and oil_slot.ghost
+		and rocket_slot != null and rocket_slot.theme_type_variation != "FRedSlotButton",
+		"recipe chooser tints uncraftable (ru) recipes red and leaves normal craftable recipes untinted")
+	sent()
+	if oil_slot != null:
+		oil_slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent_one("recipe").is_empty(), "clicking a red uncraftable recipe refuses to send recipe")
+	screen._pick_quality = "rare"
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var rocket_rare := _slot_with(screen, "rocket-part")
+	check(rocket_rare != null and rocket_rare.theme_type_variation == "FRedSlotButton",
+		"non-quality recipe (rnq) turns red when a non-normal quality is selected")
+	sent()
+	if rocket_rare != null:
+		rocket_rare.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	check(sent_one("recipe").is_empty(), "clicking a red non-quality recipe refuses to send recipe")
+	screen._picking = false
+	screen._pick_quality = "normal"
+
+	# 3. Empty productivity bar on mining drills.
+	var old_techs: Dictionary = m.techs.duplicate(true)
+	m.techs.clear()
+	open_gui.call("other", {"p": 41, "mp": 250})
+	await get_tree().process_frame
+	check(screen.find_child("BonusBar", true, false) == null,
+		"mining drill omits BonusBar when no productivity bonus or research exists")
+	open_gui.call("other", {"p": 41, "mp": 250, "pb": 0, "bp": 0})
+	await get_tree().process_frame
+	check(screen.find_child("BonusBar", true, false) != null,
+		"mining drill shows empty BonusBar when bridge sends pb=0")
+	m.techs["mining-productivity-1"] = {"state": 2}
+	open_gui.call("other", {"p": 41, "mp": 250})
+	await get_tree().process_frame
+	check(screen.find_child("BonusBar", true, false) != null,
+		"mining drill shows empty BonusBar when mining-productivity tech is researched")
+	m.techs = old_techs
+
+	# 4. Vehicle trunk empty rows, partial-row padding & blue filter tint.
+	open_gui.call("vehicle", {"p": 20, "inv": {"fuel": [], "trunk": [["coal", 5]], "car_ammo": []},
+		"slots": {"fuel": [0], "car_ammo": [0], "trunk": [0, ["coal", 5], 0, 0, 0]},
+		"guns": ["vehicle-machine-gun"], "wfl": [[2, "coal"]]})
+	await get_tree().process_frame
+	var empty_rows := screen.find_child("TrunkEmptyRows", true, false) as Control
+	var coal_trunk := _slot_with(screen, "coal")
+	check(empty_rows != null and coal_trunk != null and coal_trunk.filtered and coal_trunk.filter_item == "coal",
+		"car trunk renders TrunkEmptyRows and filtered slots keep blue filtered tint when occupied")
+
+	# 5. Tank third-column Vehicle logistics panel + 8. Floating GroupEditor and RequestEditor popups.
+	open_gui.call("vehicle", {"p": 28, "inv": {"fuel": [], "trunk": [], "car_ammo": [], "trash": []},
+		"slots": {"fuel": [0], "car_ammo": [0, 0, 0], "trunk": [0, 0, 0, 0], "trash": [0, 0]},
+		"guns": ["tank-cannon", "tank-machine-gun", "tank-flamethrower"], "veh": {"grid": 1},
+		"lgs": ["Supply"], "lgd": {"Supply": [2, ["iron-plate", "coal"]]},
+		"lc": {"on": 1, "tu": 0, "in_net": 1, "sec": [{"i": 1, "g": "", "on": 1, "m": 1, "man": 1, "f": [["iron-plate", "normal", 100, -1, "=", -1]]}]}})
+	await get_tree().process_frame
+	var v_log := screen.find_child("VehicleLogistics", true, false) as Control
+	check(v_log != null and screen.find_child("SpiderTab_Logistics", true, false) == null
+		and _texts(v_log).has("Vehicle logistics"),
+		"tank shows third VehicleLogistics column beside trunk instead of spidertron tabs")
+	var en_cb := _find_checkbox(v_log, "Enable logistics")
+	var tu_cb := _find_checkbox(v_log, "Trash unrequested")
+	sent()
+	if en_cb != null:
+		en_cb.button_pressed = false
+	check(int(sent_one("set_chest_logistics").get("on", -1)) == 0, "tank Enable logistics sends set_chest_logistics on=0")
+	if tu_cb != null:
+		tu_cb.button_pressed = true
+	check(int(sent_one("set_chest_logistics").get("tu", -1)) == 1, "tank Trash unrequested sends set_chest_logistics tu=1")
+
+	# Floating GroupEditor popup (Factorio "Select a logistic group")
+	var grp_btn := v_log.find_child("GroupButton", true, false) as Button
+	if grp_btn != null:
+		grp_btn.pressed.emit()
+	await get_tree().process_frame
+	var grp_pop := screen.find_child("GroupEditor", true, false) as Control
+	check(grp_pop != null and grp_pop.visible and grp_pop.top_level
+		and _texts(grp_pop).has("Select a logistic group") and _texts(grp_pop).has("[2]")
+		and screen._editing(),
+		"GroupEditor opens as a floating Factorio popup with title, member count [2], and pauses rebuilds")
+	var supply_btn := _find_button(grp_pop, "Supply") if grp_pop != null else null
+	sent()
+	if supply_btn != null:
+		supply_btn.pressed.emit()
+	await get_tree().process_frame
+	var sec_cmd := sent_one("set_section")
+	check(str(sec_cmd.get("g", "")) == "Supply" and grp_pop != null and not grp_pop.visible,
+		"clicking Supply in GroupEditor sends set_section g=Supply and closes popup: %s" % [sec_cmd])
+
+	# Floating RequestEditor popup (Factorio "Set request")
+	var req_slot := _slot_with(v_log, "iron-plate")
+	if req_slot != null:
+		req_slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	await get_tree().process_frame
+	var req_pop := screen.find_child("RequestEditor", true, false) as Control
+	var req_close := req_pop.find_child("CloseRequest", true, false) as Button if req_pop != null else null
+	check(req_pop != null and req_pop.visible and req_pop.top_level
+		and _texts(req_pop).has("Set request") and _texts(req_pop).has("Auto-trash (0–0)")
+		and req_close != null and screen._editing(),
+		"RequestEditor opens as a floating Factorio popup titled Set request with Auto-trash and close button")
+	if req_close != null:
+		req_close.pressed.emit()
+	await get_tree().process_frame
+	check(req_pop != null and not req_pop.visible, "CloseRequest hides floating RequestEditor")
+
+	# 6. Asteroid collector red X limit bar.
+	var col_slots: Array = []
+	for _i in 20:
+		col_slots.append(0)
+	open_gui.call("collector", {"p": 42, "inv": {"output": []}, "slots": {"output": col_slots},
+		"bar": 20, "col": {"n": 3, "f": ["", "", ""]}})
+	await get_tree().process_frame
+	var lim_btn := screen.find_child("LimitButton", true, false) as Slot
+	check(lim_btn != null, "asteroid collector shows red X LimitButton")
+	sent()
+	if lim_btn != null:
+		lim_btn.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	await get_tree().process_frame
+	var is_out_slot := func(n: Node) -> bool:
+		return n is Slot and (n as Slot).name != "LimitButton" and (n as Slot).tip_title != "Asteroid chunk"
+	var out_slots: Array = _all_buttons(screen).filter(is_out_slot)
+	if out_slots.size() >= 12:
+		(out_slots[10] as Slot).clicked.emit(MOUSE_BUTTON_LEFT, false)
+	var bar_cmd := sent_one("set_bar")
+	check(not bar_cmd.is_empty() and int(bar_cmd.get("n", 0)) > 0, "clicking a collector output slot after LimitButton sends set_bar: %s" % [bar_cmd])
+	open_gui.call("collector", {"p": 42, "inv": {"output": []}, "slots": {"output": col_slots},
+		"bar": 5, "col": {"n": 3, "f": ["", "", ""]}})
+	await get_tree().process_frame
+	var blocked_count := 0
+	for s_node in _all_buttons(screen):
+		if s_node is Slot and (s_node as Slot).blocked:
+			blocked_count += 1
+	check(blocked_count == 15, "collector bar=5 marks the remaining 15 slots blocked (got %d)" % blocked_count)
+
+	# 7. Preview pipe connection arrows & captive biter spawner health pips.
+	var old_eprops: Dictionary = m.eprops.duplicate(true)
+	m.eprops[40] = {"x": {"fb": [[0, -1, 0, "i"], [0, 1, 8, "o"]]}}
+	open_gui.call("crafter", {"p": 40, "recipe": "heavy-oil-cracking",
+		"rd": {"i": [["fluid", "water", 30]], "o": [["fluid", "light-oil", 30]]},
+		"inv": {}, "slots": {"input": [0], "output": [0]}})
+	await get_tree().process_frame
+	var pa: Array = screen._preview.get_meta("pipe_arrows", []) if screen._preview != null else []
+	check(pa.size() == 2, "assembler preview stores pipe connection arrows from eprops (got %d)" % pa.size())
+	m.eprops = old_eprops
+
+	open_gui.call("crafter", {"p": 43, "recipe": "biter-egg", "fixed": 1, "hp": [210, 350],
+		"inv": {"input": [], "output": []}, "slots": {"input": [0], "output": [0]}})
+	await get_tree().process_frame
+	var hp_bar := screen._preview.find_child("PreviewHealth", true, false) as Control if screen._preview != null else null
+	check(hp_bar != null and hp_bar.visible and int(hp_bar.get("hp")) == 210 and int(hp_bar.get("max_hp")) == 350,
+		"captive biter spawner preview shows segmented PreviewHealth pips at 210/350")
+	screen.handle({"t": "gui", "u": 920, "p": 43, "kind": "crafter", "recipe": "biter-egg", "fixed": 1, "hp": [350, 350],
+		"inv": {"input": [], "output": []}, "slots": {"input": [0], "output": [0]}})
+	await get_tree().process_frame
+	var hp_bar2 := screen._preview.find_child("PreviewHealth", true, false) as Control if screen._preview != null else null
+	check(hp_bar2 != null and int(hp_bar2.get("hp")) == 350 and int(hp_bar2.get("max_hp")) == 350,
+		"PreviewHealth updates live on incoming gui hp packets")
+
+	screen.close_local()
+
 
 
 
@@ -4076,3 +5835,577 @@ func _smooth_bars(hud: Hud) -> void:
 const OpenSounds := preload("res://scripts/fx/open_sounds.gd")
 const SmoothBar := preload("res://scripts/ui/factorio/smooth_bar.gd")
 const OpenSoundTones := preload("res://tests/sound_fixtures.gd")
+
+
+## The rocket silo's window as Factorio 2.1's (picture window-rocket-silo of the Nauvis review): the launch's bar over
+## the parts', a green lamp, three buttons with their reasons when grey, no Trash unrequested; without Space Age Launch.
+func _silo_as_factorio(screen: MachineScreen) -> void:
+	# As the real game sends it (picture run, logs/windows.json): one section, the platforms' own, not manual, box off too.
+	var one := {"sec": [{"i": 1, "g": "", "man": 0, "on": 1, "m": 1, "f": []}], "tu": 0, "in_net": 0}
+	var silo := func(rocket: Array, rk: Dictionary, status := "waiting_to_launch_rocket", lc: Dictionary = one) -> void:
+		var all := {"parts": 0, "need": 50, "st": "rocket_ready", "auto": 0, "tr": 0, "sp": 0, "pl": 1, "to": []}
+		all.merge(rk, true)
+		screen.handle({"t": "gui", "u": 601, "p": 0, "kind": "silo", "recipe": "rocket-part", "inv": {"input": [], "rocket": []},
+			"slots": {"input": [0, 0, 0], "rocket": rocket, "trash": [0, 0]}, "status": status,
+			"rd": {"i": [["item", "copper-cable", 1]], "o": [["item", "rocket-part", 1]], "e": 3},
+			"lc": lc, "rk": all})
+	screen.request(601, {"t": "open", "u": 601, "p": 0, "x": 0, "y": 0})
+	sent()
+	silo.call([["iron-plate", 100], 0], {"to": [[2, "New one", "waiting_for_starter_pack"], [3, "Orbiter", "waiting_at_station"]]})
+	await get_tree().process_frame
+	var words := _texts(screen)
+	check(words.has("Waiting to launch rocket") and MachineScreen.status_color("waiting_to_launch_rocket") == "green"
+		and not words.has("Trash unrequested") and not words.has("Launch to") and not words.has("Rocket parts: 0 / 50"),
+		"the silo's window: a green lamp for the rocket waiting, none of the old lines: %s" % [words])
+	var up := screen.find_child("LaunchBar", true, false) as ProgressBar
+	var parts := screen.find_child("PartsBar", true, false) as ProgressBar
+	check(up != null and parts != null and up.get_index() < parts.get_index() and up.value == 1000.0 and parts.value == 0.0,
+		"the silo's window: the launch's bar (full) over the rocket parts' (empty)")
+	var red := func(n: Node) -> bool: return n is Control and (n as Control).theme_type_variation == "FRedSlot"
+	var reds := screen.find_children("*", "", true, false).filter(red)
+	check(reds.is_empty(), "a silo with its rocket waiting has no red ingredient slots (%d)" % reds.size())
+	var cargo := _find_button(screen, "Deliver cargo")
+	var build := _find_button(screen, "Build new space platform")
+	check(cargo != null and not cargo.disabled and build != null and build.disabled and build.tooltip_text.contains("starter pack"),
+		"Deliver cargo with something in the rocket; Build new space platform grey without a starter pack")
+	if cargo != null:
+		cargo.pressed.emit()
+	await get_tree().process_frame
+	var waits := screen.find_child("Destination2", true, false) as Button
+	var goal := screen.find_child("Destination3", true, false) as Button
+	check(waits != null and waits.disabled and goal != null and not goal.disabled, "Deliver cargo lists the platforms overhead, one without a hub grey")
+	if goal != null:
+		goal.pressed.emit()
+	await get_tree().process_frame
+	check(int(sent_one("silo_launch").get("to", 0)) == 3 and screen.find_child("Destination3", true, false) == null,
+		"a platform chosen: the rocket goes there and the list closes")
+	silo.call([["space-platform-starter-pack", 1], 0], {"sp": 1, "to": [[2, "New one", "waiting_for_starter_pack"]]})
+	await get_tree().process_frame
+	build = _find_button(screen, "Build new space platform")
+	check(build != null and not build.disabled, "Build new space platform with a starter pack in the rocket")
+	if build != null:
+		build.pressed.emit()
+	check(int(sent_one("plat_new").get("u", 0)) == 601, "Build new space platform sends plat_new with the silo")
+	silo.call([0, 0], {"to": [[3, "Orbiter", "waiting_at_station"]]})
+	await get_tree().process_frame
+	cargo = _find_button(screen, "Deliver cargo")
+	check(cargo != null and cargo.disabled and cargo.tooltip_text == "Rocket inventory is empty.", "Deliver cargo grey with an empty rocket")
+	# Asking by hand with the box off: the slots take a click, and the first request adds a section (i 0).
+	var slots_of := func(name_of: String) -> Array:
+		var strip := screen.find_child(name_of, true, false)
+		return strip.find_children("*", "", true, false).filter(func(n: Node) -> bool: return n is Slot) if strip != null else []
+	var hand: Array = slots_of.call("SiloRequests")
+	var held_before: Callable = screen.held_item
+	screen.held_item = func() -> String: return "iron-plate"
+	sent()
+	if not hand.is_empty():
+		(hand[0] as Slot).clicked.emit(MOUSE_BUTTON_LEFT, false)
+	screen.held_item = held_before
+	var asked := sent_one("set_section")
+	check(hand.size() == 10 and not (hand[0] as Slot).disabled and int(asked.get("i", -1)) == 0 and int(asked.get("u", 0)) == 601
+		and str(asked.get("f", [[""]])[0][0]) == "iron-plate", "a silo's request by hand adds a section: %d slots, %s" % [hand.size(), asked])
+	# A second one before the section is there: kept, and sent to that section, not another section asked for.
+	await get_tree().process_frame
+	hand = slots_of.call("SiloRequests")
+	screen.held_item = func() -> String: return "copper-plate"
+	sent()
+	if hand.size() > 1:
+		(hand[1] as Slot).clicked.emit(MOUSE_BUTTON_LEFT, false)
+	screen.held_item = held_before
+	check(hand.size() == 10 and (hand[0] as Slot).item == "iron-plate" and sent_one("set_section").is_empty(),
+		"a second request at once asks for no second section")
+	var with_new := {"sec": [one["sec"][0],
+		{"i": 2, "g": "", "man": 1, "on": 1, "m": 1, "f": [["iron-plate", "normal", 100, -1, "", -1]]}], "tu": 0, "in_net": 0}
+	silo.call([0, 0], {}, "waiting_to_launch_rocket", with_new)
+	await get_tree().process_frame
+	asked = sent_one("set_section")
+	check(int(asked.get("i", -1)) == 2 and (asked.get("f", []) as Array).size() == 2 and str(asked["f"][1][0]) == "copper-plate",
+		"the section there, both requests go to it: %s" % [asked])
+	var with_both := with_new.duplicate(true)  # (what the game answers then)
+	with_both["sec"][1]["f"].append(["copper-plate", "normal", 50, -1, "", -1])
+	silo.call([0, 0], {}, "waiting_to_launch_rocket", with_both)
+	await get_tree().process_frame
+	hand = slots_of.call("SiloRequests")
+	check(hand.size() == 10 and (hand[0] as Slot).item == "iron-plate" and screen.find_child("SiloAutomatic", true, false) == null
+		and _find_button(screen, "Add section") == null, "then it stands in the same row, the platforms' empty section hidden")
+	if not hand.is_empty():
+		(hand[0] as Slot).clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	asked = sent_one("set_section")
+	check(int(asked.get("i", -1)) == 2 and (asked.get("f", []) as Array).size() == 1 and str(asked["f"][0][0]) == "copper-plate",
+		"a right click takes it out of that section, the other stays: %s" % [asked])
+	silo.call([0, 0], {"tr": 1}, "waiting_to_launch_rocket",
+		{"sec": [{"i": 1, "g": "", "man": 0, "on": 1, "m": 1, "f": [["rocket-fuel", "normal", 50, -1, "", -1]]}], "tu": 0, "in_net": 0})
+	await get_tree().process_frame
+	var auto_slots: Array = slots_of.call("SiloAutomatic")
+	check(auto_slots.size() == 10 and (auto_slots[0] as Slot).item == "rocket-fuel" and (auto_slots[1] as Slot).disabled
+		and screen.find_child("SiloRequests", true, false) == null, "with the box on: what the platforms ask, read only")
+	build = _find_button(screen, "Build new space platform")
+	check(build != null and not build.disabled, "with automatic requests on a new platform needs no pack in the rocket")
+	silo.call([0, 0], {"tl": 1, "to": [[3, "Orbiter", "waiting_at_station"]]})
+	await get_tree().process_frame
+	var locked := screen.find_child("TravelToPlatform", true, false) as Button
+	check(locked != null and locked.disabled and locked.tooltip_text.begins_with("Not available yet"), "no travel before it is researched")
+	silo.call([0, 0], {"st": "launch_started", "to": [[3, "Orbiter", "waiting_at_station"]]}, "launching_rocket")
+	await get_tree().process_frame
+	check(ProductionPanels.rocket_stands({"rk": {"st": "launch_started"}}) and not ProductionPanels.rocket_stands({"rk": {"st": "building_rocket"}}),
+		"the rocket stays in the picture through the launch's countdown")
+	silo.call([0, 0], {"to": [[3, "Orbiter", "waiting_at_station"]]})
+	await get_tree().process_frame
+	var tr_box := screen.find_child("AutomaticRequests", true, false) as CheckBox
+	if tr_box != null:
+		tr_box.button_pressed = true
+	check(tr_box != null and int(sent_one("set_silo").get("tr", 0)) == 1, "Automatic requests from space platforms sets tr")
+	# What the earlier window could set and Factorio's lacks stays reachable where it is set.
+	silo.call([0, 0], {"to": [[3, "Orbiter", "waiting_at_station"]]}, "waiting_to_launch_rocket",
+		{"sec": [one["sec"][0], {"i": 2, "g": "", "man": 1, "on": 1, "m": 1, "f": []}, {"i": 3, "g": "Fuel", "man": 1, "on": 1, "m": 1, "f": []}],
+			"tu": 1, "in_net": 0})
+	await get_tree().process_frame
+	var trash_box := _find_checkbox(screen, "Trash unrequested")
+	check(trash_box != null and trash_box.button_pressed and _texts(screen).has("Fuel") and _find_button(screen, "Add section") != null,
+		"a silo with Trash unrequested on or several sections shows them, to change them")
+	if trash_box != null:
+		trash_box.button_pressed = false
+	check(int(sent_one("set_chest_logistics").get("tu", -1)) == 0, "and Trash unrequested can be turned off")
+	silo.call([0, 0], {"to": [[3, "Orbiter", "waiting_at_station"]]})
+	await get_tree().process_frame
+	var travel := screen.find_child("TravelToPlatform", true, false) as Button
+	check(travel != null and not travel.disabled, "Travel to space platform with the rocket ready")
+	if travel != null:
+		travel.pressed.emit()
+	await get_tree().process_frame
+	goal = screen.find_child("Destination3", true, false) as Button
+	if goal != null:
+		goal.pressed.emit()
+	var rode := sent()
+	var is_ride := func(m: Dictionary) -> bool: return m.get("t") == "ride" and int(m.get("to", 0)) == 3
+	check(rode.any(is_ride) and screen.unit == 0,
+		"Travel to a platform sends ride and closes the window: %s" % [rode])
+	# Not ready, and a game without space platforms.
+	screen.request(601, {"t": "open", "u": 601, "p": 0, "x": 0, "y": 0})
+	sent()
+	silo.call([0, 0], {"st": "building_rocket", "parts": 10, "pl": 0}, "working", {})
+	await get_tree().process_frame
+	var launch := _find_button(screen, "Launch")
+	check(launch != null and launch.disabled and _find_button(screen, "Deliver cargo") == null
+		and _find_checkbox(screen, "Send to orbit automatically") != null, "without Space Age: Launch, grey until the rocket is ready, and Send to orbit automatically")
+	silo.call([0, 0], {"pl": 0}, "waiting_to_launch_rocket", {})
+	await get_tree().process_frame
+	launch = _find_button(screen, "Launch")
+	check(launch != null and launch.disabled and launch.tooltip_text == "Can't send an empty rocket.", "Launch grey with nothing in the rocket")
+	silo.call([["satellite", 1], 0], {"pl": 0}, "waiting_to_launch_rocket", {})
+	await get_tree().process_frame
+	launch = _find_button(screen, "Launch")
+	check(launch != null and not launch.disabled, "Launch with something in it")
+	if launch != null:
+		launch.pressed.emit()
+	var plain := sent_one("silo_launch")
+	check(int(plain.get("u", 0)) == 601 and not plain.has("to"), "without Space Age Launch names no platform: %s" % [plain])
+	screen.close()
+	sent()
+	await _bay_window(screen)
+
+
+## A cargo bay's click: the bridge answers with the landing pad it is joined to, and that window opens.
+func _bay_window(screen: MachineScreen) -> void:
+	var old_db = screen.protos
+	var db := ProtoDB.new()
+	db.add_entities([[7, "cargo-bay", "cargo-bay", -2.0, -2.0, 2.0, 2.0, 130, 130, 150, 4, 4],
+		[8, "cargo-landing-pad", "cargo-landing-pad", -4.0, -4.0, 4.0, 4.0, 130, 130, 150, 8, 8],
+		[9, "steel-chest", "container", -0.35, -0.35, 0.35, 0.35, 130, 130, 150, 1, 1]])
+	screen.protos = db
+	var pad := {"t": "gui", "u": 620, "p": 8, "kind": "pad", "inv": {"chest": [], "trash": []}, "slots": {"chest": [0], "trash": [0]},
+		"pad": {"sec": []}}
+	screen.request(619, {"t": "open", "u": 619, "p": 7, "x": 0, "y": 0})
+	screen.handle(pad)
+	await get_tree().process_frame
+	check(screen.is_open() and screen.unit == 620 and screen.title_text().to_lower().contains("landing pad"),
+		"a cargo bay opens its landing pad's window: open %s, unit %d, '%s'" % [screen.is_open(), screen.unit, screen.title_text()])
+	# A chest clicked: another window's late message still doesn't open.
+	screen.request(630, {"t": "open", "u": 630, "p": 9, "x": 0, "y": 0})
+	screen.handle(pad)
+	check(not screen.is_open() and screen.unit == 630, "only a cargo bay's window goes over to another's")
+	# From one pad's window to a bay: that pad's late message isn't taken for the bay's answer.
+	screen.request(620, {"t": "open", "u": 620, "p": 8, "x": 0, "y": 0})
+	screen.handle(pad)
+	screen.request(619, {"t": "open", "u": 619, "p": 7, "x": 0, "y": 0})
+	screen.handle(pad)
+	check(not screen.is_open(), "a late message of the window before isn't the bay's answer")
+	screen.close()
+	screen.protos = old_db
+	sent()
+
+
+## A left click there, as the mouse makes it.
+func _click_at(at: Vector2) -> void:
+	for down in [true, false]:
+		var e := InputEventMouseButton.new()
+		e.button_index = MOUSE_BUTTON_LEFT
+		e.pressed = down
+		e.button_mask = MOUSE_BUTTON_MASK_LEFT if down else 0
+		e.position = at
+		e.global_position = at
+		get_viewport().push_input(e)
+		await get_tree().process_frame
+
+
+func _press_key(code: int, letter := 0) -> void:
+	for down in [true, false]:
+		var e := InputEventKey.new()
+		e.keycode = code as Key
+		e.physical_keycode = code as Key
+		e.unicode = letter if down else 0
+		e.pressed = down
+		get_viewport().push_input(e)
+	await get_tree().process_frame
+
+
+## Types over what is in the box, key by key; `click`: gets into it by the mouse (where nothing of this test's lies above).
+func _type_in(box: LineEdit, text: String, click := false) -> void:
+	if click:
+		await _click_at(box.get_global_transform_with_canvas() * (box.size / 2.0))
+	else:
+		box.grab_focus()
+	box.select_all()
+	for ch in text:
+		await _press_key(ch.to_upper().unicode_at(0), ch.unicode_at(0))
+
+
+## The window's boxes for a number: those that send it when they are left.
+func _number_boxes(root: Node) -> Array:
+	return root.find_children("*", "LineEdit", true, false).filter(func(e: Node) -> bool: return e.has_meta("sends_when_left") and e.is_visible_in_tree())
+
+
+## A number typed without Enter reaches the game: by a click beside the box, by closing the window and by opening
+## another (before the message that does it: the bridge takes settings only for the entity it has open), once and for
+## the entity it was typed for. Escape sends none, nor does an entity that is gone.
+func _typed_numbers(screen: MachineScreen, ui) -> void:
+	var cond := func(name: String) -> Dictionary: return {"first_signal": {"type": "item", "name": name}, "comparator": ">", "constant": 100}
+	var train := {"id": 1, "state": "on_the_path", "manual": 0, "station": "", "dest": "Iron", "speed": 0, "stops": ["Iron"],
+		"sched": {"current": 1, "group": "", "records": [{"station": "Iron", "wait_conditions": [
+			{"type": "item_count", "compare_type": "and", "condition": cond.call("iron-plate")}]}], "interrupts": []}}
+	var windows := {
+		"a lamp's condition": [{"p": 11, "kind": "other", "ao": 0, "cc": {"o": "lamp", "w": 1, "nets": {"r": 0, "g": 2},
+			"f": {"circuit_enable_disable": 1, "circuit_condition": cond.call("iron-plate")}}}, "set_cc"],
+		"a train's wait": [{"p": 14, "kind": "train", "tr": train}, "set_schedule"],
+		"a decider's output": [{"p": 1, "kind": "combinator", "cb": {"conditions": [cond.call("iron-plate")],
+			"outputs": [{"signal": {"type": "item", "name": "iron-plate"}, "copy_count_from_input": false, "constant": 100}]}}, "set_cb"],
+		"a train stop's priority": [{"p": 1, "kind": "stop", "stop": {"name": "Iron", "limit": -1, "n": 0, "pri": 50, "train": 0, "named": 1}}, "set_stop"],
+	}
+	for what in windows:
+		for way in ["beside", "close", "another", "escape", "gone"]:
+			screen.request(900, {"t": "open", "u": 900, "p": 1, "x": 0, "y": 0})
+			var msg: Dictionary = {"t": "gui", "u": 900, "inv": {}}
+			msg.merge(windows[what][0].duplicate(true))
+			screen.handle(msg)
+			for i in 3:
+				await get_tree().process_frame
+			var boxes := _number_boxes(screen) + _number_boxes(screen.circuit_dock)
+			check(not boxes.is_empty(), "%s has a number box" % what)
+			if boxes.is_empty():
+				continue
+			var box: LineEdit = boxes[-1]
+			await _type_in(box, "77", what == "a lamp's condition")
+			sent()
+			check(box.has_focus() and box.text == "77", "%s: typed into its box (%s)" % [what, box.text])
+			if way == "beside":
+				await _click_at(box.get_global_transform_with_canvas() * Vector2(box.size.x / 2.0, -3.0))
+				check(not box.has_focus(), "%s: a click beside the box leaves it" % what)
+			elif way == "close":
+				screen.close()
+			elif way == "escape":
+				for i in 2:  # (the first may only end the typing)
+					if screen.is_open():
+						await _press_key(KEY_ESCAPE)
+				if screen.is_open():
+					ui.escape()
+				check(not screen.is_open(), "%s: Escape closes the window" % what)
+			elif way == "gone":
+				screen.handle({"t": "gui", "u": 900, "closed": true})
+				check(not screen.is_open(), "%s: the window of an entity that is gone closes" % what)
+			else:
+				screen.request(901, {"t": "open", "u": 901, "p": 1, "x": 0, "y": 0})
+			var out := sent()
+			if way in ["beside", "another"]:
+				screen.close()
+				out += sent()
+			# (What the mouse rests on asks for its page again every 3 s: that sets nothing, and when it falls due is chance.)
+			out = out.filter(func(m: Dictionary) -> bool: return m.get("t") != "pedia")
+			var sets := out.filter(func(m: Dictionary) -> bool: return not str(m.get("t")) in ["close", "open"])
+			if way in ["escape", "gone"]:
+				check(sets.is_empty(), "%s: nothing is sent (%s): %s" % [what, way, out])
+				continue
+			var right: bool = sets.size() == 1 and sets[0].get("t") == windows[what][1] and sets[0].get("u") == 900 and "77" in JSON.stringify(sets[0])
+			var others := out.filter(func(m: Dictionary) -> bool: return m.get("t") in ["close", "open"])
+			check(right and (others.is_empty() or out[0] == sets[0]), "%s: the number typed goes out once, first (%s): %s" % [what, way, out])
+
+
+## A display panel's message typed without Enter goes to the game when its box is left, once.
+func _typed_messages(screen: MachineScreen) -> void:
+	const EntitySettingsScript := preload("res://scripts/ui/factorio/entity_settings.gd")
+	var msgs: Array = [{"text": "Empty", "icon": {}, "cond": {"comparator": "<", "constant": 0}}]
+	var got: Array = []
+	var row: Control = EntitySettingsScript._message_row(screen, msgs, 0, func() -> void: got.append(str(msgs[0]["text"])))
+	add_child(row)
+	await get_tree().process_frame
+	var box := row.find_child("MessageText", true, false) as LineEdit
+	box.grab_focus()
+	box.release_focus()
+	check(got.is_empty(), "leaving a message's box unchanged sends nothing: %s" % [got])
+	box.grab_focus()
+	box.text = "Full"
+	box.release_focus()
+	box.grab_focus()
+	box.release_focus()
+	check(got == ["Full"], "a message typed without Enter is sent as its box is left, once: %s" % [got])
+	var icons := row.find_child("DisplayPanelMessageIconButton", true, false) as Button
+	check(icons != null, "the message's box has the icon button")
+	if icons != null:
+		box.grab_focus()
+		box.text = "Half"
+		icons.pressed.emit()
+		box.release_focus()  # (the chooser takes the keyboard)
+		check(got == ["Full"], "opening the icon chooser sends nothing half typed: %s" % [got])
+		screen.picker.close()
+	remove_child(row)
+	row.queue_free()
+
+
+## A change made before the game's answer to the one before it (or while a number box being typed in holds
+## the window back) keeps it: every list and condition is sent as set by then, not as first drawn.
+func _kept_changes(screen: MachineScreen, ui) -> void:
+	const EntityPanelsScript := preload("res://scripts/ui/factorio/entity_panels.gd")
+	screen.request(900, {"t": "open", "u": 900, "p": 1, "x": 0, "y": 0})
+	# A condition: the number typed, then the comparator.
+	var got: Array = []
+	var cond := {"first_signal": {"type": "item", "name": "iron-plate"}, "comparator": ">", "constant": 100}
+	var editor: Control = EntityPanelsScript._condition_editor(screen, cond.duplicate(true), ["item"], func(c: Dictionary) -> void: got.append(c))
+	add_child(editor)
+	await get_tree().process_frame
+	# (Its own children only: the comparator's menu has a search box of its own, and it comes first in the tree.)
+	var box: LineEdit = null
+	var cmp: OptionButton = null
+	for c in editor.get_children():
+		box = c as LineEdit if c is LineEdit else box
+		cmp = c as OptionButton if c is OptionButton else cmp
+	await _type_in(box, "500")
+	check(box.text == "500" and box.has_focus() and got.is_empty(), "a number typed into a condition's box: %s, sent %s" % [box.text, got])
+	await _press_key(KEY_ENTER)
+	check(got.size() == 1 and got[0].get("constant") == 500 and not box.has_focus(), "Enter sends the typed number and leaves the box: %s" % [got])
+	cmp.get_popup().index_pressed.emit(1)
+	box.grab_focus()
+	box.release_focus()
+	check(got.size() == 2 and got[0].get("constant") == 500 and got[0].get("comparator") == ">"
+		and got[1].get("constant") == 500 and got[1].get("comparator") == "<",
+		"a condition's typed number stays when its comparator is picked next, and leaving the box sends nothing again: %s" % [got])
+	box.grab_focus()
+	await _press_key(KEY_ENTER)
+	check(got.size() == 3 and got[2].get("constant") == 500, "Enter sends it again (the first may have been lost)")
+	got.clear()
+	await _type_in(box, "600")
+	cmp.get_popup().index_pressed.emit(0)
+	check(got.size() == 2 and got[0].get("constant") == 600 and got[1].get("constant") == 600 and got[1].get("comparator") == ">" and not box.has_focus(),
+		"the comparator picked straight after typing goes out with the typed number: %s" % [got])
+	await _type_in(box, "-7e0-")
+	check(box.text == "-70" and box.caret_column == 3, "a number box takes only a whole number's characters: %s" % box.text)
+	remove_child(editor)
+	editor.queue_free()
+	await _typed_numbers(screen, ui)
+	await _typed_messages(screen)
+	screen.request(900, {"t": "open", "u": 900, "p": 1, "x": 0, "y": 0})
+	# A train's schedule: a station out, then a wait on the one left; the station doesn't come back.
+	var train := {"id": 1, "state": "on_the_path", "manual": 0, "station": "", "dest": "Iron", "speed": 0, "stops": ["Copper", "Iron", "Coal"],
+		"sched": {"current": 2, "group": "", "records": [{"station": "Copper", "wait_conditions": []}, {"station": "Iron", "wait_conditions": []},
+			{"station": "Coal", "wait_conditions": []}], "interrupts": []}}
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": train})
+	await get_tree().process_frame
+	sent()
+	var stations := func(cmd: Dictionary) -> Array: return cmd.get("records", []).map(func(r): return r.get("station"))
+	(screen.find_child("Remove1", true, false) as Button).pressed.emit()
+	var out := sent()
+	check(out.size() == 2 and stations.call(out[0]) == ["Iron", "Coal"] and out[1].get("t") == "train_go" and out[1].get("i") == 1,
+		"removing a station keeps the train on its stop: %s" % [out])
+	(screen.find_child("Go2", true, false) as Button).pressed.emit()
+	out = sent()
+	check(out.size() == 1 and out[0].get("t") == "train_go" and not out[0].has("keep"), "only the player's own Go starts a manual train: %s" % [out])
+	(screen.find_children("AddWait*", "", true, false)[1] as Node).get_meta("pick").call(0, false)
+	out = sent()
+	check(out.size() == 1 and stations.call(out[0]) == ["Iron", "Coal"] and out[0]["records"][0].get("wait_conditions", []).size() == 1,
+		"a wait added next doesn't bring the station back: %s" % [out])
+	var third := screen.find_child("StopRow3", true, false) as Control
+	if third != null and third.has_meta("drop"):
+		third.get_meta("drop").call(Vector2.ZERO, {"f3d_schedule": "stations", "from": 1})
+	out = sent()
+	check(out.size() == 2 and stations.call(out[0]) == ["Coal", "Iron"] and out[1].get("i") == 2,
+		"nor does dragging another, and the train still keeps its stop: %s" % [out])
+	# A manual train: the bridge keeps its stop itself, and one before 0.3.4 would take the command as Go.
+	var standing := train.duplicate(true)
+	standing["manual"] = 1
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": standing})
+	await get_tree().process_frame
+	sent()
+	(screen.find_child("Remove1", true, false) as Button).pressed.emit()
+	out = sent()
+	check(out.size() == 1 and out[0].get("t") == "set_schedule", "a manual train is sent nowhere when a station is removed: %s" % [out])
+	# An interrupt added, then another changed before the game's answer: the new one stays, and is new to the bridge
+	# again (sent as the empty one it still is here, it would be emptied for every train that has it).
+	var with_int := train.duplicate(true)
+	with_int["ints"] = ["Depot", "Refuel"]
+	with_int["sched"]["interrupts"] = [{"name": "Refuel", "conditions": [], "targets": [], "inside_interrupt": false}]
+	var was_open: Dictionary = ScheduleEditor.open_interrupts.duplicate()
+	ScheduleEditor.open_interrupts["Refuel"] = true
+	screen.handle({"t": "gui", "u": 900, "p": 14, "kind": "train", "inv": {}, "tr": with_int})
+	await get_tree().process_frame
+	sent()
+	(screen.find_child("AddInterrupt", true, false) as Button).pressed.emit()
+	(screen.get_node("InterruptDialog").find_child("InterruptNameField", true, false) as LineEdit).text_submitted.emit("Depot")
+	var int_names := func(cmd: Dictionary) -> Array: return cmd.get("interrupts", []).map(func(r): return r.get("name"))
+	out = sent()
+	check(out.size() == 1 and int_names.call(out[0]) == ["Refuel", "Depot"], "an interrupt of the force's is added by its name: %s" % [out])
+	_find_checkbox(screen, "Allow interrupting other interrupts").button_pressed = true
+	out = sent()
+	check(out.size() == 2 and int_names.call(out[0]) == ["Refuel"] and int_names.call(out[1]) == ["Refuel", "Depot"]
+		and out[1]["interrupts"][0].get("inside_interrupt") == true, "the next change keeps it, taken out and added again: %s" % [out])
+	ScheduleEditor.open_interrupts = was_open
+	# A wired display panel's text: a signal that changes leaves what is being typed, and so does another setting.
+	var panel := func(count: int) -> void:
+		screen.handle({"t": "gui", "u": 900, "p": 18, "kind": "panel", "inv": {}, "dp": {"text": "Hi", "icon": {}, "show": 0, "chart": 0, "msgs": []},
+			"sig": {"r": [["item", "iron-plate", count]], "g": [], "ri": 3}})
+	panel.call(1)
+	await get_tree().process_frame
+	var panel_text := screen.find_child("PanelText", true, false) as TextEdit
+	panel_text.grab_focus()
+	panel_text.text = "Iron for the mall"
+	panel.call(2)
+	await get_tree().process_frame
+	check(screen.find_child("PanelText", true, false) == panel_text and panel_text.text == "Iron for the mall" and panel_text.has_focus(),
+		"a signal that changes doesn't take a display panel's text away while it is typed")
+	_find_checkbox(screen, "Show tag in chart").button_pressed = true
+	var chart_only := sent_one("set_panel")
+	check(chart_only.get("chart") == 1 and not chart_only.has("text"), "another setting is sent without the text")
+	panel.call(3)
+	screen._rebuild_now()
+	await get_tree().process_frame
+	panel_text = screen.find_child("PanelText", true, false) as TextEdit
+	check(panel_text.text == "Iron for the mall" and not panel_text.has_focus(), "and the text not confirmed yet is still there after it")
+	(screen.find_child("Confirm", true, false) as Button).pressed.emit()
+	check(sent_one("set_panel").get("text") == "Iron for the mall", "until the tick sends it")
+	screen._rebuild_now()
+	await get_tree().process_frame
+	check((screen.find_child("PanelText", true, false) as TextEdit).text == "Hi", "from then on the box shows the game's text")
+	# The icon's chooser stays open while a signal that changes rebuilds the window under it: the pick still counts.
+	var old_picker = screen.picker
+	var chooser := FakePicker.new()
+	screen.picker = chooser
+	var icon_slot: Slot = null
+	for s in (screen.find_child("PanelText", true, false) as Node).get_parent().find_children("*", "Button", true, false):
+		if s is Slot and icon_slot == null:
+			icon_slot = s
+	icon_slot.clicked.emit(MOUSE_BUTTON_LEFT, false)
+	panel_text = screen.find_child("PanelText", true, false) as TextEdit
+	panel.call(4)
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(not is_instance_valid(panel_text) and chooser.callback.is_valid(), "the window was rebuilt while the chooser was open")
+	chooser.callback.call("item", "coal")
+	check(sent_one("set_panel").get("icon") == {"type": "item", "name": "coal"}, "an icon picked after that is sent")
+	screen.picker = old_picker
+	# A combinator's description, the same.
+	var combinator := func(count: int) -> void:
+		screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "combinator", "inv": {}, "desc": "", "cb": {"first_constant": 7, "operation": "+",
+			"second_constant": 2}, "sig": {"r": [["item", "iron-plate", count]], "g": [], "ri": 3}})
+	combinator.call(1)
+	await get_tree().process_frame
+	(screen.find_child("AddDescription", true, false) as Button).pressed.emit()
+	(screen.find_child("DescriptionText", true, false) as TextEdit).text = "Doubles"
+	get_viewport().gui_release_focus()
+	combinator.call(2)
+	screen._rebuild_now()
+	await get_tree().process_frame
+	var desc_text := screen.find_child("DescriptionText", true, false) as TextEdit
+	check(desc_text.text == "Doubles" and desc_text.is_visible_in_tree(), "a combinator's description being typed stays, its box open")
+	(screen.find_child("AddDescription", true, false) as Button).pressed.emit()
+	get_viewport().gui_release_focus()
+	combinator.call(3)
+	screen._rebuild_now()
+	await get_tree().process_frame
+	desc_text = screen.find_child("DescriptionText", true, false) as TextEdit
+	check(desc_text.text == "Doubles" and not desc_text.is_visible_in_tree(), "closed by its button it stays closed, the text kept")
+	(screen.find_child("AddDescription", true, false) as Button).pressed.emit()
+	(screen.find_child("ConfirmDescription", true, false) as Button).pressed.emit()
+	check(sent_one("set_desc").get("text") == "Doubles", "and is sent by its button")
+	sent()
+	# Combinators: two changes one after the other, and the output switch against a later number.
+	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "combinator", "inv": {}, "cb": {"first_constant": 7, "operation": "+",
+		"second_constant": 2, "output_signal": {"type": "virtual", "name": "signal-A"}}})
+	await get_tree().process_frame
+	(screen.find_child("Operation", true, false) as OptionButton).item_selected.emit(EntityPanelsScript.ARITHMETIC_OPS.find("-"))
+	sent()
+	(screen.find_child("NetG", true, false) as CheckBox).button_pressed = false
+	var cb: Dictionary = sent_one("set_cb").get("cb", {})
+	check(cb.get("operation") == "-" and cb.get("first_signal_networks", {}).get("green") == false,
+		"an arithmetic combinator's operation stays when a wire is unticked next: %s" % [cb])
+	(screen.find_child("NetR", true, false) as CheckBox).button_pressed = false
+	cb = sent_one("set_cb").get("cb", {})
+	check(cb.get("first_signal_networks") == {"red": false, "green": false}, "and the first wire stays unticked with the second: %s" % [cb])
+	screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "combinator", "inv": {}, "cb": {"enabled": true, "sections": [
+		{"g": "", "on": 1, "m": 1, "s": [["item", "iron-plate", 10]]}, {"g": "", "on": 1, "m": 1, "s": [["item", "coal", 5]]}]}})
+	await get_tree().process_frame
+	screen.find_child("OutputSwitch", true, false).pick("left")
+	sent()
+	(screen.find_child("SectionMultiplier", true, false) as LineEdit).text_submitted.emit("4")
+	cb = sent_one("set_cb").get("cb", {})
+	check(cb.get("enabled") == false and cb.get("sections", [{}])[0].get("m") == 4,
+		"a constant combinator's output stays off when a number is set next: %s" % [cb])
+	# A slot clicked twice before the answer: the second right click finds it empty, as in Factorio.
+	var constants := func(sections: Array) -> void:
+		screen.handle({"t": "gui", "u": 900, "p": 1, "kind": "combinator", "inv": {}, "lgs": ["Mall"], "cb": {"enabled": true, "sections": sections}})
+		screen._rebuild_now()
+		await get_tree().process_frame
+		sent()
+	var plates := [["item", "iron-plate", 10], ["item", "coal", 5], ["item", "stone", 1]]
+	await constants.call([{"g": "", "on": 1, "m": 1, "s": plates}])
+	var first_slot := screen.find_child("Signals", true, false).get_child(0) as Slot
+	first_slot.clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	first_slot.clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	out = sent()
+	check(out.size() == 1 and out[0]["cb"]["sections"][0]["s"].map(func(e): return e[1]) == ["coal", "stone"],
+		"a second right click on a removed signal removes no other: %s" % [out])
+	# Two sections in one group: a change in one is sent with both, so that the other doesn't undo it.
+	await constants.call([{"g": "Mall", "on": 1, "m": 1, "s": plates}, {"g": "Mall", "on": 1, "m": 2, "s": plates}, {"g": "", "on": 1, "m": 1, "s": plates}])
+	(screen.find_child("Signals", true, false).get_child(0) as Slot).clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	var secs: Array = sent_one("set_cb").get("cb", {}).get("sections", [])
+	check(secs.map(func(x): return x["s"].size()) == [2, 2, 3], "a group's signals are changed in all its sections, no other's: %s" % [secs])
+	# The first leaves the group and is changed next: the one still in it sends no signals.
+	var name_field := screen.find_child("GroupName", true, false) as LineEdit
+	name_field.text_submitted.emit("")
+	(screen.find_child("Signals", true, false).get_child(1) as Slot).clicked.emit(MOUSE_BUTTON_RIGHT, false)
+	out = sent()
+	secs = out[1]["cb"]["sections"] if out.size() == 2 else []
+	check(secs.size() == 3 and secs[0].get("g") == "" and secs[0].get("s", []).size() == 1 and secs[1].get("g") == "Mall" and not secs[1].has("s"),
+		"a section that left its group changes its own signals alone: %s" % [out])
+	# A section joins a group: its old signals aren't sent with the next change, whatever that is.
+	await constants.call([{"g": "", "on": 1, "m": 1, "s": []}, {"g": "", "on": 1, "m": 1, "s": plates}])
+	(screen.find_child("GroupName", true, false) as LineEdit).text_submitted.emit("Mall")
+	(screen.find_child("SectionMultiplier", true, false) as LineEdit).text_submitted.emit("3")
+	screen.find_child("OutputSwitch", true, false).pick("left")
+	out = sent()
+	var no_old := out.size() == 3
+	for msg in out:
+		secs = msg["cb"]["sections"]
+		no_old = no_old and secs[0].get("g") == "Mall" and not secs[0].has("s") and not msg["cb"].has("signals") and secs[1]["s"].size() == 3
+	check(no_old, "a section that joined a group never sends its old signals: %s" % [out])
+
+
+## A chooser that only keeps what it would call.
+class FakePicker:
+	extends RefCounted
+	var callback := Callable()
+
+	func choose(_kinds: Array, on_set: Callable, _title := "") -> void:
+		callback = on_set
+
+	func choose_signal(_kinds: Array, on_signal: Callable, _title := "", _quality_now := "") -> void:
+		callback = func(type_name: String, name: String) -> void: on_signal.call(SignalKit.id(type_name, name))
+
+	func writes_into(_node: Node) -> bool:
+		return false

@@ -9,7 +9,7 @@ extends RefCounted
 ##   longer: a shot mustn't drop the chunks of a longer view; a screenshot also asks for every chunk
 ##   its camera sees, cover()), entity distance (moving things
 ##   and machine states), belt item distance and updates (Unlimited), Items in 3D (every item a
-##   model), decoratives on at full density and distance, 3D grass Far, the shadow distance, Level
+##   model), decoratives on at full density and distance, 3D grass at least Far, the shadow distance, Level
 ##   of detail High, and far chunks not merged (every loaded chunk drawn whole).
 ## - Levels of detail: every model at its own level wherever it is, switched without the cross-fade,
 ##   Godot's own LODs off (the viewport's mesh_lod_threshold 0), belts without their far stand-ins.
@@ -149,6 +149,9 @@ static func _apply(on: bool, main: Node) -> void:
 	if on:
 		var held := HELD.duplicate()
 		held["view_radius"] = maxi(VIEW_RADIUS, int(Settings.get_value("graphics", "view_radius")))
+		var grass := str(Settings.get_value("graphics", "grass_3d"))
+		if grass in ["extended", "horizon"]:
+			held["grass_3d"] = grass
 		Settings.hold("graphics", held)
 	else:
 		Settings.release("graphics")

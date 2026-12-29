@@ -48,6 +48,7 @@ bool Engine::scoped_relabel = true;
 bool Engine::scoped_junctions = true;
 bool Engine::scoped_events = true;
 bool Engine::sched_order = true;
+bool Engine::take_after_walk = false;
 bool Engine::scoped_order = true;
 int Engine::uid_absent_mode = 0;
 int Engine::check_invariants_mode = 0;
@@ -64,6 +65,8 @@ static inline bool obs_gap_shape_ok(uint8_t shape) {
 bool Engine::drain_tier = true;
 bool Engine::join_speed = true;
 bool Engine::tier_join_free = true;
+bool Engine::side_back = false;
+bool Engine::side_step = false;
 bool Engine::hold_front_only = false;
 bool Engine::hold_end_all = false;
 bool Engine::hold_since = false;
@@ -80,6 +83,7 @@ bool Engine::fate_past_one = false;
 bool Engine::must_room = false;
 int32_t Engine::hold_keep_ticks = 0;
 bool Engine::outprio_simple = false;
+uint8_t Engine::normal_quality = 0;
 bool Engine::patch_prune = true;
 bool Engine::patch_prune_piece_local = true;
 bool Engine::hold_mismatch = true;
@@ -1861,6 +1865,83 @@ void Engine::reset_ring() {
 	}
 }
 
+// A scoped rewind takes the group's records out of a tick and the replay writes them again, at the pools' end. The old
+// copies stayed until the slot's next tick: a tick replayed fifty times held fifty copies of its lines, megabytes, and as
+// each of the window's slots met such a tick sooner or later and kept the memory, Zenith's grew for hours.
+// Only once half of a pool is unused, so the moving stays small beside the copying that made it.
+void Engine::TickUndo::squeeze_pools() {
+	constexpr size_t SMALL = 1024; // entries: below it nothing to gain
+	note_peaks();
+	size_t live = 0;
+	if (ipool.size() > SMALL) {
+		for (const ItemsSave &s : isaves) {
+			live += s.gap_idx >= 0 ? 0 : size_t(s.i_len);
+		}
+	}
+	if (ipool.size() > SMALL && ipool.size() > live * 2) {
+		size_t w = 0; // (records stand in the order of their parts: each moves towards the front)
+		for (ItemsSave &s : isaves) {
+			if (s.gap_idx >= 0) {
+				continue;
+			}
+			if (size_t(s.i_off) != w) {
+				std::copy(ipool.begin() + s.i_off, ipool.begin() + s.i_off + s.i_len, ipool.begin() + ptrdiff_t(w));
+				s.i_off = int32_t(w);
+			}
+			w += size_t(s.i_len);
+		}
+		ipool.resize(w);
+	}
+	live = 0;
+	if (bpool.size() > SMALL) {
+		for (const LineSave &s : saves) {
+			live += size_t(s.b_len);
+		}
+	}
+	if (bpool.size() > SMALL && bpool.size() > live * 2) {
+		size_t w = 0;
+		for (LineSave &s : saves) {
+			if (size_t(s.b_off) != w) {
+				std::copy(bpool.begin() + s.b_off, bpool.begin() + s.b_off + s.b_len, bpool.begin() + ptrdiff_t(w));
+				s.b_off = int32_t(w);
+			}
+			w += size_t(s.b_len);
+		}
+		bpool.resize(w);
+	}
+}
+
+// One large tick (a view loaded, a long line written again and again) must not fix the slot's size for good.
+void Engine::TickUndo::give_back() {
+	auto fit = [](auto &v, size_t &peak) {
+		constexpr size_t KEEP = 65536 / sizeof(v[0]);
+		if (v.capacity() > KEEP && v.capacity() / 4 > peak) {
+			std::remove_reference_t<decltype(v)> small;
+			small.reserve(peak);
+			v.swap(small);
+		}
+		peak = 0;
+	};
+	fit(saves, peak_saves);
+	fit(isaves, peak_isaves);
+	fit(bpool, peak_bpool);
+	fit(ipool, peak_ipool);
+	fit(ssaves, peak_ssaves);
+}
+
+int64_t Engine::TickUndo::bytes() const {
+	auto of = [](const auto &v) { return int64_t(v.capacity() * sizeof(v[0])); };
+	return of(saves) + of(isaves) + of(bpool) + of(ipool) + of(ssaves) + of(psaves) + of(relabels) + of(relabel_lines) + of(idx_writes);
+}
+
+int64_t Engine::undo_bytes() const {
+	int64_t n = 0;
+	for (const TickUndo &u : ring_) {
+		n += u.bytes();
+	}
+	return n;
+}
+
 void Engine::touch_piece(int32_t pi) {
 	if (pi < 0 || size_t(pi) >= pieces.size()) {
 		return;
@@ -2258,6 +2339,7 @@ bool Engine::rewind(int32_t k) {
 			}
 			u->isaves.erase(std::remove_if(u->isaves.begin(), u->isaves.end(), [&](const ItemsSave &s) { return mask_[size_t(s.line)] != 0; }), u->isaves.end());
 			u->saves.erase(std::remove_if(u->saves.begin(), u->saves.end(), [&](const LineSave &s) { return mask_[size_t(s.line)] != 0; }), u->saves.end());
+			u->squeeze_pools();
 			u->ssaves.erase(std::remove_if(u->ssaves.begin(), u->ssaves.end(), [&](const SideSave &s) { return smask_[size_t(s.side)] != 0; }), u->ssaves.end());
 			u->psaves.erase(std::remove_if(u->psaves.begin(), u->psaves.end(), [&](const PieceSave &s) {
 				const int32_t pl = pieces[size_t(s.piece)].line;
@@ -3404,6 +3486,13 @@ void Engine::mark_event_line(const Event &e) {
 	}
 }
 
+// (remove_event) `q` is the event `e` names: a put by its item, a hand's take by what it took and how sure its tick is (two
+// hands may pick off one lane on one tick).
+static bool same_event(const Event &q, const Event &e) {
+	return q.kind == e.kind && q.piece == e.piece && q.mode == e.mode && (e.kind != EV_PUT || q.uid == e.uid) &&
+			(e.kind != EV_TAKE_RULE || (q.item_kind == e.item_kind && q.stack == e.stack && q.amount == e.amount));
+}
+
 bool Engine::remove_event(const Event &e) {
 	if (e.tick > tick_) {
 		auto it = events_.find(e.tick);
@@ -3412,7 +3501,7 @@ bool Engine::remove_event(const Event &e) {
 		}
 		for (size_t i = 0; i < it->second.size(); ++i) {
 			const Event &q = it->second[i];
-			if (q.kind == e.kind && q.piece == e.piece && q.mode == e.mode && (e.kind != EV_PUT || q.uid == e.uid)) {
+			if (same_event(q, e)) {
 				if (e.tick <= high_tick_) {
 					mark_event_line(q);
 				}
@@ -3436,7 +3525,7 @@ bool Engine::remove_event(const Event &e) {
 	size_t at = it->second.size();
 	for (size_t i = 0; i < it->second.size(); ++i) {
 		const Event &q = it->second[i];
-		if (q.kind == e.kind && q.piece == e.piece && q.mode == e.mode && (e.kind != EV_PUT || q.uid == e.uid)) {
+		if (same_event(q, e)) {
 			at = i;
 			break;
 		}
@@ -3846,6 +3935,7 @@ void Engine::resolve_takes(int64_t t, std::vector<uint64_t> &out) {
 	out.clear();
 	take_more_.clear();
 	take_more_i_.clear();
+	take_part_.clear();
 	auto it = events_.find(t);
 	if (it == events_.end()) {
 		return;
@@ -3867,8 +3957,11 @@ void Engine::resolve_takes(int64_t t, std::vector<uint64_t> &out) {
 				const Line &L = lines[pieces[pi].line];
 				const int32_t lo = pieces[pi].off, hi = lo + pieces[pi].length;
 				line_places(L, scratch_places_);
+				bool beside = false;
 				for (int32_t i = int32_t(scratch_places_.size()) - 1; i >= 0 && need > 0; --i) {
 					if (scratch_places_[size_t(i)] < lo || scratch_places_[size_t(i)] >= hi) {
+						beside = beside || (scratch_places_[size_t(i)] >= lo - 256 && scratch_places_[size_t(i)] < hi + 256 &&
+								(e.item_kind == 0 || L.items[size_t(L.head + i)].kind == e.item_kind));
 						continue;
 					}
 					const Item &itm = L.items[size_t(L.head + i)];
@@ -3885,6 +3978,12 @@ void Engine::resolve_takes(int64_t t, std::vector<uint64_t> &out) {
 					if (dup) {
 						continue;
 					}
+					if (take_part && need < itm.stack) {
+						// (The hand has room for a part of the stack: the rest stays on the belt, under its own id.)
+						take_part_.push_back({ itm.uid, int32_t(ei), need });
+						need = 0;
+						break;
+					}
 					if (uid == 0) {
 						uid = itm.uid;
 					} else {
@@ -3893,8 +3992,15 @@ void Engine::resolve_takes(int64_t t, std::vector<uint64_t> &out) {
 					}
 					need -= std::max<int32_t>(1, itm.stack);
 				}
+				if (take_sure && pk == 0 && need > 0 && (uid != 0 || beside)) {
+					// (The game goes to the other lane only when this one has none of the kind on the belt. Ours had some, fewer than the
+					// hand took, or has some within a tile of the belt: the rest were on it in the game too. Taking them off the other
+					// lane could empty a full one; the next read says.)
+					stats.hand_takes_unsure++;
+					break;
+				}
 			}
-			if (uid != 0) {
+			if (uid != 0 || (!take_part_.empty() && take_part_.back().event == int32_t(ei))) {
 				stats.hand_takes++;
 			} else {
 				stats.hand_takes_none++;
@@ -3917,6 +4023,41 @@ void Engine::resolve_takes(int64_t t, std::vector<uint64_t> &out) {
 			}
 		}
 		out.push_back(uid);
+	}
+}
+
+void Engine::take_from_stack(uint64_t uid, int32_t n) {
+	const int32_t li = masked_ ? find_uid_scoped(uid) : find_uid(uid);
+	if (li < 0) {
+		return;
+	}
+	Line &L = lines[size_t(li)];
+	if (flag_scope_escape(L)) {
+		return;
+	}
+	for (size_t k = size_t(L.head); k < L.items.size(); ++k) {
+		if (L.items[k].uid == uid) {
+			if (L.items[k].stack > n) {
+				save_items(L);
+				L.items[k].stack -= n;
+				L.homog_valid_ = false;
+				stats.hand_takes_part++;
+			}
+			return;
+		}
+	}
+}
+
+// (--belt-v2-predict-takes) The hands' takes off lane `key` that the read of tick `r` has in it already: told to within
+// `amount` ticks, their window holds r.
+void Engine::takes_read(int64_t key, int64_t r, std::vector<Event> &out) const {
+	for (auto it = events_.upper_bound(r); it != events_.end() && it->first <= r + HAND_WITHIN_MAX; ++it) {
+		for (const Event &e : it->second) {
+			if (e.kind == EV_TAKE_RULE && e.mode == TAKE_HAND && it->first - e.amount <= r &&
+					(e.piece == key || std::find(e.uids.begin(), e.uids.end(), uint64_t(key)) != e.uids.end())) {
+				out.push_back(e);
+			}
+		}
 	}
 }
 
@@ -4471,8 +4612,18 @@ void Engine::apply_after(const Event &e, int64_t now) {
 					if (pool.empty()) {
 						return;
 					}
-					const uint64_t rep = pool.back();
+					uint64_t rep = pool.back();
 					pool.pop_back();
+					// (a name of another kind or stack: it would carry the wrong picture, and the item there keeps its own. An
+					// unknown name then, made from the freed one so that a replay gives the same; the wire's count from 0 up)
+					const Item &there = lines[size_t(tli)].items[size_t(tk)];
+					for (size_t i = 0; i < n; ++i) {
+						const Item &old = L.items[size_t(L.head) + size_t(slot_oi[i])];
+						if (e.uids[i] == rep && (old.kind != there.kind || old.stack != there.stack)) {
+							rep = PROV_TEMP | 0x800000 | (rep & 0x7FFFFF);
+							break;
+						}
+					}
 					ext_swaps.push_back({ tli, tk, target, rep });
 				}
 				std::unordered_set<int32_t> saved_lines;
@@ -5411,6 +5562,9 @@ void Engine::step_to(int64_t t) {
 			log_tick_ = T;
 		} else if (u) {
 			u->clear();
+			if (T > high_tick_) {
+				u->give_back();
+			}
 			u->tick = T;
 			log_tick_ = T;
 		} else {
@@ -5432,7 +5586,9 @@ void Engine::step_to(int64_t t) {
 					}
 				}
 			}
-			resolve_takes(T, takes);
+			if (!take_after_walk) {
+				resolve_takes(T, takes);
+			}
 		}
 		++serial_;
 		// (M2 P7) lines a hold's or a fate's end wakes on this tick
@@ -5464,6 +5620,9 @@ void Engine::step_to(int64_t t) {
 		}
 		if (fill_loaders) {
 			fill_step(T);
+		}
+		if (evs && take_after_walk) {
+			resolve_takes(T, takes);
 		}
 		if (evs) {
 			for (size_t i = 0; i < evs->size(); ++i) {
@@ -5518,6 +5677,11 @@ void Engine::step_to(int64_t t) {
 							if (take_more_i_[k] == int32_t(i)) {
 								r.uid = take_more_[k];
 								apply_after(r, T);
+							}
+						}
+						for (const TakePart &p : take_part_) {
+							if (p.event == int32_t(i)) {
+								take_from_stack(p.uid, p.n);
 							}
 						}
 					} else {
@@ -5597,6 +5761,18 @@ bool Engine::join_side(SideJoin &J, Line &L, int32_t nw, int64_t now) {
 		// main speed - side speed further on (measured, G8 pairs: every tier pair, both lanes)
 		p -= M.speed - L.speed;
 	}
+	const bool ug = J.mode == MODE_UG_IN || J.mode == MODE_UG_OUT;
+	const int32_t past = ug || side_step ? Np : Np - 1; // (a main item exactly at N is in the way too: measured)
+	if (ug || side_step) {
+		// (--belt-v2-ug-join, --belt-v2-side-step; docs/BELT-RULES.md section 5) what is left of the step goes on at the
+		// main lane's speed, rounded down (to nothing: a whole step), on every pair of speeds, as from belt to belt
+		p = Np + tier_join_overflow(nw, L.speed, M.speed);
+	}
+	const int32_t free_p = p;
+	// a main item in front of this has left an entrance's visible half: it counts for the room, but the side item isn't
+	// set back behind it (nearer than 64 for that one tick; the walk opens the gap)
+	const int32_t under_front = J.mode == MODE_UG_IN ? pieces[size_t(J.main_piece)].off : INT32_MIN;
+	bool under = false;
 	// the main line's items from the first that can be in the way (q > p - GAP), front first
 	const auto &bl = M.blocks;
 	size_t bi = size_t(std::lower_bound(bl.begin(), bl.end(), p - GAP + 1, [](const Block &B, int32_t v) {
@@ -5610,9 +5786,10 @@ bool Engine::join_side(SideJoin &J, Line &L, int32_t nw, int64_t now) {
 			if (k > B.start) {
 				q += M.items[size_t(k)].gap;
 			}
-			if (q < Np || q <= p) {
+			if (q <= past || q <= p) {
 				if (q > p - GAP) {
 					p = q + GAP;
+					under = q < under_front;
 				}
 			} else {
 				done = true; // (q >= N and past p: so is every item behind it)
@@ -5622,6 +5799,9 @@ bool Engine::join_side(SideJoin &J, Line &L, int32_t nw, int64_t now) {
 	}
 	if (p > Np + J.limit || p >= M.length) {
 		return waits();
+	}
+	if (under) {
+		p = free_p;
 	}
 	// contested: another side line onto this main line joined (or stood at its end) on this tick close by
 	for (const SideJoin &O : joins) {
@@ -5823,7 +6003,7 @@ bool Engine::held_at_split(const SplitSide &S, int half, const Line &L, int64_t 
 			bool outs_blocked = false;
 			if (S.filter != 0) {
 				const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-				const int target = (L.items[size_t(L.head)].kind == S.filter) ? fh : (1 - fh);
+				const int target = filter_takes(S.filter, L.items[size_t(L.head)].kind, L.items[size_t(L.head)].uid) ? fh : (1 - fh);
 				outs_blocked = (S.pred.half_blocked_mask & uint8_t(1u << (2 + target))) != 0 ||
 						(S.out_line[target] >= 0 && S.pred.output_space[target] == 0);
 			} else {
@@ -5897,7 +6077,7 @@ bool Engine::cross(SplitSide &S, int half, Line &L, int32_t nw, int64_t now) {
 		}
 		if (S.filter != 0) {
 			const int fh = S.out_prio >= 0 ? S.out_prio : 0;
-			tries[0] = front.kind == S.filter ? fh : 1 - fh;
+			tries[0] = filter_takes(S.filter, front.kind, front.uid) ? fh : 1 - fh;
 			nt = 1;
 		} else if (S.out_prio >= 0) {
 			tries[0] = S.out_prio;

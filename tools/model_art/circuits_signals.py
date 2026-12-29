@@ -59,167 +59,63 @@ def _chamfer_rect(rx, ry, chamfer, cx=0.0, cy=0.0, z=0.0):
     ]
 
 
-def _pin_matrix(part, glow, cx, cy, z_top, frame_w, frame_d, cols=4, rows=4,
-                led_mat="cyan", pulse_part=None):
-    """Top framed logic-pin matrix with strap clamps and indicator pips."""
-    fw, fd = frame_w * 0.5, frame_d * 0.5
-    # Outer steel bezel & dark recessed pin tray.
-    part.box("rustic_steel", (cx, cy, z_top), (frame_w, frame_d, 0.06), bevel=0.01)
-    part.box("black", (cx, cy, z_top + 0.018), (frame_w - 0.07, frame_d - 0.07, 0.036))
-
-    # 4 riveted steel strap brackets clamping the matrix down the front/rear shoulders.
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            bx = cx + sx * (fw * 0.52)
-            by = cy + sy * (fd + 0.045)
-            part.box("rustic_steel", (bx, by, z_top - 0.025), (0.065, 0.11, 0.05))
-
-    # Grid of miniature dark-steel terminal pins inside the recessed bed.
-    span_x = frame_w - 0.15
-    span_y = frame_d - 0.15
-    for ix in range(cols):
-        px = cx - span_x * 0.5 + span_x * (ix / max(1, cols - 1))
-        for iy in range(rows):
-            py = cy - span_y * 0.5 + span_y * (iy / max(1, rows - 1))
-            part.box("iron", (px, py, z_top + 0.044), (0.032, 0.032, 0.030))
-
-    # Subtle glowing readout strip along the north inner bezel + animated status pip.
-    glow.box(led_mat, (cx - 0.06, cy + fd - 0.055, z_top + 0.042), (0.14, 0.022, 0.016))
-    if pulse_part is not None:
-        pulse_part.box("signal_red", (cx + 0.09, cy + fd - 0.055, z_top + 0.042), (0.045, 0.024, 0.018))
-        pulse_part.box("lime", (cx + 0.03, cy + fd - 0.055, z_top + 0.042), (0.036, 0.024, 0.018))
-
-
-def _combinator_base(part, glow, pulse_part, body_mat, width, y_front, y_back,
-                     body_h, pod_h, is_decider=False):
-    """Shared combinator architecture: dual south pods, sloped body, rear crossbar & R/G insulators."""
-    # Grounded dark cast-iron plinth skirt (z = 0.0 .. 0.07).
-    part.box("charcoal", (0.0, (y_front + y_back) * 0.5, 0.035),
-             (width * 0.88, (y_back - y_front) * 0.90, 0.07))
-
-    # Main central sloped housing extruded along X (silhouette matches ref-east/ref-west).
-    yc0 = -0.22
-    yc1 = y_back - 0.14
-    yz_profile = [
-        (-width * 0.46, yc0, 0.05),
-        (-width * 0.46, yc1, 0.05),
-        (-width * 0.46, yc1 + 0.04, body_h * 0.56),
-        (-width * 0.46, yc1 - 0.10, body_h),
-        (-width * 0.46, yc0 + 0.10, body_h),
-        (-width * 0.46, yc0 - 0.02, body_h * 0.68),
-    ]
-    part.prism(body_mat, yz_profile, (width * 0.92, 0.0, 0.0))
-
-    # Side armor cheek ribs for beveled industrial depth.
-    for sx in (-1, 1):
-        part.box("iron", (sx * width * 0.465, (yc0 + yc1) * 0.5, body_h * 0.42),
-                 (0.035, (yc1 - yc0) * 0.62, body_h * 0.48))
-
-    # Dual south input terminal pods separated by a central wire channel.
-    pod_y0 = y_front
-    pod_y1 = yc0 + 0.02
-    for sx, band in ((-1, "rustic_red"), (1, "rustic_green")):
-        px = sx * 0.24
-        pod_prof = [
-            (px - 0.17, pod_y0, 0.03),
-            (px - 0.17, pod_y1, 0.03),
-            (px - 0.17, pod_y1, pod_h),
-            (px - 0.17, pod_y0 + 0.10, pod_h * 0.72),
-            (px - 0.17, pod_y0, pod_h * 0.46),
-        ]
-        part.prism(body_mat, pod_prof, (0.34, 0.0, 0.0))
-        # Steel terminal boss & angled ceramic insulator pointing forward-up.
-        part.box("iron", (px, pod_y0 + 0.22, pod_h * 0.78), (0.20, 0.22, 0.04))
-        _insulator_post(part, (px, pod_y0 + 0.18, pod_h * 0.78), (0.0, -0.34, 0.94),
-                        scale=0.92, band_mat=band)
-        # Front jumper wire diving from the main housing face into the pod slot.
-        _wire(part, band, [
-            (sx * 0.07, yc0 - 0.01, body_h * 0.66),
-            (sx * 0.16, yc0 - 0.12, body_h * 0.74),
-            (px - sx * 0.04, pod_y1 - 0.04, pod_h * 0.92),
-        ], r=0.022, n=5, bend_r=0.05)
-
-    # Rear north crossbar & tall vertical ceramic output insulators (red -X, green +X).
-    bar_y = y_back - 0.06
-    bar_z = body_h * 0.84
-    for sx, band in ((-1, "rustic_red"), (1, "rustic_green")):
-        ix = sx * 0.25
-        part.cyl("iron", (ix, bar_y, 0.08), (ix, bar_y, bar_z), 0.032, 6)
-        _insulator_post(part, (ix, bar_y, bar_z), (0.0, 0.0, 1.0), scale=1.0, band_mat=band)
-        # Jumper wire from rear cowl into the insulator base.
-        _wire(part, band, [
-            (sx * 0.18, yc1 - 0.04, body_h * 0.76),
-            (ix + sx * 0.06, bar_y - 0.02, bar_z * 0.66),
-            (ix, bar_y, bar_z + 0.03),
-        ], r=0.020, n=5, bend_r=0.05)
-    part.box("rustic_steel", (0.0, bar_y, bar_z - 0.01), (0.58, 0.045, 0.045))
-
-    # Top-right cyan status beacon dome on the north shoulder (seen in both combinator sprites).
-    dome_y = yc1 - 0.06
-    part.cyl("iron", (0.23, dome_y, body_h - 0.02), (0.23, dome_y, body_h + 0.045), 0.068, 8)
-    glow.cyl("cyan", (0.23, dome_y, body_h + 0.04), (0.23, dome_y, body_h + 0.095), 0.046, 8, r2=0.032)
-
-    # Top-left slotted steel louver plate on the north shoulder.
-    part.box("rustic_steel", (-0.13, dome_y, body_h + 0.01), (0.26, 0.14, 0.03))
-    part.box("grille", (-0.13, dome_y, body_h + 0.022), (0.20, 0.09, 0.015))
-
-    # Top pin matrix & subtle pulsing relay indicators.
-    _pin_matrix(part, glow, 0.0, 0.06, body_h + 0.025, 0.48, 0.42,
-                cols=4, rows=4, led_mat="cyan", pulse_part=pulse_part)
-
-    # Side corrugated ochre bellows conduit & small cast-iron junction block.
-    if is_decider:
-        # East side radiator/relay box + hose (matches decider-combinator/ref-east.png).
-        part.box("iron", (0.46, 0.10, 0.24), (0.08, 0.28, 0.24), bevel=0.012)
-        _bellows_hose(part, "rustic_brass", [
-            (0.45, -0.05, 0.16),
-            (0.48, -0.10, 0.26),
-            (0.44, -0.08, 0.36),
-        ], 0.032, segs=6, amp=0.14)
-        part.box("grille", (-0.45, 0.08, 0.30), (0.04, 0.22, 0.22))
+def _logic_case(part, paint, height, pod_height, length, led_y, *, comparator=False):
+    """The symbol and powered LED sit at combinator_displays.gd's fixed spots."""
+    part.box("black", (0, .025, .06), (.82, 1.17, .12), .04)
+    if comparator:
+        part.box(paint, (0, .09, .235), (.92, 1.07, .47), .08)
+        part.box(paint, (0, .04, .53), (.826, .68, .32), .075)
+        part.box("iron", (0, .55, .34), (.76, .22, .18), .038)
     else:
-        # West side bellows conduit & louver vent (matches arithmetic-combinator/ref-west.png).
-        part.box("iron", (-0.46, 0.26, 0.14), (0.08, 0.18, 0.14), bevel=0.01)
-        _bellows_hose(part, "rustic_brass", [
-            (-0.46, 0.24, 0.20),
-            (-0.50, 0.16, 0.32),
-            (-0.44, 0.06, 0.40),
-        ], 0.032, segs=6, amp=0.14)
-        part.box("grille", (-0.45, -0.04, 0.24), (0.04, 0.18, 0.22))
-        part.box("grille", (0.45, 0.10, 0.24), (0.04, 0.20, 0.22))
+        part.box(paint, (0, .14, height/2), (.88, .91, height), .095)
+    bar = .39 if comparator else .82*height
+    part.box("iron", (0, .06, height+.028), (.51, .45, .06), .016)
+    part.box("black", (0, .06, height+.06), (.435, .388, .012))
+    for i in range(7):
+        for j in range(6):
+            part.box("iron", ((i-3)*.059, .06+(j-2.5)*.059, height+.072), (.036, .036, .013))
+    for s, colour in ((-1, "red"), (1, "green")):
+        x = s*.25
+        for y in (-.20, .32):
+            part.box("tarnish", (s*.18, y, height+.019), (.065, .135, .046))
+            part.cyl("steel", (s*.18, y, height+.04), (s*.18, y, height+.05), .019, 6)
+        # Split input feet and the output bar. Keep the central cable slot clear.
+        if comparator:
+            part.box(paint, (x, -.50, pod_height/2), (.35, .64, pod_height), .05)
+        else:
+            part.box(paint, (x, -.465, pod_height/2), (.295, .52, pod_height), .05)
+        part.box("rib", (x, -.62, pod_height), (.24, .18, .036))
+        _insulator_post(part, (x, -.61, pod_height), (0, -.62, .78), 1.08, colour)
+        part.cyl("iron", (x, length, .04), (x, length, bar), .037, 8)
+        _insulator_post(part, (x, length, bar), Z, 1.08, colour)
+        _wire(part, colour, [(s*.035, -.285, pod_height*.82), (s*.08, -.39, pod_height+.095),
+                             (x, -.43, pod_height+.12), (x, -.58, pod_height+.045)], .026)
+        _wire(part, colour, [(x, length, bar+.018 if comparator else .84*height), (s*.39, length-.05, height*.72),
+                             (s*.47, .38, height*.65), (s*.43, .18, height*.55)], .023)
+        part.box("iron", (s*.43, .07, .42*height), (.066, .26, .33*height))
+        for i in range(4):
+            part.box("black", (s*.467, i*.054-.014, .42*height), (.025, .031, .31*height))
+    part.box("rib", (0, length, bar-.014 if comparator else .80*height), (.58, .052, .048))
+    if not comparator:
+        part.box("steel", (-.115, .438, height), (.33, .16, .038), .014)
+        for i in range(5):
+            part.box("black", (-.235+i*.059, .438, height+.021), (.025, .107, .009))
+    else:
+        part.box("iron", (.23, .46, .535), (.16, .24, .23), .025)
+    part.cyl("iron", (.23, led_y, height-.055), (.23, led_y, height+.05), .08, 10)
+    part.cyl("glass", (.23, led_y, height+.05), (.23, led_y, height+.095), .054, 10, r2=.035)
 
-
-# ---------------------------------------------------------------------------
-# 1. Arithmetic Combinator (1x2)
-# ---------------------------------------------------------------------------
 
 def build_arithmetic_combinator():
-    """Factorio 2.1 HR arithmetic-combinator: weathered slate-blue body, dual pods & pin matrix."""
-    m = Model("arithmetic-combinator", seconds=2.0)
+    m = Model("arithmetic-combinator")
     b = m.body
-    glow = m.part("glow")
-    pulse = m.part(
-        "StatusPulse",
-        pivot=(0.0, 0.215, 0.607),
-        axis=Z,
-        motion=lambda t: ((0.0, 0.0, 0.010 * sin(tau * t)), 0.0),
-    )
-    _combinator_base(
-        b, glow, pulse,
-        body_mat="vessel",
-        width=0.96,
-        y_front=-0.71,
-        y_back=0.71,
-        body_h=0.54,
-        pod_h=0.34,
-        is_decider=False,
-    )
-    # Extra west-side braided red jumper loop visible in ref-north.png & ref-west.png.
-    _wire(b, "rustic_red", [
-        (-0.24, -0.50, 0.30),
-        (-0.42, -0.34, 0.44),
-        (-0.34, -0.14, 0.44),
-    ], r=0.020, n=5, bend_r=0.06)
+    _logic_case(b, "vessel", .54, .32, .68, .515)
+    _bellows_hose(b, "rustic_brass", [(-.41, .04, .29), (-.49, .26, .32),
+                                      (-.47, .46, .44), (-.38, .48, .45)], .037, segs=9, amp=.17)
+    _wire(b, "red", [(-.25, -.55, .38), (-.438, -.39, .46), (-.43, -.18, .56),
+                     (-.33, -.15, .54)], .025)
+    _wire(b, "green", [(.245, -.53, .39), (.43, -.41, .44), (.45, -.22, .32),
+                       (.41, -.11, .27)], .024)
     return m
 
 
@@ -228,28 +124,25 @@ def build_arithmetic_combinator():
 # ---------------------------------------------------------------------------
 
 def build_decider_combinator():
-    """Factorio 2.1 HR decider-combinator: taller weathered ochre comparator housing & R/G posts."""
-    m = Model("decider-combinator", seconds=2.0)
+    m = Model("decider-combinator")
     b = m.body
-    glow = m.part("glow")
-    pulse = m.part(
-        "ComparatorPulse",
-        pivot=(0.0, 0.215, 0.757),
-        axis=Z,
-        motion=lambda t: ((0.0, 0.0, 0.012 * sin(tau * t)), 0.0),
-    )
-    _combinator_base(
-        b, glow, pulse,
-        body_mat="rustic_yellow",
-        width=0.96,
-        y_front=-0.74,
-        y_back=0.74,
-        body_h=0.69,
-        pod_h=0.42,
-        is_decider=True,
-    )
-    # Heavy vertical clamp strap along the east face matching decider-combinator/ref-east.png.
-    b.box("charcoal", (0.45, 0.06, 0.46), (0.04, 0.08, 0.34))
+    _logic_case(b, "rustic_yellow", .69, .42, .646, .54, comparator=True)
+    # The comparator has a loop below each output, a sloping pair of shoulders
+    # and a ribbed inspection cover on the east cheek.
+    for s, band in ((-1, "red"), (1, "green")):
+        x = s*.25
+        b.beam("rustic_yellow", (x, -.22, .54), (x, -.64, .34), .30, .16)
+        _wire(b, band, [(s*.06, .55, .38), (s*.08, .72, .32), (s*.12, .885, .055),
+                        (s*.31, .885, .055), (x, .65, .425)], .029)
+        _wire(b, band, [(s*.04, -.30, .51), (s*.105, -.39, .61),
+                        (s*.32, -.38, .63), (s*.32, -.31, .47)], .027)
+        b.beam("tarnish", (s*.391, -.38, .48), (s*.391, -.62, .365), .044, .15)
+        b.cyl("steel", (s*.395, -.47, .44), (s*.431, -.47, .44), .031, 6)
+    b.box("rib", (.449, .03, .33), (.061, .38, .34), .024)
+    for j in range(3):
+        b.box("tarnish", (.491, .03, .24+j*.08), (.048, .235, .038))
+    _bellows_hose(b, "rustic_brass", [(.43, -.185, .24), (.48, -.16, .32),
+                                      (.45, -.135, .47)], .028, segs=6, amp=.18)
     return m
 
 
@@ -259,9 +152,8 @@ def build_decider_combinator():
 
 def build_constant_combinator():
     """Factorio 2.1 HR constant-combinator: crimson housing, wrapped ochre bellows hose & R/G posts."""
-    m = Model("constant-combinator", seconds=2.0)
+    m = Model("constant-combinator")
     b = m.body
-    glow = m.part("glow")
 
     # Grounded charcoal skirt.
     b.box("charcoal", (0.0, -0.02, 0.03), (0.86, 0.80, 0.06))
@@ -275,17 +167,22 @@ def build_constant_combinator():
         (-0.42, -0.18, 0.56),
         (-0.42, -0.40, 0.22),
     ]
-    b.prism("rustic_red", yz_profile, (0.84, 0.0, 0.0))
+    b.prism("red", yz_profile, (0.84, 0.0, 0.0))
 
-    # Side reinforcement plates & louvered vents (ref-east.png / ref-west.png).
-    for sx in (-1, 1):
-        b.box("rustic_steel", (sx * 0.43, 0.02, 0.26), (0.035, 0.34, 0.30))
-        b.box("grille", (sx * 0.445, 0.02, 0.30), (0.02, 0.22, 0.18))
-        b.box("iron", (sx * 0.43, -0.22, 0.14), (0.04, 0.18, 0.14))
+    # The two sides differ. A cast X cover sits opposite the deep louver bank.
+    b.box("iron", (.423, .01, .19), (.044, .395, .26))
+    for j in range(7):
+        b.box("black", (.451, -.143+.051*j, .19), (.015, .026, .205))
+    b.box("tarnish", (-.425, .015, .25), (.056, .33, .22), .018)
+    for s in (-1, 1):
+        b.beam("iron", (-.46, -.116, .25+.075*s), (-.46, .146, .25-.075*s), .026)
+        b.beam("rib", (s*.37, -.383, .21), (s*.37, -.175, .56), .04)
+        b.box("iron", (s*.37, -.31, .072), (.126, .194, .144), .023)
 
     # Top-left slotted vent panel (steel frame + grille + 4 corner studs).
     b.box("rustic_steel", (-0.16, -0.04, 0.565), (0.28, 0.20, 0.03))
-    b.box("grille", (-0.16, -0.04, 0.578), (0.22, 0.13, 0.015))
+    for i in range(6):
+        b.box("black", (-.255+i*.038, -.04, .583), (.024, .121, .013))
     for sx in (-1, 1):
         for sy in (-1, 1):
             b.box("iron", (-0.16 + sx * 0.115, -0.04 + sy * 0.075, 0.585), (0.022, 0.022, 0.016))
@@ -294,45 +191,32 @@ def build_constant_combinator():
     b.box("rustic_steel", (0.19, -0.05, 0.565), (0.22, 0.22, 0.03))
     b.cyl("iron", (0.19, -0.05, 0.57), (0.19, -0.05, 0.61), 0.075, 8)
     _bellows_hose(b, "rustic_yellow", [
-        (0.19, -0.05, 0.60),
-        (0.22, -0.26, 0.52),
-        (0.24, -0.43, 0.28),
-        (0.02, -0.44, 0.24),
-        (-0.24, -0.44, 0.24),
-        (-0.43, -0.34, 0.16),
-    ], 0.050, segs=8, amp=0.16)
-    # Two vertical steel hose clamps on the south slope (matching ref-north.png).
-    for cx in (-0.14, 0.08):
-        b.box("rustic_steel", (cx, -0.425, 0.24), (0.045, 0.11, 0.14))
+        (.19, -.05, .61), (.245, -.11, .674), (.29, -.21, .63),
+        (.305, -.34, .48), (.24, -.362, .42), (-.235, -.362, .42),
+        (-.355, -.38, .335), (-.418, -.32, .22),
+    ], .046, segs=32, amp=.22)
+    for cx in (-.244, -.015, .196):
+        b.box("rustic_steel", (cx, -.347, .424), (.036, .123, .132), .012)
 
     # Rear-left wire socket + rear-right glowing cyan status dome.
     b.box("iron", (-0.21, 0.18, 0.565), (0.18, 0.16, 0.03))
     b.cyl("iron", (0.20, 0.18, 0.555), (0.20, 0.18, 0.60), 0.070, 8)
-    glow.cyl("cyan", (0.20, 0.18, 0.595), (0.20, 0.18, 0.65), 0.046, 8, r2=0.030)
-
-    # Subtle animated status LED strip beside the top vent.
-    pulse = m.part(
-        "SignalPulse",
-        pivot=(-0.16, 0.12, 0.57),
-        axis=Z,
-        motion=lambda t: ((0.0, 0.0, 0.008 * sin(tau * t)), 0.0),
-    )
-    pulse.box("lime", (-0.18, 0.12, 0.57), (0.05, 0.03, 0.02))
-    pulse.box("signal_red", (-0.11, 0.12, 0.57), (0.05, 0.03, 0.02))
+    b.cyl("glass", (.20, .18, .595), (.20, .18, .65), .046, 8, r2=.030)
+    for x in (-.18, .104):
+        b.ring("iron", (x, .18, .565), (x, .18, .604), .06, .032, 8)
 
     # North signal terminal crossbar + tall R/G ceramic insulators (red -X, green +X).
     bar_y = 0.37
-    bar_z = 0.56
-    for sx, band in ((-1, "rustic_red"), (1, "rustic_green")):
-        ix = sx * 0.24
-        b.cyl("iron", (ix, bar_y, 0.08), (ix, bar_y, bar_z), 0.030, 6)
-        _insulator_post(b, (ix, bar_y, bar_z), (0.0, 0.0, 1.0), scale=1.0, band_mat=band)
-        _wire(b, band, [
-            (sx * 0.20, 0.18, 0.58),
-            (ix, 0.29, 0.65),
-            (ix, bar_y, bar_z + 0.03),
-        ], r=0.020, n=5, bend_r=0.05)
-    b.box("rustic_steel", (0.0, bar_y, bar_z - 0.01), (0.56, 0.045, 0.045))
+    bar_z = .46
+    for sx, band in ((-1, "red"), (1, "green")):
+        ix = sx * .225
+        b.cyl("iron", (ix, bar_y, .08), (ix, bar_y, bar_z), .032, 6)
+        _insulator_post(b, (ix, bar_y, bar_z), Z, band_mat=band)
+        _wire(b, band, [(-.18 if sx < 0 else .104, .18, .573),
+                        (ix*.66, .234, .665), (ix*.77, .425, .47),
+                        (ix*.9, .468, .18), (ix*1.22, .47, .14),
+                        (ix*1.26, .415, .36), (ix, bar_y, bar_z+.014)], .024)
+    b.box("rustic_steel", (0, bar_y, bar_z-.01), (.54, .045, .045))
     return m
 
 
@@ -416,18 +300,29 @@ def build_small_lamp():
 
     # East (+X) cast-steel terminal junction box, gland collar & slender copper wire post.
     b.box("iron", (0.375, 0.075, 0.085), (0.115, 0.235, 0.070), bevel=0.008)
-    b.box("rustic_steel", (0.382, 0.075, 0.165), (0.108, 0.220, 0.190), bevel=0.014)
+    b.box("rustic_steel", (0.382, 0.124, 0.165), (0.108, 0.236, 0.190), bevel=0.014)
     b.cyl("iron", (0.395, 0.215, 0.245), (0.395, 0.215, 0.288), 0.026, 6)
-    b.cyl("rustic_copper", (0.395, 0.215, 0.284), (0.395, 0.215, 0.392), 0.016, 6, r2=0.013)
+    b.cyl("rustic_copper", (0.395, 0.215, 0.284), (0.395, 0.215, 0.47), 0.016, 6, r2=0.013)
+
+    # Raised retaining lip around the rubber seal and the two visible terminal studs.
+    lower = _rounded_rect_ring(.272, .256, .063, .258, arc_steps=3)
+    upper = _rounded_rect_ring(.254, .241, .055, .283, arc_steps=3)
+    for i in range(n_g):
+        j = (i+1) % n_g
+        b.face("tarnish", [lower[i], lower[j], upper[j], upper[i]])
+        b.face("steel", [upper[i], upper[j], gask1[j], gask1[i]])
+    for y in (.015, .133):
+        b.cyl("iron", (.389, y, .255), (.389, y, .271), .027, 8)
+        b.cyl("rustic_copper", (.389, y, .271), (.389, y, .285), .016, 6)
 
     # Frosted molded rounded-square glass loaf dome reaching exact 0.600 height for lamp_lights.gd.
     stations = [
         (0.270, 0.218, 0.205, 0.070),
-        (0.345, 0.208, 0.195, 0.074),
-        (0.435, 0.186, 0.174, 0.076),
-        (0.515, 0.156, 0.144, 0.074),
-        (0.568, 0.116, 0.105, 0.062),
-        (0.593, 0.068, 0.060, 0.036),
+        (0.345, 0.216, 0.198, 0.074),
+        (0.435, 0.202, 0.181, 0.076),
+        (0.515, 0.184, 0.159, 0.074),
+        (0.568, 0.156, 0.138, 0.062),
+        (0.593, 0.114, 0.102, 0.052),
     ]
     rings = [_rounded_rect_ring(rx, ry, cr, z, arc_steps=4) for z, rx, ry, cr in stations]
     n_pts = len(rings[0])
@@ -456,7 +351,7 @@ def build_small_lamp():
             u0 = 0.16 + 0.68 * ti0
             u1 = 0.16 + 0.68 * (1.0 - ti0 if abs(ti1 - ti0) > 0.6 else ti1)
             b.face(
-                "rustic_concrete",
+                "collar" if k < 2 else "enamel",
                 [r0[i], r0[j], r1[j], r1[i]],
                 uv=[(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
                 normals=[n0[i], n0[j], n1[j], n1[i]],
@@ -466,7 +361,7 @@ def build_small_lamp():
     for i in range(n_pts):
         j = (i + 1) % n_pts
         b.face(
-            "rustic_concrete",
+            "enamel",
             [r_top[i], r_top[j], apex],
             uv=[
                 (0.5 + r_top[i][0] * 2.5, 0.5 + r_top[i][1] * 2.5),
@@ -479,86 +374,57 @@ def build_small_lamp():
 
 
 # ---------------------------------------------------------------------------
-# 5. Programmable Speaker (1x1, tall ~3.58m, 3 radial flared horns)
-# ---------------------------------------------------------------------------
+# 5. Programmable speaker
+
+
+def _horn(b, azimuth, elevation):
+    a, e = radians(azimuth), radians(elevation)
+    axis = (cos(e)*cos(a), cos(e)*sin(a), sin(e))
+    u = (-sin(a), cos(a), 0)
+    v = cross(axis, u)
+
+    def along(length):
+        return add((0, 0, 3.44), mul(axis, length))
+
+    b.cyl("tarnish", along(.037), along(.18), .048, 10, r2=.056)
+    b.cyl("rib", along(.148), along(.188), .065, 12)
+    b.cyl("enamel", along(.18), along(.236), .071, 12, r2=.06)
+    # Hollow bell. The inside wall faces the axis so the phase plug remains visible.
+    for d0, d1, r0, r1 in ((.236, .295, .06, .083), (.295, .353, .083, .129),
+                           (.353, .384, .129, .164)):
+        b.cyl("reactor_cream", along(d0), along(d1), r0, 16, r2=r1, caps=False)
+        for i in range(16):
+            wall = []
+            for j, d, r in ((i, d0, r0), (i, d1, r1), (i+1, d1, r1), (i+1, d0, r0)):
+                angle = tau*j/16
+                radial = add(mul(u, cos(angle)), mul(v, sin(angle)))
+                wall.append(add(along(d), mul(radial, r-.012)))
+            b.face("black", wall)
+    b.ring("steel", along(.376), along(.399), .172, .146, 16)
+    b.cyl("black", along(.231), along(.245), .05, 12)
+    b.cyl("tarnish", along(.245), along(.352), .04, 10, r2=.022)
+    b.cyl("enamel", along(.35), along(.363), .022, 10, r2=.01)
+
 
 def build_programmable_speaker():
-    """Factorio 2.1 HR programmable-speaker: 2-tier riveted drum base, steel mast & 3 flared horns."""
-    m = Model("programmable-speaker", seconds=2.0)
+    m = Model("programmable-speaker")
     b = m.body
-    glow = m.part("glow")
-
-    # Two-tiered riveted cylindrical base (z = 0.0 .. 0.86) matching ref-north.png.
-    b.cyl("charcoal", (0.0, 0.0, 0.0), (0.0, 0.0, 0.05), 0.27, 10)
-    b.cyl("tarnish", (0.0, 0.0, 0.05), (0.0, 0.0, 0.46), 0.255, 10)
-    b.cyl("iron", (0.0, 0.0, 0.45), (0.0, 0.0, 0.50), 0.265, 10)
-    b.cyl("tarnish", (0.0, 0.0, 0.50), (0.0, 0.0, 0.84), 0.195, 10, r2=0.175)
-    b.cyl("iron", (0.0, 0.0, 0.83), (0.0, 0.0, 0.88), 0.185, 10)
-
-    # 4 vertical cast ribs around the drum base + small signal terminal box at foot.
-    for i in range(4):
-        a = (i + 0.5) * tau / 4
-        rx, ry = 0.25 * cos(a), 0.25 * sin(a)
-        b.box("iron", (rx, ry, 0.25), (0.035, 0.035, 0.36), rot=(0.0, 0.0, a))
-    b.box("iron", (0.24, -0.10, 0.22), (0.10, 0.12, 0.18))
-    b.cyl("rustic_red", (0.27, -0.13, 0.32), (0.27, -0.13, 0.36), 0.018, 5)
-    b.cyl("rustic_green", (0.27, -0.07, 0.32), (0.27, -0.07, 0.36), 0.018, 5)
-
-    # Tall slender tapered brushed steel mast (z = 0.88 .. 3.04).
-    b.cyl("charcoal", (0.0, 0.0, 0.88), (0.0, 0.0, 0.96), 0.12, 8, caps=False)
-    b.cyl("rustic_steel", (0.0, 0.0, 0.96), (0.0, 0.0, 3.00), 0.100, 8, r2=0.076, caps=False)
-
-    # Red & green signal wires spiraling neatly up the upper mast into the horn hub.
-    _wire(b, "rustic_red", [
-        (-0.08, -0.04, 2.05),
-        (-0.11, -0.07, 2.40),
-        (-0.05, -0.10, 2.75),
-        (-0.02, -0.08, 2.98),
-    ], r=0.017, n=4, bend_r=0.06)
-    _wire(b, "rustic_green", [
-        (0.08, -0.05, 1.95),
-        (0.02, -0.11, 2.35),
-        (0.07, -0.09, 2.72),
-        (0.04, -0.08, 2.98),
-    ], r=0.017, n=4, bend_r=0.06)
-
-    # Top cylindrical hub cap (z = 2.96 .. 3.32) + subtle oscillating beacon cap.
-    b.cyl("tarnish", (0.0, 0.0, 2.96), (0.0, 0.0, 3.30), 0.105, 8)
-    pulse = m.part(
-        "HornPulse",
-        pivot=(0.0, 0.0, 3.32),
-        axis=Z,
-        motion=lambda t: ((0.0, 0.0, 0.020 * sin(tau * t)), 0.0),
-    )
-    pulse.cyl("iron", (0.0, 0.0, 3.30), (0.0, 0.0, 3.34), 0.092, 8)
-    glow.cyl("signal_red", (0.0, 0.0, 3.33), (0.0, 0.0, 3.37), 0.045, 6)
-
-    # Three radial flared exponential horns (matching Factorio's 3-horn cluster in ref-north.png).
-    hub = (0.0, 0.0, 3.14)
-    horns = [
-        (-52.0, 14.0),   # Front-south-east horn (facing camera)
-        (68.0, 30.0),    # High back-east horn
-        (184.0, 16.0),   # West horn
-    ]
-    for az_deg, el_deg in horns:
-        az, el = radians(az_deg), radians(el_deg)
-        d = (cos(el) * cos(az), cos(el) * sin(az), sin(el))
-        p_neck = add(hub, mul(d, 0.08))
-        p_throat = add(hub, mul(d, 0.21))
-        p_mid = add(hub, mul(d, 0.30))
-        p_rim = add(hub, mul(d, 0.42))
-        p_inner = add(hub, mul(d, 0.26))
-        p_plug = add(hub, mul(d, 0.39))
-
-        # Driver neck + 2-stage flared exponential horn bell.
-        b.cyl("iron", p_neck, p_throat, 0.068, 8, r2=0.078)
-        b.cyl("tarnish", p_throat, p_mid, 0.078, 8, r2=0.145, caps=False)
-        b.cyl("tarnish", p_mid, p_rim, 0.145, 8, r2=0.225, caps=False)
-        # Lip rim & recessed dark acoustic cavity + central bullet phase plug.
-        b.ring("rustic_steel", add(p_rim, mul(d, -0.02)), p_rim, 0.230, 0.195, 8)
-        b.cyl("charcoal", p_throat, add(p_rim, mul(d, -0.015)), 0.072, 8, r2=0.192, caps=True)
-        pulse.cyl("rustic_steel", p_inner, p_plug, 0.052, 6, r2=0.008)
-
+    for z, top, r, end, mat in (
+            (0, .05, .178, .194, "iron"), (.05, .436, .194, .185, "rib"),
+            (.436, .477, .194, .194, "tarnish"), (.477, .53, .169, .141, "iron"),
+            (.53, .885, .141, .125, "tarnish"), (.885, .951, .135, .115, "black"),
+            (.951, 3.31, .087, .067, "steel"), (3.30, 3.515, .091, .079, "reactor_cream"),
+            (3.515, 3.55, .079, .048, "enamel")):
+        b.cyl(mat, (0, 0, z), (0, 0, top), r, 14, r2=end)
+    for i in range(6):
+        a = tau*i/6
+        b.cyl("iron", (.173*cos(a), .173*sin(a), .36), (.203*cos(a), .203*sin(a), .36), .021, 6)
+    _wire(b, "green", [(-.045, -.035, 1.79), (-.09, -.052, 2.02),
+                       (-.012, -.108, 2.66), (.066, -.072, 3.08), (.046, -.046, 3.365)], .019)
+    _wire(b, "red", [(-.052, -.035, 2.59), (-.102, -.06, 2.85),
+                     (-.075, -.102, 3.03), (.034, -.081, 3.32)], .018)
+    for az, el in ((-56, 35), (55, 46), (180, 7)):
+        _horn(b, az, el)
     return m
 
 

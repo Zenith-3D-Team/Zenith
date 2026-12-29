@@ -13,13 +13,18 @@
 
 local transport = require("scripts.transport")
 local tracker = require("scripts.tracker")
+local circuits = require("scripts.circuits")
 local puppet = require("scripts.puppet")
+local teams = require("scripts.map_teams")
+local stacks = require("scripts.stacks")
 
 local M = {}
 
 local KEEP = 100 -- entries kept; older ones can no longer be undone
--- A drag's entry takes at most this many parts (tiles) before the drag starts another.
+-- A drag's entry takes at most this many parts (tiles, ghosts) before the drag starts another.
 local STROKE_MAX = 10000
+-- Parts of all entries together: each is a reference and a table in the save. The oldest entries go first.
+M.MAX_TOTAL = 60000
 
 -- Kinds of entry other modules undo (wiring.lua's wires, tiles.lua's tiles): what -> function(entry,
 -- back); their entries keep `list`, each part with `nm`, its name for the count `hist` sends.
@@ -44,6 +49,9 @@ M.scratch = scratch
 -- How many things an entry touched and, when they are all the same, its name (the client's undo
 -- confirmation words it as Factorio's undo tooltip does: "Undo placement of Concrete (× 40)").
 local function summary(entry)
+  if entry.sum then
+    return entry.sum.n, entry.sum.nm
+  end
   local names = {}
   if entry.what == "blueprint" then
     for _, rec in pairs(entry.placed) do
@@ -79,9 +87,49 @@ local function summary(entry)
   return #names, nm
 end
 
-local function tell(id, entry)
+-- `again`: the client has this entry already, only its count changed (0: it holds nothing and goes). A client from
+-- before `again` (its hello has no `ha`) takes a repeated id for a new action unless it is the last one it heard of, so
+-- it hears of no other.
+local function tell(id, entry, again)
+  local s = storage.f3d
+  if again and id ~= state().next - 1 and not (s.client and s.client.ha) then
+    return
+  end
   local n, nm = summary(entry)
-  transport.send_reliable_priority({ t = "hist", h = id, what = entry.what, n = n, nm = nm })
+  transport.send_reliable_priority({ t = "hist", h = id, what = entry.what, n = n, nm = nm, again = again and 1 or nil })
+end
+
+-- A drag's entry keeps its count, `sum` {n, nm}: it is told for every piece, and grows to thousands.
+local function count_in(entry, names)
+  local sum = entry.sum or { n = 0 }
+  entry.sum = sum
+  for _, name in ipairs(names) do
+    if sum.n == 0 then
+      sum.nm = name
+    elseif name ~= sum.nm then
+      sum.nm = nil
+    end
+    sum.n = sum.n + 1
+  end
+end
+
+local function parts_in(entry)
+  return #(entry.list or {}) + #(entry.tiles or {}) + #(entry.placed or {}) + #(entry.marked or {}) + #(entry.parts or {})
+end
+
+-- Lets the oldest entries go once all together hold more than MAX_TOTAL parts (never the newest).
+function M.trim()
+  local h = state()
+  local sum = 0
+  for id = h.next - 1, h.next - KEEP, -1 do
+    local entry = h.entries[id]
+    if entry then
+      sum = sum + parts_in(entry)
+      if sum > M.MAX_TOTAL and id < h.next - 1 then
+        h.entries[id] = nil
+      end
+    end
+  end
 end
 
 -- Stores an entry and tells the client its id. `what` names it for the client's messages.
@@ -91,8 +139,21 @@ function M.record(entry)
   h.next = id + 1
   h.entries[id] = entry
   h.entries[id - KEEP] = nil
+  M.trim()
   tell(id, entry)
   return id
+end
+
+-- An entry that is whole now (area_jobs.lua): the client gets its count under the same id. One that stayed empty goes.
+function M.settle(id)
+  local h = state()
+  local entry = h.entries[id]
+  if entry then
+    if parts_in(entry) == 0 then
+      h.entries[id] = nil
+    end
+    tell(id, entry, true)
+  end
 end
 
 -- An entry made by one drag of the client's (`stroke`, its number for the drag): the drag's later
@@ -107,22 +168,12 @@ function M.record_stroke(entry, stroke)
     for _, rec in ipairs(entry.list) do
       last.list[#last.list + 1] = rec
     end
-    tell(s.id, last)
+    tell(s.id, last, true)
     return s.id
   end
   local id = M.record(entry)
   h.stroke = stroke and { st = stroke, what = entry.what, id = id } or nil
   return id
-end
-
-local function valid(list)
-  local out = {}
-  for _, e in pairs(list or {}) do
-    if e.valid then
-      out[#out + 1] = e
-    end
-  end
-  return out
 end
 
 local function quality_name(e)
@@ -135,7 +186,8 @@ local function read_upgrade_target(e)
   if ok and proto then
     local q = "normal"
     if quality then
-      local okq, qn = pcall(function() return type(quality) == "table" and quality.name or tostring(quality) end)
+      -- (A LuaQualityPrototype: "userdata" to Lua since 2.0.7.)
+      local okq, qn = pcall(function() return type(quality) == "string" and quality or quality.name end)
       if okq and type(qn) == "string" and qn ~= "" then
         q = qn
       end
@@ -180,29 +232,145 @@ local DECON_BP_CAP = 64
 local DECON_TILE_MAX_SIDE = 256
 local DECON_TILE_FALLBACK_CELLS = 4096
 
+-- Only these take a recipe from a blueprint (foundries, chemical plants, biochambers... are assembling machines).
+local TAKES_RECIPE = { "assembling-machine", "rocket-silo" }
+
+-- LuaItemStack.build_blueprint(spec) for a blueprint that may lie over machines: what it gives another recipe keeps
+-- its items (stacks.keep_contents). Every blueprint the bridge builds goes through here. `area`, `types`: reach_of's,
+-- without them a tile round the position (a blueprint of one entity). It isn't built as the player (`by_player`): the
+-- stand-in often has none, and the player's own undo list would get it too.
+local function build_blueprint(bp, spec, area, types)
+  if types and not (types[TAKES_RECIPE[1]] or types[TAKES_RECIPE[2]]) then
+    return bp.build_blueprint(spec)
+  end
+  local x, y = spec.position.x or spec.position[1], spec.position.y or spec.position[2]
+  local machines = spec.surface.find_entities_filtered({ area = area or { { x - 1, y - 1 }, { x + 1, y + 1 } },
+    type = TAKES_RECIPE, force = spec.force })
+  local ghosts, bagged = stacks.keep_contents(machines, puppet.get(), function() return bp.build_blueprint(spec) end)
+  if bagged then
+    puppet.send_inventory_now()
+  end
+  return ghosts
+end
+
 ---------------------------------------------------------------------------------------------
 -- Recording
 
+-- Where an entry's things stand, to know what may not overtake it: {si, x1, y1, x2, y2}. area_jobs.lua gives its own
+-- entries theirs. Nil when it can't be told.
+function M.ground(entry)
+  if entry.ground then
+    return entry.ground
+  end
+  local g
+  local function add(si, p)
+    if not (si and p) or (g and g.si ~= si) then
+      return false
+    end
+    local x, y = p.x or p[1], p.y or p[2]
+    g = g or { si = si, x1 = x, y1 = y, x2 = x, y2 = y }
+    -- (Its middle, and a rocket silo's half width round it.)
+    g.x1, g.y1 = math.min(g.x1, x - 5), math.min(g.y1, y - 5)
+    g.x2, g.y2 = math.max(g.x2, x + 5), math.max(g.y2, y + 5)
+    return true
+  end
+  for _, list in ipairs({ entry.placed or {}, entry.list or {} }) do
+    for _, rec in ipairs(list) do
+      if not add(rec.surface, rec.position) then
+        return nil
+      end
+    end
+  end
+  for _, rec in ipairs(entry.tiles or {}) do
+    if not add(rec.surface, rec) then
+      return nil
+    end
+  end
+  for _, part in ipairs(entry.what == "blueprint" and entry.parts or {}) do
+    if part.spec and not (add(part.spec.surface, part.spec.area[1]) and add(part.spec.surface, part.spec.area[2])) then
+      return nil
+    end
+  end
+  return g
+end
+
 -- After build_blueprint: the ghosts it made (with what they stand for, so robots having built
 -- one doesn't lose it) and the trees, rocks and buildings it marked for deconstruction.
-function M.blueprint(c, ghosts, marked, data, spec)
+-- `part`: how redo makes them again, {data (exchange string), spec} or {ghost, si}. With `stroke` they join the newest
+-- entry of the same drag.
+function M.blueprint(c, ghosts, marked, part, stroke)
   if #ghosts == 0 and #marked == 0 then
     return
   end
-  local placed = {}
+  local placed, names = {}, {}
   for _, g in pairs(ghosts) do
     if g.valid then
       local name = g.type == "entity-ghost" and g.ghost_name or g.name
       placed[#placed + 1] = { e = g, name = name, position = g.position, surface = g.surface.index }
+      names[#names + 1] = name
     end
   end
-  M.record({ what = "blueprint", force = c.force.name, placed = placed, marked = marked, data = data, spec = spec })
+  if #placed == 0 and #marked == 0 then
+    return -- (another mod built or took them all as they were raised)
+  end
+  part.n = #placed + #marked -- (what redoing it costs)
+  local h = state()
+  stroke = tonumber(stroke)
+  local s = stroke and h.stroke
+  local last = s and s.st == stroke and s.what == "blueprint" and s.id == h.next - 1 and h.entries[s.id]
+  if last and #last.placed + #placed <= STROKE_MAX then
+    for _, rec in ipairs(placed) do
+      last.placed[#last.placed + 1] = rec
+    end
+    for _, e in ipairs(marked) do
+      last.marked[#last.marked + 1] = e
+    end
+    last.parts[#last.parts + 1] = part
+    count_in(last, names)
+    tell(s.id, last, true)
+    return
+  end
+  local entry = { what = "blueprint", force = c.force.name, placed = placed, marked = marked, parts = { part } }
+  count_in(entry, names)
+  local id = M.record(entry)
+  h.stroke = stroke and { st = stroke, what = "blueprint", id = id } or nil
+end
+
+-- A ghost put down by a plain click or a drag of them (building.lua; `spec`: what it was made with; `stroke`: the
+-- client's number for the drag, one undo action for all of it as in Factorio 2.0.34). Redo makes it again.
+-- `si`: its surface. Another mod may have revived or removed it in script_raised_built: then there is nothing to undo.
+function M.ghost(c, e, spec, stroke, si)
+  if e.valid then
+    M.blueprint(c, { e }, {}, { ghost = spec, si = si }, stroke)
+  end
+end
+
+-- Several ghosts made in one go (a rail path), one entry: `made` = {{entity, what it was made with}, ...} on surface `si`,
+-- without those that another mod built or took at once.
+function M.ghosts(c, made, si)
+  local placed, parts = {}, {}
+  for _, m in ipairs(made) do
+    local e = m[1]
+    if e.valid then
+      placed[#placed + 1] = { e = e, name = e.ghost_name, position = e.position, surface = si }
+      parts[#parts + 1] = { ghost = m[2], si = si }
+    end
+  end
+  if #placed == 0 then
+    return
+  end
+  M.record({ what = "blueprint", force = c.force.name, placed = placed, marked = {}, parts = parts })
+end
+
+-- (What counts here is what stands on explored ground: map_teams.lua `known`.)
+local function in_area(surface, area)
+  return teams.known(surface.find_entities_filtered({ area = area }), surface, area)
 end
 
 -- Entities in an area that aren't marked for deconstruction (or upgrade) yet, to compare after.
 function M.unmarked(surface, area, upgrade)
   local out = {}
-  for _, e in pairs(surface.find_entities_filtered({ area = area })) do
+  for _, e in pairs(in_area(surface, area)) do
     local marked = upgrade and e.to_be_upgraded() or (not upgrade and e.to_be_deconstructed())
     if not marked then
       out[#out + 1] = e
@@ -213,7 +381,7 @@ end
 
 function M.marked(surface, area, upgrade)
   local out = {}
-  for _, e in pairs(surface.find_entities_filtered({ area = area })) do
+  for _, e in pairs(in_area(surface, area)) do
     if (upgrade and e.to_be_upgraded()) or (not upgrade and e.to_be_deconstructed()) then
       out[#out + 1] = e
     end
@@ -257,7 +425,7 @@ local function minable_tile_names()
   end
   local names = {}
   local ok, tile_protos = pcall(function() return prototypes and prototypes.tile end)
-  if ok and type(tile_protos) == "table" then
+  if ok and tile_protos then -- (a LuaCustomTable: "userdata" to Lua since 2.0.7)
     for name, proto in pairs(tile_protos) do
       local okm, minable = pcall(function() return proto.mineable_properties and proto.mineable_properties.minable end)
       if okm and minable then
@@ -273,9 +441,10 @@ end
 -- Q8: snapshot of entities (including ghosts and any existing upgrade targets) before an upgrade
 -- planner or cancel-upgrade runs, so undo can reverse re-targets, cancels, ghost upgrades, and
 -- upgrades that construction robots have already completed.
-function M.upgrade_snapshot(surface, area)
+-- (`list`: these entities instead of all in the area.)
+function M.upgrade_snapshot(surface, area, list)
   local out = {}
-  for _, e in ipairs(surface.find_entities_filtered({ area = area })) do
+  for _, e in ipairs(list or in_area(surface, area)) do
     if e.valid and not UPGRADE_SKIP[e.type] then
       local is_ghost = e.type == "entity-ghost"
       out[#out + 1] = {
@@ -297,6 +466,20 @@ end
 -- Q8: compares `before` against the surface after `upgrade_area` / `cancel_upgrade_area` and
 -- records a rich upgrade undo entry for real entities and ghosts that changed.
 function M.upgrade_finish(c, surface, before, cancel)
+  local changed = M.upgrade_changes(c, surface, before, cancel)
+  if #changed > 0 then
+    M.record({
+      what = (cancel and "cancel " or "") .. "upgrade",
+      force = c.force.name,
+      upgrade = true,
+      cancel = cancel,
+      rich = true,
+      list = changed,
+    })
+  end
+end
+
+function M.upgrade_changes(c, surface, before, cancel)
   local changed = {}
   for _, snap in ipairs(before or {}) do
     if snap.is_ghost then
@@ -355,16 +538,7 @@ function M.upgrade_finish(c, surface, before, cancel)
       end
     end
   end
-  if #changed > 0 then
-    M.record({
-      what = (cancel and "cancel " or "") .. "upgrade",
-      force = c.force.name,
-      upgrade = true,
-      cancel = cancel,
-      rich = true,
-      list = changed,
-    })
-  end
+  return changed
 end
 
 -- Q10: records manual fast-replace upgrade/downgrade builds, grouped by drag stroke id (`stroke`)
@@ -422,11 +596,14 @@ end
 
 -- Q9: snapshot of entities (real + ghosts) and minable tiles before a deconstruction planner,
 -- cancel-deconstruction, or Ctrl+X cut runs.
-function M.decon_snapshot(c, surface, area, cancel)
+-- `strings`: how many settings strings it may take (DECON_BP_CAP without it). `c`: whose force's marks. `no_tiles`: the
+-- planner takes none, so none are read.
+function M.decon_snapshot(c, surface, area, cancel, strings, no_tiles)
+  strings = strings or DECON_BP_CAP
   local force = c.force
   local ents = {}
   local ghost_bps = 0
-  for _, e in ipairs(surface.find_entities_filtered({ area = area })) do
+  for _, e in ipairs(in_area(surface, area)) do
     if e.valid and not DECON_SKIP[e.type] then
       local is_entity_ghost = e.type == "entity-ghost"
       local is_tile_ghost = e.type == "tile-ghost"
@@ -439,7 +616,7 @@ function M.decon_snapshot(c, surface, area, cancel)
         utype, recipe, mirror = read_entity_extras(e, gtype)
       end
       local bp
-      if not cancel and is_entity_ghost and e.force == force and ghost_bps < DECON_BP_CAP then
+      if not cancel and is_entity_ghost and e.force == force and ghost_bps < strings then
         local snap_bp = M.snapshot(e)
         if snap_bp ~= "" then
           bp = snap_bp
@@ -466,6 +643,10 @@ function M.decon_snapshot(c, surface, area, cancel)
     end
   end
   local tiles = {}
+  if no_tiles then
+    return { ents = ents, tiles = tiles, by_hand = false }
+  end
+  local by_hand = #minable_tile_names() == 0 -- (every tile read in Lua: area_jobs.lua's price)
   local x1, y1, x2, y2 = area_bounds(area)
   local aw, ah = x2 - x1, y2 - y1
   if aw <= DECON_TILE_MAX_SIDE and ah <= DECON_TILE_MAX_SIDE then
@@ -524,7 +705,16 @@ function M.decon_snapshot(c, surface, area, cancel)
       end
     end
   end
-  return { ents = ents, tiles = tiles }
+  if teams.unknown_in(surface, area) then
+    local known = {}
+    for _, t in ipairs(tiles) do
+      if not teams.unknown_at(surface, t) then
+        known[#known + 1] = t
+      end
+    end
+    tiles = known
+  end
+  return { ents = ents, tiles = tiles, by_hand = by_hand }
 end
 
 -- Q9: compares `before` against the surface after `deconstruct_area` / `cancel_deconstruct_area`
@@ -534,6 +724,24 @@ function M.decon_finish(c, surface, before, cancel)
   if not before then
     return
   end
+  local changed, changed_tiles = M.decon_changes(c, surface, before, cancel)
+  if #changed > 0 or #changed_tiles > 0 then
+    M.record({
+      what = (cancel and "cancel " or "") .. "deconstruction",
+      force = c.force.name,
+      upgrade = false,
+      cancel = cancel,
+      rich = true,
+      list = changed,
+      tiles = #changed_tiles > 0 and changed_tiles or nil,
+    })
+  end
+end
+
+-- decon_finish's comparison: the entities and the tiles that changed since `before` (also area_jobs.lua's, a slice at a
+-- time).
+function M.decon_changes(c, surface, before, cancel, strings)
+  strings = strings or DECON_BP_CAP
   local force = c.force
   local changed = {}
   local bp_count = 0
@@ -543,7 +751,7 @@ function M.decon_finish(c, surface, before, cancel)
       now_marked = (ok_m and now_marked == true) or false
       if now_marked ~= snap.was_marked and now_marked ~= cancel then
         local bp = snap.bp
-        if not cancel and not bp and snap.force_owned and not snap.is_ghost and bp_count < DECON_BP_CAP then
+        if not cancel and not bp and snap.force_owned and not snap.is_ghost and bp_count < strings then
           local snap_bp = M.snapshot(snap.e)
           if snap_bp ~= "" then
             bp = snap_bp
@@ -606,17 +814,7 @@ function M.decon_finish(c, surface, before, cancel)
       end
     end
   end
-  if #changed > 0 or #changed_tiles > 0 then
-    M.record({
-      what = (cancel and "cancel " or "") .. "deconstruction",
-      force = force.name,
-      upgrade = false,
-      cancel = cancel,
-      rich = true,
-      list = changed,
-      tiles = #changed_tiles > 0 and changed_tiles or nil,
-    })
-  end
+  return changed, changed_tiles
 end
 
 -- A one-entity blueprint of the entity's settings, as an exchange string ("" if it can't).
@@ -638,8 +836,9 @@ function M.snapshot(e)
   return data
 end
 
+-- A paste that was refused or changed nothing isn't an action: undone later, it would put back what the entity had then.
 function M.settings(c, e, before, after)
-  if before ~= "" and after ~= "" then
+  if before ~= "" and after ~= "" and before ~= after then
     M.record({ what = "settings", force = c.force.name, e = e, name = e.name, position = e.position,
       surface = e.surface.index, before = before, after = after })
   end
@@ -649,32 +848,138 @@ function M.rotate(e, reverse)
   M.record({ what = "rotation", force = e.force.name, e = e, reverse = reverse })
 end
 
--- How far a blueprint reaches from where it is placed, whichever way it is turned (tiles).
-local function reach_of(bp)
-  local r = 1
-  local ok, entities = pcall(function() return bp.get_blueprint_entities() end)
-  for _, e in pairs(ok and entities or {}) do
-    r = math.max(r, math.abs(e.position.x), math.abs(e.position.y))
+-- The area a blueprint covers placed there and turned so, with some room round it, and the types of entity in it
+-- ({[type] = true}).
+local function reach_of(bp, position, direction)
+  local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
+  local names, types = {}, {}
+  local function take(ok, list)
+    for _, e in pairs(ok and list or {}) do
+      names[e.name] = true
+      x1, y1 = math.min(x1, e.position.x), math.min(y1, e.position.y)
+      x2, y2 = math.max(x2, e.position.x), math.max(y2, e.position.y)
+    end
   end
-  local ok_t, tiles = pcall(function() return bp.get_blueprint_tiles() end)
-  for _, t in pairs(ok_t and tiles or {}) do
-    r = math.max(r, math.abs(t.position.x), math.abs(t.position.y))
+  take(pcall(function() return bp.get_blueprint_entities() end))
+  for name in pairs(names) do
+    local proto = prototypes.entity[name]
+    if proto then
+      types[proto.type] = true
+    end
   end
-  return r + 6
+  take(pcall(function() return bp.get_blueprint_tiles() end))
+  if x2 < x1 then
+    x1, y1, x2, y2 = 0, 0, 0, 0
+  end
+  local w, h = (x2 - x1) / 2, (y2 - y1) / 2
+  local ok, grid = pcall(function() return bp.blueprint_snap_to_grid end)
+  if ok and grid then -- (it lies in the grid's square, not round the position)
+    w = math.max(math.abs(x1), math.abs(y1), math.abs(x2), math.abs(y2)) + math.max(grid.x or grid[1], grid.y or grid[2])
+    h = w
+  elseif direction % 8 ~= 0 then
+    w, h = h, w
+  end
+  w, h = w + 6, h + 6
+  return { { position[1] - w, position[2] - h }, { position[1] + w, position[2] + h } }, types
+end
+
+-- Runs `act`, which marks an area for deconstruction, on explored ground only: what stands beyond keeps its state.
+function M.on_explored(surface, area, force, act)
+  local beyond = {}
+  if teams.unknown_in(surface, area) then
+    for _, e in pairs(teams.beyond(surface.find_entities_filtered({ area = area }))) do
+      if not e.to_be_deconstructed() then
+        beyond[#beyond + 1] = e
+      end
+    end
+  end
+  act()
+  for _, e in ipairs(beyond) do
+    if e.valid and e.to_be_deconstructed() then
+      e.cancel_deconstruction(force)
+    end
+  end
+end
+
+-- The ghosts a blueprint made, without those past explored ground: they go where a single one does (map.lua
+-- check_charted).
+local function on_known(ghosts, surface, area)
+  if not (ghosts and teams.unknown_in(surface, area)) then
+    return ghosts
+  end
+  local kept = {}
+  for _, g in pairs(ghosts) do
+    if g.valid and teams.unknown_at(g.surface, g.position) then
+      g.destroy()
+    else
+      kept[#kept + 1] = g
+    end
+  end
+  return kept
+end
+
+-- Whether a blueprint placed there would reach past explored ground. From its own places, turned, with some room for
+-- where the game puts its middle and for what is big (MIDDLE tiles), and for half the grid it snaps to.
+local MIDDLE = 8
+local function reaches_past(bp, surface, position, direction, area)
+  if not teams.unknown_in(surface, area) then
+    return false
+  end
+  local at = {}
+  for _, read in ipairs({ "get_blueprint_entities", "get_blueprint_tiles" }) do
+    local ok, list = pcall(function() return bp[read]() end)
+    for _, e in pairs(ok and list or {}) do
+      at[#at + 1] = { e.position.x or e.position[1], e.position.y or e.position[2] }
+    end
+  end
+  local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
+  for _, p in ipairs(at) do
+    x1, y1, x2, y2 = math.min(x1, p[1]), math.min(y1, p[2]), math.max(x2, p[1]), math.max(y2, p[2])
+  end
+  local ok, grid = pcall(function()
+    local g = bp.blueprint_absolute_snapping and bp.blueprint_snap_to_grid
+    return g and { g.x or g[1], g.y or g[2] } or { 0, 0 }
+  end)
+  local gx, gy = 0, 0
+  if ok then
+    gx, gy = grid[1], grid[2]
+  end
+  if (direction or 0) % 8 == 4 then
+    gx, gy = gy, gx
+  end
+  gx, gy = MIDDLE + gx / 2, MIDDLE + gy / 2
+  local turn = (direction or 0) / 16 * 2 * math.pi
+  local c, s = math.cos(turn), math.sin(turn)
+  for _, p in ipairs(at) do
+    local dx, dy = p[1] - (x1 + x2) / 2, p[2] - (y1 + y2) / 2
+    local x, y = position[1] + dx * c - dy * s, position[2] + dx * s + dy * c
+    if teams.unknown_in(surface, { { x - gx, y - gy }, { x + gx, y + gy } }) then
+      return true
+    end
+  end
+  return false
 end
 
 -- Builds a blueprint stack as a player would, remembering it for undo. `mode`: a defines.build_mode.
-function M.place(c, bp, position, direction, mode)
-  local r = reach_of(bp)
-  local area = { { position[1] - r, position[2] - r }, { position[1] + r, position[2] + r } }
+-- `stroke`: as M.ghost's.
+function M.place(c, bp, position, direction, mode, stroke)
+  local area, types = reach_of(bp, position, direction)
+  -- (A normal placement goes down whole or not at all; the other modes leave out what lies past explored ground.)
+  if mode == defines.build_mode.normal and reaches_past(bp, puppet.surface(c), position, direction, area) then
+    puppet.refuse_any("You can't build in an uncharted area")
+    return nil
+  end
   local before = M.unmarked(puppet.surface(c), area, false)
   local ghosts
   tracker.deconstructing(puppet.surface(c), area, c.force, function()
-    ghosts = bp.build_blueprint({
-      surface = puppet.surface(c), force = c.force, position = position, direction = direction,
-      build_mode = mode, raise_built = true,
-    })
+    M.on_explored(puppet.surface(c), area, c.force, function()
+      ghosts = build_blueprint(bp, {
+        surface = puppet.surface(c), force = c.force, position = position, direction = direction,
+        build_mode = mode, raise_built = true,
+      }, area, types)
+    end)
   end)
+  ghosts = on_known(ghosts, puppet.surface(c), area)
   local marked = {}
   for _, e in pairs(before) do
     if e.valid and e.to_be_deconstructed() then
@@ -682,8 +987,8 @@ function M.place(c, bp, position, direction, mode)
     end
   end
   local ok, data = pcall(function() return bp.export_stack() end)
-  M.blueprint(c, ghosts, marked, ok and data or nil, { surface = puppet.surface(c).index, position = position,
-    direction = direction, mode = mode, area = area })
+  M.blueprint(c, ghosts, marked, { data = ok and data or nil, spec = { surface = puppet.surface(c).index, position = position,
+    direction = direction, mode = mode, area = area, types = types } }, stroke)
   return ghosts
 end
 
@@ -701,13 +1006,20 @@ local function apply_snapshot(entry, data)
   if stack.import_stack(data) == 1 then
     return false
   end
+  local operation = circuits.operation(e)
   pcall(function()
-    stack.build_blueprint({ surface = e.surface, force = e.force, position = e.position,
+    build_blueprint(stack, { surface = e.surface, force = e.force, position = e.position,
       build_mode = defines.build_mode.forced, raise_built = true })
   end)
   stack.clear()
-  tracker.changed(e)
+  tracker.settings_changed(e, operation)
   return true
+end
+
+-- The entity of that name there; nil also for a name the game no longer has (its mod was removed: it raises on that).
+local function found_there(surface, name, position)
+  local ok, e = pcall(surface.find_entity, name, position)
+  return ok and e or nil
 end
 
 -- What an entry's ghosts became: still a ghost, or a building the robots finished.
@@ -716,30 +1028,82 @@ local function placed_now(rec)
     return rec.e
   end
   local surface = game.get_surface(rec.surface)
-  return surface and surface.find_entity(rec.name, rec.position) or nil
+  return surface and found_there(surface, rec.name, rec.position) or nil
 end
 
-local function rebuild_blueprint(c, entry)
-  local stack = scratch()
-  if stack.import_stack(entry.data) == 1 then
+-- A ghost a script makes goes anywhere, over buildings and water too: asked first, as a forced blueprint would (2.1.28,
+-- measured: trees, rocks and what is marked don't stop it). Elevated rails stand on what may not be back yet.
+-- (Asked for as an "entity-ghost", these are refused even on clear ground (a pumpjack on its oil too): by their own
+-- name they answer as the rest do.)
+local OWN_NAME = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true, ["lane-splitter"] = true,
+  loader = true, ["loader-1x1"] = true, ["linked-belt"] = true, ["mining-drill"] = true, ["offshore-pump"] = true }
+
+local function ghost_fits(surface, spec)
+  local proto = prototypes.entity[spec.inner_name]
+  if proto and string.sub(proto.type, 1, 9) == "elevated-" then
+    return true
+  end
+  local own = proto and OWN_NAME[proto.type]
+  local ok, fits = pcall(surface.can_place_entity, { name = own and spec.inner_name or "entity-ghost",
+    inner_name = not own and spec.inner_name or nil,
+    position = spec.position, direction = spec.direction, force = spec.force,
+    build_check_type = defines.build_check_type.blueprint_ghost, forced = true })
+  return not ok or fits
+end
+
+-- One part of a "blueprint" entry made again; what it makes joins the entry's.
+local function rebuild_part(entry, part, force)
+  if part.ghost then
+    local surface = game.get_surface(part.si)
+    if not surface then
+      return
+    end
+    -- What the robots built of it meanwhile stays, unmarked; no ghost goes over it.
+    local q = part.ghost.quality
+    local built = found_there(surface, q and { name = part.ghost.inner_name, quality = q } or part.ghost.inner_name, part.ghost.position)
+    if built and built.valid then
+      if built.to_be_deconstructed() then
+        built.cancel_deconstruction(force)
+      end
+      entry.placed[#entry.placed + 1] = { e = built, name = built.name, position = built.position, surface = part.si }
+      return
+    end
+    local spec = { force = force, raise_built = true }
+    for k, v in pairs(part.ghost) do
+      spec[k] = v
+    end
+    if not ghost_fits(surface, spec) then
+      return
+    end
+    local ok, g = pcall(function() return surface.create_entity(spec) end)
+    if ok and g and g.valid then
+      entry.placed[#entry.placed + 1] = { e = g, name = spec.inner_name, position = g.position, surface = part.si }
+    end
     return
   end
-  local spec = entry.spec
+  local stack = scratch()
+  if not part.data or stack.import_stack(part.data) == 1 then
+    return
+  end
+  local spec = part.spec
   local surface = game.get_surface(spec.surface)
+  if not spec.types then -- (an entry of an older bridge's)
+    spec.area, spec.types = reach_of(stack, spec.position, spec.direction)
+  end
   local before = surface and M.unmarked(surface, spec.area, false) or {}
-  local ok, ghosts = pcall(function()
-    return stack.build_blueprint({ surface = surface, force = c.force, position = spec.position, direction = spec.direction,
-      build_mode = spec.mode, raise_built = true })
+  local ghosts
+  local ok = surface ~= nil and pcall(M.on_explored, surface, spec.area, force, function()
+    ghosts = build_blueprint(stack, { surface = surface, force = force, position = spec.position, direction = spec.direction,
+      build_mode = spec.mode, raise_built = true }, spec.area, spec.types)
   end)
   stack.clear()
-  entry.placed = {}
+  ghosts = ok and on_known(ghosts, surface, spec.area)
   for _, g in pairs(ok and ghosts or {}) do
     if g.valid then
       local name = g.type == "entity-ghost" and g.ghost_name or g.name
       entry.placed[#entry.placed + 1] = { e = g, name = name, position = g.position, surface = g.surface.index }
     end
   end
-  entry.marked = {}
   for _, e in pairs(before) do
     if e.valid and e.to_be_deconstructed() then
       entry.marked[#entry.marked + 1] = e
@@ -791,8 +1155,9 @@ local function apply_upgrade_state(e, desired, force)
   end
 end
 
-local function reverse_rich_upgrade(entry, back, force)
-  for _, rec in ipairs(entry.list or {}) do
+local function reverse_rich_upgrade(entry, back, force, from, to)
+  for i = from, math.min(to, #entry.list) do
+    local rec = entry.list[i]
     if rec.is_ghost then
       local desired = back and rec.from or rec.to
       local expected = back and rec.to or rec.from
@@ -813,37 +1178,12 @@ local function reverse_rich_upgrade(entry, back, force)
       end
       if g and g.valid and desired then
         if g.ghost_name ~= desired.name or quality_name(g) ~= (desired.quality or "normal") then
-          local pos = { x = g.position.x, y = g.position.y }
-          local dir = g.direction
-          local utype, recipe, mirror = read_entity_extras(g, g.ghost_type)
-          local gsurf = g.surface
-          g.destroy({ raise_destroy = true })
-          local spec = {
-            name = "entity-ghost",
-            inner_name = desired.name,
-            position = pos,
-            direction = dir,
-            force = force,
-            raise_built = true,
-          }
-          if desired.quality and desired.quality ~= "normal" then
-            spec.quality = desired.quality
-          end
-          if utype then
-            spec.type = utype
-          end
-          if mirror then
-            spec.mirror = true
-          end
-          local ok_c, new_g = pcall(gsurf.create_entity, spec)
-          if ok_c and new_g and new_g.valid then
-            if recipe then
-              local okg, gt = pcall(function() return new_g.ghost_type end)
-              if okg and gt == "assembling-machine" then
-                pcall(function() new_g.set_recipe(recipe) end)
-              end
-            end
-            rec.e = new_g
+          -- In place: it stays the same ghost, with its modules, wires, filters and the rest (2.1.28, measured). No
+          -- event says so.
+          local ok, done = pcall(function() return g.order_upgrade({ target = to_target_spec(desired), force = force }) end)
+          if ok and done and g.valid then
+            rec.e = g
+            tracker.everyone(tracker.changed, g)
           end
         end
       elseif surf and desired then
@@ -889,7 +1229,7 @@ local function restore_from_bp(surface, force, pos, data)
     return nil
   end
   local ok_b, ghosts = pcall(function()
-    return stack.build_blueprint({
+    return build_blueprint(stack, {
       surface = surface,
       force = force,
       position = { pos.x, pos.y },
@@ -904,7 +1244,24 @@ local function restore_from_bp(surface, force, pos, data)
   return nil
 end
 
-local function restore_decon_entity(surface, force, rec)
+-- Whether a tile the action took from under `rec` is still gone (landfill, a platform's foundation): tiles come back
+-- after the entities, and as ghosts, so a check now would lose what stood on them.
+local function ground_gone(surface, tiles, rec)
+  local proto = prototypes.entity[rec.ghost_name or rec.name]
+  local half = proto and math.max(proto.tile_width or 1, proto.tile_height or 1) / 2 or 0.5
+  local x, y = rec.position.x, rec.position.y
+  for _, t in ipairs(tiles or {}) do
+    if t.x < x + half and t.x + 1 > x - half and t.y < y + half and t.y + 1 > y - half then
+      local ok, now = pcall(surface.get_tile, t.x, t.y)
+      if ok and now and now.valid and now.name ~= t.name then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+local function restore_decon_entity(surface, force, rec, tiles)
   local target_name = rec.ghost_name or rec.name
   if rec.is_tile_ghost then
     local tx, ty = math.floor(rec.position.x), math.floor(rec.position.y)
@@ -975,6 +1332,9 @@ local function restore_decon_entity(surface, force, rec)
   if rec.mirror then
     spec.mirror = true
   end
+  if not (ghost_fits(surface, spec) or ground_gone(surface, tiles, rec)) then
+    return nil
+  end
   local ok_c, new_g = pcall(surface.create_entity, spec)
   if ok_c and new_g and new_g.valid then
     if rec.recipe then
@@ -988,9 +1348,10 @@ local function restore_decon_entity(surface, force, rec)
   return nil
 end
 
-local function reverse_rich_decon(entry, back, force)
+local function reverse_rich_decon(entry, back, force, from, to)
   local add = (entry.cancel == back) -- undoing a cancel puts marks back
-  for _, rec in ipairs(entry.list or {}) do
+  for i = from, math.min(to, #entry.list) do
+    local rec = entry.list[i]
     local e = (rec.e and rec.e.valid) and rec.e or nil
     if e then
       if add then
@@ -1005,7 +1366,7 @@ local function reverse_rich_decon(entry, back, force)
     elseif not add and (rec.is_ghost or rec.force_owned) then
       local surf = surface_of(rec.surface)
       if surf then
-        local restored = restore_decon_entity(surf, force, rec)
+        local restored = restore_decon_entity(surf, force, rec, entry.tiles)
         if restored then
           rec.e = restored
         end
@@ -1032,7 +1393,9 @@ local function reverse_rich_decon(entry, back, force)
       end
     end
   end
-  for _, trec in ipairs(entry.tiles or {}) do
+  local tiles = entry.tiles or {}
+  for i = math.max(from, #entry.list + 1), math.min(to, #entry.list + #tiles) do
+    local trec = tiles[i - #entry.list]
     local surf = surface_of(trec.surface)
     if surf then
       local ok_gt, t = pcall(surf.get_tile, trec.x, trec.y)
@@ -1069,17 +1432,34 @@ local function reverse_rich_decon(entry, back, force)
   end
 end
 
-local function reverse(entry, back)
+-- How many parts undoing (`back`) or redoing the entry goes through; 1 for what goes in one piece.
+function M.size(entry, back)
+  if M.kinds[entry.what] or entry.what == "settings" or entry.what == "rotation" then
+    return 1
+  elseif entry.what == "blueprint" then
+    return back and #entry.placed + #entry.marked or #(entry.parts or { 1 })
+  end
+  return #(entry.list or {}) + #(entry.tiles or {})
+end
+
+-- What part `i` of that costs: one, but for a blueprint placed again.
+function M.weight(entry, back, i)
+  local part = entry.what == "blueprint" and not back and entry.parts and entry.parts[i]
+  return part and math.max(1, part.n or 1) or 1
+end
+
+-- Undoes (`back`) or redoes the entry's parts `from` to `to` (all without them).
+function M.reverse(entry, back, from, to)
   local kind = M.kinds[entry.what]
   if kind then
     return kind(entry, back)
   end
-  local c = puppet.get()
+  from, to = from or 1, to or M.size(entry, back)
   local force = entry.force
   if entry.what == "blueprint" then
     if back then
-      for _, rec in pairs(entry.placed) do
-        local e = placed_now(rec)
+      for i = from, math.min(to, #entry.placed) do
+        local e = placed_now(entry.placed[i])
         if e and e.valid then
           if e.type == "entity-ghost" or e.type == "tile-ghost" then
             e.destroy({ raise_destroy = true })
@@ -1088,11 +1468,20 @@ local function reverse(entry, back)
           end
         end
       end
-      for _, e in pairs(valid(entry.marked)) do
-        e.cancel_deconstruction(force)
+      for i = math.max(from, #entry.placed + 1), math.min(to, #entry.placed + #entry.marked) do
+        local e = entry.marked[i - #entry.placed]
+        if e.valid then
+          e.cancel_deconstruction(force)
+        end
       end
-    elseif c and entry.data then
-      rebuild_blueprint(c, entry)
+    else
+      if from == 1 then
+        entry.placed, entry.marked = {}, {}
+      end
+      local parts = entry.parts or { { data = entry.data, spec = entry.spec } } -- (a save from before `parts`)
+      for i = from, math.min(to, #parts) do
+        rebuild_part(entry, parts[i], force)
+      end
     end
   elseif entry.what == "settings" then
     apply_snapshot(entry, back and entry.before or entry.after)
@@ -1103,15 +1492,16 @@ local function reverse(entry, back)
         r = not r
       end
       entry.e.rotate({ reverse = r })
-      tracker.rotated(entry.e)
+      tracker.everyone(tracker.rotated, entry.e)
     end
   elseif entry.rich and entry.upgrade then
-    reverse_rich_upgrade(entry, back, force)
+    reverse_rich_upgrade(entry, back, force, from, to)
   elseif entry.rich then
-    reverse_rich_decon(entry, back, force)
+    reverse_rich_decon(entry, back, force, from, to)
   else -- marks
     local add = (entry.cancel == back) -- undoing a cancel puts marks back
-    for _, rec in pairs(entry.list) do
+    for i = from, math.min(to, #entry.list) do
+      local rec = entry.list[i]
       local e = rec.e
       if e.valid then
         if entry.upgrade then
@@ -1130,6 +1520,16 @@ local function reverse(entry, back)
   end
 end
 
+-- Set by area_jobs.lua: fn(entry, back) -> true when it takes the undo or redo on (a long one, or one that has to wait
+-- for what is still being marked).
+M.later = nil
+
+local function step(entry, back)
+  if not (M.later and M.later(entry, back)) then
+    M.reverse(entry, back)
+  end
+end
+
 -- {h}: undoes that entry.
 function M.undo(cmd)
   local h = state()
@@ -1138,7 +1538,7 @@ function M.undo(cmd)
     return puppet.refuse_any("That can no longer be undone")
   end
   h.stroke = nil -- a drag still going on starts an entry of its own
-  reverse(entry, true)
+  step(entry, true)
 end
 
 -- {h}: does it again.
@@ -1149,7 +1549,7 @@ function M.redo(cmd)
     return puppet.refuse_any("That can no longer be redone")
   end
   h.stroke = nil
-  reverse(entry, false)
+  step(entry, false)
 end
 
 return M

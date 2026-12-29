@@ -82,7 +82,9 @@ out_ins1.status = ST60.waiting_for_source_items
 for e in (in_b1, in_ins1, asm_p, out_ins1, out_b1):
     F["raise"]("script_raised_built", lua.table_from({"entity": e}))
 
-tick60(6)
+while g.storage.f3d.hs_stage is not None:  # how many ticks the handshake takes isn't what is checked
+    tick60(1)
+tick60(3)
 au1 = int(asm_p.unit_number)
 inu1 = int(in_ins1.unit_number)
 pr1 = lua.eval("""
@@ -389,6 +391,9 @@ blk_st = lua.eval(f"function() local a = storage.f3d.bs.actors[{int(blk_ins.unit
 sw1 = cnt60("hand_swings")
 check(sw_mid == sw0 and sw1 == sw0 + 1 and blk_st and blk_st["hs9"] is not None and int(blk_st["hs9"]) > int(blk_st["hs1"]),
       f"cap>1 pickup: waits at count=1 ({sw_mid}=={sw0}), swings at count=3 ({sw1}), drop_clear_tick hs9>hs1 ({dict(blk_st) if blk_st else None})")
+
+while g.game.tick % 6 != 4:  # the hands below move between two looks at them (every 6 ticks)
+    tick60(1)
 
 # Check b.act_q SWING_DROP (zero mid-swing polls) and SWING_RETURN (zero empty-return polls) on unanchored belt-to-belt inserter
 b2b_1 = spawn("transport-belt", SX60 - 16, SY60 + 10, force="player", direction=4)

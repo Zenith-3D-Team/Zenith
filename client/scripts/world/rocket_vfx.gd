@@ -11,7 +11,13 @@ const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
+const PlainLit := preload("res://scripts/world/plain_lit.gd")
 
+const Switches := preload("res://scripts/switches.gd")
+
+## Factorio's rocket stands in the fire of its silo with no smoke round it, and smoke wraps its tail once it has climbed
+## a little. --launch-cloud=old: the white cloud over the pad and the trail behind it as before.
+static var launch_cloud := Switches.value("--launch-cloud") == "old"
 static var _shared_native: Variant = null
 
 const ShaftShader := preload("res://shaders/silo_shaft.gdshader")
@@ -27,9 +33,9 @@ const BEACON_CAPACITY := 176  # 16 active silos * 11 beacons
 
 static var _shaft_mesh: ArrayMesh
 static var _elevator_mesh: ArrayMesh
-static var _elevator_mat: StandardMaterial3D
+static var _elevator_mat: ShaderMaterial
 static var _clamp_arm_mesh: ArrayMesh
-static var _clamp_mat: StandardMaterial3D
+static var _clamp_mat: ShaderMaterial
 static var _plume_core_mesh: ArrayMesh
 static var _plume_mantle_mesh: ArrayMesh
 static var _side_core_mesh: ArrayMesh
@@ -343,8 +349,10 @@ func update_shaft(s: SiloShaft, fire_glow: float, ember_glow: float, alarm_glow:
 	if _rig_supported:
 		kin = nat.rvfx_silo_kinematics(s.lift, s.clamps, s.work_glow, gh, s.rig.depth, s.rig.motion)
 	else:
-		# Pre-profile binaries still provide the stock pitch and lift.
+		# Older binaries lift to the original rocket's base. Keep their arm
+		# pitch and correct the elevator endpoint for the selected vehicle.
 		kin = nat.rvfx_silo_kinematics(s.lift, s.clamps, s.work_glow, gh, s.rig.depth)
+		kin[0] += (Visuals.ROCKET_SINK - s.rig.motion[0]) * s.lift
 	s.elevator.position = Vector3(0.0, float(kin[0]), 0.0)
 	s.clamps_root.position.y = gh
 	var pitch := float(kin[1])
@@ -364,12 +372,11 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 	var rig := PlumeRig.new()
 	var main_length := 28.0 * maxf(1.0, plume_scale)
 	var side_length := 14.0 * maxf(1.0, plume_scale)
-	rig.root.position = Vector3(0.0, 0.15, 0.0)
+	rig.root.position = Vector3(0.0, 0.02, 0.0)
 	rig.root.visible = false
 
 	rig.core_mat.shader = PlumeShader
 	rig.core_mat.set_shader_parameter("is_core", 1.0)
-	rig.core_mat.set_shader_parameter("time_offset", randf() * 10.0)
 	rig.core.mesh = _plume_core_mesh
 	rig.core.material_override = rig.core_mat
 	rig.core.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -378,7 +385,6 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 
 	rig.mantle_mat.shader = PlumeShader
 	rig.mantle_mat.set_shader_parameter("is_core", 0.0)
-	rig.mantle_mat.set_shader_parameter("time_offset", randf() * 10.0)
 	rig.mantle.mesh = _plume_mantle_mesh
 	rig.mantle.material_override = rig.mantle_mat
 	rig.mantle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -390,7 +396,6 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 	rig.throat_mat.set_shader_parameter("plume_length", 1.0)
 	rig.throat.mesh = _throat_mesh
 	rig.throat.material_override = rig.throat_mat
-	rig.throat.scale = Vector3(1.15, 0.85, 1.15)
 	rig.throat.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	rig.throat.custom_aabb = AABB(Vector3(-2.5, -2.5, -2.5), Vector3(5.0, 5.0, 5.0))
 	rig.root.add_child(rig.throat)
@@ -400,7 +405,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 		var npos: Vector3 = n.get("pos", Vector3.ZERO)
 		var ndir: Vector3 = (n.get("dir", Vector3.DOWN) as Vector3).normalized()
 		var nrad := float(n.get("radius", 0.36))
-		var rad_s := clampf(nrad / 0.36, 0.65, 1.45)
+		var rad_s := clampf(nrad, 0.18, 0.65) / 0.42
 
 		var sroot := Node3D.new()
 		sroot.position = npos - rig.root.position
@@ -413,7 +418,6 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 		var sc_mat := ShaderMaterial.new()
 		sc_mat.shader = PlumeShader
 		sc_mat.set_shader_parameter("is_core", 1.0)
-		sc_mat.set_shader_parameter("time_offset", randf() * 10.0)
 		var sc_mesh := MeshInstance3D.new()
 		sc_mesh.mesh = _side_core_mesh
 		sc_mesh.material_override = sc_mat
@@ -425,7 +429,6 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 		var sm_mat := ShaderMaterial.new()
 		sm_mat.shader = PlumeShader
 		sm_mat.set_shader_parameter("is_core", 0.0)
-		sm_mat.set_shader_parameter("time_offset", randf() * 10.0)
 		var sm_mesh := MeshInstance3D.new()
 		sm_mesh.mesh = _side_mantle_mesh
 		sm_mesh.material_override = sm_mat
@@ -441,7 +444,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 		var st_mesh := MeshInstance3D.new()
 		st_mesh.mesh = _throat_mesh
 		st_mesh.material_override = st_mat
-		st_mesh.scale = Vector3(0.42 * rad_s, 0.34 * rad_s, 0.42 * rad_s)
+		st_mesh.scale = Vector3(0.40 * rad_s, 0.24 * rad_s, 0.40 * rad_s)
 		st_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		st_mesh.custom_aabb = AABB(Vector3(-1.5, -1.5, -1.5), Vector3(3.0, 3.0, 3.0))
 		sroot.add_child(st_mesh)
@@ -453,7 +456,7 @@ func attach_plume(rocket_root: Node3D, side_nozzles: Array = [], plume_scale := 
 	return rig
 
 
-func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float, plume_scale := 1.0) -> void:
+func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float, plume_scale: float, launch_time: float) -> void:
 	if rig == null or not is_instance_valid(rig.root):
 		return
 	var nat: Variant = _ensure_native()
@@ -463,8 +466,11 @@ func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float
 	if not active:
 		return
 	var eff := float(pp[1])
-	var ts := float(pp[4])
+	# Keep the throat inside the main bell even at peak throttle.
+	var ts := float(pp[4]) * 0.58
 	var s_eff := float(pp[5])
+	rig.core_mat.set_shader_parameter("launch_time", launch_time)
+	rig.mantle_mat.set_shader_parameter("launch_time", launch_time)
 	rig.core_mat.set_shader_parameter("throttle", eff)
 	# Scale the lengths in nozzle space. Scaling the parent would move the
 	# outboard jets away from their mesh-derived attachment points.
@@ -472,9 +478,14 @@ func update_plume(rig: PlumeRig, throttle: float, climbed: float, flicker: float
 	rig.mantle_mat.set_shader_parameter("throttle", eff)
 	rig.mantle_mat.set_shader_parameter("plume_length", float(pp[3]) * plume_scale)
 	rig.throat_mat.set_shader_parameter("throttle", float(pp[8]))
-	rig.throat.scale = Vector3(ts, ts * 0.7, ts)
+	rig.throat.scale = Vector3(ts, ts * 0.45, ts)
+	var jet_time := launch_time
 	for sp_var: Variant in rig.side_plumes:
 		var sp: Dictionary = sp_var
+		# Keep each pair in phase while the individual engines fluctuate independently.
+		jet_time += 0.37
+		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("launch_time", jet_time)
+		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("launch_time", jet_time)
 		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
 		(sp["core_mat"] as ShaderMaterial).set_shader_parameter("plume_length", float(pp[6]) * plume_scale)
 		(sp["mantle_mat"] as ShaderMaterial).set_shader_parameter("throttle", s_eff)
@@ -621,17 +632,11 @@ static func _init_shared_meshes() -> void:
 	_quad_mesh.size = Vector2.ONE
 	_shaft_mesh = _build_shaft_mesh()
 	_elevator_mesh = _build_elevator_mesh()
-	_elevator_mat = StandardMaterial3D.new()
-	_elevator_mat.albedo_color = Color(0.22, 0.24, 0.27)
-	_elevator_mat.metallic = 0.65
-	_elevator_mat.roughness = 0.48
+	_elevator_mat = PlainLit.make(Color(0.22, 0.24, 0.27), 0.48, 0.65)
 	_clamp_arm_mesh = _build_clamp_arm_mesh()
-	_clamp_mat = StandardMaterial3D.new()
-	_clamp_mat.albedo_color = Color(0.32, 0.30, 0.26)
-	_clamp_mat.metallic = 0.58
-	_clamp_mat.roughness = 0.45
-	_plume_core_mesh = _build_plume_mesh(0.95, 0.32)
-	_plume_mantle_mesh = _build_plume_mesh(1.42, 2.55)
+	_clamp_mat = PlainLit.make(Color(0.32, 0.30, 0.26), 0.45, 0.58)
+	_plume_core_mesh = _build_plume_mesh(0.66, 0.32)
+	_plume_mantle_mesh = _build_plume_mesh(0.82, 2.18)
 	_side_core_mesh = _build_plume_mesh(0.28, 0.14)
 	_side_mantle_mesh = _build_plume_mesh(0.42, 0.92)
 	_throat_mesh = SphereMesh.new()

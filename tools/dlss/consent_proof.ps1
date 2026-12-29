@@ -5,8 +5,8 @@ NVIDIA's updater (alt/dlss-s7c), and that the same start with the OK does load S
 
 .DESCRIPTION
 Starts Zenith headless and muted (no window, --audio-driver Dummy) on -Godot (Zenith's own build, which has the
-engine hook) with --vendor-dir pointing at a folder holding nvidia/ (Zenith's Streamline build and NVIDIA's
-nvngx_dlss.dll) and --upscaler=dlss, on a fresh settings file of its own (--settings-file; the player's is never
+engine hook) with --vendor-dir pointing at a folder holding nvidia/ (Zenith's sl.interposer.dll and NVIDIA's
+sl.common.dll, sl.dlss.dll and nvngx_dlss.dll) and --upscaler=dlss, on a fresh settings file of its own (--settings-file; the player's is never
 read), twice:
   1. no OK (the default): must load no sl.*.dll / nvngx*.dll / _nvngx.dll, start no nvngx_update.exe, and log
      "NVIDIA DLSS waits for the player's OK";
@@ -14,11 +14,11 @@ read), twice:
 A watcher looks every 0.2 s at the Godot process's loaded modules and at every nvngx_update.exe on the PC (new ones,
 with their parent). Never blocks, renames or touches NVIDIA's updater or driver. Logs and results go in -Out.
 
-    powershell -ExecutionPolicy Bypass -File tools\dlss\consent_proof.ps1 -Godot <godot.exe> [-VendorDir <dir>] [-Out <dir>]
+    powershell -ExecutionPolicy Bypass -File tools\dlss\consent_proof.ps1 -Godot <godot.exe> -VendorDir <dir> [-Out <dir>]
 #>
 param(
 	[Parameter(Mandatory = $true)][string]$Godot,
-	[string]$VendorDir = "",
+	[Parameter(Mandatory = $true)][string]$VendorDir,
 	[string]$Out = "",
 	[int]$QuitAfterFrames = 600,
 	[int]$TimeoutSec = 180
@@ -27,7 +27,6 @@ $ErrorActionPreference = "Stop"
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
-if (-not $VendorDir) { $VendorDir = Join-Path $Main "art-src\vendor-runtimes" }
 if (-not $Out) { $Out = Join-Path $Main "art-src\dlss-consent-proof" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 foreach ($f in @("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "nvngx_dlss.dll")) {

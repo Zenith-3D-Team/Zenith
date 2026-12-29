@@ -30,6 +30,9 @@ const UndergroundPairs := preload("res://scripts/world/underground_pairs.gd")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
 const FluidsPowerLayer := preload("res://scripts/world/fluids_power.gd")
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
+const FreeLater := preload("res://scripts/world/free_later.gd")
+const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const JobPool := preload("res://scripts/world/job_pool.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -86,6 +89,9 @@ var _want_list: Array = []
 var _red_units := {}
 var _alerts_ref = null
 var _alerts_dirty := true
+## The unit whose pipeline the open window's "Visualize pipeline" box asks for (0: none); set by
+## player_input.gd (logic_windows.gd visualized_unit).
+var asked := Callable()
 ## The most entities one pipeline is found to (CAP; the UI test lowers it).
 var cap := CAP
 ## Pipelines made so far (the UI test: none made again while nothing changes).
@@ -95,6 +101,9 @@ var _deferred := false  # the running search is found and its mesh waits for thi
 var shown: Array = []
 var last_usec := 0
 static var _pictures := {}
+static var _drawn_cache := {}
+static var _pic_jobs := {}  # path -> [task_id, holder, kind]
+static var _pic_waiting: Array = []  # [WeakRef(ShaderMaterial), path]
 static var _tank_chunks := {}  # ChunkView instance id -> [content_rev, whether it holds a storage tank]
 
 
@@ -209,7 +218,8 @@ static func step(f: Flood, deadline: int) -> bool:
 			f._native_done = true
 			return true
 	var max_step := 0 if deadline >= (1 << 60) else MAX_STEP
-	var res: Dictionary = nat.call("pipeline_step", f._native_job_id, f.owner, f, deadline, max_step)
+	var strict := CursorOverlay.spike_cap and deadline < (1 << 60)
+	var res: Dictionary = nat.call("pipeline_step_capped", f._native_job_id, f.owner, f, deadline, max_step, true) if strict else nat.call("pipeline_step", f._native_job_id, f.owner, f, deadline, max_step)
 	var new_nodes: Array = res.get("new_nodes", [])
 	if not new_nodes.is_empty():
 		f.nodes.append_array(new_nodes)
@@ -403,6 +413,7 @@ static func _index(step: Vector2i) -> int:
 ## A storage tank's connections: [its own tile, the tile outside it the connection leads onto], from
 ## its `eprops` fluid boxes ([dx, dy, way, flow], turned as it stands): `fb`, else `fj` (the bridge's
 ## pipeline joins for tanks, which show no arrows; a bridge without `fj`: none, the marks stop at the tank).
+## A flipped tank's (`mi`) are mirrored left to right before the turn.
 static func tank_ports(w: WorldMirror, eprops: Dictionary, t: WorldMirror.Rec) -> Array:
 	var out: Array = []
 	var x: Dictionary = eprops.get(t.proto_id, {}).get("x", {})
@@ -412,8 +423,13 @@ static func tank_ports(w: WorldMirror, eprops: Dictionary, t: WorldMirror.Rec) -
 	for c in fb:
 		if not (c is Array) or c.size() < 3:
 			continue
-		var own: Vector2 = t.pos + CursorOverlay.turn(Vector2(float(c[0]), float(c[1])), t.dir)
-		var way := CursorOverlay.dir_vector(int(c[2]) + t.dir).round()
+		var at := Vector2(float(c[0]), float(c[1]))
+		var facing := int(c[2])
+		if t.extra.has("mi"):
+			at.x = -at.x
+			facing = 16 - facing
+		var own: Vector2 = t.pos + CursorOverlay.turn(at, t.dir)
+		var way := CursorOverlay.dir_vector(facing + t.dir).round()
 		out.append([_tile(own), _tile(own + way)])
 	return out
 
@@ -451,6 +467,7 @@ static func connection_pipes(w: WorldMirror, eprops: Dictionary, r: WorldMirror.
 func update(hovered: WorldMirror.Rec, held: ProtoDB.EntityProto, alt_mode: bool, at, eprops: Dictionary,
 		hover_info: Dictionary, alerts: Array) -> void:
 	var t0 := Time.get_ticks_usec()
+	_poll_pictures()
 	if not on or world == null:
 		shown = []
 		_last_sig = []
@@ -474,7 +491,8 @@ func update(hovered: WorldMirror.Rec, held: ProtoDB.EntityProto, alt_mode: bool,
 		ox_unit = hovered.unit
 	var cursor_chunk = WorldMirror.chunk_of(at) if held_ok else null
 	var fl = fluids_power.fluids if fluids_power != null else null
-	var sig := [hovered.key if hover_ok else null, held_ok, cursor_chunk, red_units.keys(), ox_unit]
+	var asked_unit := int(asked.call()) if asked.is_valid() else 0
+	var sig := [hovered.key if hover_ok else null, held_ok, cursor_chunk, red_units.keys(), ox_unit, asked_unit]
 	var idle := _job == null and _roots.is_empty()
 	var changed := sig != _last_sig or not is_same(fl, _last_fluids) or _chunks_sig(cursor_chunk) != _last_chunks
 	# A chunk the running search read changed under it: worked out again (_drop_stale drops it, its root comes back).
@@ -483,7 +501,11 @@ func update(hovered: WorldMirror.Rec, held: ProtoDB.EntityProto, alt_mode: bool,
 	if idle and not changed:
 		last_usec = Time.get_ticks_usec() - t0
 		return
-	var deadline := t0 + FrameBudget.grant(&"pipelines")
+	var grant_usec := FrameBudget.grant(&"pipelines")
+	# Keep a small bounded forward-progress floor (300 µs = FrameBudget floor) when the shared
+	# floor-cap returns 0, so a 4,000-pipe pipeline cannot starve while strict_deadline stays <= 0.3 ms.
+	var eff_grant := maxi(grant_usec, 300) if CursorOverlay.spike_cap else grant_usec
+	var deadline := t0 + eff_grant
 	var found_from := _want_list.size()
 	if changed:
 		# What is asked for, worked out again only when something changed; while pipelines are still being
@@ -497,6 +519,9 @@ func update(hovered: WorldMirror.Rec, held: ProtoDB.EntityProto, alt_mode: bool,
 				roots.append_array(connection_pipes(world, eprops, hovered))
 		if held_ok:
 			roots.append_array(_window_pipes(at))
+		var asked_rec: WorldMirror.Rec = world.entities.get(asked_unit) if asked_unit > 0 else null
+		if asked_rec != null and is_pipe(world, asked_rec):
+			roots.append(asked_rec)
 		_want = {}
 		_want_list = []
 		_roots = []
@@ -638,7 +663,11 @@ func _made(f: Flood) -> Seg:
 		arrays[Mesh.ARRAY_TEX_UV] = part[1]
 		arrays[Mesh.ARRAY_INDEX] = part[2]
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		var m := GroundHeight.overlay_material(9, picture(str(part[3]), str(part[4])))
+		var pic_path := str(part[3])
+		var pic_kind := str(part[4])
+		var m := GroundHeight.overlay_material(9, _picture_immediate(pic_path, pic_kind) if CursorOverlay.spike_cap else picture(pic_path, pic_kind))
+		if CursorOverlay.spike_cap and not _pictures.has(pic_path):
+			_request_picture(pic_path, pic_kind, m)
 		mesh.surface_set_material(mesh.get_surface_count() - 1, m)
 		s.materials.append(m)
 	s.mesh.mesh = mesh
@@ -704,13 +733,82 @@ static func _quad_into(f: Flood, under: bool, c: Vector2, a: Vector2, h: float) 
 			f.ji.append(base + k)
 
 
+static func _drawn_cached(kind: String) -> Texture2D:
+	if not _drawn_cache.has(kind):
+		_drawn_cache[kind] = _drawn(kind)
+	return _drawn_cache[kind]
+
+
+static func _picture_immediate(path: String, kind: String) -> Texture2D:
+	if _pictures.has(path):
+		return _pictures[path]
+	if FluidsPowerLayer._core_textures.has(path):
+		var cached: Variant = FluidsPowerLayer._core_textures[path]
+		var tex: Texture2D = cached if cached is Texture2D else _drawn_cached(kind)
+		_pictures[path] = tex
+		return tex
+	return _drawn_cached(kind)
+
+
+static func _request_picture(path: String, kind: String, mat: ShaderMaterial) -> void:
+	if _pictures.has(path):
+		return
+	var dir := ItemIcons.factorio_data_dir()
+	if dir == "":
+		_pictures[path] = _drawn_cached(kind)
+		return
+	_pic_waiting.append([weakref(mat), path])
+	if _pic_jobs.has(path):
+		return
+	var full_path := dir.path_join(path)
+	var holder := [null]
+	var load_fn := func() -> void:
+		holder[0] = FluidsPowerLayer.load_core_image_uncached(full_path)
+	var tid := JobPool.task(load_fn, JobPool.FAR, "pipeline icon", holder, "tex")
+	_pic_jobs[path] = [tid, holder, kind]
+
+
+static func _poll_pictures() -> void:
+	if _pic_jobs.is_empty():
+		return
+	var finished_paths: Array[String] = []
+	for path: String in _pic_jobs.keys():
+		var job: Array = _pic_jobs[path]
+		if not JobPool.task_done(int(job[0]), "tex"):
+			continue
+		JobPool.task_finish(int(job[0]), "tex")
+		_pic_jobs.erase(path)
+		var holder: Array = job[1]
+		var kind := str(job[2])
+		var img: Variant = holder[0]
+		var tex: Texture2D = FluidsPowerLayer.store_core_texture(path, img as Image if img is Image else null)
+		if tex == null:
+			tex = _drawn_cached(kind)
+		_pictures[path] = tex
+		finished_paths.append(path)
+	if finished_paths.is_empty():
+		return
+	var kept: Array = []
+	for entry: Array in _pic_waiting:
+		var wr: WeakRef = entry[0]
+		var mat_v: Variant = wr.get_ref()
+		if mat_v == null or not (mat_v is ShaderMaterial):
+			continue
+		var p := str(entry[1])
+		if _pictures.has(p):
+			(mat_v as ShaderMaterial).set_shader_parameter(&"picture", _pictures[p])
+		else:
+			kept.append(entry)
+	_pic_waiting = kept
+
+
 ## Factorio's picture from the install, else one drawn here (white, to be tinted).
 static func picture(path: String, kind: String) -> Texture2D:
 	if _pictures.has(path):
 		return _pictures[path]
 	var tex := FluidsPowerLayer.core_texture(path)
 	if tex == null:
-		tex = _drawn(kind)
+		tex = _drawn_cached(kind)
 	_pictures[path] = tex
 	return tex
 
@@ -809,7 +907,10 @@ func _forget(s: Seg) -> void:
 	_seg_of.erase(s.flood)
 	_unown(s.flood)
 	if is_instance_valid(s.mesh):
-		s.mesh.queue_free()
+		if CursorOverlay.spike_cap:
+			FreeLater.node(s.mesh)
+		else:
+			s.mesh.queue_free()
 
 
 func _drop_job() -> void:

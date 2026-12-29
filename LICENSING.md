@@ -14,6 +14,9 @@ Zenith's own code, scripts, shaders, docs and the models its tools generate: the
 client, the server scripts and the tools. If you share a modified version of Zenith, you share
 its source under the GPL too.
 
+The starter pack for modellers, `model-packs/starter/`, is CC0 1.0: copy its models into your own pack
+under any terms you like.
+
 ## Add-on exception
 
 Additional permission under GNU GPL version 3 section 7:
@@ -38,14 +41,16 @@ beside them:
 
 - AMD FSR SDK signed runtime libraries (`amd_fidelityfx_*.dll`), under AMD's FSR SDK licence
   (its `license.md` is shipped beside them in `vendor/amd/`);
-- NVIDIA DLSS runtime libraries (`nvngx_*.dll`), under the NVIDIA RTX SDKs License. Zenith does not
-  ship these: you get them from NVIDIA and put them in `vendor/nvidia/` yourself, and this permission
-  covers Zenith loading them there;
-- NVIDIA Streamline (`sl.*.dll`), which connects Zenith to DLSS. The Windows download ships Zenith's
-  own build of it in `vendor/nvidia/`, compiled from NVIDIA's MIT-licensed source (v2.14.16) with
-  Zenith's patches that take out its downloader and updater (`tools/dlss/`); Streamline's MIT licence
-  is shipped beside it as `license.txt`. MIT is compatible with the GPL; this permission covers
-  Streamline passing Zenith's frames to NVIDIA's DLSS libraries above.
+- NVIDIA DLSS runtime libraries (`nvngx_*.dll`) and the two parts of NVIDIA Streamline that hold
+  NVIDIA's closed-source code (`sl.common.dll`, `sl.dlss.dll`), under NVIDIA's licences. Zenith does
+  not ship any of these: you get them from NVIDIA and put them in `vendor/nvidia/` yourself, and this
+  permission covers Zenith loading them there.
+
+The one NVIDIA Streamline file the Windows download does ship, `sl.interposer.dll` in
+`vendor/nvidia/`, needs no permission: it is Zenith's own build of Streamline's open part, compiled
+from NVIDIA's MIT-licensed source (v2.14.16) with Zenith's patches that take out its updater and its
+use of NVIDIA's driver library (`tools/dlss/`). None of NVIDIA's closed-source code is linked into it.
+Its licence texts are beside it (`license.txt`, `THIRD-PARTY-NOTICES.txt`).
 
 This permission covers those libraries only. Zenith's own code that calls them stays under the GPL,
 with its full source. Zenith works without them: delete the `vendor` folder and the matching
@@ -59,20 +64,23 @@ These keep their own terms. They are separate works shipped alongside Zenith:
 - **A Windows download's `vendor/` folder:** `vendor/amd/` holds AMD's FSR runtime libraries,
   © Advanced Micro Devices, Inc., closed-source under AMD's licence (its `license.md` is in the
   folder); you may not reverse engineer them or pass them on apart from Zenith. `vendor/nvidia/`
-  holds Zenith's build of NVIDIA Streamline, © NVIDIA Corporation, under the MIT licence in its
-  `license.txt`, and NVIDIA's DLSS file (`nvngx_dlss.dll`) if you put it there yourself, closed-source
-  under NVIDIA's licence and never shipped by Zenith.
-- **`client/assets/branding/`** (Zenith's logo and icon, `client/icon.png`, `client/icon.ico`):
+  holds Zenith's build of the open part of NVIDIA Streamline, © NVIDIA Corporation, under the MIT
+  licence in its `license.txt`. NVIDIA's own files (`sl.common.dll`, `sl.dlss.dll`, `nvngx_dlss.dll`)
+  are there only if you put them there yourself; they are under NVIDIA's licences and never shipped
+  by Zenith.
+- **`client/assets/branding/`** (Zenith's logo and icon, `client/icon.png`, `client/icon.ico`), and in the launcher
+  `launcher/app/assets/branding/`, `logo.png`, `icon.png`, `icon.ico` and `pages/settings.svg`, and the bridge mod's
+  `graphics/zenith-gear.png` (also in the mod's own zip):
   © David (Vasillo). Used in Zenith with his permission; see the folder's README.
-- **A download's `models/Zenith.zip`**, the Zenith model pack (the development builds carry
-  David's (Vasillo's) textured belts, splitters, undergrounds, inserters and burner drill in it):
+- **A download's `models/Zenith.zip`**, the Zenith model pack (what is in it:
+  [CREDITS.md](CREDITS.md)):
   © David (Vasillo). Used in Zenith with his permission; its `pack.json` and README.txt say so.
 - **`client/assets/models/packs/fue5/`**, the FUE5 model pack: models by Hurricane and Nuke
   (FUE5), CC BY-NC-SA 3.0; see its README.
 - **`client/assets/models/packs/wube3dp/`**, the Wube3DP model pack: models converted from Wube's
   printable release (listed in
   [client/assets/models/packs/wube3dp/CREDITS.md](client/assets/models/packs/wube3dp/CREDITS.md)),
-  under Wube's CC BY-NC licence.
+  under Wube's CC BY-NC 4.0 licence (https://creativecommons.org/licenses/by-nc/4.0/).
 - **The Immersive Weather add-on's `sounds/`** (wind, rain and thunder audio clips; the add-on is its own
   repo, [Zenith-Immersive-Weather](https://github.com/Zenith-3D-Team/Zenith-Immersive-Weather), and in the downloads as `addons/immersive-weather_<version>.zip`):
   from *Weather Elements* by Helton Yan (https://heltonyan.itch.io/weatherelements), CC BY 4.0;

@@ -379,19 +379,6 @@ for _name in _RUINS:
     model(_name)(lambda _n=_name: _ruin(_n))
 
 
-@model("fulgoran-ruin-tiny")
-def fulgoran_ruin_tiny():
-    """A single fallen brick block (the sprite is 0.6 tiles wide at scale 0.3: too small for the
-    1/8-tile height field). Tipped back and turned as fitted to the sprite's outline, so its lid,
-    its lit south-west face and its dark east face show."""
-    p = Part()
-    m = kit.T(0.008, -0.04, 0.075) @ kit.R("Z", 32) @ kit.R("X", -23)
-    p.box((0, 0, 0), (0.4, 0.5, 0.37), "concrete_ruin", bevel=0.05, matrix=m)
-    p.box((0.0, -0.25, -0.03), (0.3, 0.02, 0.025), "concrete_ruin_dark", matrix=m)  # mortar joints
-    p.box((0.2, 0.0, -0.03), (0.02, 0.38, 0.025), "concrete_ruin_dark", matrix=m)
-    return p
-
-
 # ---------------------------------------------------------------------------------------------
 # Sulfuric acid geyser and scrap (resources).
 

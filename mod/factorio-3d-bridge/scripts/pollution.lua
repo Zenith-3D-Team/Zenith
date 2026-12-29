@@ -12,6 +12,9 @@ local transport = require("scripts.transport")
 local world = require("scripts.world")
 local rate = require("scripts.rate")
 local map = require("scripts.map")
+local lod = require("scripts.lod")
+local budget = require("scripts.budget")
+local teams = require("scripts.map_teams")
 local puppet = require("scripts.puppet")
 local perf = require("scripts.perf")
 
@@ -29,6 +32,15 @@ if perf.OPTIONS.pol_cache == nil then
   end
 end
 
+-- pol_spread (Compatibility, on): no tick reads much of the map at once. The charted chunks round the square were listed
+-- anew each time all were told (every 2 to 3 minutes on an old save), every chunk of the surface in one tick: 18 to 26 ms
+-- there, more on a larger map. The sweep now goes through the list of chunks the far view keeps up from the chunk events
+-- (lod.lua chunk_list: in storage, so a peer that joins goes on alike), SWEEP_CHUNKS at a time, and asks whether one is
+-- charted only when there is something to tell of it. The square itself is read SQUARE_A_TICK chunks a tick and sent
+-- once it is whole. Off: as before.
+perf.OPTIONS.pol_spread = true
+perf.ORDER[#perf.ORDER + 1] = "pol_spread"
+
 local M = {}
 
 M.counts = { queries = 0, cache_hits = 0, total_skips = 0, delta_skips = 0, idle_skips = 0 }
@@ -44,6 +56,12 @@ local EVENT_SWEEP_INTERVAL = 240
 local SWEEP_LIST_TTL = 1800
 local SWEEP_BATCH = 96
 local MAX_SPARSE = 80
+-- (pol_spread) Chunks of the square a tick, and of the rest each time the sweep is due (one asked whether it is charted
+-- counts as two); no further run of 32 is begun once SWEEP_TELL are to be told, so as many are told at a time as before.
+local SQUARE_A_TICK = 400
+local SWEEP_CHUNKS = 512
+local SWEEP_TELL = 64
+local PRICE = 0.02         -- work units a chunk (rate.lua's price of `pol`)
 -- Factorio's default for map_settings.pollution.min_pollution_to_damage_trees.
 local DEFAULT_DAMAGE = 60
 local pol_pos = { 0, 0 }
@@ -76,6 +94,7 @@ function M.reset()
   end
   s.pol_last = nil
   s.pol_sweep = nil
+  s.pol_job = nil
 end
 
 local function surface_total_zero(surface, share)
@@ -144,7 +163,7 @@ local function sweep_charted(surface, damage, last_sq, share)
   if game.tick < (sw.next_tick or 0) then
     return
   end
-  local gate = perf.on("event_gate")
+  local gate = perf.gate_waits()
   local interval = gate and EVENT_SWEEP_INTERVAL or SWEEP_INTERVAL
   sw.next_tick = game.tick + interval * math.max(1, rate.factor("pol"))
   if share and next(sw.sent) == nil and surface_total_zero(surface, true) then
@@ -220,11 +239,127 @@ local function sweep_charted(surface, damage, last_sq, share)
   end
 end
 
+-- (pol_spread) The sweep: up to SWEEP_CHUNKS of the surface's chunks from where the last one stopped, those outside the
+-- square. Told: a charted chunk whose amount changed since it was last told, as with the list made anew.
+local function sweep_runs(surface, damage, last_sq)
+  local s = storage.f3d
+  local si = surface.index
+  local sw = s.pol_sweep
+  if not sw or sw.si ~= si then
+    sw = { si = si, next_tick = 0, sent = {} }
+    s.pol_sweep = sw
+  end
+  if sw.sent and type(next(sw.sent)) == "string" then
+    sw.sent = {}
+  end
+  if game.tick < (sw.next_tick or 0) then
+    return
+  end
+  local interval = perf.gate_waits() and EVENT_SWEEP_INTERVAL or SWEEP_INTERVAL
+  sw.next_tick = game.tick + interval * math.max(1, rate.factor("pol"))
+  sw.list, sw.idx, sw.list_tick = nil, nil, nil
+  local sent = sw.sent
+  if next(sent) == nil and surface_total_zero(surface, true) then
+    M.counts.total_skips = M.counts.total_skips + 1
+    return
+  end
+  local list = lod.chunk_list(surface)
+  local keys, bits, runs = list.k, list.b, #list.k
+  local at = sw.at or 1
+  if sw.lt ~= list.tick or at > runs then
+    sw.lt, at = list.tick, 1
+  end
+  local c = puppet.get()
+  local force = (c and c.force) or (game.forces and game.forces.player)
+  local get = surface.get_pollution
+  local sparse, n, looked = {}, 0, 0
+  -- (A run at a time; those whose chunks were deleted count too.)
+  while at <= runs and n < SWEEP_CHUNKS and looked < SWEEP_CHUNKS and #sparse < SWEEP_TELL * 3 do
+    local x, y = lod.run_at(keys[at])
+    local left = bits[at]
+    while left > 0 do
+      if left % 2 == 1 and not in_square(x, y, last_sq) then
+        n = n + 1
+        pol_pos[1], pol_pos[2] = x * 32 + 16, y * 32 + 16
+        local v = math.floor(get(pol_pos) + 0.5)
+        local key = (x + 131072) * 262144 + (y + 131072)
+        local prev = sent[key] or 0
+        if v ~= prev and (v >= 1 or prev > 0) then
+          n = n + 1
+          if not force or map.chunk_charted(surface, force, x, y) then
+            local k = #sparse
+            sparse[k + 1], sparse[k + 2], sparse[k + 3] = x, y, math.max(0, v)
+            sent[key] = v >= 1 and v or nil
+          end
+        elseif v >= 1 then
+          M.counts.delta_skips = M.counts.delta_skips + 1
+        end
+      end
+      left = math.floor(left / 2)
+      x = x + 1
+    end
+    at, looked = at + 1, looked + 1
+  end
+  sw.at = at
+  M.counts.queries = M.counts.queries + n
+  budget.commit(math.ceil(n * PRICE), "pol")
+  if #sparse > 0 then
+    transport.send_now({ t = "pols", si = si, md = math.floor(damage + 0.5), l = sparse })
+  end
+end
+
+-- (pol_spread) The square being read, storage.f3d.pol_job = { si, cx, cy, w, md, l (what is read, row by row), any }: the
+-- next SQUARE_A_TICK chunks of it, sent when the last is in.
+local function read_square(s, surface)
+  local job = s.pol_job
+  local w, l = job.w, job.l
+  local get, at = surface.get_pollution, #l
+  local last = math.min(w * w, at + SQUARE_A_TICK)
+  local cx, cy = job.cx, job.cy
+  M.counts.queries = M.counts.queries + last - at
+  if at > 0 then  -- (the first part: rate.read, below)
+    budget.commit(math.ceil((last - at) * PRICE), "pol")
+  end
+  for i = at, last - 1 do
+    local x, y = cx + i % w, cy + math.floor(i / w)
+    pol_pos[1], pol_pos[2] = x * 32 + 16, y * 32 + 16
+    local v = math.floor(get(pol_pos) + 0.5)
+    if v > 0 and teams.unknown(surface, x, y) then
+      v = 0
+    elseif v > 0 then
+      job.any = true
+    end
+    l[i + 1] = v
+  end
+  if last < w * w then
+    return
+  end
+  s.pol_job = nil
+  if job.any then
+    transport.send_now({ t = "pol", si = job.si, cx = cx, cy = cy, w = w, l = l, md = job.md })
+  else
+    if s.pol_last then
+      s.pol_last.w = 0
+    end
+    transport.send_now({ t = "pol", si = job.si, w = 0 })
+  end
+end
+
 function M.tick()
   local s = storage.f3d
   local f = s.focus
   local surface = world.surface()
   local share = perf.on("pol_cache")
+  local spread = perf.on("pol_spread")
+  local job = s.pol_job
+  if job then
+    if not spread or job.si ~= surface.index or f.r <= 0 then
+      s.pol_job, s.pol_last = nil, nil  -- (read afresh)
+    else
+      read_square(s, surface)
+      return
+    end
+  end
   local fx, fy = math.floor(f.x / 32), math.floor(f.y / 32)
   local last = s.pol_last
   local due = rate.due("pol", INTERVAL)
@@ -273,6 +408,12 @@ function M.tick()
       rate.read("pol", w * w)
       s.pol_last = { tick = game.tick, fx = fx, fy = fy, cx = cx, cy = cy, w = 0, si = surface.index }
       transport.send_now({ t = "pol", si = surface.index, w = 0 })
+    elseif spread then
+      rate.read("pol", SQUARE_A_TICK)
+      s.pol_last = { tick = game.tick, fx = fx, fy = fy, cx = cx, cy = cy, w = w, si = surface.index }
+      s.pol_job = { si = surface.index, cx = cx, cy = cy, w = w, md = math.floor(damage + 0.5), l = {} }
+      read_square(s, surface)
+      return
     else
       local l = share and pol_l_buf or {}
       local ln, any = 0, false
@@ -281,7 +422,9 @@ function M.tick()
         local cj = cy + j
         for i = 0, w - 1 do
           local v = sample_chunk(surface, si, cx + i, cj, share, false)
-          if v > 0 then
+          if v > 0 and teams.unknown(surface, cx + i, cj) then
+            v = 0
+          elseif v > 0 then
             any = true
           end
           ln = ln + 1
@@ -306,7 +449,11 @@ function M.tick()
   end
 
   if not disabled then
-    sweep_charted(surface, damage, s.pol_last, share)
+    if spread then
+      sweep_runs(surface, damage, s.pol_last)
+    else
+      sweep_charted(surface, damage, s.pol_last, share)
+    end
   end
 end
 

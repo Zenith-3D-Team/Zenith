@@ -268,6 +268,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.run_all and not args.check_drift and not args.simulate_drift:
         ap.error("Specify at least one of --run-all, --check-drift, or --simulate-drift")
+    if args.run_all:
+        from tools import test_telemetry
+        test_telemetry.refuse_if_locked()
 
     try:
         rc, payload = run_registry(

@@ -95,6 +95,11 @@ public:
 	int32_t entity_count() const;
 	int32_t chunk_count() const;
 	PackedInt64Array chunk_entities(int32_t cx, int32_t cy) const;
+	// A chunk's entities of these prototypes: [prototype, x, y (1/256 tile), direction, ...]. Hidden ones left out.
+	PackedInt32Array chunk_things(int32_t cx, int32_t cy, const PackedInt32Array &protos) const;
+	// For each of the places [x, y, ...] (1/256 tile) the nearest entity of these prototypes less than `reach` away:
+	// [prototype, x, y, ...], prototype 0 where there is none. Hidden ones left out.
+	PackedInt32Array nearest_things(const PackedInt32Array &places, const PackedInt32Array &protos, int32_t reach) const;
 
 	// Spatial queries & pickers
 	int64_t pick_point(double x, double z) const;
@@ -118,7 +123,7 @@ public:
 			const Vector2i &new_center, int32_t new_radius) const;
 	Array sub_shift_rows(const Vector2i &old_center, const Vector2i &new_center,
 			int32_t radius, const Array &sub_rows) const;
-	PackedInt32Array sub_prio_order(int32_t radius, int32_t sector, const Vector2i &lead);
+	PackedInt32Array sub_prio_order(int32_t radius, int32_t sector, const Vector2i &lead, bool walk_mode = true);
 	Array sub_square_rows(const Vector2i &center, int32_t radius, const Array &row_grid) const;
 	Dictionary lod_band_sweep(const Vector2i &center, int32_t lo, int32_t hi,
 			int32_t start_ring, int32_t start_pos, int32_t max_cells,

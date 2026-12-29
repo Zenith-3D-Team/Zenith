@@ -39,11 +39,13 @@ local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local perf = require("scripts.perf")
+local teams = require("scripts.map_teams")
 local write = require("scripts.belt_sim_write")
 local options = require("scripts.belt_sim_options")
 local sim_read = require("scripts.belt_sim_read")
 local sim_watch = require("scripts.belt_sim_watch")
 local sim_scan = require("scripts.belt_sim_scan")
+local requeue = require("scripts.belt_sim_requeue")
 
 local M = {}
 -- Helpers and cold constants kept in one table (Lua 5.2's 200-local limit).
@@ -137,8 +139,11 @@ H.PACE_MIN_CALLS = 16
 H.SCAN_EVERY = 64
 -- Lanes a `bre` may ask for at once.
 H.BRE_MAX = 512
--- Lanes asked for again that may wait for their turn (bre_cap) at once.
-H.BRE_KEEP = 2048
+-- Lanes asked for again that may wait for their turn (bre_cap) at once. Three quarters of a power of two, never one itself:
+-- once the queue is full each lane asked for drops the oldest, and Lua gives a table just the power of two its live
+-- entries need. At 2048 it had no room to spare, so every one of these inserts built the queue's four tables anew (0.4 ms):
+-- a client asking for 10,000 lanes in one frame stopped the game for 5 seconds.
+H.BRE_KEEP = 1536
 
 -- What has been read and checked, since loading: module-local, for /c probes and tests.
 M.counts = { checked = 0, changed = 0, quiet = 0, flow = 0, scan_moved = 0, scan_dirty = 0, scan_other = 0, read = 0, loaded = 0, meta = 0, pc = 0, dl = 0, of = 0, scans = 0, items = 0 }
@@ -432,10 +437,24 @@ local function drill_progress(e)
   return m + e.bonus_mining_progress, m
 end
 
+-- (hand_keep) An inserter's hand, asked of the stack kept from last time: measured in 2.1, it goes on showing what the hand
+-- holds while the inserter stands, at a tenth of the time, and `held_stack` makes a new game object at every read. By actor,
+-- weak; never saved.
+local hands = setmetatable({}, { __mode = "k" })
+local function hand_count(e, a)
+  local stack = hands[a]
+  if not (stack and e.valid and stack.valid) then
+    stack = e.held_stack
+    hands[a] = stack
+    M.counts.hand_new = (M.counts.hand_new or 0) + 1
+  end
+  return stack.valid_for_read and stack.count or 0
+end
+
 -- The actor's value now, or nil when it is gone (or can't be read); a drill's mining progress alone
 -- second.
 local function actor_value(a)
-  local ok, v, m = pcall(a[4] and drill_progress or held_count, a[1])
+  local ok, v, m = pcall(a[4] and drill_progress or O.hand_keep and hand_count or held_count, a[1], a)
   if ok then
     return v, m
   end
@@ -666,6 +685,43 @@ local function targets_of(b, surface, x, y)
   return t, units
 end
 
+-- One actor of bs.retry looked at (retry_targets). Returns the units.
+local function retry_one(b, surface, u, ent, now)
+  local r = b.retry
+  local units = 0
+  local e = ent[1]
+  if not e.valid then
+    r[u] = nil
+  else
+    -- (Only the ends that had no target: one whose other end is a belt already isn't touched again.)
+    local open, belt = false, nil
+    for x, drop in ipairs({ false, true }) do
+      if ent[3 + x] then
+        local tg, none = target_of(surface, e, drop)
+        units = units + TARGET_UNITS
+        ent[3 + x] = none
+        open = open or none
+        if tg and BELTISH[tg.type] then
+          belt = belt or tg
+        end
+      end
+    end
+    if belt then
+      -- (A belt not loaded yet came without an event: a scan to find it, as for one built.)
+      M.counts.retry_found = (M.counts.retry_found or 0) + 1
+      local p = e.position
+      b.dirty = b.dirty or {}
+      b.dirty[#b.dirty + 1] = { e.surface.index, p.x, p.y, u, not (belt.unit_number and b.belts[belt.unit_number]) }
+      r[u] = nil
+    elseif open then
+      retry_at(b, u, ent, now + H.RETRY_TICKS)
+    else
+      r[u] = nil
+    end
+  end
+  return units
+end
+
 -- (target_spots) The actors bs.retry holds whose look is due: one that has a belt at an end now (laid without
 -- an event, or the game set its target since) is taken as touched, so its chunk's targets are read again and
 -- the belts round it loaded again next round (forget_touched; a scan too when that belt isn't loaded). One whose
@@ -677,6 +733,20 @@ local function retry_targets(b)
     return 0
   end
   local now = game.tick
+  if not b.retry_ok then
+    -- (Once, a save from an older bridge: those an error left in no queue.)
+    b.retry_ok = true
+    local us = {}
+    for u, ent in pairs(r) do
+      if ent[3] <= now and not q[ent[3]] then
+        us[#us + 1] = u
+      end
+    end
+    table.sort(us)
+    for i, u in ipairs(us) do
+      retry_at(b, u, r[u], now + 1 + i % H.RETRY_TICKS)
+    end
+  end
   local from = b.retry_from or now
   b.retry_from = now + 1
   local ticks = {}
@@ -713,35 +783,12 @@ local function retry_targets(b)
         else
           n = n + 1
           units = units + TARGET_UNITS
-          local e = ent[1]
-          if not e.valid then
-            r[u] = nil
+          local ok, x = requeue.run(b, "target", u, retry_one, b, surface, u, ent, now)
+          if ok then
+            units = units + x
           else
-            -- (Only the ends that had no target: one whose other end is a belt already isn't touched again.)
-            local open, belt = false, nil
-            for x, drop in ipairs({ false, true }) do
-              if ent[3 + x] then
-                local tg, none = target_of(surface, e, drop)
-                units = units + TARGET_UNITS
-                ent[3 + x] = none
-                open = open or none
-                if tg and BELTISH[tg.type] then
-                  belt = belt or tg
-                end
-              end
-            end
-            if belt then
-              -- (A belt not loaded yet came without an event: a scan to find it, as for one built.)
-              M.counts.retry_found = (M.counts.retry_found or 0) + 1
-              local p = e.position
-              b.dirty = b.dirty or {}
-              b.dirty[#b.dirty + 1] = { e.surface.index, p.x, p.y, u, not (belt.unit_number and b.belts[belt.unit_number]) }
-              r[u] = nil
-            elseif open then
-              retry_at(b, u, ent, now + H.RETRY_TICKS)
-            else
-              r[u] = nil
-            end
+            retry_at(b, u, ent, now + x)
+            requeue.say()
           end
         end
       end
@@ -886,6 +933,9 @@ local function queue_bre(b, q)
     if O.bre_bump and cap_n > 0 then
       cap_n = math.max(cap_n, floor(n / 8))
     end
+    if b.bre_fit then
+      cap_n = cap_n > 0 and math.min(cap_n, b.bre_fit) or b.bre_fit
+    end
     if H.fsr and cap_n > 0 then
       local flat, tiers = {}, {}
       while true do
@@ -950,6 +1000,9 @@ local function queue_bre(b, q)
       -- (bre_bump) A long queue is served faster: an eighth of it an update, at least bre_cap.
       cap_n = math.max(cap_n, floor((#queue - head + 1) / 8))
     end
+    if b.bre_fit then
+      cap_n = cap_n > 0 and math.min(cap_n, b.bre_fit) or b.bre_fit
+    end
     local last = #queue
     if cap_n > 0 and last - head + 1 > cap_n then
       last = head + cap_n - 1
@@ -1011,10 +1064,12 @@ local function queue_bre(b, q)
     if b.scan and #groups > 1 then
       local idx = b.scan.idx
       local gidx = {}
+      local marks = b.bre_left
       for _, g in ipairs(groups) do
         local best = math.huge
         for x = 2, #g do
-          local j = idx[floor((g[x] - 1) / LANE_KEYS)]
+          -- (bre_keep_left: what the last round left goes first, however far off: nearer asks can't hold it back again.)
+          local j = marks and marks[g[x]] and 0 or idx[floor((g[x] - 1) / LANE_KEYS)]
           if j and j < best then
             best = j
           end
@@ -1197,7 +1252,7 @@ local function make_queue(b, fr)
       q[#q + 1] = { 7, fsb.near_a }
     end
     if #fsb.near_w > 0 then
-      q[#q + 1] = { 3, fsb.near_w }
+      q[#q + 1] = { 3, H.watch_turn(b, fsb.near_w), nil, turn = true }
     end
     for _, kq in ipairs(H.fs_quotas(fsb, H.fs_period or 6)) do
       q[#q + 1] = { 10, kq[1], kq[2] }
@@ -1207,7 +1262,7 @@ local function make_queue(b, fr)
       q[#q + 1] = { 7, ftier.near_a }
     end
     if #ftier.near_w > 0 then
-      q[#q + 1] = { 3, ftier.near_w }
+      q[#q + 1] = { 3, H.watch_turn(b, ftier.near_w), nil, turn = true }
     end
     if #ftier.units > 0 then
       q[#q + 1] = { 9, ftier.units }
@@ -1254,7 +1309,7 @@ local function make_queue(b, fr)
   -- what is sent are checked on the update's tick: check_edges).
   local w = not ftier and raw_w or {}
   if #w > 0 then
-    q[#q + 1] = { 3, w }
+    q[#q + 1] = { 3, H.watch_turn(b, w), nil, turn = true }
   end
   -- (ins_driven: the belts a hand took from or put on lately, watched as before for their window, by unit number.)
   if b.iwin and ins_driven() then
@@ -2272,7 +2327,7 @@ local function actor_check(b, unit, period, p, due_bypass)
   M.counts.acted = (M.counts.acted or 0) + 1
   -- (ins_driven: the hand's count up is a take off its pickup belt, down a put on its drop belt. A belt watched for
   -- inserters alone is read now for the end that acted; any other is woken for both, as before.)
-  local u_out, x_out = H.acted(b, a, v > was, v < was, now - prev, p)
+  local u_out, x_out = H.acted(b, a, v > was, v < was, now - prev, p, was)
   ACTQ.after_acted(b, unit, a, v, now, mp, prev_t, v > was, v < was, was_mp)
   return u_out, x_out
 end
@@ -2282,8 +2337,9 @@ function ACTQ.drain(b, now, period, p)
   if not qt or #qt == 0 or qt[#qt] > now then
     return 0
   end
-  if not b.act_ran then
-    b.act_ran = {}
+  -- (Only this tick's entries are read: begun again now and then, not to keep every actor there ever was.)
+  if not b.act_ran or now - (b.act_ran_t or 0) >= 600 then
+    b.act_ran, b.act_ran_t = {}, now
   end
   local ran = b.act_ran
   local pop_cap = options.actq_cap()
@@ -2320,11 +2376,17 @@ function ACTQ.drain(b, now, period, p)
                   b.act_belt[due.belt_u] = nil
                 end
               end
-              units = units + (actor_check(b, u, period, p, true) or 0)
+              local ok, r = requeue.run(b, "hand", u, actor_check, b, u, period, p, true)
+              if ok then
+                units = units + (r or 0)
+              else
+                ACTQ.schedule(b, u, now + r, due.belt_u, due.kind)
+              end
               ran[u] = now
               if H.sync_poll_actor and b.actors[u] then
                 H.sync_poll_actor(b, u)
               end
+              requeue.say()
             end
           end
         end
@@ -2334,10 +2396,26 @@ function ACTQ.drain(b, now, period, p)
   return units
 end
 
+-- (requeue.look) A hand or drill past due whose tick's list is gone: due next tick. (Those over the cap have a list.)
+local function hand_lost(b, u, now)
+  local due = b.act_due[u]
+  if due and due.t <= now and not (b.act_q and b.act_q[due.t]) then
+    ACTQ.schedule(b, u, now + 1, due.belt_u, due.kind)
+    return true
+  end
+  return false
+end
+
+function ACTQ.look(b, now)
+  if b.act_due then
+    requeue.look(b, "act_li", b.alist, hand_lost, now)
+  end
+end
+
 -- What an actor's take (took) or put did, dt ticks since its last check (actor_check; sched_mach's checks): its belts
 -- woken, or under ins_driven a belt watched for inserters alone read now for the end that acted. Returns the units
 -- and the extra units.
-function H.acted(b, a, took, put, dt, p)
+function H.acted(b, a, took, put, dt, p, was)
   local driven = not a[4] and ins_driven()
   local units, extra = ACTOR_UNITS, 0
   -- (hand_puts: the client is sent the hand's swing instead; the belt's read is left out unless one is due,
@@ -2345,7 +2423,7 @@ function H.acted(b, a, took, put, dt, p)
   local by_hand, skip_take, skip_put = false, false, false
   if not a[4] and H.hand.on() and not put_told(a) then
     by_hand = true
-    skip_take, skip_put = H.hand.acted(b, a, took, put, dt)
+    skip_take, skip_put = H.hand.acted(b, a, took, put, dt, was)
   end
   for k = 2, 3 do
     local u = a[k]
@@ -2449,7 +2527,7 @@ local function step_asked(b, v, p)
             local packed = l2_n > 0 and (l2_n == 1 or l2_pn - l2_p1 == 64 * (l2_n - 1))
             local fm_fu, fm_bu = 0, 0
             if l2_n > 0 and lv == 3 and H.grad then
-              local ok3, f_name, f_cnt, b_name, b_cnt = H.grad.probe_l3_ends(lines[i], l2_n, true)
+              local ok3, f_name, f_cnt, b_name, b_cnt = H.grad.probe_l3_ends(lines[i], l2_n, true, f, l2_tot)
               if not ok3 then
                 clean = false
               elseif type(lr[17]) == "number" and lr[17] > 0 then
@@ -2464,7 +2542,7 @@ local function step_asked(b, v, p)
               if not H.front_moved then
                 clean = false
               else
-                local shifted, sfu, sbu, contents = H.front_moved(lines[i], lr, f, unit, i)
+                local shifted, sfu, sbu, contents = H.front_moved(lines[i], lr, f, unit, i, true)
                 units = units + l2_n * H.ITEM_UNITS
                 lr[12] = now
                 fm_contents = contents
@@ -2534,6 +2612,13 @@ local function step_asked(b, v, p)
       end
     else
       units = units + 1
+      -- (bre_gone) A lane asked for that isn't loaded, and not about to be (no scan yet, or in the scan's square): gone here.
+      -- One being made has its idx only once it is through: until then it may hold the lane, and the client asks again.
+      local making = b.scanning
+      if not rec and O.bre_gone and p and b.scan and not b.scan.idx[unit] and not (making and (not making.idx or making.idx[unit])) then
+        p.dl[#p.dl + 1] = S(key)
+        M.counts.bre_gone = (M.counts.bre_gone or 0) + 1
+      end
     end
   end
   local c = storage.f3d and storage.f3d.client
@@ -2559,7 +2644,7 @@ local function step_asked(b, v, p)
   return units, extra
 end
 
-local function splitter_is_far(b, rec, st)
+local function splitter_is_far(b, rec, st, v)
   -- (fs_bands: a far splitter is checked at its band's rate, its holds and hints off from fs_tails_band: do_step's far.)
   if H.fs or not O.splitter_tier or (st ~= "splitter" and st ~= "lane-splitter") then
     return false
@@ -2568,7 +2653,49 @@ local function splitter_is_far(b, rec, st)
   if not (f and type(rec[2]) == "number" and type(rec[3]) == "number") then
     return false
   end
-  return math.max(math.abs(rec[2] - f.x), math.abs(rec[3] - f.y)) > (tonumber(O.splitter_near) or 56)
+  if v and H.ahead.has(b, v) then
+    return false
+  end
+  return math.max(math.abs(rec[2] - f.x), math.abs(rec[3] - f.y)) > options.splitter_near()
+end
+
+-- (sx_leave_now) The splitters that went out of view with a front still told get their check in the same update: it lets the
+-- fronts go and reads the lanes with it (do_step_watch's leaving). Before, each waited for its own turn, which past the view comes
+-- at the far belts' rate: at levels 2 and 3 with a small work budget half of them held on for 12 to 23 ticks, one in ten for
+-- 70 to 96, some for 250, and the belt after them ran empty meanwhile. Only when the view moved, LEAVE_MOST an update (a jump:
+-- the rest in the next ones). The keys sorted: storage tables' pairs order can differ between peers.
+H.LEAVE_MOST = 48
+function H.leave_view(b, p, period)
+  local f = storage.f3d and storage.f3d.focus
+  if not (O.sx_leave_now and p and b.sxp and f) then
+    return 0
+  end
+  local near = options.splitter_near()
+  local at = b.lv
+  if at and math.abs(at[1] - f.x) < 1 and math.abs(at[2] - f.y) < 1 and at[3] == near then
+    return 0
+  end
+  local units, seen, spent = {}, {}, 0
+  for k in pairs(b.sxp) do
+    spent = spent + 0.1
+    local u = floor(k / 2)
+    if not seen[u] then
+      seen[u] = true
+      local rec = b.belts[u]
+      if rec and rec[1] and rec[1].valid and splitter_is_far(b, rec, rec[1].type, u) then
+        units[#units + 1] = u
+      end
+    end
+  end
+  table.sort(units)
+  for i = 1, math.min(#units, H.LEAVE_MOST) do
+    local u = units[i]
+    local rec = b.belts[u]
+    spent = spent + (H.do_step_watch(b, rec, u, p, period, true) or 0)
+    M.counts.sx_left_now = (M.counts.sx_left_now or 0) + 1
+  end
+  b.lv = #units <= H.LEAVE_MOST and { f.x, f.y, near } or nil
+  return spent
 end
 
 local function splitter_held(b, unit, t, far)
@@ -2781,6 +2908,7 @@ local function step_watch(b, belt, v, rec, p, far, leaving_hold)
           units = units + u
           if sxp then
             H.sxp_leave(b, v, side, p, id0, id1)
+            H.let_off(b, v, side)
           end
           -- (split_quiet / split_learn: the client was told a crossing of this side.)
           if O.split_quiet or (O.split_learn and splitq_active) then
@@ -2816,8 +2944,13 @@ local function step_watch(b, belt, v, rec, p, far, leaving_hold)
       for i = 1, #lines do
         local lr = b.lanes[v * LANE_KEYS + i]
         if lr then
+          -- (One lane that doesn't stand keeps the whole belt watched: the rest needn't be looked at.)
+          if (lr[7] or 0) < qa then
+            due = now
+            break
+          end
           local qt = H.quiet_for(rec, lr)
-          if qt > 0 and (lr[7] or 0) >= qa and not (O.checkpoints and H.checkpoint_lane(rec, belt, i, lines)) and not H.crossing_lane(b, v, i, lines) then
+          if qt > 0 and not (O.checkpoints and H.checkpoint_lane(rec, belt, i, lines)) and not H.crossing_lane(b, v, i, lines) then
             local d = lr[6] + qt
             if d < due then
               due = d
@@ -2970,7 +3103,10 @@ local function do_step_watch(b, rec, v, p, period, far)
     return 0.2
   end
   local is_sp = st == "splitter" or st == "lane-splitter"
-  local sp_far = far or splitter_is_far(b, rec, st)
+  if far and is_sp and H.ahead.has(b, v) then
+    far = false
+  end
+  local sp_far = far or splitter_is_far(b, rec, st, v)
   local leaving_hold = false
   if is_sp and sp_far and p then
     leaving_hold = rec.sh0 or rec.sh1 or H.sxp_holding(b, v)
@@ -3028,6 +3164,8 @@ local function do_step_watch(b, rec, v, p, period, far)
   end
   return step_watch(b, belt, v, rec, p, sp_far, leaving_hold)
 end
+
+H.do_step_watch = do_step_watch
 
 local function do_step(b, kind, v, p, period, far)
   if kind == 7 then
@@ -3155,7 +3293,8 @@ do
           units = units + H.next_check(b, unit, p, "next_fix")
         end
         for i = 1, #lines do
-          if H.exit_line(belt, i) and (not O.lane_next or H.lane_out(b, rec, unit, i, belt)) then
+          -- (The record's answer first, the game's after: most of a belt's lines don't lead out.)
+          if (not O.lane_next or H.lane_out(b, rec, unit, i, belt)) and H.exit_line(belt, i) then
             local lr = b.lanes[unit * LANE_KEYS + i]
             if not (dedup and lr and lr[5] == now) then
               units = units + H.watch_lane(b, belt, unit, i, lines, p, nil, nil, nil, true)
@@ -3439,7 +3578,7 @@ local function built_now(b, p, cap)
               ring = math.huge
             end
           end
-          if ring < lim and (not seen or seen(x, y)) then
+          if ring < lim and (not seen or seen(x, y)) and not teams.hides(e) then
             -- A loaded belt on its tiles whose entity is gone: what it replaced.
             local box = e.bounding_box
             local at = b.at
@@ -3503,7 +3642,16 @@ local function built_now(b, p, cap)
     local rec = b.belts[u]
     if rec then
       if rec[1].valid then
-        units = units + H.load_belt(b, rec[1], u, rec[2], rec[3], p)
+        local ok, x = requeue.run(b, "load", u, H.load_belt, b, rec[1], u, rec[2], rec[3], p)
+        if ok then
+          units = units + x
+        else
+          -- (Tried with the next ones, three times; the rest of the list goes on.)
+          if x < 4 * requeue.DELAY then
+            b.reload[#b.reload + 1] = u
+          end
+          requeue.say()
+        end
       else
         H.drop_belt(b, u, p)
       end
@@ -3533,7 +3681,7 @@ local function steady_units(b, period)
   if perf.on("bs_budget_yield") then
     local r = mp.belt_level()
     if perf.on("call_pace") then
-      local pl = options.pace_level()
+      local pl = options.view_level(options.pace_level())
       if pl >= 3 then
         local cap = math.max(200, floor(budget.limit() * UNITS_PER_BUDGET_UNIT * 0.45))
         u = math.min(u, cap)
@@ -3599,11 +3747,12 @@ function H.refresh_thin(b, clip_fs)
 end
 
 local function start_round(b, s, r)
-  local round = { v = 2, start = game.tick, units = 0, loaded = 0, fast = 0 }
+  local round = { v = H.ROUND_V, start = game.tick, units = 0, loaded = 0, fast = 0 }
   b.round = round
   if not (pays[s] and pays[s].id == round.start) then
     pays[s] = H.new_payload(round.start)
   end
+  H.round_fields(round, pays[s])
   local t0 = profile.start()
   if not O.built_now then
     b.fresh = nil
@@ -3625,6 +3774,7 @@ local function start_round(b, s, r)
       lead_moving = true
     end
   end
+  H.team_watch(b)
   local sc = b.scan
   -- (scan_step: once it moved max(scan_step_min, r / 12) tiles with scan_step_wide, else max(1, r / 32).)
   local step = 1
@@ -3685,6 +3835,67 @@ local function start_round(b, s, r)
   return round
 end
 
+-- (bre_keep_left) The asked lanes a round that ended early (a small budget, Hold 60) didn't come to: back at the queue's head,
+-- in the order asked, so they go before every later ask (queue_bre puts their groups first too: b.bre_left). They were
+-- forgotten, and the client asks again only after 30 to 120 ticks, four times at most. A lane read in full since the round
+-- began isn't kept, nor what the queue has no room for (BRE_KEEP): it pushes nothing out and never grows past that.
+-- The next round takes three quarters of what this one managed (b.bre_fit): the asked lanes stand before the watched belts,
+-- which would get nothing till the last ask was served.
+H.BRE_FIT_MIN = 16
+function H.bre_put_back(b, round, q)
+  b.bre_left, b.bre_fit = nil, nil
+  if not O.bre_keep_left then
+    return
+  end
+  for i = round.i, #q do
+    if q[i][1] == 2 then
+      local groups, left, done = q[i][2], {}, 0
+      local from = i == round.i and round.j or 1
+      for j = 1, from - 1 do
+        done = done + #groups[j] - 1
+      end
+      for j = from, #groups do
+        for x = 2, #groups[j] do
+          local key = groups[j][x]
+          local lr = b.lanes[key]
+          if b.bre[key] == nil and not (lr and (lr[5] or -1) >= round.start) then
+            left[#left + 1] = key
+          end
+        end
+      end
+      local coal = b.breq_hi ~= nil
+      local head = not coal and (b.breh or 1) or nil
+      local n = coal and (b.bre_n or 0) or #(b.breq or {}) - head + 1
+      local most = math.min(#left, math.max(0, H.BRE_KEEP - n))
+      if most <= 0 then
+        return
+      end
+      local marks = {}
+      b.bre_left, b.bre_fit = marks, math.max(H.BRE_FIT_MIN, floor(done * 3 / 4))
+      M.counts.bre_put_back = (M.counts.bre_put_back or 0) + most
+      if coal then
+        for x = most, 1, -1 do
+          local key = left[x]
+          b.bre_seq_n = (b.bre_seq_n or 0) + 1
+          b.bre[key], b.bre_seq[key], marks[key] = "hi", b.bre_seq_n, true
+          H.bre_push_front(b.breq_hi, key, b.bre_seq_n)
+        end
+        b.bre_n = n + most
+      else
+        local queue = {}
+        for x = 1, most do
+          queue[x], b.bre[left[x]], marks[left[x]] = left[x], true, true
+        end
+        for x = head, head + n - 1 do
+          queue[#queue + 1] = b.breq[x]
+        end
+        b.breq, b.breh = queue, 1
+      end
+      return
+    end
+  end
+end
+
 local function finish_round(b, round, q, p, period)
   local r0 = M.counts.read
   round.units = round.units + H.check_edges(b, p)
@@ -3707,6 +3918,8 @@ local function finish_round(b, round, q, p, period)
   if sc and sc.near and fr > sc.near then
     fr = sc.near
   end
+  H.let_again(b, p)
+  H.bre_put_back(b, round, q)
   if p then
     local t = profile.start()
     emit(b, p, period, fr, round.units - round.loaded, unloaded)
@@ -3729,6 +3942,17 @@ local function finish_round(b, round, q, p, period)
   local acc = M.counts
   acc.acc_rounds = (acc.acc_rounds or 0) + 1
   -- (fs_bands, measured only: band 0's checks done, each far band's share left undone: /f3d-bs bands.)
+  -- (sx_turns: where the watched belts' checks stopped, for the next update to go on from: H.watch_turn.)
+  for i = 1, #q do
+    if q[i].turn then
+      if i < round.i then
+        b.wleft = nil
+      elseif i == round.i then
+        b.wleft = q[i][2][round.j or 1]
+      end
+      break
+    end
+  end
   local fsb = H.fs and b.fsb
   if fsb then
     for i = 1, #q do
@@ -3740,7 +3964,7 @@ local function finish_round(b, round, q, p, period)
           local mk = FS_MISS_KEY[seg[2]] or ("fs_miss" .. seg[2])
           acc[mk] = (acc[mk] or 0) + seg[3] - done
         end
-      elseif (kind == 3 and seg[2] == fsb.near_w) or (kind == 7 and seg[2] == fsb.near_a) then
+      elseif (kind == 3 and seg.turn) or (kind == 7 and seg[2] == fsb.near_a) then
         local done = i < round.i and #seg[2] or (i == round.i and (round.j or 1) - 1 or 0)
         acc.fs_c0 = (acc.fs_c0 or 0) + done
       end
@@ -3765,13 +3989,21 @@ local function finish_round(b, round, q, p, period)
 end
 
 function M.tick_with_viewer()
-  if not H.viewer.start(H) then return M.tick() end
+  if not H.viewer.start(H) then
+    M.tick()
+    return H.share_close()
+  end
   M.tick()
+  H.share_close()
   H.viewer.finish(H)
 end
 
 function M.tick()
   H.pays = pays
+  H.clear_marks()
+  H.clear_seen()
+  H.cert.reset()
+  H.x_ok = true
   options.read_options()
   perf.sync()
   -- (split_quiet off: no splitter last-set ticks kept in storage, belt_sim_splitq.lua.)
@@ -3792,6 +4024,9 @@ function M.tick()
     end
     s.bs, pays[s] = nil, nil
     clear_spool()
+    if s.pb_live or s.pb_stop then
+      H.play.tick(nil)
+    end
     return
   end
   -- (send_cap: the last update's parts still waiting go first, under the cap.)
@@ -3873,8 +4108,8 @@ function M.tick()
   H.cert.begin(b)
   -- A new round: the steady work's queue; a new scan when one is wanted and none is being made.
   local round = b.round
-  if round and round.v ~= 2 then
-    -- (A round from a save made before the queue was segments: started again.)
+  if round and round.v ~= H.ROUND_V then
+    -- (A round from an older bridge's save: started again, on every peer.)
     round, b.round = nil, nil
   end
   if not round then
@@ -3947,6 +4182,7 @@ function M.tick()
     fast = fast + ACTQ.drain(b, game.tick, period, p)
     profile.stop("bs.actq", td)
   end
+  ACTQ.look(b, game.tick)
   -- (built_now: belts built, turned, replaced or removed since the last tick, on this tick. Counted as first
   -- loads are, outside the steady work the bound and the next round's share go by.)
   if O.built_now and (b.fresh or b.dirty) then
@@ -3956,10 +4192,11 @@ function M.tick()
     profile.stop("bs.built", tb)
     round.units = round.units + built
     round.loaded = round.loaded + built
-    if O.near_spool and not due and built > 0 and p and (#p.lm > 0 or #p.sl > 0 or #p.dl > 0 or #p.of > 0) then
+    if O.near_spool and not due and built > 0 and p and (round.lm or round.sl or #p.dl > 0 or #p.of > 0) then
       local live = { id = p.id, lm = p.lm, sl = p.sl, qu = p.qu, sp = p.sp or {}, pc = {}, pf = p.pf and {} or nil, dl = p.dl, of = p.of, ew = {}, sh = {}, sx = {},
         lgk = p.lgk }
       p.lm, p.sl, p.qu, p.sp, p.dl, p.of, p.lgk = {}, {}, {}, {}, {}, {}, nil
+      H.round_fields(round, p)
       local fr_now = H.loaded_edge(b)
       local sc_now = b.scan
       local edge_now = sc_now and math.min(sc_now.r, b.edge or sc_now.r) or 0
@@ -3971,12 +4208,19 @@ function M.tick()
       emit(b, live, period, fr_now, 0, unloaded_now, true, cap_left)
     end
   end
+  -- (playback: the lanes near the focus whose turn it is, read whole every tick, belt_playback.lua. After the belts
+  -- built or removed this tick, before the rest reads: what it read is not read again.)
+  if O.playback or b.pb or s.pb_live or s.pb_stop then
+    local tpb = profile.start()
+    H.play.tick(b)
+    profile.stop("bs.play", tpb)
+  end
   local steady = steady_units(b, period)
   local burst = H.DUE_BURST
   if perf.on("bs_budget_yield") then
     local bl = mp.belt_level()
     if perf.on("call_pace") then
-      bl = options.pace_level()
+      bl = options.view_level(options.pace_level())
       if bl >= 3 then
         burst = 1.15
       elseif bl == 2 then
@@ -4024,11 +4268,17 @@ function M.tick()
     end
     profile.stop("bs.scan", t)
   end
-  if O.take_slice and (b.drop_q or b.prune) then
-    H.prune_step(b, p)
-  elseif not O.take_slice and (b.drop_q or b.prune) then
-    while b.drop_q or b.prune do
+  if b.drop_q or b.prune then
+    local tpr = profile.active and profile.accum_start("bs.prune") or nil
+    if O.take_slice then
       H.prune_step(b, p)
+    else
+      while b.drop_q or b.prune do
+        H.prune_step(b, p)
+      end
+    end
+    if tpr then
+      profile.accum_stop("bs.prune", tpr)
     end
   end
   local loaded = 0
@@ -4194,6 +4444,10 @@ function M.tick()
     end
   end
   H.x_ok = true
+  if due then
+    spent = spent + H.ahead.step(b, p, period)
+    spent = spent + H.leave_view(b, p, period)
+  end
   -- (sxp_fine: splitters whose packed rows hold a front are checked again every sxp_fine ticks between the round's
   -- checks, so a front that crossed is seen within them, not within the update; belt_sim_watch.lua sxp_fine_units.)
   local nf = floor(tonumber(O.sxp_fine) or 0)
@@ -4336,8 +4590,18 @@ function M.resend(cmd)
   local fr_opt = O.det_split and O.det_fullread_opt
   local cmd_lv = fr_opt and type(cmd.lv) == "table" and cmd.lv or nil
   local bre_seen, bre_kseen, bre_sseen
+  -- (No more lanes a tick than can wait: each costs about 0.01 ms here, and those over the queue's length would only push
+  -- others out of it. The client asks again for what it doesn't get.)
+  if b.bre_t ~= game.tick then
+    b.bre_t, b.bre_tn = game.tick, 0
+  end
   for j, key in ipairs(cmd.l) do
     if j > H.BRE_MAX then
+      break
+    end
+    b.bre_tn = b.bre_tn + 1
+    if b.bre_tn > H.BRE_KEEP then
+      M.counts.bre_over = (M.counts.bre_over or 0) + #cmd.l - j + 1
       break
     end
     if type(key) == "number" and key > 0 and key == floor(key) then
@@ -4767,6 +5031,11 @@ local function mutate_client(st, ent, reason, receivers, target, meta)
   if O.det_split and (reason == "research" or not (ent and ent.valid)) then
     b.topo_gen = (b.topo_gen or 0) + 1
   end
+  -- (Before the anchor's part, which has an inserter looked at on the next tick: cancelled after it, one anchored
+  -- to a machine lost its next look, and stood until its machine woke.)
+  if ent and ent.valid and ent.unit_number then
+    ACTQ.cancel(b, ent.unit_number)
+  end
   if H.anchor and H.anchor.on_world_mutated_client then
     H.anchor.on_world_mutated_client(b, ent, reason, receivers, target, meta)
   end
@@ -4787,7 +5056,6 @@ local function mutate_client(st, ent, reason, receivers, target, meta)
           H.sched.wake_belt(b, u)
         end
       end
-      ACTQ.cancel(b, u)
       if H.hand and H.hand.invalidate_actor then
         H.hand.invalidate_actor(b, u)
       end
@@ -5019,7 +5287,7 @@ do
       b.reload = kept
     end
     if u and b.belts and b.belts[u] then
-      local pay = (b.round and pays[st] and pays[st].id == b.round.start) and pays[st] or nil
+      local pay = H.payload_of(st, b)
       if pay then
         H.drop_belt(b, u, pay)
       else
@@ -5259,16 +5527,11 @@ function M.set_session(first_fn, serve_fn, in_each_fn)
 end
 
 function H.ensure_payload(s, b)
-  local round = b and b.round
-  local pay = pays[s]
-  if round then
-    if pay and pay.id == round.start then
-      return pay
-    end
-    pay = H.new_payload(round.start)
-    pays[s] = pay
+  local pay = H.payload_of(s, b)
+  if pay then
     return pay
   end
+  pay = pays[s]
   local now = game.tick
   if pay and pay.id == now then
     return pay
@@ -5330,9 +5593,15 @@ H.put_told = put_told
 H.splitq = require("scripts.belt_sim_splitq")
 H.splitq.init(H, M)
 M.splitq = H.splitq  -- (tests)
+-- (playback) Whole lanes read near the camera: belt_playback.lua.
+H.play = require("scripts.belt_playback")
+H.play.init(H, M)
+M.play = H.play  -- (tests)
 -- (edge_flow) The lanes leading out sampled every tick: belt_sim_edge.lua.
 H.edge = require("scripts.belt_sim_edge")
+H.ahead = require("scripts.belt_sim_ahead")
 H.edge.init(H, M)
+H.ahead.init(H, M)
 M.edge = H.edge  -- (tests)
 H.cert = require("scripts.belt_sim_cert")
 H.cert.init(H, M, S)

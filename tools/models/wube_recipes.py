@@ -38,7 +38,7 @@ import math
 
 import numpy as np
 
-COPYRIGHT = "Wube Software, CC BY-NC (printables.com/@WubeSoftware); converted by factorio-3d"
+COPYRIGHT = "Wube Software, CC BY-NC (printables.com/@WubeSoftware); converted by Zenith"
 
 # Materials not in kit.py: (sRGB hex, roughness, metallic, emission hex or None, strength).
 EXTRA_MATERIALS = {

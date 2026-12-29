@@ -193,6 +193,7 @@ static var _atlas: Image
 static var _atlas_tex: ImageTexture
 static var _atlas_count := 0
 static var _atlas_dirty := false
+static var _item_flush_pending := false
 static var _atlas_resized := false
 static var _atlas_slots := {}  # mask bytes -> slot (the same model loaded again shares one)
 static var _quad: ArrayMesh
@@ -390,8 +391,20 @@ static func _atlas_put(bytes: PackedByteArray) -> int:
 	return slot
 
 
+## Belt models share the building distance atlas. They can load without any building
+## being drawn, so coalesce their uploads at the end of the model setup frame.
+static func item_texture() -> ImageTexture:
+	if _atlas_tex == null:
+		_atlas_tex = ImageTexture.new()
+	if _atlas_dirty and not _item_flush_pending:
+		_item_flush_pending = true
+		_flush_atlas.call_deferred()
+	return _atlas_tex
+
+
 ## The atlas sent to the shader when masks were added since (apply(), before it draws).
 static func _flush_atlas() -> void:
+	_item_flush_pending = false
 	if not _atlas_dirty:
 		return
 	_atlas_dirty = false
@@ -402,7 +415,10 @@ static func _flush_atlas() -> void:
 	if upload_img == null or upload_img.is_empty():
 		return
 	if _atlas_tex == null or _atlas_resized:
-		_atlas_tex = ImageTexture.create_from_image(upload_img)
+		# Keep the texture object referenced by already dressed belt batches on growth.
+		if _atlas_tex == null:
+			_atlas_tex = ImageTexture.new()
+		_atlas_tex.set_image(upload_img)
 		material().set_shader_parameter("mask_atlas", _atlas_tex)
 		_atlas_resized = false
 	else:
@@ -543,6 +559,8 @@ static func collect(out: Array, proto_name: String, proto_type: String, mesh: Me
 		var m: Array = mesh.get_meta(MASK_META)
 		if not m.is_empty():
 			var joins := style.size() > 2 and bool(style[2]) and int(m[2]) >= 0
+			if m.size() > 3:  # a flipped building's (mirrored_models.gd): its model's own mask, laid mirrored
+				xform = xform * Transform3D(Basis.from_scale(Vector3(-1.0, 1.0, 1.0)), Vector3.ZERO)
 			_add_mask(out, m[0], int(m[2]) if joins else int(m[1]), xform, style, joins)
 			return
 	if mesh == null or not mesh.has_meta(META):

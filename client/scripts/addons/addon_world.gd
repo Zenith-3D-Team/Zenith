@@ -143,7 +143,7 @@ func entities_in_chunk(chunk: Vector2i, types: Array = []) -> Array:
 		if proto == null or (not types.is_empty() and not types.has(proto.type)):
 			continue
 		var working = null
-		if r.unit != 0 and w.working.has(r.unit):
+		if r.unit != 0 and w.working.has(r.unit) and proto.type != "train-stop":  # (its lights' state)
 			working = int(w.working[r.unit]) == 1
 		out.append({"unit": r.unit, "name": proto.name, "type": proto.type, "position": r.pos, "direction": r.dir, "working": working})
 	return out

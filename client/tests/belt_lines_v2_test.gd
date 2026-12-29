@@ -900,6 +900,17 @@ func _splitters() -> void:
 	e = _split_net([0], [], false, -1, -1, 1)
 	e.step_to(20)
 	_ok(_on_line(e, e.line_of(31)).has(100), "filter (kind 1) without a priority: to the left")
+	# a quality rule (normal only) takes no item of a level past the shift's width
+	var levels := PackedStringArray(["normal"])
+	for i in range(1, 33):
+		levels.append("q%d" % i)
+	ClassDB.class_call_static(&"BeltLinesNative", &"set_quality_names", levels)
+	e = _split_net([0, GAP], [], false, -1, -1, 1 << 20)
+	e.observe_wire_async([{"k": 1, "qu": [100, "q32"]}], 0)
+	e.wait()
+	e.step_to(30)
+	_ok(_on_line(e, e.line_of(41)).has(100) and _on_line(e, e.line_of(31)).has(101), "a normal-only filter: level 32 right, normal left")
+	ClassDB.class_call_static(&"BeltLinesNative", &"set_quality_names", PackedStringArray())
 	# 6. MODE_OBSERVED: no crossing without a fate
 	e = _split_net([0, GAP], [], false, -1, -1, 0, MODE_OBSERVED)
 	e.step_to(30)

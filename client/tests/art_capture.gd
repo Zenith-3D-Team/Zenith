@@ -148,7 +148,13 @@ func _load_model(suffix: String) -> bool:
 		"elevated-straight-rail": 3.6, "elevated-half-diagonal-rail": 6.8, "elevated-curved-rail-a": 7.2, "elevated-curved-rail-b": 7.2,
 		"cliff-vulcanus-sides": 6.4, "cliff-vulcanus-outer": 6.4, "cliff-vulcanus-inner": 6.4, "cliff-vulcanus-exit": 6.0, "cliff-vulcanus-entrance": 6.0,
 		"cliff-gleba-sides": 6.4, "cliff-gleba-outer": 6.4, "cliff-gleba-inner": 6.4, "cliff-gleba-exit": 6.0, "cliff-gleba-entrance": 6.0,
-		"cliff-fulgora-sides": 6.4, "cliff-fulgora-outer": 6.4, "cliff-fulgora-inner": 6.4, "cliff-fulgora-exit": 6.0, "cliff-fulgora-entrance": 6.0}.get(proto, 4.7))
+		"cliff-fulgora-sides": 6.4, "cliff-fulgora-outer": 6.4, "cliff-fulgora-inner": 6.4, "cliff-fulgora-exit": 6.0, "cliff-fulgora-entrance": 6.0,
+		"crash-site-spaceship": 18.5, "crash-site-spaceship-wreck-big-1": 6.2, "crash-site-spaceship-wreck-big-2": 5.2,
+		"crash-site-spaceship-wreck-medium-1": 3.4, "crash-site-spaceship-wreck-medium-2": 3.6,
+		"fulgoran-ruin-big": 6.4, "fulgoran-ruin-medium": 5.2, "fulgoran-ruin-small": 3.2, "fulgoran-ruin-tiny": 1.6, "fulgurite": 5.6,
+		"vulcanus-chimney": 5.8, "vulcanus-chimney-cold": 5.8, "vulcanus-chimney-short": 3.2, "vulcanus-chimney-truncated": 4.4, "huge-volcanic-rock": 5.8,
+		"big-rock": 3.4, "huge-rock": 4.6, "big-sand-rock": 3.8, "sulfuric-acid-geyser": 3.8, "fluorine-vent": 3.4,
+		"iron-stromatolite": 3.0, "copper-stromatolite": 2.8, "lithium-iceberg-big": 4.2, "lithium-iceberg-huge": 8.6, "crude-oil": 3.2}.get(proto, 4.7))
 	target = Vector3(0, float({"pumpjack": 1.22, "steam-engine": 1.3, "centrifuge": 1.22,
 		"foundry": 1.45, "electromagnetic-plant": 1.25,
 		"oil-refinery": 1.65, "chemical-plant": 1.20, "lab": 0.90,
@@ -183,7 +189,13 @@ func _load_model(suffix: String) -> bool:
 		"elevated-straight-rail": 4.55, "elevated-half-diagonal-rail": 4.55, "elevated-curved-rail-a": 4.55, "elevated-curved-rail-b": 4.55,
 		"cliff-vulcanus-sides": 1.15, "cliff-vulcanus-outer": 1.15, "cliff-vulcanus-inner": 1.15, "cliff-vulcanus-exit": 1.10, "cliff-vulcanus-entrance": 1.10,
 		"cliff-gleba-sides": 1.15, "cliff-gleba-outer": 1.15, "cliff-gleba-inner": 1.15, "cliff-gleba-exit": 1.10, "cliff-gleba-entrance": 1.10,
-		"cliff-fulgora-sides": 1.15, "cliff-fulgora-outer": 1.15, "cliff-fulgora-inner": 1.15, "cliff-fulgora-exit": 1.10, "cliff-fulgora-entrance": 1.10}.get(proto, 0.92)), 0)
+		"cliff-fulgora-sides": 1.15, "cliff-fulgora-outer": 1.15, "cliff-fulgora-inner": 1.15, "cliff-fulgora-exit": 1.10, "cliff-fulgora-entrance": 1.10,
+		"crash-site-spaceship": 1.85, "crash-site-spaceship-wreck-big-1": 2.05, "crash-site-spaceship-wreck-big-2": 1.05,
+		"crash-site-spaceship-wreck-medium-1": 0.30, "crash-site-spaceship-wreck-medium-2": 0.72,
+		"fulgoran-ruin-big": 1.25, "fulgoran-ruin-medium": 0.42, "fulgoran-ruin-small": 0.55, "fulgoran-ruin-tiny": 0.22, "fulgurite": 1.75,
+		"vulcanus-chimney": 1.75, "vulcanus-chimney-cold": 1.65, "vulcanus-chimney-short": 0.68, "vulcanus-chimney-truncated": 0.76, "huge-volcanic-rock": 1.00,
+		"big-rock": 0.62, "huge-rock": 1.05, "big-sand-rock": 0.58, "sulfuric-acid-geyser": 0.28, "fluorine-vent": 0.08,
+		"iron-stromatolite": 0.55, "copper-stromatolite": 0.38, "lithium-iceberg-big": 1.00, "lithium-iceberg-huge": 2.25, "crude-oil": 0.06}.get(proto, 0.92)), 0)
 	_apply_showcase_lighting(22.0, true)
 	_camera(_yaw(), 32, span)
 	pv._drive(0.0)

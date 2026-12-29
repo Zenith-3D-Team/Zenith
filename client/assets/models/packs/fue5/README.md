@@ -32,7 +32,8 @@ flat surfaces), and `pack.json` sets `"shading": "pbr"` (reversible via `--fue5-
 | `stone-furnace.glb`, `steel-furnace.glb`, `storage-tank.glb`, `programmable-speaker.glb` | `STRUCTURES/<name>/static.fbx` |
 | `arithmetic-combinator.glb`, `decider-combinator.glb`, `constant-combinator.glb` | `STRUCTURES/<name>/static.fbx` |
 | `small-electric-pole.glb`, `medium-electric-pole.glb`, `big-electric-pole.glb`, `substation.glb` | `STRUCTURES/<name>/static.fbx` |
-| `roboport.glb`, `train-stop.glb`, `pump.glb`, `nuclear-reactor.glb` | `STRUCTURES/<name>/static.fbx` |
+| `roboport.glb`, `train-stop.glb`, `pump.glb` | `STRUCTURES/<name>/static.fbx` |
+| `nuclear-reactor.glb` | `STRUCTURES/nuclear-reactor/static.fbx`; then `tools/models/fue5_reactor.py`: its picture graded to Factorio's colours, the grey shell cream and the copper hoses brown |
 | `radar.glb` | `STRUCTURES/radar/static1.fbx`, its dish (`static2.fbx`) as the turning part |
 | `gun-turret.glb` | `STRUCTURES/gun-turret/static1.fbx`, its head (`static2.fbx`) as the turning part |
 | `centrifuge.glb`, `steam-turbine.glb` | `STRUCTURES/<name>/static.fbx`, their rotors and fan from `animated1.fbx` |

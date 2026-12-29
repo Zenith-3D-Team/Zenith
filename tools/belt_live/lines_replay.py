@@ -54,6 +54,7 @@ RING_SEAM = True  # (--ring-seam off: v2 walks a ring's cut plainly, as before l
 SETS = {}  # --set name=on|off: static engine switches (BeltLinesNative.set_<name>), e.g. tier_join_free=off
 SH_STRAIGHT, SH_CURVE, SH_HIDDEN, SH_SPLITTER, SH_LOADER, SH_OTHER = range(6)
 PREDICT = [False]  # --predict: v2 predicts splitters and side-loads itself (M2), given only their records
+UG_JOIN = [True]  # --ug-join off: side joins onto an underground's visible half are never predicted (the client's default)
 OBSERVED_GONE = [False]  # --observed-gone: observed ports say only which items left (the front then runs to the end)
 
 
@@ -119,7 +120,7 @@ def load(path):
     return det.load(p) if p.suffix == ".jsonl" else SimRec(p)
 
 
-def lane_links(L):
+def lane_links(L, joins=topo.Topo._joins):
     """topo.py's joins: lane j's front runs on into lane k's back. {j: k}."""
     n = len(L)
     back = collections.defaultdict(list)
@@ -131,7 +132,7 @@ def lane_links(L):
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 for k in back.get((f[0] + dx, f[1] + dy), []):
-                    if k != j and topo.Topo._joins(L[j - 1], L[k - 1]):
+                    if k != j and joins(L[j - 1], L[k - 1]):
                         nxt[j] = k
     return nxt
 
@@ -192,7 +193,7 @@ class V2Lines:
 def model_run(r, n, explain=False):
     """predict.py's free mode, step for step (its loop without the reports), with dead-end lines that run out of
     the recording made sinks. Returns (start index, [per tick {uid: (seg id, pos)}], T, M)."""
-    T = topo.Topo(r)
+    T = topo.V2Topo(r)
     M = model.Model(T)
     sps = predict.wire(T, M)
     W = T.where()
@@ -307,7 +308,7 @@ def seg_to_lane(T, sid, d):
 def scenario(r, n, s0, M, late, window):
     """What v2 is given: pieces (one a lane), the game's state at index s0 - 1, and events for each later tick."""
     L = r.lanes
-    nxt = lane_links(L)
+    nxt = lane_links(L, M.T._joins)
     # a lane's front end kind when it is a line's front
     side_segs = {s.id for s in M.segs.values() if s.end == "side"}
     T = M.T
@@ -450,8 +451,12 @@ def junctions(r, M):
             continue
         front = T.segs[s.id].lanes[0]
         mj, mpos = seg_to_lane(T, s.main.id, s.N)
-        # onto an underground's visible half: no measured rule (step 0, sideload_ug_entrance_*), observed only
-        flat += [2, front, mj, mpos, s.limit, 2 if L[mj - 1][1] == "underground-belt" else 0]
+        # onto an underground's visible half: the modes belt_lane_router_native.cpp gives (--belt-v2-ug-join), or with
+        # --ug-join off observed only (never joins by itself)
+        mode = 0
+        if L[mj - 1][2] == "underground-belt":
+            mode = (3 if L[mj - 1][3] == "input" else 4) if UG_JOIN[0] else 2
+        flat += [2, front, mj, mpos, s.limit, mode]
     return flat, bits
 
 
@@ -490,7 +495,7 @@ def score(path, godot, ticks, late, window, logdir):
     scen, V = scenario(r, n, s0, M, 0, window)
     out = run_v2(godot, scen, logdir / (pathlib.Path(path).stem + "-v2.log"))
     total = v2_off = m_off = vm_off = given = 0
-    first_v2 = None
+    first_v2 = first_vm = None
     puts = collections.defaultdict(set)
     for e in scen["events"]:
         if e[0] == "put":
@@ -527,8 +532,10 @@ def score(path, godot, ticks, late, window, logdir):
                 m_off += 1
             if ml != v:
                 vm_off += 1
+                if vm_off == 1:
+                    first_vm = (r.ticks[i], u, ml, v)
     res = {"name": pathlib.Path(path).stem, "ticks": n - s0, "item_ticks": total, "given": given, "v2_off": v2_off, "model_off": m_off,
-           "v2_vs_model": vm_off, "ledger_fail": out["ledger_fail"], "blocks_fail": out["blocks_fail"],
+           "v2_vs_model": vm_off, "first_v2_vs_model": first_vm, "ledger_fail": out["ledger_fail"], "blocks_fail": out["blocks_fail"],
            "lines": out["lines"], "v2_stats": out["stats"], "first_v2_off": first_v2, "start_index": s0,
            "lanes": len(r.lanes), "shapes": dict(collections.Counter(shape_of(m) for m in r.lanes))}
     if late:
@@ -556,6 +563,8 @@ def main():
                     help="(M2) v2 predicts splitter crossings and side-load joins itself from the junction records")
     ap.add_argument("--observed-gone", action="store_true",
                     help="observed ports (splitter inputs, side-loads) say only which items left, not where the front waits")
+    ap.add_argument("--ug-join", choices=("on", "off"), default="on",
+                    help="off: joins onto an underground's visible half wait for the game (the client without --belt-v2-ug-join)")
     ap.add_argument("--prio-lag", type=int, default=1,
                     help="ticks from an input-priority mark to the update it changes (inprio_measure.py's toggles)")
     ap.add_argument("--last-in", default="prio", choices=("always", "freeze", "normal", "prio"),
@@ -570,6 +579,7 @@ def main():
         SETS[k] = v != "off"
     OBSERVED_GONE[0] = a.observed_gone
     PREDICT[0] = a.predict
+    UG_JOIN[0] = a.ug_join == "on"
     PRIO_LAG[0] = a.prio_lag
     model.LAST_IN_RULE[0] = a.last_in
     godot = check.godot_path()
@@ -593,6 +603,8 @@ def main():
                                                     pct(res["model_off"]), pct(res["v2_vs_model"]), extra), flush=True)
         if res["v2_off"] and res["first_v2_off"]:
             print("    first v2 miss: tick %s uid %s game %s v2 %s" % tuple(res["first_v2_off"]))
+        if res["first_v2_vs_model"]:
+            print("    first v2 not as model.py: tick %s uid %s model %s v2 %s" % tuple(res["first_v2_vs_model"]))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(results, indent=1))
     bad = [x for x in results if x["ledger_fail"] or x["blocks_fail"] or ("late" in x and not x["late"]["final_equal"])]

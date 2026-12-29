@@ -13,7 +13,8 @@ const Sfx := preload("res://scripts/fx/sfx.gd")
 const FxSettings := preload("res://scripts/fx/fx_settings.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
-const EXPECTED := "8945d503098f197930e9a3306ee5a728"
+## By system, as each has a maths library of its own: the digest, or how it begins. (Linux: from 0.3.2's GDScript too.)
+const EXPECTED := {"Windows": "8945d503098f197930e9a3306ee5a728", "Linux": "ca444d0d"}
 const CURVES := ["", "none", "exponential", "logarithmic", "cosine", "S-curve", "linear"]
 
 var _fails := 0
@@ -101,7 +102,10 @@ func _initialize() -> void:
 	FxSettings.spatial = was_spatial
 	var got := out.hex_encode().md5_text()
 	print("     digest %s; distance_gain + _shape + doppler %.2f us a point" % [got, fn_us / 3000.0])
-	_check(got == EXPECTED, "3,000 points and 240 frames of voices: the GDScript's gains, filters, pitches and volumes")
+	if EXPECTED.has(OS.get_name()):
+		_check(got.begins_with(EXPECTED[OS.get_name()]), "3,000 points and 240 frames of voices: the GDScript's gains, filters, pitches and volumes")
+	else:
+		print("NOT RUN: no digest was taken from the GDScript on %s" % OS.get_name())
 	sfx.queue_free()
 	print("sfx_native_test: %s (%d failures)" % ["PASS" if _fails == 0 else "FAIL", _fails])
 	quit(1 if _fails > 0 else 0)

@@ -17,6 +17,8 @@ const Wire := preload("res://scripts/util/wire.gd")
 
 const YELLOW := Color(1.0, 0.8, 0.1, 0.95)
 const SELECTION := Color(1.0, 0.86, 0.3, 0.95)
+## The corners Factorio calls `not_allowed` (core's cursor-boxes.png, second row: 255, 94, 0).
+const NOT_ALLOWED := Color(1.0, 94.0 / 255.0, 0.0, 0.95)
 const LOGISTIC_FILL := Color(1.0, 0.5, 0.05, 0.06)
 const LOGISTIC_EDGE := Color(1.0, 0.5, 0.05, 0.85)
 const CONSTRUCTION_FILL := Color(0.3, 0.85, 0.3, 0.04)
@@ -29,6 +31,12 @@ const LINK_WIDTH := 0.12
 ## Electric poles' supply areas (J4): the colour of Factorio's electric-pole-radius-visualization.png,
 ## see-through.
 const SUPPLY := Color(55.0 / 255.0, 85.0 / 255.0, 217.0 / 255.0, 0.28)
+## Beacons' effect areas: the colour of Factorio's beacon-radius-visualization.png, as see-through as SUPPLY.
+const BEACON := Color(217.0 / 255.0, 192.0 / 255.0, 55.0 / 255.0, SUPPLY.a)
+## Where held rolling stock would couple to a train. Factorio's is green; its exact shade isn't in the data.
+const COUPLE := Color(0.3, 0.9, 0.3, 0.9)
+const COUPLE_WIDTH := 0.4
+
 ## Arrows are this long and wide (tiles).
 const ARROW := Vector2(0.5, 0.42)
 const LIFT := 0.06
@@ -39,11 +47,16 @@ const AREA_HILL_LIFT := 0.04
 const AREA_EDGE_LIFT := 0.035
 const AREA_EDGE_HILL_LIFT := 0.055
 const HILL_MAX_CELLS := 32
+## Max quads per hill-subdivided area/edge mesh when --highlight-spike-cap is on (~24k verts cap).
+const AREA_MAX_QUADS := 4096
 const BELT_TYPES := ["transport-belt", "underground-belt", "splitter", "lane-splitter", "loader", "loader-1x1", "linked-belt"]
 ## A fluid's icon at a connection (tiles across), on the connection's own tile just inside the machine's edge.
 const FLUID_ICON := 0.55
 ## L10: on unless --fluid-icons=off (docs/RUNNING.md).
 static var fluid_icons := Switches.on("--fluid-icons")
+## --highlight-spike-cap=off: legacy synchronous hover icon/pipeline textures, uncapped hill area subdivision,
+## unbudgeted initial 32-step pipeline chunk scans, and raw queue_free on retired pipeline segments.
+static var spike_cap := Switches.on("--highlight-spike-cap")
 static var _highlight_native: Object = null
 
 var _mesh := ImmediateMesh.new()
@@ -63,6 +76,8 @@ var _mesh_array_cache := {}
 ## Pictures drawn flat (fluid icons): a pool of quads, one material a picture.
 var _icon_quads: Array[MeshInstance3D] = []
 var _icon_materials := {}
+var _pending_icon_marks: Array = []
+var _pending_icon_names: Array[String] = []
 static var _tools_nat: RefCounted = null
 
 
@@ -417,12 +432,16 @@ func _sync_area_layer(target: MeshInstance3D, target_mesh: ArrayMesh, marks: Arr
 		if ck == "" and last_ck == "" and marks == last_marks:
 			target.visible = target_mesh.get_surface_count() > 0
 			return [last_sig, last_marks, ""]
-	var cache_k := [ck, lift, hills_on, step]
+	var cap_quads := AREA_MAX_QUADS if spike_cap else 0
+	var cache_k := [ck, lift, hills_on, step, cap_quads]
 	var arrays: Array
 	if ck != "" and _mesh_array_cache.has(cache_k):
 		arrays = _mesh_array_cache[cache_k]
 	else:
-		arrays = _native().call("build_area_mesh", marks, lift, hills_on, step)
+		if cap_quads > 0:
+			arrays = _native().call("build_area_mesh_capped", marks, lift, hills_on, step, cap_quads)
+		else:
+			arrays = _native().call("build_area_mesh", marks, lift, hills_on, step)
 		if ck != "":
 			if _mesh_array_cache.size() >= 16:
 				_mesh_array_cache.clear()
@@ -444,14 +463,37 @@ static func _copy_area_marks(marks: Array) -> Array:
 	return out
 
 
+## Refreshes deferred hover icon quads once async icon workers finish (O(1) when none wait).
+func poll_pending_icons() -> void:
+	if _pending_icon_marks.is_empty():
+		return
+	Kit.poll_icons()
+	var any_ready := false
+	for name: String in _pending_icon_names:
+		if Kit.icon_request(name):
+			any_ready = true
+			break
+	if any_ready:
+		var retry := _pending_icon_marks
+		_show_icons(retry)
+
+
 ## The marks' pictures on quads of their own (the mesh above has colours, no textures).
 func _show_icons(marks: Array) -> void:
 	var i := 0
+	var pending_names: Array[String] = []
+	var icon_marks: Array = []
 	for m: Dictionary in marks:
 		if str(m["k"]) != "icon":
 			continue
+		if spike_cap:
+			icon_marks.append(m)
 		var name := str(m["name"])
 		if not _icon_materials.has(name):
+			if spike_cap and not Kit.icon_request(name):
+				if not pending_names.has(name):
+					pending_names.append(name)
+				continue
 			var texture := Kit.item_icon(name)
 			_icon_materials[name] = GroundHeight.overlay_material(10, texture) if texture != null else null
 		var material: Material = _icon_materials[name]
@@ -475,6 +517,12 @@ func _show_icons(marks: Array) -> void:
 		q.transform = Transform3D(Basis.IDENTITY, Vector3(at.x, LIFT * 1.5, at.y))
 		q.visible = true
 		i += 1
+	if pending_names.is_empty():
+		_pending_icon_marks = []
+		_pending_icon_names = []
+	else:
+		_pending_icon_marks = icon_marks
+		_pending_icon_names = pending_names
 	for j in range(i, _icon_quads.size()):
 		_icon_quads[j].visible = false
 

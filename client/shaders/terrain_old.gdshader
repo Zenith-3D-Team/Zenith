@@ -16,7 +16,9 @@ render_mode cull_back;
 
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
+#define LAMP_ON_GROUND
 #include "res://shaders/lamp_light.gdshaderinc"
+#include "res://shaders/picture_gain.gdshaderinc"
 
 uniform float detail = 1.0;
 uniform float bump = 1.0;
@@ -38,7 +40,7 @@ uniform sampler2DArray tiles : source_color, filter_linear_mipmap_anisotropic, r
 uniform vec4 tile_info[96];  // terrain_textures.gd MAX_LAYERS
 // Factorio shows its tile pictures unlit; under this scene's sun and sky they come out brighter,
 // so they are toned down to match (the models' sprites use the same 0.8).
-uniform float texture_gain = 0.8;
+uniform float texture_gain = PICTURE_GAIN;
 // How far (in tiles) a higher tile's edge reaches into its neighbour, and how soft it is.
 uniform float reach = 0.4;
 uniform float softness = 0.07;

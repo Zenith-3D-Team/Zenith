@@ -36,7 +36,7 @@ void vertex() {
 
 void fragment() {
 	float across = 1.0 - abs(v_uv.x * 2.0 - 1.0);
-	float along = smoothstep(0.0, 0.35, v_uv.y) * smoothstep(1.0, 0.45, v_uv.y);
+	float along = smoothstep(0.0, 0.35, v_uv.y) * (1.0 - smoothstep(0.45, 1.0, v_uv.y));
 	float core = pow(max(across, 0.0), 3.0) * along;
 	vec3 c = mix(COLOR.rgb, vec3(3.2, 2.9, 2.2), core * 0.65);
 	ALBEDO = c * (across * along * 1.4 + core * 1.5) * COLOR.a;

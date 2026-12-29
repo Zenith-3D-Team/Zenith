@@ -17,7 +17,9 @@ before, after...) so a busy moment of the PC lands on both:
 Measured: the client's frames (p50, p99, worst, frames over 16.7 and 33 ms, GPU p50), the bridge
 per tick (average, p99, worst, ticks over 16.7 ms), belt items' share, and the game's speed (UPS,
 from the trace's ticks against the log's clock). The table gives each figure's median over the
-runs.
+runs that count (3 a side unless --runs says otherwise). A run doesn't count when the game held under 59.5 UPS, the
+probe wrote nothing, or the client ran past its time or ended with an error: the table says how many counted and why
+the others didn't, and the exit code is 1.
 
 A checkout build runs "as shipped" by default (tools/test_profile.py: the Zenith pack, the release's add-ons;
 --profile bare or --bare: built-in packs, no add-ons); a release build runs as downloaded (its own pack and
@@ -44,7 +46,13 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "tools" / "bench"))
+import governor_log  # noqa: E402
 import rcon  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import own_server  # noqa: E402
+import run_folder  # noqa: E402
 import test_profile  # noqa: E402
 from percentile import pct  # noqa: E402
 
@@ -52,6 +60,7 @@ REPO = os.environ.get("ZENITH_RELEASES", "Zenith-3D-Team/Zenith")  # --repo, or 
 import check  # noqa: E402
 GODOT = check.godot_path() or "godot"  # for a checkout: Godot 4.8 ($GODOT, else our 4.8 build: check.py godot_path)
 SAVE = pathlib.Path(os.environ.get("APPDATA", "")) / "Factorio" / "saves" / "Zenith Test.zip"
+UPS_HELD = 59.5      # a run under it doesn't count
 TRACE_AT = 35.0      # seconds after the client starts: joined, the route under way
 TRACE_TICKS = {"laps": 3600, "stand": 1500}
 ROUTE = {"laps": "fast", "stand": "stand"}
@@ -141,16 +150,17 @@ def port_free(port):
 
 
 def stop_server(build, ports):
-    """/quit over RCON, then only a factorio.exe whose command line has this build's data folder."""
+    """/quit over RCON, then the server this tool noted it started (tools/own_server.py), never one picked by its folder.
+    No noted server: nothing is sent anywhere."""
+    note = own_server.note_path(build.data)
+    if not own_server.pids(note):
+        return
     try:
         rcon.run("/quit", port=ports[2], password=(build.data / "rcon-password.txt").read_text().strip(), timeout=3)
     except Exception:
         pass
-    time.sleep(4)
-    marker = str(build.data).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='factorio.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    own_server.wait_gone(note, 4)
+    own_server.stop(note)
     time.sleep(2)
 
 
@@ -163,6 +173,7 @@ def start_server(build, save, ports):
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.time() + 180
     while time.time() < deadline:
+        own_server.record_children(own_server.note_path(build.data), proc.pid)
         if log_file.exists() and "Opening socket" in log_file.read_text(errors="ignore") \
                 and "Starting RCON" in log_file.read_text(errors="ignore"):
             time.sleep(3)
@@ -171,8 +182,8 @@ def start_server(build, save, ports):
     raise RuntimeError(f"{build.label}: the server didn't start (see {log_file})")
 
 
-def run_once(build, scenario, run_dir, ports, extra=()):
-    """extra: more client arguments, after the bench's own (a variant's switches)."""
+def run_once(build, scenario, run_dir, ports, extra=(), fps_cap="auto"):
+    """extra: more client arguments, after the bench's own (a variant's switches). fps_cap: tools/frame_cap.py's."""
     run_dir.mkdir(parents=True, exist_ok=True)
     save = run_dir / "save.zip"
     shutil.copyfile(SAVE, save)
@@ -184,9 +195,12 @@ def run_once(build, scenario, run_dir, ports, extra=()):
     started = time.time()
     settings = test_profile.fresh_settings((run_dir / "settings.cfg").resolve())
     cmd = build.client_cmd(args, (run_dir / "godot.log").resolve(), settings)
+    cap = frame_cap.choose("frames", fps_cap)
+    if build.settings == "fresh" or not cap.auto:  # (the owner's own settings stay as they are, unless a cap is asked for: then a copy)
+        cmd = cap.apply(cmd, copy_to=run_dir / "settings.cfg")
     (run_dir / "profile.txt").write_text(build.profile_line() + "\n", encoding="utf-8")
     with open(run_dir / "client.log", "w", encoding="utf-8", errors="ignore") as out:
-        client = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT)
+        client = owner_game.open_window(cmd, stdout=out, stderr=subprocess.STDOUT)
         time.sleep(TRACE_AT)
         try:
             password = (build.data / "rcon-password.txt").read_text().strip()
@@ -195,9 +209,11 @@ def run_once(build, scenario, run_dir, ports, extra=()):
             log("   trace:", rcon.run(TRACE % TRACE_TICKS[scenario], port=ports[2], password=password).strip())
         except Exception as e:
             log("   trace failed:", e)
+        timed_out = False
         try:
             client.wait(timeout=CLIENT_TIMEOUT)
         except subprocess.TimeoutExpired:
+            timed_out = True
             client.kill()
             log("   the client ran past its time and was stopped")
     # The trace's last ticks are written as they happen (at 50 UPS or better): time for it to end.
@@ -205,7 +221,20 @@ def run_once(build, scenario, run_dir, ports, extra=()):
     stop_server(build, ports)
     shutil.copyfile(build.data / "factorio-current.log", run_dir / "factorio.log")
     save.unlink()
-    return measure(run_dir)
+    r = measure(run_dir)
+    log("  ", cap_line(cap, run_dir, r.get("ups")))
+    why = invalid_reasons(r, client.returncode, timed_out)
+    if why:
+        r["invalid"] = why
+        log("   NOT COUNTED:", "; ".join(why))
+    return r
+
+
+def cap_line(cap, run_dir, ups):
+    """The run's cap line, from the probe's frames when it wrote them."""
+    probe = run_dir / "probe.json"
+    ms = [f[0] for f in json.loads(probe.read_text())["frames"]] if probe.exists() else None
+    return cap.result(frames_ms=ms, log=run_dir / "godot.log", ups=ups)
 
 
 # --- measuring ------------------------------------------------------------------------------------
@@ -214,7 +243,9 @@ def measure(run_dir):
     out = {}
     probe = run_dir / "probe.json"
     if probe.exists():
-        walk = json.loads(probe.read_text())["summary"]["walk"]
+        data = json.loads(probe.read_text())
+        out["governor"] = governor_log.measured(data, [run_dir / "godot.log", run_dir / "client.log"])
+        walk = data["summary"]["walk"]
         out.update({"frame_p50": walk["p50"], "frame_p99": walk["p99"], "frame_worst": walk["worst"],
                     "frames_over_16": walk["over16"], "frames_over_33": walk["over33"], "frames": walk["frames"],
                     "gpu_p50": walk["gpu_p50"]})
@@ -248,6 +279,17 @@ def measure(run_dir):
     return out
 
 
+def governor_warning(results) -> str:
+    """A line for each scenario whose runs Hold 60 UPS didn't hold back alike ("": they were the same)."""
+    out = []
+    for scenario, by_build in results.items():
+        w = governor_log.warning({"%s run %d" % (label, i + 1): r["governor"] for label, runs in by_build.items()
+                                  for i, r in enumerate(runs) if "governor" in r})
+        if w:
+            out.append("%s: %s" % (scenario, w))
+    return "\n".join(out)
+
+
 FIGURES = [
     ("frame_p50", "Frame time, middle", "ms", False), ("frame_p99", "Frame time, slowest 1%", "ms", False),
     ("frame_worst", "Worst frame", "ms", False), ("frames_over_16", "Frames over 16.7 ms", "", False),
@@ -259,14 +301,32 @@ FIGURES = [
 ]
 
 
+def invalid_reasons(r: dict, client_exit=0, timed_out=False) -> list[str]:
+    """Why a run's figures don't count ([]: they do)."""
+    why = []
+    if timed_out:
+        why.append("the client ran past its time")
+    elif client_exit not in (0, None):
+        why.append("the client ended with exit code %s" % client_exit)
+    if r.get("frame_p99") is None:
+        why.append("no frame figures (the probe wrote nothing)")
+    ups = r.get("ups")
+    if ups is None:
+        why.append("game speed not measured")
+    elif ups < UPS_HELD:
+        why.append("UPS %.1f under %g" % (ups, UPS_HELD))
+    return why
+
+
 def table(results, before, after):
     lines = []
     for scenario in results:
         lines += [f"### {'Running laps round the busy belts' if scenario == 'laps' else 'Standing at the busy belts'}", "",
                   f"| | {before} | {after} | Change |", "|---|---:|---:|---:|"]
+        good = {side: [r for r in results[scenario][side] if not r.get("invalid")] for side in (before, after)}
         for key, name, unit, more_is_better in FIGURES:
-            a = [r[key] for r in results[scenario][before] if r.get(key) is not None]
-            b = [r[key] for r in results[scenario][after] if r.get(key) is not None]
+            a = [r[key] for r in good[before] if r.get(key) is not None]
+            b = [r[key] for r in good[after] if r.get(key) is not None]
             if not a or not b:
                 continue
             ma, mb = statistics.median(a), statistics.median(b)
@@ -278,8 +338,13 @@ def table(results, before, after):
                 better = d > 0 if more_is_better else d < 0
                 change = "the same" if abs(d) < 2 else f"{'**' if abs(d) >= 10 and better else ''}{abs(d):.0f}% {'more' if d > 0 else 'less'}{'**' if abs(d) >= 10 and better else ''}"
             lines.append(f"| {name} | {fmt(ma)} | {fmt(mb)} | {change} |")
-        n = len(results[scenario][before])
-        lines += ["", f"Median of {n} runs each, the builds taking turns.", ""]
+        counted = ", ".join("%s %d of %d" % (side, len(good[side]), len(results[scenario][side])) for side in (before, after))
+        lines += ["", f"Median of the runs that count ({counted}), the builds taking turns."]
+        if not good[before] or not good[after]:
+            lines.append("NO COMPARISON: a side has no run that counts.")
+        lines += ["%s run %d not counted: %s" % (side, i + 1, "; ".join(r["invalid"]))
+                  for side in (before, after) for i, r in enumerate(results[scenario][side]) if r.get("invalid")]
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -288,7 +353,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--before", required=True)
     ap.add_argument("--after", required=True)
-    ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--scenarios", default="laps,stand")
     ap.add_argument("--port", type=int, default=36146, help="UDP; the game, RCON and client ports follow it")
     ap.add_argument("--out", default=None)
@@ -296,17 +361,29 @@ def main():
     ap.add_argument("--save", default=str(SAVE), help="the save each run plays a fresh copy of (default: Zenith Test)")
     ap.add_argument("--settings", choices=["fresh", "owner"], default="fresh",
                     help="fresh: a new settings file each run (the default); owner: the client's own user://settings.cfg (as before)")
+    frame_cap.add_argument(ap, "frames")
     test_profile.add_arguments(ap)
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    owner_game.refuse()
     SAVE = pathlib.Path(a.save)
     ports = (a.port, a.port + 1, a.port + 2, a.port + 3)
-    for p in (ports[0], ports[3]):
+    for p in (ports[0], ports[3]):  # (before the turn: it can take hours to come)
         if not port_free(p):
             sys.exit(f"port {p} is in use")
-    out = pathlib.Path(a.out) if a.out else ROOT / "art-src" / "bench" / f"{slug(a.before)}-vs-{slug(a.after)}"
-    out.mkdir(parents=True, exist_ok=True)
-    builds = [resolve(a.before, out, a.repo).set_profile(test_profile.chosen(a), a.settings),
-              resolve(a.after, out, a.repo).set_profile(test_profile.chosen(a), a.settings)]
+    test_telemetry.perf_turn("Two builds compared", "compare_builds", now=a.now, turn_wait=a.turn_wait)
+    keep = pathlib.Path(a.out) if a.out else ROOT / "art-src" / "bench" / f"{slug(a.before)}-vs-{slug(a.after)}"
+    keep.mkdir(parents=True, exist_ok=True)
+    with run_folder.fast(keep) as out:
+        compare(a, keep, out, ports)
+
+
+def compare(a, keep, out, ports):
+    """keep: where the downloaded builds stay from one comparison to the next; out: this one's runs and results."""
+    builds = [resolve(a.before, keep, a.repo).set_profile(test_profile.chosen(a), a.settings),
+              resolve(a.after, keep, a.repo).set_profile(test_profile.chosen(a), a.settings)]
     labels = [a.before, a.after]
     profiles = {}
     for build, label in zip(builds, labels):
@@ -320,15 +397,21 @@ def main():
                 log(f"{scenario} run {i + 1}: {label}")
                 # Each build + scenario + run its own folder under out (a label that is a path stays a name).
                 run_dir = out / "runs" / f"{bi + 1}-{slug(build.label)}" / f"{scenario}-{i + 1}"
-                r = run_once(build, scenario, run_dir, ports)
+                r = run_once(build, scenario, run_dir, ports, fps_cap=a.fps_cap)
                 log("  ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in r.items()}))
                 results[scenario][label].append(r)
                 (out / "results.json").write_text(json.dumps(dict(results, profiles=profiles, settings=a.settings), indent=1))
     md = table(results, labels[0], labels[1]) + "\n" + "\n".join(
-        f"- {label}: {b.profile_line()}" for b, label in zip(builds, labels)) + f"\n- settings: {a.settings}\n"
+        f"- {label}: {b.profile_line()}" for b, label in zip(builds, labels)) + f"\n- settings: {a.settings}\n- {frame_cap.choose('frames', a.fps_cap).text()}\n"
+    warn = governor_warning(results)
+    if warn:
+        md += "\n" + warn + "\n"
     (out / "table.md").write_text(md, encoding="utf-8")
     print(md)
+    if any(r.get("invalid") for by_build in results.values() for runs in by_build.values() for r in runs):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

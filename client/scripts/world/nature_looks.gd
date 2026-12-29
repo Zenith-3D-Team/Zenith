@@ -4,7 +4,7 @@ extends RefCounted
 ##
 ## - Variations. Each tree prototype has 8 to 12 pictures, the first its tallest, the last ones
 ##   younger and, for six types, two fallen over; Factorio picks one per tree by the prototype's
-##   variation_weights. A tree here picks the same way, by a hash of where it stands, and its one
+##   variation_weights. A tree here takes the one the game drew (the record's `tv`, below), and its one
 ##   model (variation a's shape) is scaled to that picture, or tipped over and laid on the ground
 ##   for a fallen one. Rocks take one of their pictures' sizes, evenly.
 ## - Colours. Factorio tints each tree's leaves with one of the prototype's `colors`: the leaf
@@ -15,8 +15,15 @@ extends RefCounted
 ##   lists, each cut to a spray whose edge follows the leaves, coloured as its leaves' light and
 ##   shade over the crown's (`leaf_atlas`). Without an install the shader cuts leaves itself.
 ##
-## Which variation Factorio itself drew isn't sent (the bridge leaves trees' graphics_variation and
-## tree_color_index out), so a tree's picture here and in Factorio may differ; the mix is the same.
+## `tv` in a tree's record (the bridge's tree_looks.lua) is its picture, its colour, how many of its
+## leaves it has lost and how grey it is; tree_burns.gd adds whether it burnt here (bit 21). stamp()
+## carries it to the shaders in its transform. Without it (an older bridge, --tree-state=old) picture and colour are picked by a hash
+## of where the tree stands, in the same mix, and pollution.gd's levels take the leaves.
+## A tree whose picture is known and whose model is ours stands as that picture shows it (`pictures`, fitted by
+## tools/models/nature/tree_pictures.py: turn, width, height, depth, lean, and how the fallen ones lie), but for a
+## small turn and size of its own. --tree-shapes=old: scaled to the picture's crown and turned at random, as a tree
+## whose picture isn't known. A pack with several models of a kind (tree-01-1.glb, -2...) has them drawn by the
+## picture's number, as they are.
 ## --nature-looks=off draws every tree and rock as before (one shape, +-10%); --leaf-atlas=off keeps
 ## the shader's own leaves.
 
@@ -46,7 +53,15 @@ const CONTRAST := 0.8
 ## The grain's own light is taken out the same way, over GRAIN_BLUR texels either way (twice).
 const GRAIN_BLUR := 4
 
+## Each tree's own turn either way of its picture's, in 65536ths of a circle (8 degrees), and its own size.
+const OWN_TURN := 1456
+const OWN_SIZE := 0.02
+## Whose model a tree kind is drawn with (note_model).
+enum Model { OTHER, OURS, SEVERAL }
+
 static var enabled := true
+static var own_shapes := Switches.value("--tree-shapes") != "old"
+static var _models := {}  # proto name -> Model
 static var atlas_enabled := true
 static var grain_enabled := true
 static var disk_cache := Switches.on("--tex-cache")
@@ -138,10 +153,22 @@ static func variation(entry: Dictionary, pick: float) -> int:
 	return maxi(weights.size() - 1, 0)
 
 
+## `tv` for the shaders (tree_state.gdshaderinc), in what is 0 in any tree's transform: the y of the basis'
+## z axis, and for a charred tree its height over the ground too. ChunkBuildNative's stamp_tree does the same.
+static func stamp(t: Transform3D, tv: int) -> Transform3D:
+	if tv < 0:
+		return t
+	var code := float(1 | ((tv >> 5) & 0xffff) << 1) / 1073741824.0
+	if ((tv >> 21) & 1) == 1:
+		t.origin.y = code
+	t.basis.z.y = code
+	return t
+
+
 ## Where a tree's or rock's model goes, or null for anything without an entry. `h` is the hash of
-## its position chunk_view.gd turns it by. Runs for every tree in a chunk being built: each
+## its position chunk_view.gd turns it by, `tv` how the game draws it (-1: not known). Runs for every tree in a chunk being built: each
 ## prototype's weights and shapes are made ready once (_ready_shapes).
-static func placed(proto_name: String, h: int, at: Vector3) -> Variant:
+static func placed(proto_name: String, h: int, at: Vector3, tv := -1) -> Variant:
 	var ready: Variant = _shapes.get(proto_name)
 	if ready == null:
 		ready = _ready_shapes(proto_name)
@@ -153,17 +180,60 @@ static func placed(proto_name: String, h: int, at: Vector3) -> Variant:
 	# A little size of its own on top of its picture's (Factorio's pictures of one variation are one
 	# size; here every tree of a variation is one model).
 	var jitter := 0.95 + 0.1 * float((h >> 16) & 0xff) / 255.0
+	if tv >= 0 and (ready as Array).size() > 2:
+		var own: Array = (ready as Array)[2]
+		var o: Array = own[mini(tv & 31, own.size() - 1)]
+		var small := Basis(Vector3.UP, float(posmod(((h & 0xffff) * 2 * OWN_TURN >> 16) - OWN_TURN, 65536)) / 65536.0 * TAU)
+		var size := 1.0 - OWN_SIZE + 2.0 * OWN_SIZE * float((h >> 16) & 0xff) / 255.0
+		return stamp(Transform3D(small * (o[0] as Basis) * size, at - small * (o[1] as Vector3)), tv)
 	var pick := float(hash(h ^ 0x5bd1e995) & 0xffffff) / 16777216.0
-	var s: Array = shapes[mini(cum.bsearch(pick), shapes.size() - 1)]
+	var s: Array = shapes[mini(cum.bsearch(pick) if tv < 0 else tv & 31, shapes.size() - 1)]
 	var turn := Basis(Vector3.UP, yaw)
 	if s.size() == 1:
-		return Transform3D(turn * Basis.from_scale((s[0] as Vector3) * jitter), at)
+		return stamp(Transform3D(turn * Basis.from_scale((s[0] as Vector3) * jitter), at), tv)
 	# Fallen: tipped over about its foot (falling along +x before the turn), squashed onto the ground,
 	# its root end `back` tiles behind the entity.
-	return Transform3D(turn * (s[0] as Basis) * jitter, at - turn * (s[1] as Vector3))
+	return stamp(Transform3D(turn * (s[0] as Basis) * jitter, at - turn * (s[1] as Vector3)), tv)
 
 
-## A prototype's [cum, shapes] as placed() uses them, or null when it has none (placed() returns null):
+## Which model `name` (`tree-01`, or a pack's `tree-01-3`, `@pack` after either) is: ours, the only one the fitted
+## `pictures` are for, or another pack's.
+static func note_model(name: String, ours: bool) -> void:
+	_load()
+	var kind := name.get_slice("@", 0)
+	var model := Model.OURS if ours else Model.OTHER
+	if not _trees.has(kind):
+		var dash := kind.rfind("-")
+		if dash <= 0 or not kind.substr(dash + 1).is_valid_int() or not _trees.has(kind.substr(0, dash)):
+			return
+		kind = kind.substr(0, dash)
+		model = Model.SEVERAL
+	if int(_models.get(kind, Model.OTHER)) != model:
+		_models[kind] = model
+		_shapes.erase(kind)
+
+
+## The seed that picks a pack's model by the picture's number (ModelPacks.variant_pick), or `seed` when it isn't known.
+static func picture_seed(extra: Dictionary, seed: int) -> int:
+	return (int(extra["tv"]) & 31) << 4 if own_shapes and extra.has("tv") else seed
+
+
+## A kind's pictures as [basis, back] each, for placed(); [] when they aren't to be used.
+static func _own_pictures(entry: Dictionary, model: int) -> Array:
+	var out: Array = []
+	if not own_shapes or model == Model.OTHER:
+		return out
+	if model == Model.SEVERAL:
+		return [[Basis.IDENTITY, Vector3.ZERO]]
+	for p: Array in entry.get("pictures", []):
+		if p.size() < 11:
+			return []
+		# (Rows in the file, columns here.)
+		out.append([Basis(Vector3(p[0], p[3], p[6]), Vector3(p[1], p[4], p[7]), Vector3(p[2], p[5], p[8])), Vector3(p[9], 0.0, p[10])])
+	return out
+
+
+## A prototype's [cum, shapes, own pictures?] as placed() uses them, or null when it has none (placed() returns null):
 ## chunk_view.gd's tree templates (--tree-shape), from which ChunkBuildNative makes placed()'s transforms.
 static func ready_shapes(proto_name: String) -> Variant:
 	var ready: Variant = _shapes.get(proto_name)
@@ -204,15 +274,19 @@ static func _ready_shapes(proto_name: String) -> Variant:
 			shapes.append([tipped * Basis.from_scale(Vector3(k, k, k)), Vector3(float(s[4]), 0.0, 0.0)])
 	cum[cum.size() - 1] = 1.0
 	var ready := [cum, shapes]
+	var own := [] if rock else _own_pictures(e, int(_models.get(proto_name, Model.OTHER)))
+	if not own.is_empty():
+		ready.append(own)
 	_shapes[proto_name] = ready
 	return ready
 
 
 ## Called by model_library.gd on a freshly made model: a tree's or rock's bark and stone get their
 ## grain, a tree's leaf materials its prototype's colours, and its leaf cards the atlas of its leaves
-## (now if made, else once it is).
-static func prepare(mesh: Mesh, name: String) -> void:
+## (now if made, else once it is). `ours`: it is the built-in pack's.
+static func prepare(mesh: Mesh, name: String, ours := false) -> void:
 	_load()
+	note_model(name, ours)
 	if not enabled or not mesh is ArrayMesh:
 		return
 	var e := tree(name)
@@ -292,11 +366,11 @@ static func poll() -> void:
 ## Waits for the atlases still being made (a world leaving the tree, or the game quitting).
 static func finish_all() -> void:
 	for file: String in _jobs.keys():
-		JobPool.task_finish((_jobs[file] as Array)[0], "tex")
+		JobPool.let_go((_jobs[file] as Array)[0])
 	_jobs.clear()
 	_waiting.clear()
 	if not _grain_job.is_empty():
-		JobPool.task_finish(_grain_job[0], "tex")
+		JobPool.let_go(_grain_job[0])
 		_grain_job = []
 
 

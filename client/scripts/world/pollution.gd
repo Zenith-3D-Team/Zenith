@@ -11,6 +11,7 @@ extends Node3D
 ## frame when the numbers come in, and the smog thickens and thins gently.
 
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
+const OwnWorld := preload("res://scripts/world/own_world.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -79,6 +80,7 @@ const SMOG_SHOWN := 0.5 / 255.0
 ## How far under the lowest ground the smog's layer reaches (smog.gdshader: a tile, and a margin).
 const LAYER_BELOW := 1.5
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 
 var _image := Image.create(SIZE, SIZE, false, Image.FORMAT_RGBA8)
@@ -211,8 +213,8 @@ func _ready() -> void:
 			_comp_shader.code = _COMP_SHADER_CODE
 		_vp = SubViewport.new()
 		_vp.name = "SmogHalfRes"
-		_vp.own_world_3d = true
-		_vp.world_3d = World3D.new()
+		OwnWorld.give(_vp)
+		_vp.world_3d = OwnWorld.make()
 		_vp.transparent_bg = true
 		_vp.use_hdr_2d = true
 		_vp.msaa_3d = Viewport.MSAA_DISABLED
@@ -430,6 +432,8 @@ func configure(save_id: String, surface_index: int, base_dir := "user://pollutio
 	var safe := _sanitize_save_id(save_id) if save_id != "" else ""
 	if safe != _save_id or base_dir != _base_dir:
 		clear()
+	elif maxi(0, surface_index) != _surface_index:
+		set_surface(maxi(0, surface_index))  # the same save on another surface: the one left keeps its own
 	_base_dir = base_dir
 	_save_id = safe
 	_surface_index = maxi(0, surface_index)
@@ -514,7 +518,7 @@ func _load_disk_cache(si: int) -> bool:
 	if rel == "":
 		return false
 	var abs_path := ProjectSettings.globalize_path(rel)
-	if not FileAccess.file_exists(abs_path) or SafeDelete.is_link(abs_path):
+	if not FileAccess.file_exists(abs_path) or SafeDelete.is_link(abs_path) or not SafeFile.is_whole_compressed(abs_path):
 		return false
 	var f := FileAccess.open_compressed(abs_path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 	if f == null:
@@ -610,6 +614,14 @@ func is_volumetric() -> bool:
 	return _volumetric
 
 
+## How bright the smog is: in a look with Factorio's nights what the night leaves of the day (`left`, a Vector3 from
+## main.gd, the picture's lookup does the rest), as all else that lights itself; without it by the darkness, as before.
+static func light_of(darkness: float, left: Variant) -> float:
+	if left is Vector3:
+		return clampf((left as Vector3).dot(Vector3(0.2126, 0.7152, 0.0722)), 0.01, 1.0)
+	return clampf(1.0 - darkness * 0.9, 0.12, 1.0)
+
+
 ## Every frame: the view's focus (tiles), the game's darkness (0 day to about 0.85 at night),
 ## delta seconds, and optional atmosphere snapshot for volumetric scattering and cloud shadows.
 func update(at: Vector2, darkness: float, delta: float, atmo := {}) -> void:
@@ -643,7 +655,7 @@ func update(at: Vector2, darkness: float, delta: float, atmo := {}) -> void:
 		if _flush_timer >= FLUSH_INTERVAL and _write_task < 0:
 			_flush_timer = 0.0
 			flush_cache_async()
-	_material.set_shader_parameter("light", clampf(1.0 - darkness * 0.9, 0.12, 1.0))
+	_material.set_shader_parameter("light", light_of(darkness, atmo.get("day_left")))
 	var space := bool(atmo.get("space", false))
 	# Only while smog can show in view: the pass reads the depth and does its sums on every pixel
 	# before discarding them (estimated at 0.1 ms at 4K), and any pollution in the bridge's 25 x 25

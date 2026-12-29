@@ -628,13 +628,13 @@ func _test_render_warm(holder: Node3D) -> void:
 	_check(RenderWarm.begin_staged(holder) == null, "RenderWarm.begin_staged() returns null when RenderWarm.done is true")
 	RenderWarm.done = false
 
-	# 1. Legacy single-step Phase 3 under --render-warm-split=off.
-	Switches.set_test_args(PackedStringArray(["--render-warm-split=off"]))
-	_check(not RenderWarm.split_on(), "--render-warm-split=off disables split Phase 3")
+	# 1. Legacy single-step Phase 3 under --render-warm-split=off --pipe-warm-complete=off.
+	Switches.set_test_args(PackedStringArray(["--render-warm-split=off", "--pipe-warm-complete=off"]))
+	_check(not RenderWarm.split_on() and not RenderWarm.complete_on(), "--render-warm-split=off --pipe-warm-complete=off restores legacy 4-step RenderWarm")
 	var rw_off := RenderWarm.new()
 	_check(rw_off.total_count == (4 if RenderWarm.item_warm_on() else 3) and rw_off.done_count == 0
 		and rw_off.current_label == "" and not rw_off.is_done(),
-		"RenderWarm exposes staged progress defaults cleanly (--render-warm-split=off)")
+		"RenderWarm exposes staged progress defaults cleanly (--render-warm-split=off --pipe-warm-complete=off)")
 	rw_off._staged = true
 	holder.add_child(rw_off)
 	_check(rw_off._vp != null and is_instance_valid(rw_off._vp), "RenderWarm staged creates SubViewport in _ready()")
@@ -663,14 +663,14 @@ func _test_render_warm(holder: Node3D) -> void:
 	rw_off.queue_free()
 	await process_frame
 
-	# 2. Default split Phase 3 (3a/3b/3c+): --render-warm-split defaults true and splits entity warmups cleanly.
+	# 2. Default split + complete Phase 3 (3a/3b/3c+ + FX/UI/rocket + Terrain/horizon/character).
 	Switches.set_test_args(PackedStringArray())
 	RenderWarm.done = false
 	RenderWarm.finished = false
-	_check(RenderWarm.split_on(), "--render-warm-split defaults to true")
+	_check(RenderWarm.split_on() and RenderWarm.complete_on(), "--render-warm-split and --pipe-warm-complete default to true")
 	var rw := RenderWarm.new()
-	var want_total: int = (3 + 2 + RenderWarm._entity_chunks()) if RenderWarm.item_warm_on() else 3
-	_check(rw.total_count == want_total, "RenderWarm split total_count == %d (got %d)" % [want_total, rw.total_count])
+	var want_total: int = ((3 + 2 + RenderWarm._entity_chunks()) if RenderWarm.item_warm_on() else 3) + 2
+	_check(rw.total_count == want_total, "RenderWarm split+complete total_count == %d (got %d)" % [want_total, rw.total_count])
 	rw._staged = true
 	holder.add_child(rw)
 	var labels: Array[String] = []
@@ -680,13 +680,173 @@ func _test_render_warm(holder: Node3D) -> void:
 		max_split_frames += 1
 		if rw.current_label != "" and (labels.is_empty() or labels[-1] != rw.current_label):
 			labels.append(rw.current_label)
-	_check(rw.is_done() and RenderWarm.done and rw._vp == null,
-		"RenderWarm split mode finishes and frees SubViewport (frames=%d)" % max_split_frames)
+	_check(rw.is_done() and RenderWarm.done and rw._vp == null and rw.done_count == rw.total_count,
+		"RenderWarm split+complete mode finishes and frees SubViewport (frames=%d, %d/%d)" % [max_split_frames, rw.done_count, rw.total_count])
 	if RenderWarm.item_warm_on():
 		_check(labels.has("Item & character pipelines") and labels.has("Shadow-only pipelines")
-			and labels.has("Entity pipelines (1/3)") and labels.has("Entity pipelines (3/3)"),
-			"RenderWarm split mode steps Phase 3 -> Shadow -> Entity chunks cleanly (%s)" % [labels])
+			and labels.has("Entity pipelines (1/3)") and labels.has("Entity pipelines (3/3)")
+			and labels.has("FX, UI & rocket pipelines") and labels.has("Terrain, horizon & character pipelines"),
+			"RenderWarm split+complete steps Phase 3 -> Shadow -> Entity -> FX/UI/rocket -> Terrain/horizon/character (%s)" % [labels])
+	_check(int(RenderWarm.last_warm_stats.get("complete_fx_surfaces", 0)) >= 20
+		and int(RenderWarm.last_warm_stats.get("complete_world_surfaces", 0)) >= 18,
+		"RenderWarm split+complete records FX & world surface counts (%s)" % [RenderWarm.last_warm_stats])
 	rw.queue_free()
 	await process_frame
+
+	# 3. Unsplit + complete (--render-warm-split=off --pipe-warm-complete=on): single-step Phase 7.
+	Switches.set_test_args(PackedStringArray(["--render-warm-split=off", "--pipe-warm-complete=on"]))
+	RenderWarm.done = false
+	RenderWarm.finished = false
+	var rw_unsplit := RenderWarm.new()
+	var want_unsplit: int = (4 if RenderWarm.item_warm_on() else 3) + 1
+	_check(rw_unsplit.total_count == want_unsplit,
+		"RenderWarm unsplit+complete total_count == %d (got %d)" % [want_unsplit, rw_unsplit.total_count])
+	rw_unsplit._staged = true
+	holder.add_child(rw_unsplit)
+	var unsplit_labels: Array[String] = []
+	var unsplit_frames := 0
+	while not rw_unsplit.is_done() and unsplit_frames < 64:
+		await process_frame
+		unsplit_frames += 1
+		if rw_unsplit.current_label != "" and (unsplit_labels.is_empty() or unsplit_labels[-1] != rw_unsplit.current_label):
+			unsplit_labels.append(rw_unsplit.current_label)
+	_check(rw_unsplit.is_done() and RenderWarm.done and rw_unsplit._vp == null and rw_unsplit.done_count == rw_unsplit.total_count,
+		"RenderWarm unsplit+complete finishes cleanly (frames=%d, %d/%d)" % [unsplit_frames, rw_unsplit.done_count, rw_unsplit.total_count])
+	_check(unsplit_labels.has("World, FX & rocket pipelines") and not unsplit_labels.has("Terrain, horizon & character pipelines"),
+		"RenderWarm unsplit+complete runs combined Phase 7 (%s)" % [unsplit_labels])
+	_check(int(RenderWarm.last_warm_stats.get("complete_fx_surfaces", 0)) >= 20
+		and int(RenderWarm.last_warm_stats.get("complete_world_surfaces", 0)) >= 18
+		and (not RenderWarm.item_warm_on() or int(RenderWarm.last_warm_stats.get("primary_surfaces", 0)) > 0),
+		"RenderWarm unsplit+complete merges FX/world stats without losing item stats (%s)" % [RenderWarm.last_warm_stats])
+	rw_unsplit.queue_free()
+	await process_frame
+
+	# 4. Split + legacy off (--render-warm-split=on --pipe-warm-complete=off): skips Phases 7 & 8.
+	Switches.set_test_args(PackedStringArray(["--render-warm-split=on", "--pipe-warm-complete=off"]))
+	RenderWarm.done = false
+	RenderWarm.finished = false
+	var rw_split_off := RenderWarm.new()
+	var want_split_off: int = (3 + 2 + RenderWarm._entity_chunks()) if RenderWarm.item_warm_on() else 3
+	_check(rw_split_off.total_count == want_split_off,
+		"RenderWarm split+complete=off total_count == %d (got %d)" % [want_split_off, rw_split_off.total_count])
+	rw_split_off._staged = true
+	holder.add_child(rw_split_off)
+	var split_off_labels: Array[String] = []
+	var split_off_frames := 0
+	while not rw_split_off.is_done() and split_off_frames < 64:
+		await process_frame
+		split_off_frames += 1
+		if rw_split_off.current_label != "" and (split_off_labels.is_empty() or split_off_labels[-1] != rw_split_off.current_label):
+			split_off_labels.append(rw_split_off.current_label)
+	_check(rw_split_off.is_done() and RenderWarm.done and rw_split_off._vp == null and rw_split_off.done_count == rw_split_off.total_count,
+		"RenderWarm split+complete=off finishes cleanly (frames=%d, %d/%d)" % [split_off_frames, rw_split_off.done_count, rw_split_off.total_count])
+	_check(not split_off_labels.has("FX, UI & rocket pipelines")
+		and not split_off_labels.has("Terrain, horizon & character pipelines")
+		and not split_off_labels.has("World, FX & rocket pipelines"),
+		"RenderWarm split+complete=off skips Phases 7 & 8 (%s)" % [split_off_labels])
+	rw_split_off.queue_free()
+	await process_frame
+
+	# 5. Item warm off + complete on (both split=on and split=off): Phase 2 jumps cleanly to Phase 7.
+	for sp_mode: String in ["on", "off"]:
+		Switches.set_test_args(PackedStringArray(["--item-pipeline-warm=off", "--render-warm-split=" + sp_mode, "--pipe-warm-complete=on"]))
+		RenderWarm.done = false
+		RenderWarm.finished = false
+		var rw_ni := RenderWarm.new()
+		var want_ni: int = 5 if sp_mode == "on" else 4
+		_check(rw_ni.total_count == want_ni,
+			"RenderWarm item=off split=%s complete=on total_count == %d (got %d)" % [sp_mode, want_ni, rw_ni.total_count])
+		rw_ni._staged = true
+		holder.add_child(rw_ni)
+		var ni_labels: Array[String] = []
+		var ni_frames := 0
+		while not rw_ni.is_done() and ni_frames < 64:
+			await process_frame
+			ni_frames += 1
+			if rw_ni.current_label != "" and (ni_labels.is_empty() or ni_labels[-1] != rw_ni.current_label):
+				ni_labels.append(rw_ni.current_label)
+		_check(rw_ni.is_done() and RenderWarm.done and rw_ni._vp == null and rw_ni.done_count == rw_ni.total_count,
+			"RenderWarm item=off split=%s complete=on finishes cleanly (frames=%d, %d/%d)" % [sp_mode, ni_frames, rw_ni.done_count, rw_ni.total_count])
+		_check(not ni_labels.has("Item & character pipelines"),
+			"RenderWarm item=off split=%s complete=on skips item stage (%s)" % [sp_mode, ni_labels])
+		if sp_mode == "on":
+			_check(ni_labels.has("FX, UI & rocket pipelines") and ni_labels.has("Terrain, horizon & character pipelines"),
+				"RenderWarm item=off split=on runs Phases 7 & 8 (%s)" % [ni_labels])
+		else:
+			_check(ni_labels.has("World, FX & rocket pipelines"),
+				"RenderWarm item=off split=off runs combined Phase 7 (%s)" % [ni_labels])
+		rw_ni.queue_free()
+		await process_frame
+
+	# 6. Non-staged RenderWarm under --pipe-warm-complete=on (both item-warm on and off) completes and populates stats cleanly.
+	Switches.set_test_args(PackedStringArray(["--item-pipeline-warm=off", "--pipe-warm-complete=on"]))
+	RenderWarm.last_warm_stats = {}
+	var rw_sync_ni := RenderWarm.new()
+	holder.add_child(rw_sync_ni)
+	_check(int(RenderWarm.last_warm_stats.get("complete_fx_surfaces", 0)) >= 20
+		and int(RenderWarm.last_warm_stats.get("complete_world_surfaces", 0)) >= 18
+		and int(RenderWarm.last_warm_stats.get("primary_surfaces", -1)) == 0,
+		"RenderWarm non-staged item=off complete=on populates full last_warm_stats via _finish_item_stats (%s)" % [RenderWarm.last_warm_stats])
+	rw_sync_ni.queue_free()
+	await process_frame
+
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var rw_sync := RenderWarm.new()
+	holder.add_child(rw_sync)
+	var sync_frames := 0
+	while is_instance_valid(rw_sync) and not rw_sync.is_queued_for_deletion() and sync_frames < 20:
+		await process_frame
+		sync_frames += 1
+	_check(sync_frames <= RenderWarm.WARM_FRAMES + 2 and (not is_instance_valid(rw_sync) or rw_sync.is_queued_for_deletion()),
+		"RenderWarm non-staged complete=on finishes and frees itself cleanly (frames=%d)" % sync_frames)
+	await process_frame
+
+	# 7. ShaderWarmup._standard_materials() and _add_special_meshes() respect --pipe-warm-complete=on|off.
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=on"]))
+	var mats_on: Array[Material] = ShaderWarmup._standard_materials()
+	_check(mats_on.size() == 4 and mats_on[3] is StandardMaterial3D
+		and (mats_on[3] as StandardMaterial3D).blend_mode == BaseMaterial3D.BLEND_MODE_ADD,
+		"ShaderWarmup._standard_materials adds SiloBeacons additive StandardMaterial3D when complete=on (%d)" % mats_on.size())
+	var sp_on := Node3D.new()
+	ShaderWarmup._add_special_meshes(sp_on)
+	var ground_sh0_on := false
+	var dh_sh0_4surf_on := false
+	for ch: Node in sp_on.get_children():
+		if ch is MeshInstance3D:
+			var mi := ch as MeshInstance3D
+			if mi.mesh != null and mi.mesh.get_surface_count() >= 2 and mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				var m0 := mi.mesh.surface_get_material(0) as ShaderMaterial
+				if m0 != null and m0.shader != null:
+					var spath: String = m0.shader.resource_path
+					if spath.ends_with("lod_solid.gdshader") and mi.mesh.get_surface_count() == 4:
+						dh_sh0_4surf_on = true
+					elif spath.contains("terrain") or spath.contains("water"):
+						ground_sh0_on = true
+	_check(ground_sh0_on and dh_sh0_4surf_on,
+		"ShaderWarmup._add_special_meshes sets ground sh0 and adds 4-surface DH LOD mesh when complete=on (ground=%s, dh=%s)" % [ground_sh0_on, dh_sh0_4surf_on])
+	sp_on.free()
+
+	Switches.set_test_args(PackedStringArray(["--pipe-warm-complete=off"]))
+	var mats_off: Array[Material] = ShaderWarmup._standard_materials()
+	_check(mats_off.size() == 3, "ShaderWarmup._standard_materials restores 3 legacy materials when complete=off (%d)" % mats_off.size())
+	var sp_off := Node3D.new()
+	ShaderWarmup._add_special_meshes(sp_off)
+	var ground_sh1_off := false
+	var saw_dh_off := false
+	for ch: Node in sp_off.get_children():
+		if ch is MeshInstance3D:
+			var mi := ch as MeshInstance3D
+			if mi.mesh != null and mi.mesh.get_surface_count() >= 1:
+				var m0 := mi.mesh.surface_get_material(0) as ShaderMaterial
+				if m0 != null and m0.shader != null:
+					var spath: String = m0.shader.resource_path
+					if spath.ends_with("lod_solid.gdshader"):
+						saw_dh_off = true
+					elif (spath.contains("terrain") or spath.contains("water")) and mi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_ON:
+						ground_sh1_off = true
+	_check(ground_sh1_off and not saw_dh_off,
+		"ShaderWarmup._add_special_meshes restores legacy ground sh1 and omits DH LOD mesh when complete=off (ground_sh1=%s, dh=%s)" % [ground_sh1_off, saw_dh_off])
+	sp_off.free()
+
 	Switches.reset_cache()
 	RenderWarm.finished = render_finished_was

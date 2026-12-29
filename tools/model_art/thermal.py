@@ -4,13 +4,14 @@ The melter vents through powered roof impellers. The separator's fixed jacket
 surrounds a driven basket, seen above the rim and carried by a top steady.
 Neither mechanism needs a per-instance update or secondary animation clock.
 """
-from math import cos, hypot, pi, sin, sqrt, tau
+from math import atan2, cos, hypot, pi, sin, sqrt, tau
 
 from forge import Model
 
 
-# x, y, blade plane, radius, complete turns per 3-second loop.
-FANS = ((-.655, .132, 1.493, .332, 3), (.102, .867, 1.331, .234, 4))
+# Both three-blade fans advance clockwise by one blade in four sprite
+# frames at 30 fps. Six full turns close the 2.4 second clip.
+FANS = ((-.655, .015, 1.342, .313, -6), (.102, .867, 1.231, .234, -6))
 # x, y, jacket lip, x and y offsets to the mast.
 PODS = ((0., .767, 1.72, -.82, .42), (-.766, -.595, 1.31, -.48, .757),
         (.766, -.595, 1.31, .48, .757))
@@ -29,36 +30,47 @@ def _blower(m, index, x, y, z, r, turns):
     p.cyl('black', (x, y, z-.129), (x, y, z-.105), r+.018, 14)
     p.ring('rustic_steel', (x, y, z-.131), (x, y, z+.071), r+.048, r, 14)
     p.cyl('black', (x, y, z-.105), (x, y, z-.034), r*.245, 9)
+    p.ring('rustic_brass', (x, y, z+.048), (x, y, z+.079), r+.056, r, 16)
+    for i in range(8):
+        a = tau*i/8
+        u, v = x+(r+.028)*cos(a), y+(r+.028)*sin(a)
+        p.cyl('iron', (u,v,z+.078), (u,v,z+.091), .016, 6)
     rotor = _spin(m, f'Impeller{index}', x, y, z, turns)
     rotor.cyl('rustic_steel', (x, y, z-.034), (x, y, z+.041), r*.208, 10)
     rotor.cyl('rustic_brass', (x, y, z+.041), (x, y, z+.063), .034, 6)
     for i in range(3):
         a = tau*i/3
         rotor.box('rustic_chrome', (x+.514*r*cos(a), y+.514*r*sin(a), z),
-                  (.81*r, .37*r, .017), rot=(.39, 0, a))
+                  (.81*r, .264*r, .017), rot=(.39, 0, a))
 
 
 def _hood(p):
     # Chamber is an actual wedge. Every retainer and hairpin references the
     # same sloping plane to prevent detached or buried heater elements.
-    profile = [(-1.39, .1), (-.46, .1), (-.46, .94), (-.70, .94), (-1.39, .25)]
+    profile = [(-1.454, .08), (-.46, .1), (-.46, .94), (-.674, .94), (-1.454, .16)]
     p.prism('teal', [(-.953, y, z) for y, z in profile], (1.906, 0, 0))
 
     def at(x, along, depth):
-        return x, -1.045+(along-depth)/sqrt(2), .595+(along+depth)/sqrt(2)
+        return x, -1.105+(along-depth)/sqrt(2), .509+(along+depth)/sqrt(2)
 
     def plate(mat, w, h, z, d, chamfer=0):
         p.box(mat, at(0, 0, z), (w, h, d), bevel=chamfer, rot=(pi/4, 0, 0))
 
     plate('rust_smooth', 1.23, .887, .021, .06, .025)
-    plate('rustic_steel', 1.17, .855, .058, .066, .026)
-    plate('refractory', .94, .691, .087, .053, .019)
+    plate('enamel', 1.17, .855, .058, .066, .026)
+    plate('rustic_steel', .94, .691, .087, .053, .019)
     plate('black', .841, .613, .107, .04)
     for sign in (-1, 1):
-        for x in (-.471, -.235, 0, .235, .471):
-            p.cyl('iron', at(x, sign*.379, .091), at(x, sign*.379, .114), .027, 6)
-        p.beam('rustic_steel', at(.871*sign, -.462, .012), at(.871*sign, .466, .012),
+        for x in (i*.098 for i in range(-5,6)):
+            p.cyl('iron', at(x, sign*.379, .09), at(x, sign*.379, .119), .027, 6)
+        for j in range(-3, 4):
+            p.cyl('iron', at(sign*.521, j*.095, .086), at(sign*.521, j*.095, .117), .027, 6)
+        p.beam('rustic_steel', at(.936*sign, -.443, .012), at(.700*sign, .521, .012),
                .071, .043, up=(0, -1, 1))
+        for j in range(11):
+            u = j/10
+            x, d = (.936-.236*u)*sign, -.443+.964*u
+            p.cyl('iron', at(x,d,.027), at(x,d,.052), .023, 6)
     # Ceramic supports and three U-shaped resistance elements with both
     # terminals recessed into the insulated header.
     p.box('refractory', at(0, .248, .154), (.79, .092, .079), rot=(pi/4, 0, 0))
@@ -71,18 +83,20 @@ def _hood(p):
 def _condenser(p):
     # Three staggered porcelain feed-throughs carry the bus down the right
     # side. Each exposed lead returns into the cabinet wall, not open air.
-    p.box('charcoal', (.896, .932, 1.156), (.891, .757, .452), bevel=.048)
-    p.box('grille', (.899, .94, 1.381), (.76, .66, .023))
+    p.box('charcoal', (.896, .932, 1.045), (.891, .757, .252), bevel=.048)
+    p.box('grille', (.899, .94, 1.174), (.76, .66, .023))
     for x in (.68, .918, 1.156):
-        p.box('iron', (x, .944, 1.432), (.081, .736, .09), bevel=.014)
+        p.box('iron', (x, .944, 1.218), (.081, .736, .09), bevel=.014)
     p.pipe('rustic_steel', [(1.18, .668, 1.224), (1.326, .523, 1.162),
                      (1.384, .373, 1.056), (1.384, -.586, .792),
                      (1.266, -.699, .79), (.89, -.699, .79)], .084, 8)
     for i in range(3):
         y, z = .377-i*.372, 1.231-.073*i
-        p.cyl('rustic_enamel', (.272, y, z), (.853, y, z), .17, 12, caps=False)
+        p.cyl('enamel', (.272, y, z), (.853, y, z), .17, 12, caps=False)
         for x in (.254, .855):
             p.cyl('rustic_brass', (x-.032, y, z), (x+.032, y, z), .181, 12)
+        for x in (.357,.773):
+            p.cyl('rustic_steel', (x-.009,y,z), (x+.009,y,z), .175, 12)
         p.cyl('iron', (.083, y, z), (.23, y, z), .119, 9)
         p.pipe('rustic_steel', [(.886, y, z), (1.041, y, z), (1.213, y, z-.146),
                          (1.213, y, .781)], .061, 7)
@@ -95,28 +109,28 @@ def _condenser(p):
 
 def _plenum(p):
     x, y = -.833, .716
-    p.cyl('grey', (x, y, .126), (x, y, 1.378), .587, 16)
-    for z in (.292, .655, 1.014, 1.267):
+    p.cyl('rustic_steel', (x, y, .126), (x, y, 1.214), .587, 16)
+    for z in (.292, .655, 1.014, 1.155):
         p.cyl('iron', (x, y, z), (x, y, z+.056), .613, 16)
     # Oval return-air duct with open throat and fixed bars.
     def pt(j, d, h):
         a = j*tau/14
-        return -.744+(.406-d)*cos(a), .917+(.268-d)*sin(a), h
+        return -.744+(.406-d)*cos(a), .785+(.268-d)*sin(a), h
 
-    p.face('black', [pt(i, .042, 1.465) for i in range(14)])
+    p.face('black', [pt(i, .042, 1.290) for i in range(14)])
     for i in range(14):
-        p.face('rustic_steel', [pt(i, 0, 1.369), pt(i+1, 0, 1.369),
-                         pt(i+1, 0, 1.582), pt(i, 0, 1.582)])
-        p.face('rustic_chrome', [pt(i, 0, 1.582), pt(i+1, 0, 1.582),
-                          pt(i+1, .042, 1.582), pt(i, .042, 1.582)])
-        p.face('iron', [pt(i+1, .042, 1.465), pt(i, .042, 1.465),
-                        pt(i, .042, 1.582), pt(i+1, .042, 1.582)])
+        p.face('rustic_steel', [pt(i, 0, 1.206), pt(i+1, 0, 1.206),
+                         pt(i+1, 0, 1.407), pt(i, 0, 1.407)])
+        p.face('rustic_chrome', [pt(i, 0, 1.407), pt(i+1, 0, 1.407),
+                          pt(i+1, .042, 1.407), pt(i, .042, 1.407)])
+        p.face('iron', [pt(i+1, .042, 1.290), pt(i, .042, 1.290),
+                        pt(i, .042, 1.407), pt(i+1, .042, 1.407)])
     for x in (-.958, -.82, -.679, -.539):
         span = .469*sqrt(1-((x+.744)/.364)**2)
-        p.box('rustic_steel', (x, .917, 1.497), (.047, span, .073))
-    p.pipe('rustic_steel', [(-1.318, .881, 1.268), (-1.318, .881, 1.449),
-                     (-1.236, 1.062, 1.526), (-1.076, 1.062, 1.526)], .051)
-    p.pipe('rustic_steel', [(-1.296, .557, 1.341), (-1.416, .473, 1.163),
+        p.box('rustic_steel', (x, .785, 1.322), (.047, span, .073))
+    p.pipe('rustic_steel', [(-1.318, .881, 1.137), (-1.318, .881, 1.286),
+                     (-1.236, 0.924, 1.369), (-1.076, 0.924, 1.369)], .051)
+    p.pipe('rustic_steel', [(-1.296, .557, 1.182), (-1.416, .473, 1.163),
                      (-1.42, -.153, .583), (-1.227, -.27, .421)], .062)
     # The return duct enters the lower cabinet behind a bolted cover.
     p.box('teal', (-.021, 1.342, .554), (.501, .071, .735), bevel=.025)
@@ -128,10 +142,10 @@ def _plenum(p):
 
 
 def furnace():
-    m = Model('electric-furnace', seconds=3.)
+    m = Model('electric-furnace', seconds=2.4)
     p = m.body
     p.box('iron', (0, 0, .08), (2.831, 2.802, .16), bevel=.052)
-    p.box('grey', (.032, .383, .564), (2.536, 1.876, .835), bevel=.051)
+    p.box('rustic_steel', (.032, .383, .564), (2.536, 1.876, .835), bevel=.051)
     _hood(p)
     _plenum(p)
     _condenser(p)
@@ -139,10 +153,15 @@ def furnace():
         _blower(m, j, *fan)
     for s in (-1, 1):
         p.box('iron', (1.164*s, -.949, .308), (.398, .812, .378), bevel=.048)
+    for i in range(3):
+        y = -.684 - i*.17
+        p.cyl('rustic_brass', (-1.175,y,.91-i*.13), (-1.175,y-.04,.88-i*.13), .082, 8)
     p.box('grille', (1.161, -1.36, .32), (.321, .023, .289))
     p.pipe('rustic_steel', [(-1.175, -1.144, .49), (-1.175, -1.144, .562),
                      (-1.175, -.514, 1.041), (-1.012, -.444, 1.093),
                      (-.34, -.444, 1.093), (-.212, -.449, .904)], .068)
+    for x in (-.382, -.336, -.29, -.244):
+        p.box('enamel', (x,-.448,1.281), (.019,.194,.019))
     p.box('teal', (-.31, -.448, 1.074), (.346, .296, .375), bevel=.032)
     p.box('grille', (-.31, -.448, 1.263), (.239, .224, .021))
     p.cyl('rustic_steel', (-1.175, -1.144, .55), (-1.175, -1.144, .706), .113, 10)
@@ -155,34 +174,58 @@ def furnace():
     return m
 
 
-def _mast(p, x, y, lip, dx, dy):
-    # Triangulated support for the upper bearing. The twin rails clamp the
-    # bearing housing on its sides. The cross ties clear the spinning cap.
+STROKE = .398
+PEAKS = (0., 57/64, 30/64)
+
+
+def _drop(index, t):
+    return STROKE * (.5 - .5*cos(tau*(t-PEAKS[index])))
+
+
+def _arm_angle(length, drop):
+    return atan2(.106, length) - atan2(.106+drop, length)
+
+
+def _mast(m, index, pod):
+    # The guided basket carries a non-spinning thrust bearing. Its cross pin
+    # slides in the fork as the distance to the fixed mast pivot changes.
+    x, y, lip, dx, dy = pod
     length = hypot(dx, dy)
     ux, uy = -dy/length, dx/length
+    top = lip+.761
+    p = m.body
 
     def pos(t, half, z):
-        return (x + t*dx + ux*half, y + t*dy + uy*half, z)
+        return (x+t*dx+ux*half, y+t*dy+uy*half, z)
 
-    top = lip+.761
+    pivot = pos(1, 0, top)
+    arm = m.part(f'LiftFork{index}', pivot, (ux,uy,0),
+                 lambda t: ((0,0,0), _arm_angle(length, _drop(index,t))))
+    bearing = m.part(f'ThrustBearing{index}', (x,y,lip+.655),
+                     motion=lambda t: ((0,0,-_drop(index,t)), 0))
+    p.cyl('iron', pos(1,-.216,top), pos(1,.216,top), .057, 9)
+    bearing.cyl('iron', (x,y,lip+.546), (x,y,lip+.704), .113, 10)
+    bearing.cyl('rustic_brass', (x,y,lip+.704), (x,y,lip+.735), .08, 8)
+    bearing.cyl('rustic_steel', pos(0,-.202,top-.106), pos(0,.202,top-.106), .031, 8)
     for s in (-1, 1):
-        foot = pos(1, s*.105, .187)
-        knee = pos(1, s*.105, top)
-        end = pos(0, s*.105, top-.106)
-        p.beam('rustic_yellow', foot, knee, .079)
-        p.beam('rustic_yellow', knee, end, .074)
-        p.beam('rustic_steel', pos(1, s*.105, top-.295), pos(.689, s*.105, top-.032), .046)
-        p.cyl('iron', foot, pos(1, s*.105, .396), .089, 8)
-        # Fastener heads on the clevis and the mast shoulder.
-        for t, h in ((1., top), (.081, top-.098)):
-            p.cyl('iron', pos(t, s*.136, h), pos(t, s*.167, h), .039, 6)
-    for t in (1., .66, .335):
+        foot, knee = pos(1,s*.085,.187), pos(1,s*.085,top)
+        p.beam('rustic_yellow', foot, knee, .073)
+        p.cyl('iron', foot, pos(1, s*.085, .396), .089, 8)
+        p.beam('rustic_steel', pos(1,s*.085,top-.36), pos(.848,s*.085,top-.194), .047)
+        p.beam('rustic_steel', pos(.848,s*.085,top-.194), pos(1,s*.085,top-.17), .047)
+        def rail(t, h=0):
+            return pos(t, s*.154, top-(1-t)*.106+h)
+        arm.beam('yellow', rail(1), rail(.13), .059, .075)
+        for h in (-.058,.058):
+            arm.beam('yellow', rail(.14,h), rail(-.224,h), .059, .04)
+        for t in (.13,-.224):
+            arm.beam('rustic_yellow', rail(t,-.07), rail(t,.07), .052)
+        bearing.cyl('rustic_brass', pos(0,s*.187,top-.106), pos(0,s*.217,top-.106), .049, 8)
+    for t in (.91,.62,.34):
         level = top-(1-t)*.106
-        p.beam('rustic_yellow', pos(t, -.105, level), pos(t, .105, level), .047)
+        arm.beam('rustic_yellow', pos(t,-.154,level), pos(t,.154,level), .044)
     for z in (.519, lip-.133, top-.357):
-        p.beam('rustic_steel', pos(1., -.105, z), pos(1., .105, z), .053)
-    p.cyl('iron', (x, y, lip+.546), (x, y, lip+.704), .126, 10)
-    p.cyl('rustic_brass', (x, y, lip+.704), (x, y, lip+.735), .08, 8)
+        p.beam('rustic_steel', pos(1,-.085,z), pos(1,.085,z), .053)
 
 
 def _jacket(part, x, y, base, lip, radius, moving=False):
@@ -220,11 +263,19 @@ def _pod(m, index, x, y, lip, dx, dy):
     p.cyl('rust_smooth', (x, y, .396), (x, y, .476), .619, 24, caps=False)
     _jacket(p, x, y, .476, lip-.092, .619)
     p.ring('rustic_enamel', (x, y, lip-.092), (x, y, lip), .619, .536, 24)
-    p.cyl('black', (x, y, lip-.105), (x, y, lip-.079), .554, 16)
+    # A dark well encloses the full sliding stroke. The small spindle
+    # runs into the fixed lower drive rather than floating over a flat lid.
+    p.ring('black', (x,y,lip-.132-STROKE), (x,y,lip-.08-STROKE), .54, .096, 20)
+    p.ring('iron', (x,y,.217), (x,y,lip-.1-STROKE), .165, .093, 12)
+    p.ring('iron', (x,y,lip-.08-STROKE), (x,y,lip-.048), .552, .53, 20)
+    for h in (.26,.352):
+        radius = .665-(h-.26)*.22
+        p.ring('rustic_brass', (x,y,h), (x,y,h+.035), radius, radius-.034, 24)
     # Direct drive from the plinth. A stepped retaining cone and two
     # symmetrical keys make the rotation legible without fictitious gears.
-    rotor = _spin(m, f'Basket{index}', x, y, lip, 2)
-    rotor.cyl('rustic_steel', (x, y, lip-.079), (x, y, lip-.061), .173, 8, caps=False)
+    rotor = m.part(f'Basket{index}', pivot=(x,y,lip),
+                   motion=lambda t: ((0,0,-_drop(index,t)), tau*t))
+    rotor.cyl('rustic_steel', (x, y, lip-.135-STROKE), (x, y, lip-.061), .074, 8, caps=False)
     _jacket(rotor, x, y, lip-.061, lip+.232, .474, moving=True)
     rotor.cyl('rustic_steel', (x, y, lip+.232), (x, y, lip+.27), .483, 18)
     rotor.cyl('iron', (x, y, lip+.27), (x, y, lip+.49), .39, 14, r2=.191)
@@ -234,19 +285,31 @@ def _pod(m, index, x, y, lip, dx, dy):
     rotor.cyl('rustic_steel', (x, y, lip+.49), (x, y, lip+.546), .08, 9)
     for s in (-1, 1):
         rotor.box('rustic_brass', (s*.445+x, y, lip+.266), (.047, .078, .062))
-    _mast(p, x, y, lip, dx, dy)
+    for i, r in enumerate((.372, .304)):
+        z = lip+.318+.071*i
+        rotor.cyl('lime', (x,y,z), (x,y,z+.016), r, 16, caps=False)
+    _mast(m, index, (x,y,lip,dx,dy))
 
 
 def _manifold(p):
     p.cyl('iron', (0, -.191, .159), (0, -.191, 1.321), .194, 12)
     p.cyl('rustic_steel', (0, -.191, 1.321), (0, -.191, 1.49), .239, 12)
     p.cyl('rustic_copper', (0, -.191, 1.49), (0, -.191, 1.513), .169, 12)
+    p.ring('iron', (0,-.191,1.49), (0,-.191,1.542), .213, .149, 14)
+    for i in range(8):
+        x,y = .184*cos(i*tau/8), -.191+.184*sin(i*tau/8)
+        p.cyl('rustic_chrome', (x,y,1.542), (x,y,1.564), .019, 6)
+    for side in (-1,1):
+        for j in range(3):
+            x = side*(.204+.044*j)
+            y,z = -.217-.027*j, 1.199-.034*j
+            p.cyl('rustic_brass', (x,y,z), (x+.026*side,y-.017,z-.020), .082, 8)
     p.pipe('rustic_copper', [(0, -.327, 1.251), (0, -.6, 1.252),
                       (0, -.782, 1.083), (0, -.782, .424),
                       (0, -.948, .286), (0, -1.151, .297)], .093, 8)
-    for i in range(6):
-        z = .493+i*.107
-        p.cyl('iron', (0, -.782, z), (0, -.782, z+.036), .109, 8)
+    for i in range(9):
+        z = .493+i*.072
+        p.cyl('rustic_brass', (0, -.782, z), (0, -.782, z+.036), .109, 8)
     p.pipe('rustic_copper', [(0, -.034, 1.202), (0, .184, 1.202)], .076, 8)
     for s in (-1, 1):
         p.pipe('rustic_copper', [(.175*s, -.191, 1.224), (.341*s, -.296, 1.095)], .058, 7)
@@ -259,9 +322,9 @@ def _manifold(p):
 
 
 def centrifuge():
-    m = Model('centrifuge', seconds=3.)
+    m = Model('centrifuge', seconds=64/60)
     p = m.body
-    outline = [(-1.433, -.999), (-1.139, -1.414), (1.139, -1.414),
+    outline = [(-1.433, -.999), (-1.06, -1.352), (-.49,-1.352), (0,-1.166), (.49,-1.352), (1.06, -1.352),
                (1.433, -.999), (1.433, .489), (1.094, 1.433),
                (-1.094, 1.433), (-1.433, .489)]
     p.prism('iron', [(x, y, 0) for x, y in outline], (0, 0, .213))
@@ -316,15 +379,23 @@ def _check_sweep(model):
     # envelope against the actual fixed triangles, excluding only the two
     # mating planes at the bearings. Vertex positions are already Y-up.
     for part in model.parts[1:]:
+        if part.name.startswith(('LiftFork', 'ThrustBearing')):
+            continue  # Non-spinning linkage checked by its own pin and slot geometry.
         px, py, pz = part.pivot
         points = [v[0] for verts, _ in part.groups.values() for v in verts]
         radius = max(hypot(x, y) for x, z, y in points)
         low = min(z for x, z, y in points)+1e-6
+        basket = part.name.startswith('Basket')
+        if basket:
+            low = -.061 - STROKE + 1e-6
         high = max(z for x, z, y in points)-1e-6
         for verts, indices in model.body.groups.values():
             for i in range(0, len(indices), 3):
                 tri = [verts[j][0] for j in indices[i:i+3]]
                 local = [(x-px, -y-py, z-pz) for x, z, y in tri]
+                if basket:
+                    shaft = _clip_to_height(_clip_to_height(local, -.135-2*STROKE, 1), low, -1)
+                    assert not shaft or _nearest_axis(shaft) > .074, (part.name, tri)
                 clipped = _clip_to_height(_clip_to_height(local, low, 1), high, -1)
                 assert not clipped or _nearest_axis(clipped) > radius, (part.name, tri)
 
@@ -332,11 +403,20 @@ def _check_sweep(model):
 def validate():
     _check_sweep(furnace())
     _check_sweep(centrifuge())
+    for i, (_, _, _, dx, dy) in enumerate(PODS):
+        length = hypot(dx,dy)
+        for k in range(257):
+            drop = _drop(i,k/256)
+            angle = atan2(.106, length) - _arm_angle(length,drop)
+            reach = hypot(length,.106+drop)
+            assert abs(reach*cos(angle)-length) < 1e-8
+            assert abs(reach*sin(angle)-.106-drop) < 1e-8
+            assert .87*hypot(length,.106)+.06 < reach < 1.224*hypot(length,.106)-.06
     # The swept blade's far corner bounds every position analytically. Leave
     # room for the housing's polygonal bore, not just its nominal radius.
-    radial = min(r*(cos(pi/14)-hypot(.514+.405, .185)) for _, _, _, r, _ in FANS)
-    axial = min(.071-(.185*r*sin(.39)+.0085*cos(.39)) for _, _, _, r, _ in FANS)
-    plenum = FANS[0][2]-.105-1.378
+    radial = min(r*(cos(pi/14)-hypot(.514+.405, .132)) for _, _, _, r, _ in FANS)
+    axial = min(.071-(.132*r*sin(.39)+.0085*cos(.39)) for _, _, _, r, _ in FANS)
+    plenum = FANS[0][2]-.105-1.214
     bus = FANS[1][1]-.551-FANS[1][3]-.048
     basket = .536*cos(pi/24)-.483
     column = min(hypot(dx, dy)-.089-.661 for _, _, _, dx, dy in PODS)

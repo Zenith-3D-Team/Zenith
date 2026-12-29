@@ -1,7 +1,7 @@
 extends RefCounted
 ## Look-only turns of buildings Factorio can't rotate (I9, owner's request): R over a furnace, lab,
 ## chest, radar or the like turns its model a quarter in Zenith alone. Nothing goes to the game. A
-## turn is kept per save (the bridge's welcome `sid`, Bridge.save_id) and building (its unit
+## turn is kept per save (the bridge's welcome `wid`, Bridge.save_id) and building (its unit
 ## number) in user://visual_turns.cfg, put on the building's record as it arrives (world.gd _add),
 ## and forgotten when the game says the building is gone (`del`: mined or destroyed), so one built
 ## again stands as Factorio puts it.
@@ -11,6 +11,7 @@ extends RefCounted
 
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 static var _wa_native: Object = null
 
@@ -241,7 +242,7 @@ static func _keep(unit: int, q: int) -> void:
 	else:
 		_turns[unit] = q
 		_cfg.set_value(_section, str(unit), q)
-	_cfg.save(PATH)
+	_keep_file()
 
 
 ## The building is gone from the game: its turn goes with it.
@@ -254,14 +255,19 @@ static func forget(sid: String, unit: int) -> void:
 	_turns.erase(unit)
 	if _cfg.has_section_key(_section, str(unit)):
 		_cfg.erase_section_key(_section, str(unit))
-	_cfg.save(PATH)
+	_keep_file()
+
+
+## Written a moment later, once for many buildings (a blueprint being built), on a worker thread.
+static func _keep_file() -> void:
+	var cfg := _cfg
+	SafeFile.soon(PATH, func() -> String: return SafeFile.cfg_text(cfg), "how you turned your buildings")
 
 
 static func _use(sid: String) -> void:
 	var section := sid if sid != "" else "unnamed"
 	if _cfg == null:
-		_cfg = ConfigFile.new()
-		_cfg.load(PATH)  # none yet: empty
+		_cfg = SafeFile.read_cfg(PATH, "how you turned your buildings", true)  # none yet: empty
 		_section = ""
 	if section == _section:
 		return

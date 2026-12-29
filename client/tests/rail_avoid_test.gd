@@ -4,6 +4,7 @@ extends SceneTree
 ## rocks, buildings, cliffs and water the client knows of and is built as ghosts; without it the path
 ## is as before. Also the chunk tiles kept until the chunk changes, an entity reaching over a chunk's
 ## edge, elevated rails passing over, no way round (the plain path, red), and --rail-avoid=off.
+## And Shift on rail of the other level: the path joins it with a ramp and supports (--rail-shift-layers).
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/rail_avoid_test.gd
 ## Prints "RAIL AVOID FAILS: 0" when all pass; quits with 1 otherwise.
 
@@ -75,6 +76,9 @@ class FakeModel:
 class FakeUi:
 	var model := FakeModel.new()
 
+	func build_slot() -> int:
+		return 0
+
 
 class FakeHud:
 	var ui := FakeUi.new()
@@ -93,9 +97,11 @@ class FakePi extends Node:
 	var hud := FakeHud.new()
 	var world
 	var avatar = null
+	var cursor_item := "rail"
+	var cursor_quality := "normal"
 
-	func build_reach() -> float:
-		return 10.0
+	func _in_reach(_pos: Vector2, _size: Vector2i) -> bool:
+		return true
 
 
 var fails := 0
@@ -118,6 +124,8 @@ func _world() -> FakeWorld:
 		[5, "cliff", "cliff", -1.5, -1.5, 1.5, 1.5, 0, 0, 0, 4, 4],
 		[6, "iron-ore", "resource", -0.5, -0.5, 0.5, 0.5, 0, 0, 0, 1, 1],
 		[7, "entity-ghost", "entity-ghost", -0.5, -0.5, 0.5, 0.5, 0, 0, 0, 1, 1],
+		[8, "elevated-straight-rail", "elevated-straight-rail", -1, -1, 1, 1, 0, 0, 0, 2, 2],
+		[9, "rail-support", "rail-support", -2, -2, 2, 2, 0, 0, 0, 4, 4],
 	])
 	w.protos.add_tiles([[1, "grass-1", 60, 90, 30], [2, "water", 50, 80, 120]])
 	for c in [Vector2i(0, 0), Vector2i(0, -1), Vector2i(-1, -1), Vector2i(-1, 0), Vector2i(0, -2), Vector2i(-1, -2)]:
@@ -152,6 +160,186 @@ func _joined(path: Array, start: Vector2i, dir: int) -> Array:
 		at = p["end"][0]
 		d = p["end"][1]
 	return [ok, at]
+
+
+## Whether a path over a ramp hangs together from an end on `layer`, piece by piece, and where it ends:
+## [joined, end, direction, layer, ramps].
+func _joined_layers(path: Array, start: Vector2i, dir: int, layer: int) -> Array:
+	var ext: Dictionary = RailPlanner.data()["ext"]
+	var at := start
+	var d := dir
+	var ramps := 0
+	for p: Dictionary in path:
+		var name := str(p["name"])
+		var ok := false
+		if name == "rail-ramp":
+			# One of the ramp's ends (Factorio's table) faces back at the way so far, the other is the way on.
+			var ends: Array = RailPlanner.ends_of(name, p["pos"], int(p["dir"]))
+			for i in 2:
+				if ends[i][0] == at and int(ends[i][1]) == posmod(d + 8, 16) and int(ends[i][2]) == layer:
+					ok = ends[1 - i][0] == p["end"][0] and int(ends[1 - i][1]) == int(p["end"][1])
+			layer = 1 - layer
+			ramps += 1
+		else:
+			for e: Array in ext[str(d)]:
+				if name == ("elevated-" if layer == 1 else "") + str(e[0]) and int(e[1]) == int(p["dir"]) \
+						and at + Vector2i(int(e[2]), int(e[3])) == p["pos"]:
+					ok = true
+		if not ok:
+			return [false, at, d, layer, ramps]
+		at = p["end"][0]
+		d = p["end"][1]
+	return [true, at, d, layer, ramps]
+
+
+## Shift on rail of the other level.
+func _layers(bridge: Node) -> void:
+	var start := Vector2i(1, 0)
+	var w := _world()
+	# An elevated line to the east, its free end facing south at (21, -58), and a ground line to the west, its
+	# end at (-19, -58).
+	for i in 4:
+		w.add("elevated-straight-rail", Vector2(21, -59 - i * 2))
+		w.add("straight-rail", Vector2(-19, -59 - i * 2))
+	var fpi := FakePi.new()
+	fpi.world = w
+	var planner: Node3D = RailPlanner.new()
+	planner.pi = fpi
+	get_root().add_child(planner)
+	var rails := func() -> Array: return planner.path.filter(func(p): return str(p["name"]) != "rail-support")
+	var supports := func() -> Array: return planner.path.filter(func(p): return str(p["name"]) == "rail-support")
+
+	# Up: from the ground onto the elevated end, straight into it.
+	planner.anchor = {"pos": start, "dir": 0, "layer": 0}
+	var over := Vector2(21.4, -57.6)
+	var t0 := Time.get_ticks_usec()
+	planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+	var up_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	var up: Array = rails.call()
+	var j := _joined_layers(up, start, 0, 0)
+	check(bool(j[0]) and j[1] == Vector2i(21, -58) and int(j[2]) == 0 and int(j[3]) == 1 and int(j[4]) == 1,
+		"Shift on an elevated rail's end: one ramp up and onto the end, joined (%.1f ms): %s %s" % [up_ms, j, up.map(func(p): return p["name"])])
+	check(planner.path.all(func(p): return str(p["state"]) == "ghost") and planner.path_end == {"pos": Vector2i(21, -58), "dir": 0, "layer": 1},
+		"all ghosts, the planner goes on from the join: %s" % [planner.path_end])
+	var held: Array = supports.call()
+	check(held.size() >= 2, "with supports: %s" % [held.map(func(s): return s["pos"])])
+	# A support standing where one would go does for it.
+	if not held.is_empty():
+		w.add("rail-support", Vector2(held[-1]["pos"]) + Vector2(1, 1))
+	planner.anchor = {"pos": start, "dir": 0, "layer": 0, "again": 1}
+	planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+	check(supports.call().size() == held.size() - 1, "none where a support already stands: %s" % [supports.call().map(func(s): return s["pos"])])
+	# A furnace under the deck is no matter; where a support would stand, that one goes elsewhere.
+	if held.size() >= 2:
+		var spot := Vector2(held[0]["pos"])
+		var furnace: Object = w.add("stone-furnace", spot)
+		planner.anchor = {"pos": start, "dir": 0, "layer": 0, "again": 3}
+		planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+		var moved: Array = supports.call()
+		check(not moved.is_empty() and moved.all(func(s): return Vector2(s["pos"]).distance_to(spot) > 1.5)
+			and planner.path.all(func(p): return str(p["state"]) == "ghost"),
+			"a furnace in a support's place: the support beside it, nothing red: %s, furnace at %s" % [moved.map(func(s): return s["pos"]), spot])
+		w.chunk(furnace.chunk).entities.erase(furnace.key)
+		w.chunk(furnace.chunk).content_rev += 1
+		# Another line's support beside the track doesn't hold it: the path still has its own, clear of that one.
+		var side: Object = w.add("rail-support", spot + Vector2(2.5, 0))
+		planner.anchor = {"pos": start, "dir": 0, "layer": 0, "again": 4}
+		planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+		var beside: Array = supports.call()
+		check(beside.size() >= held.size() - 1
+			and beside.all(func(s): return maxf(absf(s["pos"].x - side.pos.x), absf(s["pos"].y - side.pos.y)) >= 2.78),
+			"another line's support beside it: its own stay, out of that one's way: %s, the other at %s" % [beside.map(func(s): return s["pos"]), side.pos])
+		w.chunk(side.chunk).entities.erase(side.key)
+		w.chunk(side.chunk).content_rev += 1
+	# The elevated rail is drawn high: the cursor on it is over ground further off.
+	planner.update("rail", true, Vector2(21, -66.5), true, RailPlanner.MODE_NORMAL, true, over)
+	check(planner.path_end.get("pos") == Vector2i(21, -58) and int(planner.path_end.get("layer", 0)) == 1,
+		"looked for at the deck's height: %s" % [planner.path_end])
+	# The click builds it as ghosts.
+	bridge.capture = []
+	planner.click("rail", over, true)
+	var cmds: Array = (bridge.capture as Array).map(func(s): return JSON.parse_string(s))
+	bridge.capture = []
+	var cmd: Dictionary = cmds[-1] if not cmds.is_empty() else {}
+	check(cmd.get("t") == "rails" and int(cmd.get("ghost", 0)) == 1
+		and (cmd.get("l", []) as Array).filter(func(p): return str(p[0]) == "rail-ramp").size() == 1,
+		"the click sends the ramp and the rest as ghosts: %s" % [cmd])
+
+	# Without Shift, or with Shift elsewhere, or before the force has elevated rails: on the ground as before.
+	var level := func() -> bool: return planner.path.all(func(p): return not str(p["name"]).begins_with("elevated-") and str(p["name"]) != "rail-ramp")
+	planner.anchor = {"pos": start, "dir": 0, "layer": 0}
+	planner.target_layer = 0
+	planner.update("rail", true, over, true)
+	check(not planner.path.is_empty() and level.call(), "without Shift: on the ground, as before")
+	planner.update("rail", true, Vector2(1, -20), true, RailPlanner.MODE_NORMAL, true)
+	check(rails.call().size() == 10 and level.call(), "Shift away from such a rail: the plain path, ghosts")
+	fpi.hud.ui.model.item_uses["rail"]["r"][1] = 0
+	planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+	check(level.call(), "no elevated rails researched: on the ground")
+	planner.anchor["again"] = 1
+	fpi.hud.ui.model.item_uses["rail"]["r"][1] = 1
+	RailPlanner.shift_layers = false
+	planner.clear()
+	planner.anchor = {"pos": start, "dir": 0, "layer": 0, "again": 2}
+	planner.update("rail", true, over, true, RailPlanner.MODE_NORMAL, true)
+	check(level.call(), "--rail-shift-layers=off: on the ground")
+	RailPlanner.shift_layers = true
+	# Too near for a ramp: the plain path.
+	w.add("elevated-straight-rail", Vector2(1, -9))
+	t0 = Time.get_ticks_usec()
+	planner.update("rail", true, Vector2(1, -8), true, RailPlanner.MODE_NORMAL, true)
+	var none_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	check(not planner.path.is_empty() and level.call(), "nearer than a ramp is long: the plain path: %s" % [rails.call().map(func(p): return p["name"])])
+
+	# Down: from an elevated end onto the ground line.
+	planner.anchor = {"pos": start, "dir": 0, "layer": 1}
+	planner.target_layer = 1
+	t0 = Time.get_ticks_usec()
+	planner.update("rail", true, Vector2(-19, -58), true, RailPlanner.MODE_NORMAL, true)
+	var down_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	j = _joined_layers(rails.call(), start, 0, 1)
+	check(bool(j[0]) and j[1] == Vector2i(-19, -58) and int(j[2]) == 0 and int(j[3]) == 0 and int(j[4]) == 1,
+		"from elevated onto a ground rail: one ramp down, joined (%.1f ms): %s" % [down_ms, j])
+	# A joint in the line may be joined either way; from the north it is met going south.
+	planner.anchor = {"pos": Vector2i(-19, -110), "dir": 8, "layer": 1}
+	planner.update("rail", true, Vector2(-19, -62), true, RailPlanner.MODE_NORMAL, true)
+	j = _joined_layers(rails.call(), Vector2i(-19, -110), 8, 1)
+	check(bool(j[0]) and j[1] == Vector2i(-19, -62) and int(j[2]) == 8, "onto a joint from the other side: %s" % [j])
+	# A rail end off to the side facing the start's way: two wide turns, well within the steps a search has.
+	var turning: Array = RailPlanner.find_path_to_layer(start, 0, 0, {"pos": Vector2i(61, -60), "layer": 1, "dirs": PackedInt32Array([0])})
+	j = _joined_layers(turning, start, 0, 0)
+	check(bool(j[0]) and j[1] == Vector2i(61, -60) and int(j[2]) == 0 and int(j[3]) == 1 and int(j[4]) == 1, "a way with turns is found: %s" % [j])
+	# The longest a search can take: a rail end off the rails' grid, which no path meets.
+	t0 = Time.get_ticks_usec()
+	var lost: Array = RailPlanner.find_path_to_layer(start, 0, 0, {"pos": Vector2i(60, -60), "layer": 1, "dirs": PackedInt32Array([0])})
+	var lost_ms := (Time.get_ticks_usec() - t0) / 1000.0
+	check(lost.is_empty(), "no way there: nothing")
+	print("rail layers: up %.1f ms, down %.1f ms, too near %.1f ms, given up %.1f ms" % [up_ms, down_ms, none_ms, lost_ms])
+	planner.queue_free()
+	fpi.free()
+
+
+## The cursor's quality goes with `rails` and `throw` (`q`), none for normal.
+func _hand_quality(planner: Node3D, fpi: FakePi, bridge: Node, start: Vector2i) -> void:
+	var aim: Object = load("res://scripts/player/capsule_aim.gd").new()
+	aim.pi = fpi
+	for quality in ["rare", "normal"]:
+		fpi.cursor_quality = quality
+		var want: String = quality if quality != "normal" else ""
+		bridge.capture = []
+		planner.path = [{"name": "straight-rail", "pos": start, "dir": 0, "state": "ok"}]
+		planner.path_end = {"pos": start, "dir": 0, "layer": 0}
+		planner.build("rail", false)
+		fpi.cursor_item = "grenade"
+		aim._next_msec = 0
+		aim.hold("grenade", Vector2.ZERO, 0.0)
+		fpi.cursor_item = "rail"
+		for sent: String in bridge.capture:
+			var cmd: Dictionary = JSON.parse_string(sent)
+			check(str(cmd.get("q", "")) == want, "`%s` with a %s cursor carries its quality: %s" % [cmd.get("t"), quality, cmd])
+		check((bridge.capture as Array).size() == 2, "both commands went: %s" % [bridge.capture])
+	bridge.capture = []
+	aim.free()
 
 
 func _initialize() -> void:
@@ -317,8 +505,11 @@ func _run() -> void:
 	check(planner.path_mode == RailPlanner.MODE_NORMAL and off_names.size() == 10 and not planner.takes_ctrl_click("rail", Vector2(1, -20)),
 		"--rail-avoid=off: the Ctrl path is the plain one and Ctrl+click stays a fast transfer: %s" % [off_names])
 	RailPlanner.avoid_on = true
+	_hand_quality(planner, fpi, bridge, start)
 	planner.queue_free()
 	fpi.free()
+
+	_layers(bridge)
 
 	print("RAIL AVOID FAILS: ", fails)
 	TestEnv.clean()

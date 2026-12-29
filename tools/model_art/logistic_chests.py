@@ -4,7 +4,7 @@ Z-up tile coordinates (+X east, +Y north, +Z up); exported by forge.py with -Z n
 Shared geometry for all 5 logistic chests differing only in primary painted swatch:
   - active-provider-chest  : purple
   - passive-provider-chest : red
-  - storage-chest          : ochre_smooth
+  - storage-chest          : ochre
   - buffer-chest           : green
   - requester-chest        : blue
 
@@ -42,29 +42,38 @@ DECK_BOT_HW = 0.382
 DECK_TOP_HW = 0.370
 DECK_CHAMFER = 0.032
 
-LID_BOT_Z = 0.620
+LID_BOT_Z = 0.668
 LID_TOP_Z = 0.720
 LID_CHAMFER_Z = 0.708
-LID_HW = 0.308
-LID_IN_HW = 0.294
+LID_HW = 0.368
+LID_IN_HW = 0.352
 LIP_OUT_R = 0.214
-HOLE_R = 0.194
+HOLE_R = 0.180
 HOLE_LIP_Z = 0.704
-PIT_R = 0.192
-PIT_BOT_Z = 0.585
+PIT_R = 0.180
+PIT_BOT_Z = LID_BOT_Z
 
 HATCH_R = 0.190
 HATCH_BOT_Z = 0.630
 HATCH_TOP_Z = 0.658
 
-BOLT_XY = 0.242
+BOLT_XY = 0.288
 
 CHEST_COLORS = {
     "active-provider-chest": "rustic_purple",
     "passive-provider-chest": "rustic_red",
     "storage-chest": "rustic_yellow",
-    "buffer-chest": "rustic_green",
+    "buffer-chest": "rustic_rocket_green",
     "requester-chest": "rustic_blue",
+}
+
+
+LID_COLORS = {
+    "active-provider-chest": "purple",
+    "passive-provider-chest": "rustic_rocket_red",
+    "storage-chest": "ochre",
+    "buffer-chest": "green",
+    "requester-chest": "blue",
 }
 
 
@@ -160,7 +169,7 @@ def _add_base_and_brackets(b):
                     pts.reverse()
                 return pts
 
-            _loft(b, "tarnish",
+            _loft(b, "patina",
                   _ring(x_in, x_edge_b, y_in_b, y_out_b, z0),
                   _ring(x_in, x_edge_t, y_in_t, y_out_t, z1),
                   cap_top=True, cap_bot=False)
@@ -169,7 +178,7 @@ def _add_base_and_brackets(b):
             x_in_b = sx * (BRACKET_BOT_HW - BRACKET_SPAN)
             x_in_t = sx * (BRACKET_TOP_HW - BRACKET_SPAN * 0.94)
             y_in = sy * inner
-            _loft(b, "tarnish",
+            _loft(b, "patina",
                   _ring(x_in_b, x_edge_b, y_in, y_out_b, z0),
                   _ring(x_in_t, x_edge_t, y_in, y_out_t, z1),
                   cap_top=True, cap_bot=False)
@@ -186,7 +195,7 @@ def _add_base_and_brackets(b):
 
 
 def _add_tapered_chassis_and_louvers(b, color):
-    """Dark recessed tapered frustum, 4 chamfered steel corner pillars, and 5 louvers per side."""
+    """Dark recessed tapered frustum, 4 chamfered steel corner pillars, and 6 louvers per side."""
     # Inner dark backing frustum (slightly inset behind corner pillars & louvers)
     bhw = TAPER_BOT_HW - 0.036
     thw = TAPER_TOP_HW - 0.036
@@ -218,8 +227,8 @@ def _add_tapered_chassis_and_louvers(b, color):
             pt = _pillar_ring(sx, sy, TAPER_TOP_HW, 0.088, 0.028, TAPER_TOP_Z)
             _loft(b, "rustic_steel", pb, pt, cap_top=False, cap_bot=False)
 
-    # 5 horizontal color-coded louver slats on all 4 sloped faces
-    slats = 5
+    # 6 horizontal color-coded louver slats on all 4 sloped faces
+    slats = 6
     z_lo, z_hi = 0.172, 0.542
     pitch = (z_hi - z_lo) / slats
     slat_h = pitch * 0.78
@@ -305,31 +314,31 @@ def _add_shoulder_and_lid(b, color):
         b.face("charcoal", [pit_bot[i], lip_in[i], lip_in[j], pit_bot[j]],
                normals=[rad_in[i], rad_in[i], rad_in[j], rad_in[j]])
 
-    # Recessed dark pit floor (so opening the sliding hatches reveals a solid dark interior well)
-    b.face("charcoal", pit_bot, normals=[(0.0, 0.0, 1.0)] * segs)
+    # The leaves run beneath the bezel, between the shoulder and the lid.
+    # Leave the bore open at the bottom and blacken the bed behind it.
+    b.cyl("black", (0, 0, DECK_TOP_Z), (0, 0, DECK_TOP_Z+.003), .248, 24)
+    for sign in (-1, 1):
+        b.box("iron", (0, sign*.296, .645), (.72, .132, .046))
+        b.box("iron", (sign*.388, 0, .645), (.012, .46, .046))
+        for y in (-.195, .195):
+            b.box("iron", (sign*.367, y, .645), (.044, .07, .046))
 
     # 4 corner top bolts (iron washer collar + raised brass hex head)
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
             bx, by = sx * BOLT_XY, sy * BOLT_XY
-            _hex_bolt(b, "iron", (bx, by, LID_TOP_Z), r=0.027, h=0.009, sides=6)
-            _hex_bolt(b, "rustic_brass", (bx, by, LID_TOP_Z + 0.009), r=0.018, h=0.016, sides=6)
+            _hex_bolt(b, "iron", (bx, by, LID_TOP_Z), r=0.035, h=0.009, sides=6)
+            _hex_bolt(b, "iron", (bx, by, LID_TOP_Z + 0.009), r=0.023, h=0.016, sides=6)
 
     # East & west side grab handles + mounting ear brackets
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
             # Mounting ears flanking each handle leg on the shoulder edge
-            b.box("rustic_steel", (sx * 0.312, sy * 0.118, 0.662), (0.044, 0.036, 0.080))
-        # U-shaped brushed steel grab bar bowing outward & peaking at z=0.760
-        pts = [
-            (sx * 0.304, -0.095, 0.648),
-            (sx * 0.358, -0.095, 0.664),
-            (sx * 0.372, -0.092, 0.744),
-            (sx * 0.372, 0.092, 0.744),
-            (sx * 0.358, 0.095, 0.664),
-            (sx * 0.304, 0.095, 0.648),
-        ]
-        b.pipe("rustic_steel", pts, r=0.016, n=6)
+            b.box("rustic_steel", (sx * 0.379, sy * 0.127, 0.697), (0.044, 0.036, 0.080))
+        pts = [(sx*x, y, z) for x, y, z in (
+            (.38, -.115, .70), (.431, -.115, .717), (.448, -.089, .736),
+            (.448, .089, .736), (.431, .115, .717), (.38, .115, .70))]
+        b.pipe("rail_steel", pts, r=.017, n=6)
 
 
 def _add_iris_seam_strip(part, mat, pts, width, z0, z1):
@@ -406,7 +415,7 @@ def _add_iris_hatches(m):
             (side * 0.130, side * -0.008),
             (side * 0.176, side * 0.030),
         ]
-        _add_iris_seam_strip(p, "iron", s1, width=0.008, z0=z0, z1=z1)
+        _add_iris_seam_strip(p, "iron", s1, width=0.014, z0=z0, z1=z1)
         # Swept petal seam 2 (arcing along the split N/S edge, staying strictly on its half)
         s2 = [
             (side * 0.009, side * 0.006),
@@ -414,7 +423,7 @@ def _add_iris_hatches(m):
             (side * 0.011, side * 0.136),
             (side * 0.007, side * 0.178),
         ]
-        _add_iris_seam_strip(p, "iron", s2, width=0.008, z0=z0, z1=z1)
+        _add_iris_seam_strip(p, "iron", s2, width=0.012, z0=z0, z1=z1)
         # Tiny center seam bar closing the split along the opposite N/S ray
         p.box("charcoal", (side * 0.005, side * -0.092, HATCH_TOP_Z + 0.002), (0.006, 0.172, 0.004))
 
@@ -425,8 +434,18 @@ def _build_logistic_chest(name):
     b = m.body
     _add_base_and_brackets(b)
     _add_tapered_chassis_and_louvers(b, color)
-    _add_shoulder_and_lid(b, color)
+    _add_shoulder_and_lid(b, LID_COLORS[name])
     _add_iris_hatches(m)
+    # The taller, shallower casting has an oval aperture. Form the housing
+    # and shutter blanks together in glTF axes. X travel stays at 0.19.
+    assert DECK_TOP_Z+.003 < HATCH_BOT_Z < HATCH_TOP_Z+.004 < LID_BOT_Z
+    assert HOLE_R < .19 and HATCH_R+.19 < .382
+    height, depth = 1.19, .64
+    for part in m.parts:
+        for verts, _ in part.groups.values():
+            for i, ((x, y, z), (nx, ny, nz), uv) in enumerate(verts):
+                normal = unit((nx, ny/height, nz/depth))
+                verts[i] = ((x, y*height, z*depth), normal, uv)
     return m
 
 

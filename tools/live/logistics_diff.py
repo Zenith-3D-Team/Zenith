@@ -203,6 +203,60 @@ rcon.print(port.unit_number .. ' ' .. table.concat(res, ' '))""")
     live_lib.report(["iron-plate", 5, 9] not in m.get("l", []) and ["coal", 10, -1] in m.get("l", []), "logidiff character: an inactive section's requests leave l", str(m.get("l")))
     m = clog_after({"t": "set_section", "u": 0, "i": n, "del": 1})
     live_lib.report(len(m.get("sec", [])) == n - 1, "logidiff character sections: delete", str(len(m.get("sec", []))))
+    # A section of 130 requests in a group: one changed, one taken away, one added; the others stay, in the game too.
+    lua("local sec = storage.f3d.puppet.get_requester_point().add_section('f3d logidiff 130') local list = {} "
+        "for name, p in pairs(prototypes.item) do if #list < 130 and not p.hidden and not p.parameter then "
+        "list[#list + 1] = { value = { type = 'item', name = name, quality = 'normal', comparator = '=' }, min = #list + 1 } end end "
+        "list[2] = { value = { type = 'item', name = list[2].value.name }, min = 0, max = 0 } sec.filters = list")
+    big = lambda: lua("local s = storage.f3d.puppet.get_requester_point().sections local out = {} for _, f in pairs(s[#s].filters) do "
+                      "if f.value then out[#out + 1] = f.value.name .. '/' .. tostring(f.value.quality) .. '/' .. f.min .. '/' .. tostring(f.max) end end "
+                      "rcon.print(table.concat(out, ' '))").split()
+    was_big = big()
+    m = clog_after({"t": "set_section", "u": 0, "i": n, "on": 0})
+    sec = m.get("sec", [{}])[-1]
+    live_lib.report(sec.get("n") == 130 and len(sec.get("f", [])) == 130, "logidiff section of 130: all shown and counted", f"{sec.get('n')} {len(sec.get('f', []))}")
+    if len(sec.get("f", [])) == 130:
+        f = sec["f"]
+        clog_after({"t": "set_section", "u": 0, "i": n, "was": f[0], "now": [*f[0][:2], 5000, *f[0][3:]]})
+        clog_after({"t": "set_section", "u": 0, "i": n, "was": f[9]})
+        clog_after({"t": "set_section", "u": 0, "i": n, "now": f[9]})
+        now_big = big()
+        want = sorted([was_big[0].replace("/1/", "/5000/"), *was_big[1:]])
+        live_lib.report(sorted(now_big) == want, "logidiff section of 130: the others stay as they were, a request for any quality too",
+                        f"{len(now_big)} {sorted(set(now_big) ^ set(want))[:4]}")
+    clog_after({"t": "set_section", "u": 0, "i": n, "del": 1})
+    lua("pcall(function() storage.f3d.puppet.force.delete_logistic_group('f3d logidiff 130') end)")
+    # A constant combinator's group also holds a signal and a fluid: a request changed in it leaves them, in the combinator too.
+    made = lua("local c = storage.f3d.puppet local s = c.surface local at = s.find_non_colliding_position('constant-combinator', c.position, 30, 1) "
+               "local k = s.create_entity({ name = 'constant-combinator', position = at, force = c.force }) "
+               "local v = function(t, n) return { type = t, name = n, quality = 'normal', comparator = '=' } end "
+               "local sec = k.get_or_create_control_behavior().add_section('f3d logidiff signals') "
+               "sec.filters = { { value = v('virtual', 'signal-A'), min = -7 }, { value = v('item', 'coal'), min = 10 }, { value = v('fluid', 'water'), min = 500 } } "
+               "c.get_requester_point().add_section('f3d logidiff signals') rcon.print(k.unit_number)")
+    held = lambda: lua(f"local s = {entity(made)}.get_control_behavior().sections local out = {{}} for _, f in pairs(s[#s].filters) do "
+                       "if f.value then out[#out + 1] = (f.value.type or 'item') .. ':' .. f.value.name .. ':' .. f.min end end "
+                       "table.sort(out) rcon.print(table.concat(out, ' '))")
+    before = held()
+    live_lib.report(before == "fluid:water:500 item:coal:10 virtual:signal-A:-7", "logidiff shared group: the combinator's signals (setup)", before)
+    m = clog_after({"t": "set_section", "u": 0, "i": n, "on": 0})
+    sec = m.get("sec", [{}])[-1]
+    live_lib.report([f[0] for f in sec.get("f", [])] == ["coal"] and sec.get("n") == 3, "logidiff shared group: only its items are shown, all are counted", str(sec))
+    if sec.get("f"):
+        f = sec["f"][0]
+        clog_after({"t": "set_section", "u": 0, "i": n, "was": f, "now": [*f[:2], 25, *f[3:]]})
+        got = held()
+        live_lib.report(got == "fluid:water:500 item:coal:25 virtual:signal-A:-7", "logidiff shared group: a request changed leaves the signal and the fluid", got)
+        clog_after({"t": "set_section", "u": 0, "i": n, "f": [[*f[:2], 30, *f[3:]]]})
+        got = held()
+        live_lib.report(got == "fluid:water:500 item:coal:30 virtual:signal-A:-7", "logidiff shared group: an older client's whole list too", got)
+    # Taken out of the group the section keeps them all, and a new section takes them (takeover.lua, after a death).
+    got = lua("local p = storage.f3d.puppet.get_requester_point() local s = p.sections s[#s].group = '' local was = s[#s].filters "
+              "local new = p.add_section() local ok, err = pcall(function() new.filters = was end) local out = {} "
+              "for _, f in pairs(new.filters) do if f.value then out[#out + 1] = (f.value.type or 'item') .. ':' .. f.value.name .. ':' .. f.min end end "
+              "table.sort(out) p.remove_section(new.index) rcon.print(ok and table.concat(out, ' ') or tostring(err))")
+    live_lib.report(got == "fluid:water:500 item:coal:30 virtual:signal-A:-7", "logidiff section without a group: takes an item, a signal and a fluid", got)
+    clog_after({"t": "set_section", "u": 0, "i": n, "del": 1})
+    lua(f"{entity(made)}.destroy() pcall(function() storage.f3d.puppet.force.delete_logistic_group('f3d logidiff signals') end)")
     m = clog_after({"t": "set_char_requests", "l": []})
     # deleting the last section: the game's rule
     left = int(lua("rcon.print(#storage.f3d.puppet.get_requester_point().sections)"))

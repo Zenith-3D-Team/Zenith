@@ -3,6 +3,7 @@ extends RefCounted
 ## clustered resource patch cell summaries under `user://map-cache/<save_id>/s<si>/`.
 ## Gated by `--map-disk-cache=off`.
 
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
 const Switches := preload("res://scripts/switches.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
@@ -96,7 +97,7 @@ func has_dirty() -> bool:
 	return false
 
 
-func load_surface(si: int) -> Dictionary:
+func load_surface(si: int, surface_name := "") -> Dictionary:
 	wait_async()
 	var out: Dictionary = {
 		"pages": {},
@@ -118,6 +119,9 @@ func load_surface(si: int) -> Dictionary:
 	if int(meta.get("v", 0)) != CACHE_VERSION:
 		return out
 	if int(meta.get("si", 0)) != si:
+		return out
+	var saved_sn := str(meta.get("sn", ""))
+	if surface_name != "" and saved_sn != "" and saved_sn != surface_name:
 		return out
 	var saved_gf := str(meta.get("gf", ""))
 	if graphics_fp != "" and saved_gf != "" and saved_gf != graphics_fp:
@@ -205,7 +209,7 @@ static func _extract_page_bytes(page_v: Variant) -> PackedByteArray:
 	return PackedByteArray()
 
 
-static func _build_meta_dict(raw_sid: String, gf: String, si: int, saved_at: int, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, page_keys: Array) -> Dictionary:
+static func _build_meta_dict(raw_sid: String, gf: String, si: int, saved_at: int, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, page_keys: Array, surface_name := "") -> Dictionary:
 	var chunks_ser: Dictionary = {}
 	for c_v in stamps:
 		if c_v is Vector2i:
@@ -228,6 +232,7 @@ static func _build_meta_dict(raw_sid: String, gf: String, si: int, saved_at: int
 		"sid": raw_sid,
 		"gf": gf,
 		"si": si,
+		"sn": surface_name,
 		"saved_at": saved_at,
 		"chunks": chunks_ser,
 		"rc": rc_ser,
@@ -251,14 +256,15 @@ static func _write_surface_batch(abs_dir: String, page_jobs: Array, meta_job: Di
 			meta_job["stamps"] as Dictionary,
 			meta_job["stamp_res"] as Dictionary,
 			meta_job["res_cells"] as Dictionary,
-			meta_job["page_keys"] as Array
+			meta_job["page_keys"] as Array,
+			str(meta_job.get("sn", ""))
 		)
 		_write_zstd(abs_dir.path_join("index.bin"), meta)
 	return written
 
 
 ## Snapshots up to `max_pages` dirty pages + metadata and writes them on an `"io"` worker thread.
-func flush_surface_async(si: int, pages: Dictionary, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, max_pages := 2) -> int:
+func flush_surface_async(si: int, pages: Dictionary, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, max_pages := 2, surface_name := "") -> int:
 	poll_async()
 	var sdir := surface_dir(si)
 	if sdir == "":
@@ -290,6 +296,7 @@ func flush_surface_async(si: int, pages: Dictionary, stamps: Dictionary, stamp_r
 			"sid": raw_save_id,
 			"gf": graphics_fp,
 			"si": si,
+			"sn": surface_name,
 			"saved_at": int(Time.get_unix_time_from_system()),
 			"stamps": stamps.duplicate(),
 			"stamp_res": stamp_res.duplicate(),
@@ -306,7 +313,7 @@ func flush_surface_async(si: int, pages: Dictionary, stamps: Dictionary, stamp_r
 
 
 ## Writes dirty pages and metadata for surface `si`. Pass `max_pages = -1` for synchronous full flush.
-func flush_surface(si: int, pages: Dictionary, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, max_pages := -1) -> int:
+func flush_surface(si: int, pages: Dictionary, stamps: Dictionary, stamp_res: Dictionary, res_cells: Dictionary, max_pages := -1, surface_name := "") -> int:
 	wait_async()
 	var sdir := surface_dir(si)
 	if sdir == "":
@@ -336,6 +343,7 @@ func flush_surface(si: int, pages: Dictionary, stamps: Dictionary, stamp_res: Di
 			"sid": raw_save_id,
 			"gf": graphics_fp,
 			"si": si,
+			"sn": surface_name,
 			"saved_at": int(Time.get_unix_time_from_system()),
 			"stamps": stamps,
 			"stamp_res": stamp_res,
@@ -363,7 +371,7 @@ static func _parse_chunk_key(raw: Variant) -> Vector2i:
 
 
 static func _read_zstd(abs_path: String) -> Variant:
-	if not FileAccess.file_exists(abs_path) or SafeDelete.is_link(abs_path):
+	if not FileAccess.file_exists(abs_path) or SafeDelete.is_link(abs_path) or not SafeFile.is_whole_compressed(abs_path):
 		return null
 	var f := FileAccess.open_compressed(abs_path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 	if f == null:
@@ -380,7 +388,8 @@ static func _write_zstd(abs_path: String, value: Variant) -> bool:
 		return false
 	f.store_var(value, false)
 	f.close()
-	var err := DirAccess.rename_absolute(tmp, abs_path)
+	# (On a full disk Godot says OK for half of it: the old one stays then.)
+	var err := DirAccess.rename_absolute(tmp, abs_path) if SafeFile.is_whole_compressed(tmp) else ERR_FILE_CANT_WRITE
 	if err != OK:
 		DirAccess.remove_absolute(tmp)
 		return false

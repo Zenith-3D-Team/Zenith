@@ -1,11 +1,13 @@
 {
   "name": "Foundry Orbital",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "Zenith contributors",
   "licence": "GPL-3.0",
+  "homepage": "https://github.com/Zenith-3D-Team/Zenith",
   "description": "Matched cargo launch pad and orbital transport. Includes door, elevator, clamp, ascent and exhaust animation settings.",
   "icon": "rocket-silo",
   "shading": "pbr",
+  "rocket_sink": 7.0,
   "animations": {
     "rocket-silo": {
       "parts": {
@@ -46,7 +48,6 @@
       "launch": {
         "door_time": 3.85,
         "rise_time": 6.5,
-        "sink": 15.5,
         "rise_depth": 10.5,
         "blink_time": 3,
         "engine_start": 5.5,

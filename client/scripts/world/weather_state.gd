@@ -5,6 +5,7 @@ extends RefCounted
 ## the game ends, or on a space platform.
 
 const Switches := preload("res://scripts/switches.gd")
+const ScreenFlash := preload("res://scripts/fx/screen_flash.gd")
 
 const GLOBAL_WET := &"f3d_weather_wet"
 const GLOBAL_PUDDLE := &"f3d_weather_puddle"
@@ -180,6 +181,11 @@ static func current() -> Dictionary:
 	return state.duplicate()
 
 
+## The add-on's flash as it is shown: none with "Show fullscreen flash" off.
+static func flash() -> float:
+	return float(state.get("flash", 0.0)) if ScreenFlash.on else 0.0
+
+
 static func grass_wind_value() -> float:
 	if not base_grass_wind:
 		return 0.0
@@ -237,7 +243,7 @@ static func push_globals(space := false) -> void:
 			clampf(cov, 0.0, 1.0),
 			float(state.get("cloud_darkness", 0.0)),
 			1.0 if cov >= 0.0 else 0.0,
-			float(state.get("flash", 0.0))
+			flash()
 		)
 		var w_str := float(state.get("wind_strength", 1.0))
 		var use_drift := 1.0 if bool(state.get("has_wind", false)) else 0.0

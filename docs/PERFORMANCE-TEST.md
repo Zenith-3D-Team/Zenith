@@ -40,7 +40,7 @@ loading, which depends on the disk and the processor.
   report (the same window as the debug menu's benchmarks, compared with your last run of that
   mode), **Open folder**, and **Copy** to put the whole file on the clipboard.
 
-If Factorio isn't found, Zenith says so: set Factorio's folder in **Settings > Factorio** (in Steam:
+If Factorio isn't found, Zenith says so: set Factorio's folder in **Settings > Factorio install** (in Steam:
 right-click Factorio > Manage > Browse local files, then copy the address bar) and start the test
 again.
 

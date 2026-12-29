@@ -466,6 +466,10 @@ static func _find_data_dir() -> String:
 	var exe: String = paths.configured_exe()
 	if exe != "":
 		candidates.append(paths.read_data_dir(exe))  # macOS's Contents/MacOS/factorio too
+	elif OS.get_name() != "Windows" and not paths.no_factorio():
+		var native: String = paths.unix_factorio_exe(home)  # the one the server runs, before a Proton one's data
+		if native != "":
+			candidates.append(paths.read_data_dir(native))
 	for lib: String in paths._steam_libraries():
 		candidates.append(lib.path_join("steamapps/common/Factorio/data"))
 		candidates.append(lib.path_join("steamapps/common/Factorio/factorio.app/Contents/data"))

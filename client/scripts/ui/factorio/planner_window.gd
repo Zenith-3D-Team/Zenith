@@ -18,6 +18,7 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const Parts := preload("res://scripts/ui/factorio/planner_parts.gd")
 const Switches := preload("res://scripts/switches.gd")
 
@@ -43,6 +44,9 @@ const TILE_MODES := [["Normal", 0], ["Always", 1], ["Never", 2], ["Only", 3]]
 const DEPLETED_KEY := "zenith_depleted_drills"
 ## --depleted-drill-filter=off: no such checkbox (and no highlight for it), as before U2.
 static var depleted_filter := not Switches.has("--depleted-drill-filter=off")
+## --planner-quality=off: the upgrade planner's chooser has no quality row, as before: a rule's quality conditions are
+## shown and kept, not edited.
+static var edit_quality := not Switches.has("--planner-quality=off")
 
 var picker  # item_picker.gd
 var record := {}
@@ -77,7 +81,8 @@ func _ready() -> void:
 	shallow.add_child(inner)
 	_sub = Parts.subheader("Deconstruction planner", func(t: String) -> void:
 		_set_label(t)
-		_show())
+		_show(), func() -> bool: return picker != null and picker.writes_into(_sub["edit"]))
+	LogicKit.icon_textbox(_sub["edit"], self, "planner_name")
 	_title = _sub["caption"]
 	inner.add_child(_sub["panel"])
 	var tools: Array = Parts.record_tools(_sub["tools"])
@@ -358,12 +363,16 @@ func _show_upgrade() -> void:
 				s.theme_type_variation = "FSlotButton"
 				s.name = "Mapper%d_%s" % [i, side]
 				var it = m.get(side)
+				var cmp := str(it.get("comparator", "=")) if it is Dictionary and it.has("quality") else ""
 				s.set_stack(str(it.get("name", "")) if it is Dictionary else "", -1)
 				if it is Dictionary:
 					s.quality = str(it.get("quality", ""))
 					var lines: Array = []
-					if it.has("quality") and str(it["quality"]) != "normal":
-						lines.append(["Quality: %s" % str(it["quality"]).capitalize()])
+					if it.has("quality") and (str(it["quality"]) != "normal" or (side == "from" and cmp != "=")):
+						var shown := str(it["quality"]).capitalize()
+						lines.append(["Quality: %s %s" % [cmp, shown] if side == "from" and cmp != "=" else "Quality: %s" % shown])
+					if side == "from":
+						s.quality_comparator = "" if cmp == "=" else cmp
 					s.set_tip(Kit.entity_name(str(it.get("name", ""))), lines)
 				var which: String = side
 				s.clicked.connect(func(button_index: int, _shift: bool) -> void: _mapper_clicked(i, which, button_index))
@@ -386,12 +395,28 @@ func _mapper_clicked(i: int, side: String, button_index: int) -> void:
 	if button_index == MOUSE_BUTTON_RIGHT:
 		set_mapper(i, side, "")
 	elif button_index == MOUSE_BUTTON_LEFT and picker != null:
-		picker.choose(["item"], func(_type: String, name: String) -> void: set_mapper(i, side, name), "Choose an entity")
+		if not edit_quality:
+			picker.choose(["item"], func(_type: String, name: String) -> void: set_mapper(i, side, name), "Choose an entity")
+			return
+		var now := mapper_side(i, side)
+		var picked := func(name: String, quality: String, comparator: String) -> void:
+			set_mapper(i, side, name, quality, comparator)
+		var cmp_now := str(now.get("comparator", "=")) if now.has("quality") else ""
+		picker.choose_mapper(["item"], picked, "Choose an entity", side == "from", str(now.get("quality", "")), cmp_now)
+
+
+## One side of mapper i as it is kept, {} when empty.
+func mapper_side(i: int, side: String) -> Dictionary:
+	for m in BpString._list(settings().get("mappers")):
+		if int(m.get("index", 0)) == i and m.get(side) is Dictionary:
+			return m[side]
+	return {}
 
 
 ## Sets one side of mapper i (0-based) to an entity, or clears it with "". The type stays
 ## "entity" (Factorio's planner also maps modules, as "item"; modules chosen here map as items).
-func set_mapper(i: int, side: String, name: String) -> void:
+## `quality` "" writes none. A "from" side has one only with a `comparator` ("" is any quality: neither is written).
+func set_mapper(i: int, side: String, name: String, quality := "", comparator := "") -> void:
 	var st := settings()
 	var list: Array = BpString._list(st.get("mappers"))
 	var row := {}
@@ -404,7 +429,12 @@ func set_mapper(i: int, side: String, name: String) -> void:
 	if name == "":
 		row.erase(side)
 	else:
-		row[side] = {"type": "item" if name.ends_with("-module") or name.contains("-module-") else "entity", "name": name}
+		var filter := {"type": "item" if name.ends_with("-module") or name.contains("-module-") else "entity", "name": name}
+		if quality != "" and (side == "to" or comparator != ""):
+			filter["quality"] = quality
+			if side == "from":
+				filter["comparator"] = comparator
+		row[side] = filter
 	list = list.filter(func(m: Dictionary) -> bool: return m.has("from") or m.has("to"))
 	list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a["index"]) < int(b["index"]))
 	if list.is_empty():

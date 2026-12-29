@@ -239,27 +239,29 @@ def build_defender():
     b = m.body
 
     # Grounded compact dark thruster ring base (z = 0.00..0.11).
-    b.cyl("black", (0.0, 0.0, 0.00), (0.0, 0.0, 0.055), 0.175, 12, r2=0.205)
-    b.cyl("iron",  (0.0, 0.0, 0.050), (0.0, 0.0, 0.115), 0.210, 12, r2=0.228)
+    b.cyl("black", (0.0, 0.0, 0.00), (0.0, 0.0, 0.055), 0.151, 12, r2=0.176)
+    b.cyl("iron",  (0.0, 0.0, 0.050), (0.0, 0.0, 0.115), 0.18, 12, r2=0.189)
 
     # Low horizontal dark chassis plate running fore (+Y gun) to aft (-Y rear block).
-    b.box("iron",     (0.0,  0.00, 0.118), (0.295, 0.505, 0.072), bevel=0.012)
-    b.box("gunmetal", (0.0, -0.225, 0.145), (0.185, 0.145, 0.095), bevel=0.010)
-    b.box("charcoal", (0.0, -0.292, 0.138), (0.125, 0.032, 0.064))
+    b.box("iron",     (0.0,  0.00, 0.118), (0.243, 0.393, 0.072), bevel=0.012)
+    b.box("gunmetal", (0.0, -0.181, 0.145), (0.116, 0.096, 0.095), bevel=0.010)
+    b.box("charcoal", (0.0, -0.236, 0.138), (0.085, 0.032, 0.064))
 
     # Forward compact single-barrel gun mount facing north (+Y).
     b.box("gunmetal", (0.0, 0.210, 0.135), (0.175, 0.140, 0.098), bevel=0.010)
     b.cyl("rustic_copper",  (0.0, 0.265, 0.135), (0.0, 0.325, 0.135), 0.060, 10, r2=0.052)
     b.cyl("iron",     (0.0, 0.320, 0.135), (0.0, 0.362, 0.135), 0.044, 8)
     b.cyl("rustic_steel",    (0.0, 0.355, 0.135), (0.0, 0.455, 0.135), 0.028, 8, r2=0.025)
-    b.cyl("black",    (0.0, 0.448, 0.135), (0.0, 0.464, 0.135), 0.020, 8)
+    b.ring("gunmetal", (0, 0.449, 0.135), (0, 0.482, 0.135), 0.032, 0.019, 8)
+    b.cyl("black", (0, 0.451, 0.135), (0, 0.458, 0.135), 0.019, 8)
+    b.ring("rustic_steel", (0, 0.305, 0.135), (0, 0.331, 0.135), 0.063, 0.043, 10)
 
     # Compact dark slatted cylindrical waist (Factorio bronze-brown horizontal ribs).
-    b.cyl("black", (0.0, 0.0, 0.115), (0.0, 0.0, 0.345), 0.205, 14)
+    b.cyl("black", (0.0, 0.0, 0.115), (0.0, 0.0, 0.357), 0.177, 14)
     for z_rib, mat_rib, r_rib in (
-        (0.165, "rustic_copper", 0.244),
-        (0.228, "jacket",  0.254),
-        (0.292, "rustic_copper", 0.242),
+        (0.165, "rustic_copper", 0.201),
+        (0.228, "patina",  0.212),
+        (0.292, "rustic_copper", 0.209),
     ):
         b.cyl(mat_rib, (0.0, 0.0, z_rib - 0.017), (0.0, 0.0, z_rib + 0.017), r_rib, 14, r2=r_rib - 0.006)
 
@@ -280,44 +282,34 @@ def build_defender():
         if band == 1:
             return "jacket"    # warm weathered steel-rust lower rim edge
         if band == 6:
-            return "rust_smooth"     # subtle rust-tinted crown halo around dorsal fin
-        return "rustic_steel"         # broad smooth weathered brushed-steel dome
+            return "jacket"          # crown wear at the fin root
+        return "enamel"               # broad smooth weathered brushed-steel dome
 
-    _smooth_lathe(b, "rustic_steel", (0.0, 0.0, 0.338), dome_prof, segs=18, cap_bot=True, mat_fn=_dome_mat)
+    _smooth_lathe(b, "rustic_steel", (0.0, 0.0, 0.364), [(r*0.8, h) for r,h in dome_prof], segs=20, cap_bot=True, mat_fn=_dome_mat)
 
     # Thick dark vertical dorsal fin / gun-mount spine anchored at rear (-Y) of the dome.
     # Matches the chunky beveled wedge rising from dome center back past the aft rim.
-    fin_pts = [
-        (-0.042, -0.270, 0.440),
-        (-0.036, -0.250, 0.610),
-        (-0.032, -0.155, 0.635),
-        (-0.036, -0.015, 0.545),
-        (-0.042,  0.030, 0.480),
-        (-0.044, -0.135, 0.425),
-    ]
-    fin_r = [(abs(x) * (0.85 if i in (1, 2) else 1.0), y, z) for i, (x, y, z) in enumerate(fin_pts)]
-    fin_l = [(-x, y, z) for x, y, z in fin_r]
-    b.face("gunmetal", fin_l[::-1])
-    b.face("gunmetal", fin_r)
-    for i in range(len(fin_l)):
-        j = (i + 1) % len(fin_l)
-        edge_mat = "iron" if i in (0, 2, 3) else "charcoal"
-        b.face(edge_mat, [fin_l[i], fin_r[i], fin_r[j], fin_l[j]])
+    b.prism("iron", [(-0.032, y, z) for y, z in (
+        (-0.197, 0.461), (-0.216, 0.647), (-0.166, 0.694),
+        (-0.128, 0.694), (0.012, 0.577), (0.012, 0.477)
+    )], (0.064, 0, 0))
+    b.beam("gunmetal", (0, -0.166, 0.687), (0, -0.132, 0.687), 0.068, 0.015)
 
     # Subtle rounded warm rust/bronze socket collar where the dorsal fin meets the dome.
-    b.box("rust_smooth", (0.0, -0.125, 0.520), (0.104, 0.215, 0.024), bevel=0.008, rot=(0.24, 0.0, 0.0))
+    b.box("rust_smooth", (0.0, -0.119, 0.547), (0.104, 0.215, 0.024), bevel=0.008, rot=(0.24, 0.0, 0.0))
 
     # Two muted blue-grey side cheek brackets + bronze pivot bosses + delicate cyan beacon rods.
     for sx in (-1.0, 1.0):
         # Rounded vertical side cheek bracket flanking the slatted waist.
-        b.box("fulgora_blue", (sx * 0.240, -0.015, 0.232), (0.052, 0.140, 0.172), bevel=0.014)
-        b.cyl("rustic_copper", (sx * 0.235, -0.015, 0.242), (sx * 0.295, -0.015, 0.242), 0.046, 8, r2=0.038)
-        b.cyl("iron",    (sx * 0.275, -0.015, 0.242), (sx * 0.302, -0.015, 0.242), 0.024, 6)
+        b.box("fulgora_blue", (sx * 0.204, -0.015, 0.232), (0.052, 0.140, 0.172), bevel=0.014)
+        b.cyl("rustic_copper", (sx * 0.205, -0.015, 0.242), (sx * 0.258, -0.015, 0.242), 0.046, 8, r2=0.038)
+        b.cyl("iron",    (sx * 0.249, -0.015, 0.242), (sx * 0.268, -0.015, 0.242), 0.024, 6)
         # Delicate thin dark rod angling downward-outward to tiny bright cyan beacon ball.
-        mount = (sx * 0.285, -0.015, 0.238)
-        tip = (sx * 0.435, -0.028, 0.125)
+        mount = (sx * 0.258, -0.015, 0.238)
+        tip = (sx * 0.367, -0.013, 0.166)
         b.cyl("black", mount, tip, 0.012, 5)
-        _orb(b, "cyan", tip, 0.033, segs=6, rings=3)
+        b.cyl("gunmetal", add(mount, mul(sub(tip, mount), 0.73)), tip, 0.016, 6)
+        _orb(b, "cyan", tip, 0.024, segs=6, rings=3)
 
     return m
 
@@ -326,92 +318,63 @@ def build_defender():
 # 2. Distractor Combat Robot (1x1, budget <= 1,500)
 # Real Factorio 2.1 sprite: wide low octagonal dome in muted weathered grey-olive/bronze,
 # 32 facet rivets (4 per facet), sunken open 8-blade top fan well,
-# 3 short stubby bronze-collared laser nozzles (dark bore tips) + 3 tiny cyan sensor stalks.
+# Four bronze-collared laser nozzles alternate with four cyan sensor stalks.
 # ---------------------------------------------------------------------------
 
 def build_distractor():
     m = Model("distractor")
     b = m.body
 
-    # Low grounded dark octagonal hover skirt tucked cleanly beneath the wide dome (z=0.00..0.18).
-    phase = pi / 8.0
-    b.cyl("black",    (0.0, 0.0, 0.00), (0.0, 0.0, 0.08), 0.235, 8, r2=0.285)
-    b.cyl("rustic_copper",  (0.0, 0.0, 0.07), (0.0, 0.0, 0.17), 0.280, 8, r2=0.355)
-
-    # Wide low chamfered octagonal dome in muted weathered bronze/grey-olive (NO bright yellow!).
-    hull_rings = [
-        _ring_xy(0.0, 0.0, 0.140, 0.365, 8, phase=phase),
-        _ring_xy(0.0, 0.0, 0.195, 0.422, 8, phase=phase),
-        _ring_xy(0.0, 0.0, 0.315, 0.376, 8, phase=phase),
-        _ring_xy(0.0, 0.0, 0.425, 0.268, 8, phase=phase),
-    ]
-    _loft_rings(b, "rustic_copper",    hull_rings[:2], cap_bot=True, cap_top=False, bot_mat="black")
-    _loft_rings(b, "tarnish",    hull_rings[1:3], cap_bot=False, cap_top=False)
-    _loft_rings(b, "tank_steel", hull_rings[2:4], cap_bot=False, cap_top=False)
-
-    # 32 crisp domed steel rivets (2 lower + 2 upper per octagonal facet, matching the sprite grid!).
+    # Narrow underbody under the bronze skirt. Four barrels alternate
+    # with four fine aerials around the octagonal shell.
+    phase = pi/8
+    b.cyl("black", (0,0,0), (0,0,0.108), 0.079, 8, r2=0.104)
+    b.cyl("rustic_olive", (0,0,0.10), (0,0,0.17), 0.103, 8, r2=0.13)
+    b.cyl("iron", (0,0,0.16), (0,0,0.458), 0.129, 8, r2=0.251)
+    skirt = [_ring_xy(0,0,z,r,8,phase=phase) for z,r in (
+        (0.424,0.268), (0.500,0.345), (0.607,0.304), (0.723,0.208))]
+    _loft_rings(b, "rustic_copper", skirt[:2], cap_bot=True, cap_top=False, bot_mat="black")
+    _loft_rings(b, "tarnish", skirt[1:3], cap_bot=False, cap_top=False)
+    _loft_rings(b, "jacket", skirt[2:], cap_bot=False, cap_top=False)
     for i in range(8):
-        a0 = phase + tau * i / 8.0
-        a1 = phase + tau * (i + 1) / 8.0
-        amid = 0.5 * (a0 + a1)
-        ca, sa = cos(amid), sin(amid)
-        tx, ty = -sa, ca
-        # Lower slope rivets (on tarnish band between z=0.195 r=0.422 and z=0.315 r=0.376).
-        n_lo = unit((ca * 0.93, sa * 0.93, 0.36))
-        for off in (-0.072, 0.072):
-            p = (0.380 * ca + off * tx, 0.380 * sa + off * ty, 0.244)
-            _rivet_domed(b, "rustic_steel", p, n_lo, r=0.028, h=0.022, segs=5)
-        # Upper slope rivets (on tank_steel band between z=0.315 r=0.376 and z=0.425 r=0.268).
-        n_hi = unit((ca * 0.72, sa * 0.72, 0.69))
-        for off in (-0.056, 0.056):
-            p = (0.307 * ca + off * tx, 0.307 * sa + off * ty, 0.365)
-            _rivet_domed(b, "rustic_steel", p, n_hi, r=0.026, h=0.020, segs=5)
+        angle = i*tau/8
+        c, v = cos(angle), sin(angle)
+        for height, radius, up, spread in ((0.526,0.308,0.32,0.076), (0.663,0.238,0.74,0.059)):
+            for off in (-spread, spread):
+                pt = (radius*c-off*v, radius*v+off*c, height)
+                _rivet_domed(b, "iron", pt, unit((c, v, up)), r=0.021, h=0.016, segs=5)
+        seam = [ring[i] for ring in skirt[1:]]
+        b.pipe("iron", seam, 0.009, n=4)
 
-    # Large sunken octagonal open top fan/rotor well with crisp thin pale-tan lip rim.
-    lip_outer_bot = _ring_xy(0.0, 0.0, 0.420, 0.272, 8, phase=phase)
-    lip_outer_top = _ring_xy(0.0, 0.0, 0.474, 0.254, 8, phase=phase)
-    lip_inner_top = _ring_xy(0.0, 0.0, 0.474, 0.205, 8, phase=phase)
-    lip_inner_bot = _ring_xy(0.0, 0.0, 0.390, 0.200, 8, phase=phase)
-    _loft_rings(b, "rustic_enamel", [lip_outer_bot, lip_outer_top, lip_inner_top], cap_bot=False, cap_top=False)
-    _loft_rings(b, "rubber",        [lip_inner_top, lip_inner_bot], cap_bot=False, cap_top=False)
-    # Pitch-black deep rotor floor inside well.
-    b.face("rubber", lip_inner_bot[::-1])
-    b.face("rubber", _ring_xy(0.0, 0.0, 0.394, 0.198, 8, phase=phase))
-
-    # Central bronze hub dome + 8 thin radial bronze turbine blades inside the open well.
-    hub_prof = [(0.054, 0.00), (0.052, 0.040), (0.036, 0.068), (0.000, 0.078)]
-    _smooth_lathe(b, "rustic_brass", (0.0, 0.0, 0.395), hub_prof, segs=8, cap_bot=False)
+    # Rolled lip around the inset fan. Combat robots render as a single
+    # rigid body, so the pitched vanes are modelled in their resting pose.
+    lip = [_ring_xy(0,0,z,r,8,phase=phase) for z,r in (
+        (0.720,0.211), (0.766,0.207), (0.766,0.172), (0.674,0.169))]
+    _loft_rings(b, "enamel", lip[:3], cap_bot=False, cap_top=False)
+    _loft_rings(b, "rubber", lip[2:], cap_bot=False, cap_top=False)
+    b.face("rubber", lip[-1])
+    _smooth_lathe(b, "brass", (0,0,0.673),
+                  [(0.042,0), (0.044,0.05), (0.031,0.076), (0,0.083)], segs=8)
     for i in range(8):
-        a = tau * i / 8.0
-        ca, sa = cos(a), sin(a)
-        b.beam("rustic_brass", (0.044 * ca, 0.044 * sa, 0.426), (0.194 * ca, 0.194 * sa, 0.424),
-               0.026, 0.013, up=unit((-sa * 0.35, ca * 0.35, 0.94)))
+        a = tau*i/8
+        c, v = cos(a), sin(a)
+        b.beam("rustic_brass", (0.033*c,0.033*v,0.723), (0.156*c,0.156*v,0.723),
+               0.026, 0.013, up=unit((-v*0.55, c*0.55, 0.84)))
 
-    # 3 short stubby downward-angled laser nozzle barrels (north +Y at 90°, plus 210° and 330°).
-    # Ribbed double-bronze collar + short steel-grey muzzle + dark hollow bore tip (NOT red!).
-    for deg in (90.0, 210.0, 330.0):
-        a = deg * pi / 180.0
-        ca, sa = cos(a), sin(a)
-        p0 = (0.335 * ca, 0.335 * sa, 0.185)
-        p1 = (0.395 * ca, 0.395 * sa, 0.165)
-        p2 = (0.455 * ca, 0.455 * sa, 0.145)
-        p3 = (0.545 * ca, 0.545 * sa, 0.115)
-        b.cyl("iron",       p0, p3, 0.034, 8)
-        b.cyl("rustic_copper",    add(p0, (0.012 * ca, 0.012 * sa, -0.004)), p1, 0.064, 8)
-        b.cyl("rustic_copper",    add(p1, (0.022 * ca, 0.022 * sa, -0.008)),
-              add(p2, (0.010 * ca, 0.010 * sa, -0.003)), 0.056, 8)
-        b.cyl("tank_steel", p2, p3, 0.038, 8, r2=0.032)
-        b.cyl("rubber",     add(p3, (-0.010 * ca, -0.010 * sa, 0.003)),
-              add(p3, (0.012 * ca, 0.012 * sa, -0.004)), 0.024, 6)
+    for i in range(4):
+        a = i*pi/2
+        def nozzle(r):
+            return (r*cos(a), r*sin(a), 0.456 - (r-0.27)*0.26)
 
-    # 3 tiny delicate cyan sensor bead stalks alternating cleanly between the laser barrels.
-    for deg in (30.0, 150.0, 270.0):
-        a = deg * pi / 180.0
-        ca, sa = cos(a), sin(a)
-        p0 = (0.355 * ca, 0.355 * sa, 0.180)
-        p1 = (0.495 * ca, 0.495 * sa, 0.118)
-        b.cyl("black", p0, p1, 0.011, 5)
-        _orb(b, "cyan", p1, 0.028, segs=6, rings=3)
+        b.cyl("iron", nozzle(0.26), nozzle(0.468), 0.038, 8)
+        for d in (0.302, 0.373):
+            b.cyl("rustic_copper", nozzle(d), nozzle(d+0.049), 0.061, 8, r2=0.053)
+        b.ring("iron", nozzle(0.424), nozzle(0.511), 0.041, 0.023, 8)
+        b.cyl("black", nozzle(0.456), nozzle(0.475), 0.023, 6)
+        c, v = cos(a+pi/4), sin(a+pi/4)
+        tip = (0.445*c, 0.445*v, 0.478)
+        b.cyl("iron", (0.304*c, 0.304*v, 0.540), tip, 0.010, 5)
+        _orb(b, "cyan", tip, 0.024, segs=6, rings=3)
 
     return m
 
@@ -419,7 +382,7 @@ def build_distractor():
 # ---------------------------------------------------------------------------
 # 3. Destroyer Combat Robot (1x1, overhang 0.6, budget <= 1,500)
 # Real Factorio 2.1 sprite: clean smooth riveted brushed-steel hemisphere dome,
-# 3 prominent raised dark meridian seam ridges flanked by round steel rivets,
+# Four prominent raised dark meridian seam ridges flanked by round steel rivets,
 # warm tan/brass crown cap in a recessed well, clean bronze lower waist (NO red stripe!),
 # 4 short stubby conical emitter pods + hanging red-tipped tail probe.
 # ---------------------------------------------------------------------------
@@ -429,7 +392,7 @@ def build_destroyer():
     b = m.body
 
     # Grounded dark compact base collar + subtle red under-glow ring beneath belly (z=0.00..0.18).
-    b.cyl("black",      (0.0, 0.0, 0.00), (0.0, 0.0, 0.065), 0.140, 10, r2=0.175)
+    b.cyl("black",      (0.0, 0.0, 0.00), (0.0, 0.0, 0.103), 0.140, 10, r2=0.175)
     b.cyl("signal_red", (0.0, 0.0, 0.090), (0.0, 0.0, 0.135), 0.182, 10, r2=0.205)
     b.cyl("iron",       (0.0, 0.0, 0.125), (0.0, 0.0, 0.215), 0.220, 12, r2=0.320)
 
@@ -465,39 +428,39 @@ def build_destroyer():
         (0.062, 0.076),
         (0.000, 0.084),
     ]
-    _smooth_lathe(b, "rustic_enamel", (0.0, 0.0, 0.728), cap_prof, segs=10, cap_bot=False)
+    _smooth_lathe(b, "enamel", (0.0, 0.0, 0.728), cap_prof, segs=10, cap_bot=False)
 
     # 3 prominent dark raised meridian seam ridges at 120° (270° south + 30° + 150°),
     # each flanked by pairs of large round steel rivets with subtle rust/oxide washers.
-    for deg in (30.0, 150.0, 270.0):
+    for deg in (45.0, 135.0, 225.0, 315.0):
         a = deg * pi / 180.0
-        _rib_arc(b, "black", orb_center, 0.360, 0.398, a, 0.01, 1.16, width=0.030, steps=4)
-        for side_deg in (-16.0, 16.0):
+        _rib_arc(b, "black", orb_center, 0.360, 0.398, a, 0.01, 1.16, width=0.037, steps=4)
+        for side_deg in (-11.0, 11.0):
             ra = (deg + side_deg) * pi / 180.0
             ca, sa = cos(ra), sin(ra)
             for phi in (0.18, 0.50, 0.80):
                 cp, sp = cos(phi), sin(phi)
                 nrm = (cp * ca, cp * sa, sp)
-                p_base = (0.382 * cp * ca, 0.382 * cp * sa, orb_center[2] + 0.382 * sp)
-                _rivet_domed(b, "rust_smooth", p_base, nrm, r=0.038, h=0.005, segs=5)
-                _rivet_domed(b, "rustic_steel", add(p_base, mul(nrm, 0.006)), nrm, r=0.029, h=0.026, segs=5)
+                p_base = (0.375 * cp * ca, 0.375 * cp * sa, orb_center[2] + 0.375 * sp)
+                _rivet_domed(b, "patina", p_base, nrm, r=0.038, h=0.005, segs=5)
+                _rivet_domed(b, "gunmetal", add(p_base, mul(nrm, 0.006)), nrm, r=0.034, h=0.025, segs=5)
 
     # 4 short stubby conical underslung emitter pods at cardinal 0°/90°/180°/270°.
-    # Wide bronze collar + dark stepped sleeve + short stubby steel/tan cone + dark scorched tip with red dot.
+    # Wide bronze collar + dark stepped sleeve + short stubby steel/tan cone + dark scorched tip.
     for deg in (0.0, 90.0, 180.0, 270.0):
         a = deg * pi / 180.0
         ca, sa = cos(a), sin(a)
         p0 = (0.340 * ca, 0.340 * sa, 0.315)
         p1 = (0.415 * ca, 0.415 * sa, 0.285)
         p2 = (0.470 * ca, 0.470 * sa, 0.262)
-        p3 = (0.578 * ca, 0.578 * sa, 0.215)
-        p4 = (0.608 * ca, 0.608 * sa, 0.202)
+        p3 = (0.574 * ca, 0.574 * sa, 0.162)
+        p4 = (0.628 * ca, 0.628 * sa, 0.127)
         d = unit(sub(p4, p0))
-        b.cyl("rustic_copper",    p0, p1, 0.102, 8, r2=0.094)
-        b.cyl("iron",       p1, p2, 0.072, 8, r2=0.068)
-        b.cyl("tank_steel", p2, p3, 0.056, 7, r2=0.034)
-        b.cyl("black",      add(p3, mul(d, -0.012)), p4, 0.033, 6, r2=0.024)
-        _orb(b, "signal_red", add(p4, mul(d, 0.006)), 0.016, segs=5, rings=2)
+        b.cyl("rustic_copper",    p0, p1, 0.126, 8, r2=0.112)
+        b.cyl("iron",       p1, p2, 0.099, 8, r2=0.084)
+        b.cyl("tank_steel", p2, p3, 0.079, 8, r2=0.047)
+        b.cyl("black",      add(p3, mul(d, -0.012)), p4, 0.046, 6, r2=0.036)
+        b.cyl("rustic_brass", p2, add(p2, mul(unit(sub(p3, p2)), 0.032)), 0.085, 8, r2=0.078)
 
     # Signature vertical-aft hanging tail probe rod with glowing red bead tip.
     b.cyl("black", (0.0, -0.06, 0.195), (0.0, -0.145, 0.042), 0.014, 5)

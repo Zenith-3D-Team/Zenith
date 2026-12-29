@@ -8,6 +8,8 @@ const ProtoDB := preload("res://scripts/world/protos.gd")
 const MoverRecords := preload("res://scripts/world/mover_records.gd")
 const RobotItems := preload("res://scripts/world/robot_items.gd")
 const Movers := preload("res://scripts/world/movers.gd")
+const ItemCards := preload("res://scripts/world/item_cards.gd")
+const ItemModels := preload("res://scripts/world/item_models.gd")
 
 var _failed := false
 
@@ -101,9 +103,101 @@ func _run(cull_on: bool) -> void:
 	ri.free()
 
 
+func _model() -> ArrayMesh:
+	var s := SphereMesh.new()
+	var m := ArrayMesh.new()
+	m.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, s.get_mesh_arrays())
+	return m
+
+
+func _lod_limits(c: ItemCards, id: int) -> Array:
+	var out := []
+	var entry: Dictionary = c._dist_lods[id]
+	for key in ["b0_mats", "b1_mats", "b2_mats"]:
+		for m: ShaderMaterial in (entry[key] as Array):
+			out.append([m.get_shader_parameter("lod_min_sq"), m.get_shader_parameter("lod_max_sq")])
+	return out
+
+
+func _dress_lod(c: ItemCards, id: int, model: Mesh) -> void:
+	var mmi: MultiMeshInstance3D = c._kind(id)
+	c._loading.erase(id)
+	c._dress_distance_lod(id, "", model, mmi, model.get_aabb(), false)
+
+
+## Every dressed kind's distance-LOD limits follow the zoom, not only the last one dressed.
+func _run_limits() -> void:
+	var c: ItemCards = ItemCards.new()
+	c.allow_lod = true
+	root.add_child(c)
+	var cam := Camera3D.new()
+	root.add_child(cam)
+
+	var model := _model()
+	_dress_lod(c, 11, model)
+	c.update_distance_lod(cam, 300.0)
+	var before := _lod_limits(c, 11)
+	c._fast_invalidate()  # (what dressing another kind, or a shadow proxy shown or hidden, does)
+	_dress_lod(c, 12, model)
+	c.update_distance_lod(cam, 900.0)
+	var a := _lod_limits(c, 11)
+	var b := _lod_limits(c, 12)
+	_check(not a.is_empty() and a != before, "the first kind's limits follow the zoom: %s, before %s" % [a, before])
+	_check(a == b, "both kinds have the same limits: %s vs %s" % [a, b])
+	c._fast_invalidate()
+	c.update_distance_lod(cam, 150.0)
+	_check(_lod_limits(c, 11) != a and _lod_limits(c, 11) == _lod_limits(c, 12), "limits follow the zoom with no kind dressed since")
+
+	c.free()
+	cam.free()
+
+
+## A freed robot kind leaves none of its own materials behind (a card or block, and distance LODs).
+func _run_freed() -> void:
+	var c: ItemCards = ItemCards.new()
+	root.add_child(c)
+	var model := _model()
+	var base := c._materials.size()
+	var sizes := []
+	for round_i in 4:
+		c._kind(21)  # (no prototypes: a block, with a material of its own)
+		for id in c._loading.keys():
+			c._loading.erase(id)
+			c._dress(int(id), "", c._kinds[id])
+		c.free_robot_kind(21)
+		_dress_lod(c, 22, model)
+		c.free_robot_kind(22)
+		sizes.append(c._materials.size())
+	_check(sizes[3] == sizes[0] and sizes[0] <= base + 1, "freed kinds' materials are dropped: %s after %d" % [sizes, base])
+	c.free()
+
+
+## A kind dressed again for a landed LOD1 keeps one dressing's materials, not every one's.
+func _run_redressed() -> void:
+	var c: ItemCards = ItemCards.new()
+	root.add_child(c)
+	c._kind(21)
+	for id in c._loading.keys():
+		c._loading.erase(id)
+		c._dress(int(id), "", c._kinds[id])
+	var sizes := []
+	for round_i in 3:
+		c._lod1_waiting[21] = 7
+		c._redress_landed({7: true})
+		sizes.append(c._materials.size())
+	_check(c.lod_redressed == 3 and sizes[2] == sizes[0], "a kind dressed again drops the last dressing's materials: %s" % [sizes])
+	c.free()
+
+
 func _init() -> void:
 	_run(true)
 	_run(false)
+	ItemModels.item_geom_lod = true
+	ItemCards.lod_mode = "distance"
+	ItemCards.forced_lod_tier = -1
+	_run_limits()
+	_run_freed()
+	_run_redressed()
 	if _failed:
 		quit(1)
 		return

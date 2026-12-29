@@ -22,6 +22,7 @@
 local transport = require("scripts.transport")
 local options = require("scripts.belt_sim_options")
 local registry = require("scripts.registry")
+local requeue = require("scripts.belt_sim_requeue")
 
 local floor = math.floor
 local O = options.O
@@ -73,7 +74,7 @@ function M.ask(cmd)
       if j > M.GRE_MAX then
         break
       end
-      if type(id) == "number" and id > 0 and id == floor(id) then
+      if type(id) == "number" and g.mem[id] then
         g.glastgre[id] = game.tick
       end
     end
@@ -119,7 +120,7 @@ function M.ask(cmd)
         count("gr_asked")
         -- (grp_nopc / grp_norun: a group asked for is unsettled for SETTLE ticks: its reads go on.)
         g.glastgre = g.glastgre or {}
-        g.glastgre[id] = game.tick
+        g.glastgre[id] = g.mem[id] and game.tick or nil
       end
     end
   end
@@ -400,7 +401,12 @@ function M.step(b, p, budget)
     if not g.mem[id] then
       count("gr_dead")
     else
-      local u = emit_group(b, p, g, id, now)
+      -- (One that can't be read is let go, the client asks again: it stood at the queue's head and stopped the others.)
+      local ok, u = requeue.run(b, "group", id, emit_group, b, p, g, id, now)
+      if not ok then
+        u = 1
+        requeue.say()
+      end
       if H.cert then
         H.cert.on_gr_served(b, id)
       end

@@ -37,6 +37,7 @@ constexpr FrameBudgetNative::SysInfo BASE_SYSTEMS[FrameBudgetNative::N_SYS] = {
 	{8, 1200, 0},    // lod_install
 	{9, 300, 0},     // anim_migrate
 	{9, 300, 0},     // mover_migrate
+	{6, 1500, 500},  // effects
 };
 
 constexpr int64_t REDUCER_VALS[FrameBudgetNative::N_SYS] = {
@@ -63,6 +64,7 @@ constexpr int64_t REDUCER_VALS[FrameBudgetNative::N_SYS] = {
 	0,   // lod_install
 	0,   // anim_migrate
 	0,   // mover_migrate
+	0,   // effects
 };
 
 constexpr const char *SYS_STRINGS[FrameBudgetNative::N_SYS] = {
@@ -89,6 +91,7 @@ constexpr const char *SYS_STRINGS[FrameBudgetNative::N_SYS] = {
 	"lod_install",
 	"anim_migrate",
 	"mover_migrate",
+	"effects",
 };
 
 } // namespace

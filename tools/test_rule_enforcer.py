@@ -173,6 +173,25 @@ class RuleEnforcerTests(unittest.TestCase):
         }
         self._assert_round_trip("gd_class_name", good, bad, allow, expected_bad_count=1)
 
+    def test_gd_worker_task(self) -> None:
+        good = {
+            "client/scripts/world/workers.gd": "extends RefCounted\nfunc f() -> void:\n\tWorkerThreadPool.add_task(f)\n",
+            "client/scripts/ok.gd": "extends Node\n# WorkerThreadPool.add_task(x)\nfunc f() -> void:\n\tWorkers.add(f)\n",
+        }
+        bad = {
+            "client/scripts/bad.gd": (
+                "extends Node\nfunc f() -> void:\n\tWorkerThreadPool.add_task(f)\n\tWorkerThreadPool.add_group_task(f, 2)\n"
+                "\tResourceLoader.load_threaded_request(\"res://a.tscn\")\n"
+            )
+        }
+        allow = {
+            "client/scripts/allow.gd": (
+                "extends Node\nfunc f() -> void:\n"
+                "\tWorkerThreadPool.add_task(f)  # zenith-allow: gd_worker_task milestone=0.3.4 reason=a probe\n"
+            )
+        }
+        self._assert_round_trip("gd_worker_task", good, bad, allow, expected_bad_count=3)
+
     def test_rule_3_junction_unsafe_delete(self) -> None:
         good = {
             "tools/safe_delete.py": "import shutil\n# robocopy /MOVE without /XJ\n",
@@ -264,6 +283,29 @@ class RuleEnforcerTests(unittest.TestCase):
             )
         }
         self._assert_round_trip("mod_lua_global", good, bad, allow, expected_bad_count=2)
+
+    def test_rule_mod_module_lookup(self) -> None:
+        good = {
+            "mod/factorio-3d-bridge/control.lua": (
+                "-- package.loaded[\"scripts.belt_sim\"] finds nothing in the game\n"
+                "local belt_sim = require(\"scripts.belt_sim\")\n"
+                "local text = 'package.loaded[x]'\n"
+                "local n = item.package.loaded\n"
+            )
+        }
+        bad = {
+            "mod/factorio-3d-bridge/scripts/bad.lua": (
+                "local bs = package.loaded[\"scripts.belt_sim\"]\n"
+                "local all = package.loaded\n"
+                "local one = package['loaded']['scripts.session']\n"
+            )
+        }
+        allow = {
+            "mod/factorio-3d-bridge/allow.lua": (
+                "local x = package.loaded  -- zenith-allow: mod_module_lookup milestone=0.3.4 reason=lists them\n"
+            )
+        }
+        self._assert_round_trip("mod_module_lookup", good, bad, allow, expected_bad_count=3)
 
     def test_rule_7_godot_log_isolation(self) -> None:
         good = {

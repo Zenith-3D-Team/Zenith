@@ -95,6 +95,325 @@ int SpriteFxNative::add_pool(int capacity, float aspect, int frames, bool cyclic
 	return id;
 }
 
+// Bits thrown about (blood, metal, leaves): `strip` frames to a variation, each card staying in its own, and
+// cards that come down on the ground stop turning there; `ground_drag` slows their slide (below 0: they stick).
+void SpriteFxNative::pool_lands(int pool_id, int strip, float ground_drag) {
+	if (pool_id < 0 || pool_id >= static_cast<int>(pools_.size())) {
+		return;
+	}
+	Pool &p = pools_[static_cast<size_t>(pool_id)];
+	p.strip = static_cast<float>(std::max(strip, 1));
+	p.ground_drag = ground_drag;
+	p.tail.assign(static_cast<size_t>(p.capacity), Tail());
+}
+
+void SpriteFxNative::begin_frame(int bits) {
+	bits_left_ = bits;
+	for (Pool &p : pools_) {
+		p.thrown = 0;
+	}
+}
+
+// Everything one effect throws about, in one call: rows as BitField says, `share` of each count (fewer far off).
+// At most begin_frame's number in a frame, and in no pool more than it holds: more would only overwrite each other.
+// `tails`: nothing, or TAIL_ROW floats for each row, the streak its cards draw behind them (create-particle's tail_length).
+int SpriteFxNative::throw_bits(const PackedInt32Array &pools, const PackedFloat32Array &rows, const Vector3 &at, float share,
+		const PackedFloat32Array &tails) {
+	const float *v = rows.ptr();
+	const int32_t *ids = pools.ptr();
+	const int64_t n = rows.size() / BIT_ROW;
+	const float *streaks = tails.size() >= n * TAIL_ROW ? tails.ptr() : nullptr;
+	int made = 0;
+	for (int64_t k = 0; k < n && bits_left_ > 0; ++k, v += BIT_ROW) {
+		const int first = static_cast<int>(v[BIT_POOL]);
+		const int kinds = static_cast<int>(v[BIT_NPOOLS]);
+		if (kinds < 1 || first < 0 || first + kinds > pools.size() || rnd() >= v[BIT_CHANCE]) {
+			continue;
+		}
+		const int id = ids[first + std::min(static_cast<int>(rnd() * static_cast<float>(kinds)), kinds - 1)];
+		if (id < 0 || id >= static_cast<int>(pools_.size())) {
+			continue;
+		}
+		Pool &p = pools_[static_cast<size_t>(id)];
+		const float want = dev(v[BIT_COUNT], v[BIT_COUNT_DEV]) * share;
+		int count = static_cast<int>(want + rnd()); // (a share of one leaf is a leaf now and then)
+		count = std::min({ count, bits_left_, p.capacity - p.thrown });
+		if (count <= 0) {
+			continue;
+		}
+		p.thrown += count;
+		bits_left_ -= count;
+		made += count;
+		const int strips = std::max(1, static_cast<int>(p.frames_f / std::max(p.strip, 1.0f)));
+		const int offsets = std::min(static_cast<int>(v[BIT_NOFF]), 8);
+		const Color color(v[BIT_R], v[BIT_G], v[BIT_B], v[BIT_A]);
+		for (int i = 0; i < count; ++i) {
+			float x = v[BIT_X0] + (v[BIT_X1] - v[BIT_X0]) * rnd();
+			float z = v[BIT_Y0] + (v[BIT_Y1] - v[BIT_Y0]) * rnd();
+			if (offsets > 0) {
+				const float *o = v + BIT_OFFSETS + 2 * std::min(static_cast<int>(rnd() * static_cast<float>(offsets)), offsets - 1);
+				x += o[0];
+				z += o[1];
+			}
+			const float high = std::max(dev(v[BIT_HEIGHT], v[BIT_HEIGHT_DEV]), 0.0f);
+			// (One after the other: within one expression each compiler may draw them in its own order.)
+			const float strip = std::floor(rnd() * static_cast<float>(strips));
+			const float frame = strip * p.strip + std::floor(rnd() * p.strip);
+			const int64_t h = emit(id, Vector3(at.x + x, at.y + high + GROUND_Y + 0.01f, at.z + z), v[BIT_WIDTH], v[BIT_LIFE], color, frame, true);
+			const int32_t s = static_cast<int32_t>(h >> 32);
+			const float far = std::sqrt(x * x + z * z);
+			const float turn = rnd() * 6.2831853f;
+			const float ax = far > 0.001f ? x / far : std::cos(turn);
+			const float az = far > 0.001f ? z / far : std::sin(turn);
+			const float speed = dev(v[BIT_AWAY], v[BIT_AWAY_DEV]);
+			p.vel_x[s] = ax * speed;
+			p.vel_z[s] = az * speed;
+			p.vel_y[s] = dev(v[BIT_UP], v[BIT_UP_DEV]);
+			p.rise[s] = v[BIT_GRAVITY];
+			p.drag[s] = v[BIT_DRAG];
+			p.fps[s] = std::max(dev(v[BIT_FPS], v[BIT_FPS_DEV]), 0.0f);
+			p.age[s] = -rnd() * v[BIT_OVER];
+			const float *q = streaks != nullptr ? streaks + k * TAIL_ROW : nullptr;
+			if (q != nullptr && (q[0] > 0.0f || q[1] > 0.0f) && !p.tail.empty()) {
+				Tail &t = p.tail[static_cast<size_t>(s)];
+				t.len = std::clamp(dev(q[0], q[1]), 0.0f, 100.0f) / 60.0f; // (the prototype docs: capped to 100)
+				t.width = q[2];
+				t.r = q[3];
+				t.g = q[4];
+				t.b = q[5];
+				t.a = q[6];
+			}
+		}
+	}
+	return made;
+}
+
+// Adds the pieces of slot `s`'s streak to what its pool draws: back along its flight from where it is (or hit the ground),
+// thinning out to nothing at its end.
+void SpriteFxNative::add_tail(Pool &p, int32_t s, float age, float alpha) {
+	const Tail &t = p.tail[static_cast<size_t>(s)];
+	const bool down = t.land >= 0.0f;
+	const float head = down ? std::min(age, t.land) : age;
+	const float span = head - std::max(age - t.len, 0.0f);
+	if (span <= 0.0f || t.width <= 0.0f || alpha <= 0.0f) {
+		return;
+	}
+	Vector3 at = down ? Vector3(t.x, t.y, t.z) : Vector3(p.pos_x[s], p.pos_y[s], p.pos_z[s]);
+	Vector3 vel = down ? Vector3(t.vx, t.vy, t.vz) : Vector3(p.vel_x[s], p.vel_y[s], p.vel_z[s]);
+	const float rise = down ? t.rise : p.rise[s];
+	const float drag = down ? t.drag : p.drag[s];
+	const int parts = std::clamp(static_cast<int>(std::ceil(span / t.len * static_cast<float>(TAIL_PARTS) - 0.01f)), 1, TAIL_PARTS);
+	const float h = span / static_cast<float>(parts);
+	const float keep = std::exp(drag * h);
+	float left = 1.0f - (age - head) / t.len; // of the streak: 1 at the card, 0 at its end
+	for (int i = 0; i < parts; ++i) {
+		const Vector3 was = vel * keep - Vector3(0.0f, rise * h, 0.0f);
+		const Vector3 from = at - (vel + was) * (0.5f * h);
+		const float then = std::max(left - h / t.len, 0.0f);
+		const Vector3 along = at - from, mid = (at + from) * 0.5f;
+		const size_t o = p.tails.size();
+		p.tails.resize(o + STRIDE, 0.0f);
+		float *q = p.tails.data() + o;
+		q[0] = static_cast<float>(along.x); // the basis' x: along it; y: only how wide (fx_tail.gdshader turns it to the eye)
+		q[4] = static_cast<float>(along.y);
+		q[8] = static_cast<float>(along.z);
+		q[5] = t.width;
+		q[10] = 1.0f;
+		q[3] = static_cast<float>(mid.x);
+		q[7] = static_cast<float>(mid.y);
+		q[11] = static_cast<float>(mid.z);
+		q[12] = t.r;
+		q[13] = t.g;
+		q[14] = t.b;
+		q[15] = t.a * alpha;
+		q[16] = then;
+		q[17] = left;
+		at = from;
+		vel = was;
+		left = then;
+	}
+}
+
+// Every pool's streaks in one MultiMesh of `capacity` pieces, once all pools have stepped. How many there are.
+int SpriteFxNative::draw_tails(const RID &mm_rid, int capacity) {
+	const int64_t whole = static_cast<int64_t>(std::max(capacity, 1)) * STRIDE;
+	int64_t used = 0;
+	for (const Pool &p : pools_) {
+		if (p.tails.empty() || used >= whole) {
+			continue;
+		}
+		if (tail_buffer_.size() != whole) {
+			tail_buffer_.resize(whole);
+			tail_buffer_.fill(0.0f);
+		}
+		const int64_t some = std::min(static_cast<int64_t>(p.tails.size()), whole - used);
+		std::memcpy(tail_buffer_.ptrw() + used, p.tails.data(), static_cast<size_t>(some) * sizeof(float));
+		used += some;
+	}
+	if (used > 0 && mm_rid.is_valid()) {
+		RenderingServer::get_singleton()->multimesh_set_buffer(mm_rid, tail_buffer_);
+	}
+	return static_cast<int>(used / STRIDE);
+}
+
+// Makes a pool one of a blast's wave: its puffs come from send_wave alone. `look`: scale at first, seconds to full
+// size, growth a second, seconds of shrinking at the end, scale at the end, fade-in, fade-out, frames a second.
+void SpriteFxNative::pool_wave(int pool_id, const PackedFloat32Array &look, const Color &color, bool turn) {
+	if (pool_id < 0 || pool_id >= static_cast<int>(pools_.size()) || look.size() < 8) {
+		return;
+	}
+	Pool &p = pools_[static_cast<size_t>(pool_id)];
+	p.wave = true;
+	WaveLook &l = p.look;
+	const float *v = look.ptr();
+	l.first = v[0];
+	l.grow_in = v[1];
+	l.growth = v[2];
+	l.shrink_out = v[3];
+	l.last = v[4];
+	l.fade_in = v[5];
+	l.fade_out = v[6];
+	l.fps = v[7];
+	l.r = color.r;
+	l.g = color.g;
+	l.b = color.b;
+	l.a = color.a;
+	l.turn = turn;
+}
+
+// The unseen projectiles a blast sends out, each to a point of the disc round `at`, and the puff each leaves there,
+// at the tick it arrives. `row`: how many, radius, speed, its deviation, acceleration (tiles and ticks), how far
+// projectile and puff go together (below 0: the puff stands), its deviation, copies, their offset, their speed away,
+// the puff's own ticks (one round of its frames), scale deviation, height. `widths`: a puff's, for each of `pools`.
+// Round on the ground: the prototypes' speed_modifier (0.707 north and south) is Factorio's slanted view, and ours is real.
+int SpriteFxNative::send_wave(const PackedInt32Array &pools, const PackedFloat32Array &row, const PackedFloat32Array &widths, const Vector3 &at) {
+	if (pools.is_empty() || widths.size() < pools.size() || row.size() < 13) {
+		return 0;
+	}
+	constexpr float TICK = 1.0f / 60.0f;
+	const float *v = row.ptr();
+	int made = 0;
+	for (int i = 0; i < static_cast<int>(v[0]); ++i) {
+		const float turn = rnd() * 6.2831853f;
+		const float ox = std::cos(turn), oz = std::sin(turn);
+		const float reach = std::sqrt(rnd()) * v[1];
+		const float speed = std::max(v[2] + (rnd() - 0.5f) * v[3], 0.01f);
+		const float arrive = v[4] > 0.0f ? (std::sqrt(speed * speed + 2.0f * v[4] * reach) - speed) / v[4] : reach / speed;
+		const float further = v[5] < 0.0f ? 0.0f : std::max(v[5] + (rnd() - 0.5f) * v[6] - reach, 0.0f);
+		const float once = std::max(v[10], 1.0f);
+		// (cycle_while_moving: its frames go round until it stops, and the round it is in plays out.)
+		const float life = std::ceil(std::max(further / speed, 1.0f) / once) * once;
+		for (int c = 0; c < std::max(static_cast<int>(v[7]), 1); ++c) {
+			const int k = std::min(static_cast<int>(rnd() * static_cast<float>(pools.size())), static_cast<int>(pools.size()) - 1);
+			if (pools[k] < 0 || pools[k] >= static_cast<int>(pools_.size())) {
+				continue;
+			}
+			Pool &p = pools_[static_cast<size_t>(pools[k])];
+			if (!p.wave || static_cast<int>(p.puffs.size()) >= p.capacity) {
+				continue;
+			}
+			Puff q;
+			const float px = (rnd() * 2.0f - 1.0f) * v[8], pz = (rnd() * 2.0f - 1.0f) * v[8];
+			q.x = at.x + ox * reach + px;
+			q.y = at.y + v[12];
+			q.z = at.z + oz * reach + pz;
+			const float per = 1.0f / TICK;
+			q.vx = ox * speed * per;
+			q.vz = oz * speed * per;
+			q.moves = further / speed * TICK;
+			if (v[9] > 0.0f) { // speed_from_center: away from the middle of its handful, as long as it lasts
+				const float far = std::max(std::sqrt(px * px + pz * pz), 0.001f);
+				q.vx = px / far * v[9] * per;
+				q.vz = pz / far * v[9] * per;
+				q.moves = life * TICK;
+			}
+			q.age = -arrive * TICK;
+			q.life = life * TICK;
+			q.size = widths[k] * std::max(dev(1.0f, v[11]), 0.1f);
+			q.frame = v[9] > 0.0f ? std::floor(rnd() * p.frames_f) : 0.0f;
+			q.ox = ox;
+			q.oz = oz;
+			p.puffs.push_back(q);
+			made += 1;
+		}
+	}
+	return made;
+}
+
+void SpriteFxNative::set_view(const Vector3 &right, const Vector3 &up, const Vector3 &back) {
+	right_ = right;
+	up_ = up;
+	back_ = back;
+}
+
+int SpriteFxNative::step_wave(Pool &p, float delta, const RID &mm_rid) {
+	if (p.puffs.empty()) {
+		p.shown = 0;
+		return 0;
+	}
+	order_.clear();
+	size_t i = 0;
+	while (i < p.puffs.size()) {
+		Puff &q = p.puffs[i];
+		q.age += delta;
+		if (q.age >= q.life) {
+			q = p.puffs.back();
+			p.puffs.pop_back();
+			continue;
+		}
+		if (q.age >= 0.0f) {
+			const float t = std::min(q.age, q.moves);
+			// The farthest first, as they lie over one another.
+			order_.emplace_back((q.x + q.vx * t) * back_.x + (q.z + q.vz * t) * back_.z, static_cast<int32_t>(i));
+		}
+		i += 1;
+	}
+	std::sort(order_.begin(), order_.end());
+	const WaveLook &l = p.look;
+	float *buf = p.buffer.ptrw();
+	int o = 0;
+	for (const auto &e : order_) {
+		const Puff &q = p.puffs[static_cast<size_t>(e.second)];
+		const float t = std::min(q.age, q.moves);
+		const float left = q.life - q.age;
+		float scale = 1.0f + l.growth * q.age;
+		if (l.grow_in > 0.0f && q.age < l.grow_in) {
+			scale *= l.first + (1.0f - l.first) * q.age / l.grow_in;
+		} else if (l.grow_in <= 0.0f) {
+			scale = l.first + l.growth * q.age;
+		}
+		if (l.shrink_out > 0.0f && left < l.shrink_out) {
+			scale *= l.last + (1.0f - l.last) * left / l.shrink_out;
+		}
+		const float w = q.size * std::max(scale, 0.0f);
+		float a = l.a;
+		if (l.fade_in > 0.0f) {
+			a *= std::min(q.age / l.fade_in, 1.0f);
+		}
+		if (l.fade_out > 0.0f) {
+			a *= std::min(left / l.fade_out, 1.0f);
+		}
+		buf[o] = w;
+		buf[o + 3] = q.x + q.vx * t;
+		buf[o + 5] = w * p.aspect;
+		buf[o + 7] = q.y;
+		buf[o + 11] = q.z + q.vz * t;
+		buf[o + 12] = l.r;
+		buf[o + 13] = l.g;
+		buf[o + 14] = l.b;
+		buf[o + 15] = a;
+		buf[o + 16] = std::fmod(q.frame + q.age * l.fps, p.frames_f);
+		// Its lower side outward on the screen, as Factorio's ring has them.
+		buf[o + 18] = l.turn ? std::atan2(q.ox * right_.x + q.oz * right_.z, -(q.ox * up_.x + q.oz * up_.z)) : 0.0f;
+		o += STRIDE;
+	}
+	p.shown = static_cast<int>(order_.size());
+	if (p.shown > 0 && mm_rid.is_valid()) {
+		RenderingServer::get_singleton()->multimesh_set_buffer(mm_rid, p.buffer);
+	}
+	return p.shown;
+}
+
 int64_t SpriteFxNative::emit(int pool_id, const Vector3 &pos, float width, float life, const Color &color, float init_frame, bool fx_opt) {
 	if (pool_id < 0 || pool_id >= static_cast<int>(pools_.size())) {
 		return -1;
@@ -164,6 +483,9 @@ int64_t SpriteFxNative::emit(int pool_id, const Vector3 &pos, float width, float
 	p.rise[s] = 0.0f;
 	p.drag[s] = 0.0f;
 	p.angle[s] = 0.0f;
+	if (!p.tail.empty()) {
+		p.tail[static_cast<size_t>(s)] = Tail();
+	}
 	if (!fx_opt) {
 		p.fifo.emplace_back(s, g);
 	}
@@ -187,9 +509,13 @@ int SpriteFxNative::step_pool(int pool_id, float delta, const RID &mm_rid, bool 
 		return 0;
 	}
 	Pool &p = pools_[static_cast<size_t>(pool_id)];
+	if (p.wave) {
+		return step_wave(p, delta, mm_rid);
+	}
 	if (held && fx_opt && !p.dirty) {
 		return p.shown;
 	}
+	p.tails.clear();
 	int n = static_cast<int>(p.active_slots.size());
 	if (n == 0) {
 		p.dirty = false;
@@ -232,6 +558,22 @@ int SpriteFxNative::step_pool(int pool_id, float delta, const RID &mm_rid, bool 
 			continue;
 		}
 		p.age[s] = age;
+		if (age < 0.0f) { // thrown a little later (throw_bits): not there yet
+			buf[o] = 0.0f;
+			buf[o + 3] = p.pos_x[s];
+			buf[o + 5] = 0.0f;
+			buf[o + 7] = p.pos_y[s];
+			buf[o + 11] = p.pos_z[s];
+			buf[o + 12] = 0.0f;
+			buf[o + 13] = 0.0f;
+			buf[o + 14] = 0.0f;
+			buf[o + 15] = 0.0f;
+			buf[o + 16] = 0.0f;
+			buf[o + 18] = 0.0f;
+			i += 1;
+			o += STRIDE;
+			continue;
+		}
 
 		float px = p.pos_x[s];
 		float py = p.pos_y[s];
@@ -261,6 +603,31 @@ int SpriteFxNative::step_pool(int pool_id, float delta, const RID &mm_rid, bool 
 				px += vx * delta;
 				py += vy * delta;
 				pz += vz * delta;
+				if (p.strip > 0.0f && py <= GROUND_Y && vy <= 0.0f && p.fps[s] >= 0.0f) {
+					py = GROUND_Y;
+					float first = std::floor(p.frame[s] / p.strip) * p.strip;
+					p.frame[s] = first + std::fmod(p.frame[s] - first + age * p.fps[s], p.strip);
+					p.fps[s] = -1.0f; // lies there: its frame stays
+					if (!p.tail.empty()) {
+						Tail &t = p.tail[static_cast<size_t>(s)];
+						t.land = age;
+						t.x = px;
+						t.y = py;
+						t.z = pz;
+						t.vx = vx;
+						t.vy = vy;
+						t.vz = vz;
+						t.rise = p.rise[s];
+						t.drag = p.drag[s];
+					}
+					p.rise[s] = 0.0f;
+					p.drag[s] = std::max(p.ground_drag, 0.0f);
+					p.vel_y[s] = 0.0f;
+					if (p.ground_drag < 0.0f) {
+						p.vel_x[s] = 0.0f;
+						p.vel_z[s] = 0.0f;
+					}
+				}
 				p.pos_x[s] = px;
 				p.pos_y[s] = py;
 				p.pos_z[s] = pz;
@@ -284,7 +651,10 @@ int SpriteFxNative::step_pool(int pool_id, float delta, const RID &mm_rid, bool 
 			a *= (1.0f - t) * inv_fade_out;
 		}
 		float frame_val;
-		if (cyclic) {
+		if (p.strip > 0.0f) {
+			float first = std::floor(p.frame[s] / p.strip) * p.strip;
+			frame_val = first + std::fmod(p.frame[s] - first + age * std::max(p.fps[s], 0.0f), p.strip);
+		} else if (cyclic) {
 			frame_val = std::fmod(p.frame[s] + age * p.fps[s], frames_f);
 		} else if (flat) {
 			frame_val = p.frame[s];
@@ -316,6 +686,9 @@ int SpriteFxNative::step_pool(int pool_id, float delta, const RID &mm_rid, bool 
 		buf[o + 15] = a;
 		buf[o + 16] = frame_val;
 		buf[o + 18] = spin;
+		if (!p.tail.empty() && p.tail[static_cast<size_t>(s)].len > 0.0f) {
+			add_tail(p, s, age, p.col_a[s] > 0.0f ? a / p.col_a[s] : 0.0f);
+		}
 
 		i += 1;
 		o += STRIDE;
@@ -450,7 +823,7 @@ PackedFloat32Array SpriteFxNative::pool_buffer(int pool_id) const {
 int SpriteFxNative::count() const {
 	int total = 0;
 	for (const Pool &p : pools_) {
-		total += static_cast<int>(p.active_slots.size());
+		total += static_cast<int>(p.active_slots.size() + p.puffs.size());
 	}
 	return total;
 }
@@ -468,6 +841,8 @@ void SpriteFxNative::clear() {
 			p.free_slots.push_back(i);
 		}
 		p.fifo.clear();
+		p.puffs.clear();
+		p.tails.clear();
 		p.cursor = 0;
 		p.shown = 0;
 		p.dirty = false;
@@ -476,6 +851,14 @@ void SpriteFxNative::clear() {
 
 void SpriteFxNative::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("add_pool", "capacity", "aspect", "frames", "cyclic", "flat", "fade_in", "fade_out"), &SpriteFxNative::add_pool);
+	ClassDB::bind_method(D_METHOD("begin_frame", "bits"), &SpriteFxNative::begin_frame);
+	ClassDB::bind_method(D_METHOD("throw_bits", "pools", "rows", "at", "share", "tails"), &SpriteFxNative::throw_bits, DEFVAL(PackedFloat32Array()));
+	ClassDB::bind_method(D_METHOD("draw_tails", "mm_rid", "capacity"), &SpriteFxNative::draw_tails);
+	ClassDB::bind_method(D_METHOD("tail_buffer"), &SpriteFxNative::tail_buffer);
+	ClassDB::bind_method(D_METHOD("pool_wave", "pool_id", "look", "color", "turn"), &SpriteFxNative::pool_wave);
+	ClassDB::bind_method(D_METHOD("send_wave", "pools", "row", "widths", "at"), &SpriteFxNative::send_wave);
+	ClassDB::bind_method(D_METHOD("set_view", "right", "up", "back"), &SpriteFxNative::set_view);
+	ClassDB::bind_method(D_METHOD("pool_lands", "pool_id", "strip", "ground_drag"), &SpriteFxNative::pool_lands);
 	ClassDB::bind_method(D_METHOD("emit", "pool_id", "pos", "width", "life", "color", "init_frame", "fx_opt"), &SpriteFxNative::emit);
 	ClassDB::bind_method(D_METHOD("kill", "pool_id", "handle"), &SpriteFxNative::kill);
 	ClassDB::bind_method(D_METHOD("step_pool", "pool_id", "delta", "mm_rid", "held", "fx_opt"), &SpriteFxNative::step_pool);

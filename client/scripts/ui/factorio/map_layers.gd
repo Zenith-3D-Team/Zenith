@@ -23,6 +23,10 @@ const LOGISTIC := Color(1.0, 0.6, 0.1)
 const CONSTRUCTION := Color(0.3, 0.75, 0.3)
 const TURRET := Color(0.95, 0.15, 0.1)
 const ROBOT := Color(1.0, 0.9, 0.55)
+## How far the artillery remote can aim, while it is held: a ring round each artillery turret in utility-constants'
+## chart artillery_range_color, this wide on screen (pixels).
+const ARTILLERY := Color(0.8, 0.25, 0.25)
+const ARTILLERY_PX := 2.0
 ## Copper wires between poles, with the electric layer (Factorio draws them over the supply areas).
 const WIRE := Color(0.95, 0.72, 0.35, 0.9)
 ## Pollution: each chunk tinted by how much it holds, stronger on a log scale (owner's C12).
@@ -107,6 +111,8 @@ var show_text := true
 ## coverage on in the map view): no coverage areas, wires, pollution, robots, signals or recipes.
 ## Drawing those, and again on every 24 px the view moved, was the minimap's stutter while running.
 var minimap := false
+## The logistic areas show whatever the switch says: the logistic networks window opened the map.
+var force_logistic := false
 ## Where the character is (tiles), set by the view: the ground round it counts as seen.
 var character_at := Vector2.ZERO
 ## Charted chunks no radar sees are drawn this much darker, as Factorio's map does.
@@ -118,7 +124,7 @@ const UNSEEN := Color(0, 0, 0, 0.4)
 ## `shade` (unseen chunks dimmed, pollution, territories), `wires`, `trains` and `marks` (robots,
 ## signals, stops and recipe icons, last: over the coverage areas, C11).
 ## `territory` (demolisher territories, over the shade) draws nothing with --map-territory=old.
-const LAYERS := ["construction", "logistic", "electric", "turret", "shade", "territory", "wires", "trains", "marks"]
+const LAYERS := ["construction", "logistic", "electric", "turret", "shade", "territory", "wires", "artillery", "trains", "marks"]
 var _groups := {}  # kind -> [CanvasGroup, Control]
 var _canvas := {}  # layer -> its Control
 var shade := Control.new()
@@ -137,6 +143,15 @@ var mesh_builds := 0
 ## The unseen chunks' rectangles at the last drawing (tests).
 var unseen_runs := 0
 var wires := Control.new()
+var artillery := Control.new()
+## The artillery remote is held (map_view.gd): the `artillery` layer draws. Rings drawn last (tests).
+var artillery_held := false:
+	set(on):
+		if on != artillery_held:
+			artillery_held = on
+			_dirty["artillery"] = true
+			_forced = true
+var rings_drawn := 0
 var trains := Control.new()
 ## map_vehicles_on: the rows drawn (x, y, orientation, length, width, row index; batch_trains's
 ## colour slot carries the index), what each row is ([kind, texture, colour, square]: 0 a rectangle
@@ -179,6 +194,7 @@ var _forced := false  # a setting or the surface changed: drawn at once, not aft
 var _drawn_msec := 0
 var _drawn_size := Vector2.ZERO
 var _shift_now := Vector2.ZERO
+var _surface_redraw := false
 var _nat: Object = null
 var _nat_needs_sync := true
 var _nat_cov_synced := false
@@ -207,7 +223,7 @@ func _ready() -> void:
 		group.add_child(canvas)
 		_groups[kind] = [group, canvas]
 		_canvas[kind] = canvas
-	for spec in [["shade", shade, _draw_shade], ["territory", territory, _draw_territory], ["wires", wires, _draw_wires], ["trains", trains, _draw_trains], ["marks", marks, _draw_marks]]:
+	for spec in [["shade", shade, _draw_shade], ["territory", territory, _draw_territory], ["wires", wires, _draw_wires], ["artillery", artillery, _draw_artillery], ["trains", trains, _draw_trains], ["marks", marks, _draw_marks]]:
 		var canvas: Control = spec[1]
 		canvas.name = str(spec[0]).capitalize()
 		canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -271,12 +287,14 @@ func _sync_nat_all() -> void:
 		var keys := {}
 		for c in model.map_charts:
 			keys[c] = true
+		for c in model.map_kept:
+			keys[c] = true
 		for c in model.map_pollution:
 			keys[c] = true
 		for c in model.map_overlays:
 			keys[c] = true
 		for c: Vector2i in keys:
-			_nat.call("set_chunk_chart", c, model.map_charts.get(c) != null, int(model.map_pollution.get(c, 0)), model.map_overlays.get(c))
+			_nat.call("set_chunk_chart", c, model.chart_known(c), int(model.map_pollution.get(c, 0)), model.map_overlays.get(c))
 	if not _nat_cov_synced:
 		_nat_cov_synced = true
 		_nat.call("set_coverage", model.map_coverage, model.map_coverage_known, model.map_coverage_all, model.roboports_of(model.shown_surface()))
@@ -290,8 +308,10 @@ func _on_chart(chunk: Vector2i) -> void:
 	if _ensure_nat():
 		if _nat_needs_sync:
 			_sync_nat_all()
-		var mask := int(_nat.call("set_chunk_chart", chunk, model.map_charts.get(chunk) != null,
+		var mask := int(_nat.call("set_chunk_chart", chunk, model.chart_known(chunk),
 			int(model.map_pollution.get(chunk, 0)), model.map_overlays.get(chunk)))
+		if artillery_held and (mask & 64) != 0:
+			_dirty["artillery"] = true  # its ring reaches far past its chunk
 		if not near_view:
 			return
 		if (mask & 1) != 0:
@@ -310,13 +330,15 @@ func _on_chart(chunk: Vector2i) -> void:
 		return
 	var rows := _parts(chunk)
 	var sig := [model.map_charts.get(chunk) != null, int(model.map_pollution.get(chunk, 0)), hash(rows["e"]), hash(rows["t"]),
-		hash(rows["l"]), hash(rows["w"]), hash(rows["p"])]
-	var old: Array = _sig.get(chunk, [false, 0, _empty_hash, _empty_hash, _empty_hash, _empty_hash, _empty_hash])
+		hash(rows["l"]), hash(rows["w"]), hash(rows["p"]), hash(rows["a"])]
+	var old: Array = _sig.get(chunk, [false, 0, _empty_hash, _empty_hash, _empty_hash, _empty_hash, _empty_hash, _empty_hash])
 	_sig[chunk] = sig
+	if artillery_held and sig[7] != old[7]:
+		_dirty["artillery"] = true
 	# Rows reach at most a construction area (120 tiles here) past their chunk.
 	if not near_view:
 		return
-	for i in sig.size():
+	for i in _SIG_LAYERS.size():
 		if sig[i] != old[i]:
 			for layer in _SIG_LAYERS[i]:
 				_dirty[layer] = true
@@ -335,17 +357,28 @@ func _on_territories() -> void:
 func _on_surface() -> void:
 	_split.clear()
 	_sig.clear()
+	_veh_from = [null, null, null]
+	_veh_rows = PackedInt32Array()
+	_veh_info.clear()
+	_terr_ground = []
+	_terr_key = []
+	_terr_mesh.clear_surfaces()
+	_coverage_sig = 0
+	_near_sig = 0
+	_near_at = Vector2.INF
 	if _nat != null:
 		_nat.call("clear_overlays")
 	_nat_needs_sync = true
 	_nat_cov_synced = false
+	_surface_redraw = true
 	dirty_all(true)
 
 
 ## map_cache.gd's reset() empties the charts without a chart for each: start again then too.
 func _check_reset() -> void:
 	if model != null and (not _sig.is_empty() or (_nat != null and int(_nat.call("overlay_chunk_count")) > 0)) \
-			and model.map_overlays.is_empty() and model.map_charts.is_empty():
+			and model.map_overlays.is_empty() and model.map_charts.is_empty() \
+			and model.map_kept.is_empty():
 		_on_surface()
 
 
@@ -399,6 +432,11 @@ func _check_near() -> void:
 ## DATA_REDRAW_MSEC (a setting or a new surface at once). Everything is drawn shift_px past the
 ## edges, so moving shows no seam.
 func follow(at: Vector2, scale: float, changed: bool) -> void:
+	if _surface_redraw:
+		_surface_redraw = false
+		_drawn_msec = Time.get_ticks_msec()
+		redraw(at, scale)
+		return
 	if changed:
 		dirty_all()
 	_check_reset()
@@ -496,7 +534,7 @@ func _shown(kind: String) -> bool:
 		"electric":
 			return bool(settings.get_value("map/show_electric"))
 		"logistic", "construction":
-			return bool(settings.get_value("map/show_logistic"))
+			return force_logistic or bool(settings.get_value("map/show_logistic"))
 		"turret":
 			return bool(settings.get_value("map/show_turrets"))
 	return false
@@ -519,17 +557,17 @@ func to_screen(t: Vector2) -> Vector2:
 
 
 ## A charted chunk's overlay rows by layer: "e" electric areas, "t" turrets, "l" roboports, "w"
-## wires, "p" robots, signals, stops and recipe icons.
+## wires, "a" artillery turrets, "p" robots, signals, stops and recipe icons.
 func _parts(chunk: Vector2i) -> Dictionary:
 	var parts = _split.get(chunk)
 	if parts != null:
 		return parts
-	var out := {"e": [], "t": [], "l": [], "w": [], "p": []}
+	var out := {"e": [], "t": [], "l": [], "w": [], "a": [], "p": []}
 	var list = model.map_overlays.get(chunk) if model != null else null
 	if list != null:
 		for r in list:
 			var k := str(r[0])
-			if k == "e" or k == "t" or k == "l":
+			if k == "e" or k == "t" or k == "l" or k == "a":
 				(out[k] as Array).append(r)
 			elif k == "w":
 				if r.size() >= 5:
@@ -610,6 +648,30 @@ func _draw_areas(canvas: Control, kind: String) -> void:
 			canvas.draw_circle(p, float(r[3]) * scale_px, color)
 
 
+## The rings of the artillery turrets whose reach crosses the view, those of charts asked for so far. (A library
+## without the query draws none.)
+func _draw_artillery() -> void:
+	_counted("artillery")
+	rings_drawn = 0
+	if not artillery_held or model == null:
+		return
+	var circles := PackedFloat32Array()
+	if _ensure_nat():
+		if not _nat.has_method("query_artillery_circles"):
+			return
+		_sync_nat_all()
+		circles = _nat.call("query_artillery_circles", centre, size / 2.0 / scale_px + _slack(), scale_px, size)
+	else:
+		for chunk: Vector2i in model.map_overlays:
+			for r: Array in _parts(chunk)["a"]:
+				var at := to_screen(Vector2(r[1], r[2]))
+				circles.append_array(PackedFloat32Array([at.x, at.y, float(r[3]) * scale_px]))
+	for i in range(0, circles.size() - 2, 3):
+		var radius := circles[i + 2]
+		artillery.draw_arc(Vector2(circles[i], circles[i + 1]), radius, 0.0, TAU, clampi(int(sqrt(radius) * 4.0), 32, 512), ARTILLERY, ARTILLERY_PX)
+		rings_drawn += 1
+
+
 ## The roboports' logistic or construction squares (`kind`) reaching into the view, on screen: every
 ## roboport of the shown surface from its whole list (`mrp`, H13: the network shows whole, not only
 ## where charts were loaded), and those in the charts' rows that the list doesn't have yet (built
@@ -666,25 +728,26 @@ func _draw_unseen(c: Control) -> void:
 	for cy in range(first.y, last.y + 1):
 		for cx in range(first.x, last.x + 1):
 			var chunk := Vector2i(cx, cy)
-			if model.map_charts.get(chunk) != null and not model.chunk_covered(chunk, character_at):
+			if model.chart_known(chunk) and not model.chunk_covered(chunk, character_at):
 				c.draw_rect(Rect2(to_screen(Vector2(chunk) * 32.0), Vector2(32, 32) * scale_px), UNSEEN)
 
 
 ## The unseen chunks from first to last (chunks) as one rectangle a run of them along a row: from the
 ## charted chunks when they are fewer than the view's (zoomed out over a small map), else the view's.
 func _draw_unseen_runs(c: Control, first: Vector2i, last: Vector2i) -> void:
-	var charts: Dictionary = model.map_charts
+	var charts: Dictionary = model.map_charts.duplicate()
+	charts.merge(model.map_kept)
 	var unseen := {}
 	if charts.size() < (last.x - first.x + 1) * (last.y - first.y + 1):
 		for chunk: Vector2i in charts:
 			if chunk.x >= first.x and chunk.x <= last.x and chunk.y >= first.y and chunk.y <= last.y \
-					and charts[chunk] != null and not model.chunk_covered(chunk, character_at):
+					and model.chart_known(chunk) and not model.chunk_covered(chunk, character_at):
 				unseen[chunk] = true
 	else:
 		for cy in range(first.y, last.y + 1):
 			for cx in range(first.x, last.x + 1):
 				var chunk := Vector2i(cx, cy)
-				if charts.get(chunk) != null and not model.chunk_covered(chunk, character_at):
+				if model.chart_known(chunk) and not model.chunk_covered(chunk, character_at):
 					unseen[chunk] = true
 	unseen_runs = 0
 	for chunk: Vector2i in unseen:
@@ -1243,7 +1306,7 @@ func _draw_marks() -> void:
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
-		for n in [shade, territory, wires, trains, marks, _root, _vp, cached]:
+		for n in [shade, territory, wires, artillery, trains, marks, _root, _vp, cached]:
 			if is_instance_valid(n) and n is Node and (n as Node).get_parent() == null:
 				(n as Node).free()
 		for pair in _groups.values():

@@ -8,17 +8,22 @@ extends "res://scripts/ui/factorio/global_window.gd"
 ## The tips come from the player's install: every <mod>/prototypes/tips-and-tricks.lua (name,
 ## category, order, indent, is_title) and the locale's [tips-and-tricks-item-name] /
 ## [tips-and-tricks-item-description]. Factorio shows only the tips the player has unlocked, which a
-## mod can't read, so every tip is listed.
+## mod can't read. A tip whose trigger is a research the force hasn't done can't be unlocked, nor can
+## one that depends on such a tip: those are left out, every other one is listed. `--tips-unlocked=off`:
+## all of them, as before.
 
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const Controls := preload("res://scripts/player/controls.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+static var unlocked_only := Switches.on("--tips-unlocked")
 
 const LIST_WIDTH := 300
 const ROW := 28
 
-static var _tips: Array = []  # [name, category order, order, indent, is_title], sorted
+static var _tips: Array = []  # [name, category order, order, indent, is_title, dependencies, trigger's research], sorted
 static var _loaded := false
 
 var selected := ""
@@ -73,26 +78,66 @@ static func tips() -> Array:
 		return _tips
 	var categories := {}
 	var items: Array = []
+	for mod in ItemIcons.MODS:
+		var path := data.path_join(mod).path_join("prototypes/tips-and-tricks.lua")
+		if FileAccess.file_exists(path):
+			parse_into(FileAccess.get_file_as_string(path), categories, items)
+	for it in items:
+		_tips.append([it[0], str(categories.get(it[1], it[1])), it[2], it[3], it[4], it[5], it[6]])
+	_tips.sort_custom(func(a, b) -> bool: return [a[1], a[2], a[0]] < [b[1], b[2], b[0]])
+	return _tips
+
+
+## One tips-and-tricks.lua's categories ({name: order}) and tips ([name, category, order, indent,
+## is_title, dependencies, the technology of a plain research trigger or ""]).
+static func parse_into(source: String, categories: Dictionary, items: Array) -> void:
 	var block := RegEx.create_from_string("\\{([^{}]*(?:\\{[^{}]*\\}[^{}]*)*)\\}")
 	var field := func(text: String, key: String) -> String:
 		var m := RegEx.create_from_string("(?m)^\\s*" + key + "\\s*=\\s*\"?([^\",\\n]*)\"?").search(text)
 		return m.get_string(1).strip_edges() if m != null else ""
-	for mod in ItemIcons.MODS:
-		var path := data.path_join(mod).path_join("prototypes/tips-and-tricks.lua")
-		if not FileAccess.file_exists(path):
-			continue
-		for m in block.search_all(FileAccess.get_file_as_string(path)):
-			var text := m.get_string(1)
-			var type: String = field.call(text, "type")
-			if type == "tips-and-tricks-item-category":
-				categories[field.call(text, "name")] = field.call(text, "order")
-			elif type == "tips-and-tricks-item":
-				items.append([field.call(text, "name"), field.call(text, "category"), field.call(text, "order"),
-					int(field.call(text, "indent")) if field.call(text, "indent") != "" else 0, field.call(text, "is_title") == "true"])
-	for it in items:
-		_tips.append([it[0], str(categories.get(it[1], it[1])), it[2], it[3], it[4]])
-	_tips.sort_custom(func(a, b) -> bool: return [a[1], a[2], a[0]] < [b[1], b[2], b[0]])
-	return _tips
+	for m in block.search_all(source):
+		var text := m.get_string(1)
+		var type: String = field.call(text, "type")
+		if type == "tips-and-tricks-item-category":
+			categories[field.call(text, "name")] = field.call(text, "order")
+		elif type == "tips-and-tricks-item":
+			var deps: Array = []
+			var dm := RegEx.create_from_string("\\bdependencies\\s*=\\s*\\{([^{}]*)\\}").search(text)
+			if dm != null:
+				for d in RegEx.create_from_string("\"([^\"]+)\"").search_all(dm.get_string(1)):
+					deps.append(d.get_string(1))
+			# A trigger of several (an "or" of them) has tables inside and doesn't match: never hidden. A tip
+			# that starts unlocked or completes by itself is never hidden either.
+			var tech := ""
+			var tm := RegEx.create_from_string("\\btrigger\\s*=\\s*\\{([^{}]*)\\}").search(text)
+			if tm != null and field.call(text, "starting_status") == "" and not text.contains("skip_trigger"):
+				var t := tm.get_string(1)
+				if RegEx.create_from_string("\\btype\\s*=\\s*\"research\"").search(t) != null:
+					var named := RegEx.create_from_string("\\btechnology\\s*=\\s*\"([^\"]+)\"").search(t)
+					tech = named.get_string(1) if named != null else ""
+			items.append([field.call(text, "name"), field.call(text, "category"), field.call(text, "order"),
+				int(field.call(text, "indent")) if field.call(text, "indent") != "" else 0, field.call(text, "is_title") == "true",
+				deps, tech])
+
+
+## The tips of `list` the force can't have unlocked ({name: true}): a research trigger's technology not yet
+## researched (`techs`: ui_model.gd's, state 2 = researched), or a tip they depend on. {} while no
+## technologies are known.
+static func locked(list: Array, techs: Dictionary) -> Dictionary:
+	var out := {}
+	if techs.is_empty():
+		return out
+	for t in list:
+		if str(t[6]) != "" and techs.has(str(t[6])) and int(techs[str(t[6])].get("state", 0)) != 2:
+			out[str(t[0])] = true
+	var more := not out.is_empty()
+	while more:
+		more = false
+		for t in list:
+			if not out.has(str(t[0])) and (t[5] as Array).any(func(d) -> bool: return out.has(str(d))):
+				out[str(t[0])] = true
+				more = true
+	return out
 
 
 static func tip_name(name: String) -> String:
@@ -125,7 +170,12 @@ func select(name: String) -> void:
 func rebuild() -> void:
 	LocaleNames._load()
 	clear(_list)
+	var hidden: Dictionary = locked(tips(), model.techs) if unlocked_only and model != null else {}
+	if hidden.has(selected):
+		selected = ""
 	for t in tips():
+		if hidden.has(str(t[0])):
+			continue
 		var title := tip_name(str(t[0]))
 		if search != "" and not (title + " " + tip_text(str(t[0]))).to_lower().contains(search):
 			continue

@@ -926,9 +926,11 @@ c5 = lua.eval("""function(on)
   for base = 1, total, 100 do
     local l = {}
     for k = base, math.min(base + 99, total) do l[#l + 1] = 100000 + k end
+    b.bre_t = nil  -- (each batch as on a tick of its own: a tick takes at most BRE_KEEP lanes)
     bs.resend({ l = l })
   end
   local out = { size = #b.breq - b.breh + 1, head = b.breq[b.breh], tail = b.breq[#b.breq] }
+  b.bre_t = nil
   bs.resend({ l = { 100000 + total } })
   out.again_head = b.breq[b.breh]
   out.again_size = #b.breq - b.breh + 1
@@ -938,12 +940,12 @@ c5 = lua.eval("""function(on)
   return out
 end""")
 c5_on, c5_off = to_py(c5(True)), to_py(c5(False))
-check(c5_on["size"] == 2048 and c5_on["head"] == 100000 + 3000 - 2048 + 1 and c5_on["tail"] == 103000,
-      f"bre_bump on: a full queue drops its oldest asks, keeps the newest 2048: {c5_on}")
-check(c5_on["again_head"] == 103000 and c5_on["again_size"] == 2048,
+check(c5_on["size"] == 1536 and c5_on["head"] == 100000 + 3000 - 1536 + 1 and c5_on["tail"] == 103000,
+      f"bre_bump on: a full queue drops its oldest asks, keeps the newest 1536 (BRE_KEEP): {c5_on}")
+check(c5_on["again_head"] == 103000 and c5_on["again_size"] == 1536,
       f"bre_bump on: a lane asked again goes to the queue's head: {c5_on}")
-check(c5_off["size"] == 2048 and c5_off["head"] == 100001 and c5_off["tail"] == 102048 and c5_off["again_head"] == 100001,
-      f"bre_bump off: the first 2048 asks kept, a re-ask changes nothing: {c5_off}")
+check(c5_off["size"] == 1536 and c5_off["head"] == 100001 and c5_off["tail"] == 101536 and c5_off["again_head"] == 100001,
+      f"bre_bump off: the first 1536 asks kept, a re-ask changes nothing: {c5_off}")
 r_run0 = int(bs_mod.counts.r_run or 0)
 g.storage.f3d_perf = lua.table_from({"splitter_fix": False})
 send({"t": "bre", "l": [key10]})
@@ -2192,15 +2194,25 @@ drain()
 # P4: headless servers may leave force.is_chunk_charted false while storage.f3d.explored holds the chunk.
 headless_ore = spawn("iron-ore", 100.5, 100.5, amount=777)
 F.charted["3,3"] = None
-if g.storage.f3d.explored is None:
-    g.storage.f3d.explored = lua.table_from({})
-g.storage.f3d.explored["1,3,3"] = True
+explore_33 = lua.eval("""function(v)
+  local s = storage.f3d
+  s.explored = s.explored or {}
+  s.explored[1] = s.explored[1] or {}
+  s.explored[1][3] = s.explored[1][3] or {}
+  s.explored[1][3][3] = v
+end""")
+explore_33(None)
+send({"t": "rpatch", "q": 65, "x": fixed(100.5), "y": fixed(100.5)})
+tick(4)
+rp_dark = {m["q"]: m for m in of_type(take(), "rpatch")}.get(65, {})
+check(rp_dark.get("n") is None, f"rpatch says nothing of ore on unexplored ground: {rp_dark}")
+explore_33(True)
 send({"t": "rpatch", "q": 66, "x": fixed(100.5), "y": fixed(100.5)})
 tick(4)
 rp_head = {m["q"]: m for m in of_type(take(), "rpatch")}.get(66, {})
 check(rp_head.get("n") == "iron-ore" and rp_head.get("a") == 777 and rp_head.get("c") == 1,
       f"rpatch uses map.chunk_charted (storage.f3d.explored) when force.is_chunk_charted is false: {rp_head}")
-g.storage.f3d.explored["1,3,3"] = None
+explore_33(None)
 headless_ore.destroy()
 
 # P3 + P4: stamp_of decoupled from zoom resolution, zoom-out fast path, and chart `rc` resource cells.

@@ -64,14 +64,25 @@ signal command_answered(id: int, lines: Array, known: bool)
 signal command_reply(id: int, msg: Dictionary)
 signal clipboard_changed
 signal chat_received(from: String, text: String)
+## The chat told of a player's death (their index).
+signal player_died(index: int)
 signal stats_received(kind: String, prec: int, rows: Array)
 ## The Bonuses window's `bonus` and the Permissions window's `perms` arrived.
 signal bonuses_changed
 signal perms_changed
+## What Zenith writes down about the world (menu/world_facts.gd), as the bridge sends it.
+signal world_facts_received(msg: Dictionary)
 signal logistics_changed
+## The answer to the group popup's `lg_info` (`lgd`).
+signal group_details_changed
 ## The surface's planet changed (`planet`), or the streams below updated.
 signal planet_changed
 signal planet_data_changed
+## `pg` and `fz` alone (planet_looks.gd): planet_data_changed comes for walking feet too.
+signal growth_heard
+signal frozen_heard
+## A cell's list came (`fz` with a cell, hello `fzc`) and these units froze or thawed with it.
+signal frozen_changed(moved: Array)
 signal lightning_struck(position: Vector2, caught: bool)
 signal rocket_launched(silo: int, position: Vector2, surface: String)
 signal platform_state_changed(platform: int, state: String, old_state: String, location: String)
@@ -82,15 +93,24 @@ signal character_info_changed
 signal players_changed
 ## A mod's windows (mgui): mod_gui.gd builds them.
 signal mod_gui_received(msg: Dictionary)
+## Mods' shortcut buttons, or which are available and on (`mshort`, `mshst`: mod_shortcuts.gd).
+signal mod_shortcuts_changed
 ## The client's character is dead (`dead`): ticks until the respawn, where it died (Vector2 tiles or null).
 signal died(ticks: int, at)
+## The scenario is finished (`won`): {w, played, sa, lv} as in docs/PROTOCOL.md.
+signal game_ended(info: Dictionary)
+## The scenario's goal text (`goal`): {text, lv, cp?} as in docs/PROTOCOL.md; {} at a welcome, before the bridge says it.
+signal goal_changed(info: Dictionary)
 ## Space Age (space.lua): the solar system arrived (`smap`), asteroid chunks moved (`ach`).
 signal space_map_changed
 signal asteroid_chunks_changed
 ## The force's alerts (`al`), Factoriopedia's index (`pidx`) and pages (`pedia`), and the
 ## logistic networks window's list (`lnets`) and one network (`lnet`).
 signal alerts_changed
+## The Alert overview's lines came (`alov`).
+signal alert_lines_changed
 signal pedia_index_changed
+signal signal_index_changed
 signal pedia_page_received(kind: String, name: String)
 ## QOL E5: `plock`, the answer to `pedia_locked` (Factoriopedia's "Show unresearched", factoriopedia.gd).
 signal pedia_locked_received(msg: Dictionary)
@@ -101,15 +121,22 @@ signal lnet_locs_received(id: int, si: int, locs: Array)
 signal pinged
 ## Where the other players are changed (`plp`).
 signal others_moved
+## The artillery flares changed (`gf.fl`).
+signal flares_changed
 
 const MessageDecode := preload("res://scripts/net/message_decode.gd")
 const PediaCache := preload("res://scripts/ui/factorio/pedia_cache.gd")
+const ModShortcuts := preload("res://scripts/ui/factorio/mod_shortcuts.gd")
 const Switches := preload("res://scripts/switches.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const Wire := preload("res://scripts/util/wire.gd")
+const ListJoin := preload("res://scripts/ui/factorio/list_join.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
+const SurfaceConditions := preload("res://scripts/ui/factorio/surface_conditions.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 
 const QUICKBAR_SLOTS := 10
 ## The character's main inventory in 2.x, used until the mod sends the real size.
@@ -202,6 +229,8 @@ var quickbar_page := 1
 ## when the page chooser set it (0: the page after quickbar_page).
 var quickbar_upper := 0
 var _server_quickbar: Array = []
+## The mod's slots (1-100) whose pin names a quality, from `qb`'s `lq`.
+var quickbar_quals := {}
 ## I3: blueprint-library records pinned to the quickbar, as Factorio's quickbar holds them: slot (1-100
 ## on the mod's pages, 1-10 on the client's own quickbar) -> {"src": "mine" (the client's library,
 ## "path" its place there) or "game" / "player" ("ix", the mod's lists), "item" (its kind's item),
@@ -230,6 +259,9 @@ var research_queue: Array = []
 ## The map, chunk by chunk as requested with request_map(): Vector2i -> Image (n x n pixels, one per
 ## tiles-per-pixel square, north-west first), or null for a chunk the force hasn't charted yet.
 var map_charts := {}
+## map_cache.gd's own record of the chunks it holds a picture of (its dictionary, not a copy). map_charts is empty
+## again after another surface or a join, and the mod only answers `same` for a picture held (chart_known).
+var map_kept := {}
 ## What the map view's switches draw over each chunk (the chart's `ov`): Vector2i -> [[kind, x, y,
 ## ...], ...] with positions in tiles (docs/PROTOCOL.md "Map"); a chunk without any isn't kept.
 var map_overlays := {}
@@ -317,6 +349,8 @@ var _stop_paths_unit := 0
 ## map view's surface switcher; 0 or the same: the character's).
 var character_si := 0
 var map_si := 0
+## The platform hub the character sits in (its unit, `me.hub`; ride.gd), 0 when in none.
+var own_hub := 0
 
 ## Trains near the camera, by train id: {"state" (Factorio's train_state name), "manual" (bool),
 ## "speed" (tiles per tick, negative backwards), "station" (unit of the stop it is at, 0 none),
@@ -355,7 +389,8 @@ var _territory_parts: Array = []
 ## "inv" (what is inside, I2: [[role, [[item, count, quality], ...]], ...]), "pr", "ps", "bn" (a
 ## craft's progress, its rate a second and the fuel left, I26, thousandths), "fseg" ([fluid, amount,
 ## capacity, temp] of its connected fluid segment), "fl" (local boxes for crafters), "cs" (effective
-## speed in thousandths), "ms" (duration per craft), "st" (crafter state), "at" (msec read)}.
+## speed in thousandths), "ms" (duration per craft), "st" (crafter state), "at" (msec read)}. "cb", "sw",
+## "dp" and "spk" name signals; their "sg" has each one's [type, quality? (not normal)] by the same key.
 var hover_info := {}
 var _hinfo_q := 0
 ## L6: the resource patch under the mouse on the map (`rpatch`): {"n" name, "a" amount summed, "c" how many, "y"?
@@ -393,6 +428,8 @@ var hinfo_cache_hits := 0
 var hinfo_requests_sent := 0
 ## The clipboard while pasting (`clip`): [{"p" (proto id), "at" (Vector2 tiles from its centre), "d"}].
 var clipboard: Array = []
+## The copy on its way into it (clip_inbox.gd).
+var clip_in := preload("res://scripts/ui/factorio/clip_inbox.gd").new()
 ## Blueprints and planners: exchange strings, the libraries, undo entries, qualities (planner_model.gd).
 var planners = preload("res://scripts/ui/factorio/planner_model.gd").new()
 ## Build cursor previews (`eprops`): proto id -> {"under" (underground reach, tiles), "wire" (pole
@@ -404,8 +441,12 @@ var eprops := {}
 ## [support entity, elevated allowed 0/1] (rail planners), "b" / "p": the belt's underground or the
 ## pipe's pipe-to-ground item}.
 var item_uses := {}
-## Chat lines, oldest first: [from, text, time (msec)].
+## A laid tile -> the item that lays it (from `iuse` "t", both directions of hazard concrete), for the pipette.
+var tile_items := {}
+## Chat lines, oldest first: [from, text, time (msec), the name's colour, to, tag] (the last two not in every one).
 var chat_log: Array = []
+## Who whispered to this player last ("": nobody), for /reply.
+var last_whisper := ""
 var _command_id := 0
 ## Answers handed over as they were read (answer_read): id -> true, until their turn comes.
 var _answered_early := {}
@@ -422,6 +463,8 @@ var char_trash_unrequested := false
 ## and the force's logistic group names (`clog.lgs`); null when the mod doesn't send them.
 var char_sections = null
 var logistic_groups: Array = []
+## Logistic group name -> [member_count, [preview_icon_names...]] (`lgd`, asked by the group popup).
+var logistic_group_details: Dictionary = {}
 ## Items on the way (`clog.del`) and scheduled for pickup (`clog.pick`) to the character.
 var char_deliver: Array = []
 var char_pickup: Array = []
@@ -452,8 +495,9 @@ var spawner_units := {}
 var legs := {}
 var legs_heard := 0  # `legs` messages so far (vehicle_anim.gd: which planet data is new feet)
 var belt_freshness := {}
-## Aquilo: units of frozen machines (`fz`).
+## Aquilo: units of frozen machines (`fz`); by cell of 32 x 32 tiles (Vector2i -> [unit, ...]) from a bridge that says it so.
 var frozen := {}
+var _frozen_cells := {}
 ## Cargo pods near the camera (`cp`): unit -> {"state", "destination", "surface"}.
 var cargo_pods := {}
 ## The solar system (`smap`): locations [{"name", "type", "position" (Vector2, star map units),
@@ -468,6 +512,13 @@ var asteroid_chunks_msec := 0
 var belt_quality := {}
 ## What can't be built on this surface (`planet.nb`): entity prototype id -> [property, min, max].
 var not_buildable := {}
+## Recipes' surface conditions (`rdet.sc`): recipe -> [[property, min, max], ...], those that have any.
+var recipe_conditions := {}
+## The surface properties of the surface on show and of the character's own (see craft_props).
+var machine_props := {}
+var hand_props := {}
+## The surface the remote view shows in place of the character's own (`surface` with `view`), 0 for none: main.gd sets it.
+var viewed_si := 0
 
 ## Equipment grids (`eq`) by kind: "char" (the armour's) and "veh" (the open or driven vehicle's):
 ## {"unit", "w", "h" (0: none), "equipment": [{"name", "x", "y", "w", "h", "quality", "energy",
@@ -490,14 +541,31 @@ var other_players_si := 0
 ## --map-players=off: the map and minimap show only your own character, as before M2.
 static var map_players := not Switches.has("--map-players=off")
 
+## The force's own artillery flares on surface `flares_si` (tiles), for the map and minimap (flares_on).
+var flares := PackedVector2Array()
+var flares_si := 0
+## --artillery-flares=off: none, as on the ground (weapon_fx.gd).
+static var map_flares := Switches.on("--artillery-flares")
+
 ## The force's alerts, in the mod's order: [{"kind", "count", "entities": [{"position" (tiles), "si",
 ## "name", "unit", "subject"}]}]. alerts_known is false until the mod sends any (an old mod).
 var alerts: Array = []
 var alerts_known := false
+## The Alert overview's lines, every kind on every surface, the alerts near one another as one (`alov`, asked for while
+## its window is open): [{"kind", "si", "count", "position" (tiles), "unit" (0: several), "names": [[prototype, how many],
+## ...], "subject", "icon"}], how many alerts no line holds, and when they came (msec; 0: never, an older mod).
+var alert_lines: Array = []
+var alert_lines_more := 0
+var alert_lines_msec := 0
 ## Factoriopedia: [{"kind", "name", "group", "sub", "order"}] in the mod's order, the groups (tabs)
 ## [[group, order], ...], and pages by "kind/name" ({"found": bool, "d": {...}}).
 var pedia_index: Array = []
 var pedia_groups: Array = []
+## What the signal chooser can offer (`sigx`): [{"type", "name", "group", "sub"}] in the order Factorio shows it, and its
+## groups [[group, order], ...]; empty until the bridge answers (an older one never does).
+var signal_index: Array = []
+var signal_groups: Array = []
+var _signal_index_asked := -100000
 var pedia_pages := {}
 var _pedia_asked := {}  # "kind/name" -> msec of the request
 var _pedia_index_asked := -100000
@@ -514,13 +582,16 @@ var lnet := {}
 ## The last statistics reply's graph lines ([[name, [in...], [out...]], ...]).
 var stats_graph: Array = []
 ## An electric network's accumulators (`stats` kind electric, `st`): [[name, stored J averaged over the
-## time scale, stored J now], ...].
+## time scale, stored J now], ...], and their graph lines (`sgr`: [[name, [stored...]], ...]).
 var stats_storage: Array = []
+var stats_storage_graph: Array = []
+## The quality filter echoed by the last `stats` reply ("" when not sent).
+var stats_quality := ""
 ## An electric network's last update (`ef`, joules per tick): [met, demand, used, available,
 ## stored, capacity], or [] when the mod couldn't read it.
 var stats_flow: Array = []
 ## `bonus`: [[kind, value, [item names]], ...]; `perms`: [[group, [player names]], ...] and the
-## client's player's group.
+## group that counts for the client's player ("" from a bridge that doesn't enforce them, for its own character).
 var bonuses: Array = []
 var perm_groups: Array = []
 var perm_me := ""
@@ -582,13 +653,46 @@ func _init() -> void:
 	set_inventory_totals([])
 
 
+## An `eprops` message's rows into `into` (prototype id -> its properties); the menu's backdrop reads its file's so too.
+static func take_eprops(into: Dictionary, msg: Dictionary) -> void:
+	for r in Wire.array(msg.get("l")):
+		if r is Array and r.size() >= 4:
+			into[int(r[0])] = {"under": float(r[1]), "wire": float(r[2]), "supply": float(r[3]),
+				"x": r[4] if r.size() > 4 and r[4] is Dictionary else {}}
+
+
+func _set_clipboard(l: Array) -> void:
+	clipboard = l
+	clipboard_changed.emit()
+
+
+## A copy or cut is being sent: the clipboard is empty until it is in. Returns the command's `q`.
+func await_copy() -> int:
+	_set_clipboard([])
+	return clip_in.copy(Bridge.server_tick)
+
+
+## Whether there is something to paste, here or on its way. A copy that was given up on is asked for again.
+func can_paste() -> bool:
+	if clipboard.is_empty() and clip_in.lost:
+		Bridge.send(clip_in.ask_again(Bridge.server_tick))
+	return not clipboard.is_empty() or clip_in.waiting
+
+
+## Whether a click would build something else than what is drawn: the game may have another copy than the client.
+func paste_waits() -> bool:
+	return (clip_in.waiting and clipboard.is_empty()) or clip_in.stepping
+
+
 ## Takes a bridge message if it is UI data; returns false for anything else.
 func handle(msg: Dictionary) -> bool:
 	match str(msg.get("t", "")):
 		"inv":
 			set_inventory_totals(Wire.array(msg.get("l")))
 		"recipes":
-			set_recipe_list(Wire.array(msg.get("l")))
+			var names = _gather(msg)  # thousands of modded recipes come in parts
+			if names != null:
+				set_recipe_list(names)
 		"slots":
 			var t_sl := Time.get_ticks_usec() if Probing.on else 0
 			var later := slots_coalesce
@@ -628,6 +732,9 @@ func handle(msg: Dictionary) -> bool:
 			quickbar_page = maxi(1, int(msg.get("p", 1)))
 			_server_quickbar = Wire.array(msg.get("l"))
 			quickbar_recs = _recs_of(msg.get("rec"))
+			quickbar_quals = {}
+			for pair in Wire.array(msg.get("lq")):
+				quickbar_quals[int(pair[0])] = str(pair[1])
 			var first := (quickbar_page - 1) * QUICKBAR_SLOTS
 			set_quickbar(_server_quickbar.slice(first, first + QUICKBAR_SLOTS))
 		"rdet":
@@ -643,6 +750,11 @@ func handle(msg: Dictionary) -> bool:
 					for m in Wire.array(cm_dict[cat]):
 						machines.append(str(m))
 					category_machines[str(cat)] = machines
+			if int(msg.get("part", 1)) == 1:
+				recipe_conditions.clear()
+				if msg.get("sc") is Dictionary:
+					for r: String in msg["sc"]:
+						recipe_conditions[r] = SurfaceConditions.parse(msg["sc"][r])
 			var list = _gather(msg)
 			if list != null:
 				_rdet = list
@@ -672,6 +784,22 @@ func handle(msg: Dictionary) -> bool:
 					entries.append({"index": int(entry[0]), "recipe": str(entry[1]), "count": int(entry[2]),
 						"progress": progress if entries.is_empty() else 0.0, "pre": int(entry[3]) == 1})
 			set_craft_queue(entries)
+		"rmap":
+			var rows = _gather(msg)
+			if rows != null:
+				var k := str(msg.get("lk", ""))
+				if k == "cm":
+					category_machines = {}
+				for r in rows:
+					if k == "sc":
+						recipe_conditions[str(r[0])] = SurfaceConditions.parse(r[1])
+						continue
+					if not category_machines.has(str(r[0])):
+						var machines: Array[String] = []
+						category_machines[str(r[0])] = machines
+					category_machines[str(r[0])].append(str(r[1]))
+				recipes_rev += 1
+				recipes_changed.emit()
 		"techs":
 			var list = _gather(msg)
 			if list != null:
@@ -747,6 +875,9 @@ func handle(msg: Dictionary) -> bool:
 			elif n > 0 or map_chart_same:
 				map_overlays[chunk] = ov
 			map_changed.emit(chunk)
+		"lgd":
+			logistic_group_details = (msg.get("lgd") as Dictionary).duplicate(true) if msg.get("lgd") is Dictionary else {}
+			group_details_changed.emit()
 		"clog":
 			char_logistics = true
 			char_requests = _requests(msg.get("l"))
@@ -774,6 +905,8 @@ func handle(msg: Dictionary) -> bool:
 				"min_brightness": int(msg.get("mb", 0)) / 1000.0, "solar": int(msg.get("sol", 1000)) / 1000.0,
 				"dusk": int(msg.get("dusk", 0)) / 1000.0, "evening": int(msg.get("evening", 0)) / 1000.0,
 				"morning": int(msg.get("morning", 0)) / 1000.0, "dawn": int(msg.get("dawn", 0)) / 1000.0}
+			if msg.get("lut") is Array:
+				planet["lut"] = msg["lut"]  # its colour table by the time of day (look_luts.gd)
 			heating_radius.clear()
 			for h in Wire.array(msg.get("heat")):
 				if h is Array and h.size() >= 2:
@@ -782,6 +915,9 @@ func handle(msg: Dictionary) -> bool:
 			for r in Wire.array(msg.get("nb")):
 				if r is Array and r.size() >= 4:
 					not_buildable[int(r[0])] = [str(r[1]), float(r[2]), float(r[3])]
+			machine_props = {} if int(msg.get("ic", 0)) == 1 else planet["props"]
+			if viewed_si == 0:
+				hand_props = machine_props
 			planet_changed.emit()
 		"seg":
 			demolishers.clear()
@@ -808,6 +944,7 @@ func handle(msg: Dictionary) -> bool:
 			while i + 3 < l.size():
 				plant_growth[Vector2(int(l[i + 1]), int(l[i + 2])) / 256.0] = int(l[i + 3]) / 1000.0
 				i += 4
+			growth_heard.emit()
 			planet_data_changed.emit()
 		"sp":
 			spawner_units.clear()
@@ -839,9 +976,17 @@ func handle(msg: Dictionary) -> bool:
 				belt_freshness[int(l[i])] = int(l[i + 1]) / 1000.0
 				i += 2
 		"fz":
+			if msg.has("cx") and msg.has("cy"):
+				var moved := _frozen_cell(Vector2i(int(msg["cx"]), int(msg["cy"])), Wire.array(msg.get("l")))
+				if not moved.is_empty():
+					frozen_changed.emit(moved)
+					planet_data_changed.emit()
+				return true
 			frozen.clear()
+			_frozen_cells.clear()
 			for u in Wire.array(msg.get("l")):
 				frozen[int(u)] = true
+			frozen_heard.emit()
 			planet_data_changed.emit()
 		"cp":
 			cargo_pods.clear()
@@ -1042,23 +1187,18 @@ func handle(msg: Dictionary) -> bool:
 					for v in Wire.array(msg.get("v")):
 						map_vehicles.append(int(v))
 					map_trains_changed.emit()
-		"bp", "bp_ok", "bpl", "hist", "quals":
+		"bp", "bp_ok", "bp_up", "bpl", "hist", "quals":
 			planners.handle(msg)
 		"clip":
-			clipboard.clear()
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 4:
-					var entry := {"p": int(r[0]), "at": Vector2(int(r[1]), int(r[2])) / 256.0, "d": int(r[3])}
-					if r.size() >= 5 and r[4] is Dictionary:
-						var extra: Dictionary = (r[4] as Dictionary).duplicate()
-						if int(extra.get("f", 0)) == 1:
-							entry["f"] = true
-						entry["x"] = extra
-					clipboard.append(entry)
-			clipboard_changed.emit()
+			var copied: Variant = clip_in.take(msg, Bridge.server_tick)
+			if copied is Array:
+				_set_clipboard(copied)
+			elif clip_in.waiting and not clipboard.is_empty():
+				_set_clipboard([])  # a big one's first part: the one before is not what a click would build
 		"iuse":
 			if int(msg.get("part", 1)) == 1:
 				item_uses.clear()
+				tile_items.clear()
 			for r in Wire.array(msg.get("l")):
 				if not (r is Array and r.size() >= 3):
 					continue
@@ -1071,6 +1211,9 @@ func handle(msg: Dictionary) -> bool:
 						for id in (r[4] if r.size() > 4 and r[4] is Array else []):
 							on[int(id)] = true
 						u["t"] = [str(r[2]), str(r[3]) if r.size() > 3 else "", on]
+						for laid in [u["t"][0], u["t"][1]]:
+							if laid != "" and not tile_items.has(laid):
+								tile_items[laid] = item
 					"c":
 						u["c"] = [str(r[2]), float(r[3]) if r.size() > 3 else 0.0, float(r[4]) if r.size() > 4 else 0.0, float(r[5]) if r.size() > 5 else 0.0]
 					"r":
@@ -1082,18 +1225,22 @@ func handle(msg: Dictionary) -> bool:
 						u["h"] = [float(r[2]), float(r[3]) if r.size() > 3 else 0.0]
 				item_uses[item] = u
 		"eprops":
-			for r in Wire.array(msg.get("l")):
-				if r is Array and r.size() >= 4:
-					eprops[int(r[0])] = {"under": float(r[1]), "wire": float(r[2]), "supply": float(r[3]),
-						"x": r[4] if r.size() > 4 and r[4] is Dictionary else {}}
+			take_eprops(eprops, msg)
 		"chat":
 			var c := Wire.array(msg.get("c"))
-			var line := [str(msg.get("from", "")), str(msg.get("text", "")), Time.get_ticks_msec(),
-				Color(float(c[0]), float(c[1]), float(c[2])) if c.size() >= 3 else Color(0, 0, 0, 0)]
+			var from := str(msg.get("from", ""))
+			var to := str(msg.get("to", ""))
+			var line := [from, LocaleNames.said(msg), Time.get_ticks_msec(),
+				Color(float(c[0]), float(c[1]), float(c[2])) if c.size() >= 3 else Color(0, 0, 0, 0), to, str(msg.get("tg", ""))]
+			# (A Zenith without a player of its own, "Ann (Zenith)", can't be whispered to.)
+			if to != "" and to == my_name() and from != to and _is_player(from):
+				last_whisper = from
 			chat_log.append(line)
 			while chat_log.size() > 200:
 				chat_log.pop_front()
 			chat_received.emit(line[0], line[1])
+			if str(msg.get("ev", "")) == "died":
+				player_died.emit(int(msg.get("pi", 0)))
 		"bonus":
 			bonuses = []
 			for r in Wire.array(msg.get("l")):
@@ -1101,16 +1248,26 @@ func handle(msg: Dictionary) -> bool:
 					bonuses.append([str(r[0]), float(r[1]), Wire.array(r[2])])
 			bonuses_changed.emit()
 		"perms":
+			var grouped = _gather(msg)
+			if grouped == null:
+				return true
 			perm_groups = []
-			for r in Wire.array(msg.get("l")):
+			for r in grouped:
 				if r is Array and r.size() >= 2:
-					perm_groups.append([str(r[0]), Wire.array(r[1])])
+					if not perm_groups.is_empty() and perm_groups[-1][0] == str(r[0]):
+						perm_groups[-1][1].append_array(Wire.array(r[1]))
+					else:
+						perm_groups.append([str(r[0]), Wire.array(r[1]).duplicate()])
 			perm_me = str(msg.get("me", ""))
 			perms_changed.emit()
+		"wfacts":
+			world_facts_received.emit(msg)
 		"stats":
 			stats_graph = Wire.array(msg.get("gr"))
 			stats_storage = Wire.array(msg.get("st"))
+			stats_storage_graph = Wire.array(msg.get("sgr"))
 			stats_flow = Wire.array(msg.get("ef"))
+			stats_quality = str(msg.get("q", ""))
 			stats_received.emit(str(msg.get("kind", "item")), int(msg.get("prec", 2)), Wire.array(msg.get("l")))
 		"eq":
 			var kind := str(msg.get("kind", "char"))
@@ -1119,6 +1276,10 @@ func handle(msg: Dictionary) -> bool:
 		"dead":
 			var at = Vector2(int(msg["x"]), int(msg["y"])) / 256.0 if msg.has("x") else null
 			died.emit(int(msg.get("left", 0)), at)
+		"won":
+			game_ended.emit(msg)
+		"goal":
+			goal_changed.emit(msg)
 		"cinfo":
 			character_info = msg.duplicate()
 			character_info.erase("t")
@@ -1126,11 +1287,17 @@ func handle(msg: Dictionary) -> bool:
 			character_info_changed.emit()
 		"mgui":
 			mod_gui_received.emit(msg)
+		"mshort", "mshst":
+			if ModShortcuts.handle(msg):
+				mod_shortcuts_changed.emit()
 		"pl":
+			var rows = _gather(msg)
+			if rows == null:
+				return true
 			players.clear()
 			me_player = int(msg.get("me", 0))
 			me_unit = int(msg.get("u", 0))
-			for r in Wire.array(msg.get("l")):
+			for r in rows:
 				if r is Array and r.size() >= 11:
 					players.append({"index": int(r[0]), "name": str(r[1]), "connected": int(r[2]) == 1,
 						"color": Color8(int(r[3]), int(r[4]), int(r[5])), "unit": int(r[6]), "surface": str(r[7]),
@@ -1145,6 +1312,13 @@ func handle(msg: Dictionary) -> bool:
 					other_players[int(r[0])] = [Vector2(float(r[1]), float(r[2])) / 256.0,
 						(float(r[3]) if r.size() > 3 else 0.0) / 16.0 * TAU]
 			others_moved.emit()
+		"gf":
+			if msg.has("fl"):
+				var fl := Wire.array(msg["fl"])
+				var at := PackedVector2Array()
+				for i in range(0, fl.size() - 2, 3):
+					at.append(Vector2(float(fl[i + 1]), float(fl[i + 2])) / 256.0)
+				_set_flares(at, int(msg.get("si", 0)))
 		"al":
 			alerts.clear()
 			alerts_known = true
@@ -1154,9 +1328,22 @@ func handle(msg: Dictionary) -> bool:
 					for e in Wire.array(a[2]):
 						if e is Array and e.size() >= 5:
 							ents.append({"position": Vector2(int(e[0]), int(e[1])) / 256.0, "si": int(e[2]), "name": str(e[3]),
-								"unit": int(e[4]), "subject": str(e[5]) if e.size() > 5 else ""})
+								"unit": int(e[4]), "subject": (LocaleNames.localise(e[5]) if e[5] is Array else str(e[5])) if e.size() > 5 else ""})
+							if e.size() > 7:  # a programmable speaker's (`custom`): its icon and whether it shows on the map
+								ents[-1]["icon"] = Wire.array(e[6])
+								ents[-1]["map"] = int(e[7])
 					alerts.append({"kind": str(a[0]), "count": int(a[1]), "entities": ents})
 			alerts_changed.emit()
+		"alov":
+			alert_lines = []
+			for r in Wire.array(msg.get("l")):
+				if r is Array and r.size() >= 7:
+					alert_lines.append({"kind": str(r[0]), "si": int(r[1]), "count": int(r[2]),
+						"position": Vector2(int(r[3]), int(r[4])) / 256.0, "unit": int(r[5]), "names": Wire.array(r[6]),
+						"subject": (LocaleNames.localise(r[7]) if r[7] is Array else str(r[7])) if r.size() > 7 else "", "icon": Wire.array(r[8]) if r.size() > 8 else []})
+			alert_lines_more = int(msg.get("m", 0))
+			alert_lines_msec = Time.get_ticks_msec()
+			alert_lines_changed.emit()
 		"pidx":
 			var groups := Wire.array(msg.get("g"))
 			if int(msg.get("part", 1)) == 1:
@@ -1171,6 +1358,21 @@ func handle(msg: Dictionary) -> bool:
 					_pedia_dirty = true
 					_pedia_dirty_msec = Time.get_ticks_msec()
 				pedia_index_changed.emit()
+		"sigx":
+			if int(msg.get("part", 1)) == 1:
+				signal_groups = Wire.array(msg.get("g"))
+			var rows = _gather(msg)
+			if rows != null:
+				signal_index = []
+				for r in rows:
+					if r is Array and r.size() >= 5:
+						signal_index.append({"type": str(r[0]), "name": str(r[1]), "group": str(r[2]), "sub": str(r[3])})
+				signal_index_changed.emit()
+		"pedia" when msg.has("ev"):  # (the answer to ask_evolution: no page, and never kept with one)
+			var planet_name := str(msg.get("name", ""))
+			if int(evolution.get(planet_name, -1)) != int(msg["ev"]):
+				evolution[planet_name] = int(msg["ev"])
+				pedia_page_received.emit(str(msg.get("kind", "")), planet_name)
 		"pedia":
 			var key := "%s/%s" % [str(msg.get("kind", "")), str(msg.get("name", ""))]
 			var found := int(msg.get("found", 0)) == 1
@@ -1182,6 +1384,8 @@ func handle(msg: Dictionary) -> bool:
 			pedia_page_received.emit(str(msg.get("kind", "")), str(msg.get("name", "")))
 		"phist":  # QOL E5: where prototypes come from, for tooltips' mod owners line
 			preload("res://scripts/ui/factorio/mod_owners.gd").handle(msg)
+		"names":  # things whose name isn't their inner name's text (tree-02-red)
+			LocaleNames.handle(msg)
 		"plock":
 			pedia_locked_received.emit(msg)
 		"lnets":
@@ -1332,19 +1536,28 @@ static func _slot_dicts(slots: Array) -> Array:
 ## Moves the stack in slot `from_slot` (1-based) of `from_role` to `to_slot` of `to_role`, like a
 ## click in Factorio (merge, swap; `n` > 0 splits). Roles: main, guns, ammo, armor, trash, or the
 ## open machine's chest, input, output, fuel, burnt, modules, hand, belt_1, belt_2 (give its unit).
-func move(from_role: String, from_slot: int, to_role: String, to_slot: int, n := 0, unit := 0) -> void:
+## With a unit "trash" is the building's; `own_from`, `own_to`: that side is the character's own.
+func move(from_role: String, from_slot: int, to_role: String, to_slot: int, n := 0, unit := 0,
+		own_from := false, own_to := false) -> void:
 	var cmd := {"t": "move", "from": from_role, "fi": from_slot, "to": to_role, "ti": to_slot, "n": n}
 	if unit != 0:
 		cmd["u"] = unit
+		if own_from and from_role == "trash":
+			cmd["fc"] = 1
+		if own_to and to_role == "trash":
+			cmd["tc"] = 1
 	Bridge.send(cmd)
 
 
 ## Factorio's Shift / Ctrl clicks on slot `index` of `role`: `kind` "stack", "half", "all" or
 ## "allhalf", to the other inventory (the open machine's with its unit, else the character's own).
-func xfer(role: String, index: int, kind: String, unit := 0, to_trash := false) -> void:
+## `own`: the slot is the character's (its own "trash", not the open building's).
+func xfer(role: String, index: int, kind: String, unit := 0, to_trash := false, own := false) -> void:
 	var cmd := {"t": "xfer", "from": role, "fi": index, "k": kind}
 	if unit != 0:
 		cmd["u"] = unit
+		if own and role == "trash":
+			cmd["fc"] = 1
 	if to_trash:
 		cmd["trash"] = 1
 	Bridge.send(cmd)
@@ -1354,12 +1567,12 @@ func xfer(role: String, index: int, kind: String, unit := 0, to_trash := false) 
 func set_slot_filter(index: int, item: String, unit := 0) -> void:
 	var cmd := {"t": "inv_filter", "i": index, "item": item}
 	if unit != 0:
-		cmd["u"] = unit  # an open cargo wagon's slot
+		cmd["u"] = unit  # an open cargo wagon's or trunk's slot
 	Bridge.send(cmd)
 
 
 ## I1: Factorio's copy-inventory-filter / paste-inventory-filter on slot `index` of `role` ("main", or
-## "cargo" with the open wagon's unit): the mod keeps the copied filter (quality and all) and pastes it.
+## "cargo" or "trunk" with the open wagon's or vehicle's unit): the mod keeps the copied filter (quality and all) and pastes it.
 func copy_slot_filter(role: String, index: int, unit := 0) -> void:
 	_filter_clip_cmd("filter_copy", role, index, unit)
 
@@ -1552,21 +1765,36 @@ func is_repair_tool(item: String) -> bool:
 	return item != "" and (item_uses.get(item, {}) as Dictionary).has("h")
 
 
-## Asks for a module in an entity's module slots (`modreq`): within reach the mod puts it in,
-## otherwise (remote view, a ghost, out of reach) it is requested for the robots or a platform's
-## hub to bring. `slot` (1-based) from the machine screen; `clear` takes requests back.
+## Asks for a module or remote inventory item in an entity's slots (`modreq`): within reach for
+## modules the mod puts it in, otherwise (remote view, a ghost, out of reach) it creates/updates
+## `item-request-proxy` `insert_plan` / `removal_plan`.
 func request_module(target: Dictionary, item: String, quality := "normal", slot := 0, clear := false) -> void:
+	request_slot(target, "modules", slot, item, quality, 1, clear, false)
+
+
+## False, and nothing sent, when the bridge is too old for this slot.
+func request_slot(target: Dictionary, role: String, slot := 0, item := "", quality := "normal",
+		count := 0, clear := false, remove := false) -> bool:
+	if role != "" and role != "modules" and not Bridge.role_requests:
+		return false
 	var cmd := target.duplicate()
 	cmd["t"] = "modreq"
+	if role != "" and role != "modules":
+		cmd["role"] = role
 	if clear:
 		cmd["clr"] = 1
+	elif remove:
+		cmd["rm"] = 1
 	else:
 		cmd["item"] = item
 		if quality != "normal" and quality != "":
 			cmd["q"] = quality
+		if count > 0 and role != "modules":
+			cmd["n"] = count
 	if slot > 0:
 		cmd["s"] = slot
 	Bridge.send(cmd)
+	return true
 
 
 ## An inventory of the character's by role ("main", "guns", "ammo", "armor", "trash"): its slots
@@ -1713,7 +1941,7 @@ func recipe_info(name: String) -> Dictionary:
 	if d.is_empty():
 		return r if not r.is_empty() else {"name": name}
 	return {"name": name, "energy": float(d.get("time", -1.0)), "ingredients": _pairs(Wire.array(d.get("ing"))),
-		"products": _pairs(Wire.array(d.get("prod")))}
+		"products": _pairs(Wire.array(d.get("prod")), Wire.array(d.get("prod_detail"))), "conditions": SurfaceConditions.parse(d.get("sc"))}
 
 
 func _recipe(d: Dictionary) -> Dictionary:
@@ -1802,16 +2030,22 @@ func made_in(r: Dictionary) -> Array[String]:
 
 
 ## [[type, name, amount], ...] -> [[name, amount], ...] (whole amounts shown rounded).
-static func _pairs(list: Array) -> Array:
+## [type, name, amount] entries as [name, amount], or [name, amount, [chance, lowest, highest]] with `fine` beside them.
+static func _pairs(list: Array, fine: Array = []) -> Array:
 	var out: Array = []
-	for x in list:
+	for i in list.size():
+		var x = list[i]
 		if x is Array and x.size() >= 3:
-			out.append([str(x[1]), float(x[2])])
+			out.append([str(x[1]), float(x[2])] if i >= fine.size() else [str(x[1]), float(x[2]), fine[i]])
 	return out
 
 
-func cancel_craft(index: int, n := 1) -> void:
-	Bridge.send({"t": "cancel_craft", "i": index, "n": n})
+## `recipe`: what the clicked entry showed; the mod cancels nothing if the queue has moved under the click.
+func cancel_craft(index: int, n := 1, recipe := "") -> void:
+	var cmd := {"t": "cancel_craft", "i": index, "n": n}
+	if recipe != "":
+		cmd["r"] = recipe
+	Bridge.send(cmd)
 
 
 ## Hand-craft n of a recipe. Shown in the queue at once when the ingredients are there (owner's
@@ -1819,6 +2053,8 @@ func cancel_craft(index: int, n := 1) -> void:
 func craft(name: String, n: int) -> void:
 	var r := recipe(name)
 	if not r.is_empty() and not bool(r.get("hand", true)):
+		return
+	if forbids_recipe(name, true):
 		return
 	Bridge.send({"t": "craft", "recipe": name, "n": n})
 	_predict_craft(name, n)
@@ -1873,14 +2109,46 @@ func _show_craft_queue() -> void:
 
 # --- quickbar --------------------------------------------------------------------------------
 
-func pin(index: int, item: String) -> void:
+## The quality pinned in slot index (0-9) of quickbar page p, "" for none.
+func quickbar_quality(p: int, index: int) -> String:
+	if not server_quickbar:
+		return ""
+	return str(quickbar_quals.get((p - 1) * QUICKBAR_SLOTS + index + 1, ""))
+
+
+## The builds' count of a pin: of its quality alone when it names one.
+func shown_pin_count(item: String, quality: String) -> int:
+	if quality == "":
+		return shown_count_of(item)
+	var n := 0
+	for s in shown_main_slots():
+		if s is Dictionary and str(s.get("item", "")) == item and str(s.get("quality", "normal")) == quality:
+			n += int(s.get("count", 0))
+	return n
+
+
+## Asks the mod to clear the other slots pinning the item in this quality (each quality has its own, as in Factorio).
+func _unpin_others(item: String, quality: String) -> void:
+	for i in _server_quickbar.size():
+		var had := str(quickbar_quals.get(i + 1, ""))
+		var same := (had if had != "" else "normal") == (quality if quality != "" else "normal")
+		if str(_server_quickbar[i]) == item and same:
+			Bridge.send({"t": "qb_set", "i": i + 1, "item": ""})
+
+
+func _send_pin(slot: int, item: String, quality: String) -> void:
+	var cmd := {"t": "qb_set", "i": slot, "item": item}
+	if quality != "" and item != "":
+		cmd["q"] = quality
+	Bridge.send(cmd)
+
+
+func pin(index: int, item: String, quality := "") -> void:
 	if index < 0 or index >= QUICKBAR_SLOTS:
 		return
 	if server_quickbar:  # the mod keeps it: ask, and redraw when its `qb` comes back
-		for i in _server_quickbar.size():
-			if str(_server_quickbar[i]) == item:
-				Bridge.send({"t": "qb_set", "i": i + 1, "item": ""})
-		Bridge.send({"t": "qb_set", "i": (quickbar_page - 1) * QUICKBAR_SLOTS + index + 1, "item": item})
+		_unpin_others(item, quality)
+		_send_pin((quickbar_page - 1) * QUICKBAR_SLOTS + index + 1, item, quality)
 		return
 	for i in QUICKBAR_SLOTS:  # an item lives in one slot, as in Factorio
 		if quickbar[i] == item:
@@ -1909,14 +2177,12 @@ func quickbar_page_items(p: int) -> Array:
 
 
 ## Pins an item to slot index (0-9) of quickbar page p, or clears it with "" (the mod's pages only).
-func pin_on_page(p: int, index: int, item: String) -> void:
+func pin_on_page(p: int, index: int, item: String, quality := "") -> void:
 	if not server_quickbar or index < 0 or index >= QUICKBAR_SLOTS:
 		return
 	if item != "":
-		for i in _server_quickbar.size():
-			if str(_server_quickbar[i]) == item:
-				Bridge.send({"t": "qb_set", "i": i + 1, "item": ""})
-	Bridge.send({"t": "qb_set", "i": (p - 1) * QUICKBAR_SLOTS + index + 1, "item": item})
+		_unpin_others(item, quality)
+	_send_pin((p - 1) * QUICKBAR_SLOTS + index + 1, item, quality)
 
 
 func unpin(index: int) -> void:
@@ -2010,9 +2276,7 @@ func set_quickbar(slots: Array) -> void:
 
 
 func _load_quickbar() -> void:
-	var cfg := ConfigFile.new()
-	if cfg.load(save_path) != OK:
-		return
+	var cfg := SafeFile.read_cfg(save_path, "your quickbar")
 	var saved = cfg.get_value("quickbar", "slots", [])
 	if saved is Array:
 		for i in mini(saved.size(), QUICKBAR_SLOTS):
@@ -2031,7 +2295,7 @@ func _save_quickbar() -> void:
 	cfg.set_value("quickbar", "slots", quickbar)
 	if not quickbar_recs.is_empty():
 		cfg.set_value("quickbar", "records", quickbar_recs)
-	cfg.save(save_path)
+	SafeFile.write_cfg(save_path, cfg, "your quickbar")
 
 
 # --- equipment grids -------------------------------------------------------------------------
@@ -2087,6 +2351,18 @@ func respawn() -> void:
 	Bridge.send({"t": "respawn"})
 
 
+func _set_flares(at: PackedVector2Array, si: int) -> void:
+	if at != flares or si != flares_si:
+		flares = at
+		flares_si = si
+		flares_changed.emit()
+
+
+## The flares to mark on the map of surface `si` (tiles).
+func flares_on(si: int) -> PackedVector2Array:
+	return flares if map_flares and si > 0 and si == flares_si else PackedVector2Array()
+
+
 ## The other players to draw on the map of surface `si`: [[position (tiles), heading, colour,
 ## name], ...], in the colour and with the name the players list (`pl`) gives them.
 func others_on(si: int) -> Array:
@@ -2125,10 +2401,35 @@ func set_alt_mode(on: bool) -> void:
 	Bridge.set_alt_contents(on, not Switches.has("--alt-toggle-fast=off"))
 
 
-## A line in the game's chat.
-func say(text: String) -> void:
-	if text.strip_edges() != "":
-		Bridge.send({"t": "chat", "text": text})
+## A line in the game's chat, to the player's own force; `to`: "*" everybody, else one player. An older bridge says
+## every line to everybody: a shout is one all the same, and a whisper isn't sent there.
+func say(text: String, to := "") -> void:
+	if text.strip_edges() == "" or (to not in ["", "*"] and not can_whisper()):
+		return
+	var msg := {"t": "chat", "text": text}
+	if to != "" and Bridge.chat_to:
+		msg["to"] = to
+	Bridge.send(msg)
+
+
+func can_whisper() -> bool:
+	return Bridge.chat_to
+
+
+func _is_player(named: String) -> bool:
+	return players.any(func(p: Dictionary) -> bool: return str(p["name"]) == named)
+
+
+## The name of the player this client plays ("": the bridge's own character).
+func my_name() -> String:
+	for p: Dictionary in players:
+		if me_player != 0 and int(p["index"]) == me_player:
+			return str(p["name"])
+	return ""
+
+
+func request_alert_lines() -> void:
+	Bridge.send({"t": "alov"})
 
 
 func request_bonuses() -> void:
@@ -2139,18 +2440,27 @@ func request_perms() -> void:
 	Bridge.send({"t": "perms"})
 
 
+## Answered by world_facts_received; `mods`: the mods too. A bridge from before it doesn't answer.
+func request_world_facts(mods: bool) -> void:
+	Bridge.send({"t": "wfacts", "m": 1} if mods else {"t": "wfacts"})
+
+
 ## Statistics: kind "item", "fluid", "kill", "build", "pollution", or "electric" with a pole's
 ## identity in `target` ({u, p, x, y}); prec 1-8 is Factorio's time scale (5 s, 1 min, 10 min, 1 h,
 ## 10 h, 50 h, 250 h, 1000 h); `si` a surface index (0: all, -1: the character's); `graph` the names
 ## to draw lines for ([] the busiest, null none). The answer arrives as stats_received, with
 ## stats_graph set.
-func request_stats(kind: String, prec: int, target := {}, si := -1, graph = null) -> void:
+func request_stats(kind: String, prec: int, target := {}, si := -1, graph = null, quality := "", storage_graph = null) -> void:
 	var cmd := {"t": "stats", "kind": kind, "prec": prec}
 	cmd.merge(target)
 	if si >= 0:
 		cmd["si"] = si
+	if quality != "":
+		cmd["q"] = quality
 	if graph is Array:
 		cmd["g"] = graph
+	if storage_graph is Array:
+		cmd["sg"] = storage_graph
 	Bridge.send(cmd)
 
 
@@ -2165,6 +2475,15 @@ func request_pedia_index(again := false) -> void:
 	Bridge.send({"t": "pedia_index"})
 
 
+## Asks for the signal chooser's index, once a connection; signal_index_changed says it arrived.
+func request_signal_index() -> void:
+	var now := Time.get_ticks_msec()
+	if not signal_index.is_empty() or now - _signal_index_asked < 3000:
+		return
+	_signal_index_asked = now
+	Bridge.send({"t": "sig_index"})
+
+
 ## A Factoriopedia page ({"found", "d"}), or {} until it arrives (it is asked for then, once every
 ## few seconds at most); pedia_page_received says when.
 func pedia_page(kind: String, name: String) -> Dictionary:
@@ -2176,6 +2495,17 @@ func pedia_page(kind: String, name: String) -> Dictionary:
 		_pedia_asked[key] = now
 		Bridge.send({"t": "pedia", "kind": kind, "name": name})
 	return {}
+
+
+## The evolution factor on a planet as the bridge last said it, in 1/10000 (-1 or none: not known). It moves on in play, so
+## it isn't part of the planet's page, which is kept, on the disk too: the page asks for it as long as it is open.
+var evolution := {}
+var _pedia_version := 0  # the bridge's `pv`: 0 for one that would answer with the whole page
+
+
+func ask_evolution(planet_name: String) -> void:
+	if _pedia_version > 0:
+		Bridge.send({"t": "pedia", "kind": "planet", "name": planet_name, "live": 1})
 
 
 ## How many pages were asked for in the last `within` ms and not answered yet (recipe_ahead.gd keeps
@@ -2197,9 +2527,33 @@ func forget_pedia_page(kind: String, name: String) -> void:
 	_pedia_asked.erase(key)
 
 
+## A bridge's welcome (main.gd): what belongs to its game alone. The names things carry themselves are forgotten unless
+## it is the same save and bridge again; the bridge sends its own after this (`names`), one before it none.
+func new_welcome(msg: Dictionary, same_save: bool) -> void:
+	alert_lines_msec = 0  # (another game's overview)
+	evolution.clear()
+	# (Another world: the surface the last one's map looked at, with its tags, charts and trains, is not one of this one's.)
+	if not same_save:
+		map_si = 0
+		map_surfaces.clear()
+		_clear_surface_map_state()
+		tags_changed.emit()
+		map_surfaces_changed.emit()
+		map_trains_changed.emit()
+	_pedia_version = int(msg.get("pv", 0))
+	var key := PediaCache.key_of(msg)
+	if not same_save or key != _pedia_fp:
+		LocaleNames.forget_names()
+	set_pedia_fingerprint(key)
+
+
 ## Associates Factoriopedia with mod-graphics fingerprint `fp`, loading cached static pages or
 ## clearing force-dependent pages (`recipe`, `technology`) on reconnect within the same modpack.
 func set_pedia_fingerprint(fp: String) -> void:
+	# Asked for again by the next signal chooser: the bridge may be another one.
+	signal_index = []
+	signal_groups = []
+	_signal_index_asked = -100000
 	if _pedia_dirty and _pedia_fp != "" and _pedia_fp != fp:
 		flush_pedia_cache(true)
 	if fp == _pedia_fp:
@@ -2248,18 +2602,21 @@ func pedia_data(kind: String, name: String) -> Dictionary:
 
 
 ## Pings the map at a position (tiles), as a gps link does in Factorio.
-func ping(at: Vector2) -> void:
-	pings.append([at, Time.get_ticks_msec()])
+func ping(at: Vector2, si := -1) -> void:
+	var psi := shown_surface() if si < 0 else si
+	pings.append([at, Time.get_ticks_msec(), psi])
 	while pings.size() > 8:
 		pings.pop_front()
 	pinged.emit()
 
 
-## The pings still showing: [[position, 0..1 of their time gone], ...].
-func live_pings() -> Array:
+## The pings still showing on surface `si` (0 = any): [[position, 0..1 of their time gone], ...].
+func live_pings(si := 0) -> Array:
 	var now := Time.get_ticks_msec()
 	var out: Array = []
 	for p in pings:
+		if si > 0 and p.size() >= 3 and int(p[2]) > 0 and int(p[2]) != si:
+			continue
 		var t := (now - int(p[1])) / 1000.0 / PING_SECONDS
 		if t < 1.0:
 			out.append([p[0], t])
@@ -2289,13 +2646,18 @@ func find_in_lnet(id: int, query: Dictionary) -> void:
 # --- entity settings on the open screen (entity_ui.lua) ------------------------------------------
 
 ## An inserter's filters ([item or ""] by slot), mode ("whitelist" / "blacklist"), whether it uses
-## them, and its stack size (0: the most it can). Leave out (null / -1) what doesn't change.
-func set_inserter(unit: int, filters = null, mode := "", use := -1, stack := -1, spoil := "") -> void:
+## them, and its stack size (0: the most it can). Leave out (null / -1) what doesn't change. With the filters their
+## qualities ("" any) and comparisons by slot.
+func set_inserter(unit: int, filters = null, mode := "", use := -1, stack := -1, spoil := "", qualities = null,
+		comparators = null) -> void:
 	var cmd := {"t": "set_inserter", "u": unit}
 	if spoil != "":
 		cmd["sp"] = spoil
 	if filters is Array:
 		cmd["f"] = filters
+	if qualities is Array and comparators is Array:
+		cmd["q"] = qualities
+		cmd["qc"] = comparators
 	if mode != "":
 		cmd["m"] = mode
 	if use >= 0:
@@ -2307,8 +2669,8 @@ func set_inserter(unit: int, filters = null, mode := "", use := -1, stack := -1,
 
 
 ## A splitter's input and output priority ("left", "none", "right"; "" unchanged) and filter (null
-## unchanged, "" none).
-func set_splitter(unit: int, input := "", output := "", filter = null) -> void:
+## unchanged, "" none), with its quality and comparison.
+func set_splitter(unit: int, input := "", output := "", filter = null, quality := "", comparator := "") -> void:
 	var cmd := {"t": "set_splitter", "u": unit}
 	if input != "":
 		cmd["i"] = input
@@ -2316,6 +2678,27 @@ func set_splitter(unit: int, input := "", output := "", filter = null) -> void:
 		cmd["o"] = output
 	if filter is String:
 		cmd["f"] = filter
+		if quality != "":
+			cmd["q"] = quality
+			cmd["qc"] = comparator
+	invalidate_hover_info(unit)
+	Bridge.send(cmd)
+
+
+## A loader's filter slot ({"i", "f", "q"?}) or its mode ({"m"}).
+func set_loader(unit: int, change: Dictionary) -> void:
+	_set_entity("set_loader", unit, change)
+
+
+## A map editor entity's settings: "inf", "rm" (infinity chest), "ipf" (infinity pipe), "link" (linked chest), "prod",
+## "use", "buf" (electric energy interface), as docs/PROTOCOL.md `set_editor_entity`.
+func set_editor_entity(unit: int, change: Dictionary) -> void:
+	_set_entity("set_editor_entity", unit, change)
+
+
+func _set_entity(command: String, unit: int, change: Dictionary) -> void:
+	var cmd := {"t": command, "u": unit}
+	cmd.merge(change)
 	invalidate_hover_info(unit)
 	Bridge.send(cmd)
 
@@ -2382,7 +2765,7 @@ func wire(kind: String, from: Dictionary, to: Dictionary) -> void:
 	Bridge.send({"t": "wire", "k": kind, "a": from, "b": to})
 
 
-## Removes every copper cable of a pole ({u, p, x, y}).
+## Removes every copper cable of a pole ({u, p, x, y}), or its circuit wires when it has none.
 func wire_clear(pole: Dictionary) -> void:
 	var cmd := {"t": "wire_clear"}
 	cmd.merge(pole)
@@ -2411,15 +2794,30 @@ func cant_build_reason(proto_id: int) -> String:
 	var r = not_buildable.get(proto_id)
 	if not (r is Array):
 		return ""
-	var prop := str(r[0])
-	var props = planet.get("props")
-	var value := float(props.get(prop, 0.0)) if props is Dictionary else 0.0
-	var units := {"pressure": " hPa", "gravity": " m/s²", "magnetic-field": " μT", "solar-power": "%"}
-	var unit := str(units.get(prop, ""))
-	var low := value < float(r[1])
-	var bound := float(r[1]) if low else float(r[2])
-	return "Can't build here: %s is %s%s, it needs %s %s%s" % [prop.replace("-", " "), str(snappedf(value, 0.1)), unit,
-		"at least" if low else "at most", str(snappedf(bound, 0.1)), unit]
+	return SurfaceConditions.build_reason(r, planet.get("props", {}))
+
+
+## A recipe's surface conditions, [[property, min, max], ...]; [] for none, or from a bridge that sends none.
+func conditions_of(recipe_name: String) -> Array:
+	return recipe_conditions.get(recipe_name, [])
+
+
+## The surface properties a recipe is judged by: the character's surface `by_hand`, else the one on show, where an open
+## machine stands. Empty where Factorio checks none.
+func craft_props(by_hand: bool) -> Dictionary:
+	return hand_props if by_hand else machine_props
+
+
+## Whether this recipe's surface forbids it: cheaper than the reason, for every slot of a grid.
+func forbids_recipe(recipe_name: String, by_hand: bool) -> bool:
+	var conditions := conditions_of(recipe_name)
+	return not conditions.is_empty() and not SurfaceConditions.failed(conditions, craft_props(by_hand)).is_empty()
+
+
+## Why this recipe can't be crafted (by hand, or in the open machine) on its surface, or "".
+func cant_craft_reason(recipe_name: String, by_hand: bool) -> String:
+	var conditions := conditions_of(recipe_name)
+	return "" if conditions.is_empty() else SurfaceConditions.recipe_reason(recipe_name, conditions, craft_props(by_hand))
 
 
 func land() -> void:
@@ -2466,8 +2864,13 @@ func set_schedule(unit: int, records: Array) -> void:
 
 
 ## Sends the train to its schedule's record i (1-based).
-func train_go(unit: int, i: int) -> void:
-	Bridge.send({"t": "train_go", "u": unit, "i": i})
+## The player's Go. `keep`: only the stop it was heading for anyway, at its new place after a change to the
+## schedule: a manual train stays manual (bridge 0.3.4; an older one takes it as Go).
+func train_go(unit: int, i: int, keep := false) -> void:
+	var msg := {"t": "train_go", "u": unit, "i": i}
+	if keep:
+		msg["keep"] = 1
+	Bridge.send(msg)
 
 
 func set_train_automatic(unit: int, automatic: bool) -> void:
@@ -2607,8 +3010,9 @@ func set_stop(unit: int, stop_name := "", limit := -2, all := false) -> void:
 func request_map(from_chunk: Vector2i, to_chunk: Vector2i, tiles_per_pixel := 4) -> void:
 	var cmd := {"t": "map", "cx1": from_chunk.x, "cy1": from_chunk.y, "cx2": to_chunk.x, "cy2": to_chunk.y,
 		"res": tiles_per_pixel}
-	if map_si > 0:
-		cmd["si"] = map_si
+	var si := shown_surface()
+	if si > 0:
+		cmd["si"] = si
 	# h: the stamps of the pictures held in the area at equal or finer resolution than requested.
 	var stamps: Dictionary = map_stamps.get(shown_surface(), {})
 	var res_map: Dictionary = map_stamp_res.get(shown_surface(), {})
@@ -2738,6 +3142,39 @@ func _rebuild_resource_patches(si: int) -> void:
 	map_resource_patches[si] = out
 
 
+## The chunk is charted: its picture came, or is held from before.
+func chart_known(chunk: Vector2i) -> bool:
+	return map_charts.get(chunk) != null or map_kept.has(chunk)
+
+
+func _clear_surface_map_state() -> void:
+	map_charts.clear()
+	map_pollution.clear()
+	map_overlays.clear()
+	map_tags.clear()
+	map_trains = PackedInt32Array()
+	map_train_protos = PackedInt32Array()
+	map_vehicles = PackedInt32Array()
+	_map_train_parts.clear()
+	_map_train_proto_parts.clear()
+	_map_trains_asked = -1000000
+	map_coverage.clear()
+	map_coverage_known = false
+	map_coverage_all = false
+	map_patch = {}
+	_patch_q += 1
+	train_path = {}
+	stop_paths = {}
+	map_patch_changed.emit()
+	train_paths_changed.emit()
+
+
+## A welcome: the bridge's list of mods' shortcuts comes after it (none from an older one).
+func forget_mod_shortcuts() -> void:
+	ModShortcuts.clear()
+	mod_shortcuts_changed.emit()
+
+
 ## The surface the map shows: `si` from map_surfaces, or 0 for the character's.
 func set_map_surface(si: int) -> void:
 	if si == character_si:
@@ -2745,19 +3182,21 @@ func set_map_surface(si: int) -> void:
 	if si == map_si:
 		return
 	map_si = si
-	map_charts.clear()
-	map_pollution.clear()
-	map_overlays.clear()
-	map_tags.clear()
-	map_trains.clear()
-	map_train_protos.clear()
-	map_vehicles.clear()
-	map_coverage.clear()
-	map_coverage_known = false
-	map_coverage_all = false
+	_clear_surface_map_state()
 	tags_changed.emit()
 	map_surfaces_changed.emit()
 	map_trains_changed.emit()
+
+
+## `me` `csi`: the character is on surface `si` while another is watched (no `surface` says so). The map stays
+## on the one watched.
+func character_moved(si: int) -> void:
+	if si == character_si:
+		return
+	character_si = si
+	_set_flares(PackedVector2Array(), si)
+	invalidate_hover_info(0)
+	map_surfaces_changed.emit()
 
 
 ## The character is on surface `si` now (welcome, surface): the map shows it unless the character stayed on the same surface while viewing another.
@@ -2765,19 +3204,11 @@ func set_character_surface(si: int) -> void:
 	var prev := shown_surface()
 	var same := character_si > 0 and si == character_si
 	character_si = si
+	_set_flares(PackedVector2Array(), si)  # (a bridge with any says so again)
 	if not same or map_si == si:
 		map_si = 0
 	if prev > 0 and shown_surface() != prev:
-		map_charts.clear()
-		map_pollution.clear()
-		map_overlays.clear()
-		map_tags.clear()
-		map_trains.clear()
-		map_train_protos.clear()
-		map_vehicles.clear()
-		map_coverage.clear()
-		map_coverage_known = false
-		map_coverage_all = false
+		_clear_surface_map_state()
 		tags_changed.emit()
 		map_trains_changed.emit()
 	# Joined (perhaps another game) or moved: the roboports are listed again when next needed.
@@ -2868,8 +3299,9 @@ func ask_map_trains() -> void:
 		return
 	_map_trains_asked = now
 	var cmd := {"t": "mtr"}
-	if map_si > 0:
-		cmd["si"] = map_si
+	var si := shown_surface()
+	if si > 0:
+		cmd["si"] = si
 	Bridge.send(cmd)
 
 
@@ -2905,7 +3337,12 @@ func map_surface(si: int) -> Dictionary:
 
 ## Charts and tags of a surface the map no longer shows are dropped.
 func _shown_surface(msg: Dictionary) -> bool:
-	return not msg.has("si") or shown_surface() == 0 or int(msg.get("si")) == shown_surface()
+	if not msg.has("si"):
+		return true
+	var cur := shown_surface()
+	if cur <= 0:
+		return false
+	return int(msg.get("si")) == cur
 
 
 ## A tag at a map position (tiles), with an optional icon (a signal: type "item", "fluid",
@@ -2964,7 +3401,7 @@ func _parse_hinfo_msg(msg: Dictionary) -> Dictionary:
 	if not inv.is_empty():
 		info["inv"] = inv
 	# I26: progress and fuel for the panel's bars, and when they were read
-	for k in ["pr", "ps", "bn", "cs", "ms", "finished", "hp", "maxhp", "rawq", "pollution", "kills", "dr", "nb", "pflow", "lc_id"]:
+	for k in ["pr", "ps", "bn", "cs", "ms", "finished", "hp", "maxhp", "rawq", "pollution", "kills", "dr", "nb", "pflow", "lc_id", "tc"]:
 		if msg.has(k):
 			info[k] = int(msg[k])
 	if msg.get("pw") is Dictionary:
@@ -2997,7 +3434,7 @@ func _parse_hinfo_msg(msg: Dictionary) -> Dictionary:
 			var rows: Array = []
 			for r in Wire.array(msg["io"].get(k)):
 				if r is Array and r.size() >= 3:
-					rows.append([str(r[0]), str(r[1]), int(r[2])])
+					rows.append([str(r[0]), str(r[1]), int(r[2])] if r.size() < 4 else [str(r[0]), str(r[1]), int(r[2]), float(r[3])])
 			io[k] = rows
 		info["io"] = io
 	if msg.has("fl"):
@@ -3248,20 +3685,34 @@ func cancel_research(technology: String) -> void:
 	Bridge.send({"t": "research_cancel", "name": technology})
 
 
+## The queue as the bridge counts it: the research in progress first (the mock's `q` leaves it out), an infinite
+## technology as often as it is queued.
+func queue_order() -> Array:
+	var order: Array = research_queue.map(func(q: Variant) -> String: return str(q))
+	if research != "" and (order.is_empty() or order[0] != research):
+		order.push_front(research)
+	return order
+
+
+## Moves a queued technology to place `to` (1: researched now), here at once; the next `rs` is what became of it.
+func move_research(technology: String, to: int) -> void:
+	var order := queue_order()
+	var from := order.find(technology)
+	if from < 0 or to < 1 or to > order.size() or from == to - 1:
+		return
+	Bridge.send({"t": "research_move", "name": technology, "to": to})
+	order.remove_at(from)
+	order.insert(to - 1, technology)
+	if research != "" and str(order[0]) != research:
+		research = str(order[0])
+		research_progress = float((techs.get(research, {}) as Dictionary).get("saved", 0.0))
+	research_queue = order
+	research_changed.emit()
+
+
 ## A multi-part list (rdet, techs) once its last part is in, else null.
 func _gather(msg: Dictionary) -> Variant:
-	var t := str(msg.get("t", ""))
-	var part := int(msg.get("part", 1))
-	if part == 1:
-		_parts[t] = []
-	if not _parts.has(t):
-		return null
-	(_parts[t] as Array).append_array(Wire.array(msg.get("l")))
-	if part < int(msg.get("parts", 1)):
-		return null
-	var list: Array = _parts[t]
-	_parts.erase(t)
-	return list
+	return ListJoin.take(_parts, str(msg.get("t", "")), msg)
 
 
 ## A chart's n x n picture from its palette and pixels (palette indices), black where an index
@@ -3269,6 +3720,31 @@ func _gather(msg: Dictionary) -> Variant:
 ## chunk to read while walking on a big base.
 static func chart_image(n: int, pal: Array, px: Array) -> Image:
 	return MessageDecode.chart_image(n, pal, px)
+
+
+## The world was emptied and planet_looks.gd with it: each cell counts as new when it is told of again (every 4 s).
+func forget_frozen() -> void:
+	frozen.clear()
+	_frozen_cells.clear()
+
+
+## `fz` of one cell: what was said of it before no longer counts. Returns the units that froze or thawed.
+func _frozen_cell(cell: Vector2i, units: Array) -> Array:
+	var moved: Array = []
+	var now := {}
+	for u in units:
+		now[int(u)] = true
+		if not frozen.has(int(u)):
+			frozen[int(u)] = true
+			moved.append(int(u))
+	for u in _frozen_cells.get(cell, {}):
+		if not now.has(u) and frozen.erase(u):
+			moved.append(u)
+	if now.is_empty():
+		_frozen_cells.erase(cell)
+	else:
+		_frozen_cells[cell] = now
+	return moved
 
 
 ## Kept for external callers (mod_gui.gd).

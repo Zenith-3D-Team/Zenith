@@ -13,11 +13,21 @@ local M = {}
 
 M.KEY = "zenith_depleted_drills"
 
+-- By item number, for the whole save: an item keeps its number whoever holds it, whichever client comes or goes,
+-- and through an update of the bridge. (Up to 0.3.3 each client's state had its own, which an update forgot:
+-- `depleted_planners`, taken over here; session.lua does it for every client before it cleans up.)
 local function store()
+  storage.f3d_depleted = storage.f3d_depleted or {}
   local s = storage.f3d
-  s.depleted_planners = s.depleted_planners or {}
-  return s.depleted_planners
+  if s and s.depleted_planners then
+    for n, on in pairs(s.depleted_planners) do
+      storage.f3d_depleted[n] = on
+    end
+    s.depleted_planners = nil
+  end
+  return storage.f3d_depleted
 end
+M.take_over = store
 
 local function decode(data)
   if type(data) ~= "string" or data:sub(1, 1) ~= "0" then
@@ -114,6 +124,20 @@ local function filters_of(stack)
   local ok_m, mode = pcall(function() return stack.entity_filter_mode end)
   local black = ok_m and mode == defines.deconstruction_item.entity_filter_mode.blacklist
   return names, any, black
+end
+
+-- A planner's stack that is about to be destroyed: nothing is kept for it.
+function M.forget(stack)
+  local n = item_number(stack)
+  if n then
+    store()[n] = nil
+  end
+end
+
+-- Whether the planner's entity filters let an entity of this name through (none set: all).
+function M.takes(stack, name)
+  local names, any, black = filters_of(stack)
+  return not any or (names[name] == true) ~= black
 end
 
 -- The force's mining drills in the area that the planner takes with it on: depleted, and through

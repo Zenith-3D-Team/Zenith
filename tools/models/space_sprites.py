@@ -72,7 +72,7 @@ _CH = layer(SA + "crusher/crusher-horizontal.png", 200, 162, (2.5, -5), line=8)
 ENTRIES["crusher"] = single(_CV)
 ENTRIES["crusher-east"] = single(_CH)
 
-# --- A dead stomper's shell (gleba.py, fit_shell.py) ----------------------------------------------
+# --- A dead stomper's shell (gleba_pentapods.py, fit_shell.py) ----------------------------------------------
 # Its first picture (Factorio shows one of four, the same shell turned), at each tier's scale, at
 # true proportions and anchored on the picture's middle as the prototype draws it.
 for _prefix, _ss in (("small-", 0.99), ("medium-", 1.32), ("big-", 1.76)):
@@ -249,7 +249,7 @@ def compare_args(name, factorio, cell=None):
     args += ["--layer=" + spec(lay) for lay in rest]
     return args
 
-# Pentapods (gleba.py): the torso's 64 directions (Factorio draws the legs as separate entities,
+# Pentapods (gleba_pentapods.py): the torso's 64 directions (Factorio draws the legs as separate entities,
 # which these leave out), its main layer under the tier's tint, the mask's overlay left out. The
 # models' torsos are lifted by the prototype's `height`: so are these pictures.
 _UP = 0.669  # a tile of height, in tiles up the screen (cos 48 deg)

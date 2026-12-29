@@ -38,7 +38,7 @@ FAMILIES = {
     "F02 Lightning": ["lightning-rod", "lightning-collector"],
     "F03 Tesla turret": ["tesla-turret"],
     "F04 Mech armour look": ["character-mech-armor"],
-    "F05 Ruins": ["fulgoran-ruin-tiny", "fulgoran-ruin-small", "fulgoran-ruin-medium", "fulgoran-ruin-stonehenge",
+    "F05 Ruins": ["fulgoran-ruin-small", "fulgoran-ruin-medium", "fulgoran-ruin-stonehenge",
                   "fulgoran-ruin-big", "fulgoran-ruin-huge", "fulgoran-ruin-colossal", "fulgoran-ruin-vault",
                   "fulgoran-ruin-attractor", "fulgora-sunk-ruin-big", "fulgora-sunk-ruin-medium-tall"],
     "F06 Fulgurite": ["fulgurite", "fulgurite-small"],

@@ -134,7 +134,11 @@ def main():
     ap.add_argument("--profile", default="average-nobuild")
     ap.add_argument("--rcon", action="append", default=[], help="an RCON command before each case (repeatable)")
     ap.add_argument("--out", default=str(ROOT / "art-src" / "bench" / "split-load"))
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     a = ap.parse_args()
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Splitters under several players", "split_load", now=a.now, turn_wait=a.turn_wait)
     out = pathlib.Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     cases = [c for c in a.cases.split(",") if c in CASES]
@@ -151,6 +155,7 @@ def main():
             try:
                 srv.start(wait_timeout=600.0)
                 srv.rcon("/sc rcon.print(1)", timeout=60)
+                print("  ", srv.all_ground(), flush=True)  # ground nobody explored is sent too, as before the switch: figures stay comparable
                 home = a.home
                 if home is None:
                     x, y, n = srv.rcon(BUSY, timeout=120).split()[-3:]
@@ -202,4 +207,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import test_telemetry
+    test_telemetry.run_main(main)

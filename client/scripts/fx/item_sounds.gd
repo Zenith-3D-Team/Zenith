@@ -13,6 +13,7 @@ extends RefCounted
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const Workers := preload("res://scripts/world/workers.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 const GENERIC := "core/sound/inventory-move.ogg"
@@ -118,6 +119,8 @@ static func _scan() -> void:
 	var use_re := RegEx.create_from_string(SOUND_USE)
 	var found := {"inventory_move_sound": {}, "pick_sound": {}, "drop_sound": {}, "open_sound": {}, "close_sound": {}}
 	for path in files:
+		if Workers.quitting:
+			return
 		var text := FileAccess.get_file_as_string(path)
 		if not text.contains("_sound"):
 			continue

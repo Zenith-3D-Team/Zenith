@@ -12,7 +12,9 @@ local pedia = require("scripts.pedia")
 local planners = require("scripts.planners")
 local budget = require("scripts.budget")
 local perf = require("scripts.perf")
+local loaded = require("scripts.loaded")
 local change_detect = require("scripts.change_detect")
+local disco_science = require("scripts.disco_science")
 
 local M = {}
 
@@ -182,15 +184,26 @@ local function queue_names(f)
   return names
 end
 
--- What is being researched now (or ""), its progress, and the queue.
+-- What is being researched now (or ""), its progress, and the queue. One moved back from the front of the queue (by
+-- anybody) keeps its progress as its saved progress, which only `techs` carries.
 local function send_status()
   local f = force()
   local current = f.current_research
+  local s, queue = storage.f3d, queue_names(f)
+  if s.research_first ~= queue[1] then
+    for i = 2, #queue do
+      if queue[i] == s.research_first then
+        s.techs_dirty = true
+      end
+    end
+    s.research_first = queue[1]
+  end
   transport.send_now({
     t = "rs",
     cur = current and current.name or "",
     pr = current and math.floor(f.research_progress * 1000 + 0.5) or 0,
-    q = queue_names(f),
+    q = queue,
+    ds = disco_science.status(current), -- nil without the mod Disco Science
   })
 end
 
@@ -299,6 +312,63 @@ function M.research_cancel(cmd)
   send_status()
 end
 
+-- The first technology of `order` that would come before one it needs, and the one it needs, or nil.
+local function out_of_order(f, order)
+  local before = {}
+  for _, name in ipairs(order) do
+    local tech = f.technologies[name]
+    local missing
+    for _, pre in pairs(tech and tech.prerequisites or {}) do
+      if not (pre.researched or before[pre.name]) and (missing == nil or pre.name < missing) then
+        missing = pre.name
+      end
+    end
+    if missing then
+      return name, missing
+    end
+    before[name] = true
+  end
+  return nil
+end
+
+-- Moves a queued technology to place `to` of the queue (1: researched now). Factorio drops a technology written
+-- before one it needs without a word, so the order is checked first; a click on a queue that has changed since
+-- only gets the queue as it is.
+function M.research_move(cmd)
+  local f = force()
+  local order = queue_names(f)
+  local to, from = cmd.to, nil
+  for i, name in ipairs(order) do
+    if name == cmd.name then
+      from = i
+      break
+    end
+  end
+  if not from or type(to) ~= "number" or to ~= math.floor(to) or to < 1 or to > #order or to == from then
+    return send_status()
+  end
+  local before, first = queue_names(f), order[1]
+  table.insert(order, to, table.remove(order, from))
+  local tech, needed = out_of_order(f, order)
+  if tech then
+    puppet.refuse_any("Can't move " .. cmd.name .. " there: " .. tech .. " needs " .. needed .. " first")
+    return send_status()
+  end
+  pcall(function() f.research_queue = order end)
+  local now = queue_names(f)
+  for i = 1, math.max(#now, #order) do
+    if now[i] ~= order[i] then
+      pcall(function() f.research_queue = before end)
+      puppet.refuse_any("Can't move " .. cmd.name .. " there")
+      break
+    end
+  end
+  if queue_names(f)[1] ~= first then
+    loaded.tell("belt_sim", "on_research_labs")  -- the labs change over to the new one
+  end
+  send_status()
+end
+
 ---------------------------------------------------------------------------------------------
 -- Events
 
@@ -367,24 +437,21 @@ function M.on_effect_wake(kind, ev_force, tech)
     storage.f3d_research_kind = kind
     storage.f3d_research_force = ev_force and ev_force.name or nil
   end
-  local bs = package.loaded["scripts.belt_sim"]
   -- Labs change state on every research change, even one whose effects classify as "none".
-  if bs and bs.on_research_labs then
-    bs.on_research_labs()
-  end
+  loaded.tell("belt_sim", "on_research_labs")
   if kind == nil or kind == "none" then
     return
   end
-  if storage and not (storage.f3d and storage.f3d.extra) then
-    storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
-  end
-  if bs then
-    if bs.on_research_effect then
-      bs.on_research_effect(kind, ev_force, tech)
-    elseif bs.on_world_mutated then
-      bs.on_world_mutated(nil, "research")
+  -- Counted once a change, whichever client's turn is the first to see it: with teams the first client's turn skips
+  -- another force's research, which then never woke that team's belts and machines.
+  if storage then
+    local change = game.tick .. ":" .. (ev_force and ev_force.name or "") .. ":" .. kind .. ":" .. (tech and tech.name or "")
+    if not (storage.f3d and storage.f3d.extra and storage.f3d_research_at == change) then
+      storage.f3d_research_n = (storage.f3d_research_n or 0) + 1
+      storage.f3d_research_at = change
     end
   end
+  loaded.tell("belt_sim", "on_research_effect", kind, ev_force, tech)
 end
 
 -- Research finished or was undone: the tree, and what can be hand-crafted, need sending again.
@@ -435,10 +502,7 @@ local function on_research_queue_changed(event)
     storage.f3d.research_status_due = true
   end
   -- A started research wakes idle labs (legacy: mut_bs(nil, "research") woke every anchor).
-  local bs = package.loaded["scripts.belt_sim"]
-  if bs and bs.on_research_labs then
-    bs.on_research_labs()
-  end
+  loaded.tell("belt_sim", "on_research_labs")
 end
 
 local function on_research_cancelled(event)

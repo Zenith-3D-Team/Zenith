@@ -11,6 +11,8 @@ It is skinned to the character's skeleton (the same bone names, so character_ani
 drive it), placed at the mech's joints, with the same encoding as wube_rig.py's skinned rigs
 (TEXCOORD_0: bone a + 16 * bone b, a's weight). Armour plates follow one bone rigidly, as a
 machine's would; only the joints' fillers blend between bones (wube_rig.skin_weights).
+After export, part_colors.py calls mech_finish.py to move the weights to TEXCOORD_1,
+unwrap the PBR surface in TEXCOORD_0 and turn mech_paint into the enamel mask.
 """
 
 import math

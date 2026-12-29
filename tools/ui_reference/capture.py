@@ -51,7 +51,9 @@ def default_save() -> Path:
     return max(saves, key=lambda p: p.stat().st_mtime)
 
 
-def write_setup(factorio: Path, only: list[str], hover: bool = False, size: tuple = (1920, 1080)) -> None:
+def write_setup(factorio: Path, only: list[str], hover: bool = False, size: tuple = (1920, 1080),
+                bridge: bool = False, mods: tuple | None = None, look: bool = False) -> None:
+    """mods: the game's own mods to load (all of Space Age when None). look: look_run.py's log, exact step names and quick waits."""
     (RUN / "mods").mkdir(parents=True, exist_ok=True)
     (RUN / "saves").mkdir(parents=True, exist_ok=True)
     read_data = (factorio.parent / ".." / ".." / "data").resolve()
@@ -60,7 +62,11 @@ def write_setup(factorio: Path, only: list[str], hover: bool = False, size: tupl
         f"[path]\nread-data={read_data}\nwrite-data={RUN}\n\n"
         "[graphics]\nfull-screen=false\nminimize-on-focus-loss=false\n\n"
         # the research screen pauses a single-player game, which would stop the script
-        "[other]\ntechnology-gui-pauses-game=false\nhide-achievement-popups=true\n\n"
+        "[other]\ntechnology-gui-pauses-game=false\nhide-achievement-popups=true\ncheck-updates=false\n"
+        # the game signs in to Steam: the owner's blueprints there are not this game's
+        "enable-blueprint-storage-cloud-sync=false\n\n"
+        "[sound]\n" + "".join(f"{v}-volume=0\n" for v in ("master", "game-effects", "music", "ambient", "gui-effects", "alert",
+                                                             "environment", "walking-sound")) + "\n"
         "[interface]\nshow-tips-and-tricks-notifications=false\nshow-tutorial-notifications=false\n",
         encoding="ascii")
     target = RUN / "mods" / "f3d-ui-capture"
@@ -71,11 +77,19 @@ def write_setup(factorio: Path, only: list[str], hover: bool = False, size: tupl
     shutil.copytree(MOD, target)
     lua_list = ", ".join(json.dumps(n) for n in only)
     (target / "config.lua").write_text(
-        f"return {{resolution = {{{size[0]}, {size[1]}}}, only = {{{lua_list}}}, hover = {str(hover).lower()}}}\n",
+        f"return {{resolution = {{{size[0]}, {size[1]}}}, only = {{{lua_list}}}, hover = {str(hover).lower()}, "
+        f"look = {str(look).lower()}, exact = {str(look).lower()}}}\n",
         encoding="utf-8")
-    mods = ["base", "elevated-rails", "quality", "recycler", "space-age", "f3d-ui-capture"]
+    own = ["base", "elevated-rails", "quality", "recycler", "space-age"]
+    on = [*(own if mods is None else mods), "f3d-ui-capture"]
+    ours = RUN / "mods" / "factorio-3d-bridge"  # a copy, only for a run that asks for it (its mod settings)
+    if ours.exists():
+        shutil.rmtree(ours)
+    if bridge:
+        shutil.copytree(REPO / "mod" / "factorio-3d-bridge", ours)
+        on.append("factorio-3d-bridge")
     (RUN / "mods" / "mod-list.json").write_text(json.dumps(
-        {"mods": [{"name": m, "enabled": True} for m in mods]}, indent=1), encoding="utf-8")
+        {"mods": [{"name": m, "enabled": m in on} for m in dict.fromkeys(own + on)]}, indent=1), encoding="utf-8")
 
 
 def factorio_cmd(factorio: Path, *extra: str) -> list[str]:
@@ -91,6 +105,17 @@ def env() -> dict:
     return e
 
 
+def fresh_save(factorio: Path) -> Path:
+    save = RUN / "saves" / "fresh.zip"
+    if save.exists():
+        save.unlink()
+    print("Creating a fresh map...")
+    subprocess.run(factorio_cmd(factorio, "--create", str(save)), env=env(), timeout=600)
+    if not save.exists():
+        raise SystemExit(f"Map creation failed; see {RUN / 'factorio-current.log'}")
+    return save
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--save", type=Path, help="save to copy and load (default: the newest save in server/saves)")
@@ -100,6 +125,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=None, help="where the pictures go (default: <main>/art-src/ui_reference)")
     ap.add_argument("--factorio", type=Path, default=DEFAULT_FACTORIO)
     ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--bridge", action="store_true", help="load Zenith's bridge mod too (a mod with settings)")
     ap.add_argument("--size", default="1920x1080", help="window size and picture resolution, e.g. 1280x720 (GUI at 100%%)")
     args = ap.parse_args()
 
@@ -107,17 +133,10 @@ def main() -> int:
     prefix = args.prefix if args.prefix is not None else ("fresh_" if args.fresh else "")
     only = [s.strip() for s in args.only.split(",") if s.strip()]
     size = tuple(int(v) for v in args.size.lower().split("x"))
-    write_setup(args.factorio, only, size=size)
+    write_setup(args.factorio, only, size=size, bridge=args.bridge)
 
     if args.fresh:
-        save = RUN / "saves" / "fresh.zip"
-        if save.exists():
-            save.unlink()
-        print("Creating a fresh map...")
-        subprocess.run(factorio_cmd(args.factorio, "--create", str(save)), env=env(), timeout=600)
-        if not save.exists():
-            print("Map creation failed; see", RUN / "factorio-current.log")
-            return 1
+        save = fresh_save(args.factorio)
     else:
         source = args.save or default_save()
         save = RUN / "saves" / ("copy-" + source.name)

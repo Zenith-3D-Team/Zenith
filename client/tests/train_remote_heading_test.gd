@@ -10,6 +10,9 @@ const SettingsWindow := preload("res://scripts/menu/settings_window.gd")
 const Switches := preload("res://scripts/switches.gd")
 const TrainWindow := preload("res://scripts/ui/factorio/train_window.gd")
 const MachineScreen := preload("res://scripts/ui/factorio/machine_screen.gd")
+const Controls := preload("res://scripts/player/controls.gd")
+const FactorioKeys := preload("res://scripts/player/factorio_keys.gd")
+const ControlsInfo := preload("res://scripts/menu/controls_info.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 const PlayerInput := preload("res://scripts/player/player_input.gd")
 
@@ -71,7 +74,51 @@ func _run() -> void:
 		"R5: Settings > Controls exposes Vehicle driving mode (Steering / Heading)")
 	if forced_dm != "" and dm != null:
 		check(dm.disabled, "R5: Vehicle driving mode dropdown is disabled when forced by CLI switch")
+	# A binding waiting for its key is dropped when another page opens.
+	sw._capturing = "first_person/0"
+	sw._open_tab(0)
+	check(sw._capturing == "", "another settings page cancels the key capture")
 	sw.queue_free()
+
+	# The polled camera tilt keys ask for a text field first, as the walk keys do.
+	check(FileAccess.get_file_as_string("res://scripts/player/player_input.gd").contains("tilt != 0.0 and not hud.ui.typing()"),
+		"camera tilt is not polled while typing")
+
+	# Keys read as the keyboard labels them; bindings and saved names stay physical.
+	Controls.test_labels = {KEY_Z: KEY_Y}
+	check(Settings.key_text(KEY_Z | KEY_MASK_CTRL) == "Ctrl + Y" and FactorioKeys.key_label(KEY_Z) == "Y",
+		"a German layout's physical Z is shown as Y")
+	Controls.define()
+	check(Controls.keys_text("drop_item") == "Y", "keys_text shows the label: %s" % Controls.keys_text("drop_item"))
+	Controls.test_labels = {}
+	check(Settings.key_text(KEY_Z) == "Z", "no layout given: the key's own name")
+
+	# Shift, Ctrl or Alt alone is bound when let go; with another key it is that key's modifier.
+	var ctrl := InputEventKey.new()
+	ctrl.physical_keycode = KEY_CTRL
+	ctrl.pressed = true
+	var ctrl_up := ctrl.duplicate() as InputEventKey
+	ctrl_up.pressed = false
+	var z := InputEventKey.new()
+	z.physical_keycode = KEY_Z
+	z.ctrl_pressed = true
+	z.pressed = true
+	check(not Controls.captures(ctrl) and Controls.captures(ctrl_up) and Settings.event_code(ctrl_up) == KEY_CTRL,
+		"Ctrl let go alone is captured as Ctrl")
+	check(not Controls.captures(ctrl) and Controls.captures(z) and not Controls.captures(ctrl_up),
+		"Ctrl+Z is captured once, as Ctrl+Z")
+
+	check(Controls.LIST.any(func(e: Array) -> bool: return e[0] == "zoom_in" and e[1].is_empty())
+		and ControlsInfo.ACTIONS.has("zoom_in") and FactorioKeys.ACTIONS.get("zoom-in") == "zoom_in",
+		"Zoom in: a control without a key by default, set from Factorio's when it has one")
+
+	check(Controls.LIST.any(func(e: Array) -> bool: return e[0] == "zoom_out" and e[1].is_empty())
+		and ControlsInfo.ACTIONS.has("zoom_out") and FactorioKeys.ACTIONS.get("zoom-out") == "zoom_out",
+		"Zoom out: a control without a key by default, set from Factorio's when it has one")
+
+	check(Controls.LIST.any(func(e: Array) -> bool: return e[0] == "confirm_window" and e[1].is_empty())
+		and ControlsInfo.ACTIONS.has("confirm_window") and FactorioKeys.ACTIONS.get("confirm-gui") == "confirm_window",
+		"Confirm window: a control without a key by default, set from Factorio's when it has one")
 
 	# R4: TrainWindow.remote_drive_on and DriveRemotely button state under default vs --remote-drive=off.
 	check(TrainWindow.remote_drive_on == (not off_mode),

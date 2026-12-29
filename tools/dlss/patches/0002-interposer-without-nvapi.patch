@@ -1,0 +1,151 @@
+Zenith patch 0002 for NVIDIA Streamline v2.14.16 (625db07d, MIT): sl.interposer without NVAPI.
+
+- ota.cpp: the three functions that asked NVAPI (the driver's OTA override key, the driver version, the GPU's
+  generation) answer "off" / 0. They only served the update check patch 0001 removed.
+- premake.lua: sl.interposer no longer links NVAPI's closed library nvapi64.lib, so nothing of NVIDIA's closed code
+  is in it (build_streamline.ps1 checks the link command and the linker's map). NVAPI's headers, which are MIT, are
+  still found: a header of sl.common's that ota.cpp includes names them.
+  The other projects are untouched: Zenith doesn't build them.
+
+diff --git a/premake.lua b/premake.lua
+index 52b81e5..da6111f 100644
+--- a/premake.lua
++++ b/premake.lua
+@@ -313,11 +313,6 @@ project "sl.interposer"
+ 
+ 	links {"dbghelp.lib"}
+ 
+-	filter { filter_platforms }
+-		links {EXTERNAL .. "nvapi/amd64/nvapi64.lib"}
+-	filter "platforms:arm64"
+-		links {EXTERNAL .. "nvapi/aarch64/nvapia64.lib"}
+-	filter{}
+ 	
+ 	vpaths { ["manager"] = {"./source/core/sl.plugin-manager/**.h", "./source/core/sl.plugin-manager/**.cpp" }}
+ 	vpaths { ["api"] = {"./source/core/sl.api/**.h","./source/core/sl.api/**.cpp"}}
+diff --git a/source/core/sl.ota/ota.cpp b/source/core/sl.ota/ota.cpp
+index 8e3b012..93a4547 100644
+--- a/source/core/sl.ota/ota.cpp
++++ b/source/core/sl.ota/ota.cpp
+@@ -42,8 +42,6 @@
+ #include "source/plugins/sl.common/commonInterface.h"
+ #include "external/json/include/nlohmann/json.hpp"
+ 
+-#include "nvapi.h"
+-
+ #include <ShlObj.h>
+ #pragma comment(lib,"shlwapi.lib")
+ 
+@@ -641,65 +639,8 @@ uint32_t OTA::hashCmsId(const uint32_t cmsid) const
+ 
+ bool OTA::readOTAOverrideDRS()
+ {
+-    // TODO: refactor DRS code to deduplicate the code currently in drs.cpp in sl.common and use
+-    // that here.
+-    NvDRSSessionHandle drsSession = 0;
+-    NvDRSProfileHandle baseProfile = 0;
+-    NvDRSProfileHandle appProfile = 0;
+-
+-    if (NvAPI_DRS_CreateSession(&drsSession) != NVAPI_OK)
+-    {
+-        return false;
+-    }
+-
+-    if (NvAPI_DRS_LoadSettings(drsSession) != NVAPI_OK)
+-    {
+-        NvAPI_DRS_DestroySession(drsSession);
+-        return false;
+-    }
+-
+-    if (NvAPI_DRS_GetBaseProfile(drsSession, &baseProfile) != NVAPI_OK || !baseProfile)
+-    {
+-        NvAPI_DRS_DestroySession(drsSession);
+-        return false;
+-    }
+-
+-    std::wstring wAppName = sl::file::getFullPathOfExecutable();
+-    std::vector<NvU16> appName{ wAppName.begin(), wAppName.end() };
+-    appName.push_back(0); // add null terminator
+-    NVDRS_APPLICATION application;
+-    application.version = NVDRS_APPLICATION_VER;
+-
+-    if (NvAPI_DRS_FindApplicationByName(drsSession, appName.data(), &appProfile, &application) == NVAPI_OK)
+-    {
+-        NVDRS_SETTING setting = {};
+-        setting.version = NVDRS_SETTING_VER;
+-        bool result = false;
+-
+-        // Only return a result if this is defined in the application profile. If it is not, then we should
+-        // still check the base profile and return that if it's set there.
+-        if (NvAPI_DRS_GetSetting(drsSession, appProfile, SL_DLSS_OVERRIDE_ID, &setting) == NVAPI_OK)
+-        {
+-            result = (setting.u32CurrentValue == SL_DLSS_OVERRIDE_ON);
+-            SL_LOG_INFO("Read SL_DLSS_OVERRIDE DRS key (%s profile): %u",
+-                        setting.settingLocation == NVDRS_CURRENT_PROFILE_LOCATION ? "app" : "global",
+-                        setting.u32CurrentValue);
+-            NvAPI_DRS_DestroySession(drsSession);
+-            return result;
+-        }
+-    }
+-
+-    NVDRS_SETTING setting = {};
+-    setting.version = NVDRS_SETTING_VER;
+-    bool result = false;
+-    if (NvAPI_DRS_GetSetting(drsSession, baseProfile, SL_DLSS_OVERRIDE_ID, &setting) == NVAPI_OK)
+-    {
+-        result = (setting.u32CurrentValue == SL_DLSS_OVERRIDE_ON);
+-        SL_LOG_INFO("Read SL_DLSS_OVERRIDE DRS key (global profile): %u", setting.u32CurrentValue);
+-    }
+-
+-    NvAPI_DRS_DestroySession(drsSession);
+-    return result;
++    // Zenith build: the driver's OTA override key is not read (no NVAPI in this library); always off.
++    return false;
+ }
+ 
+ bool OTA::isOTAOverrideEnabled()
+@@ -795,42 +736,12 @@ bool OTA::readServerMappings()
+ 
+ uint32_t OTA::getNVDAVersion()
+ {
+-    NvU32 DriverVersion;
+-    NvAPI_ShortString DriverName;
+-    NvAPI_Status nvStatus = NvAPI_SYS_GetDriverAndBranchVersion(&DriverVersion, DriverName);
+-    if (nvStatus != NVAPI_OK)
+-    {
+-        SL_LOG_ERROR("Failed to get driver version from NvAPI!");
+-        return 0;
+-    }
+-    return DriverVersion;
++    return 0; // Zenith build: no NVAPI; only the removed update check asked for this.
+ }
+ 
+ uint32_t OTA::getNVDAArchitecture()
+ {
+-    // loop over all NvAPI exposed GPUs and return highest architecture
+-    // present
+-    NvU32 nvGpuCount = 0;
+-    uint32_t gpuArch = 0;
+-    NvPhysicalGpuHandle nvapiGpuHandles[NVAPI_MAX_PHYSICAL_GPUS];
+-
+-    if (NvAPI_EnumPhysicalGPUs(nvapiGpuHandles, &nvGpuCount) == NVAPI_OK)
+-    {
+-        SL_LOG_VERBOSE("Found NVIDIA GPUs, [%p]: %d", nvapiGpuHandles, nvGpuCount);
+-        for (uint32_t i = 0; i < nvGpuCount; i++)
+-        {
+-            NV_GPU_ARCH_INFO archInfo{};
+-            archInfo.version = NV_GPU_ARCH_INFO_VER;
+-            NVAPI_VALIDATE_RF(NvAPI_GPU_GetArchInfo(nvapiGpuHandles[i], &archInfo));
+-            SL_LOG_VERBOSE("Found GPU %d, arch=0x%x", i, archInfo.architecture);
+-
+-            if (archInfo.architecture > gpuArch)
+-            {
+-                gpuArch = archInfo.architecture;
+-            }
+-        }
+-    }
+-    return gpuArch;
++    return 0; // Zenith build: no NVAPI; only the removed update check asked for this.
+ }
+ 
+ bool OTA::checkForOTA(const Version &apiVersion, bool requestOptionalUpdates)

@@ -804,3 +804,42 @@ for i in range(1, 81):
 send({"t": "sub", "c": []})
 tick(2)
 take()
+
+# Alerts count by quality: the game counts a bare name as normal quality alone. A rare ghost needs a rare item, and a
+# network that holds only rare repair packs can still repair.
+q_robo = spawn("roboport", 14.5, 14.5, force="player")
+q_ghost = spawn("entity-ghost", 12.5, 12.5, force="player", inner_name="wooden-chest", quality="rare")
+
+
+def q_kinds(items):
+    F.lnets = lua.table()
+    F.lnets["nauvis"] = lua.table()
+    F.lnets["nauvis"][1] = F.make_network(0, lua.table_from([0, 0, 1, 1]), lua.table_from(items, recursive=True),
+                                          lua.table_from([F.make_cell(q_robo, 25, 55)]))
+    alerts_mod.reset()
+    return {k[0] for k in to_py(alerts_mod.current()).get("l", [])}
+
+
+check("no_material" not in q_kinds([["wooden-chest", 5, "rare"]]), "alerts: a rare ghost with its rare item is not missing material")
+check("no_material" in q_kinds([["wooden-chest", 5]]), "alerts: a rare ghost with only the normal item is")
+q_ghost.destroy()
+q_wall = spawn("stone-wall", 13.5, 13.5, force="player")
+q_wall.health = 40
+
+
+def q_repair(items):
+    q_kinds(items)
+    F["raise"]("on_entity_damaged", lua.table_from({"entity": q_wall, "force": g.game.forces.enemy, "final_damage_amount": 1}))
+    got = None
+    for _ in range(12):
+        send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
+        for _ in range(60):
+            tick(1)
+            for m in of_type(take(), "al"):
+                got = m
+    return {a[0] for a in got["l"]} if got else set()
+
+
+q_none, q_rare = q_repair([]), q_repair([["repair-pack", 5, "rare"]])
+check("no_repair" in q_none and "no_repair" not in q_rare, f"alerts: rare repair packs are repair packs: {q_none} {q_rare}")
+F.lnets = lua.table()

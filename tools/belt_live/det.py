@@ -33,6 +33,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import rcon  # noqa: E402
+import own_server  # noqa: E402
 import factorio_install  # noqa: E402
 import scratch_server  # noqa: E402
 
@@ -117,7 +118,7 @@ class Server:
                                 + (["--enable-lua-udp", str(BRIDGE_UDP)] if BRIDGE_UDP else []),
                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags)
         log.close()
-        self.state = {"pid": proc.pid, "password": pw, "save": str(save_path)}
+        self.state = {"pid": proc.pid, "started": own_server.created(proc.pid), "password": pw, "save": str(save_path)}
         BASE.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps(self.state))
         deadline = time.time() + 120
@@ -142,18 +143,19 @@ class Server:
     def stop(self):
         if not self.state:
             return
-        pid = self.state["pid"]
-        try:
-            self.cmd("/quit", timeout=5)
-        except (OSError, ConnectionError):
-            pass
-        for _ in range(60):
-            if not _pid_alive(pid):
-                break
-            time.sleep(0.5)
-        else:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+        pid, started = self.state["pid"], self.state.get("started")
+        # Only while the process this tool started still runs (its id may be another program's by now).
+        if started and own_server.running(pid, started):
+            try:
+                self.cmd("/quit", timeout=5)
+            except (OSError, ConnectionError):
+                pass
+            for _ in range(60):
+                if not own_server.running(pid, started):
+                    break
+                time.sleep(0.5)
+            else:
+                own_server.end(pid, started)
         STATE.unlink(missing_ok=True)
         self.state = None
 
@@ -236,17 +238,6 @@ class Server:
         shutil.copyfile(src, copy_to)
         self.lua("game.tick_paused = false")
         return copy_to
-
-
-def _pid_alive(pid: int) -> bool:
-    if os.name == "nt":
-        out = subprocess.run(["tasklist", "/FI", "PID eq %d" % pid, "/NH"], capture_output=True, text=True).stdout
-        return str(pid) in out
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 # ---------------------------------------------------------------- recordings

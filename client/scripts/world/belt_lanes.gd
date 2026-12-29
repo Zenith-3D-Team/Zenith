@@ -1897,6 +1897,7 @@ func _model_material(item: int, model: Mesh = null, source: Mesh = null) -> Shad
 	m.set_shader_parameter("exposure", exp_val)
 	if tex != null:
 		m.set_shader_parameter("picture", tex)
+		ItemModels.ModelTextures.set_nearest(m, "picture", tex)
 		m.set_shader_parameter("use_picture", true)
 	else:
 		m.set_shader_parameter("use_picture", false)

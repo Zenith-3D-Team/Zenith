@@ -3,6 +3,8 @@ extends RefCounted
 ## round the cursor and the held pole's own are tinted blue on the ground, one tint wherever any of
 ## them covers (overlaps don't stack); hovering a pole shows its own. A pole's supply area is its
 ## prototype's (`eprops` supply, half the square's side) plus a tile each way per quality level.
+## With `type` "beacon" the same for beacons' effect areas: `eprops` supply tiles past the beacon's
+## own edges (Factorio's beacon: 3 past 3x3, so 9x9), the same at every quality as in Factorio's own.
 ##
 ## The poles are read per chunk only when the chunk changed (ChunkView.content_rev), and their union
 ## is worked out again only when those or the cursor's chunk change: cursor_overlay.gd draws it.
@@ -10,6 +12,10 @@ extends RefCounted
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const WorldMirror := preload("res://scripts/world/world.gd")
 const CursorOverlay := preload("res://scripts/player/cursor_overlay.gd")
+const Switches := preload("res://scripts/switches.gd")
+
+## `--beacon-area=off`: no area for beacons.
+static var beacon_area := Switches.on("--beacon-area")
 
 ## Chunks either side of the cursor's whose poles are shown (a view's worth round the cursor).
 const RADIUS := 2
@@ -18,6 +24,9 @@ const RADIUS := 2
 const QUALITY_LEVEL := {"uncommon": 1, "rare": 2, "epic": 3, "legendary": 5}
 
 var world: WorldMirror
+## The entity type whose areas these are, and their tint.
+var type := "electric-pole"
+var tint := CursorOverlay.SUPPLY
 var _chunks := {}  # Vector2i -> [ChunkView's instance id, content_rev, [Rect2, ...]]: the window's poles' areas
 var _key := ""
 var _union: Array = []
@@ -36,16 +45,24 @@ static func supply_of(proto_id: int, quality: String, eprops: Dictionary) -> flo
 	return s + float(QUALITY_LEVEL.get(quality, 0)) if s > 0.0 else 0.0
 
 
+## Half the side of the area an entity of `proto` in `quality` covers, 0 when none.
+func reach_of(proto: ProtoDB.EntityProto, quality: String, eprops: Dictionary) -> float:
+	if type != "beacon":
+		return supply_of(proto.id, quality, eprops)
+	var s := float(eprops.get(proto.id, {}).get("supply", 0.0)) if beacon_area else 0.0
+	return s + proto.tile_size.x * 0.5 if s > 0.0 else 0.0
+
+
 static func area(pos: Vector2, supply: float) -> Rect2:
 	return Rect2(pos - Vector2(supply, supply), Vector2(supply, supply) * 2.0)
 
 
-## The supply area of the pole record `r`, or an empty Rect2 when it isn't a built pole.
+## The area of the record `r`, or an empty Rect2 when it isn't a built entity of `type`.
 func area_of(r: WorldMirror.Rec, eprops: Dictionary) -> Rect2:
 	var proto: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
-	if proto == null or proto.type != "electric-pole" or r.extra.has("hid"):
+	if proto == null or proto.type != type or r.extra.has("hid"):
 		return Rect2()
-	var s := supply_of(r.proto_id, str(r.extra.get("q", "normal")), eprops)
+	var s := reach_of(proto, str(r.extra.get("q", "normal")), eprops)
 	return area(r.pos, s) if s > 0.0 else Rect2()
 
 
@@ -73,9 +90,9 @@ func around(at: Vector2, eprops: Dictionary) -> Array:
 					var sup_arr := PackedFloat32Array()
 					for r: WorldMirror.Rec in cv.entities.values():
 						var proto: ProtoDB.EntityProto = world.protos.entity(r.proto_id)
-						if proto == null or proto.type != "electric-pole" or r.extra.has("hid"):
+						if proto == null or proto.type != type or r.extra.has("hid"):
 							continue
-						var s := supply_of(r.proto_id, str(r.extra.get("q", "normal")), eprops)
+						var s := reach_of(proto, str(r.extra.get("q", "normal")), eprops)
 						if s > 0.0:
 							pos_arr.append(r.pos)
 							sup_arr.append(s)
@@ -100,10 +117,11 @@ func around(at: Vector2, eprops: Dictionary) -> Array:
 ## What the overlay draws while a pole of `proto_id` (in `quality`) is held at `pos`: the poles'
 ## areas round it and its own, one tint. [] when it supplies nothing.
 func held_marks(proto_id: int, quality: String, pos: Vector2, eprops: Dictionary) -> Array:
-	var s := supply_of(proto_id, quality, eprops)
+	var proto: ProtoDB.EntityProto = world.protos.entity(proto_id)
+	var s := reach_of(proto, quality, eprops) if proto != null else 0.0
 	if s <= 0.0:
 		return []
 	var near := around(pos, eprops)
 	var rects := near.duplicate()
 	rects.append_array(CursorOverlay.minus(area(pos, s), near))
-	return [CursorOverlay.cover(rects)]
+	return [CursorOverlay.cover(rects, tint)]

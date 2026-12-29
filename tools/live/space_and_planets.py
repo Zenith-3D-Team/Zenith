@@ -63,7 +63,7 @@ def check_platforms(c, hello):
     said = [m["text"] for m in live_lib.of_type(msgs, "msg")]
     stray = live_lib.mod_lua(f'local s = game.get_surface({psi}) local n = 0 for _, g in pairs(s.find_entities_filtered{{type = "entity-ghost"}}) do '
                     'if g.ghost_name == "wooden-chest" or g.position.x > 15 then n = n + 1 g.destroy() end end rcon.print(n)')
-    live_lib.report(stray == "0" and "Can't place that there" in said and any("gravity" in t for t in said),
+    live_lib.report(stray == "0" and any(t.startswith("Cannot build on") for t in said) and any("gravity" in t for t in said),
            "view: no ghost over empty space, nor a chest the platform's gravity forbids (F6)", f"{stray} stray ghosts; {said}")
     # F6: modules from the remote view, Factorio's way: a ghost's insert plan, a building's item
     # request proxy (both without a player).
@@ -107,10 +107,14 @@ def check_platforms(c, hello):
     c.pump(0.5, every=hello)
 
     c.send({"t": "plat_board", "i": index})
+    msgs = c.pump(1.0, every=hello)
+    live_lib.report(not live_lib.of_type(msgs, "surface") and any("Only a rocket" in m["text"] for m in live_lib.of_type(msgs, "msg")),
+           "plat_board: nobody goes up without a rocket", str(live_lib.of_type(msgs, "msg")[-2:]))
+    rcon.run(f"/f3d-platform board {index}")
     msgs = c.pump(live_lib.SURFACE_WAIT, every=hello, until=lambda m: m.get("t") == "surface")
     surf = live_lib.of_type(msgs, "surface")
     live_lib.report(bool(surf) and surf[0].get("pf") == index and "planet" not in surf[0] and not live_lib.of_type(msgs, "welcome"),
-           "plat_board: the character crosses to the platform (teleport to another surface), and `surface` says so",
+           "/f3d-platform board: the character crosses to the platform (teleport to another surface), and `surface` says so",
            f"{surf[:1]} {[m['text'] for m in live_lib.of_type(msgs, 'msg')][-2:]}")
     if not surf:
         # Back on Nauvis whatever happened, so the checks after this don't all fail from the platform.
@@ -133,43 +137,54 @@ def check_platforms(c, hello):
     c.send({"t": "walk", "d": -1})
     live_lib.report(c.me is not None and c.me["x"] != start, "the character walks on the platform", f"moved {(c.me['x'] - start) / 256:.2f} tiles")
 
-    c.send({"t": "plat_sched", "i": index, "l": ["nauvis"], "c": 1})
+    # Its schedule as the hub's window sends it; a place not unlocked is left out.
+    hub = live_lib.mod_lua(f"local h = game.forces.player.platforms[{index}].hub rcon.print(h.unit_number .. ' ' .. h.position.x .. ' ' .. h.position.y)").split()
+    hub_u = int(hub[0])
+    locked = live_lib.mod_lua("rcon.print(tostring(not game.forces.player.is_space_location_unlocked('vulcanus')))") == "true"
+    c.send({"t": "open", "u": hub_u, "p": c.proto_id("space-platform-hub"), "x": int(float(hub[1]) * 256), "y": int(float(hub[2]) * 256)})
+    c.pump(3, every=hello, until=lambda m: m.get("t") == "gui" and m.get("u") == hub_u)
+    c.send({"t": "set_schedule", "u": hub_u, "records": [{"station": "nauvis"}] + ([{"station": "vulcanus"}] if locked else [])})
     c.send({"t": "plat_pause", "i": index, "p": 0})
     msgs = c.pump(2.5, every=hello)
-    # The last `plat`: each command answers with one at once, so the first is plat_sched's, sent
-    # before plat_pause has been handled.
+    c.send({"t": "close"})
+    # The last `plat`: one may have been sent before the commands were handled.
     rec = next((p for m in reversed(live_lib.of_type(msgs, "plat")) for p in m["l"] if p["i"] == index), {})
     live_lib.report(rec.get("sch") == {"c": 1, "l": ["nauvis"]} and rec.get("pa") == 0 and live_lib.of_type(msgs, "plat")[-1].get("on") == index,
-           "plat_sched and plat_pause 0: the schedule and pause flag (LuaSpacePlatform.schedule, paused)", str(rec))
+           "the hub's set_schedule (a locked place left out) and plat_pause 0: the schedule and pause flag", str(rec))
     live_lib.report(isinstance(rec.get("w"), int) and rec["w"] > 0, "plat: the platform's mass for the remote view (LuaSpacePlatform.weight, kg)",
            str(rec.get("w")))
     live_lib.report("nx" not in rec, "plat: a schedule of only where it is has no next stop", str(rec))
+    # (`plat` comes once a second: one that was on its way before a script's change still shows the platform as it was. So
+    # it is waited for until it shows the change; what comes last counts, whether it does or not.)
+    def plat_with(key):
+        msgs = c.pump(6, every=hello, until=lambda m: m.get("t") == "plat" and any(p["i"] == index and key in p for p in m["l"]))
+        return next((p for m in reversed(live_lib.of_type(msgs, "plat")) for p in m["l"] if p["i"] == index), {}), msgs
+
     # H7: waiting at its stop with another next, the panel shows where it goes (nx).
     live_lib.mod_lua(f'local p = game.forces.player.platforms[{index}] '
             'p.schedule = {current = 1, records = {{station = "nauvis", wait_conditions = {{type = "time", compare_type = "or", '
             'ticks = 36000}}}, {station = "vulcanus"}}}')
-    msgs = c.pump(2.5, every=hello)
-    rec = next((p for m in live_lib.of_type(msgs, "plat") for p in m["l"] if p["i"] == index), {})
+    rec, msgs = plat_with("nx")
     live_lib.report(rec.get("loc") == "nauvis" and rec.get("nx") == "vulcanus", "plat waiting at a stop: the next stop (H7)", str(rec))
     live_lib.mod_lua(f'local p = game.forces.player.platforms[{index}] p.schedule = {{current = 1, records = {{{{station = "nauvis"}}}}}}')
-    unlocked = live_lib.of_type(msgs, "plat")[-1].get("dest", []) if live_lib.of_type(msgs, "plat") else []
-    if "vulcanus" not in unlocked:
-        c.send({"t": "plat_go", "i": index, "to": "vulcanus"})
-        msgs = c.pump(1.0, every=hello)
-        live_lib.report(any(m["text"] == "Can't travel to vulcanus" for m in live_lib.of_type(msgs, "msg")), "plat_go refuses a location not unlocked yet")
     # Travelling, set by script (the starter platform has no thrusters to get anywhere).
     live_lib.mod_lua(f'local p = game.forces.player.platforms[{index}] '
             'p.space_connection = prototypes.space_connection["nauvis-vulcanus"] p.distance = 0.25 p.speed = 1')
-    msgs = c.pump(2.5, every=hello)
-    rec = next((p for m in live_lib.of_type(msgs, "plat") for p in m["l"] if p["i"] == index), {})
-    # Its schedule (plat_sched above) goes to nauvis, the connection's from end: it heads back (G9).
+    rec, msgs = plat_with("from")
+    # Its schedule (above) goes to nauvis, the connection's from end: it heads back (G9).
     live_lib.report(rec.get("from") == "vulcanus" and rec.get("to") == "nauvis" and 700 < rec.get("d", 0) < 800 and rec.get("len") == 15000
            and "loc" not in rec, "plat while travelling: from, to, how far, the connection's length, speed", str(rec))
     # Owner's G9: sent to the connection's from end, 2.1.23 counts distance down; plat turns it round.
     live_lib.mod_lua(f'local p = game.forces.player.platforms[{index}] p.distance = 0.4 p.speed = 1 p.paused = false '
             'p.schedule = {current = 1, records = {{station = "nauvis", wait_conditions = {}, temporary = true}}}')
-    msgs = c.pump(2.5, every=hello)
-    recs = [p for m in live_lib.of_type(msgs, "plat") for p in m["l"] if p["i"] == index and "to" in p]
+    recs = []
+
+    def two_of_them(m):
+        # (Over 700 is still the place of the check above: on its way before.)
+        recs.extend(p for p in (m["l"] if m.get("t") == "plat" else []) if p["i"] == index and "to" in p and p["d"] < 700)
+        return len(recs) >= 2
+
+    c.pump(6, every=hello, until=two_of_them)
     live_lib.report(len(recs) >= 2 and recs[-1].get("from") == "vulcanus" and recs[-1].get("to") == "nauvis" and recs[-1]["d"] > recs[0]["d"] >= 600,
            "plat heading back along its connection: from where it left, d counting up (G9)", str(recs[:1] + recs[-1:]))
     c.send({"t": "plat_board", "i": 0})
@@ -293,10 +308,32 @@ rcon.print(silo.unit_number .. " " .. silo.position.x .. " " .. silo.position.y 
     live_lib.report(c.me and (c.me["x"], c.me["y"]) == (hx, hy) and "hub" in c.me and ghost == "ghost"
            and any(m.get("text") == "Not from inside the hub" for m in live_lib.of_type(msgs, "msg")),
            "in the hub: no walking or mining, building places a ghost (#17)", f"{ghost} {[m.get('text') for m in live_lib.of_type(msgs, 'msg')]}")
-    c.send({"t": "open", "u": hub_u, "p": c.proto_id("space-platform-hub"), "x": hx, "y": hy})
+    # As the client opens it, whose view round the hub is a remote one (`rv`): the hub is in reach all the same.
+    hub_si = int(live_lib.mod_lua("rcon.print(storage.f3d.puppet.surface.index)") or 0)
+    c.send({"t": "open", "u": hub_u, "p": c.proto_id("space-platform-hub"), "x": hx, "y": hy, "rv": 1, "si": hub_si})
     msgs = c.pump(2, every=hello, until=lambda m: m.get("t") == "gui" and m.get("u") == hub_u)
     g = [m for m in live_lib.of_type(msgs, "gui") if m.get("u") == hub_u]
-    live_lib.report(g and g[-1].get("kind") == "hub", "in the hub: the hub's own screen opens", str([m.get("text") for m in live_lib.of_type(msgs, "msg")]))
+    live_lib.report(g and g[-1].get("kind") == "hub" and "far" not in g[-1], "in the hub: the hub's own screen opens, in reach (no `far`)",
+           f"{[(m.get('kind'), m.get('far')) for m in g[-1:]]} {[m.get('text') for m in live_lib.of_type(msgs, 'msg')]}")
+
+    def pipes():
+        """Pipes in the character's bag and in the hub, and the first slot with some in each (0: none)."""
+        out = live_lib.mod_lua("local c = storage.f3d.puppet local out = {} "
+                       "for k, inv in ipairs({ c.get_main_inventory(), c.hub.get_inventory(defines.inventory.hub_main) }) do "
+                       "local slot = 0 for i = #inv, 1, -1 do if inv[i].valid_for_read and inv[i].name == 'pipe' then slot = i end end "
+                       "out[k] = inv.get_item_count('pipe') out[k + 2] = slot end rcon.print(table.concat(out, ' '))") or ""
+        return [int(v) for v in out.split()] if len(out.split()) == 4 else [0, 0, 0, 0]
+
+    had = pipes()
+    c.send({"t": "xfer", "from": "main", "fi": had[2], "k": "stack", "u": hub_u})
+    msgs = c.pump(1.0, every=hello)
+    put = pipes()
+    c.send({"t": "xfer", "from": "chest", "fi": put[3], "k": "stack", "u": hub_u})
+    msgs += c.pump(1.0, every=hello)
+    back = pipes()
+    live_lib.report(had[0] > 0 and put[1] > had[1] and back[1] < put[1] and sum(had[:2]) == sum(put[:2]) == sum(back[:2]),
+           "in the hub: Shift+click moves a stack into the hub and one back to the character",
+           f"bag, hub: {had[:2]} {put[:2]} {back[:2]} {[m.get('text') for m in live_lib.of_type(msgs, 'msg')]}")
     c.send({"t": "close"})
 
     c.send({"t": "land"})
@@ -477,7 +514,7 @@ rcon.print(silo.unit_number .. " " .. silo.position.x .. " " .. silo.position.y 
             live_lib.destroy_units(made)
             return
     c.send({"t": "close"})
-    c.send({"t": "plat_board", "i": index})
+    rcon.run(f"/f3d-platform board {index}")
     msgs = c.pump(live_lib.SURFACE_WAIT, every=hello, until=lambda m: m.get("t") == "surface")
     surf = live_lib.of_type(msgs, "surface")
     if not surf:
@@ -492,6 +529,7 @@ rcon.print(silo.unit_number .. " " .. silo.position.x .. " " .. silo.position.y 
     c.pump(2, every=hello)
     hub = live_lib.mod_lua(f"local h = game.forces.player.platforms[{index}].hub rcon.print(h.unit_number .. ' ' .. h.position.x .. ' ' .. h.position.y)").split()
     hub_u, hx, hy = int(hub[0]), float(hub[1]), float(hub[2])
+    hub_at = [time.perf_counter()]  # (when its window was opened: hub_now)
     g = open_screen(hub_u, "space-platform-hub", hx, hy, "hub")
     h = g.get("hub", {})
     live_lib.report(h.get("i") == index and isinstance(h.get("w"), int) and h.get("w", 0) > 0 and isinstance(h.get("th"), list)
@@ -520,6 +558,70 @@ rcon.print(silo.unit_number .. " " .. silo.position.x .. " " .. silo.position.y 
     live_lib.report(out == "1 nauvis 2 1" and [r["station"] for r in sched.get("records", [])] == ["nauvis"]
            and sched.get("interrupts", [{}])[0].get("name") == "f3d live",
            "the platform's schedule and interrupts from the hub (LuaSchedule records, wait conditions)", f"{out} | {sched}")
+    def hub_now():
+        """The hub's window as the game has it now. Opened again only when this test itself was silent for so long that the
+        bridge dropped it (a busy PC), what came until then read away first; else no window is a FAIL."""
+        for _ in range(3):
+            if c.was_silent(hub_at[0]):
+                c.pump(3, every=hello, until=lambda m: m.get("t") == "ready")
+                hub_at[0] = time.perf_counter()
+                c.send({"t": "open", "u": hub_u, "p": c.proto_id("space-platform-hub"), "x": int(hx * 256), "y": int(hy * 256)})
+            g, _ = screen_after(hub_u, 1.5)
+            if not c.was_silent(hub_at[0]):
+                break
+        return g
+
+    # One thing changed changes nothing else: the platform goes on to the stop it was going to (set_records alone sends
+    # it to the first) and stays paused or not.
+    long_wait = lambda n: f"wait_conditions = {{ {{ type = 'time', compare_type = 'and', ticks = {n * 360000} }} }}"
+    state = (f"local p = game.forces.player.platforms[{index}] local s = p.get_schedule() local r = s.get_records() "
+             "rcon.print(s.current .. ' ' .. tostring(r[1].allows_unloading) .. ' ' .. tostring(p.paused))")
+    for paused in ("false", "true"):
+        live_lib.mod_lua(f"local p = game.forces.player.platforms[{index}] local s = p.get_schedule() "
+                         f"s.set_records({{ {{ station = 'nauvis', {long_wait(1)} }}, {{ station = 'nauvis', {long_wait(2)} }}, "
+                         f"{{ station = 'nauvis', {long_wait(3)} }} }}) s.go_to_station(2) p.paused = {paused}")
+        g = hub_now()
+        recs = g.get("hub", {}).get("sched", {}).get("records", [])
+        if recs:
+            recs[0]["allows_unloading"] = False
+        c.send({"t": "set_schedule", "u": hub_u, "records": recs})
+        c.pump(1.0, every=hello)
+        got = live_lib.mod_lua(state)
+        live_lib.report(got == f"2 false {paused}", f"set_schedule on a hub: still going to its stop (paused: {paused})", got)
+    # An interrupt's temporary stop stays one, and Unload stays off at an interrupt's target.
+    live_lib.mod_lua(f"local p = game.forces.player.platforms[{index}] local s = p.get_schedule() "
+                     f"s.set_records({{ {{ station = 'nauvis', {long_wait(1)} }}, "
+                     f"{{ station = 'nauvis', temporary = true, created_by_interrupt = true, {long_wait(2)} }} }}) s.go_to_station(2) "
+                     "local before = s.get_interrupts() local w = { { type = 'any_request_zero', compare_type = 'and' } } "
+                     "s.set_interrupts({ before[1], { name = 'f3d live 2', conditions = w, targets = { { station = 'nauvis', allows_unloading = false } } } })")
+    g = hub_now()
+    sched = g.get("hub", {}).get("sched", {})
+    if sched.get("records") and len(sched.get("interrupts", [])) == 2:
+        sched["records"][0]["allows_unloading"] = False
+        sched["interrupts"][0]["conditions"] = [{"type": "time", "compare_type": "and", "ticks": 600}]
+        c.send({"t": "set_schedule", "u": hub_u, "records": sched["records"]})
+        c.send({"t": "set_interrupts", "u": hub_u, "interrupts": sched["interrupts"]})
+    c.pump(1.0, every=hello)
+    got = live_lib.mod_lua(f"local s = game.forces.player.platforms[{index}].get_schedule() local r, i = s.get_records(), s.get_interrupts() "
+                  "rcon.print(s.current .. ' ' .. tostring(r[1].allows_unloading) .. ' ' .. tostring(r[2].temporary) .. ' ' .. tostring(r[2].created_by_interrupt) "
+                  ".. ' ' .. i[1].conditions[1].type .. ' ' .. tostring(i[2].targets[1].allows_unloading))")
+    live_lib.report(got == "2 false true true time false", "a hub's temporary stops and its interrupts' Unload stay as they were", got)
+    # The interrupt's stop came after the window was drawn: another stop's change leaves it, and taking it away works.
+    recs = g.get("hub", {}).get("sched", {}).get("records", [])
+    if len(recs) == 2:
+        stops = (f"local r = game.forces.player.platforms[{index}].get_schedule().get_records() local out = {{}} "
+                 "for i, rec in ipairs(r) do out[i] = tostring(rec.allows_unloading) .. '/' .. tostring(rec.temporary) end rcon.print(table.concat(out, ' '))")
+        c.send({"t": "set_schedule", "u": hub_u, "records": [{**recs[0], "allows_unloading": True}]})
+        c.pump(1.0, every=hello)
+        got = live_lib.mod_lua(stops)
+        live_lib.report(got == "true/false true/true", "a hub's interrupt stop the window didn't show yet stays", got)
+        c.send({"t": "set_schedule", "u": hub_u, "records": [{**recs[0], "allows_unloading": True}]})
+        c.pump(1.0, every=hello)
+        got = live_lib.mod_lua(stops)
+        live_lib.report(got == "true/false", "a hub's interrupt stop taken away is gone", got)
+    # (as they were, for the checks after this)
+    live_lib.mod_lua(f"local p = game.forces.player.platforms[{index}] local s = p.get_schedule() "
+                     f"s.set_records({{ {{ station = 'nauvis', {long_wait(1)} }} }}) p.paused = false")
     errors = [m["text"] for m in live_lib.of_type(msgs, "msg") if "Can't" in m["text"]]
     live_lib.report(not errors, "no command was refused", str(errors))
 
@@ -624,7 +726,7 @@ def check_collectors(c, hello):
     except (IndexError, ValueError):
         live_lib.report(False, "collectors: /f3d-platform new", out)
         return
-    c.send({"t": "plat_board", "i": index})
+    rcon.run(f"/f3d-platform board {index}")
     msgs = c.pump(live_lib.SURFACE_WAIT, every=hello, until=lambda m: m.get("t") == "surface")
     if not live_lib.of_type(msgs, "surface"):
         live_lib.report(False, "collectors: boarding the platform", str(live_lib.of_type(msgs, "msg")[-2:]))
@@ -714,7 +816,7 @@ local u = s.create_segmented_unit({{ name = "small-demolisher", position = {{ {x
 rcon.print(u and u.unit_number or 0)""")
         unit = int(out) if out.isdigit() else 0
         # Silent RCON create_segmented_unit raises no event; event_gate's 120t seg idle sweep catches it.
-        msgs_seg = c.pump(2.3, every=hello, until=lambda m: m.get("t") == "seg" and any(r[0] == unit for r in m.get("l", [])))
+        msgs_seg = c.pump(6.0, every=hello, until=lambda m: m.get("t") == "seg" and any(r[0] == unit for r in m.get("l", [])))
         seg = [r for m in live_lib.of_type(msgs_seg, "seg") for r in m["l"] if r[0] == unit]
         live_lib.report(unit > 0 and bool(seg) and len(seg[-1][2]) >= 8, "vulcanus: a demolisher's segments in `seg` (get_segmented_units, segments)",
                f"unit {out}, {str(seg[-1:])[:300]}")
@@ -765,6 +867,7 @@ end""")
     at = visit("gleba")
     if at:
         x, y = at
+        rcon.run("/f3d-perf life_sp on")  # (`sp` is sent only when asked for)
         out = lua(make(f'{{ name = "yumako-tree", position = {{ {x + 4}, {y + 4} }} }}')
                   + "if e then e.tick_grown = game.tick + math.floor(e.prototype.growth_ticks / 2) end "
                   + make(f'{{ name = "gleba-spawner", position = {{ {x + 28}, {y} }}, force = "enemy" }}')
@@ -773,9 +876,13 @@ end""")
                   + make(f'{{ name = "agricultural-tower", position = {{ {x - 6}, {y + 6} }}, force = c.force }}')
                   + 'c.insert({ name = "yumako", count = 10 }) rcon.print(e and (e.unit_number .. " " .. e.position.x .. " " .. e.position.y) or "none")')
         msgs = c.pump(2.5, every=hello)
+        # "None here" may have been read just before they were made, and stands for 300 ticks (planets.lua, EMPTY_TTL).
+        if not live_lib.of_type(msgs, "pg") or not live_lib.of_type(msgs, "sp"):
+            msgs += c.pump(5.5, every=hello)
         pg = [v for m in live_lib.of_type(msgs, "pg") for v in m["l"]]
         live_lib.report(any(300 <= pg[i + 3] <= 700 for i in range(0, len(pg), 4)), "gleba: a half-grown plant in `pg` (tick_grown, growth_ticks)", str(pg[:12]))
         live_lib.report(any(m["l"] for m in live_lib.of_type(msgs, "sp")), "gleba: the spawner in `sp` (units)", str(live_lib.of_type(msgs, "sp")[-1:])[:200])
+        rcon.run("/f3d-perf life_sp default")
         live_lib.report(any(len(r[1]) == 10 for m in live_lib.of_type(msgs, "legs") for r in m["l"]),
                "gleba: the pentapod's five feet in `legs` (its spider-leg entities)", str(live_lib.of_type(msgs, "legs")[-1:])[:200])
         slots = live_lib.of_type(msgs, "slots")
@@ -820,7 +927,7 @@ end""")
     except (IndexError, ValueError):
         live_lib.report(False, "land: build a platform to land from", out)
         return
-    c.send({"t": "plat_board", "i": index})
+    rcon.run(f"/f3d-platform board {index}")
     c.pump(live_lib.SURFACE_WAIT, every=hello, until=lambda m: m.get("t") == "surface")
     c.send({"t": "land"})
     msgs = c.pump(15, every=hello, until=lambda m: m.get("t") == "surface" and m.get("planet") == "nauvis")

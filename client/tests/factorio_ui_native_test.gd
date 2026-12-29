@@ -196,6 +196,8 @@ func _test_stats(nat: RefCounted) -> void:
 	var summary: Dictionary = nat.stats_electric_summary([], rows, [["acc", 0, 5000.0]])
 	check(str(summary["acc_text"]).contains("5 kJ"), "stats_electric_summary fallback")
 	check(str(nat.stats_value_text(2400.0, 0, "item", false)) == "2.4k/m", "stats_value_text rate")
+	var total: String = str(nat.stats_value_text(5.0e9, 0, "fluid", true))
+	check(total == "5000M", "stats_value_text: a total past 32 bits (%s)" % total)
 
 
 func _test_prod(nat: RefCounted) -> void:
@@ -209,6 +211,9 @@ func _test_prod(nat: RefCounted) -> void:
 
 	var cam_fit: Dictionary = nat.prod_fit_preview_camera(AABB(Vector3(-1, 0, -1), Vector3(2, 2, 2)), Vector2(400, 180), Vector2(2, 2), 180, 32.0)
 	check(float(cam_fit["cam_size"]) > 0.0 and float(cam_fit["cam_far"]) > 10.0, "prod_fit_preview_camera")
+	var tower := PackedVector3Array([Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 2, 0), Vector3(1, 3, 0), Vector3(0, 3, 0), Vector3(1, 2, 0)])
+	check(nat.prod_triangles_above(tower, PackedInt32Array([0, 1, 2, 2, 5, 3, 1, 4, 3]), 1.0) == PackedInt32Array([2, 5, 3])
+		and nat.prod_triangles_above(tower, PackedInt32Array(), 1.0) == PackedInt32Array([3, 4, 5]), "prod_triangles_above keeps what is wholly above")
 
 	var sorted: Dictionary = nat.prod_sort_recipes(["r2", "r1"], [["g1", "a", "s2", "02"], ["g1", "a", "s1", "01"]])
 	var srows: Array = sorted["rows"] as Array

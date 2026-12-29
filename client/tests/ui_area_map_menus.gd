@@ -177,12 +177,19 @@ func _map_pings_players(ui, hud) -> void:
 	m.handle({"t": "chat", "from": "Zenith", "text": "[gps=5,-7,nauvis]"})
 	await get_tree().process_frame
 	check(m.live_pings().size() == pings + 1, "the line coming back pings the map and minimap (as every player's)")
+	var kept_surfaces: Array = m.map_surfaces
+	m.map_surfaces = [{"si": 1, "name": "nauvis", "planet": "nauvis", "platform": "", "pf": 0}, {"si": 7, "name": "vulcanus", "planet": "vulcanus", "platform": "", "pf": 0}]
+	m.pings.clear()
+	m.handle({"t": "chat", "from": "", "ev": "died", "pi": 2, "ls": ["x.y"], "text": "Ann has died at [gps=5,-7,vulcanus]"})
+	m.handle({"t": "chat", "from": "Ann", "text": "[gps=5,-7,nowhere]"})
+	check(m.pings.size() == 1 and int(m.pings[0][2]) == 7, "a place on another surface pings that one's map, one the map doesn't know none: %s" % [m.pings])
+	m.map_surfaces = kept_surfaces
 	# Shift+click with the chat open: the tag goes into the line, nothing is sent.
 	ui.chat.open()
 	await get_tree().process_frame
 	sent()
 	player._mouse_button(click.call(false, false, true))
-	check(ui.chat._input.text == "[gps=5,-7,nauvis]" and sent().is_empty(), "Shift+click with the chat open puts the place in the chat's line: %s" % ui.chat._input.text)
+	check(ui.chat._input.text == "[gps=5,-7,nauvis]" and nothing_sent(), "Shift+click with the chat open puts the place in the chat's line: %s" % ui.chat._input.text)
 	ui.chat.close()
 	player.free()
 	# On the map: the place under the mouse.
@@ -218,11 +225,38 @@ func _map_pings_players(ui, hud) -> void:
 	check(mini.others_drawn == 1, "the minimap draws the other player: %d" % mini.others_drawn)
 	ui.open_map(true)
 	view.centre = c
+	view.zoom = 2.0  # (the window is 64 x 64 without a screen: the marks must be in it)
 	view.following = false
 	view._redraw = true
 	for i in 3:
 		await get_tree().process_frame
 	check(view.others_drawn == 1, "the map view draws them too, with their name: %d" % view.others_drawn)
+	var players_btn: Button = view.panel.find_child("map-show_players", true, false)
+	check(players_btn != null and players_btn.toggle_mode and players_btn.button_pressed and players_btn.tooltip_text == "Player names"
+		and view.player_names_drawn == 2,
+		"Player names map layer toggle is on by default and draws both other and local player names: %d" % view.player_names_drawn)
+	players_btn.button_pressed = false
+	for i in 3:
+		await get_tree().process_frame
+	check(not bool(view.settings.get_value("map/show_players")) and view.others_drawn == 1 and view.player_names_drawn == 0,
+		"turning Player names off keeps player arrows but hides names: others=%d names=%d" % [view.others_drawn, view.player_names_drawn])
+	players_btn.button_pressed = true
+	for i in 2:
+		await get_tree().process_frame
+	# The force's artillery flares, however far, on both; gone with an empty `fl`.
+	m.handle({"t": "gf", "l": [], "si": 1, "fl": [40, roundi((c.x - 4) * 256.0), roundi(c.y * 256.0), 41, 9000 * 256, 0]})
+	check(m.flares_on(1).size() == 2 and m.flares_on(1)[0].distance_to(c - Vector2(4, 0)) < 0.01 and m.flares_on(2).is_empty(),
+		"gf.fl: the flares, only on their surface: %s" % [m.flares_on(1)])
+	for i in 3:
+		await get_tree().process_frame
+	check(view.flares_drawn == 1, "the map view marks the flare in view: %d" % view.flares_drawn)
+	m.handle({"t": "gf", "l": [5, "fire-flame", 0, 0, -1]})
+	check(m.flares_on(1).size() == 2, "a gf without fl leaves them")
+	UiModel.map_flares = false
+	check(m.flares_on(1).is_empty(), "--artillery-flares=off: none on the map")
+	UiModel.map_flares = true
+	m.handle({"t": "gf", "l": [], "si": 1, "fl": []})
+	check(m.flares_on(1).is_empty(), "an empty fl: none left")
 	UiModel.map_players = false
 	check(m.others_on(1).is_empty(), "--map-players=off: only your own character, as before")
 	UiModel.map_players = true
@@ -505,6 +539,39 @@ func _minimap_alerts(ui) -> void:
 	var vat: Vector2 = spot_of.call(view.alerts_placed, "no_ammo")
 	check(vk.size() == 4 and not vk.has("fire") and vat.distance_to(view.tiles_to_screen(c + Vector2(-4, 2))) < 1.0,
 		"the map view draws them at their spots too: %s" % [view.alerts_placed])
+	# The mouse on an alert's button: its icons larger on both maps, the others as they were.
+	var sides_of := func(placed_now: Array) -> Dictionary:
+		var out := {}
+		for p in placed_now:
+			out[p[0]] = p[2]
+		return out
+	var view_before: Dictionary = sides_of.call(view.alerts_placed)
+	var mini_before: Dictionary = sides_of.call(mini.alerts_placed)
+	for on: bool in [true, false]:
+		Alerts.hover_on = on
+		ui.alerts._buttons["no_ammo"].mouse_entered.emit()
+		for i in 3:
+			await get_tree().process_frame
+		var view_now: Dictionary = sides_of.call(view.alerts_placed)
+		var mini_now: Dictionary = sides_of.call(mini.alerts_placed)
+		var grow := Alerts.HOVER_GROW if on else 1.0
+		check(view_now.size() == 4 and view_now.keys().all(func(k: String) -> bool:
+			return is_equal_approx(view_now[k], view_before[k] * (grow if k == "no_ammo" else 1.0))),
+			"hover %s: the map view's icons of the hovered alert grow, no others: %s" % [on, view_now])
+		check(mini_now.size() == 4 and is_equal_approx(mini_now["no_ammo"], mini_before["no_ammo"] * grow)
+			and is_equal_approx(mini_now["attack"], mini_before["attack"]), "hover %s: the minimap's too: %s" % [on, mini_now])
+		ui.alerts._buttons["no_ammo"].mouse_exited.emit()
+		for i in 3:
+			await get_tree().process_frame
+		check(sides_of.call(view.alerts_placed) == view_before, "the button left: the icons as before")
+	Alerts.hover_on = true
+	ui.alerts._buttons["train_path"].mouse_entered.emit()
+	for i in 2:
+		await get_tree().process_frame
+	var arrows: Array = ui.alert_arrows.arrows
+	check(arrows.size() == 1 and arrows[0]["at"].x > ui.alert_arrows.size.x * 0.5 and is_equal_approx(arrows[0]["angle"], PI / 2.0),
+		"over the map too: an arrow on the right to the entity far to the east: %s" % [arrows])
+	ui.alerts._buttons["train_path"].mouse_exited.emit()
 	m.map_si = 3  # as show_surface(3) leaves it, without asking for that surface's tags and pad
 	view._redraw = true
 	for i in 3:
@@ -727,7 +794,7 @@ func _map(ui) -> void:
 	check(view.dialog.is_open() and not view.dialog.editing, "right click opens the create-tag dialog")
 	view.dialog.text_field.text = "Copper"
 	view.dialog._pick("copper-ore")
-	view.dialog._confirm()
+	view.dialog.confirm()
 	var add := sent_one("tag_add")
 	check(add.get("text") == "Copper" and add.get("icon") == ["item", "copper-ore"]
 		and absf(float(add.get("x", 0)) / 256.0 + 20.0) < 0.5 and absf(float(add.get("y", 0)) / 256.0 - 12.0) < 0.5
@@ -737,7 +804,7 @@ func _map(ui) -> void:
 	ui.model.map_tags.append({"id": 77, "position": Vector2(40, 40), "text": "sig", "icon_type": "virtual", "icon_name": "signal-A"})
 	view.edit_tag_at(view.tiles_to_screen(Vector2(40, 40)))
 	view.dialog.text_field.text = "sig2"
-	view.dialog._confirm()
+	view.dialog.confirm()
 	var sig := sent_one("tag_add")
 	check(sig.get("text") == "sig2" and sig.get("icon") == ["virtual", "signal-A"], "editing a signal-icon tag keeps its icon type: %s" % [sig])
 	ui.model.map_tags.pop_back()
@@ -767,8 +834,151 @@ func _map(ui) -> void:
 	check(asked.size() == 1, "the last slot asks for the signal chooser")
 	asked[0].call("fluid", "crude-oil")
 	view.dialog.text_field.text = "Oil"
-	view.dialog._confirm()
+	view.dialog.confirm()
 	check(sent_one("tag_add").get("icon") == ["fluid", "crude-oil"], "a tag takes any signal: %s" % [sent_one("tag_add")])
+	# A4: with the artillery remote held a click fires there (here on a tag) and opens nothing; a drag moves the map.
+	var shooter := PlayerInput.new()
+	shooter.cursor_tool = "artillery"
+	var player_was: Node = view.player
+	view.player = shooter
+	sent()
+	view._gui_input(press)
+	view._gui_input(release)
+	view._gui_input(press2)
+	view._gui_input(release)
+	var shots := sent()
+	var fired: Vector2 = view.screen_to_tiles(press.position)
+	check(shots.size() == 1 and shots.all(func(c: Dictionary) -> bool: return (c.get("t") == "throw" and c.get("item") == "artillery-targeting-remote"
+			and int(c.get("x", 0)) == int(fired.x * 256.0) and int(c.get("y", 0)) == int(fired.y * 256.0))),
+		"A4: a click on the map with the artillery remote fires there, a double click once: %s" % [shots])
+	check(not view.dialog.is_open() and shooter.cursor_tool == "artillery", "A4: no tag dialog, and the remote stays in the hand")
+	var away := InputEventMouseButton.new()  # on the same tag
+	away.button_index = MOUSE_BUTTON_RIGHT
+	away.pressed = true
+	away.position = press.position
+	view._gui_input(away)
+	check(shooter.cursor_tool == "" and not view.dialog.is_open() and sent().is_empty(), "A4: a right click on the map puts the remote away and touches nothing there")
+	shooter.cursor_tool = "artillery"
+	view._gui_input(press)
+	view._gui_input(away)
+	view._gui_input(release)
+	check(shooter.cursor_tool == "" and not view.dialog.is_open() and sent().is_empty(), "A4: put away with the left button down, letting that go opens nothing")
+	away.position = spot
+	shooter.cursor_tool = "artillery"
+	view._gui_input(away)
+	check(shooter.cursor_tool == "" and not view.dialog.is_open() and sent().is_empty(), "A4: nor does it ask for a ghost on an empty spot")
+	shooter.cursor_tool = "artillery"
+	view._gui_input(press)
+	var pull := InputEventMouseMotion.new()
+	pull.button_mask = MOUSE_BUTTON_MASK_LEFT
+	pull.position = press.position + Vector2(60, 0)
+	pull.relative = Vector2(60, 0)
+	view._gui_input(pull)
+	var pulled := release.duplicate() as InputEventMouseButton
+	pulled.position = pull.position
+	view._gui_input(pulled)
+	check(sent().is_empty() and view.centre.x < 0.0, "A4: a drag with it moves the map and fires nothing: %s" % [view.centre])
+	view._gui_input(press)
+	view._gui_input(pull)
+	var back := pull.duplicate() as InputEventMouseMotion
+	back.position = press.position + Vector2(1, 0)
+	back.relative = Vector2(-59, 0)
+	view._gui_input(back)
+	view._gui_input(release)
+	check(sent().is_empty(), "A4: nor does a drag out and back to where it began")
+	view.centre = Vector2.ZERO
+	var si_was: int = ui.model.map_si
+	ui.model.map_si = 99
+	view._gui_input(press)
+	view._gui_input(release)
+	check(sent().is_empty(), "A4: on another surface's map it fires nothing")
+	Bridge.remote_artillery = true
+	view._gui_input(press)
+	view._gui_input(release)
+	Bridge.remote_artillery = false
+	var afar := sent_one("throw")
+	check(afar.get("si") == 99 and afar.get("item") == "artillery-targeting-remote", "A4: with a bridge that takes it, on the surface shown: %s" % [afar])
+	ui.model.map_si = si_was
+	# The remote held: the force's artillery ranges as rings, whatever the turret layer's switch; let go: gone.
+	var turrets_were: bool = bool(view.settings.get_value("map/show_turrets"))
+	ui.model.handle({"t": "chart", "cx": 9, "cy": 9, "n": 1, "pal": [[1, 2, 3]], "px": [0],
+		"ov": [["a", 304 * 256, 304 * 256, 20]]})
+	view.centre = Vector2(304, 304)
+	var window_before := get_window().size
+	get_window().size = Vector2i(1920, 1080)  # (64 x 64 without a screen: a view all inside the ring shows none)
+	await get_tree().process_frame
+	view._process(0.0)
+	await get_tree().process_frame
+	var rings_held: Array = [view.layers.artillery_held, view.layers.rings_drawn]
+	shooter.cursor_tool = ""
+	view._process(0.0)
+	await get_tree().process_frame
+	check(rings_held == [true, 1] and view.layers.artillery_held == false and view.layers.rings_drawn == 0
+		and bool(view.settings.get_value("map/show_turrets")) == turrets_were,
+		"A4: the artillery ranges show while the remote is held: %s, then %d" % [rings_held, view.layers.rings_drawn])
+	ui.model.handle({"t": "chart", "cx": 9, "cy": 9, "n": 0})
+	view.centre = Vector2.ZERO
+	view.player = player_was
+	shooter.free()
+	get_window().size = window_before
+	await get_tree().process_frame
+	# E with the dialog open: an e while its field is typed in, the confirm button once a click beside it ended that.
+	view.edit_tag_at(spot)
+	view.dialog.text_field.text = "Cok"
+	view.dialog.text_field.caret_column = 3
+	sent()
+	var e_key := InputEventKey.new()
+	e_key.physical_keycode = KEY_E
+	e_key.keycode = KEY_E
+	e_key.unicode = 101
+	e_key.pressed = true
+	get_viewport().push_input(e_key)
+	check(view.dialog.text_field.text == "Coke" and view.dialog.is_open() and view.dialog.text_field.has_focus(),
+		"A5: E while typing a tag's name types an e: %s" % view.dialog.text_field.text)
+	for i in 2:
+		await get_tree().process_frame  # (its rows have their places a frame after it opened)
+	var beside := InputEventMouseButton.new()
+	beside.button_index = MOUSE_BUTTON_LEFT
+	beside.pressed = true
+	beside.position = view.dialog.get_global_transform_with_canvas() * Vector2(3, 3)
+	ui._input(beside)
+	check(not view.dialog.text_field.has_focus() and view.dialog.is_open(), "A5: a click beside the field ends the typing")
+	ui.open_research(true)
+	check(not ui.confirm_top() and view.dialog.is_open(), "A5: under another window the tag isn't confirmed")
+	ui.open_research(false)
+	sent()
+	var e_took: bool = ui.confirm_top()
+	check(e_took and sent_one("tag_add").get("text") == "Coke" and not view.dialog.is_open(), "A5: E then confirms: the tag is added")
+	view.edit_tag_at(spot)
+	Settings.set_value("interface", "e_confirms", false, false)
+	check(not ui.confirm_top() and view.dialog.is_open(), "A5: interface/e_confirms off: E confirms nothing")
+	Settings.set_value("interface", "e_confirms", true, false)
+	view.dialog.close()
+	check(not ui.confirm_top(), "A5: with nothing to confirm E goes on")
+	# Deleting a platform asks first; E puts the question away and deletes nothing.
+	var panel_was = ui.platform_windows.panel
+	var platforms := PlatformPanel.new()
+	add_child(platforms)
+	platforms.handle({"t": "plat", "on": 0, "here": "nauvis", "dest": [], "k": 6000, "dl": [], "dt": 18000,
+		"l": [{"i": 2, "n": "Orbiter", "loc": "nauvis", "st": "paused", "sp": 0.0, "pa": 1, "hub": 9}]})
+	ui.platform_windows.panel = platforms
+	ui.platform_windows.ask(2, "Orbiter")
+	var platform_asked: bool = ui.platform_windows.asks()
+	sent()
+	var e_put_away: bool = ui.confirm_top()
+	check(platform_asked and e_put_away and not ui.platform_windows.is_open() and sent_one("plat_del").is_empty(),
+		"E doesn't delete a platform: it puts the question away")
+	ui.platform_windows.panel = panel_was
+	platforms.free()
+	# Esc closes what lies over the map before the map: a window, a building's screen.
+	ui.open_research(true)
+	check(ui.escape() and not ui.research.is_open() and ui.map_open(), "Esc closes a window over the map and leaves the map")
+	ui.screen.unit = 42
+	check(ui.escape() and ui.screen.unit == 0 and ui.map_open(), "and so a building's window opened from the map")
+	ui.open_research(true)
+	view.edit_tag_at(spot)
+	check(ui.escape() and not view.dialog.is_open() and ui.research.is_open() and ui.map_open(), "a tag's window goes before it")
+	ui.open_research(false)
 	# The title bar's Search finds tags by name and a click looks at one.
 	ui.remote_frame.search_requested.emit()
 	view.search_field.text = "base"
@@ -966,7 +1176,7 @@ func _map(ui) -> void:
 		"charts and tags of the shown surface are kept, a late chart of the other is dropped")
 	view.edit_tag_at(view.tiles_to_screen(Vector2(30, 30)))
 	view.dialog.text_field.text = "Here"
-	view.dialog._confirm()
+	view.dialog.confirm()
 	check(int(sent_one("tag_add").get("si", 0)) == 3, "a tag goes on the shown surface")
 	# Factorio's Remote view frame: title bar and Surfaces; no Add tag / Add ping panel (the owner's call).
 	await get_tree().process_frame
@@ -1026,6 +1236,9 @@ func _map(ui) -> void:
 				"the picked building is opened from afar (rv), for the radar and roboport coverage rule: %s" % [opened])
 	view.dialog.close()
 	await _map_train_paths(ui, view, m)
+	key(KEY_ESCAPE)  # the window asked for goes first, it lies over the map
+	await get_tree().process_frame
+	check(ui.screen.unit == 0 and ui.map_open(), "Esc closes the building's window over the map first")
 	key(KEY_ESCAPE)
 	await get_tree().process_frame
 	check(m.map_si == 0 and cache.is_charted(Vector2i(1, -2)) and cache._stash.has(3),
@@ -1087,7 +1300,7 @@ func _menus() -> void:
 	# to download it, fails without a login and says only "unknown error"; its log names the mod.
 	var sync_out := "   4.689 Info ModPortal.cpp:612: Downloading /download/space-exploration-graphics/6a762ff78fa6a8630ec108e9?username=<private>&token=<private> to C:\\Users\\x\\Temp\\data\\temp\\space-exploration-graphics_0.7.7.zip\n   4.890 Info HttpSharedState.cpp:187: Status code: 403\nFailed to sync mods with save: Failed to sync mods, unknown error - check the log file."
 	var missing := ServerLauncher.missing_from_sync(sync_out)
-	check(missing.size() == 1 and missing[0].contains("space-exploration-graphics 0.7.7"),
+	check(missing.size() == 1 and missing[0].contains("space-exploration-graphics_0.7.7.zip"),
 		"a modded save's mod missing from the mods folder is named with its version, not \"unknown error\": %s" % [missing])
 	var data := OS.get_user_data_dir().path_join("ui-test-server")
 	DirAccess.make_dir_recursive_absolute(data.path_join("mods/factorio-3d-bridge"))
@@ -1162,6 +1375,20 @@ func _menus() -> void:
 		and dh_off_ok and dh_slider != null and int(dh_slider.max_value) == Settings.DISTANT_HORIZON_SLIDER_MAX and int(dh_slider.step) == 16
 		and dh_on_text == "128 chunks (4096 tiles)" and dh_q_ok and dh_d_ok,
 		"Graphics > Render distance: the default is the dual split, View distance (full) + Distant horizon 0..512 (%s) [%s]" % [dh_on_text, [manual_chk != null and manual_chk.button_pressed, view != null and int(view.max_value), tints, dh_off_ok, dh_slider != null and int(dh_slider.max_value), dh_q_ok, dh_d_ok]])
+	# How far the ground round the character is explored: Factorio's 5 x 5 unless asked for more.
+	var reveal := find.call("graphics-reveal_radius") as HSlider
+	var reveal_value := find.call("graphics-reveal_radius-value") as Button
+	var reveal_was := reveal_value.text if reveal_value != null else ""
+	if reveal != null:
+		reveal.value = 5
+		reveal.drag_ended.emit(true)
+	check(reveal != null and [int(reveal.min_value), int(reveal.max_value), int(reveal.step)] == [2, 5, 1]
+		and int(Settings.DEFAULTS["graphics"]["reveal_radius"]) == 2 and reveal_was == "2 chunks (5 × 5), as Factorio"
+		and reveal_value.text == "5 chunks (11 × 11)" and int(Settings.get_value("graphics", "reveal_radius")) == 5,
+		"Graphics > Explored around you: 5 x 5 chunks as Factorio, up to 11 x 11 (%s)" % reveal_was)
+	if reveal != null:
+		reveal.value = 2
+		reveal.drag_ended.emit(true)
 	# Far lamp lighting drives main.gd's far lights (the control is back, the key is read).
 	var far_was: bool = bool(Settings.get_value("graphics", "far_lights"))
 	check(far_lamps != null and far_lamps.button_pressed == far_was and bool(Settings.DEFAULTS["graphics"]["far_lights"]),
@@ -1214,7 +1441,7 @@ func _menus() -> void:
 		check((Settings.PRESETS[preset] as Dictionary).keys() == (Settings.PRESETS["high"] as Dictionary).keys(), "the %s preset sets the same settings as High" % preset)
 	# The Graphics cards show each control's description as its tooltip (the Moving belt items row has one).
 	var belt_box: Control = find.call("graphics-belt_updates")
-	check(belt_box != null and belt_box.tooltip_text.begins_with("Max moving belt items"),
+	check(belt_box != null and belt_box.tooltip_text.begins_with("Has no effect by default"),
 		"settings: the Graphics cards give each control its description as a tooltip")
 	var preset_box := find.call("graphics-preset") as OptionButton
 	check(preset_box != null and str(preset_box.get_item_metadata(preset_box.selected)) == Settings.preset_now(), "the Graphics tab shows the preset in use")
@@ -1284,11 +1511,28 @@ func _menus() -> void:
 	Settings.set_value("graphics", "look", "ui-test-own-ao")
 	w.open_tab("Graphics")
 	await get_tree().process_frame
+	var options := find.call("graphics-look") as OptionButton
+	var split := 3 if LooksScript.looks.has(Settings.ZENITH_LOOK) else 2
+	check(options.is_item_separator(0) and options.get_item_text(0) == "Official"
+		and options.get_item_metadata(split - 1) == "factorio" and options.is_item_separator(split)
+		and options.get_item_text(split) == "Add-ons" and options.selected > split
+		and options.get_selected_metadata() == "ui-test-own-ao",
+		"the Look menu groups official choices first and retains the selected add-on across separators")
 	var ssao_box := find.call("graphics-ssao") as CheckBox
 	var clouds_box := find.call("graphics-clouds") as CheckBox
 	check(Settings.look_overrides("ssao") == "Own AO" and ssao_box.disabled and clouds_box.disabled
 		and ssao_box.tooltip_text.begins_with("Set by the Own AO look"),
 		"under a look with its own ambient occlusion and clouds, those rows are greyed out and say where they are set")
+	var look_args := Switches.args()
+	Switches.set_test_args(PackedStringArray(["--look=factorio"]))
+	w.open_tab("Graphics")
+	await get_tree().process_frame
+	var forced_look := find.call("graphics-look") as OptionButton
+	check(forced_look.disabled and forced_look.get_selected_metadata() == "factorio"
+		and not (find.call("graphics-ssao") as CheckBox).disabled
+		and Settings.get_value("graphics", "look") == "ui-test-own-ao",
+		"a forced Factorio launch shows the effective look and retains the saved choice")
+	Switches.set_test_args(look_args)
 	Settings.set_value("graphics", "look", look_was)
 	LooksScript.remove_owner("ui-test")
 	w.open_tab("Graphics")
@@ -1361,12 +1605,12 @@ func _menus() -> void:
 
 	var pack_tiles := find.call("graphics-pack_tiles") as CheckBox
 	var packs_mp: GDScript = load("res://scripts/world/model_packs.gd")
-	check(pack_tiles != null and pack_tiles.button_pressed and packs_mp.tiles_on, "Ground textures from model packs: a tick box, on")
+	check(pack_tiles != null and not pack_tiles.button_pressed and not packs_mp.tiles_on, "Ground textures from model packs: a tick box, off by default")
 	if pack_tiles != null:
-		pack_tiles.button_pressed = false
-		check(not packs_mp.tiles_on and Settings.get_value("graphics", "pack_tiles") == false, "off: packs' tiles left out (model_packs.gd tiles_on)")
 		pack_tiles.button_pressed = true
-		check(packs_mp.tiles_on, "and back on")
+		check(packs_mp.tiles_on and Settings.get_value("graphics", "pack_tiles") == true, "on: packs' tiles used (model_packs.gd tiles_on)")
+		pack_tiles.button_pressed = false
+		check(not packs_mp.tiles_on and Settings.get_value("graphics", "pack_tiles") == false, "and back off")
 	var pack_decor := find.call("graphics-pack_decoratives") as CheckBox
 	check(pack_decor != null and pack_decor.button_pressed and packs_mp.decor_on, "Decoratives from model packs: a tick box, on")
 	if pack_decor != null:
@@ -1520,7 +1764,7 @@ func _menus() -> void:
 	# Hunt: the Mod settings page listed 10 of the bridge's 14 runtime-global settings with a wrong default
 	# for bytes-per-tick, and a text setting only applied on Enter. Against a fake RCON:
 	var fake := GDScript.new()
-	fake.source_code = "extends RefCounted\nvar sent: Array = []\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tsent.append(cmd)\n\tif cmd.contains(\"table_to_json\"):\n\t\treturn \"{}\"\n\treturn \"\"\n"
+	fake.source_code = "extends RefCounted\nvar sent: Array = []\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tsent.append(cmd)\n\tif cmd == \"/f3d-setting\":\n\t\treturn \"{}\"\n\treturn \"\"\n"
 	fake.reload()
 	var rc = fake.new()
 	var ms: Node = SettingsWindow.new()
@@ -1531,7 +1775,7 @@ func _menus() -> void:
 		await get_tree().process_frame
 	var lua_names := ["f3d-surface", "f3d-chunks-per-tick", "f3d-bytes-per-tick", "f3d-max-focus-radius", "f3d-mover-interval",
 		"f3d-mover-rescan", "f3d-detail-radius", "f3d-detail-interval", "f3d-spread-jobs", "f3d-binary-messages", "f3d-starter-kit",
-		"f3d-character-corpses", "f3d-player", "f3d-act-as-player"]
+		"f3d-character-corpses", "f3d-player", "f3d-act-as-player", "f3d-enforce-permissions", "f3d-chat-as-player"]
 	var absent: Array = lua_names.filter(func(n: String) -> bool: return ms.find_child("mod-" + n, true, false) == null)
 	check(absent.is_empty(), "every runtime-global setting of the bridge is on the Mod settings page; missing: %s" % [absent])
 	var bytes := ms.find_child("mod-f3d-bytes-per-tick", true, false) as SpinBox
@@ -1542,9 +1786,50 @@ func _menus() -> void:
 		player.focus_exited.emit()
 		player.focus_exited.emit()
 		await get_tree().process_frame
-		var sets: Array = rc.sent.filter(func(c: String) -> bool: return c.begins_with("/sc settings.global[\"f3d-player\""))
-		check(sets.size() == 1 and sets[0].contains("\"Alice\""), "a text setting applies when the box loses focus, once: %s" % [sets])
+		var sets: Array = rc.sent.filter(func(c: String) -> bool: return c.begins_with("/f3d-setting f3d-player"))
+		check(sets == ["/f3d-setting f3d-player \"Alice\""], "a text setting applies when the box loses focus, once: %s" % [sets])
+		check(not rc.sent.any(func(c: String) -> bool: return c.begins_with("/sc") or c.begins_with("/c")), "without a Lua command, which would end the save's achievements: %s" % [rc.sent])
 	ms.queue_free()
+	# A bridge from before 0.3.4 has no /f3d-setting: read with Lua. A save's first Lua command isn't run and answers nothing: the
+	# page asks before it reads again.
+	var holding := GDScript.new()
+	holding.source_code = "extends RefCounted\nvar last_ok := true\nvar error := \"RCON timed out\"\nvar sent := 0\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tif cmd.begins_with(\"/f3d-setting\"):\n\t\treturn \"Unknown command: f3d-setting\"\n\tif cmd.contains(\"settings.global[\\\"\"):\n\t\treturn \"Cannot execute command.\"\n\tsent += 1\n\treturn \"{}\" if sent > 1 else \"\"\n"
+	holding.reload()
+	var was_layout: int = SettingsWindow.old_settings_layout_override
+	for layout in 2:
+		SettingsWindow.old_settings_layout_override = layout
+		var held: Node = SettingsWindow.new()
+		held.rcon = holding.new()
+		held.start_tab = "Mod settings"
+		add_child(held)
+		for _i in 4:
+			await get_tree().process_frame
+		var read := held.find_child("ReadModSettings", true, false) as Button
+		check(read != null and held.rcon.sent == 1 and held.find_child("mod-f3d-surface", true, false) == null
+			and _texts(held).any(func(s: String) -> bool: return s.contains("achievements")),
+			"mod settings, layout %d: a read Factorio held back asks before it runs Lua in the save" % layout)
+		if read != null:
+			read.pressed.emit()
+			for _i in 4:
+				await get_tree().process_frame
+		check(held.rcon.sent == 2 and held.find_child("mod-f3d-surface", true, false) != null and held.find_child("ReadModSettings", true, false) == null,
+			"mod settings, layout %d: the button reads them" % layout)
+		var chunks := held.find_child("mod-f3d-chunks-per-tick", true, false) as SpinBox
+		if chunks != null:
+			chunks.value += 1
+			await get_tree().process_frame
+		check(_texts(held).any(func(s: String) -> bool: return s.contains("Cannot execute command.")), "mod settings, layout %d: a change the server refuses is said" % layout)
+		held.rcon = holding.new()
+		held.rcon.last_ok = false
+		held.refresh_current_tab()
+		for _i in 4:
+			await get_tree().process_frame
+		check(held.find_child("ReadModSettings", true, false) == null and _texts(held).any(func(s: String) -> bool: return s.contains("RCON timed out")),
+			"mod settings, layout %d: a server that didn't answer is said, not asked about" % layout)
+		held.queue_free()
+	SettingsWindow.old_settings_layout_override = was_layout
+	await _mod_setting_answers()
+	await _other_mod_settings()
 
 	# Factorio's way in the game: one page at a time from the Settings list, titled "<Page> settings"
 	var page: Node = SettingsWindow.new()
@@ -1637,6 +1922,17 @@ func _menus() -> void:
 	check(find.call("controls-rotate-1") != null and _texts(w).has("Basic interaction") and _texts(w).has("Movement"), "controls are grouped like Factorio's")
 	check(find.call("factorio-use_factorio_keys") != null and _texts(w).has("Use the keys set in Factorio"),
 		"#14: Settings → Controls has the switch for Factorio's keys")
+	# The game's mods' hotkeys: a greyed row each, its note saying where it works.
+	const ModShortcuts := preload("res://scripts/ui/factorio/mod_shortcuts.gd")
+	ModShortcuts.handle({"t": "mshort", "part": 1, "parts": 1, "s": {}, "hk": [["m-key", "CONTROL + G", "", ["", "Show the overlay"]]]})
+	w.open_tab("Controls")
+	await get_tree().process_frame
+	var mod_key: Array = w.find_children("*", "Label", true, false).filter(func(l: Label) -> bool: return l.text == "Default: Control + G")
+	check(_texts(w).has("Show the overlay") and mod_key.size() == 1 and mod_key[0].get_theme_color("font_color") == Kit.DISABLED_TEXT
+		and mod_key[0].tooltip_text.contains("Works in Factorio only"), "Settings → Controls lists a mod's hotkey, greyed, with the note")
+	ModShortcuts.clear()
+	w.open_tab("Controls")
+	await get_tree().process_frame
 	# Issue #26: the switch back to Zenith 0.2.2's keys, saved (Factorio's keys are off here: this test reads no
 	# config.ini of the machine's; factorio_keys_test.gd has the rest, the copy's message in both modes too).
 	var old_box := find.call("factorio-" + Controls.OLD_KEYS_SETTING) as CheckBox
@@ -1681,6 +1977,21 @@ func _menus() -> void:
 	await get_tree().process_frame
 	check((find.call("controls-pick_up-1") as Button).tooltip_text.contains("Rotate"), "and the binding says what else uses it")
 	(find.call("ResetControls") as Button).pressed.emit()
+	# A page's "Reset to defaults" puts its settings back, the other pages' stay.
+	Settings.set_value("interface", "show_total_raw", not bool(Settings.DEFAULTS["interface"]["show_total_raw"]))
+	Settings.set_value("camera", "invert_y", true)
+	w.open_tab("Interface")
+	await get_tree().process_frame
+	check(find.call("ResetPage") != null, "Interface settings has Reset to defaults")
+	if find.call("ResetPage") != null:
+		(find.call("ResetPage") as Button).pressed.emit()
+		await get_tree().process_frame
+	check(not Settings.has_value("interface", "show_total_raw") and Settings.has_value("camera", "invert_y"),
+		"reset puts this page's settings back and leaves the Camera's")
+	Settings.reset_value("camera", "invert_y")
+	w.open_tab("Controls")
+	await get_tree().process_frame
+	check(find.call("ResetPage") == null, "Controls keeps only its keys' own reset")
 	check(Settings.keys_for("rotate") == Settings.default_keys("rotate") and not Settings.has_value("controls", "rotate"), "reset puts the defaults back")
 	# Issue #26: Copy keys from Factorio, against a fixture config.ini (factorio_keys_test.gd has the rest).
 	var ini_file := ProjectSettings.globalize_path("user://copy-keys/config.ini")
@@ -1699,7 +2010,7 @@ func _menus() -> void:
 		if str(t).contains("Read from:"):
 			said = str(t)
 	check(Settings.keys_for("enter_vehicle")[0] == KEY_TAB and said.contains("Enter/leave vehicle: Tab") and said.contains("Pipette tool: Middle-click (a mouse button")
-		and said.contains("zoom-out: J (Zenith has no key") and said.contains(ini_file) and w.find_child("Message", true, false) != null,
+		and said.contains("Zoom out: J") and said.contains(ini_file) and w.find_child("Message", true, false) != null,
 		"#26: the copy takes Factorio's TAB over Zenith's saved G and says what it copied, skipped and read: %s" % said)
 	# A config.ini with nothing changed in Factorio: its "; " default lines are the keys, and the copy says so.
 	(w.find_child("Message", true, false) as Node).free()
@@ -1833,6 +2144,7 @@ func _menus() -> void:
 	mods.queue_free()
 	Settings.reset_value("factorio", "server_data")
 	await _issue_folders_and_install()
+	_two_saves_folders_up()
 	_bug_report()
 	_user_data_layout()
 	await _addons_and_packs_out_of_settings()
@@ -1842,8 +2154,340 @@ func _menus() -> void:
 	await _settings_search_tests()
 
 
+## U7: every mod's settings on the Mod settings page, against a fake server that lists two mods' (two rows a page), takes a
+## write only as a Lua command, and holds back the save's first one as Factorio does.
+func _other_mod_settings() -> void:
+	var OtherMods = SettingsWindow.OtherModSettings
+	var fake := GDScript.new()
+	fake.source_code = """extends RefCounted
+var sent: Array = []
+var last_ok := true
+var error := ""
+var held := true
+var rows := [
+	{"n": "aa-fast", "m": "aa-mod", "k": "map", "t": "bool", "d": true, "v": true},
+	{"n": "aa-tag", "m": "aa-mod", "k": "map", "t": "string", "d": "x", "v": "x"},
+	{"n": "f3d-player", "m": "factorio-3d-bridge", "k": "map", "t": "string", "d": "", "v": ""},
+	{"n": "zz-count", "m": "zz-mod", "k": "map", "t": "int", "d": 5, "v": 5, "min": 1, "max": 9, "ln": ["", "How many"]},
+	{"n": "zz-mode", "m": "zz-mod", "k": "map", "t": "string", "d": "slow", "v": "slow", "a": ["slow", "fast"]},
+	{"n": "zz-mine", "m": "zz-mod", "k": "player", "t": "double", "d": 0.5, "v": 0.5},
+	{"n": "zz-start", "m": "zz-mod", "k": "startup", "t": "bool", "d": false, "v": false},
+]
+var player := 3
+func is_open() -> bool:
+	return true
+func lua() -> Array:
+	return sent.filter(func(c: String) -> bool: return c.begins_with("/sc"))
+func run(_t, cmd: String) -> String:
+	sent.append(cmd)
+	if cmd == "/f3d-setting":
+		return "{}"
+	if cmd.begins_with("/f3d-setting list "):
+		var from := int(cmd.get_slice(" ", 2)) - 1
+		return JSON.stringify({"n": rows.size(), "l": rows.slice(from, from + 2), "p": "Alice", "pi": player} if player > 0 else {"n": rows.size(), "l": rows.slice(from, from + 2)})
+	if cmd.begins_with("/f3d-setting get "):
+		for r in rows:
+			if r["n"] == cmd.get_slice(" ", 2):
+				return JSON.stringify(r)
+	if cmd.begins_with("/sc"):
+		if held:
+			held = false
+			return ""
+		if cmd.contains("zz-mode"):
+			return "Not that one"
+		for r in rows:
+			if cmd.contains(r["n"]):
+				var from := cmd.find("json_to_table(") + 14
+				r["v"] = JSON.parse_string(JSON.parse_string(cmd.substr(from, cmd.find(")[1]") - from)))[0]
+				if r["n"] == "zz-count":
+					r["v"] = mini(int(r["v"]), 8)
+		return "__zran"
+	return ""
+"""
+	fake.reload()
+	var was_layout: int = SettingsWindow.old_settings_layout_override
+	for layout in 2:
+		SettingsWindow.old_settings_layout_override = layout
+		OtherMods.new_game()
+		var rc = fake.new()
+		var w: Node = SettingsWindow.new()
+		w.rcon = rc
+		w.start_tab = "Mod settings"
+		add_child(w)
+		for _i in 6:
+			await get_tree().process_frame
+		var at := "other mods' settings, layout %d: " % layout
+		var get_control := func(name: String) -> Control: return w.find_child("mod-" + name, true, false) as Control
+		var fast := get_control.call("aa-fast") as CheckBox
+		var count := get_control.call("zz-count") as SpinBox
+		var mode := get_control.call("zz-mode") as OptionButton
+		var mine := get_control.call("zz-mine") as LineEdit
+		var start := get_control.call("zz-start") as CheckBox
+		check(fast != null and count != null and int(count.max_value) == 9 and mode != null and mode.item_count == 2 and mine != null and start != null,
+			at + "a checkbox, a number box, a dropdown and a text box from pages of two")
+		if fast == null or count == null or mode == null or mine == null or start == null:
+			w.queue_free()
+			continue
+		# Factorio's three tabs: Startup, Map, Per player, opened on Map.
+		var tabs := w.find_child("ModTabs", true, false) as Control
+		var order: Array = tabs.get_children().map(func(b: Node) -> String: return str(b.name)) if tabs != null else []
+		check(order == ["ModTab_startup", "ModTab_map", "ModTab_player"] and fast.is_visible_in_tree() and not mine.is_visible_in_tree()
+			and not start.is_visible_in_tree(), at + "three tabs, Map open: %s" % [order])
+		if tabs != null:
+			(tabs.get_node("ModTab_startup") as Button).pressed.emit()
+			check(start.is_visible_in_tree() and not fast.is_visible_in_tree(), at + "the Startup tab shows only Startup")
+			(tabs.get_node("ModTab_map") as Button).pressed.emit()
+		check(start.disabled and not fast.disabled and _texts(w).any(func(s: String) -> bool: return s.contains("Change them in Factorio's main menu")),
+			at + "Startup is only shown, with where to change it")
+		check(_texts(w).has("How many") and w.find_children("mod-f3d-player*", "LineEdit", true, false).size() == 1, at + "the mod's own name; the bridge's map settings once")
+		# The first change asks, and sends nothing before the yes.
+		fast.button_pressed = false
+		var warning := w.find_child("ModSettingWarning", true, false)
+		check(warning != null and rc.lua().is_empty() and _texts(warning).any(func(s: String) -> bool: return s.contains("achievements off in this save for good")),
+			at + "the first change warns, nothing is sent yet: %s" % [rc.lua()])
+		var plain: Array = load("res://tests/menu_look.gd").call("missing", warning) if warning != null else ["no warning"]
+		check(plain.is_empty(), at + "the warning has the menus' frame, buttons and text: %s" % [plain])
+		(w.find_child("Cancel", true, false) as Button).pressed.emit()
+		await get_tree().process_frame
+		check(fast.button_pressed and rc.lua().is_empty() and w.find_child("ModSettingWarning", true, false) == null, at + "Cancel puts the control back and sends nothing")
+		fast.button_pressed = false
+		(w.find_child("ChangeAnyway", true, false) as Button).pressed.emit()
+		await get_tree().process_frame
+		check(rc.lua().size() == 2 and rc.lua()[0] == rc.lua()[1] and str(rc.lua()[0]).contains("settings.global[\"aa-fast\"]") and rc.rows[0]["v"] == false
+			and not fast.button_pressed, at + "after the yes the held back command is sent again: %s" % [rc.lua()])
+		# No second question; what the mod made of the value is shown.
+		count.value = 9
+		await get_tree().process_frame
+		check(w.find_child("ModSettingWarning", true, false) == null and rc.lua().size() == 3 and int(count.value) == 8, at + "the next change goes at once, the value the mod corrected shows: %s" % count.value)
+		var tag := get_control.call("aa-tag") as LineEdit
+		tag.text = "a\"b\\c]] end"
+		tag.text_submitted.emit(tag.text)
+		tag.focus_exited.emit()
+		await get_tree().process_frame
+		check(rc.rows[1]["v"] == "a\"b\\c]] end" and rc.lua().size() == 4, at + "quotes, backslashes and brackets arrive as typed, once: %s" % rc.rows[1]["v"])
+		mine.text = "0.25"
+		mine.focus_exited.emit()
+		await get_tree().process_frame
+		check(str(rc.lua()[-1]).contains("settings.get_player_settings(3)[\"zz-mine\"]") and rc.rows[5]["v"] == 0.25, at + "a per-player one is the player's: %s" % rc.lua()[-1])
+		mode.select(1)
+		mode.item_selected.emit(1)
+		await get_tree().process_frame
+		check(mode.selected == 0 and _texts(w).has("Not that one"), at + "a refused change is said and the control goes back")
+		# A whole number typed outside the limits; the arrows stop at them.
+		var lua_before: int = rc.lua().size()
+		count.get_line_edit().text = "500"
+		count.get_line_edit().text_changed.emit("500")
+		count.apply()
+		await get_tree().process_frame
+		check(rc.lua().size() == lua_before and int(count.value) == 8 and count.get_line_edit().text == "8" and _texts(w).has("500 isn't a number from 1 to 9."),
+			at + "500 isn't made 9 and written: %s %s" % [count.value, rc.lua().slice(lua_before)])
+		rc.rows[3]["v"] = 5
+		count.value = 0  # (as an arrow would)
+		await get_tree().process_frame
+		check(rc.lua().size() == lua_before + 1 and int(rc.rows[3]["v"]) == 1 and int(count.value) == 1, at + "an arrow stops at the limit: %s" % count.value)
+		# Lua held back again without a question just answered: another save. It asks again.
+		rc.held = true
+		var before: int = rc.lua().size()
+		fast.button_pressed = true
+		await get_tree().process_frame
+		check(rc.lua().size() == before + 1 and w.find_child("ModSettingWarning", true, false) != null, at + "a save the yes wasn't for is asked about")
+		w.queue_free()
+		await get_tree().process_frame
+		# A save without a player: one line.
+		var lone = fake.new()
+		lone.player = 0
+		var w2: Node = SettingsWindow.new()
+		w2.rcon = lone
+		w2.start_tab = "Mod settings"
+		add_child(w2)
+		for _i in 6:
+			await get_tree().process_frame
+		check(w2.find_child("mod-zz-mine", true, false) == null and _texts(w2).any(func(s: String) -> bool: return s.contains("no player of this save")), at + "Per player without a player is one line")
+		# Text still being typed when the page is left asks first; the page stays for the answer.
+		var left := [0]
+		w2.closed.connect(func() -> void: left[0] += 1)
+		var typing := w2.find_child("mod-aa-tag", true, false) as LineEdit
+		typing.grab_focus()
+		typing.text = "half"
+		w2._close()
+		check(left[0] == 0 and w2.find_child("ModSettingWarning", true, false) != null, at + "Back with a changed text box asks before the page closes")
+		w2._other_mods.answer(false)
+		var number := w2.find_child("mod-zz-count", true, false) as SpinBox
+		number.get_line_edit().grab_focus()
+		number.get_line_edit().text = "70"
+		number.get_line_edit().text_changed.emit("70")
+		w2._close()
+		check(left[0] == 0 and not w2._other_mods.prompt_open() and int(number.value) == 5 and _texts(w2).has("70 isn't a number from 1 to 9."),
+			at + "a number outside the limits keeps the page open and is said: %s" % number.value)
+		await get_tree().process_frame
+		number.get_line_edit().grab_focus()
+		number.get_line_edit().text = "7"
+		w2._close()
+		check(left[0] == 0 and w2._other_mods.prompt_open(), at + "so does a changed number box")
+		await get_tree().process_frame
+		w2._other_mods.answer(false)
+		await get_tree().process_frame
+		w2._close()
+		check(left[0] == 1 and typing.text == "x" and lone.lua().is_empty(), at + "after Cancel Back closes, nothing was sent")
+		w2.queue_free()
+		# The page is closed while a change is under way: a refusal is said in the game.
+		var late := GDScript.new()
+		late.source_code = """extends RefCounted
+var of
+var last_ok := true
+var error := ""
+func run(t, cmd: String) -> String:
+	await t.process_frame
+	return of.run(t, cmd)
+"""
+		late.reload()
+		for held_back: bool in [false, true]:
+			var told: Array = []
+			var w5: Node = SettingsWindow.new()
+			w5.rcon = fake.new()
+			w5.tell = func(text: String) -> void: told.append(text)
+			w5.start_tab = "Mod settings"
+			add_child(w5)
+			for _i in 6:
+				await get_tree().process_frame
+			var slow = late.new()
+			slow.of = w5.rcon
+			slow.of.held = held_back
+			w5._other_mods.rcon = slow
+			OtherMods.lua_allowed = true
+			var mode5 := w5.find_child("mod-zz-mode", true, false) as OptionButton
+			mode5.select(1)
+			mode5.item_selected.emit(1)
+			w5.queue_free()
+			for _i in 6:
+				await get_tree().process_frame
+			check(told == ["The setting wasn't changed (zz-mode): %s" % ("Factorio didn't run the command." if held_back else "Not that one")],
+				at + "refused after the page was closed (held back: %s): %s" % [held_back, told])
+			check(OtherMods._under_way.is_empty() and not OtherMods._writing, at + "and nothing is left under way")
+		# Another PC's RCON answers for that PC's player: this client's own are shown instead, read only.
+		var host = fake.new()
+		var here = fake.new()
+		here.player = 4
+		here.rows[5]["v"] = 0.75
+		var w4: Node = SettingsWindow.new()
+		w4.rcon = host
+		w4.rcon_shared = true
+		w4.ask_bridge = func(command: String) -> Array: return [true, here.run(null, command)]
+		w4.start_tab = "Mod settings"
+		add_child(w4)
+		for _i in 6:
+			await get_tree().process_frame
+		var theirs := w4.find_child("mod-zz-mine", true, false) as LineEdit
+		var shared_map := w4.find_child("mod-aa-fast", true, false) as CheckBox
+		check(theirs != null and theirs.text == "0.75" and not theirs.editable and shared_map != null and not shared_map.disabled,
+			at + "over another PC's RCON this client's own per-player values show, read only")
+		w4.queue_free()
+		# Without RCON the bridge still lists them: all greyed.
+		var bridge = fake.new()
+		var w3: Node = SettingsWindow.new()
+		w3.ask_bridge = func(command: String) -> Array: return [true, bridge.run(null, command)]
+		w3.start_tab = "Mod settings"
+		add_child(w3)
+		for _i in 6:
+			await get_tree().process_frame
+		var greyed := w3.find_child("mod-aa-fast", true, false) as CheckBox
+		var own := w3.find_child("mod-f3d-player", true, false) as LineEdit
+		check(greyed != null and greyed.disabled and own != null and not own.editable and bridge.lua().is_empty(), at + "without RCON they are shown greyed")
+		w3.queue_free()
+		await get_tree().process_frame
+	var index: Array = SettingsWindow.collect_search_index()
+	check(index.any(func(e: Dictionary) -> bool: return e["title"] == "How many" and e["tab"] == "Mod settings"), "other mods' settings: the settings search finds them once listed")
+	Switches.set_test_args(PackedStringArray(["--mod-settings=own"]))
+	var plain: Node = SettingsWindow.new()
+	plain.rcon = fake.new()
+	plain.start_tab = "Mod settings"
+	add_child(plain)
+	for _i in 6:
+		await get_tree().process_frame
+	check(plain.find_child("mod-aa-fast", true, false) == null and plain.find_child("mod-f3d-player", true, false) != null, "--mod-settings=own: only the bridge's own")
+	Switches.reset_cache()
+	plain.queue_free()
+	OtherMods.new_game()
+	SettingsWindow.old_settings_layout_override = was_layout
+	await get_tree().process_frame
+
+
 func _tip_has(c: Control, word: String) -> bool:
 	return c.tooltip_text.contains(word) or (c.get_parent() is Control and (c.get_parent() as Control).tooltip_text.contains(word))
+
+
+func _check_grass_options(w: Node) -> void:
+	var menu := w.find_child("graphics-grass_3d", true, false) as OptionButton
+	check(menu != null and menu.is_visible_in_tree(), "graphics layout: 3D grass is visible")
+	if menu == null:
+		return
+	var had := Settings.has_value("graphics", "grass_3d")
+	var before := str(Settings.get_value("graphics", "grass_3d"))
+	var previous := menu.selected
+	var choices := {}
+	for i in menu.item_count:
+		choices[menu.get_item_metadata(i)] = i
+	var ranges := {"extended": 96, "horizon": 160}
+	for mode: String in ranges:
+		var index := int(choices.get(mode, -1))
+		if index >= 0:
+			menu.select(index)
+			menu.item_selected.emit(index)
+		check(index >= 0 and menu.get_item_text(index) == "%d tiles, with wind" % ranges[mode]
+			and Settings.get_value("graphics", "grass_3d") == mode,
+			"graphics layout: 3D grass saves the %d tile option" % ranges[mode])
+	menu.select(previous)
+	if had:
+		Settings.set_value("graphics", "grass_3d", before)
+	else:
+		Settings.reset_value("graphics", "grass_3d")
+
+
+func _check_graphics_pages(w: Node) -> void:
+	var nav := w.find_child("GraphicsNav", true, false) as HBoxContainer
+	var top := w.find_child("GraphicsTopBar", true, false) as Control
+	var pages := [
+		["display", "Display", "Graphics", ["display", "frames", "scaling", "accessibility"]],
+		["world", "World & models", "GraphicsWorld", ["distances", "world", "packs"]],
+		["effects", "Lighting & effects", "GraphicsEffects", ["lighting", "atmosphere", "smoke", "pollution", "combat"]],
+		["performance", "Performance", "GraphicsPerformance", ["detail", "items", "performance"]],
+	]
+	var visible_tabs := 0
+	if nav != null:
+		for tab: Button in nav.get_children():
+			if tab.is_visible_in_tree():
+				visible_tabs += 1
+	check(visible_tabs == 4 and top != null and top.is_visible_in_tree(),
+		"graphics layout: top bar and four tabs without a shader add-on")
+	for page: Array in pages:
+		var button := w.find_child("graphics-page-" + str(page[0]), true, false) as Button
+		check(button != null and button.is_visible_in_tree() and button.text == page[1],
+			"graphics layout: tab for " + str(page[1]))
+		if button == null:
+			continue
+		if page[0] != "display":
+			button.pressed.emit()
+		var prefix := str(page[2])
+		var cols := w.find_child(prefix + "Columns", true, false) as HBoxContainer
+		var correct := button.button_pressed and cols != null and cols.is_visible_in_tree() and cols.get_child_count() == 3
+		for i in 3:
+			correct = correct and cols.find_child(prefix + "Col%d" % i, false, false) is VBoxContainer
+		for id: String in page[3]:
+			var card: Control = cols.find_child("graphics-cat-" + id, true, false) as Control if cols != null else null
+			var more := w.find_child("graphics-more-" + id, true, false) as Button
+			correct = correct and card != null and card.is_visible_in_tree() and more != null \
+				and more.visible == (id in ["distances", "performance"])
+		for other: Array in pages:
+			if other[0] != page[0]:
+				var other_cols := w.find_child(str(other[2]) + "Columns", true, false) as Control
+				correct = correct and other_cols != null and not other_cols.is_visible_in_tree()
+		check(correct, "graphics layout: only %s is shown with its three columns, cards and expected drawers" % page[1])
+		if page[0] == "world":
+			_check_grass_options(w)
+			var terrain := w.find_child("graphics-primary-world", true, false) as Control
+			var models := w.find_child("graphics-decor_models", true, false) as CheckBox
+			check(terrain != null and models != null and terrain.is_ancestor_of(models) and models.is_visible_in_tree(),
+				"graphics layout: World & models exposes 3D decorative models without opening More")
 
 
 func _graphics_settings_layout() -> void:
@@ -1857,26 +2501,18 @@ func _graphics_settings_layout() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 
-	var cols_box := w.find_child("GraphicsColumns", true, false) as HBoxContainer
-	var has_three_cols := cols_box != null and cols_box.get_child_count() == 3
-	for i in 3:
-		has_three_cols = has_three_cols and cols_box.find_child("GraphicsCol%d" % i, false, false) is VBoxContainer
-	var cat_ids := ["display", "performance", "distances", "world", "lighting", "accessibility"]
-	var cats_ok := true
-	for id in cat_ids:
-		cats_ok = cats_ok and w.find_child("graphics-cat-" + id, true, false) != null
-	check(w.find_child("GraphicsTopBar", true, false) != null and has_three_cols and cats_ok,
-		"graphics layout: 3 columns, top bar, and all 6 category cards are present")
+	_check_graphics_pages(w)
 
 	var gfx_pane: Vector2 = w._pane_frame.custom_minimum_size
 	w.open_tab("Sound")
 	await get_tree().process_frame
+	check(not (w.find_child("GraphicsNav", true, false) as Control).visible, "graphics layout: navigation stays off Sound")
 	var sound_pane: Vector2 = w._pane_frame.custom_minimum_size
 	w.open_tab("Graphics")
 	await get_tree().process_frame
 	var restored_pane: Vector2 = w._pane_frame.custom_minimum_size
-	check(gfx_pane.x > sound_pane.x and gfx_pane.y > sound_pane.y and restored_pane.is_equal_approx(gfx_pane),
-		"graphics layout: Graphics pane (%.0f x %.0f) is larger/squarer than Sound (%.0f x %.0f)" % [
+	check(gfx_pane.x > sound_pane.x and restored_pane.is_equal_approx(gfx_pane),
+		"graphics layout: returning from Sound restores the wider Graphics pane (%.0f x %.0f vs %.0f x %.0f)" % [
 			gfx_pane.x, gfx_pane.y, sound_pane.x, sound_pane.y])
 
 	var vp_fhd := SubViewport.new()
@@ -1889,11 +2525,10 @@ func _graphics_settings_layout() -> void:
 	await get_tree().process_frame
 	var fhd_pane: Vector2 = wf._pane_frame.custom_minimum_size
 	var fhd_size: Vector2 = (wf as Control).size
-	var fhd_ratio: float = fhd_size.x / maxf(1.0, fhd_size.y)
-	check(fhd_pane.is_equal_approx(Kit.pxv(1080, 880))
-		and fhd_size.x <= float(vp_fhd.size.x) + 1.0 and fhd_size.y <= float(vp_fhd.size.y) + 1.0 and fhd_ratio <= 1.35,
-		"graphics layout: at 1920x1080 keeps full square pane (%.0f x %.0f), ratio %.2f, window (%.0f x %.0f)" % [
-			fhd_pane.x, fhd_pane.y, fhd_ratio, fhd_size.x, fhd_size.y])
+	check(fhd_pane.is_equal_approx(Kit.pxv(1080, 468))
+		and fhd_size.x <= float(vp_fhd.size.x) + 1.0 and fhd_size.y <= float(vp_fhd.size.y) + 1.0,
+		"graphics layout: at 1920x1080 the compact pane (%.0f x %.0f) and window (%.0f x %.0f) fit" % [
+			fhd_pane.x, fhd_pane.y, fhd_size.x, fhd_size.y])
 	vp_fhd.queue_free()
 
 	var vp_hd := SubViewport.new()
@@ -1906,22 +2541,24 @@ func _graphics_settings_layout() -> void:
 	await get_tree().process_frame
 	var hd_pane: Vector2 = wh._pane_frame.custom_minimum_size
 	var hd_size: Vector2 = (wh as Control).size
-	check(hd_size.x <= float(vp_hd.size.x) + 1.0 and hd_size.y <= float(vp_hd.size.y) + 1.0 and hd_pane.y < float(Kit.px(880)),
-		"graphics layout: at 1280x720 clamps pane height (%.0f x %.0f) so window (%.0f x %.0f) fits" % [
+	check(hd_size.x <= float(vp_hd.size.x) + 1.0 and hd_size.y <= float(vp_hd.size.y) + 1.0 and hd_pane.y <= float(Kit.px(468)),
+		"graphics layout: at 1280x720 the pane (%.0f x %.0f) and window (%.0f x %.0f) fit" % [
 			hd_pane.x, hd_pane.y, hd_size.x, hd_size.y])
+	vp_hd.size = Vector2i(Kit.px(1280), Kit.px(640))
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(wh._pane_frame.custom_minimum_size.y < Kit.px(468), "graphics layout: a shorter viewport clamps the pane height")
 	vp_hd.queue_free()
 
-	var more_cats := ["display", "performance", "distances", "world", "lighting"]
+	var more_cats := ["performance", "distances"]
 	var collapsed_ok := true
 	for id in more_cats:
 		var mbtn := w.find_child("graphics-more-" + id, true, false) as Button
 		var mwrap := w.find_child("graphics-advanced-" + id, true, false) as Control
 		collapsed_ok = collapsed_ok and mbtn != null and mbtn.visible and mbtn.text.begins_with("More (") and mwrap != null and not mwrap.visible
-	var access_btn := w.find_child("graphics-more-accessibility", true, false) as Button
-	check(collapsed_ok and access_btn != null and not access_btn.visible,
-		"graphics layout: categories with granular settings show collapsed More buttons, accessibility hides it")
+	check(collapsed_ok, "graphics layout: distance and performance drawers start collapsed")
 
-	var collapsed_keys := [
+	var required_keys := [
 		"screen", "upscaler_sharpness", "minimize_on_focus_loss",
 		"lod_distance", "server_first", "merge_far", "merged_materials", "animate_mod_buildings", "chunk_disk_cache", "render_thread",
 		"distant_horizon_quality", "distant_horizon_dropoff", "distant_horizon_glow", "distant_horizon_shots",
@@ -1929,16 +2566,18 @@ func _graphics_settings_layout() -> void:
 		"shadow_distance", "pack_shading", "pack_tiles", "pack_decoratives", "decor_models",
 	]
 	var missing_keys: Array = []
-	for k in collapsed_keys:
+	for k in required_keys:
 		if w.find_child("graphics-" + k, true, false) == null:
 			missing_keys.append(k)
-	check(missing_keys.is_empty(), "graphics layout: all More-drawer controls remain discoverable while collapsed (%s)" % [missing_keys])
+	check(missing_keys.is_empty(), "graphics layout: all controls remain discoverable across pages (%s)" % [missing_keys])
 	check(w.find_child("graphics-texture_metal", true, false) == null and not Settings.DEFAULTS["graphics"].has("texture_metal"),
 		"graphics layout: Metal on textured models (texture_metal) setting removed")
 
 	var dist_btn := w.find_child("graphics-more-distances", true, false) as Button
 	var perf_btn := w.find_child("graphics-more-performance", true, false) as Button
+	(w.find_child("graphics-page-world", true, false) as Button).pressed.emit()
 	dist_btn.button_pressed = true
+	(w.find_child("graphics-page-performance", true, false) as Button).pressed.emit()
 	perf_btn.button_pressed = true
 	await get_tree().process_frame
 	var dist_wrap := w.find_child("graphics-advanced-distances", true, false) as Control
@@ -1950,7 +2589,7 @@ func _graphics_settings_layout() -> void:
 	perf_btn = w.find_child("graphics-more-performance", true, false) as Button
 	dist_wrap = w.find_child("graphics-advanced-distances", true, false) as Control
 	perf_wrap = w.find_child("graphics-advanced-performance", true, false) as Control
-	var persisted_ok := dist_wrap.visible and perf_wrap.visible and dist_btn.text == "Less" and perf_btn.text == "Less"
+	var persisted_ok := dist_wrap.visible and perf_wrap.is_visible_in_tree() and dist_btn.text == "Less" and perf_btn.text == "Less"
 
 	var cache_was: Variant = Settings.get_value("graphics", "chunk_disk_cache")
 	var cache_had: bool = Settings.has_value("graphics", "chunk_disk_cache")
@@ -1961,10 +2600,29 @@ func _graphics_settings_layout() -> void:
 	if not cache_had:
 		Settings.reset_value("graphics", "chunk_disk_cache")
 
+	(w.find_child("graphics-page-world", true, false) as Button).pressed.emit()
+	check(dist_wrap.is_visible_in_tree() and not perf_wrap.is_visible_in_tree(),
+		"graphics layout: returning to World & models restores the open distance drawer")
 	var pack_tiles_box := w.find_child("graphics-pack_tiles", true, false) as CheckBox
 	var packs_mp: GDScript = load("res://scripts/world/model_packs.gd")
 	var pt_was := bool(Settings.get_value("graphics", "pack_tiles"))
 	var pt_had := Settings.has_value("graphics", "pack_tiles")
+	var pt_note := w.find_child("PackTilesNote", true, false) as Label
+	if not pt_had:
+		# Nobody has chosen: the box and a line under it follow the look's own pack (Placeholders stands in for one).
+		check(not pack_tiles_box.button_pressed and pt_note != null and not pt_note.visible, "pack ground by the look: off, no line, with a look that brings none")
+		packs_mp.set_look_pack_ids(["builtin:placeholders"] as Array[String])
+		w._show_pack_tiles()
+		check(packs_mp.tiles_on and pack_tiles_box.button_pressed and pt_note.visible and pt_note.text.begins_with("On because of the ") and pt_note.text.ends_with(" look"),
+			"pack ground by the look: ticked, \"%s\"" % pt_note.text)
+		pack_tiles_box.button_pressed = false
+		w._show_pack_tiles()
+		check(not packs_mp.tiles_on and not pack_tiles_box.button_pressed and not pt_note.visible and Settings.pack_tiles_chosen(), "pack ground unticked by hand: a choice, the line goes")
+		Settings.reset_value("graphics", "pack_tiles")
+		check(packs_mp.tiles_on, "pack ground: no choice again, the look's")
+		packs_mp.set_look_pack_ids([] as Array[String])
+		w._show_pack_tiles()
+		check(not packs_mp.tiles_on and not pack_tiles_box.button_pressed and not pt_note.visible, "pack ground by the look: off again with another look")
 	pack_tiles_box.button_pressed = false
 	var pt_off: bool = (not bool(packs_mp.tiles_on) and Settings.get_value("graphics", "pack_tiles") == false)
 	pack_tiles_box.button_pressed = true
@@ -1991,6 +2649,8 @@ func _graphics_settings_layout() -> void:
 	var decor_mdl_box := w.find_child("graphics-decor_models", true, false) as CheckBox
 	var dm_was := bool(Settings.get_value("graphics", "decor_models"))
 	var dm_had := Settings.has_value("graphics", "decor_models")
+	# (Off by default: unticking an unticked box says nothing, so it is ticked first.)
+	decor_mdl_box.button_pressed = true
 	decor_mdl_box.button_pressed = false
 	var dm_off: bool = (not bool(packs_mp.decor_models_on) and Settings.get_value("graphics", "decor_models") == false)
 	decor_mdl_box.button_pressed = true
@@ -2002,13 +2662,15 @@ func _graphics_settings_layout() -> void:
 		"graphics layout: 3D decorative models toggles ModelPacks.decor_models_on (%s %s)" % [dm_off, dm_on])
 
 	dist_btn.button_pressed = false
+	(w.find_child("graphics-page-performance", true, false) as Button).pressed.emit()
 	perf_btn.button_pressed = false
 	await get_tree().process_frame
-	var closed_ok := not dist_wrap.visible and not perf_wrap.visible and dist_btn.text == "More (5)" and perf_btn.text == ("More (8)" if OS.get_name() == "Windows" else "More (7)")
+	var closed_ok := not dist_wrap.visible and not perf_wrap.visible and dist_btn.text == "More (5)" and perf_btn.text == ("More (2)" if OS.get_name() == "Windows" else "More (1)")
 	check(opened_ok and persisted_ok and closed_ok and cache_changed,
 		"graphics layout: More buttons toggle and persist across rebuilds, chunk_disk_cache updates Setting (%s %s %s %s, buttons %s/%s)" % [
 			opened_ok, persisted_ok, closed_ok, cache_changed, dist_btn.text, perf_btn.text])
 
+	(w.find_child("graphics-page-effects", true, false) as Button).pressed.emit()
 	var PlumeStyleScript: GDScript = load("res://scripts/fx/plume_style.gd")
 	var base_smoke_keys := ["smoke_plumes", "smoke_amount", "smoke_rise_speed", "smoke_distance"]
 	var extra_fx_keys := ["vehicle_exhaust", "smog_particles"]
@@ -2023,7 +2685,7 @@ func _graphics_settings_layout() -> void:
 		base_shown = base_shown and bool(row_vis.call(k))
 	for k in extra_fx_keys:
 		base_shown = base_shown and bool(row_vis.call(k))
-	check(base_shown, "graphics layout: World & Atmosphere shows base smoke, vehicle exhaust, and smog particle controls")
+	check(base_shown, "graphics layout: Lighting & effects shows base smoke, vehicle exhaust, and smog particle controls")
 
 	var shot_dir := OS.get_environment("ZENITH_SETTINGS_SHOT_DIR")
 	if shot_dir != "" and DisplayServer.get_name() != "headless":
@@ -2127,7 +2789,9 @@ func _graphics_settings_layout() -> void:
 	add_child(legacy_w)
 	await get_tree().process_frame
 	var legacy_texts: Array = _texts(legacy_w)
+	_check_grass_options(legacy_w)
 	check(legacy_w.find_child("GraphicsColumns", true, false) == null
+		and not (legacy_w.find_child("GraphicsNav", true, false) as Control).visible
 		and legacy_texts.has("General") and legacy_texts.has("Advanced")
 		and legacy_w._pane_frame.custom_minimum_size.x <= sound_pane.x + 1.0,
 		"graphics layout: old layout fallback restores single-column General/Advanced view")
@@ -2149,7 +2813,7 @@ func _settings_tabs_layout() -> void:
 	check(not SettingsWindow.use_old_settings_layout(), "settings layout: the card layout by default (no --settings-layout=old)")
 	check(not SettingsWindow.use_old_settings_more(), "Q16/Q17: Sound and Interface unfold all settings by default (no --settings-more=old)")
 	var fake := GDScript.new()
-	fake.source_code = "extends RefCounted\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tif cmd.contains(\"table_to_json\"):\n\t\treturn \"{}\"\n\treturn \"\"\n"
+	fake.source_code = "extends RefCounted\nfunc is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tif cmd == \"/f3d-setting\":\n\t\treturn \"{}\"\n\treturn \"\"\n"
 	fake.reload()
 	var tabs: Array = SettingsWindow.TABS.filter(func(t: String) -> bool: return t != "Graphics")
 	var names: Array = [{}, {}]  # [old, new]: tab -> {control name: true}
@@ -2177,6 +2841,13 @@ func _settings_tabs_layout() -> void:
 					"settings layout: %s builds in columns of category cards on the wide pane (%d columns, %d cards, pane %.0f)" % [
 						tab, (cols as HBoxContainer).get_child_count() if cols is HBoxContainer else 0, cards, width])
 		if layout == 1:
+			# Two columns, as Factorio's pages.
+			for two_tab: String in ["Sound", "Controls", "Interface", "Camera", "Mod settings"]:
+				w.open_tab(two_tab)
+				for _i in 3:
+					await get_tree().process_frame
+				var box := w._pane.find_child(two_tab.capitalize().replace(" ", "") + "Columns", true, false) as HBoxContainer
+				check(box != null and box.get_child_count() == 2, "settings layout: %s is in two columns (%d)" % [two_tab, box.get_child_count() if box != null else 0])
 			# Q16/Q17: Sound and Interface show all controls with no visible More buttons by default.
 			for flat_tab: String in ["Sound", "Interface"]:
 				w.open_tab(flat_tab)
@@ -2254,6 +2925,58 @@ func _setting_control_names(root: Node) -> Dictionary:
 			continue
 		out[nm] = true
 	return out
+
+
+## Decorative distance and Smoke draw distance end at View distance too, in the cards and in the old list.
+func _distances_that_follow(legacy: int) -> void:
+	SettingsWindow.old_graphics_layout_override = legacy
+	for key: String in ["decorative_distance", "smoke_distance"] if legacy == 0 else ["decorative_distance"]:
+		Settings.set_value("graphics", "view_radius", 4, false)
+		Settings.reset_value("graphics", key)
+		var w: Node = SettingsWindow.new()
+		add_child(w)
+		await get_tree().process_frame
+		await get_tree().process_frame
+		var btn := w.find_child("graphics-view_radius-value", true, false) as Button
+		var edit := w.find_child("graphics-view_radius-value-edit", true, false) as LineEdit
+		var view := func(chunks: int) -> void:
+			btn.pressed.emit()
+			edit.text = str(chunks)
+			edit.text_submitted.emit(edit.text)
+		var default_value := int(Settings.get_value("graphics", key))
+		var s := w.find_child("graphics-" + key, true, false) as HSlider
+		var shown := w.find_child("graphics-%s-value" % key, true, false) as Button
+		var least := 64 if key == "decorative_distance" else 60
+		check(s != null and int(s.max_value) == 128 and int(s.min_value) == least and shown.text == "128 tiles" and int(Settings.get_value("graphics", key)) == default_value,
+			"%s ends at View distance (4 chunks), opening Settings changes nothing (%s, saved %d)" % [key, shown.text, int(Settings.get_value("graphics", key))])
+		view.call(6)
+		check(int(s.max_value) == 192 and shown.text == "%d tiles" % default_value and int(Settings.get_value("graphics", key)) == default_value, "%s at 6 chunks: %s" % [key, shown.text])
+		view.call(2)
+		check(int(s.max_value) == 64 and int(Settings.get_value("graphics", key)) == 64 and shown.text == "64 tiles", "%s at 2 chunks is cut to 64: %s" % [key, shown.text])
+		view.call(14)
+		check(int(s.max_value) == 320 and int(Settings.get_value("graphics", key)) == 64, "%s at 14 chunks ends at its own most, 320, and keeps the value: %d" % [key, int(s.max_value)])
+		w.queue_free()
+		await get_tree().process_frame
+	for key: String in ["decorative_distance", "smoke_distance"]:
+		Settings.reset_value("graphics", key)
+	if legacy == 0:
+		var was := {}
+		for key: String in Settings.PRESETS["high"]:
+			was[key] = Settings.get_value("graphics", key)
+		for preset: String in Settings.PRESETS:
+			Settings.apply_preset(preset)
+			var cut := {}
+			for key: String in Settings.FOLLOWS_VIEW:
+				var cap := Settings.distance_cap(key, float(Settings.get_value("graphics", "view_radius")))
+				if float(Settings.get_value("graphics", key)) > cap:
+					Settings.set_value("graphics", key, int(cap))
+					cut[key] = int(cap)
+			check(Settings.preset_now() == preset and (preset != "high" or int(cut.get("decorative_distance", 0)) == 128), "the preset %s is still that with its distances cut to View distance %s: %s" % [preset, cut, Settings.preset_now()])
+		Settings.apply_preset("high")
+		Settings.set_value("graphics", "decorative_distance", 96)
+		check(Settings.preset_now() == "custom", "a distance the player lowered is their own")
+		for key: String in was:
+			Settings.set_value("graphics", key, was[key], false)
 
 
 func _view_distance_limits() -> void:
@@ -2388,6 +3111,8 @@ func _view_distance_limits() -> void:
 		and int(Settings.get_value("graphics", "belt_distance")) == 96
 		and int(ent_slider.value) == 96 and int(belt_slider.value) == 96,
 		"entity and belt distance: lowering view distance to 3 (96 tiles) steps maxes and values down to 96")
+	for legacy in [0, 1]:
+		await _distances_that_follow(legacy)
 
 	wm.queue_free()
 	await get_tree().process_frame
@@ -2411,6 +3136,12 @@ func _settings_search_tests() -> void:
 	var w: Node = SettingsWindow.new()
 	add_child(w)
 	await get_tree().process_frame
+	var perf_tab := w.find_child("graphics-page-performance", true, false) as Button
+	var perf_more := w.find_child("graphics-more-performance", true, false) as Button
+	var perf_wrap := w.find_child("graphics-advanced-performance", true, false) as Control
+	perf_tab.pressed.emit()
+	perf_more.button_pressed = true
+	check(perf_tab.button_pressed and perf_wrap.is_visible_in_tree(), "settings search: selected Performance with More open")
 	var search_btn := w.find_child("SearchButton", true, false) as Button
 	var search_box := w.find_child("SearchBox", true, false) as LineEdit
 	check(search_btn != null and search_btn.tooltip_text == "Search (Ctrl+F)" and search_box != null and not search_box.visible,
@@ -2427,15 +3158,20 @@ func _settings_search_tests() -> void:
 	var c_light := w.find_child("graphics-cat-lighting", true, false) as Control
 	var c_disp := w.find_child("graphics-cat-display", true, false) as Control
 	var empty_lbl := w.find_child("SettingsSearchEmpty", true, false) as Label
-	check(c_light != null and c_light.visible and c_disp != null and not c_disp.visible and empty_lbl != null and not empty_lbl.visible,
-		"settings search: category filter keeps matching cards and hides non-matching cards")
-	var adv_light := w.find_child("graphics-advanced-lighting", true, false) as Control
-	var more_light := w.find_child("graphics-more-lighting", true, false) as Button
-	check(adv_light != null and not adv_light.visible, "settings search: lighting More section starts collapsed")
-	search_box.text = "shadow distance"
-	search_box.text_changed.emit("shadow distance")
-	check(adv_light.visible and more_light != null and more_light.text == "Less",
-		"settings search: matching a row inside More temporarily expands that More section")
+	var ssao := w.find_child("graphics-ssao", true, false) as CheckBox
+	check(c_light != null and c_light.is_visible_in_tree() and c_disp != null and not c_disp.visible
+		and ssao != null and ssao.is_visible_in_tree() and not perf_wrap.is_visible_in_tree()
+		and empty_lbl != null and not empty_lbl.visible,
+		"settings search: searching from Performance finds ambient occlusion on Lighting & effects")
+	var adv_dist := w.find_child("graphics-advanced-distances", true, false) as Control
+	var more_dist := w.find_child("graphics-more-distances", true, false) as Button
+	var night_glow := w.find_child("graphics-distant_horizon_glow", true, false) as CheckBox
+	check(adv_dist != null and not adv_dist.visible, "settings search: distance More starts collapsed")
+	search_box.text = "Distant horizon night glow"
+	search_box.text_changed.emit(search_box.text)
+	check(adv_dist.is_visible_in_tree() and more_dist != null and more_dist.text == "Less"
+		and night_glow != null and night_glow.is_visible_in_tree() and not ssao.is_visible_in_tree(),
+		"settings search: matching a World & models row inside More temporarily expands its drawer")
 	var esc_ev := InputEventKey.new()
 	esc_ev.keycode = KEY_ESCAPE
 	esc_ev.physical_keycode = KEY_ESCAPE
@@ -2444,8 +3180,10 @@ func _settings_search_tests() -> void:
 	var on_closed := func() -> void: closed_count[0] = int(closed_count[0]) + 1
 	w.closed.connect(on_closed)
 	w._unhandled_input(esc_ev)
-	check(search_box.text == "" and not adv_light.visible and c_disp.visible and int(closed_count[0]) == 0,
-		"settings search: first Esc clears query, restores pre-search More state, and does not close window")
+	check(search_box.text == "" and not adv_dist.visible and not night_glow.is_visible_in_tree()
+		and perf_tab.button_pressed and perf_wrap.is_visible_in_tree() and not c_disp.is_visible_in_tree()
+		and not c_light.is_visible_in_tree() and int(closed_count[0]) == 0,
+		"settings search: first Esc clears the query and restores Performance with its original drawer state")
 	search_box.text = "xyznonexistent_setting"
 	search_box.text_changed.emit(search_box.text)
 	check(empty_lbl.visible and not c_light.visible, "settings search: 0 matches shows empty-state message")
@@ -2520,21 +3258,29 @@ func _settings_search_tests() -> void:
 	var hits := rres.find_children("SearchHit_*", "Button", true, false)
 	check(rres.visible and not hits.is_empty(),
 		"settings search: root search populates grouped results (%d hits)" % hits.size())
+	# Preset also mentions ambient occlusion in its tooltip. Select the actual control.
+	var occlusion_hit: Button = null
+	for hit: Button in hits:
+		if hit.text.ends_with("Ambient occlusion"):
+			occlusion_hit = hit
+			break
 	var jumped_page := false
-	if not hits.is_empty():
-		(hits[0] as Button).pressed.emit()
-		await get_tree().process_frame
-		await get_tree().process_frame
-		await get_tree().process_frame
+	if occlusion_hit != null:
+		occlusion_hit.pressed.emit()
+		for _frame in 5:
+			await get_tree().process_frame
 		var spage := fe._root.find_child("SettingsPage", true, false) as Control
-		jumped_page = spage != null and not slist.visible
 		if spage != null:
+			var effects_tab := spage.find_child("graphics-page-effects", true, false) as Button
+			var target := spage.find_child("graphics-ssao", true, false) as CheckBox
+			jumped_page = not slist.visible and effects_tab != null and effects_tab.button_pressed \
+				and target != null and target.is_visible_in_tree()
 			var sp_confirm := spage.find_child("Confirm", true, false) as Button
 			if sp_confirm != null:
 				sp_confirm.pressed.emit()
 			else:
 				spage.queue_free()
-	check(jumped_page, "settings search: clicking root search hit jumps to the target SettingsPage")
+	check(jumped_page, "settings search: root hit opens Lighting & effects with Ambient occlusion visible")
 	if fe._settings != null and fe._settings_close.is_valid():
 		fe._settings_close.call()
 	fe.queue_free()
@@ -2884,6 +3630,35 @@ func _download_saves_in_checkout() -> void:
 		"a checkout lists a download's saves and loads one as a copy, used again while unchanged (%s, %s; %s, %s, %s)" % [sources, listed, first.get_file(), again.get_file(), after_play.get_file()])
 
 
+## With two Factorio saves folders (a zip install's beside the system's), ".." in a folder of the first goes back to
+## the top, not on above the saves folder.
+func _two_saves_folders_up() -> void:
+	var tmp := OS.get_user_data_dir().path_join("ui-test-two-saves")
+	var appdata := tmp.path_join("a-long-name-so-the-main-folder-is-the-longer-one")
+	var install := tmp.path_join("i")
+	DirAccess.make_dir_recursive_absolute(appdata.path_join("Factorio/saves/Old"))
+	DirAccess.make_dir_recursive_absolute(install.path_join("bin/x64"))
+	DirAccess.make_dir_recursive_absolute(install.path_join("saves"))
+	_write(appdata.path_join("Factorio/saves/Old/beta.zip"), "x")
+	_write(install.path_join("bin/x64/factorio.exe"), "")
+	_write(install.path_join("config-path.cfg"), "config-path=__PATH__executable__/../../config\nuse-system-read-write-data-directories=false\n")
+	Settings.set_value("factorio", "executable", install.path_join("bin/x64/factorio.exe"))
+	var was := OS.get_environment("APPDATA")
+	OS.set_environment("APPDATA", appdata)
+	var fe: Node = FrontEndScript.new()
+	fe._list_worlds()
+	var folders: Array = fe._saves.filter(func(e: Dictionary) -> bool: return e["source"] == "factorio" and e["name"] == "Old")
+	var at_top := false
+	if not folders.is_empty():
+		fe._open_worlds_folder(folders[0])
+		fe._open_worlds_folder(fe._saves[0])  # [..]
+		at_top = fe._worlds_dir.is_empty()
+	fe.free()
+	OS.set_environment("APPDATA", was)
+	Settings.reset_value("factorio", "executable")
+	check(at_top, "two saves folders: [..] from a folder of the first goes back to the top")
+
+
 func _issue_folders_and_install() -> void:
 	var saves := OS.get_user_data_dir().path_join("ui-test-saves")
 	DirAccess.make_dir_recursive_absolute(saves.path_join("Space Age/Older"))
@@ -2935,6 +3710,66 @@ func _issue_folders_and_install() -> void:
 	check(Paths.read_data_dir("/Applications/factorio.app/Contents/MacOS/factorio") == "/Applications/factorio.app/Contents/data"
 		and Paths.read_data_dir("D:/Factorio_2.1/bin/x64/factorio.exe") == "D:/Factorio_2.1/data",
 		"the install's data folder on macOS (factorio.app/Contents/data) and elsewhere (bin/x64/../../data)")
+
+
+## A server that doesn't answer in time isn't one without the command: no Lua is sent then, which would end the save's
+## achievements. And with a bridge that has no command, not without asking first.
+func _mod_setting_answers() -> void:
+	var source := GDScript.new()
+	source.source_code = "extends RefCounted\nvar last_ok := true\nvar error := \"RCON timed out\"\nvar sent: Array = []\nvar known := \"{}\"\nvar silent := false\nvar held_back := 1\n" \
+		+ "func is_open() -> bool:\n\treturn true\nfunc run(_t, cmd: String) -> String:\n\tsent.append(cmd)\n\tlast_ok = not silent\n\tif silent:\n\t\treturn \"\"\n" \
+		+ "\tif cmd.begins_with(\"/f3d-setting\"):\n\t\treturn known if cmd == \"/f3d-setting\" or known != \"{}\" else \"\"\n" \
+		+ "\tif held_back > 0:\n\t\theld_back -= 1\n\t\treturn \"\"\n\treturn \"changed\" if cmd.contains(\"= {value\") else \"{}\"\n"
+	source.reload()
+	var lua := func(rc) -> int: return rc.sent.filter(func(c: String) -> bool: return c.begins_with("/sc") or c.begins_with("/c")).size()
+	var says := func(w: Node, what: String) -> bool: return _texts(w).any(func(s: String) -> bool: return s.contains(what))
+	var wait := func() -> void:
+		for _i in 4:
+			await get_tree().process_frame
+	var w: Node = SettingsWindow.new()
+	var rc = source.new()
+	w.rcon = rc
+	w.start_tab = "Mod settings"
+	add_child(w)
+	await wait.call()
+	rc.silent = true
+	w._set_mod_setting("f3d-chunks-per-tick", "3")
+	await wait.call()
+	check(lua.call(rc) == 0 and says.call(w, "The server didn't answer; the setting wasn't changed."), "a change without an answer: no Lua, and it is said: %s" % [rc.sent])
+	w.refresh_current_tab()
+	await wait.call()
+	check(lua.call(rc) == 0 and says.call(w, "RCON timed out"), "reading without an answer: no Lua either: %s" % [rc.sent])
+	w.free()
+	# A bridge without the command, in a save that has run no Lua yet.
+	w = SettingsWindow.new()
+	rc = source.new()
+	rc.known = "Unknown command: f3d-setting"
+	w.rcon = rc
+	w.start_tab = "Mod settings"
+	add_child(w)
+	await wait.call()
+	check(lua.call(rc) == 1 and w.find_child("ReadModSettings", true, false) != null, "no command: reading asks")
+	w.refresh_current_tab()
+	await wait.call()
+	check(lua.call(rc) == 1 and w.find_child("ReadModSettings", true, false) != null, "the page opened again asks again, it doesn't run the Lua that Factorio held back: %s" % [rc.sent])
+	w._set_mod_setting("f3d-chunks-per-tick", "3")
+	await wait.call()
+	var ask := w.find_child("LuaQuestion", true, false)
+	check(lua.call(rc) == 1 and ask != null and says.call(ask, "achievements"), "a change asks the same before any Lua: %s" % [rc.sent])
+	if ask != null:
+		(ask.find_child("No", true, false) as Button).pressed.emit()
+		await wait.call()
+		check(lua.call(rc) == 1 and w.find_child("LuaQuestion", true, false) == null, "No: nothing is sent")
+		w._set_mod_setting("f3d-chunks-per-tick", "3")
+		await wait.call()
+		rc.held_back = 1
+		(w.find_child("LuaQuestion", true, false).find_child("Yes", true, false) as Button).pressed.emit()
+		await wait.call()
+		check(lua.call(rc) == 3 and str(rc.sent[-1]).contains("f3d-chunks-per-tick") and not says.call(w, "wasn't changed"), "Yes: sent, and once more when Factorio held the first back: %s" % [rc.sent])
+		w._set_mod_setting("f3d-chunks-per-tick", "4")
+		await wait.call()
+		check(lua.call(rc) == 4 and w.find_child("LuaQuestion", true, false) == null, "once Lua has run in the save, it isn't asked again")
+	w.free()
 
 
 ## Report a bug: the zip holds system.txt and this run's log, and GitHub's page has the versions and
@@ -3589,5 +4424,383 @@ func _map_disk_cache_resources(ui) -> void:
 	ui.open_map(was_open)
 	if DirAccess.dir_exists_absolute(abs_root) and not SafeDeleteScript.is_link(abs_root):
 		SafeDeleteScript.remove_tree(abs_root)
+	await get_tree().process_frame
+	sent()
+
+
+const MapPlannerScript := preload("res://scripts/ui/factorio/map_planner.gd")
+
+
+## Planning on the map (map_planner.gd): what is held builds and marks where the mouse is on the map, on the surface it
+## shows, with the world's own messages; what is drawn of it; and what stays the map's.
+func _map_planning(ui, hud) -> void:
+	var m = ui.model
+	var view = ui.map_view
+	var planner = view.planner
+	ui.close_all()
+	ui.viewing_si = 0
+	m.map_si = 0
+	m.set_character_surface(1)
+	var was := {"surfaces": m.map_surfaces, "eprops": m.eprops, "clipboard": m.clipboard, "player": ui.player, "map_player": view.player,
+		"slots": m.main_slots, "had_slots": m.has_slots, "psi": planner.surfaces_ok, "zoom": view.zoom}
+	m.map_surfaces = [{"si": 1, "name": "nauvis", "planet": "nauvis", "platform": "", "pf": 0},
+		{"si": 2, "name": "vulcanus", "planet": "vulcanus", "platform": "", "pf": 0}]
+	m.eprops = {}
+	var world := WorldMirror.new()
+	world.protos.add_entities([
+		[1, "wooden-chest", "container", -0.35, -0.35, 0.35, 0.35, 120, 90, 60, 1, 1],
+		[2, "stone-furnace", "furnace", -0.9, -0.9, 0.9, 0.9, 120, 120, 120, 2, 2],
+	])
+	world.protos.item_places = {"wooden-chest": "wooden-chest", "stone-furnace": "stone-furnace"}
+	world.chunks[Vector2i.ZERO] = ChunkView.new()
+	world._add([70, 2, 10 * 256, 10 * 256, 0])  # a furnace on the tiles 9 and 10, both ways
+	var input := PlayerInput.new()
+	input.world = world
+	input.hud = hud
+	add_child(input)  # (its _ready makes it the map's player)
+	input.rail_planner._ready()  # (its colours: the world here is in no tree)
+	input.set_process(false)
+	input.set_process_input(false)
+	input.set_process_unhandled_input(false)
+	planner._on_welcome({"psi": 1})
+	ui.open_map(true)
+	view.zoom = 2.0
+	var look := func(at: Vector2) -> void:
+		view.following = false
+		view.centre = at
+	var button := func(which: MouseButton, down: bool, at: Vector2, shift := false, ctrl := false) -> void:
+		var mb := InputEventMouseButton.new()
+		mb.button_index = which
+		mb.pressed = down
+		mb.shift_pressed = shift
+		mb.ctrl_pressed = ctrl
+		mb.position = view.tiles_to_screen(at)
+		planner.mouse_for_test = at
+		if down:
+			view._gui_input(mb)
+		else:
+			input._input(mb)
+			view._gui_input(mb)
+	var planned := func(t: String) -> Array:
+		planner.flush()
+		return sent().filter(func(c: Dictionary) -> bool: return c.get("t") == t)
+	var near := func(c: Dictionary, key: String, tiles: float) -> bool:
+		return c.has(key) and absf(float(c[key]) - tiles * 256.0) <= 2.0
+
+	# The deconstruction tool over land the client never had: an area for the bridge, no entities named.
+	look.call(Vector2(1000, -2000))
+	var centre: Vector2 = view.centre
+	input.hold_tool("decon")
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(1000.5, -2000.5))
+	planner.mouse_for_test = Vector2(1200.5, -1900.5)
+	planner.update(0.016)
+	var box = planner._box
+	var box_color: Color = planner._box_color
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(1200.5, -1900.5))
+	var marks: Array = planned.call("decon")
+	check(marks.size() == 1 and int(marks[0].get("i", -1)) == 0 and int(marks[0].get("cancel", -1)) == 0 and int(marks[0].get("si", 0)) == 1
+		and near.call(marks[0], "x1", 1000.5) and near.call(marks[0], "y1", -2000.5) and near.call(marks[0], "x2", 1200.5) and near.call(marks[0], "y2", -1900.5),
+		"map planning: Alt+D and a drag on the map marks that area on the map's surface: %s" % [marks])
+	check(box is Rect2 and (box as Rect2).size.is_equal_approx(Vector2(200, 100)) and box_color == PlayerInput.SELECT_COLORS["decon"],
+		"map planning: the box is drawn in the tool's colour: %s %s" % [box, box_color])
+	check(view.centre == centre and not view.dialog.is_open() and planner.pressing == MOUSE_BUTTON_NONE and not input._lmb_down
+		and input.ground == Vector2.ZERO and not input.has_ground and not ui.remote and Bridge.plan_si == 0,
+		"map planning: the map stays put under the drag, and the world's own cursor is as it was")
+	# Begun with Ctrl+Shift, Ctrl let go first: still super-forced, and the box in the marking colour, as in the world.
+	var shift_key := func(down: bool) -> void:
+		var key := InputEventKey.new()
+		key.keycode = KEY_SHIFT
+		key.physical_keycode = KEY_SHIFT
+		key.pressed = down
+		Input.parse_input_event(key)
+		Input.flush_buffered_events()
+	shift_key.call(true)
+	var shift_boxes: Array = []
+	var shift_marks: Array = []
+	for ctrl: bool in [true, false]:
+		button.call(MOUSE_BUTTON_LEFT, true, Vector2(1000.5, -2000.5), true, ctrl)
+		planner.mouse_for_test = Vector2(1010.5, -1990.5)
+		planner.update(0.016)
+		shift_boxes.append(planner._box_color)
+		button.call(MOUSE_BUTTON_LEFT, false, Vector2(1010.5, -1990.5))
+		shift_marks.append_array(planned.call("decon").map(func(c: Dictionary) -> Array: return [int(c.get("cancel", -1)), int(c.get("sf", 0))]))
+	shift_key.call(false)
+	check(shift_boxes == [PlayerInput.SELECT_COLORS["decon"], PlayerInput.SELECT_COLORS["decon_alt"]] and shift_marks == [[0, 1], [1, 0]],
+		"map planning: a drag begun with Ctrl+Shift marks super-forced in its colour, with Shift alone cancels: %s %s" % [shift_boxes, shift_marks])
+	# Another surface: its index goes along; a bridge without `psi` is never asked to mark the wrong one.
+	view.show_surface(2)
+	look.call(Vector2.ZERO)
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(3, 3))
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(8, 9))
+	var there: Array = planned.call("decon")
+	planner._on_welcome({})
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(3, 3))
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(8, 9))
+	var old_there: Array = planned.call("decon")
+	view.show_surface(1)
+	look.call(Vector2.ZERO)
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(3, 3))
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(8, 9))
+	var old_here: Array = planned.call("decon")
+	planner._on_welcome({"psi": 1})
+	check(there.size() == 1 and int(there[0].get("si", 0)) == 2 and old_there.is_empty() and old_here.size() == 1 and not old_here[0].has("si"),
+		"map planning: another surface by its index, refused with an older bridge, whose own surface still works: %s %s %s" % [there, old_there, old_here])
+	# The map closed in the middle of a drag: nothing is marked when the button comes up.
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(3, 3))
+	ui.open_map(false)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(8, 9))
+	check(planned.call("decon").is_empty() and not input._lmb_down, "map planning: closing the map drops the drag")
+	ui.open_map(true)
+	view.zoom = 2.0
+	look.call(Vector2.ZERO)
+	# A right click puts the tool away; then the map is the map's again.
+	button.call(MOUSE_BUTTON_RIGHT, true, Vector2(3, 3))
+	button.call(MOUSE_BUTTON_RIGHT, false, Vector2(3, 3))
+	check(input.cursor_tool == "" and input.cursor_item == "" and planned.call("unghost").is_empty() and not planner.holds(),
+		"map planning: a right click puts the tool away and is not the map's")
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(3, 3))
+	check(view._dragging, "map planning: with nothing held the left button moves the map")
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(3, 3))
+	# An item that builds: ghosts only, whatever the character holds and wherever it stands.
+	look.call(Vector2(-500, 500))
+	input.hold("wooden-chest")
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(-500.5, 500.5))
+	planner.update(0.016)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(-500.5, 500.5))
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(-498.5, 500.5), true)
+	planner.update(0.016)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(-498.5, 500.5))
+	var built: Array = planned.call("build")
+	check(built.size() == 2 and built.all(func(c: Dictionary) -> bool: return int(c.get("ghost", 0)) == 1 and int(c.get("si", 0)) == 1)
+		and near.call(built[0], "x", -500.5) and near.call(built[0], "y", 500.5) and not built[0].has("bm") and int(built[1].get("bm", 0)) == 1,
+		"map planning: a click places a ghost there, Shift+click a forced one: %s" % [built])
+	check(built[0].has("st") and built[1].has("st") and int(built[0]["st"]) != int(built[1]["st"]), "map planning: each drag of ghosts has its number, for one undo")
+	# A long line drawn in one pull: sent a few a frame, to its end also when the map closes meanwhile.
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(-500.5, 500.5))
+	planner.update(0.016)
+	planner.mouse_for_test = Vector2(-460.5, 500.5)
+	planner.update(0.016)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(-460.5, 500.5))
+	var at_once: int = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "build").size()
+	ui.open_map(false)
+	for i in 12:
+		await get_tree().process_frame
+	var line: Array = sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "build")
+	check(at_once <= planner.SENDS_PER_FRAME and at_once + line.size() == 41 and line.all(func(c: Dictionary) -> bool:
+			return int(c.get("si", 0)) == 1 and int(c.get("st", 0)) == int(line[0]["st"])),
+		"map planning: a line of 41 goes out a few a frame, all of it though the map was closed, one number: %d then %d" % [at_once, line.size()])
+	ui.open_map(true)
+	view.zoom = 2.0
+	look.call(Vector2(-500, 500))
+	# A second button in the middle of a drag is nothing; the first one's release still ends it.
+	input.hold_tool("decon")
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(-500.5, 500.5))
+	button.call(MOUSE_BUTTON_RIGHT, true, Vector2(-490.5, 500.5))
+	button.call(MOUSE_BUTTON_RIGHT, false, Vector2(-490.5, 500.5))
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(-480.5, 510.5))
+	check(planned.call("decon").size() == 1 and planner.pressing == MOUSE_BUTTON_NONE, "map planning: a right click in the middle of a drag changes nothing")
+	# Rails where no world is loaded: refused, not a lone rail beside a track nobody knows of here.
+	var had_rail = m.item_uses.get("rail")
+	m.item_uses["rail"] = {"r": ["rail-support", 1]}
+	input.hold("rail")
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(-500.5, 500.5))
+	planner.update(0.016)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(-500.5, 500.5))
+	check(planned.call("build").is_empty() and planner.pressing == MOUSE_BUTTON_NONE, "map planning: no rail path where the rails aren't known")
+	# With Shift the path joins the elevated rail under the mouse, over a ramp, as in the world; without it it stays below.
+	world.protos.add_entities([[8, "elevated-straight-rail", "elevated-straight-rail", -1, -1, 1, 1, 0, 0, 0, 2, 2]])
+	world._add([71, 8, 25 * 256, 9 * 256, 0])  # its southern end at (25, 10)
+	look.call(Vector2(25, 30))
+	input.rail_planner.anchor = {"pos": Vector2i(25, 60), "dir": 0, "layer": 0}
+	planner.mouse_for_test = Vector2(25.3, 10.2)
+	planner.update(0.016)
+	var below: Dictionary = input.rail_planner.path_end.duplicate()
+	shift_key.call(true)
+	planner.update(0.016)
+	var above: Dictionary = input.rail_planner.path_end.duplicate()
+	var drawn_rails: int = planner._rails.size()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(25.3, 10.2), true)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(25.3, 10.2))
+	shift_key.call(false)
+	var laid: Array = planned.call("rails")
+	check(int(below.get("layer", -1)) == 0 and above == {"pos": Vector2i(25, 10), "dir": 0, "layer": 1} and drawn_rails > 0,
+		"map planning: Shift leads a rail path up onto the elevated rail there: %s, without %s" % [above, below])
+	check(laid.size() == 1 and int(laid[0].get("ghost", 0)) == 1 and int(laid[0].get("si", 0)) == 1
+		and (laid[0]["l"] as Array).filter(func(p: Array) -> bool: return str(p[0]) == "rail-ramp").size() == 1,
+		"map planning: and a click plans it, its ramp too: %s" % [laid])
+	input.rail_planner.clear()
+	look.call(Vector2(-500, 500))
+	if had_rail == null:
+		m.item_uses.erase("rail")
+	else:
+		m.item_uses["rail"] = had_rail
+	# A blueprint: two chests, drawn where they go, red over the furnace the client knows of, turned with R.
+	var pl = ui.planners
+	m.set_inventory_slots([["blueprint", 1]], 80)
+	input.hold("blueprint", 1)
+	pl.held_slot = 1
+	pl.held_record = {"blueprint": {"item": "blueprint", "version": 562954249961473, "entities": [
+		{"entity_number": 1, "name": "wooden-chest", "position": {"x": 0.5, "y": 0.5}},
+		{"entity_number": 2, "name": "wooden-chest", "position": {"x": 2.5, "y": 0.5}}]}}
+	input.build_dir = 0
+	look.call(Vector2.ZERO)
+	planner.mouse_for_test = Vector2(10.3, 10.7)
+	var settle := func() -> Array:
+		for i in 60:
+			planner.update(0.016)
+			if planner._preview != null and planner._preview.settled() and not planner.drawn_items().is_empty():
+				break
+			await get_tree().process_frame
+		return planner.drawn_items()
+	var flat: Array = await settle.call()
+	check(flat == [[Vector2(9.5, 10.5), Vector2.ONE, true], [Vector2(11.5, 10.5), Vector2.ONE, false]],
+		"map planning: a held blueprint's entities on their tiles, red over the furnace: %s" % [flat])
+	check(planner._preview.multimesh_of(null) == null and planner._preview.get_child_count() == 0, "map planning: without reading a model")
+	await get_tree().process_frame
+	await get_tree().process_frame
+	check(int(planner.shown.get("items", 0)) == 2, "map planning: and drawn on the map: %s" % [planner.shown])
+	input._rotate(false)
+	var turned: Array = await settle.call()
+	check(turned.map(func(e: Array) -> Vector2: return e[0]) == [Vector2(10.5, 9.5), Vector2(10.5, 11.5)],
+		"map planning: R turns it: %s" % [turned])
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(10.3, 10.7), true)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(10.3, 10.7))
+	var placed: Array = planned.call("blueprint")
+	check(placed.size() == 1 and int(placed[0].get("bm", -1)) == 1 and int(placed[0].get("d", -1)) == 4 and int(placed[0].get("si", 0)) == 1
+		and int(placed[0].get("x", 0)) == 2688 and int(placed[0].get("y", 0)) == 2688,
+		"map planning: Shift+click places it forced, turned, where it is drawn: %s" % [placed])
+	# Dragged, it is placed again each length (3 x 1 here, turned back), all under one number.
+	input.build_dir = 0
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(10.3, 20.5))
+	planner.mouse_for_test = Vector2(16.4, 20.5)
+	planner.update(0.016)
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(16.4, 20.5))
+	var row: Array = planned.call("blueprint")
+	check(row.size() == 3 and row.all(func(c: Dictionary) -> bool: return int(c.get("st", 0)) == int(row[0]["st"])) and int(row[0]["st"]) != int(placed[0]["st"]),
+		"map planning: a blueprint's drag is one undo entry: %s" % [row])
+	# On another surface nothing of the world here is in the way.
+	view.show_surface(2)
+	look.call(Vector2.ZERO)
+	input.build_dir = 0
+	planner.mouse_for_test = Vector2(10.3, 10.7)
+	var other: Array = await settle.call()
+	check(other.size() == 2 and not bool(other[0][2]) and world.chunks.size() == 1, "map planning: another surface's ground isn't this one's: %s" % [other])
+	view.show_surface(1)
+	# In first person the crosshair aims at nothing while the map covers the world: a press on the map builds only there.
+	var vp := SubViewport.new()
+	vp.size = Vector2i(640, 360)
+	add_child(vp)
+	var rig := CameraRig.new()
+	vp.add_child(rig)
+	await get_tree().process_frame  # (its default view's deferred toggles)
+	rig.set_process(false)
+	if not rig.first_person:
+		rig.toggle_first_person()
+	rig.global_position = Vector3(16, 0, 16)
+	rig._look_yaw = 0.0
+	rig._look_pitch = 30.0  # degrees down, at the ground
+	rig._process(0.0)
+	input.rig = rig
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(100.3, 100.7))
+	planner.flush()
+	sent()
+	input._update_ground()
+	var aimed: bool = input.has_ground
+	input._update_building(0.016)
+	input._update_blueprint_drag()
+	var strays: Array = sent()
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(100.3, 100.7))
+	ui.open_map(false)
+	input._update_ground()
+	var aims_again: bool = input.has_ground
+	ui.open_map(true)
+	view.zoom = 2.0
+	input.rig = null
+	input.has_ground = false
+	vp.queue_free()
+	check(not aimed and strays.is_empty() and aims_again, "map planning: in first person nothing of a press on the map lands in the world: %s %s %s" % [aimed, aims_again, strays])
+	# The clipboard.
+	m.clipboard = [{"p": 1, "at": Vector2.ZERO, "d": 0}]
+	input.hold_tool("paste")
+	look.call(Vector2(300, 300))
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(300.5, 301.5))
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(300.5, 301.5))
+	var pasted: Array = planned.call("paste")
+	check(pasted.size() == 1 and near.call(pasted[0], "x", 300.5) and near.call(pasted[0], "y", 301.5) and int(pasted[0].get("si", 0)) == 1,
+		"map planning: a click pastes the clipboard there: %s" % [pasted])
+	# Undo: what was mined comes back and can be mined again; a big area's entry is told again when it is done.
+	input._undo.clear()
+	input._redo.clear()
+	input._remember({"do": "build", "item": "wooden-chest", "x": 1.5, "y": 1.5, "d": 0})
+	input._remember({"do": "mine", "item": "wooden-chest", "x": 3.5, "y": 3.5, "d": 0})
+	sent()
+	input.undo()
+	var put_back := sent_one("build")
+	check(int(put_back.get("ghost", 0)) == 1 and not put_back.has("st") and input._redo.size() == 1 and input._undo.size() == 1,
+		"Ctrl+Z after mining puts a ghost back that is no undo entry of its own, so the redo stays: %s" % [put_back])
+	input.redo()
+	check(input._redo.is_empty() and input._undo.size() == 2 and sent_one("decon").get("nh") == 1.0, "Ctrl+Y mines it again")
+	input._undo.clear()
+	var kept := func() -> Array: return input._undo.map(func(a: Dictionary) -> int: return int(a.get("h", 0)))
+	m.handle({"t": "hist", "h": 7001, "what": "deconstruction", "n": 0})
+	m.handle({"t": "hist", "h": 7002, "what": "blueprint", "n": 1})
+	m.handle({"t": "hist", "h": 7002, "what": "blueprint", "n": 2, "again": 1})
+	m.handle({"t": "hist", "h": 7001, "what": "deconstruction", "n": 400, "again": 1})
+	check(kept.call() == [7001, 7002] and int(m.planners.history_info[7001]["n"]) == 400, "a drag that ends after something newer stays where it was in the undo list: %s" % [kept.call()])
+	m.handle({"t": "hist", "h": 7003, "what": "deconstruction", "n": 0})
+	m.handle({"t": "hist", "h": 7003, "what": "deconstruction", "n": 0, "again": 1})
+	check(kept.call() == [7001, 7002], "and one that held nothing goes again: %s" % [kept.call()])
+	input.undo()
+	m.handle({"t": "hist", "h": 7004, "what": "deconstruction", "n": 0})
+	var redo_gone: bool = input._redo.is_empty()
+	m.handle({"t": "hist", "h": 7004, "what": "deconstruction", "n": 0, "again": 1})
+	check(redo_gone and input._redo.size() == 1 and kept.call() == [7001], "with what could be redone before it back in its place: %s" % [input._redo])
+	# Another save counts its entries from 1 again.
+	var save_was: String = Bridge.save_id
+	Bridge.save_id = "another save"
+	input._undo.clear()
+	m.handle({"t": "hist", "h": 1, "what": "deconstruction", "n": 1})
+	Bridge.save_id = save_was
+	check(kept.call() == [1], "another save's first entry is new, though its number is lower: %s" % [kept.call()])
+	input._undo.clear()
+	input._redo.clear()
+	check(PlayerInput.alt_select("decon", true, false) and not PlayerInput.alt_select("decon", true, true) and PlayerInput.alt_select("copy", true, true),
+		"Shift+drag cancels marks, Ctrl+Shift+drag with a deconstruction planner marks")
+	# --map-planning=old.
+	MapPlannerScript.on = false
+	input.hold_tool("decon")
+	sent()
+	button.call(MOUSE_BUTTON_LEFT, true, Vector2(300, 300))
+	var moves: bool = view._dragging
+	button.call(MOUSE_BUTTON_LEFT, false, Vector2(300, 300))
+	check(moves and planned.call("decon").is_empty(), "--map-planning=old: the left button moves the map whatever is held")
+	MapPlannerScript.on = true
+
+	input.hold("")
+	planner.mouse_for_test = Vector2.INF
+	planner.surfaces_ok = was["psi"]
+	planner._preview.free()  # (it listens to this test's world)
+	planner._preview = null
+	view.show_surface(1)
+	view.zoom = was["zoom"]
+	view.following = true
+	ui.open_map(false)
+	ui.player = was["player"]
+	view.player = was["map_player"]
+	m.map_surfaces = was["surfaces"]
+	m.eprops = was["eprops"]
+	m.clipboard = was["clipboard"]
+	m.main_slots = was["slots"]
+	m.has_slots = was["had_slots"]
+	input.free()
+	world.free()
 	await get_tree().process_frame
 	sent()

@@ -17,11 +17,15 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
 const LocaleNames := preload("res://scripts/world/locale_names.gd")
 const FactorioClicks := preload("res://scripts/ui/factorio/factorio_clicks.gd")
 const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
+const ModView := preload("res://scripts/ui/factorio/mod_view.gd")
+const ModelPreview := preload("res://scripts/ui/factorio/model_preview.gd")
+const ModelLibrary := preload("res://scripts/world/model_library.gd")
 
 const USE_IN_FACTORIO := "Mods' windows are shown here; to use one, press Ctrl+F9 and use it in Factorio"
 ## A scroll pane holds at most this much before it scrolls (mods' styles size them; these don't).
@@ -58,10 +62,16 @@ var _gone := {}
 const GONE_KEEP_MSEC := 5000
 ## Zenith's item picker (factorio_ui.gd sets it): what a mod's choose-elem-button opens.
 var picker: Node
-## The picker's kinds for the elem types it can choose.
-const PICKABLE := {"item": ["item"], "fluid": ["fluid"], "signal": ["item", "fluid", "virtual"], "entity": ["entity"]}
+## What Zenith shows now, for minimaps and cameras (mod_view.gd `seen`; factorio_ui.gd sets it).
+var seen := Callable()
+## While a window is built again: its minimaps, cameras and previews by element index, taken over from the old
+## one, so that they don't start over each time a number beside them changes.
+var _views := {}
+## The elem types it can choose.
+const PICKABLE := ["item", "fluid", "signal", "entity"]
 var _top: HBoxContainer
 var _left: VBoxContainer
+var _left_factorio_y := float(Kit.px(56))
 var _center: CenterContainer
 
 
@@ -88,6 +98,35 @@ func _ready() -> void:
 
 func count() -> int:
 	return _windows.size()
+
+
+## Where the buttons along the top end (0: none there), and where the column under them starts.
+func top_end() -> float:
+	for c in _top.get_children():
+		if (c as Control).visible and not c.is_queued_for_deletion():
+			return _top.position.y + _top.size.y
+	return 0.0
+
+
+## `factorio_y`: where that column starts in Factorio by the goal's height, drawn here or not (factorio_point).
+func set_left_top(y: float, factorio_y: float) -> void:
+	_left.position.y = y
+	_left_factorio_y = factorio_y
+
+
+## Another world was loaded: the last one's windows go (a world without a player sends no `mgui` to
+## take them away), with what was remembered of them.
+func new_world() -> void:
+	for w in _windows.values():
+		(w["node"] as Control).queue_free()
+	_windows.clear()
+	_held.clear()
+	_typed.clear()
+	_gone.clear()
+	display = []
+	forwarded.clear()
+	pressed_by_bridge.clear()
+	sets_sent.clear()
 
 
 ## One `mgui`: the windows it carries are built again; any not in `ids` are gone.
@@ -132,9 +171,16 @@ func _apply(index: int, entry: Dictionary) -> void:
 		var old: Control = _windows[index]["node"]
 		dragged = old.get_meta("drag_offset", Vector2.ZERO)
 		focus = _focused_input(old)
+		for v in old.find_children("*", "Control", true, false):
+			if v.has_meta("mod_view"):
+				v.get_parent().remove_child(v)
+				_views[int(v.get_meta("mod_view"))] = v
 		old.queue_free()
 	var root := str(entry.get("r", "screen"))
 	var node := build(entry.get("e", {}), 0)
+	for v: Control in _views.values():
+		v.queue_free()
+	_views.clear()
 	if dragged != Vector2.ZERO:
 		node.set_meta("drag_offset", dragged)
 	var w := {"r": root, "node": node, "at": entry.get("at"), "an": entry.get("an"), "n": str((entry.get("e", {}) as Dictionary).get("n", ""))}
@@ -482,8 +528,9 @@ func build(e: Dictionary, depth: int) -> Control:
 				# A mod's title bar filler (draggable_space_header): drags its window here too.
 				node.custom_minimum_size.y = Kit.px(24)
 				Kit.make_drag_handle(node)
+		"minimap", "camera", "entity-preview" when ModView.enabled:
+			node = _view(e, ty, depth)
 		_:
-			# camera, minimap, entity-preview: what they show needs a view of the world of their own
 			var p := Kit.panel("FDeepFrame")
 			p.add_child(Kit.label("(%s)" % ty))
 			node = p
@@ -501,6 +548,49 @@ func build(e: Dictionary, depth: int) -> Control:
 	var element_name := str(e.get("n", ""))
 	node.name = (element_name if element_name != "" else ty).validate_node_name()
 	return node
+
+
+## A minimap, camera or entity-preview, with what the mod put on it (a train's name, buttons).
+func _view(e: Dictionary, ty: String, depth: int) -> Control:
+	var frame := PanelContainer.new()
+	frame.add_theme_stylebox_override("panel", StyleBoxEmpty.new())
+	# Only as big as its style says, unless it stretches (_apply_style).
+	frame.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN
+	frame.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	var sz = e.get("sz", [0, 0, 0, 0])
+	if sz is Array and (sz as Array).size() == 4:
+		if int(sz[0]) == 0 and not e.get("hs", false):
+			frame.custom_minimum_size.x = Kit.px(100)
+		if int(sz[2]) == 0 and not e.get("vs", false):
+			frame.custom_minimum_size.y = Kit.px(100)
+	var ix := int(e.get("ix", 0))
+	var view: Control = _views.get(ix)
+	_views.erase(ix)
+	if ty == "entity-preview":
+		var shown := view as ModelPreview
+		if shown == null:
+			shown = ModelPreview.new()
+			shown.turning = false
+		var entity := str(e.get("ent", ""))
+		if entity == "" or ModelLibrary.source_of(entity) != "" and not ModelLibrary.draws_sprite(entity):
+			shown.show_model(entity)
+		else:
+			shown.show_sprite(entity)
+		view = shown
+	else:
+		var place := view as ModView
+		if place == null:
+			place = ModView.new()
+		place.seen = seen
+		place.show_element(e)
+		view = place
+	view.set_meta("mod_view", ix)
+	frame.add_child(view)
+	if not UiModel._array(e.get("a")).is_empty():
+		var over := _box("vertical")
+		_children(over, e, depth)
+		frame.add_child(over)
+	return frame
 
 
 func _frame(e: Dictionary, depth: int, caption: String, style: String) -> Control:
@@ -604,7 +694,7 @@ func _elem_button(b: Button, e: Dictionary) -> Button:
 	b.pressed.connect(func() -> void:
 		if picker == null or not picker.has_method("choose"):
 			return
-		picker.choose(PICKABLE[elem], func(type_name: String, item_name: String) -> void:
+		picker.choose(SignalKit.kinds("mod_button") if elem == "signal" else [elem], func(type_name: String, item_name: String) -> void:
 			send_set(eix, {"type": "virtual" if type_name == "virtual" else type_name, "name": item_name} if elem == "signal" else item_name)))
 	b.gui_input.connect(func(ev: InputEvent) -> void:
 		if ev is InputEventMouseButton and ev.pressed and ev.button_index == MOUSE_BUTTON_RIGHT:
@@ -696,6 +786,8 @@ func factorio_point(c: Control) -> Vector2:
 			var at = top.get_meta("factorio_at", null)
 			if at is Array and at.size() == 2:
 				origin = Vector2(float(at[0]), float(at[1])) * fs
+		"left":
+			origin.y += (_left_factorio_y - _left.position.y) * to_f
 		"center":
 			origin = (res - top.size * to_f) / 2.0
 	return origin + offset

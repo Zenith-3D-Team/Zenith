@@ -29,6 +29,7 @@ param(
   [string[]]$Looks = @("factorio", "cinematic"),
   [string[]]$Routes = @("stand", "bus"),
   [string]$Resolution = "",
+  [ValidatePattern('^(auto|\d+)$')][string]$FpsCap = "auto",  # tools/frame_cap.py "frames": auto = none, frame times are what is measured
   [int]$PortBase = 36300,
   [int]$Warmup = 15,
   [int]$ClientTimeoutSec = 360,
@@ -42,6 +43,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "..\owner_game.ps1")
 $Inv = [System.Globalization.CultureInfo]::InvariantCulture
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
@@ -508,7 +510,7 @@ function Build-TestSettingsText {
     "screen"               = -1
     "minimize_on_focus_loss" = $false
     "vsync"                = $false
-    "fps_cap"              = 0
+    "fps_cap"              = $(if ($FpsCap -eq "auto") { 0 } else { [int]$FpsCap })
     "antialiasing"         = "smaa"
     "look"                 = "factorio"
     "look_before"          = "factorio"
@@ -596,9 +598,49 @@ function Build-TestSettingsText {
   return ($lines -join "`n")
 }
 
+# Only a server this script started is ever stopped: its process id and start time (with this script's own) are noted in
+# the build's data folder. Never picked by a folder's name on a command line: the owner's server runs from a checkout.
+function Get-ProcessStart {
+  param([int]$Id)
+  $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+  if ($p -and $p.StartTime -and -not $p.HasExited) { return "$($p.StartTime.ToFileTimeUtc())" }
+  return ""
+}
+
+# Notes the factorio.exe that $Launcher (the run-server.ps1 this script started) has started.
+function Add-BuildServerNote {
+  param([string]$NoteFile, $Launcher)
+  $since = $Launcher.StartTime.ToFileTimeUtc()
+  $kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Launcher.Id)" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -eq "factorio.exe" })
+  foreach ($k in $kids) {
+    $start = Get-ProcessStart $k.ProcessId
+    if ($start -eq "" -or [long]$start -lt $since) { continue }
+    $line = "$($k.ProcessId) $start $PID $(Get-ProcessStart $PID)"
+    if (-not (Test-Path $NoteFile) -or @(Get-Content $NoteFile) -notcontains $line) {
+      Add-Content -Path $NoteFile -Value $line -Encoding ASCII
+    }
+  }
+}
+
+# The noted servers that still run and that this run may stop: its own, or one left by a run that has ended.
+function Get-NotedServers {
+  param([string]$NoteFile)
+  if (-not (Test-Path $NoteFile)) { return @() }
+  return @(Get-Content $NoteFile | ForEach-Object {
+    $f = $_ -split " "
+    if ($f.Count -eq 4 -and (Get-ProcessStart $f[0]) -eq $f[1] -and ([int]$f[2] -eq $PID -or (Get-ProcessStart $f[2]) -ne $f[3])) {
+      [int]$f[0]
+    }
+  })
+}
+
 function Stop-BuildServer {
   param($Build, [int]$RconPort)
   $serverData = Join-Path $Build.server_dir "data"
+  $noteFile = Join-Path $serverData "started-by-run_matrix.txt"
+  # Nothing noted: nothing is sent anywhere and nothing is stopped.
+  if (@(Get-NotedServers $noteFile).Count -eq 0) { return }
   $pwFile = Join-Path $serverData "rcon-password.txt"
   if (Test-Path $pwFile) {
     try {
@@ -611,17 +653,16 @@ function Stop-BuildServer {
     }
   }
   Start-Sleep -Seconds 4
-  $procs = @(Get-CimInstance Win32_Process -Filter "Name='factorio.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -and $_.CommandLine -like "*$serverData*"
-  })
-  foreach ($pr in $procs) {
+  $left = @(Get-NotedServers $noteFile)
+  foreach ($id in $left) {
     try {
-      Stop-Process -Id $pr.ProcessId -Force -ErrorAction SilentlyContinue
+      Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
     } catch {}
   }
-  if ($procs.Count -gt 0) {
+  if ($left.Count -gt 0) {
     Start-Sleep -Seconds 2
   }
+  Remove-Item -Path $noteFile -Force -ErrorAction SilentlyContinue
 }
 
 function Start-BuildServer {
@@ -652,6 +693,7 @@ function Start-BuildServer {
   $launcherProc = Start-Process -FilePath "powershell.exe" -ArgumentList (Format-WinArgsLine $psArgs) -WindowStyle Hidden -PassThru
   $deadline = (Get-Date).AddSeconds(180)
   while ((Get-Date) -lt $deadline) {
+    Add-BuildServerNote (Join-Path $serverData "started-by-run_matrix.txt") $launcherProc
     if (Test-Path $logFile) {
       # Factorio keeps its log open for writing: ReadAllText's read-only share is refused while it runs.
       $text = ""
@@ -1073,6 +1115,7 @@ Write-Host "PC:       $($pcInfo.pc_name) | $($pcInfo.cpu) ($($pcInfo.cpu_threads
 Write-Host "Screen:   $($pcInfo.screen) | OS: $($pcInfo.os)"
 Write-Host "Save:     $resolvedSave (sha256: $saveSha12)"
 Write-Host "OutDir:   $OutDir"
+Write-Host "[frame-cap] purpose frames; cap $(if ($FpsCap -in 'auto', '0') { 'none' } else { $FpsCap }) ($(if ($FpsCap -eq 'auto') { 'auto' } else { 'asked' })); V-Sync off; frames and UPS per test below"
 foreach ($v in $Versions) {
   $b = $builds[$v]
   $addonNote = if ($b.addon_arg -ne "") { " [addon: $($b.addon_arg)]" } else { "" }
@@ -1228,8 +1271,10 @@ for ($i = 0; $i -lt $plan.Count; $i++) {
     $savedAppData = $env:APPDATA
     $cproc = $null
     try {
+      Stop-IfOwnerPlaying
       $env:APPDATA = $isolatedAppData
       $cproc = Start-Process -FilePath $b.exe -ArgumentList (Format-WinArgsLine $clientArgs.ToArray()) -WorkingDirectory $b.dir -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+      Start-OwnerGuard $cproc.Id
     } finally {
       $env:APPDATA = $savedAppData
     }
@@ -1256,6 +1301,7 @@ for ($i = 0; $i -lt $plan.Count; $i++) {
       $cproc.WaitForExit()
       $clientExitCode = $cproc.ExitCode
     }
+    Stop-IfOwnerPlaying  # (the guard closed the client, or the next one would open)
     Start-Sleep -Seconds 2
     Stop-BuildServer -Build $b -RconPort $rconPort
     $flog = Join-Path (Join-Path $b.server_dir "data") "factorio-current.log"

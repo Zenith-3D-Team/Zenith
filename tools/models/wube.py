@@ -59,7 +59,7 @@ MODELS_DIR = packs.WUBE_DIR  # the converted prints and their CREDITS.md
 MM_PER_TILE = 25.0
 CREASE_DEGREES = 35.0
 # Written into every converted model, so write_credits can tell them from procedural ones.
-GENERATOR = "factorio-3d tools/models/wube.py"
+GENERATOR = "Zenith tools/models/wube.py"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -647,7 +647,7 @@ def build(name, recipe, sources, palette, alpha, out_dir):
     if "posed" in recipe:
         # Another pose of a rigged creature, from its built model (creature_pose.py).
         import creature_pose
-        return creature_pose.write_posed(name, creature_pose.load_poses()[name], palette, alpha,
+        return creature_pose.write_posed(name, creature_pose.load_poses().get(name), palette, alpha,
                                          wube_recipes.COPYRIGHT, out_dir)
     if "built_by" in recipe:
         # Not from a print after all: built from Factorio's sprites by its own script.

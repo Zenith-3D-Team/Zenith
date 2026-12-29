@@ -29,6 +29,7 @@ func _init() -> void:
 
 	_test_model_lod_weld_and_remap()
 	_test_model_lod_parts()
+	_test_model_lod_tubes()
 	_test_model_lod_coplanar_and_compact()
 	_test_model_lod_tree_cards_and_crown()
 	_test_model_lod_pipeline_and_switches()
@@ -148,6 +149,90 @@ func _test_model_lod_parts() -> void:
 		remap[k] = k
 	_check(nat.parts_kept_by(verts_in, parts_in.part_of, parts_in.boxes, parts_in.whole, drop_tiny_only, 0.5, remap),
 		"parts_kept_by supports optional vertex remap")
+
+
+## The distance from `p` to the nearest of `idx`'s triangles.
+func _distance_to(p: Vector3, verts: PackedVector3Array, idx: PackedInt32Array) -> float:
+	var best := INF
+	for t in range(0, idx.size(), 3):
+		var a := verts[idx[t]]
+		var b := verts[idx[t + 1]]
+		var c := verts[idx[t + 2]]
+		for e: Array in [[a, b], [b, c], [c, a]]:
+			best = minf(best, p.distance_to(Geometry3D.get_closest_point_to_segment(p, e[0], e[1])))
+		var n := (b - a).cross(c - a).normalized()
+		var on := p - n * n.dot(p - a)
+		if (b - a).cross(on - a).dot(n) >= 0.0 and (c - b).cross(on - b).dot(n) >= 0.0 and (a - c).cross(on - c).dot(n) >= 0.0:
+			best = minf(best, absf(n.dot(p - a)))
+	return best
+
+
+## A bent, tapering tube round `path` from radius r0 to r1 (0: ending in one point), open at the ends.
+func _add_tube(verts: PackedVector3Array, idx: PackedInt32Array, path: PackedVector3Array, sides: int, r0: float, r1: float) -> void:
+	var start := verts.size()
+	var rings := path.size()
+	for r in rings:
+		var radius := lerpf(r0, r1, float(r) / float(rings - 1))
+		if radius <= 0.0:
+			verts.append(path[r])
+			break
+		for s in sides:
+			var ang := float(s) * TAU / float(sides)
+			verts.append(path[r] + Vector3(cos(ang), 0.0, sin(ang)) * radius)
+	for r in rings - 1:
+		var pointed := r == rings - 2 and r1 <= 0.0
+		for s in sides:
+			var a := start + r * sides + s
+			var b := start + r * sides + (s + 1) % sides
+			if pointed:
+				idx.append_array([a, b, start + (r + 1) * sides])
+			else:
+				idx.append_array([a, b, b + sides, a, b + sides, a + sides])
+
+
+func _test_model_lod_tubes() -> void:
+	var nat: RefCounted = ClassDB.instantiate("ModelLodNative")
+	var trunk := PackedVector3Array()
+	for r in 13:
+		trunk.append(Vector3(sin(float(r) * 0.25) * 0.4, float(r) * 0.4, 0.0))
+	var verts := PackedVector3Array()
+	var idx := PackedInt32Array()
+	_add_tube(verts, idx, trunk, 9, 0.35, 0.02)
+	_add_tube(verts, idx, PackedVector3Array([Vector3(1, 2, 0), Vector3(1.3, 2.4, 0), Vector3(1.6, 2.8, 0)]), 5, 0.06, 0.0)
+	_add_tube(verts, idx, PackedVector3Array([Vector3(-1, 2, 0), Vector3(-1.4, 2.6, 0.1)]), 3, 0.04, 0.01)
+	var tubes := idx.size() / 3
+	# A folded leaf of two faces: no tube, so it stays as it is.
+	var k := verts.size()
+	verts.append_array([Vector3(3, 0, 0), Vector3(4, 0, 0), Vector3(3, 1, 0), Vector3(3, 0, 1)])
+	var solid := PackedInt32Array([k, k + 1, k + 2, k, k + 2, k + 3])
+	idx.append_array(solid)
+
+	var last := idx.size() / 3
+	for error: float in [0.03, 0.06, 0.12]:
+		var thin: PackedInt32Array = nat.simplify_tubes(verts, idx, error)
+		var worst := 0.0
+		for v in verts:
+			worst = maxf(worst, _distance_to(v, verts, thin))
+		_check(thin.size() / 3 < last and worst <= error + 0.0001,
+			"simplify_tubes at %.2f: %d -> %d tris, no vertex further off than %.3f" % [error, idx.size() / 3, thin.size() / 3, worst])
+		last = thin.size() / 3
+		_check(thin.slice(thin.size() - solid.size()) == solid, "simplify_tubes at %.2f leaves a part that is no tube alone" % error)
+		# Every face of the trunk still faces the way the model's do (Godot's front faces wind clockwise).
+		var turned := 0
+		for t in range(0, thin.size(), 3):
+			if thin[t] >= 9 * 13:
+				continue
+			var a := verts[thin[t]]
+			var b := verts[thin[t + 1]]
+			var c := verts[thin[t + 2]]
+			var mid := (a + b + c) / 3.0
+			var out := mid - Vector3(sin(mid.y / 0.4 * 0.25) * 0.4, mid.y, 0.0)
+			if (b - a).cross(c - a).dot(out) >= 0.0:
+				turned += 1
+		_check(turned == 0, "simplify_tubes at %.2f keeps the faces' winding (%d turned)" % [error, turned])
+	_check(last < tubes / 4, "simplify_tubes at 0.12 leaves under a quarter of the tubes (%d of %d tris)" % [last, tubes])
+	_check(nat.simplify_tubes(verts, idx, 0.0) == idx, "simplify_tubes at 0 changes nothing")
+	_check((nat.simplify_tubes(verts, PackedInt32Array(), 0.1) as PackedInt32Array).is_empty(), "simplify_tubes takes an empty mesh")
 
 
 func _test_model_lod_coplanar_and_compact() -> void:
@@ -285,6 +370,16 @@ func _test_model_lod_tree_cards_and_crown() -> void:
 	var non_card: PackedInt32Array = parsed["non_card"]
 	_check(centers.size() == 32 and non_card.size() == (12 + 4) * 3,
 		"parse_tree_cards groups 32 cards and separates 16 non-card tris (cards=%d, non_card=%d)" % [centers.size(), non_card.size() / 3])
+	# A corner that is no number leaves every card's middle a number: the cards are sorted by them.
+	var odd := arr.duplicate()
+	var odd_verts := (odd[Mesh.ARRAY_VERTEX] as PackedVector3Array).duplicate()
+	odd_verts[idx[0]] = Vector3(NAN, NAN, NAN)
+	odd[Mesh.ARRAY_VERTEX] = odd_verts
+	var numbers := true
+	for c: Vector3 in nat.parse_tree_cards(odd, idx)["centers"]:
+		numbers = numbers and c.is_finite()
+	_check(numbers, "parse_tree_cards: a corner that is no number gives no card such a middle")
+
 	var kept: PackedInt32Array = nat.pick_tree_cards(centers.size(), 4, 8)
 	_check(kept.size() == 8, "pick_tree_cards keeps every 4th card down to min 8 (%d)" % kept.size())
 	var card_surf: Array = nat.build_tree_card_surface(arr, centers, parsed["starts"], parsed["tris"], kept, 2.0, non_card)

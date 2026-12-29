@@ -14,6 +14,11 @@ extends Node3D
 ## - Boilers, burner inserters (across all packs), and burner mining drills emit dark coal smoke
 ##   (plus ground dust on burner drills).
 ## - Live customization via `api.fx.set_plumes(spec)` (`plume_style.gd`).
+## - Where, how often, how big, how grey and how high comes from the machine's own prototype when the bridge
+##   lists it (`smk`, world/smoke_store.gd): furnaces' high light trails, an engine's faint puff now and then by its
+##   load, nothing where the prototype has no smoke. The table below then only says where a model's chimney is; it is
+##   the whole answer with an older bridge, an add-on's plume style or `--smoke-data=old`.
+## - By night it is as dark as the rest (scene_light.gd), but for lamps.
 ## - `--machine-plumes=old` restores the legacy `SpriteFx` machine smoke & `BurnerFx` wisps.
 
 const PlumeStyle := preload("res://scripts/fx/plume_style.gd")
@@ -27,13 +32,28 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SmokeStore := preload("res://scripts/world/smoke_store.gd")
+const SceneLight := preload("res://scripts/fx/scene_light.gd")
+const Wire := preload("res://scripts/util/wire.gd")
+const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 
 const PLUME_SHADER := preload("res://shaders/machine_plumes.gdshader")
 
 const STYLE_DARK_COAL := 0.0
+const STYLE_TINTED := 0.25  # smoke in a recipe's colour: the shader takes the puff's own (0.2 to 0.3)
 const STYLE_INDUSTRIAL_SMOKE := 0.33
+const STYLE_SOURCE := 0.42  # a prototype's own smoke source (the shader and plume_sort_native.cpp know it by 0.39 to 0.46)
 const STYLE_WHITE_STEAM := 0.66
 const STYLE_DRILL_DUST := 1.0
+
+## The grey of Factorio's smoke pictures, their opaque parts' mean: smoke.png, and the white smoke-fast.png others use.
+const SMOKE_GREY := 95.0 / 255.0
+const FAST_GREY := 174.0 / 255.0
+
+## See-through area the puffs of all prototype sources may have together, in square tiles of their quads
+## (PlumeSortNative.set_source_budget). Factorio's view at 1080p shows about 2,000 of them, so were every puff in it, a
+## pixel would lie under eight; 120 steel furnaces would ask for 26, the old table's took 5, and 120 of its boilers 16.
+const SOURCE_BUDGET := 16000.0
 
 const INITIAL_CAP := 4096
 const MAX_CAP := 16384
@@ -185,6 +205,34 @@ const DRILL_DUST_PROFILES: Dictionary = {
 	},
 }
 
+## `--recipe-tint=off`: a machine whose smoke takes its recipe's colour in Factorio smokes grey, as before.
+static var recipe_tint := Switches.value("--recipe-tint", "on") != "off"
+
+
+## The colour Factorio gives this machine's smoke pictures while it makes the recipe of its record (`extra.ai`), by the
+## game's own list (`looks`: vt the tinted pictures, rt and tl the recipe's tints); null when none of its smoke takes one.
+static func recipe_smoke_tint(looks: Dictionary, proto_name: String, ai: Variant) -> Variant:
+	if not (ai is Array) or ai.size() < 2 or str(ai[0]) != "recipe":
+		return null
+	var pictures: Variant = (looks.get("vt", {}) as Dictionary).get(proto_name)
+	var number: Variant = (looks.get("rt", {}) as Dictionary).get(str(ai[1]))
+	if not (pictures is Array) or number == null:
+		return null
+	var four: Variant = (looks.get("tl", {}) as Dictionary).get(str(int(number)))
+	if not (four is Array):
+		return null
+	for p: Variant in pictures:
+		if not (p is Array) or p.size() < 2 or not str(p[0]).get_file().contains("smoke"):
+			continue
+		var slot := int(p[1]) - 1
+		if slot < 0 or slot >= four.size() or not (four[slot] is String) or not Color.html_is_valid(four[slot]):
+			continue
+		var c := Color.html(four[slot])
+		var a := clampf(c.a, 0.001, 1.0)  # Factorio's tints are already multiplied by their alpha
+		return Color(minf(c.r / a, 1.0), minf(c.g / a, 1.0), minf(c.b / a, 1.0))
+	return null
+
+
 ## Whether the GPU plumes draw machine smoke, drill dust, muzzle smoke and exhaust (else the
 ## SpriteFx smoke and BurnerFx wisps as before). Off by default: Settings > Graphics "Machine smoke &
 ## drill dust" (`[graphics] smoke_plumes`) or an add-on's api.fx style turns it on;
@@ -277,6 +325,11 @@ var _mat: ShaderMaterial
 var _cap: int = INITIAL_CAP
 var _write_cursor := 0
 var _sim_time := 0.0
+## A puff's birth is its custom data, which Compatibility keeps in half floats (too coarse for a clock of minutes): at
+## CLOCK_WRAP s the clock and the births go back by whole CLOCK_BACKs, longer than any puff lasts.
+const CLOCK_WRAP := 128.0
+const CLOCK_BACK := 64.0
+var _time_base := 0.0  # taken off the clock so far: the shader's swirl and noise run on unbroken
 var _puffs_emitted := 0
 var _slot_xf: Array[Transform3D] = []
 var _slot_col: Array[Color] = []
@@ -327,8 +380,13 @@ var _sc_arm_working: Dictionary = {}
 var _sc_protos: ProtoDB = null
 var _style_rev := -1
 var _base_rev := 0
+var _seen_base_rev := 0  # the settings' change the _cfg_* values were last read at
 var _settings_listening := false
 var _animator: Variant = null
+var _store: SmokeStore = null  # the prototypes' smoke, null while it isn't used (_follow_store)
+var _store_version := -1
+var _vanilla: SmokeStore = null  # Factorio's own machines, for a bridge or a recorded picture without the list
+var _vanilla_for := -1  # protos.version it was made for
 var _smog_due := 0.0
 var _cfg_smog_particles := true
 var _cfg_smog_level := 0.0
@@ -387,6 +445,8 @@ func _exit_tree() -> void:
 	if _settings_listening:
 		_settings_listening = false
 		Settings.unlisten(_on_setting)
+	# Unheard from here on: the next game asks again.
+	_setting_read = false
 
 
 func _on_setting(section: String, key: String) -> void:
@@ -605,9 +665,11 @@ static func profile_for(proto_name: String, proto_type: String, categories: Dict
 func _sync_style_if_needed() -> bool:
 	var rev: int = PlumeStyle.revision
 	var want_rev := rev if PlumeStyle.active and not in_space else -1000 - _base_rev
-	if _style_rev == want_rev:
+	# An add-on's style has its own revision; the smog and exhaust settings are read under it too.
+	if _style_rev == want_rev and _seen_base_rev == _base_rev:
 		return false
 	_style_rev = want_rev
+	_seen_base_rev = _base_rev
 	_proto_cache.clear()
 	_idx.clear()
 	_sc_active = false
@@ -686,12 +748,18 @@ func _sync_style_if_needed() -> bool:
 
 
 func _active_wind() -> Vector2:
-	var wind := _cfg_wind_dir
+	var game := SceneLight.wind_way()
+	var wind := game if game != Vector2.ZERO and not _cfg_has_wind_dir else _cfg_wind_dir
+	if SmokeStore.enabled:
+		return wind
 	if not _cfg_has_wind_dir and WeatherState.active and not in_space:
 		var ww: Variant = WeatherState.state.get("wind", DEFAULT_WIND)
 		if ww is Vector2:
 			wind = ww as Vector2
 	return wind
+
+
+var _told := []  # what _sync_shader() last told the material, but for the clock
 
 
 func _sync_shader() -> void:
@@ -700,6 +768,15 @@ func _sync_shader() -> void:
 	var wind := _active_wind()
 	var fade_d := _cfg_range if _cfg_range < 320.0 else 420.0
 	_mat.set_shader_parameter("sim_time", _sim_time)
+	_mat.set_shader_parameter("anim_time", _time_base + _sim_time)
+	var lit: Vector3 = SceneLight.left if SmokeStore.enabled else -Vector3.ONE
+	# (The rest are settings, the wind and the light: told when one of them changed, not some twenty numbers a frame.)
+	var told: Array = [_mat, _cfg_height_scale, _cfg_width_scale, _cfg_opacity_scale, _cfg_enabled, _cfg_rise_speed,
+		_cfg_wind_bend, fade_d, wind, night, lit, _cfg_coal_dark, _cfg_coal_lit, _cfg_ind_dark, _cfg_ind_lit, _cfg_steam_tint,
+		_cfg_ember_color, _cfg_ember_strength, _cfg_pol_dynamic, _cfg_pol_sens, _cfg_pol_floor, _cfg_pol_boost]
+	if told == _told:
+		return
+	_told = told
 	_mat.set_shader_parameter("height_scale", _cfg_height_scale)
 	_mat.set_shader_parameter("width_scale", _cfg_width_scale)
 	_mat.set_shader_parameter("opacity_scale", _cfg_opacity_scale if _cfg_enabled else 0.0)
@@ -709,6 +786,7 @@ func _sync_shader() -> void:
 	_mat.set_shader_parameter("wind_dir", Vector3(wind.x, 0.0, wind.y))
 	_mat.set_shader_parameter("sun_dir", DEFAULT_SUN)
 	_mat.set_shader_parameter("night_factor", night)
+	_mat.set_shader_parameter("scene_light", lit)
 	_mat.set_shader_parameter("coal_dark", _cfg_coal_dark)
 	_mat.set_shader_parameter("coal_lit", _cfg_coal_lit)
 	_mat.set_shader_parameter("industrial_dark", _cfg_ind_dark)
@@ -724,22 +802,31 @@ func _sync_shader() -> void:
 
 func step(world: Object, focus: Vector2, delta: float) -> void:
 	_ensure_mesh()
-	if world == null or in_space:
+	if in_space:
+		return  # not shown on a platform: nothing to keep up
+	if world == null:
 		_sync_shader()
 		return
 	_animator = world.get("animator")
 	var style_changed := _sync_style_if_needed()
+	style_changed = _follow_store(world) or style_changed
 	if MomentHold.on:
 		_sync_shader()
 		return
 
 	_sim_time += maxf(delta, 0.0)
+	if _sim_time >= CLOCK_WRAP:
+		_turn_clock_back()
 	_sync_shader()
 	_step_ambient_smog(world, focus, delta)
 
+	# At smoke amount 0 no machine or drill smokes: not looked for and not stepped.
+	var smoking := _cfg_rate_scale > 0.0 or _cfg_drill_dust_scale > 0.0
 	_scan_timer += delta
 	var tp_sc := Time.get_ticks_usec() if Probing.on else 0
-	if scan_new:
+	if not smoking:
+		pass
+	elif scan_new:
 		_scan_pump(world, focus, style_changed)
 	elif style_changed or _scan_timer >= SCAN_INTERVAL:
 		_scan_timer = 0.0
@@ -747,7 +834,7 @@ func step(world: Object, focus: Vector2, delta: float) -> void:
 	if tp_sc > 0:
 		Probing.add("pl_scan", tp_sc)
 
-	if not _emitters.is_empty():
+	if smoking and not _emitters.is_empty():
 		var tp_em := Time.get_ticks_usec() if Probing.on else 0
 		var nat := _ensure_native()
 		if nat != null:
@@ -758,6 +845,8 @@ func step(world: Object, focus: Vector2, delta: float) -> void:
 					if de._nat_id >= 0:
 						plunge_handles.append(de._nat_id)
 						plunge_vals.append(float(_animator.drill_plunge_factor(de.unit, de.proto_name)))
+			if _store != null:
+				nat.call("set_source_budget", focus.x, focus.y, SOURCE_BUDGET)
 			var emitted_n := int(nat.call("step_emitters", delta, _sim_time, _cfg_enabled,
 				_cfg_opacity_scale, _cfg_rate_scale, _cfg_drill_dust_scale, plunge_handles, plunge_vals))
 			var erased: PackedStringArray = nat.call("get_erased_keys")
@@ -826,6 +915,52 @@ func step(world: Object, focus: Vector2, delta: float) -> void:
 	_depth_sort_puffs(delta)
 	if tp_so > 0:
 		Probing.add("pl_sort", tp_so)
+
+
+func _turn_clock_back() -> void:
+	var back := (floorf(_sim_time / CLOCK_BACK) - 1.0) * CLOCK_BACK
+	_sim_time -= back
+	_time_base += back
+	for i in _cap:
+		var cus := _slot_cus[i]
+		cus.r = maxf(cus.r - back, -1000.0)
+		_slot_cus[i] = cus
+		_slot_expire[i] -= back
+		if sort_mode != SORT_OLD:
+			_slot_buf[i * SLOT_STRIDE + 16] = cus.r
+		elif _mm != null and not _has_sorted:
+			_mm.set_instance_custom_data(i, cus)
+	# Sorted and uploaded this frame: the old births would show nothing under the new clock.
+	_sort_dirty = true
+	_last_cam_pos = Vector3(1e9, 1e9, 1e9)
+
+
+## Takes up the prototypes' smoke when the bridge has listed it, or drops it (another game, an add-on's plume style);
+## true when what machines smoke changed. Needs a native library that knows sources.
+func _follow_store(world: Object) -> bool:
+	var protos: ProtoDB = world.get("protos")
+	var store: SmokeStore = protos.smoke if protos != null else null
+	if store != null and not (SmokeStore.enabled and not PlumeStyle.active):
+		store = null
+	if store != null and not store.ready:
+		if _vanilla == null or _vanilla_for != protos.version:
+			_vanilla = SmokeStore.vanilla(protos.entities_by_name)
+			_vanilla_for = protos.version
+			_store_version = -1
+		store = _vanilla
+	if store != null:
+		var nat := _ensure_native()
+		if nat == null or not nat.has_method("has_sources"):
+			store = null
+	var version := store.version if store != null else -1
+	if version == _store_version and store == _store:
+		return false
+	_store = store
+	_store_version = version
+	_proto_cache.clear()
+	_idx.clear()
+	_sc_active = false
+	return true
 
 
 func _depth_sort_puffs(delta: float) -> void:
@@ -909,7 +1044,8 @@ func _puff_world_pos(xf: Transform3D, cus: Color, wxz: Vector2, h_s: float, spd_
 	var age := maxf(_sim_time - cus.r, 0.0)
 	var style_kind := cus.g
 	var is_dust := style_kind >= 0.85
-	var eff_life := life if is_dust else ((life * clampf(h_s, 0.40, 2.50)) / spd_s)
+	var is_source := style_kind > 0.39 and style_kind < 0.46
+	var eff_life := life if is_dust or is_source else ((life * clampf(h_s, 0.40, 2.50)) / spd_s)
 	var t := clampf(age / maxf(eff_life, 0.001), 0.0, 1.0)
 	var vel := xf.basis.y
 	var wind_s := xf.basis.z.x
@@ -919,6 +1055,11 @@ func _puff_world_pos(xf: Transform3D, cus: Color, wxz: Vector2, h_s: float, spd_
 		var y_off := maxf(0.0, vel.y * drag_t - 0.14 * age * age)
 		var wind_d := wind_s * 0.35 * age * maxf(_cfg_wind_bend, 0.25)
 		return xf.origin + Vector3(vel.x * drag_t + wxz.x * wind_d, y_off, vel.z * drag_t + wxz.y * wind_d)
+	if is_source:
+		var k := clampf(accel_y, 0.0, 1.0)
+		var rise := (1.0 - pow(k, age * 60.0)) / (60.0 * (1.0 - k)) if k < 0.99999 else age
+		var w_d := wind_s * wind_b * age
+		return xf.origin + Vector3(wxz.x * w_d + vel.x * age, vel.y * spd_s * rise, wxz.y * w_d + vel.z * age)
 	var y_off := vel.y * spd_s * age + 0.5 * accel_y * spd_s * age * age
 	var w_fac := wind_s * wind_b * pow(t, 1.45) * (1.8 + y_off * 0.42)
 	return xf.origin + Vector3(wxz.x * w_fac + vel.x * age, y_off, wxz.y * w_fac + vel.z * age)
@@ -950,8 +1091,8 @@ func _depth_sort_with_camera(cam_pos: Vector3, cam_fwd: Vector3) -> PackedInt32A
 			continue
 		var cus := _slot_cus[i]
 		var age := _sim_time - cus.r
-		var is_dust := cus.g >= 0.85
-		var eff_life := life if is_dust else ((life * clampf(h_s * pol_life_mult, 0.40, 2.50)) / spd_s)
+		var own_life := cus.g >= 0.85 or (cus.g > 0.39 and cus.g < 0.46)  # dust and a prototype's source
+		var eff_life := life if own_life else ((life * clampf(h_s * pol_life_mult, 0.40, 2.50)) / spd_s)
 		if age < -0.05 or age >= eff_life:
 			continue
 		var pos := _puff_world_pos(xf, cus, wxz, h_s, spd_s, wind_b)
@@ -1003,8 +1144,23 @@ func _proto_profile(proto: ProtoDB.EntityProto) -> Dictionary:
 	if _proto_cache.has(proto.id):
 		return _proto_cache[proto.id]
 	var prof := profile_for(proto.name, proto.type, _cfg_categories)
+	if _store != null:
+		prof["smoke"] = source_profile(_store, proto, prof["smoke"])
 	_proto_cache[proto.id] = prof
 	return prof
+
+
+## What a machine smokes by its prototype: its sources, with the table's places of the model's chimneys; the table's
+## whole entry for a machine whose smoke is a picture of its own (a chemical plant); {} for one that has none.
+static func source_profile(store: SmokeStore, proto: ProtoDB.EntityProto, table: Dictionary) -> Dictionary:
+	if not store.sources.has(proto.id):
+		return table if store.pictures.has(proto.id) else {}
+	var out := {"sources": store.sources[proto.id], "prio": 1, "arm": proto.type == "inserter"}
+	if SMOKE_PROFILES.has(proto.name):
+		var known: Dictionary = SMOKE_PROFILES[proto.name]
+		out["prio"] = known["prio"]
+		out["chimney"] = known
+	return out
 
 
 func _scan(world: Object, focus: Vector2) -> void:
@@ -1057,10 +1213,10 @@ func _scan(world: Object, focus: Vector2) -> void:
 				if d_sq > r_sq:
 					continue
 				var proto: ProtoDB.EntityProto = protos.entity(r.proto_id)
-				if proto == null or proto.name != "burner-inserter":
+				if proto == null or proto.type != "inserter":
 					continue
 				var prof := _proto_profile(proto)
-				if not (prof["smoke"] as Dictionary).is_empty():
+				if bool((prof["smoke"] as Dictionary).get("arm", false)):
 					candidates.append([0, d_sq, unit, r, proto, prof, true])
 	else:
 		# Chunk walk (all loaded chunks up to scan_range, or all loaded when >= 320).
@@ -1148,7 +1304,10 @@ func _upsert_candidate(c: Array, world: Object, seen_entities: Dictionary) -> vo
 	var sp: Dictionary = prof["smoke"]
 	var dp: Dictionary = prof["dust"]
 
-	if not sp.is_empty():
+	if sp.has("sources"):
+		if w_on:
+			_upsert_sources(u, r, proto, sp, seen_entities)
+	elif not sp.is_empty():
 		var sk := "s:%d" % u
 		if bool(sp.get("arm", false)) and not w_on:
 			pass  # idle burner inserters do not smolder
@@ -1412,18 +1571,38 @@ func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.En
 	e.rate = float(sp.get("rate", 3.0))
 	e.ember = float(sp.get("ember", 0.4))
 	e.tint = sp.get("tint", Color(0.2, 0.2, 0.2, 0.8)) as Color
+	if recipe_tint and not (PlumeStyle.active and not in_space):  # (an add-on's plume style has its own colours)
+		var made: Variant = recipe_smoke_tint(ModGraphics.looks, proto.name, r.extra.get("ai"))
+		if made is Color:
+			e.tint = Color(made.r, made.g, made.b, e.tint.a)
+			e.style_kind = STYLE_TINTED
 	e.ramp_up = _cfg_ramp_up
 	e.wind_down = _cfg_wind_down
 	e.working = working
 	e.idle_target = 0.0 if (_cfg_only_working or bool(sp.get("arm", false))) else 0.22
 	e.seen_gen = _scan_gen
+	var vents_pv3 := _chimneys(e, r, proto, sp)
+	if nat != null:
+		e._nat = nat
+		e._nat_id = int(nat.call("emitter_upsert", e._nat_id, key, unit, 0,
+			e.style_kind, e.spread, e.r0, e.r1, e.life, e.vy, e.radial_kick,
+			e.wind_scale, e.rise_accel, e.swirl_amp, e.rate, e.ember, e.tint,
+			e.working, e.idle_target, e.ramp_up, e.wind_down, vents_pv3))
 
+
+## Where the chimneys of the model are for a table entry, in the world (also put in e.vents).
+func _chimneys(e: EmitterState, r: Variant, proto: ProtoDB.EntityProto, sp: Dictionary) -> PackedVector3Array:
 	var gy := GroundHeight.at(r.pos.x, r.pos.y)
 	var base_xf := ModelLibrary.placed(proto.name, proto.type, r.dir, r.extra, Vector3(r.pos.x, gy, r.pos.y))
 	var y_fixed := float(sp.get("y_fixed", -1.0))
 	var local_y := y_fixed if y_fixed > 0.0 else _top(proto, r) * float(sp.get("y_frac", 0.96))
 
 	var raw_offsets: Array = sp.get("offsets", [Vector2.ZERO])
+	if ModelLibrary.PICTURES.has(proto.name) and not bool(sp.get("auto_tip", false)) and not ModelLibrary.single_model(proto.name, ModelLibrary.entity_pack(r.extra)):
+		# A model for each direction isn't turned, and the table says where the chimney is facing north.
+		base_xf = Transform3D(Basis(Vector3.UP, Wire.direction_yaw(posmod(int(r.dir), 16) / 4 * 4)), base_xf.origin)
+		if proto.type == "mining-drill":
+			raw_offsets = [Vector2.ZERO]  # (its stand is the same every way round, and Factorio has the smoke at its middle)
 	if bool(sp.get("turbine_part", false)):
 		raw_offsets = [_steam_turbine_vent()]
 	elif bool(sp.get("auto_tip", false)):
@@ -1431,6 +1610,8 @@ func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.En
 		if tip.y > 0.0:
 			local_y = tip.y
 			raw_offsets = [Vector2(tip.x, tip.z)]
+	elif ModelLibrary.MirroredModels.drawn(proto.name, r.extra):  # flipped: its chimney is on the other side
+		raw_offsets = raw_offsets.map(func(o: Vector2) -> Vector2: return Vector2(-o.x, o.y))
 
 	var vents: Array[Vector3] = []
 	var vents_pv3 := PackedVector3Array()
@@ -1440,12 +1621,84 @@ func _upsert_smoke_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.En
 		vents.append(wp)
 		vents_pv3.append(wp)
 	e.vents = vents
-	if nat != null:
-		e._nat = nat
-		e._nat_id = int(nat.call("emitter_upsert", e._nat_id, key, unit, 0,
+	return vents_pv3
+
+
+## A working machine's smoke sources, one emitter each.
+func _upsert_sources(unit: int, r: Variant, proto: ProtoDB.EntityProto, sp: Dictionary, seen_entities: Dictionary) -> void:
+	var nat := _ensure_native()
+	var share := _store.load_of(unit, proto.type)
+	if nat == null or share <= 0.0:
+		return
+	var list: Array = sp["sources"]
+	for i in list.size():
+		var src: SmokeStore.Source = list[i]
+		var key := "s:%d:%d" % [unit, i]
+		seen_entities[key] = true
+		var e: EmitterState = _emitters.get(key)
+		if e == null:
+			e = EmitterState.new()
+			e.key = key
+			e.unit = unit
+			e.proto_name = proto.name
+			e.kind = "source"
+			e._nat = nat
+			_emitters[key] = e
+		var smoke := src.smoke
+		e.style_kind = STYLE_SOURCE
+		e.spread = maxf(src.deviation.x, src.deviation.y)
+		e.r0 = smoke.width * 0.5 * smoke.start_scale
+		e.r1 = smoke.width * 0.5 * smoke.end_scale
+		e.life = smoke.life
+		e.vy = src.speed
+		e.radial_kick = src.speed_deviation
+		e.wind_scale = _store.wind_speed if smoke.wind and smoke.slowing > 0.0 else 0.0
+		e.rise_accel = src.slowing
+		e.swirl_amp = floorf(smoke.fade_in * 100.0) + minf(smoke.fade_away, 1.0) * 0.99
+		e.ember = smoke.spread
+		e.rate = SmokeStore.rate_of(src, proto.type, share)
+		e.tint = source_tint(smoke)
+		e.working = true
+		e.idle_target = 0.0
+		e.seen_gen = _scan_gen
+		var at := _source_place(e, r, proto, sp, src)
+		e.vents = [at]
+		e._nat_id = int(nat.call("emitter_upsert", e._nat_id, key, unit, 2,
 			e.style_kind, e.spread, e.r0, e.r1, e.life, e.vy, e.radial_kick,
 			e.wind_scale, e.rise_accel, e.swirl_amp, e.rate, e.ember, e.tint,
-			e.working, e.idle_target, e.ramp_up, e.wind_down, vents_pv3))
+			true, 0.0, 0.0, 0.0, PackedVector3Array([at])))
+
+
+## A trivial-smoke's colour as it looks on the screen, times its picture's grey, and its opacity. Factorio's tints are
+## already multiplied by their alpha: `smoke`'s 0.4 at 0.4 is its picture as it is, `light-smoke` is lighter than it.
+static func source_tint(smoke: SmokeStore.Smoke) -> Color:
+	var a := clampf(smoke.color.a, 0.001, 1.0)
+	var grey := FAST_GREY if smoke.file.contains("smoke-fast") else SMOKE_GREY
+	return Color(smoke.color.r / a * grey, smoke.color.g / a * grey, smoke.color.b / a * grey, a)
+
+
+## Where a source's smoke comes out of the model: the chimney of the table nearest to where Factorio has it on the
+## screen (there a tile up is a tile north), else on top of the machine under that place.
+func _source_place(e: EmitterState, r: Variant, proto: ProtoDB.EntityProto, sp: Dictionary, src: SmokeStore.Source) -> Vector3:
+	var on_screen: Vector2 = src.places[posmod(int(r.dir), 16) / 4]
+	var middle := Vector2(r.pos)
+	if sp.has("chimney"):
+		var best := Vector3.ZERO
+		var best_d := INF
+		var gy := GroundHeight.at(middle.x, middle.y)
+		for v: Vector3 in _chimneys(e, r, proto, sp["chimney"]):
+			var d := (Vector2(v.x, v.z - (v.y - gy)) - middle).distance_squared_to(on_screen)
+			if d < best_d:
+				best_d = d
+				best = v
+		return best + Vector3(0.0, src.height, 0.0)
+	var half := proto.size() * 0.5
+	if posmod(int(r.dir), 8) == 4:
+		half = Vector2(half.y, half.x)
+	var up := _top(proto, r)
+	var x := middle.x + clampf(on_screen.x, -half.x, half.x)
+	var z := middle.y + clampf(on_screen.y + up, -half.y, half.y)
+	return Vector3(x, GroundHeight.at(middle.x, middle.y) + up + src.height, z)
 
 
 func _upsert_dust_emitter(key: String, unit: int, r: Variant, proto: ProtoDB.EntityProto, dp: Dictionary, world: Object) -> void:
@@ -1637,7 +1890,9 @@ func emit_vehicle_exhaust(proto_name: String, base_pos: Vector3, yaw: float, spe
 	var birth := base_pos + rot * local_ex + Vector3(randf_range(-0.04, 0.04), 0.02, randf_range(-0.04, 0.04))
 	var spd_w := clampf(speed / 12.0, 0.0, 1.0)
 	var vel := rot * Vector3(0.0, 0.0, 0.22 + 0.24 * spd_w) + Vector3(randf_range(-0.06, 0.06), randf_range(0.24, 0.42), randf_range(-0.06, 0.06))
-	var xf := Transform3D(Vector3(r0, r1, life), vel, Vector3(0.85, 0.015, 0.25), birth)
+	# Factorio's car-, tank- and train-smoke are blown along whole: 1.8 is what the shader makes of 1 by a puff's end.
+	var blown := SceneLight.smoke_wind(Vector3.RIGHT).length() * life / 1.8 if SmokeStore.enabled else 0.85
+	var xf := Transform3D(Vector3(r0, r1, life), vel, Vector3(blown, 0.015, 0.25), birth)
 	var col_rgb: Color = spec["tint"] as Color
 	var alpha := clampf(float(spec["alpha"]) * lerpf(0.65, 1.0, spd_w) * _cfg_opacity_scale, 0.04, 0.92)
 	var col := Color(col_rgb.r, col_rgb.g, col_rgb.b, alpha)

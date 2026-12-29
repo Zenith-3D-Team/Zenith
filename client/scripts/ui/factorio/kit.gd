@@ -73,7 +73,9 @@ const FLAT := {
 	"fulfilled_condition": [Color8(0, 199, 88), Color8(10, 70, 30), 1, 0],
 	"partially_fulfilled_condition": [Color8(220, 146, 32), Color8(90, 55, 10), 1, 0],
 	"fulfilled_draggable": [Color8(40, 170, 80), Color8(10, 70, 30), 1, 0],
+	"tinted_draggable": [Color8(200, 200, 200), Color8(110, 110, 110), 1, 0],
 	"fulfilled_delete": [Color8(0, 199, 88), Color8(10, 70, 30), 1, 2],
+	"schedule_tile": [Color8(38, 37, 38), Color8(30, 30, 30), 1, 0],
 	"dark_button": [Color8(45, 44, 45), Color8(20, 20, 20), 1, 2],
 	"dark_button_hover": [Color8(255, 175, 0), Color8(20, 20, 20), 1, 2],
 	"dark_button_pressed": [Color8(230, 140, 0), Color8(20, 20, 20), 1, 2],
@@ -238,9 +240,17 @@ static func configure(window_height: float) -> void:
 			scale = clampf(float(arg.get_slice("=", 1)), 0.5, 4.0)
 
 
-## Factorio's automatic UI scale for a window this many lines high: 100% up to 1080 lines, then in
-## steps of 25% (1440: 125%, 1659: 150%, 2160: 200%).
+## A window lower than this takes 75% by itself (Factorio does at 1280x720). Not lower than 900, so
+## the client's own 1600x900 window stays at 100%.
+const SMALL_WINDOW_LINES := 900.0
+
+
+## Factorio's automatic UI scale for a window this many lines high: 75% under 900 lines
+## (--ui-scale-small=off: 100%, as before), 100% up to 1080 lines, then in steps of 25% (1440: 125%,
+## 1659: 150%, 2160: 200%). No window (headless: 0 or 64 lines): 100%.
 static func scale_for(window_height: float) -> float:
+	if window_height > 64.0 and window_height < SMALL_WINDOW_LINES and Switches.on("--ui-scale-small"):
+		return 0.75
 	return maxf(1.0, floorf(window_height / 1080.0 / 0.25 + 0.5) * 0.25)
 
 
@@ -441,6 +451,10 @@ static func _layers(name: String) -> Array:
 			return [_glow(SHADOW_COLOR), _base(561, 844)]
 		"fulfilled_draggable":  # fulfilled_draggable_space_in_train_schedule
 			return [_glow(DIRT_FILLER_COLOR), {"parts": {"t": [412, 78, 8, 7], "c": [420, 78, 8, 8], "b": [428, 78, 8, 8]}, "tile": true}]
+		"tinted_draggable":  # tinted_draggable_space; the tint is the control's self_modulate
+			return [{"parts": {"t": [446, 78, 8, 8], "c": [454, 78, 8, 8], "b": [462, 78, 8, 8]}, "tile": true}]
+		"schedule_tile":  # train_schedule_scroll_pane's background tile (deep_slot_background_tiling)
+			return [_base(282, 17)]
 		"fulfilled_delete":  # train_schedule_fulfilled_delete_button
 			return [{"at": [429, 86], "corner": 8, "outer": true}, _base(412, 86)]
 		"dark_button":  # dark_button, train_schedule_delete_button
@@ -920,6 +934,7 @@ static func _populate_theme(t: Theme) -> void:
 			"FDeepFrame:deep", "FShallowFrame:shallow", "FTabPane:tab_pane", "FSubheader:subheader",
 			"FTooltip:tooltip", "FTooltipTitle:tooltip_title", "FQuickbarInner:quickbar_inner", "FDraggable:draggable",
 			"FTemporaryStation:temporary_station", "FFulfilledCondition:fulfilled_condition", "FFulfilledDraggable:fulfilled_draggable",
+			"FTintedDraggable:tinted_draggable",
 			"FResearchInactive:research_inactive", "FResearchActive:research_active"]:
 		var type_name: String = v.get_slice(":", 0)
 		_variation(t, type_name, "PanelContainer")
@@ -1296,6 +1311,9 @@ static func item_icon(item: String) -> Texture2D:
 		texture = GuiAssets.other_icon(item)  # fluids and virtual signals
 	if texture == null and item != "":
 		texture = ItemIcons.texture_for_kind("entity", item)  # a straight rail, a rock: no item of that name
+		for kind: String in ["quality", "space-location"]:  # (signals a constant combinator can send)
+			if texture == null:
+				texture = ItemIcons.texture_for_kind(kind, item)
 	if texture != null:
 		return texture
 	if not _swatches.has(item):

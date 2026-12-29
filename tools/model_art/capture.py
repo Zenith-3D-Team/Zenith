@@ -22,6 +22,9 @@ import time
 import tkinter as tk
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
 MODELS = ["assembling-machine-1", "pumpjack", "electric-furnace", "steam-engine", "centrifuge"]
 
 
@@ -116,7 +119,7 @@ def run(args):
     log = logs / ("capture-%d.log" % os.getpid())
     video_srv, video_port = _start_video_server()
     game = [str(args.godot.resolve()), "--wid", str(host.winfo_id()), "--windowed",
-            "--resolution", "320x180", "--disable-vsync", "--rendering-driver", "vulkan",
+            "--resolution", "320x180", "--rendering-driver", "vulkan",
             "--audio-driver", "Dummy", "--log-file", str(log), "--path", str(ROOT / "client"),
             "-s", args.script, "--",
             "--out=" + out.as_posix(), "--pack=" + args.pack.resolve().as_posix(),
@@ -127,10 +130,12 @@ def run(args):
     if args.pipe_pack:
         game.append("--pipe-pack=" + args.pipe_pack)
     print(log, flush=True)
+    # (a scene of its own that writes a clip picture by picture: engine switches, not Zenith's settings)
+    game[1:1] = frame_cap.choose("replay", args.fps_cap).engine_args()
     env = dict(os.environ, APPDATA=str(logs / "capture-data"))
     try:
         with log.with_suffix(".txt").open("wb") as f:
-            child = subprocess.Popen(game, stdout=f, stderr=f, env=env,
+            child = owner_game.open_window(game, stdout=f, stderr=f, env=env,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
             start = time.monotonic()
             while child.poll() is None:
@@ -180,4 +185,5 @@ if __name__ == "__main__":
     parser.add_argument("--shots", default="before")
     parser.add_argument("--timeout", type=int, default=900)
     parser.add_argument("--fps", type=int, default=60)
+    frame_cap.add_argument(parser, "replay")
     run(parser.parse_args())

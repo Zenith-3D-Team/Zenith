@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <queue>
@@ -76,6 +77,10 @@ static inline int32_t mirrored_dir(const String &p_type, int32_t p_dir) {
 	if (p_type == "curved-rail-a" || p_type == "elevated-curved-rail-a"
 			|| p_type == "curved-rail-b" || p_type == "elevated-curved-rail-b") {
 		return posmod_i(18 - p_dir, 16);
+	}
+	// A tank's connections are on two opposite corners: mirrored, they are on the other two.
+	if (p_type == "storage-tank") {
+		return posmod_i(p_dir + 4, 8);
 	}
 	return posmod_i(16 - p_dir, 16);
 }
@@ -1113,15 +1118,17 @@ Vector2i BlueprintPreviewNative::drag_size_for(Vector2i p_tile_size, int32_t p_d
 }
 
 Array BlueprintPreviewNative::drag_pole_interp(Vector2i p_from, Vector2i p_to) const {
-	const int32_t steps = std::max(std::abs(p_to.x - p_from.x), std::abs(p_to.y - p_from.y));
+	const int64_t steps = std::max(std::llabs((int64_t)p_to.x - p_from.x), std::llabs((int64_t)p_to.y - p_from.y));
 	Array out;
 	if (steps <= 0) {
 		return out;
 	}
-	out.resize(steps);
+	// At most as many tiles as a wall or pipe drag steps at once, counted from p_from.
+	const int32_t count = static_cast<int32_t>(std::min<int64_t>(steps, 256));
+	out.resize(count);
 	const Vector2 v0(static_cast<float>(p_from.x), static_cast<float>(p_from.y));
 	const Vector2 v1(static_cast<float>(p_to.x), static_cast<float>(p_to.y));
-	for (int32_t i = 1; i <= steps; ++i) {
+	for (int32_t i = 1; i <= count; ++i) {
 		const Vector2 t = v0.lerp(v1, static_cast<float>(i) / static_cast<float>(steps));
 		out[i - 1] = Vector2i(round_i(t.x), round_i(t.y));
 	}
@@ -1204,7 +1211,7 @@ Dictionary BlueprintPreviewNative::drag_line_steps(Vector2i p_cur, Vector2i p_ta
 	Vector2i cur = p_cur;
 	int32_t used = 0;
 	Array steps;
-	while (cur != p_target && used < p_budget) {
+	while (cur != p_target && used < p_budget && used < 256) {
 		const Vector2i diff = p_target - cur;
 		const int32_t dot = diff.x * p_axis.x + diff.y * p_axis.y;
 		const Vector2i next = (dot > 0) ? (cur + p_axis) : (cur - p_axis);
@@ -1216,7 +1223,7 @@ Dictionary BlueprintPreviewNative::drag_line_steps(Vector2i p_cur, Vector2i p_ta
 	out["steps"] = steps;
 	out["cur"] = cur;
 	out["used"] = used;
-	out["done"] = (cur == p_target);
+	out["done"] = (cur == p_target || used >= 256);
 	return out;
 }
 

@@ -12,9 +12,11 @@ extends SceneTree
 ## - sfx.gd's loop voices take a source's pitch (and 1 without one);
 ## - a vehicle's loop voices are moved onto it between scans (sfx.place_loops with fx.gd's key -> unit,
 ##   VehicleSounds.unit_of): placed only at the 0.25 s scans they pulsed at a fixed rate while it moved;
+## - use_doppler_shift = false (a radar's, a belt's) keeps a voice at its own pitch while the listener walks; the rest
+##   shift, on top of their own pitch;
 ## - `--vehicle-sound=old` keeps the single loop (fx.gd's table; checked through VehicleSounds.old's switch).
 ##   godot --headless --audio-driver Dummy --path client -s res://tests/vehicle_sound_test.gd
-## Prints "VEHICLE SOUND FAILS: 0" when all pass; quits with 1 otherwise. Without a Factorio install: skipped.
+## Prints "VEHICLE SOUND FAILS: 0" when all pass; quits with 1 otherwise. Without a Factorio install the install's rules are skipped, the voices still checked.
 
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const VehicleSounds := preload("res://scripts/fx/vehicle_sounds.gd")
@@ -36,10 +38,6 @@ func _check(cond: bool, what: String) -> void:
 func _initialize() -> void:
 	TestEnv.isolate("vehicle-sound-test")
 	SoundBank.prepare()
-	if not SoundBank.available():
-		print("skip: no Factorio install")
-		print("VEHICLE SOUND FAILS: 0")
-		quit(0)
 
 
 func _process(delta: float) -> bool:
@@ -70,11 +68,20 @@ func _by_file(srcs: Array, file: String) -> Dictionary:
 
 
 func _run() -> void:
+	if not SoundBank.available():
+		print("skip: no Factorio install: the tank's and car's sound layers, their pitch and volume with speed not checked")
+	elif not _check_install():
+		return
+	_check_voices()
+
+
+## The install's vehicle prototypes; false when the tank's layers aren't there to go on with.
+func _check_install() -> bool:
 	_check(SoundBank.ready(), "the install's sound rules read")
 	var tank: SoundBank.Loop = SoundBank.working_sound("tank")
 	_check(tank != null and tank.layers.size() == 3, "tank: three main_sounds layers (%s)" % [_files(tank) if tank != null else []])
 	if tank == null or tank.layers.size() < 3:
-		return
+		return false
 	_check(_files(tank) == ["tank-engine-driving.ogg", "tank-tracks.ogg", "tank-engine.ogg"],
 		"tank: engine driving, tracks, idle engine in order (%s)" % [_files(tank)])
 	var drive: SoundBank.Layer = tank.layers[0]
@@ -117,6 +124,11 @@ func _run() -> void:
 	for s: Dictionary in full:
 		keys[s["key"]] = true
 	_check(keys.size() == 3 and keys.has("v7:0") and keys.has("v7:2"), "a key per layer (%s)" % [keys.keys()])
+	return true
+
+
+## The switches' defaults and sfx.gd's loop voices: no Factorio files.
+func _check_voices() -> void:
 	_check(not VehicleSounds.old and not VehicleSounds.by_top, "new layers by default (--vehicle-sound=old/top not given)")
 	_check(VehicleSounds.follow, "layers follow the vehicle by default (--vehicle-sound-follow=off not given)")
 	_check(VehicleSounds.unit_of("v42294:2") == 42294 and VehicleSounds.unit_of("v7") == 7 and VehicleSounds.unit_of(12) == 0
@@ -148,6 +160,8 @@ func _run() -> void:
 		if pa > 0.0 and pb > 0.0:
 			break
 	_check(is_equal_approx(pa, 1.15) and is_equal_approx(pb, 1.0), "loop voices take a source's pitch (%.2f, %.2f)" % [pa, pb])
+	_doppler(sfx, path)
+	_stands(sfx)
 	# A vehicle's voices follow it between scans; others stay where set_loops put them.
 	var moved := Vector3(9, 1, 4)
 	var keyed := {}
@@ -163,3 +177,55 @@ func _run() -> void:
 		_check(false, "loop voices playing to move (%s)" % [keyed.keys()])
 	sfx.stop_all()
 	sfx.queue_free()
+
+
+## The game stands still: the loops fade out and play on unheard; it goes on: they come back.
+func _stands(sfx: Sfx) -> void:
+	var loudest := func() -> float:
+		var db := -200.0
+		for v in sfx._loops:
+			if v.key != null:
+				db = maxf(db, v.player.volume_db)
+		return db
+	sfx._process(1.0)
+	var on_db: float = loudest.call()
+	sfx.stands = true
+	sfx._process(Sfx.STAND_FADE * 0.5)
+	var half_db: float = loudest.call()
+	sfx._process(Sfx.STAND_FADE)
+	var off_db: float = loudest.call()
+	sfx.stands = false
+	sfx._process(Sfx.STAND_FADE * 2.0)
+	var back_db: float = loudest.call()
+	_check(on_db > -60.0 and half_db < on_db - 3.0 and half_db > -60.0 and off_db <= -60.0 and is_equal_approx(back_db, on_db),
+		"a game standing still: the loops fade out and come back (%.1f, %.1f, %.1f, %.1f dB)" % [on_db, half_db, off_db, back_db])
+
+
+func _parsed(text: String) -> SoundBank.Loop:
+	return SoundBank._parse_working(SoundBank.LuaText.new(text, "base/prototypes/x.lua"), text.find("working_sound"))
+
+
+func _doppler(sfx: Sfx, path: String) -> void:
+	var text := "working_sound = { sound = { filename = \"__base__/sound/x.ogg\" }%s }"
+	_check(not _parsed(text % ", use_doppler_shift = false").doppler and _parsed(text % ", use_doppler_shift = true").doppler
+		and _parsed(text % "").doppler, "use_doppler_shift read from a working_sound, on when not given")
+	if not SoundBank.available():
+		print("NOT RUN: the install's own Doppler, no Factorio here")
+	else:
+		_check(not SoundBank.working_sound("radar").doppler and SoundBank.working_sound("tank").doppler
+			and not SoundBank.working_sound("express-transport-belt").doppler, "the install's radar and belts don't shift, its tank does")
+	var at := Vector3(1, 1, 0)
+	sfx.set_loops([{"key": "a", "pos": at, "path": path, "volume": 0.5, "pitch": 1.15, "doppler": false},
+		{"key": "b", "pos": at, "path": path, "volume": 0.5, "pitch": 1.15}])
+	Sfx.FxSettings.spatial = true
+	sfx._apply_spatial(true)
+	sfx._listener_vel = (at - sfx._ear().origin).normalized() * 12.0
+	sfx._listener_moved = false
+	sfx._process(0.0)
+	var pitch := {}
+	for v in sfx._loops:
+		if v.key != null:
+			pitch[v.key] = v.player.pitch_scale
+	var shift: float = sfx.doppler(at, Vector3.ZERO)
+	_check(shift > 1.01 and is_equal_approx(float(pitch.get("a", 0.0)), 1.15) and is_equal_approx(float(pitch.get("b", 0.0)), 1.15 * shift),
+		"walking towards two loops: the one without Doppler keeps its pitch, the other shifts (%s, shift %.3f)" % [pitch, shift])

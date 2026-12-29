@@ -13,9 +13,11 @@ extends Node3D
 ## jobs (the world appeared 29 s late, the belts' first load took 80 s); off: nothing. The shaders used
 ## stay loaded.
 
+const Workers := preload("res://scripts/world/workers.gd")
 const Visuals := preload("res://scripts/world/visuals.gd")
 const TerrainMesher := preload("res://scripts/world/terrain_mesher.gd")
 const FarChunks := preload("res://scripts/world/far_chunks.gd")
+const TreeImpostor := preload("res://scripts/world/tree_impostor.gd")
 const Switches := preload("res://scripts/switches.gd")
 const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 
@@ -70,6 +72,7 @@ const SPECIAL_MESH_SHADERS := {
 	"water.gdshader": true,
 	"far_merged.gdshader": true,
 	"far_tree_crown.gdshader": true,
+	"far_tree_impostor.gdshader": true,
 }
 
 ## Shadow-only shaders already warmed with exact vertex formats and SHADOWS_ONLY in RenderWarm._setup_shadow_passes().
@@ -632,18 +635,32 @@ static func _box_mesh() -> BoxMesh:
 	return box
 
 
+static func silo_beacon_material() -> StandardMaterial3D:
+	var beacon := StandardMaterial3D.new()
+	beacon.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	beacon.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	beacon.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	beacon.vertex_color_use_as_albedo = true
+	beacon.disable_receive_shadows = true
+	beacon.disable_fog = true
+	return beacon
+
+
 static func _standard_materials() -> Array[Material]:
 	# The standard materials in use: boxes and cones for entities without a model, ghosts, the robots'
-	# drop shadows (movers.gd).
+	# drop shadows (movers.gd), and RocketVfx SiloBeacons when --pipe-warm-complete is on.
 	var shadow := StandardMaterial3D.new()
 	shadow.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	shadow.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	shadow.cull_mode = BaseMaterial3D.CULL_DISABLED
-	return [
+	var out: Array[Material] = [
 		Visuals.solid_material(Color.WHITE),
 		Visuals.ghost_material(Color.WHITE),
 		shadow,
 	]
+	if Switches.pipe_warm_complete():
+		out.append(silo_beacon_material())
+	return out
 
 
 static func _add_material_nodes(parent_node: Node3D, m: Material, box: BoxMesh) -> void:
@@ -677,6 +694,8 @@ static func _add_special_meshes(parent_node: Node3D) -> void:
 	# The ground: its vertex layout (terrain_mesher.gd TerrainSurface) with the terrain and water materials.
 	var ground := MeshInstance3D.new()
 	ground.mesh = _ground_mesh()
+	if Switches.pipe_warm_complete():
+		ground.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	parent_node.add_child(ground)
 	# Far merged chunks: compressed vertex + color layout, and crown puffs with uncompressed world UV (far_chunks.gd).
 	var far := MeshInstance3D.new()
@@ -685,6 +704,15 @@ static func _add_special_meshes(parent_node: Node3D) -> void:
 	var far_crown := MeshInstance3D.new()
 	far_crown.mesh = _far_crown_mesh()
 	parent_node.add_child(far_crown)
+	if Switches.pipe_warm_complete():
+		var dh := MeshInstance3D.new()
+		dh.mesh = dh_lod_mesh()
+		dh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		parent_node.add_child(dh)
+	if TreeImpostor.enabled():
+		var quad := MeshInstance3D.new()
+		quad.mesh = _far_impostor_mesh()
+		parent_node.add_child(quad)
 	if OpaqueFade.enabled():
 		# The whole shaders a far chunk's merge fades with (opaque_fade.gd): the same meshes under them.
 		for pair: Array in [[far.mesh, FarChunks.material()], [far_crown.mesh, FarChunks.crown_material()]]:
@@ -697,6 +725,45 @@ static func _add_special_meshes(parent_node: Node3D) -> void:
 			wi.mesh = pair[0]
 			wi.material_override = wm
 			parent_node.add_child(wi)
+
+
+## Distant Horizon compressed solid + water surfaces (lod_mesher.gd), shared by ShaderWarmup and RenderWarm.
+static func dh_lod_mesh(formats: Dictionary = {}, keep_shaders: Array[Shader] = []) -> ArrayMesh:
+	var solid_a := []
+	solid_a.resize(Mesh.ARRAY_MAX)
+	solid_a[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(0, 0, 0), Vector3(0.01, 0, 0), Vector3(0, 0, 0.01)])
+	solid_a[Mesh.ARRAY_COLOR] = PackedColorArray([Color.WHITE, Color.WHITE, Color.WHITE])
+	solid_a[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
+	solid_a[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2])
+	var water_a := []
+	water_a.resize(Mesh.ARRAY_MAX)
+	water_a[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(0, 0, 0), Vector3(0.01, 0, 0), Vector3(0, 0, 0.01)])
+	water_a[Mesh.ARRAY_COLOR] = PackedColorArray([Color.WHITE, Color.WHITE, Color.WHITE])
+	water_a[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2])
+	var mesh := ArrayMesh.new()
+	for sp: String in ["res://shaders/lod_solid.gdshader", "res://shaders/lod_solid_masked.gdshader"]:
+		var sh := load(sp) as Shader
+		if sh != null:
+			if not keep_shaders.has(sh):
+				keep_shaders.append(sh)
+			var mat := ShaderMaterial.new()
+			mat.shader = sh
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, solid_a, [], {}, Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES)
+			var idx := mesh.get_surface_count() - 1
+			mesh.surface_set_material(idx, mat)
+			formats[mesh.surface_get_format(idx)] = true
+	for wp: String in ["res://shaders/lod_water.gdshader", "res://shaders/lod_water_masked.gdshader"]:
+		var sh := load(wp) as Shader
+		if sh != null:
+			if not keep_shaders.has(sh):
+				keep_shaders.append(sh)
+			var mat := ShaderMaterial.new()
+			mat.shader = sh
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, water_a, [], {}, Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES)
+			var idx := mesh.get_surface_count() - 1
+			mesh.surface_set_material(idx, mat)
+			formats[mesh.surface_get_format(idx)] = true
+	return mesh
 
 
 func _request_lookahead() -> void:
@@ -722,7 +789,7 @@ func _request_lookahead() -> void:
 			continue
 		if not item.path.begins_with("res://") or ResourceLoader.has_cached(item.path):
 			continue
-		if ResourceLoader.load_threaded_request(item.path, "Shader") == OK:
+		if Workers.load_request(item.path, "Shader") == OK:
 			_threaded_paths[item.path] = true
 
 
@@ -738,7 +805,7 @@ func _request_all() -> void:
 		if ResourceLoader.has_cached(item.path):
 			ahead_cached += 1
 			continue
-		if ResourceLoader.load_threaded_request(item.path, "Shader") == OK:
+		if Workers.load_request(item.path, "Shader") == OK:
 			_threaded_paths[item.path] = true
 			ahead_requested += 1
 		else:
@@ -792,8 +859,8 @@ func _process_item(item: _WorkItem) -> Node3D:
 	return null
 
 
-## One quad in the ground's layout, a surface per material.
-static func _ground_mesh() -> ArrayMesh:
+## One quad in the ground's layout (TerrainSurface.FORMAT), shared by ShaderWarmup and RenderWarm.
+static func terrain_warm_arrays() -> Array:
 	var a := []
 	a.resize(Mesh.ARRAY_MAX)
 	a[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(0, 0, 0), Vector3(0.01, 0, 0), Vector3(0.01, 0, 0.01), Vector3(0, 0, 0.01)])
@@ -806,6 +873,12 @@ static func _ground_mesh() -> ArrayMesh:
 	a[Mesh.ARRAY_CUSTOM0] = custom
 	a[Mesh.ARRAY_CUSTOM1] = custom.duplicate()
 	a[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2, 0, 2, 3])
+	return a
+
+
+## One quad in the ground's layout, a surface per material.
+static func _ground_mesh() -> ArrayMesh:
+	var a := terrain_warm_arrays()
 	var mesh := ArrayMesh.new()
 	var ground_materials: Array[Material] = [Visuals.terrain_material(), Visuals.water_material()]
 	if not Visuals.terrain_opt_old:
@@ -813,6 +886,10 @@ static func _ground_mesh() -> ArrayMesh:
 	for m in ground_materials:
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {}, TerrainMesher.TerrainSurface.FORMAT)
 		mesh.surface_set_material(mesh.get_surface_count() - 1, m)
+	if Visuals.paving_borders > 0.0:
+		a[Mesh.ARRAY_CUSTOM1] = null
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {}, TerrainMesher.BORDER_FORMAT)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, Visuals.paving_border_material())
 	return mesh
 
 
@@ -840,6 +917,25 @@ static func _far_crown_mesh() -> ArrayMesh:
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {}, 0)
 	mesh.surface_set_material(0, FarChunks.crown_material())
+	return mesh
+
+
+## One triangle in far_chunks.gd's tree-impostor layout (UV2 and a float CUSTOM0, uncompressed).
+static func _far_impostor_mesh() -> ArrayMesh:
+	var a := []
+	a.resize(Mesh.ARRAY_MAX)
+	a[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(0, 0, 0), Vector3(0.01, 0, 0), Vector3(0, 0, 0.01)])
+	a[Mesh.ARRAY_COLOR] = PackedColorArray([Color.WHITE, Color.WHITE, Color.WHITE])
+	a[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
+	a[Mesh.ARRAY_TEX_UV2] = PackedVector2Array([Vector2.ZERO, Vector2.ZERO, Vector2.ZERO])
+	var custom := PackedFloat32Array()
+	custom.resize(12)
+	a[Mesh.ARRAY_CUSTOM0] = custom
+	a[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2])
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {},
+			Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT)
+	mesh.surface_set_material(0, FarChunks.impostor_material())
 	return mesh
 
 

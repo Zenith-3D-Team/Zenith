@@ -348,6 +348,7 @@ enum FormatMode {
 	MODE_BC1 = 0,
 	MODE_BC3 = 1,
 	MODE_BC5 = 2,
+	MODE_BC3_CUTOUT = 3, // BC3 where alpha is opacity: empty blocks aren't searched
 };
 
 void compress_level(const uint8_t *rgba, int w, int h, FormatMode mode, uint8_t *dst) {
@@ -379,7 +380,26 @@ void compress_level(const uint8_t *rgba, int w, int h, FormatMode mode, uint8_t 
 				}
 			}
 			uint8_t *out = dst + (static_cast<int64_t>(by) * bx_count + bx) * block_bytes;
-			if (mode == MODE_BC3) {
+			if (mode == MODE_BC3_CUTOUT) {
+				int most = 0, sum_r = 0, sum_g = 0, sum_b = 0;
+				for (int i = 0; i < 16; i++) {
+					most = std::max(most, static_cast<int>(blk_a[i]));
+					sum_r += blk_r[i];
+					sum_g += blk_g[i];
+					sum_b += blk_b[i];
+				}
+				if (most == 0) {
+					// Its colour still counts: a picture's edge beside it is filtered with it.
+					const uint16_t c = pack_rgb565((sum_r + 8) >> 4, (sum_g + 8) >> 4, (sum_b + 8) >> 4);
+					std::memset(out, 0, 16);
+					out[8] = static_cast<uint8_t>(c & 0xff);
+					out[9] = static_cast<uint8_t>((c >> 8) & 0xff);
+					out[10] = out[8];
+					out[11] = out[9];
+					continue;
+				}
+			}
+			if (mode == MODE_BC3 || mode == MODE_BC3_CUTOUT) {
 				compress_bc3_alpha_block(blk_a, out);
 				compress_bc1_block(blk_r, blk_g, blk_b, out + 8);
 			} else if (mode == MODE_BC5) {
@@ -580,6 +600,10 @@ Ref<Image> TextureCompressNative::compress_image(const Ref<Image> &p_img, bool p
 			p_alpha ? Image::FORMAT_DXT5 : Image::FORMAT_DXT1, p_generate_mipmaps);
 }
 
+Ref<Image> TextureCompressNative::compress_cutout(const Ref<Image> &p_img, bool p_generate_mipmaps) const {
+	return compress_image_mode(p_img, MODE_BC3_CUTOUT, Image::FORMAT_DXT5, p_generate_mipmaps);
+}
+
 Ref<Image> TextureCompressNative::compress_image_bc5(const Ref<Image> &p_img, bool p_generate_mipmaps) const {
 	return compress_image_mode(p_img, MODE_BC5, Image::FORMAT_RGTC_RG, p_generate_mipmaps);
 }
@@ -598,6 +622,8 @@ void TextureCompressNative::_bind_methods() {
 			&TextureCompressNative::compress_bc5, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("compress_image", "img", "alpha", "generate_mipmaps"),
 			&TextureCompressNative::compress_image, DEFVAL(false), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("compress_cutout", "img", "generate_mipmaps"),
+			&TextureCompressNative::compress_cutout, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("compress_image_bc5", "img", "generate_mipmaps"),
 			&TextureCompressNative::compress_image_bc5, DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("expected_size", "width", "height", "alpha", "mipmaps"),

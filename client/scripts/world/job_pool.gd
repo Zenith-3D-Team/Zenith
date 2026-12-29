@@ -19,13 +19,17 @@ extends RefCounted
 ## --job-pool=off: every job on WorkerThreadPool exactly as before (add_task, is_task_completed,
 ## wait_for_task_completion). --job-pool=<n>: n job threads. Without the native library: as off.
 
+const Workers := preload("res://scripts/world/workers.gd")
 const Switches := preload("res://scripts/switches.gd")
+const JobCrumbs := preload("res://scripts/debug/job_crumbs.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 
 const NEAR := 0
 const FAR := 1
 const NATIVE_CLASS := "JobPoolNative"
+## How long quit() answers the running jobs before it just joins them (exit_guard.gd ends a program that never gets on).
+const QUIT_MSEC := 6000
 
 static var mode := Switches.value("--job-pool", "on")
 static var _pool: RefCounted = null  # JobPoolNative once started
@@ -38,6 +42,7 @@ static var _waited := {}
 ## goes to the pool.
 const POOL_BIT := 1 << 48
 static var _pooled := {}  # pool id -> the pool generation that made it (erased on release / a successful cancel)
+static var _tags := {}  # pool id -> job_crumbs.gd's tag, till the job is let go
 static var _gen := 0  # bumped by quit(): older pool ids belong to a pool that is gone
 
 
@@ -127,13 +132,14 @@ class _Sink extends RefCounted:
 
 
 static var _sink := _Sink.new()
+static var _fired := PackedInt64Array()  # fire()'s jobs (a handful a session), for quit()
 
 
 ## A job nobody waits for (WorkerThreadPool.add_task with its id dropped): on the job threads for `kind`, freed by
 ## the drain once done; WorkerThreadPool as before otherwise.
 static func fire(fn: Callable, lane := FAR, label := "", hold: Variant = null, kind := "") -> void:
 	if safe(kind) and native():
-		_pool.call("submit", fn, lane, hold, Callable(_sink, "done"))
+		_fired.append(int(_pool.call("submit", JobCrumbs.run.bind(fn, JobCrumbs.queued(label), label), lane, hold, Callable(_sink, "done"))) | POOL_BIT)
 	else:
 		RtMarks.add_task(fn, false, label)
 
@@ -151,6 +157,13 @@ static func task_finish(id: int, _kind := "") -> void:
 		WorkerThreadPool.wait_for_task_completion(id)
 
 
+## task_finish() for a job whose result only a game that goes on needs: when the program is closing a queued one is dropped
+## (waited for, it would run here, on the main thread).
+static func let_go(id: int) -> void:
+	if not (Workers.quitting and cancel(id)):
+		task_finish(id)
+
+
 ## Job threads running (0 on WorkerThreadPool).
 static func threads() -> int:
 	return int(_pool.call("thread_count")) if native() else 0
@@ -160,10 +173,12 @@ static func threads() -> int:
 ## (a Callable doesn't keep its RefCounted object alive). `label` names a WorkerThreadPool task.
 static func submit(fn: Callable, lane := NEAR, label := "", hold: Variant = null) -> int:
 	if native():
-		var id := int(_pool.call("submit", fn, lane, hold, Callable())) | POOL_BIT
+		var tag := JobCrumbs.queued(label)
+		var id := int(_pool.call("submit", JobCrumbs.run.bind(fn, tag, label), lane, hold, Callable())) | POOL_BIT
 		_pooled[id] = _gen
+		_tags[id] = tag
 		return id
-	return WorkerThreadPool.add_task(fn, false, label)
+	return Workers.add_droppable(fn, false, label)
 
 
 ## A pooled id whose pool is the one running now.
@@ -203,10 +218,24 @@ static func started(id: int) -> bool:
 static func wait(id: int) -> void:
 	if _is_pool(id):
 		if _live(id):
+			_serve(PackedInt64Array([id]))
 			_pool.call("wait", _raw(id))
 	elif not _waited.has(id):
 		_waited[id] = true
 		WorkerThreadPool.wait_for_task_completion(id)
+
+
+## Main thread, before it blocks on running jobs: what they ask of the renderer is answered here till they are done, at most
+## `limit_msec` (0: no limit). Without --render-thread separate the renderer lives on this thread, and a job asking it for
+## something (looks.gd _make_timed: a shader's uniforms) would wait for this thread while this thread waits for the job.
+static func _serve(ids: PackedInt64Array, limit_msec := 0) -> void:
+	if OS.get_thread_caller_id() != OS.get_main_thread_id() or not RenderingServer.is_on_render_thread():
+		return
+	var t0 := Time.get_ticks_msec()
+	for id in ids:
+		while running(id) and (limit_msec <= 0 or Time.get_ticks_msec() - t0 < limit_msec):
+			RenderingServer.force_sync()
+			OS.delay_usec(100)
 
 
 ## Lets a job go here: a queued one never runs, a running one is dropped once done (native); on
@@ -215,6 +244,8 @@ static func release(id: int) -> void:
 	if _is_pool(id):
 		var live := _live(id)
 		_pooled.erase(id)
+		JobCrumbs.dropped(int(_tags.get(id, 0)))
+		_tags.erase(id)
 		if live:
 			_pool.call("release", _raw(id))
 	elif not _waited.erase(id):
@@ -234,6 +265,8 @@ static func cancel(id: int) -> bool:
 		var cancelled := bool(_pool.call("cancel", _raw(id)))
 		if cancelled:
 			_pooled.erase(id)  # (callers that cancel never release)
+			JobCrumbs.dropped(int(_tags.get(id, 0)))
+			_tags.erase(id)
 		return cancelled
 	return false
 
@@ -259,11 +292,22 @@ static func pending() -> int:
 ## Quit: queued jobs dropped, running ones finished, the threads joined (main.gd _exit_tree).
 ## Later submits go to WorkerThreadPool; the pool's jobs and their holds are freed here.
 static func quit() -> void:
+	if _pool != null:
+		for id in _fired:
+			_pooled[id] = _gen
+		var ids := PackedInt64Array()
+		for id: int in _pooled.keys():
+			if not cancel(id):
+				ids.append(id)
+		_serve(ids, QUIT_MSEC)
+		_fired.clear()
 	_gen += 1
 	if _pool != null:
 		_pool.call("stop")
 		_pool.call("drain", 0)
 		_pool = null
+		JobCrumbs.forget_queue()
+		_tags.clear()
 
 
 ## Tests: switches the way jobs run (finish every job first); "off", "on" or a thread count.

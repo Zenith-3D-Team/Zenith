@@ -42,7 +42,8 @@ const QUIET := 1.5
 const MIN_GAP := 0.3
 ## Seconds between passes that ask for uncharted ground too.
 const FULL_PASS := 60.0
-## Chunks of uncharted ground asked for around charted ground (the force charts 3 around the character).
+## Chunks of uncharted ground asked for around charted ground (the force charts 2 to 5 around the character, a chunk at a
+## time as it walks).
 const FRONTIER := 3
 
 var model
@@ -100,6 +101,7 @@ func _sync_nat_cache() -> void:
 
 func _init(ui_model) -> void:
 	model = ui_model
+	model.map_kept = _charted
 	model.map_changed.connect(_on_chart)
 	model.map_surfaces_changed.connect(_on_surface)
 
@@ -114,13 +116,19 @@ func _on_surface() -> void:
 		_si = si
 		_load_surface_from_disk(si)
 		return
-	_flush_surface_disk(_si, _pages, -1)
+	if not _dirty.is_empty():
+		flush()
+	if MapDiskCache.async_flush:
+		_flush_surface_disk_async(_si, _pages, -1)
+	else:
+		_flush_surface_disk(_si, _pages, -1)
 	_stash[_si] = [_pages, _charted, _uncharted]
 	var had_stash := _stash.has(si)
 	var back: Array = _stash.get(si, [{}, {}, {}])
 	_stash.erase(si)
 	_pages = back[0]
 	_charted = back[1]
+	model.map_kept = _charted
 	_uncharted = back[2]
 	_si = si
 	_dirty.clear()
@@ -129,7 +137,12 @@ func _on_surface() -> void:
 	_goal = Rect2i()
 	_goal_res = 0
 	_last_full = -1e9
-	_nat_synced_counts = Vector2i(-1, -1)
+	if _nat != null:
+		_nat.call("cache_reset")
+		_nat.call("cache_sync_state", _charted, _uncharted)
+		_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
+	else:
+		_nat_synced_counts = Vector2i(-1, -1)
 	if not had_stash:
 		_load_surface_from_disk(si)
 	updated.emit()
@@ -172,13 +185,17 @@ func wait_disk_flush() -> void:
 	_disk_cache.wait_async()
 
 
+func _surface_name(si: int) -> String:
+	return str(model.map_surface(si).get("name", "")) if model != null else ""
+
+
 func _flush_surface_disk(si: int, pages: Dictionary, max_pages: int) -> void:
 	if not _disk_cache.is_active() or si <= 0:
 		return
 	var stamps: Dictionary = model.map_stamps.get(si, {})
 	var res_map: Dictionary = model.map_stamp_res.get(si, {})
 	var rc_map: Dictionary = model.map_resource_cells.get(si, {})
-	_disk_cache.flush_surface(si, pages, stamps, res_map, rc_map, max_pages)
+	_disk_cache.flush_surface(si, pages, stamps, res_map, rc_map, max_pages, _surface_name(si))
 
 
 func _flush_surface_disk_async(si: int, pages: Dictionary, max_pages: int) -> void:
@@ -187,14 +204,14 @@ func _flush_surface_disk_async(si: int, pages: Dictionary, max_pages: int) -> vo
 	var stamps: Dictionary = model.map_stamps.get(si, {})
 	var res_map: Dictionary = model.map_stamp_res.get(si, {})
 	var rc_map: Dictionary = model.map_resource_cells.get(si, {})
-	_disk_cache.flush_surface_async(si, pages, stamps, res_map, rc_map, max_pages)
+	_disk_cache.flush_surface_async(si, pages, stamps, res_map, rc_map, max_pages, _surface_name(si))
 
 
 func _load_surface_from_disk(si: int) -> void:
 	if si <= 0 or not _disk_cache.is_active() or _disk_loaded_si.has(si):
 		return
 	_disk_loaded_si[si] = true
-	var loaded := _disk_cache.load_surface(si)
+	var loaded := _disk_cache.load_surface(si, _surface_name(si))
 	var disk_pages: Dictionary = loaded["pages"]
 	var disk_stamps: Dictionary = loaded["stamps"]
 	var disk_res: Dictionary = loaded["stamp_res"]
@@ -246,6 +263,7 @@ func reset() -> void:
 	_pages = {}
 	_dirty.clear()
 	_charted = {}
+	model.map_kept = _charted
 	_uncharted = {}
 	_blocks.clear()
 	_pending.clear()
@@ -273,6 +291,16 @@ static func chunks_of(tiles: Rect2) -> Rect2i:
 	var a := Vector2i(floori(tiles.position.x / CHUNK), floori(tiles.position.y / CHUNK))
 	var b := Vector2i(floori(tiles.end.x / CHUNK), floori(tiles.end.y / CHUNK))
 	return Rect2i(a, b - a + Vector2i.ONE)
+
+
+## Something was changed from the map itself: the view is asked for again in `seconds`, not at its next refresh.
+func soon(seconds: float) -> void:
+	_goal_started = minf(_goal_started, _now() - _goal_refresh * refresh_scale + seconds)
+
+
+## Whether the land at a place (tiles) is known not to be charted.
+func is_uncharted(at: Vector2) -> bool:
+	return _uncharted.has(Vector2i(floori(at.x / CHUNK), floori(at.y / CHUNK)))
 
 
 ## The coarsest chart that still gives about a pixel per screen pixel at `scale` screen pixels per tile.
@@ -448,12 +476,19 @@ func _on_chart(chunk: Vector2i) -> void:
 		return
 	var image: Image = model.map_charts.get(chunk)
 	if image == null:
-		if not _charted.has(chunk):
-			_uncharted[chunk] = true
-			if _nat != null:
+		# Not charted (yet): stays black. Only a chunk that had a picture has one to clear: the edge of the
+		# charted map answers with hundreds of these.
+		var had_picture := _charted.erase(chunk)
+		_uncharted[chunk] = true
+		if had_picture:
+			_clear_picture(chunk)
+		if _nat != null:
+			if had_picture:
+				_nat.call("cache_sync_state", _charted, _uncharted)
+			else:
 				_nat.call("cache_set_uncharted", chunk)
-				_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
-		return  # not charted (yet): stays black, or keeps what it had
+			_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
+		return
 	if image.is_empty():
 		return
 	_uncharted.erase(chunk)
@@ -493,6 +528,25 @@ func _on_chart(chunk: Vector2i) -> void:
 	if _nat != null:
 		_nat.call("cache_set_charted", chunk, t_now)
 		_nat_synced_counts = Vector2i(_charted.size(), _uncharted.size())
+
+
+## Clears a chunk's picture from its page. The page's bytes (page[2]) are the newest: charts are drawn into
+## them, and the image (page[0]) only follows in flush.
+func _clear_picture(chunk: Vector2i) -> void:
+	var page_at := Vector2i(floori(chunk.x / float(PAGE)), floori(chunk.y / float(PAGE)))
+	if not _pages.has(page_at):
+		return
+	var page: Array = _pages[page_at]
+	var side := PAGE * CHUNK_PX
+	if page.size() >= 3 and (page[2] as PackedByteArray).size() == side * side * 4:
+		page[0] = Image.create_from_data(side, side, false, Image.FORMAT_RGBA8, page[2])
+	var img := page[0] as Image
+	img.fill_rect(Rect2i((chunk - page_at * PAGE) * CHUNK_PX, Vector2i(CHUNK_PX, CHUNK_PX)), Color(0, 0, 0, 0))
+	if page.size() >= 3:
+		page[2] = img.get_data()
+	_dirty[page_at] = true
+	_disk_cache.mark_page_dirty(_si, page_at)
+	_disk_cache.mark_meta_dirty(_si)
 
 
 func _page(at: Vector2i) -> Array:
@@ -599,6 +653,16 @@ static func draw_train_paths(canvas: CanvasItem, paths: Array, to_screen: Callab
 	return drawn
 
 
+## A player's name centred above their arrow in their colour with a dark outline (as Factorio's map).
+static func draw_player_name(canvas: CanvasItem, at: Vector2, size: float, name: String, color: Color, font: Font, font_size: int) -> void:
+	if font == null or name == "":
+		return
+	var w := font.get_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
+	var pos := at + Vector2(-w / 2.0, -size * 0.7)
+	canvas.draw_string_outline(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, maxi(2, font_size / 5), Color(0, 0, 0, 0.9))
+	canvas.draw_string(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, color)
+
+
 ## The other players (ui_model.others_on: [[position (tiles), heading, colour, name], ...]): each
 ## one's arrow in their player colour at to_screen(position), inside `area` grown by `size`, and with
 ## a font their name above it in that colour, as Factorio's map shows them (the minimap without
@@ -611,12 +675,7 @@ static func draw_others(canvas: CanvasItem, others: Array, to_screen: Callable, 
 			continue
 		draw_player(canvas, at, float(o[1]), size, o[2])
 		drawn += 1
-		var name := str(o[3])
-		if font != null and name != "":
-			var w := font.get_string_size(name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x
-			var pos := at + Vector2(-w / 2.0, -size * 0.7)
-			canvas.draw_string_outline(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, maxi(2, font_size / 5), Color(0, 0, 0, 0.9))
-			canvas.draw_string(font, pos, name, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, o[2])
+		draw_player_name(canvas, at, size, str(o[3]), o[2], font, font_size)
 	return drawn
 
 
@@ -641,6 +700,22 @@ static func draw_tag(canvas: CanvasItem, at: Vector2, tag: Dictionary, size: flo
 		RichText.draw(canvas, font, pos, text, font_size, Color.WHITE, maxi(2, font_size / 5))
 
 
+const FLARE_COLOUR := Color(1.0, 0.5, 0.0)  # artillery-flare's map_color
+
+
+## The force's artillery flares (tiles) in the orange Factorio's map gives them, a tile big and never under `least` pixels.
+## How many were in view.
+static func draw_flares(canvas: CanvasItem, flares: PackedVector2Array, to_screen: Callable, scale: float, least: float, area: Rect2) -> int:
+	var drawn := 0
+	var side := maxf(least, scale)
+	for f in flares:
+		var at: Vector2 = to_screen.call(f)
+		if area.grow(side).has_point(at):
+			canvas.draw_rect(Rect2(at - Vector2(side, side) / 2.0, Vector2(side, side)), FLARE_COLOUR)
+			drawn += 1
+	return drawn
+
+
 ## Map pings ([[position (tiles), 0..1 of their time], ...]): Factorio's expanding rings, at
 ## to_screen(position).
 static func draw_pings(canvas: CanvasItem, pings: Array, to_screen: Callable, size: float) -> void:
@@ -659,15 +734,13 @@ static var alerts_clock_msec := -1
 
 ## The alert bar's alerts (alerts.gd map_marks, least important first) on the shown surface `shown_si`:
 ## Factorio's own alert picture as a `size` square centred on to_screen(position), each mark inside
-## `area` grown by `size`. They blink as over the entities (alert_icons.gd: a 1 s period, on 55% of it,
-## the kinds steady there steady here), on the clock, so the maps and the world blink together;
+## `area` grown by `size`; a mark's "grow" times larger (the hovered alert's). They blink as over the
+## entities (alert_icons.gd: a 1 s period, on 55% of it, the kinds steady there steady here), on the clock, so the maps and the world blink together;
 ## Zenith has no "Enable warning icons blinking" option, so they always blink. Returns what it
-## placed, [[kind, screen point], ...] (tests).
+## placed, [[kind, screen point, side], ...] (tests).
 static func draw_alerts(canvas: CanvasItem, marks: Array, to_screen: Callable, size: float, area: Rect2, shown_si: int) -> Array:
 	var placed: Array = []
 	var blink_on := alerts_blink_on(alerts_clock_msec if alerts_clock_msec >= 0 else Time.get_ticks_msec())
-	var grown := area.grow(size)
-	var half := Vector2(size, size) / 2.0
 	for mark in marks:
 		var si := int(mark["si"])
 		if shown_si != 0 and si != 0 and si != shown_si:
@@ -676,14 +749,15 @@ static func draw_alerts(canvas: CanvasItem, marks: Array, to_screen: Callable, s
 		if not blink_on and alert_blinks(kind):
 			continue
 		var at: Vector2 = to_screen.call(mark["position"])
-		if not grown.has_point(at):
+		var side := size * float(mark.get("grow", 1.0))
+		if not area.grow(side).has_point(at):
 			continue
 		var t := Alerts.texture(kind)
 		if t != null:
-			canvas.draw_texture_rect(t, Rect2(at - half, half * 2.0), false)
+			canvas.draw_texture_rect(t, Rect2(at - Vector2(side, side) / 2.0, Vector2(side, side)), false)
 		else:
-			canvas.draw_circle(at, size * 0.35, Color(0.9, 0.25, 0.15))
-		placed.append([kind, at])
+			canvas.draw_circle(at, side * 0.35, Color(0.9, 0.25, 0.15))
+		placed.append([kind, at, side])
 	return placed
 
 

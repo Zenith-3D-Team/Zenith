@@ -28,6 +28,7 @@ extends Node
 const Hud := preload("res://scripts/ui/hud.gd")
 const AddonSources := preload("res://tests/addon_sources.gd")
 const PlanetSpinScript := preload("res://scripts/world/planet_spin.gd")
+const SpaceSkyScript := preload("res://scripts/world/space_sky.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
 const ScheduleEditor := preload("res://scripts/ui/factorio/schedule_editor.gd")
 const ScheduleDialogs := preload("res://scripts/ui/factorio/schedule_dialogs.gd")
@@ -165,6 +166,7 @@ const FullDetail := preload("res://scripts/world/full_detail.gd")
 const TestEnv := preload("res://tests/test_env.gd")
 const BeltBlur := preload("res://scripts/world/belt_blur.gd")
 const LodDump := preload("res://scripts/debug/lod_dump.gd")
+const RecipeAhead := preload("res://scripts/ui/factorio/recipe_ahead.gd")
 ## What a section needs another to have run first (`--only`). _info fills the inventory with
 ## hud.set_inventory, ignored since the set-up's `slots`, until _hud goes back to the old message.
 const MOCK_MENU_WORLD := "res://tests/data/mock_menu_world.json"
@@ -174,6 +176,8 @@ const TEST_SETTINGS := "user://ui-test-settings.cfg"
 static var fails: int = 0
 static var passes: int = 0
 static var _failed: PackedStringArray = []
+static var _sent_instead := ""  # what nothing_sent() found, for the check it is asked in
+static var _ahead_counted := 0  # the pages recipe_ahead.gd had asked for at the last sent()
 static var _controls_before: Array = []
 static var _pr_linear: PackedFloat32Array = PackedFloat32Array()
 static var _saved_packs: Array = []
@@ -244,6 +248,9 @@ func alt_collect(overlay) -> void:
 
 
 func check(cond: bool, what: String) -> void:
+	if not cond and _sent_instead != "":
+		what += " (sent: %s)" % _sent_instead
+	_sent_instead = ""
 	print(("ok   " if cond else "FAIL ") + what)
 	if not cond:
 		fails += 1
@@ -273,6 +280,7 @@ func _catch_commands() -> void:
 
 
 func sent() -> Array:
+	_ahead_counted = RecipeAhead.asked_total
 	var out: Array = []
 	for text in Bridge.capture:
 		var msg = JSON.parse_string(text)
@@ -280,6 +288,26 @@ func sent() -> Array:
 			out.append(msg)
 	Bridge.capture.clear()
 	return out
+
+
+## Whether nothing was sent since the last call of this or sent(). The item pages recipe_ahead.gd asks for in the
+## background don't count: it asks on the clock, so one can go out in the very frame a check waits for. Only as many as
+## it asked for are passed over: a click that opens an item's page is still noticed. What was sent instead is added to
+## the FAIL line of the check this is asked in.
+
+
+func nothing_sent() -> bool:
+	var ahead := RecipeAhead.asked_total - _ahead_counted
+	var out: Array = []
+	for msg: Dictionary in sent():
+		if ahead > 0 and msg.get("t") == "pedia" and msg.get("kind") == "item":
+			ahead -= 1
+		else:
+			out.append(msg)
+	if out.is_empty():
+		return true
+	_sent_instead += JSON.stringify(out).left(400)
+	return false
 
 
 ## The first sent command of type `t`, or {}.

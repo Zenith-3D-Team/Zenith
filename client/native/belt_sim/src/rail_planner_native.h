@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/vector2.hpp>
@@ -50,6 +51,12 @@ public:
 	Array find_path(Vector2i p_start, int p_dir, int p_layer, Vector2 p_goal,
 			int p_max_expansions, float p_avoid_weight,
 			const Variant &p_avoid = Variant(), bool p_use_obstacles = false);
+
+	// The path from an end on p_layer (0 ground, 1 elevated) to a rail end on the other layer, over one ramp:
+	// it ends on p_goal exactly, travelling in one of p_goal_dirs. The pieces are as find_path's; a ramp's has
+	// no "ext". Empty when none is found in the budget.
+	Array find_path_to_layer(Vector2i p_start, int p_dir, int p_layer, Vector2i p_goal,
+			const PackedInt32Array &p_goal_dirs, int p_max_expansions, float p_weight) const;
 
 protected:
 	static void _bind_methods();

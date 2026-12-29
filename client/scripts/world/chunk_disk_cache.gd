@@ -8,9 +8,12 @@ const RtMarks := preload("res://scripts/debug/rt_marks.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
 const ProtoDB := preload("res://scripts/world/protos.gd")
 const SafeDelete := preload("res://scripts/safe_delete.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const WireDecode := preload("res://scripts/net/wire_decode.gd")
 const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
+const CacheTidy := preload("res://scripts/world/cache_tidy.gd")
+const JobCrumbs := preload("res://scripts/debug/job_crumbs.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 
 const REGION := 16
@@ -21,7 +24,12 @@ const MAGIC := "ZCHK"
 ## splitter-ui), so an unchanged chunk drawn from one showed no splitter priority arrows (the bridge answers `same`).
 ## 4: copies from v3 dropped once: the owner's server kept running an old bridge copy without `extra.spr`
 ## (alt-broken: a test tool's copy in server/data/mods), so v3 copies made since hold splitters without priorities.
-const VERSION := 4
+## 5: copies from v4 dropped once: they have no `extra.wn` / `wf` (which connector a wire is on, where a long
+## one ends).
+## 6: older copies dropped once: their flipped recyclers and assemblers don't say so (`extra.mi`), nor ghosts that they
+## stand on a wreck (`extra.wk`).
+## 7: the 5 and the 6 above were two branches', each without what the other's copies have.
+const VERSION := 7
 const HEADER_BYTES := 26
 const MAX_REGION_UNCOMPRESSED := 32 * 1024 * 1024
 const TILES_COUNT := 1024
@@ -63,7 +71,12 @@ var _read_jobs := {}  # Vector2i(rx, ry) -> [task_id, ReadResult]
 var _write_task := -1
 var _write_state: WriteResult = null
 var _flush_timer := 0.0
-var _needs_prune := false
+## All saves' copies kept under max_bytes together (cache_tidy.gd): once a session on a job thread, FLUSH_INTERVAL after the
+## join, and again when what was written since could be past it. Never while closing or in a frame: nothing waits for it.
+var _tidy: CacheTidy = null
+var _open_for := 0.0
+static var _tidied := {}  # base folder -> [bytes it held after the last tidying, _written_bytes then]
+static var _written_bytes := 0
 ## The flush's region snapshots taken a slice a frame (FLUSH_SLICE_USEC, at least a few chunks) instead
 ## of every dirty region's chunks copied in one frame (x_disk_cache 11.7 ms in the owner's spike log);
 ## --disk-flush-sliced=off: all in the frame the flush starts, as before.
@@ -100,11 +113,13 @@ class WriteResult:
 	var proto_hash := 0
 	var items: Array = []  # [[abs_path, PackedByteArray]]
 	var snapshots: Array = []  # [[abs_path, rx, ry, Array[Dictionary]]]
-	var prune := false
-	var base_dir := ""
-	var max_bytes := DEFAULT_MAX_BYTES
 	var written := 0
 	var free_here := false  # (flush_fine) the task empties items and snapshots itself
+
+
+## --belt-replay-chunks=<folder>: a belt recording's own chunk copies (s<surface>/r_<x>_<y>.zchk, of any copy version). Read in place of
+## user://chunk-cache and never written: what another run of the save left there would decide the replay.
+static var replay_dir := Switches.value("--belt-replay-chunks")
 
 
 static func from_args() -> int:
@@ -134,8 +149,9 @@ static func _sanitize_save_id(save_id: String) -> String:
 	return out
 
 
-## Deterministic 64-bit FNV-1a over entity and tile prototype name tables.
-static func compute_proto_hash(protos: ProtoDB) -> int:
+## Deterministic 64-bit FNV-1a over entity and tile prototype name tables. `looks`: the bridge says how each tree looks
+## (welcome `tv`), so copies with and without it are kept apart: the bridge answers `same` for either.
+static func compute_proto_hash(protos: ProtoDB, looks := false) -> int:
 	if protos == null or (protos.tile_names.is_empty() and protos.entities.is_empty()):
 		return 0
 	var h: int = -3750763034362895579  # 0xCBF29CE484222325 signed 64-bit
@@ -155,6 +171,8 @@ static func compute_proto_hash(protos: ProtoDB) -> int:
 			h = (h ^ int(b)) * prime
 		h = (h ^ 0xFF) * prime
 	h = (h ^ 0xFE) * prime
+	if looks:
+		h = (h ^ 0xFD) * prime
 	if h == 0:
 		h = 1
 	return h
@@ -208,7 +226,7 @@ func _far_load() -> void:
 	_far_loaded = true
 	_far = {}
 	var path := _far_path()
-	if not FileAccess.file_exists(path):
+	if not FileAccess.file_exists(path) or not SafeFile.is_whole_compressed(path):
 		return
 	var f := FileAccess.open_compressed(path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
 	if f == null:
@@ -245,7 +263,7 @@ func _far_wait() -> void:
 ## Writes the far icons if they changed: now (sync) or on a worker.
 func _far_write(sync: bool) -> void:
 	_far_wait()
-	if not _far_dirty or not is_configured():
+	if not _far_dirty or not is_configured() or replay_dir != "":
 		return
 	_far_dirty = false
 	_far_timer = 0.0
@@ -277,8 +295,10 @@ func configure(save_id: String, surface_index: int, proto_hash: int, base_dir :=
 		_configured = false
 		return
 	_surface_dir = _base_dir.path_join(_save_id).path_join("s%d" % _surface_index)
+	if replay_dir != "":
+		_surface_dir = replay_dir.path_join("s%d" % _surface_index)
 	_configured = true
-	_needs_prune = true
+	_open_for = 0.0
 
 
 func is_configured() -> bool:
@@ -371,11 +391,12 @@ func poll(delta: float) -> Array[Vector2i]:
 		_write_state = null  # (flush_fine: its snapshots already let go on the worker)
 		if tf > 0:
 			Probing.add("dc_free", tf)
+	_tidy_step(delta)
 	if _snapping:
 		flush_async()  # the snapshots' next slice
 	elif is_configured():
 		_flush_timer += delta
-		if _flush_timer >= FLUSH_INTERVAL and _write_task < 0 and (not _dirty.is_empty() or _needs_prune):
+		if _flush_timer >= FLUSH_INTERVAL and _write_task < 0 and not _dirty.is_empty():
 			_flush_timer = 0.0
 			flush_async()
 	return ready
@@ -612,7 +633,7 @@ func _snap_reset() -> void:
 
 
 func flush_async() -> void:
-	if _write_task >= 0 or not is_configured():
+	if _write_task >= 0 or not is_configured() or replay_dir != "":
 		return
 	var abs_dir := ProjectSettings.globalize_path(_surface_dir)
 	var items: Array = []
@@ -639,18 +660,13 @@ func flush_async() -> void:
 			Probing.add("dc_snap", ts2)
 	else:
 		items = _prepare_write_items(false)
-	var do_prune := _needs_prune or not items.is_empty() or not snapshots.is_empty()
-	_needs_prune = false
-	if items.is_empty() and snapshots.is_empty() and not do_prune:
+	if items.is_empty() and snapshots.is_empty():
 		return
 	var st := WriteResult.new()
 	st.abs_dir = abs_dir
 	st.proto_hash = _proto_hash
 	st.items = items
 	st.snapshots = snapshots
-	st.prune = do_prune
-	st.base_dir = ProjectSettings.globalize_path(_base_dir)
-	st.max_bytes = max_bytes
 	_write_state = st
 	var task_fn := func() -> void:
 		if not st.snapshots.is_empty() and not SafeDelete.is_link(st.abs_dir):
@@ -662,8 +678,6 @@ func flush_async() -> void:
 		for item: Array in st.items:
 			if _write_region_file(str(item[0]), item[1] as PackedByteArray):
 				st.written += 1
-		if st.prune and st.max_bytes > 0:
-			prune_disk_dir(st.base_dir, st.max_bytes)
 		if st.free_here:
 			st.snapshots = []  # the copies let go here, not on the main thread (poll's _write_state = null)
 			st.items = []
@@ -673,10 +687,11 @@ func flush_async() -> void:
 	_write_task = JobPool.task(task_fn, JobPool.FAR, "chunk_disk_write", null, "io")
 
 
+## What isn't on disk yet written here and now; only that, no tidying: closing the program waits for it.
 func flush_sync() -> int:
 	wait_writes()
 	_snap_abort()
-	if not is_configured():
+	if not is_configured() or replay_dir != "":
 		return 0
 	_far_write(true)
 	var items := _prepare_write_items(true)
@@ -684,16 +699,13 @@ func flush_sync() -> int:
 	for item: Array in items:
 		if _write_region_file(str(item[0]), item[1] as PackedByteArray):
 			written += 1
-	if (_needs_prune or written > 0) and max_bytes > 0:
-		_needs_prune = false
-		prune_disk_dir(ProjectSettings.globalize_path(_base_dir), max_bytes)
 	return written
 
 
 func wait_reads() -> void:
 	for r: Vector2i in _read_jobs.keys():
 		var entry: Array = _read_jobs[r]
-		JobPool.task_finish(int(entry[0]), "io")
+		JobPool.let_go(int(entry[0]))  # (closing: one still queued isn't read at all)
 		_loaded[r] = true
 	_read_jobs.clear()
 
@@ -713,6 +725,10 @@ func wait_all() -> void:
 
 func clear_disk() -> void:
 	wait_all()
+	if _tidy != null:
+		_tidy.stop()
+		_tidy = null
+	_tidied.erase(ProjectSettings.globalize_path(_base_dir))
 	_far = {}
 	_far_dirty = false
 	_snap_reset()
@@ -726,56 +742,36 @@ func clear_disk() -> void:
 		SafeDelete.remove_tree(abs_base)
 
 
+## The tidying's turn: started when due, carried on a slice a frame.
+func _tidy_step(delta: float) -> void:
+	if _tidy != null:
+		if _tidy.poll():
+			_tidied[_tidy.get_meta("base")] = [_tidy.total, _tidy.get_meta("written")]
+			_tidy = null
+		return
+	_open_for += delta
+	if _open_for < FLUSH_INTERVAL or not is_configured() or max_bytes <= 0 or replay_dir != "":
+		return
+	_open_for = 0.0
+	var base := ProjectSettings.globalize_path(_base_dir)
+	var last: Array = _tidied.get(base, [])
+	if not last.is_empty() and int(last[0]) + _written_bytes - int(last[1]) <= max_bytes:
+		return
+	if not DirAccess.dir_exists_absolute(base) or SafeDelete.is_link(base):
+		return
+	# (some room made, or a full cache would be tidied again after every write)
+	_tidy = CacheTidy.new(base, ".zchk", max_bytes - max_bytes / 20)
+	_tidy.set_meta("base", base)
+	_tidy.set_meta("written", _written_bytes)
+	_tidy.start()
+
+
 static func prune_disk_dir(abs_base: String, limit_bytes: int) -> int:
 	if abs_base == "" or limit_bytes <= 0 or not DirAccess.dir_exists_absolute(abs_base) or SafeDelete.is_link(abs_base):
 		return 0
-	var entries: Array = []
-	_collect_zchk_files(abs_base, entries)
-	var total := 0
-	for entry: Array in entries:
-		total += int(entry[1])
-	if total <= limit_bytes:
-		return 0
-	var cmp_age := func(a: Array, b: Array) -> bool:
-		var ma := int(a[0])
-		var mb := int(b[0])
-		if ma != mb:
-			return ma < mb
-		return str(a[2]) < str(b[2])
-	entries.sort_custom(cmp_age)
-	var freed := 0
-	var idx := 0
-	while total > limit_bytes and idx < entries.size():
-		var entry: Array = entries[idx]
-		idx += 1
-		var fsize := int(entry[1])
-		var fpath := str(entry[2])
-		if DirAccess.remove_absolute(fpath) == OK:
-			freed += fsize
-			total -= fsize
-	return freed
-
-
-static func _collect_zchk_files(abs_dir: String, out: Array) -> void:
-	if SafeDelete.is_link(abs_dir):
-		return
-	var dir := DirAccess.open(abs_dir)
-	if dir == null:
-		return
-	for sub: String in DirAccess.get_directories_at(abs_dir):
-		if dir.is_link(sub):
-			continue
-		_collect_zchk_files(abs_dir.path_join(sub), out)
-	for fname: String in DirAccess.get_files_at(abs_dir):
-		if not fname.ends_with(".zchk") or dir.is_link(fname):
-			continue
-		var fpath := abs_dir.path_join(fname)
-		var f := FileAccess.open(fpath, FileAccess.READ)
-		var fsize := f.get_length() if f != null else 0
-		if f != null:
-			f.close()
-		var mtime := FileAccess.get_modified_time(fpath)
-		out.append([mtime, fsize, fpath])
+	var tidy := CacheTidy.new(abs_base, ".zchk", limit_bytes)
+	CacheTidy.whole(tidy)
+	return tidy.freed
 
 
 func _region_path(rx: int, ry: int) -> String:
@@ -789,6 +785,9 @@ static func _write_region_file(abs_path: String, payload: PackedByteArray) -> bo
 	var framed: PackedByteArray = nat.call("compress_gcpf", payload)
 	if framed.is_empty():
 		return false
+	_disk_native_mutex.lock()
+	_written_bytes += framed.size()
+	_disk_native_mutex.unlock()
 	var abs_tmp := abs_path + ".tmp.%d" % OS.get_process_id()
 	var ok := false
 	var f := FileAccess.open(abs_tmp, FileAccess.WRITE)
@@ -816,6 +815,8 @@ static func _write_region_file(abs_path: String, payload: PackedByteArray) -> bo
 
 
 static func _read_region_file(abs_path: String, expected_rx: int, expected_ry: int, expected_hash: int) -> Dictionary:
+	JobCrumbs.at("reading " + abs_path.get_file())
+	JobCrumbs.disk()
 	var raw := FileAccess.open(abs_path, FileAccess.READ)
 	if raw == null:
 		return {}
@@ -831,6 +832,13 @@ static func _read_region_file(abs_path: String, expected_rx: int, expected_ry: i
 	var nat := _ensure_native()
 	if nat == null:
 		return {}
+	if replay_dir != "":  # (the recording's client may have been of another copy version, and its names' hash another build's)
+		bytes = nat.call("decompress_gcpf", bytes, HEADER_BYTES, MAX_REGION_UNCOMPRESSED)
+		if bytes.size() < HEADER_BYTES or bytes.slice(0, 4).get_string_from_ascii() != MAGIC:
+			return {}
+		bytes.encode_u16(4, VERSION)
+		bytes.encode_s64(14, expected_hash)
+		return nat.call("decode_zchk", bytes, expected_rx, expected_ry, expected_hash, false)
 	return nat.call("decode_zchk", bytes, expected_rx, expected_ry, expected_hash, true)
 
 

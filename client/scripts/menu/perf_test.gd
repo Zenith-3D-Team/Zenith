@@ -26,7 +26,7 @@ const RESULTS_DIR := "user://perf-tests"
 ## 58 s); Default's and Extensive's are worked out from Quick's tests, not timed yet.
 const MODES := {
 	"quick": ["Quick", "about 3 minutes", "standing still and running laps, in the Factorio look (2 tests)"],
-	"default": ["Default", "about 6 minutes (an estimate)", "the same in the Factorio look and the Cinematic look (4 tests)"],
+	"default": ["Default", "about 6 minutes (an estimate)", "the same in the Factorio and Zenith looks (4 tests)"],
 	"extensive": ["Extensive", "about 17 minutes (an estimate)", "Default twice, plus the Low and Ultra graphics presets (12 tests)"],
 }
 const MODE_ORDER := ["quick", "default", "extensive"]
@@ -38,7 +38,7 @@ const PLANS := {
 		["factorio", "low", "stand"], ["factorio", "low", "fast"], ["factorio", "ultra", "stand"], ["factorio", "ultra", "fast"],
 		["factorio", "high", "stand"], ["cinematic", "high", "stand"], ["factorio", "high", "fast"], ["cinematic", "high", "fast"]],
 }
-const LOOKS := {"factorio": "Factorio look", "cinematic": "Cinematic look"}
+const LOOKS := {"factorio": "Factorio look", "cinematic": "Zenith look"}
 const ROUTES := {"stand": "standing still", "fast": "running laps"}
 ## The graphics each preset sets in the test's own settings.cfg (as the earlier script set them, so
 ## results stay comparable; Settings.PRESETS may move on).

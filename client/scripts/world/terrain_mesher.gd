@@ -32,6 +32,12 @@ const SHELF_OVER_WATER := 2.0
 const SHORE_SUBDIV := 4
 ## --shore-bank=old: flat SHELF_UNDER_LAND at SHELF_Y and no vertical banks on coarse chunks.
 static var shore_bank_old: bool = Switches.value("--shore-bank") == "old"
+## The coast in the water tiles, half a tile from the land, as Factorio draws it (shaders/shore_bank.gdshaderinc, "the
+## filled shore"): slanting strips of land stay whole, slanting shores are straight. --shore-line=old: cut out of
+## the land tiles, as before; the two older shore switches and --terrain-opt=old keep that too, near and far.
+static var shore_fill: bool = shore_wanted()
+## On CUSTOM1.x of a coast quad that lies on a water tile (terrain_common.gdshaderinc SHORE_FILL).
+const SHORE_FILL := 256
 ## What a tile is, for banks and shore foam. Unknown: its chunk isn't loaded. Void: empty space
 ## around a space platform, where nothing is drawn and the foundation's edge shows its depth.
 const LAND := 0
@@ -60,19 +66,27 @@ var kind_of := PackedByteArray()  # per tile id: 0 land, 1 water, 2 void (ProtoD
 var gfx_of: Array = []  # per tile id: TerrainTextures.TileGfx, or null while its picture isn't loaded
 var textured := false
 var slots := PackedInt32Array()  # cached variant slots (x + 64 * y), empty: work them out
+var tiles_rev := -1  # the chunk's ChunkView.tiles_rev at the start
 ## Circular cutouts for rocket silo launch shafts: Vector3(cx, cz, radius) in world tiles.
 var silo_holes := PackedVector3Array()
 ## Far ground (world.gd COARSE_FROM): one quad per COARSE x COARSE tiles in the block's most common
 ## tile, without transitions, banks or shores.
 var coarse := false
+## Raised border stones along paving's edges (Visuals.paving_borders): each tile id's rank (border_ranks). Empty:
+## none, the mesh as ever.
+var border_ranks := PackedByteArray()
 # --- output -----------------------------------------------------------------------------------
 var land: TerrainSurface
-## The coast's quads (terrain_shore.gdshader, Visuals.terrain_shore_material()): the wet shelf under a land
-## tile that touches water, that tile itself, and the shelf over the water beside it. Their shader cuts the
+## The coast's quads (terrain_shore.gdshader, Visuals.terrain_shore_material()): the ground over the edges of a water
+## tile by the land and the wet shelf under it (--shore-line=old: the wet shelf under a land tile that touches
+## water, that tile itself, and the shelf over the water beside it). Their shader cuts the
 ## ragged shore with `discard`, which the rest of the ground (`land`, terrain.gdshader) has none of, so the
 ## interior keeps the hardware's early depth test. Empty with --terrain-opt=old (all in `land`).
 var shore: TerrainSurface
 var water: TerrainSurface
+## The raised border stones' arrays, in the chunk's own space (BORDER_FORMAT), or empty.
+var borders: Array = []
+const BORDER_FORMAT := Mesh.ARRAY_CUSTOM_RGBA_FLOAT << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
 ## Ids drawn without their picture because it isn't loaded (yet).
 var missing := PackedInt32Array()
 var usec := 0  # how long run() took
@@ -100,12 +114,30 @@ static func _native() -> Object:
 	return out
 
 
+## Whether the switches leave the shore in the water tiles (`shore_fill`; visuals.gd water_material asks the same).
+static func shore_wanted() -> bool:
+	return Switches.value("--shore-line") != "old" and Switches.value("--shore-corners") != "old" \
+		and Switches.value("--shore-bank") != "old" and not Switches.has("--terrain-opt=old")
+
+
+## What is among a chunk's tiles: HAS_LAND, HAS_WATER, 4 empty space, added up; 0: not loaded.
+const HAS_LAND := 1
+const HAS_WATER := 2
+
+
+static func kinds_in(ids: PackedInt32Array, kinds: PackedByteArray) -> int:
+	if _native() == null or not ClassDB.class_has_method(NATIVE, &"kinds_in"):
+		return 0 if ids.is_empty() else HAS_LAND | HAS_WATER  # (a library from before: anything may be)
+	return int(ClassDB.class_call_static(NATIVE, &"kinds_in", ids, kinds))
+
+
 ## Builds the arrays via TerrainMesherNative. Safe to call on a worker thread.
 func run() -> void:
 	var t0 := Time.get_ticks_usec()
 	land = TerrainSurface.new()
 	shore = TerrainSurface.new()
 	water = TerrainSurface.new()
+	borders = []
 	missing = PackedInt32Array()
 	if tile_ids.size() == SIZE * SIZE:
 		var nat := _native()
@@ -121,7 +153,10 @@ func run() -> void:
 			params[&"coarse"] = coarse
 			params[&"shore_split"] = shore_split
 			params[&"shore_bank_old"] = shore_bank_old
+			params[&"shore_fill"] = shore_fill
 			params[&"silo_holes"] = silo_holes
+			if not border_ranks.is_empty():
+				params[&"border_ranks"] = border_ranks
 			params[&"slot_uv"] = TerrainTextures.slot_uv()
 			var res: Dictionary = nat.call(&"build", params)
 			var land_arr: Array = res.get(&"land", [])
@@ -130,6 +165,7 @@ func run() -> void:
 			land = _surface_from_arrays(land_arr)
 			shore = _surface_from_arrays(shore_arr)
 			water = _surface_from_arrays(water_arr)
+			borders = res.get(&"borders", [])
 			slots = res.get(&"slots", PackedInt32Array())
 			missing = res.get(&"missing", PackedInt32Array())
 	usec = Time.get_ticks_usec() - t0
@@ -191,14 +227,34 @@ static func _pack_gfx(gfx: Array) -> Dictionary:
 	var size_cum_start := PackedInt32Array()
 	var size_cum_count := PackedInt32Array()
 	var size_cum := PackedFloat32Array()
+	var has_paving_edges := false
+	var paving_rank := PackedByteArray()
+	paving_rank.resize(n)
+	var tints := PackedColorArray()  # only when a floor here is coloured
+	var path_layer := -1
+	var deck_layer := -1
+	var paving_ids := PackedInt32Array()
 	for id in n:
 		var g: TerrainTextures.TileGfx = gfx[id]
 		if g == null:
 			continue
 		present[id] = 1
 		layer[id] = g.layer
+		if g.orbital_deck:
+			deck_layer = g.layer
 		priority[id] = g.priority
 		spills[id] = 1 if g.spills else 0
+		if g.layer >= 0 and not g.water:
+			paving_rank[id] = 1 if g.spills else g.paving_rank
+			if g.edge_tint != Color.WHITE:
+				if tints.is_empty():
+					tints.resize(n)
+					tints.fill(Color.WHITE)
+				tints[id] = g.edge_tint
+		if g.layer >= 0 and g.paving_edge:
+			has_paving_edges = true
+		elif g.layer >= 0 and g.paving_rise > 0.0:
+			paving_ids.append(id)
 		water_f[id] = 1 if g.water else 0
 		surface[id] = g.surface
 		name_hash[id] = g.name_hash
@@ -217,11 +273,27 @@ static func _pack_gfx(gfx: Array) -> Dictionary:
 			size_cum_start.append(size_cum.size())
 			size_cum_count.append(cum.size())
 			size_cum.append_array(cum)
+	# The native masks also cover adjacent chunks. Soil marks exposed edges on either
+	# floor. Only a continuous stone path can finish a partial cobble on a lower-ranked
+	# concrete slab. Both ranks stay below all natural tiles.
+	if has_paving_edges:
+		for id in paving_ids:
+			var cobbles: bool = gfx[id].name == "stone-path" and gfx[id].relief_depth > 0.0
+			priority[id] = -1 if cobbles else -2
+			if cobbles:
+				path_layer = layer[id]
 	return {
 		&"gfx_present": present,
 		&"gfx_layer": layer,
 		&"gfx_priority": priority,
 		&"gfx_spills": spills,
+		&"gfx_paving_rank": paving_rank,
+		&"gfx_tint": tints,
+		# A tile between three higher grounds carries all three. The lowest left out (as it was with Factorio's own
+		# pictures), that ground ended in a straight line along the tile. terrain_old.gdshader reads only two.
+		&"gfx_extra_spread": shore_split,
+		&"gfx_path_layer": path_layer,
+		&"gfx_deck_layer": deck_layer,
 		&"gfx_water": water_f,
 		&"gfx_surface": surface,
 		&"gfx_name_hash": name_hash,

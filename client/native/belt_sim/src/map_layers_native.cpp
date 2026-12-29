@@ -84,7 +84,7 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 		charted_set.erase(k);
 	}
 	auto it = overlay_chunks.find(k);
-	uint64_t old_sigs[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	uint64_t old_sigs[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 	bool had = false;
 	if (it != overlay_chunks.end()) {
 		had = true;
@@ -102,6 +102,7 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 	uint64_t hl = 14695981039346656037ULL;
 	uint64_t hw = 14695981039346656037ULL;
 	uint64_t hp = 14695981039346656037ULL;
+	uint64_t ha = 14695981039346656037ULL;
 
 	if (p_overlays.get_type() == Variant::ARRAY) {
 		Array list = p_overlays;
@@ -132,6 +133,13 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 				co.t_pts.push_back(rad);
 				const float vals[3] = { x, y, rad };
 				ht = fnv1a(ht, vals, sizeof(vals));
+			} else if (ks == "a") {
+				const float rad = r.size() >= 4 ? (float)(double)r[3] : 0.0f;
+				co.a_pts.push_back(x);
+				co.a_pts.push_back(y);
+				co.a_pts.push_back(rad);
+				const float vals[3] = { x, y, rad };
+				ha = fnv1a(ha, vals, sizeof(vals));
 			} else if (ks == "l") {
 				const float r_log = r.size() >= 4 ? (float)(double)r[3] : 0.0f;
 				const float r_con = r.size() >= 5 ? (float)(double)r[4] : 0.0f;
@@ -190,6 +198,7 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 	co.sigs[4] = hl;
 	co.sigs[5] = hw;
 	co.sigs[6] = hp;
+	co.sigs[7] = ha;
 
 	if (!had) {
 		// Match map_layers.gd _on_chart initial baseline: old = [false, 0, empty, empty, empty, empty, empty].
@@ -200,6 +209,7 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 		old_sigs[4] = 14695981039346656037ULL;
 		old_sigs[5] = 14695981039346656037ULL;
 		old_sigs[6] = 14695981039346656037ULL;
+		old_sigs[7] = 14695981039346656037ULL;
 	}
 
 	int mask = 0;
@@ -220,6 +230,9 @@ int MapLayersNative::set_chunk_chart(Vector2i p_chunk, bool p_charted, int64_t p
 	}
 	if (co.sigs[6] != old_sigs[6]) {
 		mask |= 32;  // marks
+	}
+	if (co.sigs[7] != old_sigs[7]) {
+		mask |= 64;  // artillery ranges
 	}
 
 	overlay_chunks[k] = std::move(co);
@@ -338,6 +351,32 @@ PackedFloat32Array MapLayersNative::query_turret_circles(Vector2 p_centre, Vecto
 	if (!tmp.empty()) {
 		out.resize((int64_t)tmp.size());
 		std::memcpy(out.ptrw(), tmp.data(), tmp.size() * sizeof(float));
+	}
+	return out;
+}
+
+PackedFloat32Array MapLayersNative::query_artillery_circles(Vector2 p_centre, Vector2 p_half_view, double p_scale_px,
+		Vector2 p_screen_size) const {
+	PackedFloat32Array out;
+	const float sc = (float)p_scale_px;
+	// The turrets are often far outside the view their range crosses: every chunk is looked in.
+	for (const auto &kv : overlay_chunks) {
+		const std::vector<float> &v = kv.second.a_pts;
+		for (size_t i = 0; i + 2 < v.size(); i += 3) {
+			const float dx = std::fabs(v[i] - p_centre.x);
+			const float dy = std::fabs(v[i + 1] - p_centre.y);
+			const float r = v[i + 2];
+			const float near_x = std::max(0.0f, dx - p_half_view.x);
+			const float near_y = std::max(0.0f, dy - p_half_view.y);
+			const float far_x = dx + p_half_view.x;
+			const float far_y = dy + p_half_view.y;
+			if (near_x * near_x + near_y * near_y > r * r || far_x * far_x + far_y * far_y < r * r) {
+				continue;
+			}
+			out.push_back(p_screen_size.x * 0.5f + (v[i] - p_centre.x) * sc);
+			out.push_back(p_screen_size.y * 0.5f + (v[i + 1] - p_centre.y) * sc);
+			out.push_back(r * sc);
+		}
 	}
 	return out;
 }
@@ -589,6 +628,14 @@ void MapLayersNative::set_coverage(const Array &p_coverage, bool p_known, bool p
 		const int x1 = (int)std::floor((x + r - 16.0) / 32.0);
 		const int y0 = (int)std::ceil((y - r - 16.0) / 32.0);
 		const int y1 = (int)std::floor((y + r - 16.0) / 32.0);
+		// A very wide area (a mod's radius) is kept as one rect, not chunk by chunk.
+		if (x1 >= x0 && y1 >= y0 && (x1 - x0 > 64 || y1 - y0 > 64)) {
+			cov_rects.push_back(x0);
+			cov_rects.push_back(y0);
+			cov_rects.push_back(x1 - x0 + 1);
+			cov_rects.push_back(y1 - y0 + 1);
+			continue;
+		}
 		for (int cx = x0; cx <= x1; cx++) {
 			for (int cy = y0; cy <= y1; cy++) {
 				roboport_chunks.insert(key_of(cx, cy));
@@ -1344,7 +1391,7 @@ void MapLayersNative::set_recipes_table(const Array &p_recipes) {
 					} else {
 						iid = it->second;
 					}
-					cr.ings.push_back({ iid, (int32_t)need });
+					cr.ings.push_back({ iid, (int32_t)std::min<int64_t>(need, INT32_MAX) });
 				}
 			}
 		}
@@ -1607,6 +1654,8 @@ void MapLayersNative::_bind_methods() {
 			&MapLayersNative::query_electric_rects);
 	ClassDB::bind_method(D_METHOD("query_turret_circles", "centre", "half_view", "scale_px", "screen_size"),
 			&MapLayersNative::query_turret_circles);
+	ClassDB::bind_method(D_METHOD("query_artillery_circles", "centre", "half_view", "scale_px", "screen_size"),
+			&MapLayersNative::query_artillery_circles);
 	ClassDB::bind_method(D_METHOD("query_wire_lines", "centre", "half_view", "scale_px", "screen_size"),
 			&MapLayersNative::query_wire_lines);
 	ClassDB::bind_method(D_METHOD("query_roboport_rects", "ports", "kind_idx", "centre", "half_view", "scale_px",

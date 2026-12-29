@@ -35,6 +35,7 @@ func _init() -> void:
 	box.custom_minimum_size = Kit.pxv(48, 28)
 	box.alignment = HORIZONTAL_ALIGNMENT_CENTER
 	box.name = "Value"
+	box.set_meta("sends_when_left", true)  # (machine_screen.gd)
 	box.add_theme_color_override("font_uneditable_color", Kit.DISABLED_TEXT.darkened(0.25))
 	box.text_submitted.connect(func(t: String) -> void: _typed(t))
 	box.focus_exited.connect(func() -> void: _typed(box.text))

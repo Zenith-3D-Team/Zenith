@@ -17,6 +17,8 @@
 
 local registry = require("scripts.registry")
 local transport = require("scripts.transport")
+local teams = require("scripts.map_teams")
+local mod_owners = require("scripts.mod_owners")
 
 local M = {}
 
@@ -36,6 +38,20 @@ end
 function M.on()
   local ok, v = pcall(function() return settings.global["f3d-character-corpses"].value end)
   return not ok or v ~= false
+end
+
+-- A corpse has no unit number: its window (screens.lua) goes by a number both sides make from the place it lies at,
+-- above every unit number and every mover's id (movers.lua NO_UNIT_BASE). player_input.gd and mock_server.py make the
+-- same one. Which corpse is open is the entity itself, in storage: a second one on the same spot is never mistaken for it.
+local WINDOW_BASE = 2 ^ 41
+function M.window_id(c)
+  local W, p = world(), c.position
+  return WINDOW_BASE + (W.fixed(p.x) * 40503 + W.fixed(p.y)) % 2 ^ 31
+end
+
+-- What the dead character carried.
+function M.inventory(c)
+  return c.get_inventory(defines.inventory.character_corpse)
 end
 
 local function state()
@@ -59,6 +75,11 @@ local function force_of(c)
     return c.force
   end
   return game.forces.player
+end
+
+-- Whether it is another team's player's (map_teams.lua): told of in sight only.
+function M.of_other(c)
+  return teams.on() and select(2, teams.side(force_of(c).name)) or false
 end
 
 -- A chart tag on the corpse, unless one is there already (Factorio's own for a player's death).
@@ -90,7 +111,8 @@ function M.track(c)
   end
   local p = c.position
   local W = world()
-  s.reg[reg] = { si = c.surface.index, x = W.fixed(p.x), y = W.fixed(p.y), p = registry.entity_id(c.name), tag = mark(c) }
+  s.reg[reg] = { si = c.surface.index, x = W.fixed(p.x), y = W.fixed(p.y), p = registry.entity_id(c.name), tag = mark(c),
+    f = teams.on() and force_of(c).name or nil }
   return true
 end
 
@@ -106,8 +128,51 @@ function M.in_area(surface, area)
   return found
 end
 
+-- A building of a mod's that leaves remnants every building leaves ("big-remnants"): which building it was is kept by the
+-- remnants' place (s.wreck, gone with them), so the client draws that building broken instead of a heap of rubble. The
+-- game's own buildings keep the heap, as their shared remnants show one.
+local OWN = { base = true, core = true, ["space-age"] = true, quality = true, ["elevated-rails"] = true, recycler = true }
+
+local function mods_own(proto)
+  local get = mod_owners.history_fn()
+  local ok, made = pcall(function() return get(proto.type, proto.name).created end)
+  return ok and type(made) == "string" and not OWN[made]
+end
+
+local function place_of(c)
+  local p = c.position
+  return c.surface.index .. ":" .. world().fixed(p.x) .. ":" .. world().fixed(p.y) .. ":" .. c.name
+end
+
+local function note_wrecks(event)
+  local proto = event.prototype
+  local ours
+  for _, c in pairs(event.corpses or {}) do
+    if c.valid and registry.remnant_of(c.name) == 0 then
+      if ours == nil then
+        ours = proto ~= nil and mods_own(proto)
+      end
+      if not ours then
+        return
+      end
+      local s = state()
+      s.wreck, s.wreck_reg = s.wreck or {}, s.wreck_reg or {}
+      local key = place_of(c)
+      s.wreck[key] = proto.name
+      s.wreck_reg[script.register_on_object_destroyed(c)] = key
+    end
+  end
+end
+
+-- The name of the mod's building these shared remnants were, or nil.
+function M.wreck_of(c)
+  local s = storage.f3d_corpses
+  return s and s.wreck and s.wreck[place_of(c)]
+end
+
 -- on_post_entity_died (tracker.lua's handler): a character died; its corpse is sent as it appears.
 function M.on_post_entity_died(event)
+  note_wrecks(event)
   if not M.on() then
     return
   end
@@ -124,7 +189,7 @@ function M.on_post_entity_died(event)
   for _, c in pairs(found) do
     if M.track(c) then
       W.bump(surface.index, c.position)
-      if W.is_subscribed(surface, c.position) then
+      if W.is_subscribed(surface, c.position) and not (M.of_other(c) and W.dark(surface, c.position)) then
         local p = c.position
         transport.send_reliable_priority({ t = "add", e = W.record(c) }, math.floor(p.x / 32), math.floor(p.y / 32))
       end
@@ -153,6 +218,10 @@ end
 -- control.lua's on_object_destroyed handler: a corpse sent went (mined, emptied, expired).
 function M.on_object_destroyed(event)
   local s = storage.f3d_corpses
+  local key = s and s.wreck_reg and s.wreck_reg[event.registration_number]
+  if key then
+    s.wreck_reg[event.registration_number], s.wreck[key] = nil, nil
+  end
   local rec = s and s.reg[event.registration_number]
   if not rec then
     return
@@ -168,7 +237,8 @@ function M.on_object_destroyed(event)
   local W = world()
   local at = { x = rec.x / 256, y = rec.y / 256 }
   W.bump(surface.index, at)
-  if storage.f3d and W.is_subscribed(surface, at) then
+  if storage.f3d and W.is_subscribed(surface, at)
+      and not (rec.f and teams.on() and select(2, teams.side(rec.f)) and W.dark(surface, at)) then
     transport.send_reliable_priority({ t = "del", u = 0, p = rec.p, x = rec.x, y = rec.y },
       math.floor(rec.x / 8192), math.floor(rec.y / 8192))
   end

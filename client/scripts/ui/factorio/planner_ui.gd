@@ -11,8 +11,12 @@ extends Control
 ##     (`bp_set` -1) and held from there, as Factorio's library records are held without being in
 ##     the inventory;
 ##   the game's and the player's library tabs -> the cursor: `bp_rec` with to = -1 (no round trip);
-##   an inventory stack -> its window: `bp_get`, and Save writes it back with `bp_set`;
+##   an inventory stack -> its window: `bp_get`, and Save writes it back with `bp_set`, by the item's own
+##     number (`no`): the slot may hold another by then (sorting). The item gone: a copy in My blueprints;
 ##   Alt+B's selection: the new blueprint's window opens, as Factorio's setup window does.
+##   a page of a book in the inventory -> the hand: a blueprint of its own in a free inventory slot, held from there
+##     (_take_page), and back into such a book it leaves the inventory (_put_into_book); a page of a library's
+##     book: a copy, as any library record.
 ## Also here: the cached record of the held planner (book pages for cycling, a planner's filters
 ## for the selection highlight), and handing the mod's undo entries to player_input.gd.
 ##
@@ -58,6 +62,10 @@ var undo_confirm := UndoConfirm.new()
 ## until the mod has sent it.
 var held_record := {}
 var held_slot := 0
+## That stack's own number (planner_model.gd write), 0 until known.
+var held_no := 0
+## The number the held stack must have (_hold_stack), 0 once looked at or when any will do.
+var _held_want := 0
 ## I3: the library record take() put in the cursor, as a quickbar pin (ui_model.gd quickbar_recs), {}
 ## when the cursor's library stack came from elsewhere (a copy, a book's page).
 var _held_pin := {}
@@ -72,6 +80,26 @@ var _preview_shift := Vector2.ZERO
 var _preview_mid := Vector2.ZERO
 ## Goes up whenever held_preview's list is made again (blueprint_preview.gd lays it out again).
 var preview_version := 0
+## held_preview's list being made (held_preview_step): what is listed now (0: nothing, the list is whole; 1: the
+## entities; 2: the tiles; 3: their positions moved to the middle), how far, and the bounds so far.
+const LIST_STEP := 32
+var _list_stage := 0
+var _list_i := 0
+var _list_ents: Array = []
+var _list_tiles: Array = []
+var _list_lo := Vector2.ZERO
+var _list_hi := Vector2.ZERO
+var _list_plo := Vector2.ZERO  # the entities' positions alone: where the absolute snapping's middle was taken
+var _list_phi := Vector2.ZERO
+## A page is on its way out of a book (_take_page): until this time (ms), or its answer, no other is taken. (The answer
+## comes in any case, planner_model.gd write; a big page goes in parts and takes seconds.)
+const PAGE_WAIT := 60000
+var _page_wait := 0
+## The same for a blueprint on its way into a book (_put_into_book).
+var _put_wait := 0
+## Called once when the next write into an inventory slot (_on_saved) is answered: whether it was written.
+var _slot_saved := Callable()
+var _leaving := false
 ## Inventory blueprints' records for their tooltips' pictures (K11), asked of the bridge as a
 ## tooltip opens: slot -> [what the slot held then, the record ({} until it comes)].
 var _slot_records := {}
@@ -81,10 +109,12 @@ var _string_text: TextEdit
 var _string_title: Label
 var _string_ok: Button
 var _string_mode := ""
-## Select new contents in progress: the blueprint's slot (-1 the library one) and where it came
-## from, so its window opens again on what was selected.
+## Select new contents in progress: the blueprint's slot (-1 the library one) and, for the library one, where
+## it came from, so its window opens again on what was selected (one in the inventory is asked for anew).
 var _reselect_slot := 0
 var _reselect_source := {}
+## The main slot of a new blueprint while it goes into the hand: open_slot asks for its record, held_changed doesn't.
+var _opening_slot := 0
 ## W4: each window's item while it is open (window -> item), so it closes with the sound it opened with.
 var _open_items := {}
 
@@ -101,6 +131,8 @@ func _ready() -> void:
 	library_window.open_requested.connect(open_source)
 	library_window.add_held_requested.connect(add_held)
 	add_child(library_window)
+	library.reread.connect(_on_library_reread)
+	library.not_deleted.connect(_say_not_deleted)
 	for w in [bp_window, planner_window, book_window]:
 		if "picker" in w:
 			w.picker = ui.picker
@@ -121,21 +153,32 @@ func _ready() -> void:
 	for w in [bp_window, book_window]:
 		w.upgrade_requested.connect(func() -> void: _with_upgrade_planner(func(planner: Dictionary) -> void:
 			var n: int = w.apply_upgrade(planner)
+			if w == book_window and bp_window.is_open() and str(bp_window.source.get("kind", "")) == "page" and is_same(bp_window.source.get("book"), w.source):
+				BpString.upgrade(bp_window.source["was"], planner)  # the page an open window is of: found by its contents
 			ui.hud_message("Upgraded %d entities with %s" % [n, BpString.title(planner)])))
 	for w in [bp_window, planner_window, book_window]:
 		w.visibility_changed.connect(_window_sound.bind(w))
 	book_window.add_held_page.connect(_add_held_page)
-	book_window.page_taken.connect(func(page: Dictionary) -> void:
-		book_window.flush()  # the book loses the page at once, as the cursor gets it
-		take_record_of(page))
+	book_window.page_taken.connect(_take_page)
 	book_window.page_open_requested.connect(func(page: Dictionary, i: int) -> void:
-		edit(page, {"kind": "page", "page": i, "book": book_window.source, "book_record": book_window.record.duplicate(true)}))
+		book_window.source["now"] = book_window.record.duplicate(true)
+		edit(page, {"kind": "page", "page": i, "was": page, "book": book_window.source}))
 	_build_string_box()
 	add_child(undo_confirm)
 	model.stack_written.connect(_on_stack_written)
+	model.sending.connect(func(title: String, share: float) -> void:
+		if share >= 1.0:
+			ui.hud_message("%s has arrived in the game" % title)
+		elif share > 0.0:
+			ui.hud_message("%s is still on its way to the game: %d%%" % [title, int(share * 100.0)])
+		else:
+			ui.hud_message("%s is still on its way to the game" % title))
 	model.history_added.connect(func(h: int, what: String) -> void:
 		if ui.player != null and ui.player.has_method("remember_mod"):
 			ui.player.remember_mod(h, what))
+	model.history_removed.connect(func(h: int) -> void:
+		if ui.player != null and ui.player.has_method("forget_mod"):
+			ui.player.forget_mod(h))
 	_debug_options()
 
 
@@ -162,6 +205,23 @@ func _debug_options() -> void:
 
 func _process(_delta: float) -> void:
 	model.poll()
+
+
+func _exit_tree() -> void:
+	if Bridge.capture == null:  # (a test's commands went nowhere: nothing of it goes into My blueprints)
+		leave()
+
+
+## The world is being left: an open window's changes and what the game hasn't confirmed go into My blueprints.
+func leave() -> void:
+	_leaving = true
+	library.set_block_signals(true)  # the quickbar and the library's window are going too
+	planner_window.flush()
+	book_window.flush()
+	model.abandon("The game was left")
+	library.finish()
+	library.set_block_signals(false)
+	_leaving = false
 
 
 ## W4: a blueprint's, book's or planner's window plays its item's open_sound as it opens and close_sound as
@@ -215,6 +275,26 @@ func escape() -> bool:
 	return true
 
 
+## A blueprint's, planner's or book's window is open: its changes go back to where it came from.
+func editing() -> bool:
+	return bp_window.is_open() or planner_window.is_open() or book_window.is_open()
+
+
+## A window with a confirm button is open.
+func has_confirm() -> bool:
+	return undo_confirm.is_open() or _string_box.visible or bp_window.is_open()
+
+
+## E: the confirm button of the topmost of them.
+func confirm() -> void:
+	if undo_confirm.is_open():
+		undo_confirm.confirm()
+	elif _string_box.visible:
+		_on_string_ok()
+	elif bp_window.is_open():
+		bp_window.confirm()
+
+
 func toggle_library() -> void:
 	open_library(not library_window.is_open())
 
@@ -223,6 +303,7 @@ func toggle_library() -> void:
 func open_library(on: bool) -> void:
 	if on:
 		bp_window.close()
+		library.catch_up()  # what another Zenith on this PC has added
 		library_window.open(true)
 		ui.window.show_side(library_window, library_window.title_text())
 	else:
@@ -236,7 +317,9 @@ func take(source: Dictionary) -> void:
 	_held_pin = {}
 	var pin := pin_of(source)
 	var hold_it := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
-		if str(info.get("item", "")) != "" and ui.player != null:
+		if str(info.get("err", "")) != "":
+			_not_taken(str(info["err"]))
+		elif str(info.get("item", "")) != "" and ui.player != null:
 			ui.hand = {}
 			ui.player.hold(str(info["item"]), -1)
 			_held_pin = pin
@@ -256,11 +339,101 @@ func give_new(kind: String) -> void:
 	take_record_of(model.empty(kind))
 
 
-func take_record_of(r: Dictionary) -> void:
+## `keep`: there is no other copy of it (an imported string), so it goes into My blueprints when the game doesn't take it.
+func take_record_of(r: Dictionary, keep := false) -> void:
 	_held_pin = {}
 	model.write(-1, r, func(_r: Dictionary, _t: String, info: Dictionary) -> void:
-		if ui.player != null:
+		if str(info.get("err", "")) != "":
+			if keep:
+				_keep_in_library(r, str(info["err"]))
+			else:
+				_not_taken(str(info["err"]))
+		elif ui.player != null:
 			ui.player.hold(str(info.get("item", "")), -1))
+
+
+## A record didn't get into the cursor (it is still where it was taken from).
+func _not_taken(why: String) -> void:
+	if not _leaving:
+		ui.hud_refuse(why)
+
+
+## A click on a page of the open book. Factorio's hand owns the blueprint then and gives it to the inventory when it
+## is emptied. The bridge's character has no cursor and slot -1 is no inventory (what is there is lost with the next
+## take), so the page goes into a free inventory slot and is held from there, as a stack taken from a chest is
+## (factorio_ui.gd _pick_up, I7): however the hand is emptied, the blueprint is in the inventory. The book loses the
+## page once the bridge has answered that it is there. With no free slot the page stays, and the cursor gets a copy.
+## What the player has picked up meanwhile stays in the hand.
+func _take_page(page: Dictionary, i: int) -> void:
+	var source: Dictionary = book_window.source
+	if not _in_inventory(source):
+		take_record_of(page)
+		return
+	if page_on_its_way():
+		return
+	if ui.model.knows_slots("main") and ui._slot_of("") == 0:
+		_page_stays(page, "Inventory full")
+		return
+	var until := Time.get_ticks_msec() + PAGE_WAIT
+	_page_wait = until
+	var hand_then := _hand_now()
+	var done := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
+		if _page_wait == until:
+			_page_wait = 0
+		var same_hand := _hand_now() == hand_then
+		if str(info.get("err", "")) != "":
+			if same_hand:
+				_page_stays(page, str(info["err"]))
+			elif not _leaving:
+				ui.hud_message("%s: %s stays in the book" % [str(info["err"]), BpString.title(page)])
+			return
+		if is_same(book_window.source, source):  # still that book's window, or the last it showed
+			book_window.take_out(page, i)
+		if same_hand:
+			_hold_stack(int(info.get("i", 0)), str(info.get("item", "")), int(info.get("no", 0)))
+		else:
+			ui.hud_message("%s is in the inventory" % BpString.title(page))
+	model.write(0, page, done, 0)
+
+
+## Whether a page is on its way into the inventory: it will be held from the slot the bridge names, so nothing is
+## to be sorted meanwhile (factorio_ui.gd _auto_sort).
+func page_on_its_way() -> bool:
+	return Time.get_ticks_msec() < _page_wait
+
+
+## Whether a book's window shows one in the inventory (or one inside such a book).
+func _in_inventory(source: Dictionary) -> bool:
+	var root := source
+	while str(root.get("kind", "")) == "page":
+		root = root.get("book", {})  # a book in a book
+	return str(root.get("kind", "")) == "slot"
+
+
+## What the player holds, to tell whether they have picked up something else since.
+func _hand_now() -> Array:
+	if ui.player == null:
+		return []
+	return [ui.held_item(), str(ui.player.get("cursor_tool")), str(ui.player.get("cursor_slot")), str(ui.hand.get("role", "")),
+		int(ui.hand.get("index", 0))]
+
+
+func _page_stays(page: Dictionary, why: String) -> void:
+	if _leaving:
+		return
+	take_record_of(page)
+	ui.hud_message("%s: %s stays in the book, the cursor has a copy" % [why, BpString.title(page)])
+
+
+## A blueprint just written into main slot `slot`: held from there, also before the slots' next message shows it.
+## `no`, its number (0: not known): held_changed lets go of it when that slot has another by then.
+func _hold_stack(slot: int, item: String, no := 0) -> void:
+	if ui.player == null or slot <= 0 or item == "":
+		return
+	_held_pin = {}
+	ui.hand = {"role": "main", "index": slot, "n": 0, "unit": 0, "await": Time.get_ticks_msec(), "count": 1}
+	ui.player.hold(item)
+	_held_want = no
 
 
 # --- I3: library records on the quickbar -------------------------------------------------------------
@@ -346,13 +519,37 @@ func holds_pin(rec: Dictionary) -> bool:
 
 ## The player picked up or put down a planner: fetches its record (book pages, filters).
 func held_changed(item: String, slot: int) -> void:
+	if slot != held_slot:
+		_held_want = 0
 	held_record = {}
 	held_slot = slot
-	if not PLANNER_ITEMS.has(item) or slot == 0:
+	held_no = 0
+	if not PLANNER_ITEMS.has(item) or slot == 0 or slot == _opening_slot:
 		return
-	model.export_stack(slot, func(r: Dictionary, _t: String, _info: Dictionary) -> void:
-		if held_slot == slot:
-			held_record = r)
+	model.export_stack(slot, func(r: Dictionary, _t: String, info: Dictionary) -> void:
+		if held_slot != slot:
+			return
+		held_record = r
+		held_no = int(info.get("no", 0))
+		var want := _held_want
+		_held_want = 0
+		if want > 0 and held_no != want and cursor_slot() == slot:
+			held_record = {}  # moved away before it was in the hand: it is in the inventory, and this is another
+			ui._drop_hand()
+			ui.hud_message("The blueprint is in the inventory"))
+
+
+## The held planner's record changed (blueprint_nudge.gd): into the stack it is held from.
+func write_held(r: Dictionary) -> void:
+	var done := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
+		if str(info.get("err", "")) != "" and not bool(info.get("over", false)):  # (a later change has this one in it)
+			_keep_in_library(r, str(info["err"]))
+	model.write(held_slot, r, done, held_no)
+
+
+## An order that uses the held stack: after a change of it that is still on its way.
+func use_held(slot: int, cmd: Dictionary) -> void:
+	model.use(slot, cmd, held_no if held_slot == slot else 0)
 
 
 ## Shift+mouse wheel with a book held: the next (or previous) page becomes the active one.
@@ -369,7 +566,7 @@ func cycle_book(slot: int, step: int) -> void:
 			at = i
 	at = posmod(at + step, pages.size())
 	b["active_index"] = int(pages[at][0])
-	model.set_page(slot, at + 1)
+	model.set_page(slot, int(pages[at][0]) + 1)  # (the book's slot: it can have empty ones)
 	ui.hud_message("%s: %d / %d  %s" % [BpString.title(held_record), at + 1, pages.size(), BpString.title(pages[at][1])])
 
 
@@ -401,23 +598,29 @@ func held_snap() -> Dictionary:
 ## cursor's direction): its snap grid, else the size of what it holds, as Factorio's drag-building
 ## of blueprints spaces them.
 func held_step(protos, dir: int) -> Vector2i:
-	var size := Vector2i.ZERO
 	var snap := held_snap()
-	if not snap.is_empty():
-		size = Vector2i(snap["grid"])
-	else:
-		var lo := Vector2(INF, INF)
-		var hi := -lo
-		for e in held_preview(protos):
-			var proto = protos.entity(int(e["p"]))
-			var half := Vector2(proto.tile_size) * 0.5 if proto != null else Vector2(0.5, 0.5)
-			if int(e["d"]) % 8 == 4:
-				half = Vector2(half.y, half.x)
-			lo = lo.min(e["at"] - half)
-			hi = hi.max(e["at"] + half)
-		if lo.x == INF:
-			return Vector2i.ZERO
-		size = Vector2i((hi - lo).round())
+	if snap.is_empty():
+		return entries_step(protos, held_preview(protos), dir)
+	var size := Vector2i(snap["grid"])
+	if posmod(dir, 8) == 4:
+		size = Vector2i(size.y, size.x)
+	return size
+
+
+## The same for a list of entities ([{"p", "at", "d"}], held_preview's or the clipboard's): their footprint.
+static func entries_step(protos, entries: Array, dir: int) -> Vector2i:
+	var lo := Vector2(INF, INF)
+	var hi := -lo
+	for e in entries:
+		var proto = protos.entity(int(e["p"]))
+		var half := Vector2(proto.tile_size) * 0.5 if proto != null else Vector2(0.5, 0.5)
+		if int(e["d"]) % 8 == 4:
+			half = Vector2(half.y, half.x)
+		lo = lo.min(e["at"] - half)
+		hi = hi.max(e["at"] + half)
+	if lo.x == INF:
+		return Vector2i.ZERO
+	var size := Vector2i((hi - lo).round())
 	if posmod(dir, 8) == 4:
 		size = Vector2i(size.y, size.x)
 	return size
@@ -438,11 +641,49 @@ static func entity_direction(e: Dictionary) -> int:
 ## entities' footprints and the tiles together, where Factorio holds a blueprint at the cursor
 ## (#21's clipboard measured in 2.1.23; tiles counted too, not measured).
 func held_preview(protos) -> Array:
+	held_preview_step(protos, -1)
+	return _preview if not held_blueprint().is_empty() else []
+
+
+## Whether held_preview has its whole list already (nothing held: nothing to list).
+func held_preview_ready(protos) -> bool:
+	var bp := held_blueprint()
+	return bp.is_empty() or (_list_stage == 0 and _preview_is_of(bp, protos))
+
+
+## How many of the held blueprint's entities and tiles are still to be listed.
+func held_preview_left() -> int:
+	return _list_ents.size() + _list_tiles.size() - (_list_i if _list_stage == 1 else 0)
+
+
+## held_preview's list made for up to `allow` µs (-1: to its end); true once it is whole. 4,000 entities take
+## 15 ms and more, so the cursor's preview has them listed over its frames; whoever needs the list now (a click)
+## asks held_preview, which does the rest at once.
+func held_preview_step(protos, allow: int) -> bool:
 	var bp := held_blueprint()
 	if bp.is_empty():
-		return []
-	if (is_same(bp, _preview_of) or bp == _preview_of) and is_same(protos, _preview_protos):
-		return _preview
+		return true
+	var t0 := Time.get_ticks_usec()
+	if not _preview_is_of(bp, protos):
+		_list_begin(bp, protos)
+	while _list_stage != 0:
+		match _list_stage:
+			1:
+				_list_entities(protos)
+			2:
+				_list_corners()
+			3:
+				_list_centre()
+		if allow >= 0 and _list_stage != 0 and Time.get_ticks_usec() - t0 > allow:
+			return false
+	return true
+
+
+func _preview_is_of(bp: Dictionary, protos) -> bool:
+	return (is_same(bp, _preview_of) or bp == _preview_of) and is_same(protos, _preview_protos)
+
+
+func _list_begin(bp: Dictionary, protos) -> void:
 	_preview_of = bp
 	_preview_protos = protos
 	_preview = []
@@ -450,12 +691,25 @@ func held_preview(protos) -> Array:
 	_preview_shift = Vector2.ZERO
 	preview_version += 1
 	var b := BpString.body(bp)
-	var found: Array = []
-	var lo := Vector2(INF, INF)
-	var hi := -lo
-	var plo := lo  # the entities' positions alone: where the absolute snapping's middle was taken
-	var phi := hi
-	for e in BpString._list(b.get("entities")):
+	var ents = b.get("entities")
+	var tiles = b.get("tiles")
+	_list_ents = ents if ents is Array else []
+	_list_tiles = tiles if tiles is Array else []
+	_list_lo = Vector2(INF, INF)
+	_list_hi = -_list_lo
+	_list_plo = _list_lo
+	_list_phi = _list_hi
+	_list_i = 0
+	_list_stage = 1
+
+
+## The next LIST_STEP entities, their positions still the blueprint's own.
+func _list_entities(protos) -> void:
+	var end := mini(_list_i + LIST_STEP, _list_ents.size())
+	for i in range(_list_i, end):
+		if not (_list_ents[i] is Dictionary):
+			continue
+		var e: Dictionary = _list_ents[i]
 		var proto = protos.entities_by_name.get(str(e.get("name", "")))
 		var p = e.get("position")
 		if proto == null or not (p is Dictionary):
@@ -465,31 +719,13 @@ func held_preview(protos) -> Array:
 		var half := Vector2(proto.tile_size) * 0.5
 		if posmod(roundi(d / 4.0), 2) == 1:
 			half = Vector2(half.y, half.x)
-		lo = lo.min(at - half)
-		hi = hi.max(at + half)
-		plo = plo.min(at)
-		phi = phi.max(at)
-		found.append([proto, at, d, e])
-	var corners: Array = []
-	for t in BpString._list(b.get("tiles")):
-		var p = t.get("position")
-		if not (p is Dictionary):
-			continue
-		var at := Vector2(float(p.get("x", 0)), float(p.get("y", 0)))
-		lo = lo.min(at)
-		hi = hi.max(at + Vector2.ONE)
-		corners.append(at)
-	if lo.x == INF:
-		return _preview
-	var mid := (lo + hi) * 0.5
-	_preview_mid = mid
-	if plo.x != INF:
-		_preview_shift = mid - ((plo + phi) * 0.5).round()
-	for f in found:
-		var e: Dictionary = f[3]
-		var entry := {"p": f[0].id, "at": (f[1] as Vector2) - mid, "d": f[2]}
+		_list_lo = _list_lo.min(at - half)
+		_list_hi = _list_hi.max(at + half)
+		_list_plo = _list_plo.min(at)
+		_list_phi = _list_phi.max(at)
+		var entry := {"p": proto.id, "at": at, "d": d}
 		var extra := {}
-		if f[0].type == "underground-belt" or f[0].type == "linked-belt":
+		if proto.type == "underground-belt" or proto.type == "linked-belt":
 			extra["u"] = "o" if str(e.get("type", "input")) == "output" else "i"
 		for key: String in ["recipe", "filters", "filter", "request_filters", "items"]:
 			if e.has(key) and e[key] != null:
@@ -499,9 +735,49 @@ func held_preview(protos) -> Array:
 		if bool(e.get("mirror", false)):
 			entry["f"] = true
 		_preview.append(entry)
-	for c in corners:
-		_preview_tiles.append((c as Vector2) - mid)
-	return _preview
+	_list_i = end
+	if end >= _list_ents.size():
+		_list_i = 0
+		_list_stage = 2
+
+
+## The next LIST_STEP tiles' corners; after the last, the middle of it all.
+func _list_corners() -> void:
+	var end := mini(_list_i + LIST_STEP, _list_tiles.size())
+	for i in range(_list_i, end):
+		var p = _list_tiles[i].get("position") if _list_tiles[i] is Dictionary else null
+		if not (p is Dictionary):
+			continue
+		var at := Vector2(float(p.get("x", 0)), float(p.get("y", 0)))
+		_list_lo = _list_lo.min(at)
+		_list_hi = _list_hi.max(at + Vector2.ONE)
+		_preview_tiles.append(at)
+	_list_i = end
+	if end < _list_tiles.size():
+		return
+	_list_i = 0
+	_list_ents = []
+	_list_tiles = []
+	_list_stage = 0 if _list_lo.x == INF else 3
+	if _list_stage == 0:
+		return
+	_preview_mid = (_list_lo + _list_hi) * 0.5
+	if _list_plo.x != INF:
+		_preview_shift = _preview_mid - ((_list_plo + _list_phi) * 0.5).round()
+
+
+## Positions from the middle: LIST_STEP * 4 of the entities, then of the tiles (little work each).
+func _list_centre() -> void:
+	var n := _preview.size()
+	var end := mini(_list_i + LIST_STEP * 4, n + _preview_tiles.size())
+	for i in range(_list_i, end):
+		if i < n:
+			_preview[i]["at"] = (_preview[i]["at"] as Vector2) - _preview_mid
+		else:
+			_preview_tiles[i - n] = (_preview_tiles[i - n] as Vector2) - _preview_mid
+	_list_i = end
+	if end >= n + _preview_tiles.size():
+		_list_stage = 0
 
 
 ## The held blueprint's tiles for the preview: their corners, offsets from the middle (held_preview
@@ -589,7 +865,10 @@ func open_slot(slot: int) -> void:
 		if r.is_empty():
 			ui.hud_refuse(str(info.get("err", "Nothing to open")))
 		else:
-			edit(r, {"kind": "slot", "slot": slot}))
+			if slot == held_slot:
+				held_record = r
+				held_no = int(info.get("no", 0))
+			edit(r, {"kind": "slot", "slot": slot, "no": int(info.get("no", 0))}))
 
 
 func open_source(source: Dictionary) -> void:
@@ -626,47 +905,109 @@ func edit(r: Dictionary, source: Dictionary) -> void:
 			if str(source.get("kind", "")) == "page":
 				# The book's changes so far go with the page's (see _on_saved).
 				book_window.flush()
-				source["book_record"] = book_window.record.duplicate(true)
 			book_window.close()
 			planner_window.edit(r, source)
 			ui.window.show_side(planner_window, planner_window.title_text())
 
 
+## A book's source has the book as it was last written, or as it was when a page's window opened (`now`): a page
+## saved after the book's window has closed goes into that.
 func _on_saved(r: Dictionary, source: Dictionary) -> void:
+	if BpString.kind(r) == "blueprint_book":
+		source["now"] = r
 	match str(source.get("kind", "")):
 		"slot":
-			var slot := int(source["slot"])
-			model.write(slot, r)
-			if slot == held_slot:
-				held_record = r
+			var then := _slot_saved
+			_slot_saved = Callable()
+			var done := func(_r: Dictionary, _t: String, info: Dictionary) -> void:
+				if bool(info.get("over", false)):
+					_keep_in_library(r, str(info["err"]))  # the window's later changes are on their way to the item
+				elif str(info.get("err", "")) != "":
+					_keep_copy(r, source, str(info["err"]))
+				elif int(info.get("no", 0)) > 0:
+					source["slot"] = int(info["i"])  # where it is now, and the number it has now
+					source["no"] = int(info["no"])
+				if then.is_valid():
+					then.call(str(info.get("err", "")) == "")
+			model.write(int(source["slot"]), r, done, int(source.get("no", 0)))
 		"library":
-			library.set_record(source["path"], r)
+			source["path"] = library.set_record(source["path"], r)
 		"page":
 			# A book's page: into the open book, or into the book's record written back.
 			var i := int(source["page"])
-			if book_window.is_open() and book_window.source == source.get("book"):
-				book_window.set_page(i, r)
-			else:
-				var book: Dictionary = source.get("book_record", {})
-				var list: Array = BpString.pages(book).map(func(p: Array) -> Dictionary: return p[1])
-				if i >= 0 and i < list.size():
-					list[i] = r
-					BpString.set_pages(book, list)
-					_on_saved(book, source.get("book", {}))
+			var book: Dictionary = source.get("book", {})
+			if book_window.is_open() and is_same(book_window.source, book):
+				book_window.set_page(i, r, source.get("was", {}))
+			elif book.has("now"):
+				var whole: Dictionary = book["now"].duplicate(true)
+				BookWindow.put_page(whole, i, r, source.get("was", {}))
+				_on_saved(whole, book)
+			source["was"] = r  # what it is found by the next time
 		_:
 			# The game's and the player's tabs can be read but not written through the API: keep a copy.
 			library.add([], r)
 			ui.hud_message("Saved a copy to My blueprints")
 
 
+## An edit that couldn't be written back (its item left the inventory while the window was open): kept in My
+## blueprints. The window, if it is still open, goes on with that copy.
+func _keep_copy(r: Dictionary, source: Dictionary, why: String) -> void:
+	if str(source.get("kind", "")) == "library":
+		source["path"] = library.set_record(source["path"], r)  # kept already, by the write before this one
+		return
+	var path := _keep_in_library(r, why)
+	var now: Dictionary = source.get("now", {})
+	source.clear()
+	source["kind"] = "library"
+	source["path"] = path
+	if not now.is_empty():
+		source["now"] = now
+
+
+func _keep_in_library(r: Dictionary, why: String) -> Array:
+	var path := library.add([], r)
+	if not _leaving:
+		ui.hud_message("%s: your changes are kept as a copy in My blueprints (%s)" % [why, BpString.title(r)])
+	return path
+
+
+## Another Zenith on this PC wrote My blueprints: what the open windows show is looked up in what is there now. A
+## record that is gone or changed there has no place ([]): saving it adds it again. The library's window and the quickbar
+## show the new list at once: what is clicked or deleted next goes by its places.
+func _on_library_reread(where: Callable) -> void:
+	var done: Array = []
+	for from: Dictionary in [bp_window.source, planner_window.source, book_window.source, _reselect_source]:
+		var source := from
+		while str(source.get("kind", "")) == "page":
+			source = source.get("book", {})
+		if str(source.get("kind", "")) == "library" and not done.any(func(d: Dictionary) -> bool: return is_same(d, source)):
+			done.append(source)
+			var at: Variant = where.call(source["path"], true)
+			source["path"] = at if at is Array else []
+	var place: Variant = where.call(library_window.path, false)
+	library_window.path = place if place is Array else []
+	library.changed.emit()
+
+
+func _say_not_deleted() -> void:
+	ui.hud_message("Another Zenith has changed or deleted it: nothing was deleted here")
+
+
 func _on_deleted(source: Dictionary) -> void:
 	match str(source.get("kind", "")):
 		"library":
 			var path: Array = source["path"]
+			if path.is_empty():
+				_say_not_deleted()
+				return
 			library.remove(path.slice(0, path.size() - 1), int(path[-1]))
 		"slot":
-			# Factorio's red trash button destroys the item.
-			model.delete(int(source["slot"]))
+			# Factorio's red trash button destroys the item, in the hand too: no other one takes its place there.
+			var slot := int(source["slot"])
+			var no := int(source.get("no", 0))
+			if cursor_slot() == slot and (no == 0 or held_no == 0 or held_no == no):
+				ui._drop_hand()
+			model.delete(slot, no)
 			if ItemSounds.sounds_on:
 				Sfx.play_utility("item_deleted")  # W4
 
@@ -676,7 +1017,14 @@ func _on_deleted(source: Dictionary) -> void:
 func _on_stack_written(_q: int, slot: int, item: String, fresh: bool) -> void:
 	_slot_records.erase(slot)
 	if fresh and slot != 0 and item == "blueprint":
-		if slot == _reselect_slot and not _reselect_source.is_empty():
+		ui.hold_sorting()
+		var again := slot == _reselect_slot and not _reselect_source.is_empty()
+		if again and slot > 0:
+			# (New contents for one in the inventory: its window again, with the number the item has now.)
+			_reselect_slot = 0
+			_reselect_source = {}
+			open_slot(slot)
+		elif again:
 			var from := _reselect_source
 			_reselect_slot = 0
 			_reselect_source = {}
@@ -684,7 +1032,11 @@ func _on_stack_written(_q: int, slot: int, item: String, fresh: bool) -> void:
 				if not r.is_empty():
 					edit(r, from))
 		elif slot > 0:
+			_opening_slot = slot  # the window's request serves the hand too
+			ui.hold_new_blueprint(slot)
+			_opening_slot = 0
 			open_slot(slot)
+			return
 	if slot == held_slot and slot != 0:
 		held_changed(item, slot)
 
@@ -696,17 +1048,23 @@ func reselect(r: Dictionary, source: Dictionary) -> void:
 	bp_window.close()
 	if ui.player == null:
 		return
-	var start := func(slot: int) -> void:
+	var start := func(slot: int, no: int) -> void:
 		_reselect_slot = slot
 		_reselect_source = source
 		ui.close_all()
 		ui.player.hold_tool("blueprint")
 		ui.player.reselect_slot = slot
+		ui.player.set("reselect_no", no)
 		ui.hud_message("Select the new contents for %s" % BpString.title(r))
 	if str(source.get("kind", "")) == "slot":
-		start.call(int(source["slot"]))
+		start.call(int(source["slot"]), int(source.get("no", 0)))
 	else:
-		model.write(-1, r, func(_r: Dictionary, _t: String, _info: Dictionary) -> void: start.call(-1))
+		model.write(-1, r, func(_r: Dictionary, _t: String, info: Dictionary) -> void:
+			if str(info.get("err", "")) == "":
+				start.call(-1, 0)
+			elif not _leaving:
+				edit(r, source)  # its window again, with what was changed in it
+				ui.hud_refuse(str(info["err"])))
 
 
 ## The upgrade planner for "Upgrade items and entities": the one in the cursor, else the first in
@@ -788,6 +1146,9 @@ func _add_held_page() -> void:
 	var slot := cursor_slot()
 	if slot == 0 or (slot != -2 and str(ui.player.cursor_item) != "blueprint"):
 		return
+	if slot > 0 and _in_inventory(book_window.source):
+		_put_into_book(slot)
+		return
 	var was_paste := slot == -2
 	var on_exported := func(r: Dictionary, _t: String, _info: Dictionary) -> void:
 		if BpString.kind(r) == "blueprint":
@@ -797,6 +1158,36 @@ func _add_held_page() -> void:
 				if ui.player != null and str(ui.player.get("cursor_tool")) == "paste":
 					ui._drop_hand()
 	model.export_stack(slot, on_exported)
+
+
+## The held inventory blueprint goes into the open book, as in Factorio: the book is written with it at once, and once
+## the bridge has answered that it is, the stack is destroyed, by its number. A mod that knows no numbers: a copy, as before.
+func _put_into_book(slot: int) -> void:
+	if Time.get_ticks_msec() < _put_wait:
+		return
+	_put_wait = Time.get_ticks_msec() + PAGE_WAIT
+	var source: Dictionary = book_window.source
+	model.export_stack(slot, func(r: Dictionary, _t: String, info: Dictionary) -> void:
+		_put_wait = 0
+		if BpString.kind(r) != "blueprint" or not is_same(book_window.source, source):
+			return
+		book_window.add_page(r)
+		var no := int(info.get("no", 0))
+		if no <= 0:
+			return
+		_put_wait = Time.get_ticks_msec() + PAGE_WAIT
+		_slot_saved = func(written: bool) -> void:
+			_put_wait = 0
+			if not written:
+				return  # the book with the page is in My blueprints, the stack stays
+			if cursor_slot() == slot:
+				ui._play_move_sfx("blueprint")
+				ui._drop_hand()
+			model.delete(slot, no)
+		book_window.flush()
+		if _slot_saved.is_valid():  # it went elsewhere (the book is a copy in My blueprints by now)
+			_slot_saved = Callable()
+			_put_wait = 0)
 
 
 # --- import and export strings ----------------------------------------------------------------
@@ -855,7 +1246,7 @@ func import_to_cursor(text: String) -> bool:
 		return false
 	if BpString.version_of(r) != 0:
 		model.version = maxi(model.version, BpString.version_of(r))
-	take_record_of(r)
+	take_record_of(r, true)
 	return true
 
 

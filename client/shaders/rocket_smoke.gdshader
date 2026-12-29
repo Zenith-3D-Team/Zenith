@@ -51,7 +51,7 @@ void fragment() {
 	float fbm = nd.x * 0.68 + detail * 0.32;
 
 	// Sculpted soft cloud silhouette (ragged cumulus edges instead of a plain circle).
-	float radial_mask = smoothstep(0.98, 0.32, r + (fbm - 0.5) * 0.42);
+	float radial_mask = 1.0 - smoothstep(0.32, 0.98, r + (fbm - 0.5) * 0.42);
 	if (radial_mask <= 0.005) {
 		discard;
 	}
@@ -69,7 +69,7 @@ void fragment() {
 
 	// Base sunlit/night-dimmed cloud color + un-dimmed internal firelight incandescence!
 	vec3 lit_smoke = COLOR.rgb * shade * brightness;
-	float core_glow = smoothstep(0.95, 0.08, r) * (0.45 + 0.55 * fbm) * v_heat;
+	float core_glow = (1.0 - smoothstep(0.08, 0.95, r)) * (0.45 + 0.55 * fbm) * v_heat;
 	vec3 fire_light = mix(vec3(1.65, 0.42, 0.06), vec3(2.65, 1.25, 0.36), clamp(core_glow * 1.2, 0.0, 1.0));
 
 	ALBEDO = lit_smoke + fire_light * core_glow;

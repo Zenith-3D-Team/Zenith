@@ -166,6 +166,7 @@ assert(BOTH_ORIGINAL, "movers.tick reaches send_movers")
 """)
 
 ticks = mv_ticks = mv_parts = 0
+paints = []
 for i in range(90):
     if i == 10:
         binary.send({"t": "sub", "o": [0, 0], "r": 1, "w": [[-1, -1, 3], [0, -1, 3], [1, -1, 3]]})
@@ -175,15 +176,22 @@ for i in range(90):
     sent = binary.raw[at:]
     as_text = [m for d in sent if d[:1] != bytes((protocol.WIRE_MAGIC,)) for m in normal(protocol.split_datagram(d))]
     as_bin = [m for d in sent if d[:1] == bytes((protocol.WIRE_MAGIC,)) for m in normal(protocol.split_datagram(d))]
-    check(all(m["t"] == "mv" for m in as_text), f"tick {i}: only the movers' JSON pass is text: {sorted({m['t'] for m in as_text})}")
+    # (`vc`, the vehicles' colours, is worked out with the movers and is JSON for both: whichever pass a tick makes first
+    # sends it, here the text one.)
+    check({m["t"] for m in as_text} <= {"mv", "vc"}, f"tick {i}: only the movers' JSON pass is text: {sorted({m['t'] for m in as_text})}")
+    paints += [m for m in as_text + as_bin if m["t"] == "vc"]
+    as_text = [m for m in as_text if m["t"] == "mv"]
     as_bin = [m for m in as_bin if m["t"] == "mv"]
     if as_text or as_bin:
         mv_ticks += 1
         mv_parts += len(as_bin)
     if as_text != as_bin:
-        check(False, f"tick {i}: mv as JSON and as binary differ: {json.dumps(as_text)[:300]} vs {json.dumps(as_bin)[:300]}")
+        rows = [[tuple(rec) for m in msgs for rec in m["l"]] for msgs in (as_text, as_bin)]
+        apart = [pair for pair in zip(*rows) if pair[0] != pair[1]][:3]
+        check(False, f"tick {i}: mv as JSON and as binary differ: {len(rows[0])} and {len(rows[1])} movers, first (JSON, binary): {apart}")
         break
 check(mv_ticks >= 30 and mv_parts >= 2 * mv_ticks, f"the movers went out in parts: {mv_parts} binary mv parts on {mv_ticks} ticks")
+check(paints and all(len(m["l"]) == 3 for m in paints), f"the car's colour is told: {paints[:2]}")
 check(any(len(m["l"]) == 200 for d in binary.raw for m in protocol.split_datagram(d) if m["t"] == "mv"),
       "a full part of 200 movers decodes the same")
 binary.lua.execute("debug.setupvalue(package.loaded['scripts.movers'].tick, BOTH_AT, BOTH_ORIGINAL)")
@@ -699,6 +707,120 @@ rt9 = protocol.decode_frames(protocol.encode_datagram([protocol.encode_frame(pro
 check(rt9 and "pf" not in rt9[0], f"v10->v9 downgrade omits pf block cleanly: {rt9}")
 bad_sentinel = {**pf_sample, "lm": [801, 1, 256, 8, 0, 0, 0, 0, 0, 0, -5, 0]}
 check(bool(protocol.problems(bad_sentinel)), "v10: negative splitter sentinel rejected on non-splitter kind=1")
+
+# Wire version 11: pb (belt_playback.lua). The same bytes are in client/tests/wire_decode_native_test.gd (PB_BYTES).
+pb_msgs = [
+    {"t": "pb", "k": 123456, "e": 6, "on": 1, "part": 1, "parts": 2, "n": [4294967295, 300, 4, 70001, 7, 1],
+     "l": [8001, 2, 70001, 0, 4294967295, 128, 800000000002, 0], "d": [17, 34359738370], "qu": [70001, "rare"]},
+    {"t": "pb", "k": 123457, "e": 6, "on": 1, "part": 1, "parts": 1, "n": [], "l": [], "d": []},
+]
+PB_BYTES = ("f30b18005600000040e2010006010102020000000200000002000000ffffffff2c01047111010007"
+            "0001110000000000020000000800411f0000000002711101000000ffffffff80000240b743ba0000"
+            "5b37303030312c2272617265225d18001400000041e2010006010101000000000000000000000000")
+pb_data = protocol.encode_datagram([protocol.encode_message(m, 11) for m in pb_msgs], 11)
+check(pb_data.hex() == PB_BYTES, f"v11: pb's bytes: {pb_data.hex()}")
+check(protocol.decode_frames(pb_data) == pb_msgs and not any(protocol.problems(m) for m in pb_msgs), "v11: pb round-trips")
+check(protocol.decode_frames(protocol.encode_datagram([protocol.encode_message(m, 10) for m in pb_msgs], 10)) == pb_msgs
+      and protocol.encode_message(pb_msgs[0], 10)[0] == 0, "v10: pb as JSON text, never kind 24")
+for cut in range(1, len(pb_data) - 28 - 6):  # (the first frame cut short, its length put right)
+    body = pb_data[8:8 + 86 - cut]
+    try:
+        got = protocol.decode_frames(protocol.encode_datagram([protocol.encode_frame(protocol.KIND_PB, body)]))
+        check(cut == 14 and "qu" not in got[0], f"v11: a pb cut by {cut} bytes is refused: {got}")
+    except ValueError:
+        pass
+
+# Wire version 12: mst (machine_state.lua). The same bytes are in client/tests/wire_decode_native_test.gd (MST_BYTES).
+mst_msg = {"t": "mst", "k": 123456, "r": 9, "l": [4294967295, 32 * 256, 118, 6 + 16 * 256, 7, 255]}
+MST_BYTES = ("f30c19011e00000040e201000900000003000000ffffffff002076000000"
+             "061007000000ff00")
+mst_data = protocol.encode_datagram([protocol.encode_message(mst_msg)])
+check(mst_data.hex() == MST_BYTES, f"v12: mst's bytes: {mst_data.hex()}")
+check(protocol.decode_frames(mst_data) == [mst_msg] and not protocol.problems(mst_msg), "v12: mst round-trips")
+mst_none = {**mst_msg, "l": []}
+check(protocol.decode_frames(protocol.encode_datagram([protocol.encode_message(mst_none)])) == [mst_none]
+      and not protocol.problems(mst_none), "v12: an empty mst round-trips")
+check(protocol.encode_message(mst_msg, 11)[0] == 0 and protocol.encode_message({**mst_msg, "l": [2 ** 32, 1]})[0] == 0,
+      "mst: JSON text for wire version 11, and for a unit number past 32 bits")
+check(protocol.problems({"t": "mv", "k": 1, "l": [[1]]}), "a bad mv is refused")
+for bad in ([5], [0, 1], [5, 2 ** 20], [5, -1]):
+    check(protocol.problems({**mst_msg, "l": bad}), f"mst: {bad} is refused")
+# A beacon's two tiers above the second byte (hello mt): past a kind 25 frame's two bytes, so JSON text.
+mst_tiers = {**mst_msg, "l": [5, 7, 6, 0 + 256 * 0x12 + 65536 * 0xD]}
+mst_data_tiers = protocol.encode_datagram([protocol.encode_message(mst_tiers)])
+check(protocol.encode_message(mst_tiers)[0] == 0 and not protocol.problems(mst_tiers)
+      and protocol.split_datagram(mst_data_tiers) == [mst_tiers], "mst: a value past 16 bits goes as JSON text")
+for body in (mst_data[8:-1], mst_data[8:] + bytes(1), mst_data[8:16]):
+    try:
+        got = protocol.decode_frames(protocol.encode_datagram([protocol.encode_frame(protocol.KIND_MST, body, 1)]))
+        check(False, f"v12: an mst of the wrong length is refused: {got}")
+    except ValueError:
+        pass
+
+
+def mst_frames(game):
+    """The mst messages a game sent, by how."""
+    out = {"binary": [], "text": []}
+    for d in game.raw:
+        if d[:1] != bytes((protocol.WIRE_MAGIC,)):
+            out["text"] += [m for m in protocol.split_datagram(d) if m["t"] == "mst"]
+            continue
+        for kind, at, body in frames_of(d):
+            if kind == protocol.KIND_MST:
+                out["binary"] += protocol.decode_frames(d[:2] + d[at:at + 6 + len(body)])
+            elif kind == protocol.KIND_JSON and json.loads(body)["t"] == "mst":
+                out["text"].append(json.loads(body))
+    return out
+
+
+def mst_client(**hello):
+    """A game with one working assembler and a client with this hello: the game, the unit, the mst messages."""
+    game = Game()
+    asm = game.spawn("assembling-machine-1", 10.5, 10.5, force="player")
+    game.F.on_init()
+    game.send({**HELLO, **hello})
+    game.send({"t": "focus", "x": 10 * 256, "y": 10 * 256, "r": 48})
+    for _ in range(150):
+        game.tick()
+    return game, asm.unit_number, mst_frames(game)
+
+
+game, unit, got = mst_client(bin=12, mst=1)
+check(got["binary"] and got["binary"][-1]["l"] == [unit, 16 * 256] and not got["text"], f"v12: a machine's state as kind 25: {got}")
+# A machine whose number doesn't fit 32 bits: that message as text.
+game.raw = []
+game.lua.execute('package.loaded["scripts.transport"].send_machine_states({ 2 ^ 32 + 5, 4096, 7, 1 })')
+game.tick()
+got = mst_frames(game)
+check([m["l"] for m in got["text"]] == [[2 ** 32 + 5, 4096, 7, 1]] and not got["binary"], f"mst: a number past 32 bits goes as text: {got}")
+game.raw = []
+game.lua.execute('package.loaded["scripts.transport"].send_machine_states({ 5, 65535, 6, 65536 + 4096 })')
+game.tick()
+got = mst_frames(game)
+check([m["l"] for m in got["text"]] == [[5, 65535, 6, 69632]] and not got["binary"], f"mst: a value past 16 bits goes as text: {got}")
+game.raw = []
+game.lua.execute('package.loaded["scripts.transport"].send_machine_states({})')
+game.tick()
+check([m["l"] for m in mst_frames(game)["binary"]] == [[]], f"mst: an empty one goes out: {mst_frames(game)}")
+# More than one message holds: in several, in order.
+game.raw = []
+game.lua.execute("""
+local transport, l = package.loaded["scripts.transport"], {}
+for u = 1, 2 * transport.MST_MOST + 5 do l[2 * u - 1], l[2 * u] = u, 4096 + u % 16 end
+transport.send_machine_states(l)
+""")
+for _ in range(10):
+    game.tick()
+got = mst_frames(game)["binary"]
+flat = [v for m in got for v in m["l"]]
+check(len(got) == 3 and flat == [v for u in range(1, 6006) for v in (u, 4096 + u % 16)],
+      f"mst: a long list in several messages: {[len(m['l']) for m in got]}")
+_, unit, got = mst_client(bin=11, mst=1)
+check(got["text"] and got["text"][-1]["l"] == [unit, 16 * 256] and not got["binary"], f"v11: mst as JSON text, never kind 25: {got}")
+_, unit, got = mst_client(mst=1)
+check(got["text"] and got["text"][-1]["l"] == [unit, 16 * 256], f"mst: as text for a client without binary frames: {got}")
+_, _, got = mst_client(bin=11)
+check(not got["text"] and not got["binary"], f"mst: none for an older client, that doesn't ask: {got}")
 
 print(f"{ticks} ticks compared, {mv_parts} binary mv parts")
 if failures:

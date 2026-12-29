@@ -9,6 +9,7 @@ local tracker = require("scripts.tracker")
 local budget = require("scripts.budget")
 local profile = require("scripts.profile")
 local perf = require("scripts.perf")
+local teams = require("scripts.map_teams")
 local write = require("scripts.belt_sim_write")
 local options = require("scripts.belt_sim_options")
 
@@ -271,7 +272,7 @@ do
             local cat = IDX.category_of(ent.type)
             if cat then
               if cat == "belts" then
-                local rec = { ent, u, q.x, q.y }
+                local rec = { ent, u, q.x, q.y, teams.other(ent) or nil }
                 chunk.belts[u] = rec
                 belt_list[#belt_list + 1] = rec
               else
@@ -460,7 +461,7 @@ do
         end
       end
       if cat == "belts" then
-        chunk.belts[u] = { entity, u, p.x, p.y }
+        chunk.belts[u] = { entity, u, p.x, p.y, teams.other(entity) or nil }
         chunk.dirty = true
         chunk.bc_stale = true
         idx.dirty_since_scan[ck] = game.tick
@@ -663,6 +664,84 @@ local function chunk_dist(cx, cy, fx, fy)
   return math.max(dx, dy)
 end
 
+-- Other teams' belts (map_teams.lua). A chunk list's entry has a fifth value where the belt is another team's
+-- (nil else, so one force pays a table read); the scan leaves those out while their chunk is out of sight, and
+-- notes in sc.tm (chunk key -> {cx, cy, in sight}) what it went by.
+local function left_out(sc, surface, x, y)
+  local cx, cy = floor(x / 32), floor(y / 32)
+  local key = H.chunk_key(cx * 32, cy * 32)
+  sc.tm = sc.tm or {}
+  local at = sc.tm[key]
+  if not at then
+    at = { cx, cy, teams.sees(surface, cx, cy) }
+    sc.tm[key] = at
+  end
+  return not at[3]
+end
+
+-- Whether a chunk with belts is not explored yet (map_teams.lua `unknown`): its belts are left out until it is, when the
+-- square is scanned again (b.unc: such chunks, "cx,cy" -> true).
+local function unexplored(b, surface, cx, cy)
+  if not teams.unknown(surface, cx, cy) then
+    return false
+  end
+  b.unc = b.unc or {}
+  b.unc[cx .. "," .. cy] = true
+  return true
+end
+
+world.ground_listeners[#world.ground_listeners + 1] = function(key)
+  local s = storage.f3d
+  local b = s.bs
+  if b and b.unc and b.unc[key] then
+    b.unc[key] = nil
+    b.rescan = true
+    if s.scan_chunk_idx then
+      s.scan_chunk_idx.rescan_only_tracked = false
+    end
+  end
+end
+
+-- Once a round: a scan again when a chunk that holds another team's belts came into sight or went out of it
+-- (TEAM_CHECKS looked at), and the chunk lists afresh when who is another team changed.
+local TEAM_CHECKS = 8
+local function team_watch(b)
+  local who = teams.who() or nil
+  local idx = storage.f3d.scan_chunk_idx
+  if b.team ~= who then
+    b.team = who
+    b.bc, b.rescan = nil, true
+    if idx then
+      idx.rescan_only_tracked = false
+    end
+    return
+  end
+  local tm = b.scan and b.scan.tm
+  if not tm or b.scanning then
+    return
+  end
+  local surface = world.surface()
+  local key = b.tm_at
+  if key ~= nil and tm[key] == nil then
+    key = nil
+  end
+  for _ = 1, TEAM_CHECKS do
+    local at
+    key, at = next(tm, key)
+    if key == nil then
+      break
+    end
+    if teams.sees(surface, at[1], at[2]) ~= at[3] then
+      b.rescan = true
+      if idx then
+        idx.rescan_only_tracked = false
+      end
+      break
+    end
+  end
+  b.tm_at = key
+end
+
 local function chunk_belts(b, surface, cx, cy, periodic)
   if O.scan_chunk_idx then
     local idx = IDX.ensure(storage.f3d, surface)
@@ -750,7 +829,7 @@ local function chunk_belts(b, surface, cx, cy, periodic)
     for _, belt in pairs(surface.find_entities_filtered({ area = { { x0, y0 }, { x0 + 32, y0 + 32 } }, type = types })) do
       local q = belt.position
       if belt.unit_number and q.x >= x0 and q.x < x0 + 32 and q.y >= y0 and q.y < y0 + 32 then
-        list[#list + 1] = { belt, belt.unit_number, q.x, q.y }
+        list[#list + 1] = { belt, belt.unit_number, q.x, q.y, teams.other(belt) or nil }
         units = units + 1
       end
     end
@@ -1388,6 +1467,12 @@ local function build_scan_chunks(b, sc)
         end
       end
     end
+    for key, at in pairs(old_sc.tm or {}) do
+      if not perim[key] then
+        sc.tm = sc.tm or {}
+        sc.tm[key] = at
+      end
+    end
     update_active_chunks(idx, new_active)
     sc.delta_old = nil
     sort_scan_chunks(list, sc.fx, sc.fy)
@@ -1481,6 +1566,9 @@ local function retain_step(b, sc, surface, budget_left, finds_left, seen)
       if pause then
         break
       end
+      if #belts > 0 and unexplored(b, surface, rc[1], rc[2]) then
+        belts = {}
+      end
       sc.rc_belts = belts
       rbi = 1
     end
@@ -1494,7 +1582,7 @@ local function retain_step(b, sc, surface, budget_left, finds_left, seen)
           local bx, byp = e[3], e[4]
           local dx, dy = bx - fx, byp - fy
           local ring = floor(math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy))
-          if (full_in or ring < sr) and (not seen or seen(bx, byp)) then
+          if (full_in or ring < sr) and (not seen or seen(bx, byp)) and not (e[5] and left_out(sc, surface, bx, byp)) then
             local bucket = by[ring]
             if not bucket then
               bucket = {}
@@ -1573,10 +1661,13 @@ local function scan_step(b, sc, limit)
     if u > 0 then
       finds = finds + 1
     end
+    if #belts > 0 and unexplored(b, surface, c[1], c[2]) then
+      belts = {}
+    end
     for _, e in ipairs(belts) do
       local dx, dy = e[3] - sc.fx, e[4] - sc.fy
       local ring = floor(math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy))
-      if ring < sc.r and (not seen or seen(e[3], e[4])) then
+      if ring < sc.r and (not seen or seen(e[3], e[4])) and not (e[5] and left_out(sc, surface, e[3], e[4])) then
         local bucket = sc.by[ring]
         if not bucket then
           bucket = {}
@@ -2009,6 +2100,23 @@ local function prune_scan_caches(b, sc, margin, ttl_pad, cttl, drop, p, c)
       table.sort(rt_drop)
     end
   end
+  -- (prune_carry) The actors the last list hadn't come to: their chunks' lists are gone already, so no later scan finds them.
+  -- (The chunks and spots it hadn't come to are still in b.bc, b.bt and b.retry: found again above.)
+  local was = O.prune_carry and b.prune
+  if was and was.ac and was.aci <= #was.ac then
+    local listed = {}
+    for _, u in ipairs(ac_drop) do
+      listed[u] = true
+    end
+    for i = was.aci, #was.ac do
+      local u = was.ac[i]
+      if b.actors[u] and not listed[u] then
+        listed[u] = true
+        ac_drop[#ac_drop + 1] = u
+        M.counts.prune_carried = (M.counts.prune_carried or 0) + 1
+      end
+    end
+  end
   if #bc_drop > 0 or #bt_drop > 0 or #rt_drop > 0 or #ac_drop > 0 then
     b.prune = { bc = bc_drop, bci = 1, bt = bt_drop, bti = 1, rt = rt_drop, rti = 1, ac = ac_drop, aci = 1 }
   else
@@ -2071,6 +2179,8 @@ local function take_scan(b, sc, p)
   -- Those loaded before it began were seen by it: forgotten here.)
   local direct = b.direct
   local out_at = b.out_at
+  -- (Another team's belt is kept in the square alone: past it no scan looks whether it is still in sight.)
+  local several = teams.on()
   for unit, rec in pairs(b.belts) do
     local j = inside[unit]
     if not j and direct and (direct[unit] or -1) >= sc.tick then
@@ -2090,7 +2200,12 @@ local function take_scan(b, sc, p)
     else
       local dx, dy = rec[2] - sc.fx, rec[3] - sc.fy
       local dist = math.max(dx < 0 and -dx or dx, dy < 0 and -dy or dy)
-      if margin > 0 and dist >= sc.r and dist < sc.r + margin then
+      if several and rec[1].valid and teams.other(rec[1]) then
+        if out_at then
+          out_at[unit] = nil
+        end
+        drop[#drop + 1] = unit
+      elseif margin > 0 and dist >= sc.r and dist < sc.r + margin then
         if out_at then
           out_at[unit] = nil
         end
@@ -2437,6 +2552,7 @@ function mod.init(m, h)
   H.outputs_of = outputs_of
   H.scan_step = scan_step
   H.take_scan = take_scan
+  H.team_watch = team_watch
   H.touched = touched
   H.trace_step = trace_step
   if tracker.register and not tracker._f3d_scan_idx_wrapped then

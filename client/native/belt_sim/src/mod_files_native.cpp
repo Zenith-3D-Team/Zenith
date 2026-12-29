@@ -1,4 +1,5 @@
 #include "mod_files_native.h"
+#include "dict_set.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/mesh.hpp>
@@ -111,6 +112,7 @@ ModFilesNative::ModFilesNative() :
 		sn_decor("decor"),
 		sn_ents("ents"),
 		sn_sprites("sprites"),
+		sn_looks("looks"),
 		sn_n("n"),
 		sn_e("e"),
 		sn_s("s"),
@@ -289,6 +291,10 @@ PackedByteArray ModFilesNative::zip_read_entry(const Ref<FileAccess> &p_file, co
 	if (uncomp_size <= 0 || comp_size < 0 || local_off < 0) {
 		return PackedByteArray();
 	}
+	// Check the length before making room: deflate unpacks to at most 1032 times its packed length.
+	if (method == 8 && (uncomp_size - 1024) / 1032 > comp_size) {
+		return PackedByteArray();
+	}
 	p_file->seek((uint64_t)local_off);
 	const PackedByteArray head = p_file->get_buffer(30);
 	if (head.size() < 30) {
@@ -438,6 +444,7 @@ String ModFilesNative::normalize_mod_path(const String &p_path) const {
 
 Dictionary ModFilesNative::merge_graphics_parts(const Array &p_parts) const {
 	Dictionary icons;
+	Dictionary looks;
 	Dictionary tiles;
 	Dictionary decor;
 	Dictionary ents;
@@ -449,6 +456,7 @@ Dictionary ModFilesNative::merge_graphics_parts(const Array &p_parts) const {
 	out[sn_decor] = decor;
 	out[sn_ents] = ents;
 	out[sn_sprites] = sprites;
+	out[sn_looks] = looks;
 
 	for (int i = 0; i < p_parts.size(); i++) {
 		const Variant &dv = p_parts[i];
@@ -456,23 +464,27 @@ Dictionary ModFilesNative::merge_graphics_parts(const Array &p_parts) const {
 			continue;
 		}
 		const Dictionary d = dv;
-		if (d.has(sn_icons)) {
-			const Variant iv = d[sn_icons];
-			if (iv.get_type() == Variant::DICTIONARY) {
-				const Dictionary idict = iv;
-				const Array kinds = idict.keys();
-				for (int j = 0; j < kinds.size(); j++) {
-					const Variant &kind = kinds[j];
-					const Variant kv = idict[kind];
-					if (kv.get_type() == Variant::DICTIONARY) {
-						Dictionary target_kind;
-						if (icons.has(kind)) {
-							target_kind = icons[kind];
-						} else {
-							icons[kind] = target_kind;
-						}
-						target_kind.merge((Dictionary)kv, true);
+		// Both are {kind: {name: value}}, and a kind's names may lie in several parts.
+		const StringName *by_kind[2] = { &sn_icons, &sn_looks };
+		Dictionary *by_kind_out[2] = { &icons, &looks };
+		for (int s = 0; s < 2; s++) {
+			const Variant iv = d.get(*by_kind[s], Variant());
+			if (iv.get_type() != Variant::DICTIONARY) {
+				continue;
+			}
+			const Dictionary idict = iv;
+			const Array kinds = idict.keys();
+			for (int j = 0; j < kinds.size(); j++) {
+				const Variant &kind = kinds[j];
+				const Variant kv = idict[kind];
+				if (kv.get_type() == Variant::DICTIONARY) {
+					Dictionary target_kind;
+					if (by_kind_out[s]->has(kind)) {
+						set_dict(target_kind, (*by_kind_out[s])[kind]);
+					} else {
+						(*by_kind_out[s])[kind] = target_kind;
 					}
+					target_kind.merge((Dictionary)kv, true);
 				}
 			}
 		}

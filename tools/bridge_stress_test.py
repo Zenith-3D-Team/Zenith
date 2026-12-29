@@ -370,6 +370,7 @@ class LuaHarness:
             """
         )
         self._perf_opts = self._discover_command_options("f3d-perf")
+        self.chart_gate = "off" if self.set_perf("chart_gate", False) else "not known to this bridge"  # the made-up map has no explored ground
         self._bs_opts = self._discover_command_options("f3d-bs")
 
     def _discover_command_options(self, cmd_name: str) -> set[str]:
@@ -1468,7 +1469,11 @@ def run_live_suite(
         def rcmd(c: str) -> str:
             return rcon.run(c, host="127.0.0.1", port=SCRATCH_RCON_PORT, password=pw, timeout=10.0)
 
+        # The passes ask for the 7 x 7 chunks round the character whether explored or not. (A copy of the save, so it may be set for good.)
+        rcmd("/f3d-perf chart_gate off")
         perf_list = rcmd("/f3d-perf")
+        gate = re.search(r"\bchart_gate (on|off)\b", perf_list)
+        out["chart_gate"] = gate.group(1) if gate else "not known to this bridge"
         bs_list = rcmd("/f3d-bs")
         avail_perf = {
             k for k in ("flush_end", "near_first", "near_rate", "nack_ring", "prio_queue") if k in perf_list
@@ -1728,6 +1733,8 @@ def print_summary_table(report: dict[str, Any]) -> None:
     print("\n=== Bridge Responsiveness Stress Test Summary ===")
     print(f"{'Check':<24} {'Status':<28} {'Details'}")
     print("-" * 92)
+    print(f"chart_gate (off: ground nobody explored is sent too): synthetic {report.get('synthetic_chart_gate', 'not run')}, "
+          f"live {(report.get('live') or {}).get('chart_gate', 'not run')}")
     pm = report.get("protocol_mock", {})
     print(f"{'protocol_mock_nack':<24} {pm.get('status', 'n/a'):<28} mock_ring={pm.get('checks', {}).get('mock_ring', {}).get('hit_matched')}")
     for item in report.get("synthetic", []):
@@ -1736,7 +1743,7 @@ def print_summary_table(report: dict[str, Any]) -> None:
         print(f"{item['id'] + ' ' + item['title'][:19]:<24} {item.get('status', 'n/a'):<28} {detail}")
     live = report.get("live", {})
     if live:
-        detail = live.get("reason") or f"passes={','.join(live.get('passes', {}).keys())}"
+        detail = live.get("reason") or f"chart_gate {live.get('chart_gate')}; passes={','.join(live.get('passes', {}).keys())}"
         print(f"{'live_zenith_test':<24} {live.get('status', 'n/a'):<28} {detail}")
 
 
@@ -1755,11 +1762,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--factorio", default=None, help="Optional path to Factorio executable.")
     ap.add_argument("--only", default="", help="Comma-separated scenario IDs (e.g. S1,S7,live1).")
+    import test_telemetry
+    test_telemetry.add_turn_arguments(ap)
     return ap.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
+    import test_telemetry
     args = parse_args(argv)
+    test_telemetry.refuse_if_locked()
+    test_telemetry.perf_turn("Bridge stress and A/B times", "bridge_stress", now=args.now, turn_wait=args.turn_wait)
     only = {s.strip().lower() for s in args.only.split(",") if s.strip()} if args.only else None
 
     report: dict[str, Any] = {"mode": args.mode}
@@ -1767,6 +1779,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode in ("synthetic", "both"):
         report["synthetic"] = run_synthetic_suite(only=only)
+        report["synthetic_chart_gate"] = LuaHarness().chart_gate
     if args.mode in ("live", "both"):
         report["live"] = run_live_suite(factorio_override=args.factorio, only=only)
 
@@ -1788,4 +1801,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import test_telemetry
+    sys.exit(test_telemetry.run_main(main))

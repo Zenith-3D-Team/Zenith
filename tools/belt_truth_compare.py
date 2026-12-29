@@ -139,12 +139,23 @@ def fps_needed(speed):
 ALL_TIERS_FPS = int(math.ceil(fps_needed(max(TIERS))[0]))  # 120: turbo belts' motion needs 120 frames a game second
 
 
-def unmeasured(speeds, fps):
+# A tier counts as measured when this share of the frame pairs is short enough for it. (Before: when the middle pair was,
+# so red at a 60 cap and turbo at 120, right at their limit, came out measured or not from run to run on half the pairs.)
+PAIRS_MIN = 0.9
+
+
+def unmeasured(speeds, fps, steps=None):
     """What a run at `fps` frames a game second can't measure on lanes of these speeds: {"motion": [tiers],
-    "frozen": [tiers], "all_motion": bool, "all_frozen": bool} (all_*: no lane there measured at all)."""
+    "frozen": [tiers], "all_motion": bool, "all_frozen": bool} (all_*: no lane there measured at all). steps: the ticks
+    between the run's frames, sorted or not: then a tier needs PAIRS_MIN of them short enough, not only the rate."""
     sp = sorted({round(float(s), 5) for s in speeds if s and s > 0})
-    mot = [s for s in sp if fps_needed(s)[0] > fps + 1e-6]
-    frz = [s for s in sp if fps_needed(s)[1] > fps + 1e-6]
+    if steps:
+        # (the same bounds as the measures': motion up to its limit, frozen under it)
+        mot = [s for s in sp if sum(x * s <= STEP_MAX_MOTION for x in steps) < PAIRS_MIN * len(steps)]
+        frz = [s for s in sp if sum(x * s < STEP_MAX_FROZEN for x in steps) < PAIRS_MIN * len(steps)]
+    else:
+        mot = [s for s in sp if fps_needed(s)[0] > fps + 1e-6]
+        frz = [s for s in sp if fps_needed(s)[1] > fps + 1e-6]
     name = lambda s: TIERS.get(s, "%.3f t/tick" % s)  # noqa: E731
     return {"motion": [name(s) for s in mot], "frozen": [name(s) for s in frz],
             "all_motion": bool(sp) and len(mot) == len(sp), "all_frozen": bool(sp) and len(frz) == len(sp)}
@@ -1666,6 +1677,64 @@ class Analysis:
         return out
 
 
+# No verdict without these (DrawnGate; a run that misses one is INVALID, never PASS). Chosen from kept window recordings of
+# the release test (30 s, 1920x1080, this desktop; 18 states): 99.0-99.4 % of their seconds judged, 0.02-0.23 s the longest
+# stretch without a new drawn moment, 61-86 frames a second. None of a slower PC yet.
+JUDGED_MIN = 0.90      # of the recorded seconds must have been compared
+STALL_MAX_S = 0.5      # longest stretch (s) in which the drawn tick passed no new moment
+FRAMES_MIN = 20.0      # compared frames a recorded second
+
+
+class DrawnGate:
+    """Did the picture keep moving, and was nearly all of the recording compared? The client's frames one by one, whether they
+    could be compared or not; only those drawing a moment inside the game's record (first..last tick) are looked at."""
+
+    def __init__(self):
+        self.judged, self.frames, self.skipped, self.stall = 0.0, 0, 0, 0.0
+        self.best, self.since, self.last_t = None, None, None
+
+    def add(self, t, clock, compared=True):
+        """t: the drawn tick; clock: seconds on a clock that runs whether the picture does or not (the frame's wall time, or
+        the live game tick / 60), None: there is none; compared: the frame was compared with the game."""
+        if clock is None:
+            clock = t / 60.0  # (only jumps can be told; a stopped picture shows in the seconds judged)
+        if self.since is not None:
+            self.stall = max(self.stall, clock - self.since)
+        if self.best is None or t > self.best + 1e-3:
+            self.best, self.since = t, clock
+        if not compared:
+            self.skipped += 1
+            return
+        self.judged += 1.0 if self.last_t is None else min(4.0, max(0.0, t - self.last_t))
+        self.last_t = t
+        self.frames += 1
+
+    def numbers(self, recorded_s):
+        rec = max(recorded_s or 0.0, 1e-9)
+        return {"recorded_s": round(recorded_s or 0.0, 1), "judged_s": round(self.judged / 60.0, 1),
+                "judged_share": round(self.judged / 60.0 / rec, 3), "stall_s": round(self.stall, 2),
+                "frames_judged": self.frames, "frames_skipped": self.skipped, "frames_s": round(self.frames / rec, 1)}
+
+
+def drawn_why(n):
+    """Why DrawnGate.numbers() allow no verdict ([]: they do)."""
+    why = []
+    if not n["recorded_s"] or n["judged_share"] < JUDGED_MIN:
+        why.append("only %.1f of %.1f recorded seconds were judged (at least %.0f %%)" % (n["judged_s"], n["recorded_s"], 100 * JUDGED_MIN))
+    if n["stall_s"] > STALL_MAX_S:
+        why.append("the drawn moment stood still for %.2f s (at most %g s)" % (n["stall_s"], STALL_MAX_S))
+    if n["frames_s"] < FRAMES_MIN:
+        why.append("%.1f frames a recorded second were judged (at least %g)" % (n["frames_s"], FRAMES_MIN))
+    return why
+
+
+def drawn_text(n, ups=None, fps=None):
+    """The numbers said beside every verdict."""
+    return ("seconds recorded %.1f, judged %.1f; longest stretch without a new drawn moment %.2f s; frames judged %d; UPS %s; fps %s" % (
+        n["recorded_s"], n["judged_s"], n["stall_s"], n["frames_judged"], "?" if ups is None else "%.1f" % ups,
+        "?" if fps is None else "%.0f" % fps))
+
+
 def verdict(row, G):
     """PASS / FAIL (with why) of one row against its gate; "NO DATA" when the game had nothing there."""
     if not row["game_items"]:
@@ -1892,9 +1961,9 @@ def compare_regressions(rows_a, rows_b, *, valid_a=True, valid_b=True,
 
     invalid_reasons = []
     if not valid_a:
-        invalid_reasons.append("side A marked invalid (UPS < 59 or slow frames > 1%)")
+        invalid_reasons.append("side A marked invalid (the game or the client was too slow)")
     if not valid_b:
-        invalid_reasons.append("side B marked invalid (UPS < 59 or slow frames > 1%)")
+        invalid_reasons.append("side B marked invalid (the game or the client was too slow)")
     for side, rs in (("A", rows_a), ("B", rows_b)):
         bad_rs = [str(r.get("verdict", "INVALID")) for r in rs if is_row_invalid(r)]
         if bad_rs:

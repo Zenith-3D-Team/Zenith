@@ -330,6 +330,7 @@ func _test_wires_and_lanes() -> void:
 	wires._rebuild(Vector2i.ZERO)
 	check(wires.span_count() == 2 and wires._meshes.has(Vector2i.ZERO),
 		"Wires._rebuild: deduplicates bidirectional wire and builds chunk mesh (%d spans)" % wires.span_count())
+	_test_wire_hover(world, wires)
 	wires.queue_free()
 	world.queue_free()
 
@@ -393,6 +394,20 @@ func _test_wires_and_lanes() -> void:
 	check(int(loc_entry[3]) == 7 and int(loc_entry[4]) == 8 and int(loc_entry[5]) == 3 and int(loc_entry[7]) == 2,
 		"BeltLanes.take_snapshots: splitter empty line did not overwrite item 7")
 
+	# Counts and piles shorter than the belt list: the belts past their end get 1, nothing is read beyond them.
+	var long_l := PackedInt32Array()
+	for i in 200:
+		long_l.append_array([i * 256, 0, 4, 5, 6])
+	var short_res: Array = wn.compose_chunk([long_l, PackedInt32Array([2, 3]), PackedInt32Array([2, 3])],
+		{Vector2i(-1, -1): [-1, -1, 0, 0, 0, 0, 0, 1, 1]})
+	var ph: PackedInt32Array = short_res[2]
+	check(ph.size() == 400 and ph[0] == 2 and ph[1] == 3 and ph.slice(2).count(1) == 398, "WiresNative.compose_chunk: short piles are not read past their end")
+	bl._raw[Vector2i(1, 0)] = [PackedInt32Array([10624, 2688, 4, 5, 6, 10880, 2688, 4, 5, 6]), PackedInt32Array([2, 2]), PackedInt32Array([2, 2])]
+	bl._local.erase(Vector2i(1, 0))
+	bl.take_snapshots(PackedInt64Array([23 * 8 + 1, 1, 10880, 2688, 8, 2, 1]))
+	var short_entry: Array = bl._local[Vector2i(1, 0)][Vector2i(10880, 2688)]
+	check(int(short_entry[8]) == 1, "WiresNative.take_snapshots: short piles are not read past their end (%s)" % [short_entry])
+
 	bl.queue_free()
 	sw.queue_free()
 
@@ -449,6 +464,270 @@ func _test_wires_and_lanes() -> void:
 		dt_wires / 1000.0, dt_lanes / 1000.0, dt_snap / 1000.0])
 
 
+## The hovered entity's wires: its own, and one only the other end lists; the chunks' meshes stay as they are.
+func _test_wire_hover(world: Node3D, wires: Node3D) -> void:
+	world._add([70, 1, 5 * 256, 5 * 256, 0, {"w": [71, 72], "r": [71]}])
+	world._add([71, 1, 9 * 256, 5 * 256, 0, {"w": [70], "r": [70]}])
+	world._add([72, 1, 5 * 256, 9 * 256, 0, {"w": [70, 73]}])
+	world._add([73, 1, 9 * 256, 9 * 256, 0, {"w": [72], "g": [70]}])
+	wires._rebuild(Vector2i.ZERO)
+	var spans: int = wires.span_count()
+	var chunk_mesh: Mesh = wires._meshes[Vector2i.ZERO].mesh
+	wires.highlight(null)
+	check(wires.highlight_count() == 0 and wires._hover == null, "wire hover: nothing hovered, nothing made")
+	wires.highlight(world.entities[72])
+	check(wires.highlight_count() == 2, "wire hover: only the entity's own wires, not its network's (%d)" % wires.highlight_count())
+	wires.highlight(world.entities[70])
+	check(wires.highlight_count() == 4, "wire hover: two copper, a red, and the green one only the other end lists (%d)" % wires.highlight_count())
+	var mesh: Mesh = wires._hover.mesh
+	check(mesh != null and (mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size() == 4 * 39, "wire hover: a mesh of four wires")
+	wires.highlight(world.entities[70])
+	wires._on_entities_changed(Vector2i(3, 3))
+	wires.highlight(world.entities[70])
+	check(wires._hover.mesh == mesh, "wire hover: the same mesh while its wires stay the same")
+	check(wires.span_count() == spans and wires._meshes[Vector2i.ZERO].mesh == chunk_mesh, "wire hover: the chunk's own mesh is not touched")
+	world.entities[70].extra["w"] = [71]
+	wires._on_entities_changed(Vector2i.ZERO)
+	wires.highlight(world.entities[70])
+	check(wires.highlight_count() == 3, "wire hover: a wire taken off the hovered pole goes at once (%d)" % wires.highlight_count())
+	wires.highlight(null)
+	check(wires.highlight_count() == 0 and wires._hover.mesh == null, "wire hover: moving off frees the mesh")
+	WireLayer.wire_hover = false
+	wires.highlight(world.entities[70])
+	check(wires.highlight_count() == 0, "--wire-hover=off: no highlight")
+	WireLayer.wire_hover = true
+
+
+## A chunk of the test's world with these records in it.
+func _wire_chunk(world: Node3D, c: Vector2i, records: Array) -> void:
+	var cv: Node3D = ChunkView.new()
+	cv.coord = c
+	world.chunks[c] = cv
+	world.add_child(cv)
+	for rec: Array in records:
+		world._add(rec)
+
+
+## The first and last cross-section of each span in the chunk's mesh, as [start, end] middles.
+func _span_ends(wires: Node3D, c: Vector2i) -> Array:
+	var out := []
+	var mi: MeshInstance3D = wires._meshes.get(c)
+	if mi == null:
+		return out
+	var v: PackedVector3Array = mi.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	for i in range(0, v.size(), 39):  # 13 rings of 3
+		out.append([(v[i] + v[i + 1] + v[i + 2]) / 3.0, (v[i + 36] + v[i + 37] + v[i + 38]) / 3.0])
+	return out
+
+
+## Wires on second connectors (extra.wn) and long wires whose other end isn't loaded (extra.wf).
+func _test_wire_connectors() -> void:
+	var world: Node3D = WorldMirror.new()
+	root.add_child(world)
+	world.protos = ProtoDB.new()
+	world.protos.add_entities([
+		[1, "small-electric-pole", "electric-pole", -0.25, -0.25, 0.25, 0.25, 120, 90, 60, 1, 1],
+		[2, "decider-combinator", "decider-combinator", -0.5, -1.0, 0.5, 1.0, 120, 90, 60, 1, 2],
+		[3, "power-switch", "power-switch", -1.0, -1.0, 1.0, 1.0, 120, 90, 60, 2, 2],
+		[4, "big-electric-pole", "electric-pole", -1.0, -1.0, 1.0, 1.0, 120, 90, 60, 2, 2]])
+	var wires: Node3D = WireLayer.new()
+	wires.world = world
+	root.add_child(wires)
+	# A decider (facing east) wired to itself; a switch between two poles, one of them with the higher unit; two
+	# deciders wired output to input both ways in one colour.
+	_wire_chunk(world, Vector2i.ZERO, [
+		[10, 2, 4 * 256, 4 * 256, 4, {"g": [10, 10], "wn": [10, 21]}],
+		[20, 1, 10 * 256, 10 * 256, 0, {"w": [21]}],
+		[21, 3, 14 * 256, 10 * 256, 0, {"w": [20, 22], "wn": [13]}],
+		[22, 1, 18 * 256, 10 * 256, 0, {"w": [21]}],
+		[30, 2, 4 * 256, 20 * 256, 0, {"r": [31, 31], "wn": [5, 18]}],
+		[31, 2, 9 * 256, 20 * 256, 0, {"r": [30, 30], "wn": [6, 17]}]])
+	wires._rebuild(Vector2i.ZERO)
+	var spans := _span_ends(wires, Vector2i.ZERO)
+	check(wires.span_count() == 5 and spans.size() == 5, "wires: one span a wire (%d)" % wires.span_count())
+	if spans.size() == 5:
+		check(spans[0][0].x < 3.7 and spans[0][1].x > 4.3, "wires: a combinator's wire to itself goes from its back to its front: %s" % [spans[0]])
+		check(spans[1][0].x < 13.5 and spans[1][1].x < 10.5 and spans[2][0].x > 14.5 and spans[2][1].x > 17.5,
+			"wires: each of a switch's wires on its own side: %s %s" % [spans[1], spans[2]])
+		check(spans[3][0].z < 19.7 and spans[3][1].z > 20.3 and spans[4][0].z > 20.3 and spans[4][1].z < 19.7,
+			"wires: output to input, both ways: %s %s" % [spans[3], spans[4]])
+	var east: Object = world.entities[10]
+	var north: Object = world.entities[30]
+	for second: bool in [false, true]:
+		check(wires.attach_point(east, "r", second).z < 4.0 and wires.attach_point(east, "g", second).z > 4.0
+			and wires.attach_point(north, "r", second).x < 4.0 and wires.attach_point(north, "g", second).x > 4.0,
+			"wires: red on the left of the way a combinator faces, green on the right (second %s)" % second)
+	# The hovered entity's wires hang from the same connectors, whichever end knows them.
+	wires.highlight(world.entities[10])
+	check(wires.highlight_count() == 1 and wires._hover_spans[0][0].x < 3.7 and wires._hover_spans[1][0].x > 4.3,
+		"wire hover: a combinator's wire to itself once, from its back to its front: %s" % [wires._hover_spans])
+	wires.highlight(world.entities[20])
+	check(wires.highlight_count() == 1 and wires._hover_spans[1][0].x < 13.5, "wire hover: a pole's wire to the switch's west side: %s" % [wires._hover_spans])
+	wires.highlight(world.entities[22])
+	check(wires.highlight_count() == 1 and wires._hover_spans[1][0].x > 14.5, "wire hover: and to its east side: %s" % [wires._hover_spans])
+	wires.highlight(world.entities[31])
+	check(wires.highlight_count() == 2 and wires._hover_spans[0][0].z > 20.3 and wires._hover_spans[1][0].z < 19.7
+		and wires._hover_spans[0][1].z < 19.7 and wires._hover_spans[1][1].z > 20.3, "wire hover: both wires between two combinators: %s" % [wires._hover_spans])
+	wires.highlight(null)
+	WireLayer.connectors = false
+	wires._rebuild(Vector2i.ZERO)
+	spans = _span_ends(wires, Vector2i.ZERO)
+	check(wires.span_count() == 6 and spans.size() == 6 and spans[0][0].is_equal_approx(spans[0][1]) and absf(spans[2][1].x - 14.0) < 0.05,
+		"--wire-connectors=off: the wires and places as before (%d)" % wires.span_count())
+	WireLayer.connectors = true
+
+	# A big pole's wire two chunks on: drawn to where `wf` says while that chunk isn't there, once when it is.
+	var a := Vector2i(4, 0)
+	var b := Vector2i(6, 0)
+	var build := func() -> void:
+		for i in 8:
+			for c: Vector2i in wires._dirty.keys():
+				wires._dirty.erase(c)
+				wires._rebuild(c)
+	_wire_chunk(world, a, [[50, 4, 158 * 256, 10 * 256, 0, {"w": [40], "wf": [0, 36 * 256, 0, 4]}]])
+	wires._on_entities_changed(a)
+	build.call()
+	spans = _span_ends(wires, a)
+	check(spans.size() == 1 and absf(spans[0][1].x - 194.0) < 0.1, "wf: drawn to the pole that isn't loaded: %s" % [spans])
+	check(wires._one_ended.is_empty(), "wire hover: a wire to a pole that isn't loaded is not one only its other end lists")
+	wires.highlight(world.entities[50])
+	check(wires.highlight_count() == 1 and absf(wires._hover_spans[1][0].x - 194.0) < 0.1, "wire hover: to the pole that isn't loaded: %s" % [wires._hover_spans])
+	_wire_chunk(world, b, [[40, 4, 194 * 256, 10 * 256, 0, {"w": [50], "wf": [0, -36 * 256, 0, 4]}]])
+	wires._on_entities_changed(b)
+	build.call()
+	check(_span_ends(wires, a).is_empty() and _span_ends(wires, b).size() == 1, "wf: drawn once when both are loaded")
+	wires.highlight(world.entities[50])
+	check(wires.highlight_count() == 1, "wire hover: once when both are loaded (%d)" % wires.highlight_count())
+	wires.highlight(null)
+	var gone: Node3D = world.chunks[b]
+	world.chunks.erase(b)
+	world.entities.erase(40)
+	wires._on_entities_changed(b)
+	build.call()
+	check(_span_ends(wires, a).size() == 1 and _span_ends(wires, b).is_empty(), "wf: and again when that chunk goes")
+	WireLayer.far_ends = false
+	wires._rebuild(a)
+	check(_span_ends(wires, a).is_empty(), "--wire-far-ends=off: not drawn, as before")
+	WireLayer.far_ends = true
+	gone.queue_free()
+	wires.queue_free()
+	world.queue_free()
+
+
+## Wires end where the game's list has them on Factorio's pictures (ents cp, cp2; looks nw).
+func _test_listed_points() -> void:
+	var graphics: Script = load("res://scripts/world/mod_graphics.gd")
+	var world: Node3D = WorldMirror.new()
+	root.add_child(world)
+	world.protos = ProtoDB.new()
+	world.protos.add_entities([
+		[1, "zz-tall-pole", "electric-pole", -0.5, -0.5, 0.5, 0.5, 120, 90, 60, 1, 1],
+		[2, "zz-box", "container", -1.0, -1.0, 1.0, 1.0, 120, 90, 60, 2, 2],
+		[3, "zz-belt", "transport-belt", -0.5, -0.5, 0.5, 0.5, 120, 90, 60, 1, 1],
+		[4, "zz-decider", "decider-combinator", -0.5, -1.0, 0.5, 1.0, 120, 90, 60, 1, 2],
+		[5, "zz-hidden", "container", -0.5, -0.5, 0.5, 0.5, 120, 90, 60, 1, 1],
+		[6, "big-electric-pole", "electric-pole", -1.0, -1.0, 1.0, 1.0, 120, 90, 60, 2, 2],
+		[7, "zz-recycler", "furnace", -1.0, -2.0, 1.0, 2.0, 120, 90, 60, 2, 4]])
+	var wires: Node3D = WireLayer.new()
+	wires.world = world
+	root.add_child(wires)
+	_wire_chunk(world, Vector2i.ZERO, [
+		[10, 1, 4 * 256, 4 * 256, 0, {"r": [12]}], [11, 2, 8 * 256, 8 * 256, 0, {}], [12, 5, 9 * 256, 4 * 256, 0, {"r": [10]}],
+		[13, 3, 12 * 256, 8 * 256, 4, {"s": "s"}], [14, 3, 13 * 256, 8 * 256, 0, {"s": "l"}], [15, 4, 16 * 256, 8 * 256, 4, {}],
+		[16, 6, 20 * 256, 8 * 256, 0, {}], [17, 7, 24 * 256, 8 * 256, 4, {}], [18, 7, 28 * 256, 8 * 256, 4, {"mi": 1}]])
+	var rec := func(unit: int) -> Object: return world.entities[unit]
+	var before: Vector3 = wires.attach_point(rec.call(11), "r")
+	wires._rebuild(Vector2i.ZERO)
+	check(wires.span_count() == 1, "listed points: the pole's wire is drawn without a list")
+	graphics.ents = {
+		"zz-tall-pole": {"cp": [[0, -128, 32, -128, null, null], [64, 0, 64, 0, 64, 0]]},
+		"zz-box": {"cp": [[16, 0, 16, 60]]},
+		"zz-belt": {"cp": [[1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0], [4, 0, 0, 0], [5, 0, 0, 0], [6, 0, 0, 0], [7, 0, 0, 0]]},
+		"zz-decider": {"cp": [[0, 9, 0, 9], [-40, 0, -40, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+			"cp2": [[0, 0, 0, 0], [40, 0, 40, 0], [0, 0, 0, 0], [0, 0, 0, 0]]},
+		"zz-recycler": {"cp": [[0, 0, 0, 0], [32, 0, 32, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+			"cpf": [[0, 0, 0, 0], [-16, 0, -16, 0], [0, 0, 0, 0], [0, 0, 0, 0]]},
+		"big-electric-pole": {"cp": [[0, -246, 58, -211, -58, -211]]}}
+	var pole: Vector3 = wires.attach_point(rec.call(10), "w")
+	check(pole.is_equal_approx(Vector3(4.0, 2.0 / cos(deg_to_rad(48.0)), 4.0)) and is_equal_approx(wires.attach_point(rec.call(10), "r").x, 4.5),
+		"a mod's pole: the picture's height is the wire's, its first picture's points: %s" % [pole])
+	var top: Vector3 = wires.attach_point(rec.call(11), "r")
+	var front: Vector3 = wires.attach_point(rec.call(11), "g")
+	check(is_equal_approx(top.x, 8.25) and top.y > 0.5 and top.z > 8.0 and top.z < 9.0, "a point on the picture's roof is on the top: %s" % [top])
+	check(is_equal_approx(front.z, 9.0) and front.y < 0.2 and front.y >= 0.0, "one low on it on the front side: %s" % [front])
+	check(is_equal_approx(wires.attach_point(rec.call(13), "r").x, 12.0 + 2.0 / 64.0)
+		and is_equal_approx(wires.attach_point(rec.call(14), "r").x, 13.0 + 7.0 / 64.0), "a belt by its shape: across, and west to north")
+	check(wires.attach_point(rec.call(15), "g").x < 15.5 and wires.attach_point(rec.call(15), "g", true).x > 16.5, "a combinator's two sides by direction")
+	var mirrored: Script = load("res://scripts/world/mirrored_models.gd")
+	check(is_equal_approx(wires.attach_point(rec.call(17), "r").x, 24.5) and is_equal_approx(wires.attach_point(rec.call(18), "r").x, 27.75),
+		"a flipped recycler has its connector where its flipped picture has it")
+	var flips: bool = mirrored.enabled
+	mirrored.enabled = false
+	check(is_equal_approx(wires.attach_point(rec.call(18), "r").x, 28.5), "--flipped-buildings=old: where its model has it, drawn as any other")
+	mirrored.enabled = flips
+	var big: Vector3 = wires.attach_point(rec.call(16), "w")
+	graphics.ents.erase("big-electric-pole")
+	check(big == wires.attach_point(rec.call(16), "w"), "the base poles keep the points fitted to their models")
+	graphics.looks = {"nw": {"zz-hidden": 2}}
+	wires._rebuild(Vector2i.ZERO)
+	check(wires.span_count() == 0 and not wires._meshes.has(Vector2i.ZERO), "no wire and no box at an entity whose prototype draws none")
+	WireLayer.listed_points = false
+	check(wires.attach_point(rec.call(11), "r") == before, "--wire-points=fixed: as before")
+	WireLayer.listed_points = true
+	graphics.clear()
+	wires._dirty.clear()
+	wires._process(0.0)
+	check(wires._list == graphics.generation, "another list has the wires drawn again")
+	wires.queue_free()
+	world.queue_free()
+
+
+## Whatever is wired shows its connector box where the wires end; poles, combinators and what has no wire don't.
+func _test_connector_boxes() -> void:
+	var nat: Object = ClassDB.instantiate(&"WiresNative")
+	check(nat.has_method(&"build_connectors"), "connector boxes: the library builds them")
+	if not nat.has_method(&"build_connectors"):
+		return
+	var made: Array = nat.call(&"build_connectors", PackedVector3Array([Vector3(3, 1, 2)]))
+	var v: PackedVector3Array = made[Mesh.ARRAY_VERTEX]
+	var n: PackedVector3Array = made[Mesh.ARRAY_NORMAL]
+	var ix: PackedInt32Array = made[Mesh.ARRAY_INDEX]
+	var outward := true
+	for i in range(0, ix.size(), 3):
+		outward = outward and (v[ix[i + 1]] - v[ix[i]]).cross(v[ix[i + 2]] - v[ix[i]]).dot(n[ix[i]]) < 0.0
+	check(v.size() == 40 and ix.size() == 60 and outward, "a foot and a box of five sides each, their faces outward")
+	var world: Node3D = WorldMirror.new()
+	root.add_child(world)
+	world.protos = ProtoDB.new()
+	world.protos.add_entities([
+		[1, "small-electric-pole", "electric-pole", -0.25, -0.25, 0.25, 0.25, 120, 90, 60, 1, 1],
+		[2, "zz-box", "container", -0.5, -0.5, 0.5, 0.5, 120, 90, 60, 1, 1],
+		[3, "constant-combinator", "constant-combinator", -0.5, -0.5, 0.5, 0.5, 120, 90, 60, 1, 1]])
+	var wires: Node3D = WireLayer.new()
+	wires.world = world
+	root.add_child(wires)
+	_wire_chunk(world, Vector2i.ZERO, [
+		[10, 1, 4 * 256, 4 * 256, 0, {"r": [11], "g": [13]}], [11, 2, 8 * 256, 4 * 256, 0, {"r": [10]}],
+		[12, 2, 12 * 256, 4 * 256, 0, {}], [13, 3, 16 * 256, 4 * 256, 0, {"g": [10]}]])
+	wires._rebuild(Vector2i.ZERO)
+	var mesh: ArrayMesh = wires._meshes[Vector2i.ZERO].mesh
+	check(wires.span_count() == 2 and mesh.get_surface_count() == 2, "two wires, and the boxes beside them")
+	if mesh.get_surface_count() == 2:
+		var boxes: AABB = AABB()
+		var pts: PackedVector3Array = mesh.surface_get_arrays(1)[Mesh.ARRAY_VERTEX]
+		boxes.position = pts[0]
+		for p in pts:
+			boxes = boxes.expand(p)
+		check(pts.size() == 40 and boxes.has_point(wires.attach_point(world.entities[11], "r").lerp(wires.attach_point(world.entities[11], "g"), 0.5)),
+			"one box, on the wired chest: %s" % [boxes])
+	WireLayer.connector_boxes = false
+	wires._rebuild(Vector2i.ZERO)
+	check((wires._meshes[Vector2i.ZERO].mesh as ArrayMesh).get_surface_count() == 1, "--circuit-connectors=off: the wires alone")
+	WireLayer.connector_boxes = true
+	wires.queue_free()
+	world.queue_free()
+
+
 func _initialize() -> void:
 	NativeLibrary.ensure()
 	WireLayer = load("res://scripts/world/wires.gd")
@@ -458,5 +737,8 @@ func _initialize() -> void:
 	_test_contact_shade()
 	_test_cliff_wall()
 	_test_wires_and_lanes()
+	_test_wire_connectors()
+	_test_listed_points()
+	_test_connector_boxes()
 	print("contact_cliff_wires_native_test: %s" % ("PASS" if fails == 0 else "%d FAILED" % fails))
 	quit(1 if fails > 0 else 0)

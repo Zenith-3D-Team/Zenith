@@ -96,11 +96,15 @@ end
 -- even when empty; only in a part that has some, for a client whose hello says `gs`; and whole group reads, `gr`, a
 -- block after gs's, sx's to gs's written then even when empty, for a client whose hello says `gr`), 9 `bs`'s
 -- spoiling items (`sp`: after gr's, sx's to gr's written then even when empty), 10 `bs`'s piece fingerprints
--- (`pf`: after sp's, sx's to sp's written then even when empty; stride 6 `[unit, line, tick, total, mid_pos, hash]`).
+-- (`pf`: after sp's, sx's to sp's written then even when empty; stride 6 `[unit, line, tick, total, mid_pos, hash]`),
+-- 11 `pb` (kind 24, belt_playback.lua; only for a client whose hello says `pb`), 12 `mst` (kind 25, reliable,
+-- machine_state.lua; only for a client whose hello says `mst`).
 -- A datagram's second byte is the version the client was answered.
-M.WIRE_VERSION = 10
+M.WIRE_VERSION = 12
 M.KIND_JSON, M.KIND_DG, M.KIND_MV, M.KIND_BS, M.KIND_BFAR = 0, 1, 16, 17, 18
 M.KIND_CHUNK, M.KIND_ENTS, M.KIND_ST, M.KIND_IH, M.KIND_RB = 19, 20, 21, 22, 23
+M.KIND_PB = 24
+M.KIND_MST = 25
 M.FLAG_RELIABLE = 1
 local WIRE_HEADS = {}
 local function wire_head(version)
@@ -694,6 +698,57 @@ function M.send_text_at(t, k, fields)
   end
 end
 
+-- Bytes of records one part of a long list holds: one message over UDP's 65,507-byte datagram is never sent.
+M.LIST_PART_BYTES = 30000
+
+local function record_bytes(v)
+  if type(v) == "string" then
+    return #v + 3
+  end
+  return #helpers.table_to_json({ v }) - 1
+end
+
+function M.list_bytes(list)
+  local n = 0
+  for _, v in ipairs(list) do
+    n = n + record_bytes(v)
+  end
+  return n
+end
+
+-- The list in parts of at most LIST_PART_BYTES (a bigger record alone), in order; at least one part.
+function M.list_parts(list)
+  local parts, part, size = {}, {}, 0
+  for _, v in ipairs(list) do
+    local b = record_bytes(v)
+    if size + b > M.LIST_PART_BYTES and size > 0 then
+      parts[#parts + 1] = part
+      part, size = {}, 0
+    end
+    part[#part + 1] = v
+    size = size + b
+  end
+  parts[#parts + 1] = part
+  return parts
+end
+
+-- `msg` with `list` as `l`, through `send`: in several messages with `part` and `parts` when it is too long for
+-- one, else one message without them. The client's _gather puts them together.
+function M.send_list(send, msg, list)
+  local parts = M.list_parts(list)
+  for i, l in ipairs(parts) do
+    local out = {}
+    for k, v in pairs(msg) do
+      out[k] = v
+    end
+    out.l = l
+    if #parts > 1 then
+      out.part, out.parts = i, #parts
+    end
+    send(out)
+  end
+end
+
 function M.send_now(msg, prio)
   local client = storage.f3d.client
   if client then
@@ -879,6 +934,54 @@ function M.send_states(l, lc, ao, priority)
     M.send_reliable_priority(msg)
   else
     M.send_reliable(msg)
+  end
+end
+
+local mst_formats = {}
+local function mst_format(pairs_n)
+  local f = mst_formats[pairs_n]
+  if not f then
+    f = "<" .. string.rep("I4I2", pairs_n)
+    mst_formats[pairs_n] = f
+  end
+  return f
+end
+
+local function fits_frame(l, first, last)
+  for i = first + 1, last, 2 do
+    if l[i] >= 65536 then
+      return false
+    end
+  end
+  return true
+end
+
+local function machine_states_body(l, first, last)
+  local out = { string.pack("<I4", (last - first + 1) / 2) }
+  for i = first, last, PACK_RUN do
+    local j = math.min(i + PACK_RUN - 1, last)
+    out[#out + 1] = string.pack(mst_format((j - i + 1) / 2), table.unpack(l, i, j))
+  end
+  return table.concat(out)
+end
+
+-- `mst`, reliable (machine_state.lua): `l` [unit, status + 256 * second byte, ...], at most MST_MOST machines a
+-- message (about 50 KB as JSON). As kind 25 for a wire version 12 client: a count u32, then unit u32, status u8,
+-- second byte u8 a machine; else, or with a unit number past 32 bits or a value past 16 (a beacon's tiers, hello `mt`),
+-- JSON. An empty `l`: the client forgets them all.
+M.MST_MOST = 3000
+function M.send_machine_states(l)
+  for first = 1, math.max(1, #l), 2 * M.MST_MOST do
+    local last = math.min(first + 2 * M.MST_MOST - 1, #l)
+    local ok, body
+    if M.binary(12) and fits_frame(l, first, last) then
+      ok, body = pcall(machine_states_body, l, first, last)
+    end
+    if ok then
+      M.send_reliable_frame(M.KIND_MST, "mst", body, 12)
+    else
+      M.send_reliable({ t = "mst", l = first == 1 and last == #l and l or { table.unpack(l, first, last) } })
+    end
   end
 end
 

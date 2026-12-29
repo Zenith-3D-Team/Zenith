@@ -14,6 +14,7 @@ extends PanelContainer
 ## "Trains: n / limit", the circuit network's limit and disabled icons and "(Note: Some stops do
 ## not have a train limit set)". `--trains-overview=old`: All and the stations with their trains, as before.
 
+const ViewHistory := preload("res://scripts/ui/factorio/view_history.gd")
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const RichText := preload("res://scripts/ui/factorio/rich_text.gd")
 const MenuKit := preload("res://scripts/menu/menu_kit.gd")
@@ -91,6 +92,10 @@ var _list := VBoxContainer.new()
 var _grid := GridContainer.new()
 var _banner: PanelContainer
 var _search_box := LineEdit.new()
+## The tabs, rows and surfaces looked at, for the title bar's back and forward.
+var _history := ViewHistory.new()
+var _back: Button
+var _forward: Button
 var _timer := 0.0
 ## The window is open with nothing to show yet and the mod's `trl` on its way (owner's P46).
 var _waiting := false
@@ -141,6 +146,11 @@ func _ready() -> void:
 	btn_3d.toggled.connect(on_3d_toggled)
 	bar.add_child(btn_3d)
 	bar.move_child(btn_3d, bar.get_child_count() - 2)
+	_back = _arrow_button("Back", "icons/mip/backward-arrow.png", "<", -1)
+	_forward = _arrow_button("Forward", "icons/mip/forward-arrow.png", ">", 1)
+	for c in [_back, _forward]:
+		bar.add_child(c)
+		bar.move_child(c, bar.get_child_count() - 2)
 	(bar.get_child(bar.get_child_count() - 1) as Button).pressed.connect(func() -> void: close_requested.emit())
 	box.add_child(bar)
 
@@ -239,6 +249,34 @@ func _ready() -> void:
 	model.trains_overview_requested.connect(func() -> void: open(true))
 	model.stations_overview_changed.connect(_rebuild)
 	show_tab("Trains")
+
+
+func _arrow_button(node_name: String, sprite: String, text: String, step: int) -> Button:
+	var b := Kit.close_button()
+	b.name = node_name
+	b.tooltip_text = node_name
+	b.icon = GuiAssets.core_sprite(sprite)
+	if b.icon == null:
+		b.text = text
+	b.disabled = true
+	b.pressed.connect(func() -> void: go_history(step))
+	return b
+
+
+## Shows the view before (-1) or after (1) this one.
+func go_history(step: int) -> void:
+	var view := _history.go(step)
+	if view.is_empty():
+		return
+	tab = str(view[0])
+	filter = str(view[1])
+	surface = int(view[2])
+	for k in _tab_buttons:
+		(_tab_buttons[k] as Button).set_pressed_no_signal(k == tab)
+	for i in _surfaces.item_count:
+		if _surfaces.get_item_id(i) == surface:
+			_surfaces.select(i)
+	_rebuild()
 
 
 func is_open() -> bool:
@@ -403,6 +441,9 @@ func _stop_names() -> Array:
 func _rebuild() -> void:
 	if not visible:
 		return
+	_history.push([tab, filter, surface])
+	_back.disabled = not _history.can_back()
+	_forward.disabled = not _history.can_forward()
 	var trains := _trains()
 	var groups := {}
 	for t in trains:

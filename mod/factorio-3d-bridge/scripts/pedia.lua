@@ -11,8 +11,14 @@
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
 local perf = require("scripts.perf")
+local products = require("scripts.products")
+local conditions = require("scripts.surface_conditions")
 
 local M = {}
+
+-- Raise it when a page or the index says something new or otherwise: clients keep them on their disk (the welcome's
+-- `pv`). 1: chances and `extra_count_fraction`, a planet's usual values and what it holds; 2: space-connection pages.
+M.VERSION = 2
 
 local INDEX_PER_MESSAGE = 120
 local LIST_MAX = 150
@@ -60,6 +66,17 @@ local function group_of(proto)
   return g and g.name or "other", sg and sg.name or "other", g and g.order or "z", sg and sg.order or "z"
 end
 
+-- Whether a sorts before b, two lists of texts, field by field (joined into one text "ba" came before "b": the mark
+-- between the fields sorts after the letters).
+local function before(a, b)
+  for i = 1, #a do
+    if a[i] ~= b[i] then
+      return a[i] < b[i]
+    end
+  end
+  return false
+end
+
 local function table_of(kind)
   local ok, t = pcall(function() return prototypes[kind] end)
   return ok and t or {}
@@ -70,35 +87,65 @@ end
 
 local lookups
 
-local function amounts(list)
-  local out = {}
-  for _, p in pairs(list or {}) do
-    local amount = p.amount
-    if amount == nil and p.amount_min and p.amount_max then
-      amount = (p.amount_min + p.amount_max) / 2
+-- Whether a surface with these properties (the prototype's own, the rest at their usual value) meets the conditions a
+-- recipe or a building sets.
+local function meets(conditions, own)
+  for _, c in pairs(conditions) do
+    local v = own[c.property]
+    if v and (v < c.min or v > c.max) then
+      return false
     end
-    amount = (amount or 1) * (p.probability or 1)
-    out[#out + 1] = { p.type or "item", p.name, round(amount, 3) }
+  end
+  return true
+end
+
+-- Surface property -> value of a planet or a platform's surface: what its prototype names, else the property's
+-- default_value (Nauvis names only its day; the game itself reads the rest there).
+local function surface_values(proto)
+  local out = {}
+  for name, p in pairs(table_of("surface_property")) do
+    out[name] = get(p, "default_value")
+  end
+  for name, v in pairs(get(proto, "surface_properties") or {}) do
+    out[name] = v
   end
   return out
 end
 
--- [[probability, lowest amount, highest amount], ...] beside amounts(): what Factorio's rows show
--- ("0.7% × Uranium-235", "24-50 × Stone"); nil when every entry is a plain fixed amount.
-local function amount_detail(list)
-  local out, odd = {}, false
-  for _, p in pairs(list or {}) do
-    local lo = p.amount_min or p.amount or 1
-    local hi = p.amount_max or p.amount or lo
-    local prob = p.probability or 1
-    out[#out + 1] = { round(prob, 4), round(lo, 3), round(hi, 3) }
-    odd = odd or prob ~= 1 or lo ~= hi
+-- Planet -> {recipes, entities}: what can be crafted or built on that planet alone, Factoriopedia's "Exclusive
+-- recipes" and "Exclusive entities": no other planet and no space platform meets its surface conditions.
+local function exclusives()
+  local places, out = {}, {}
+  for name, p in pairs(table_of("space_location")) do
+    if get(p, "type") == "planet" then
+      places[name] = surface_values(p)
+      out[name] = { recipe = {}, entity = {} }
+    end
   end
-  return odd and out or nil
+  for name, p in pairs(table_of("surface")) do
+    places["surface/" .. name] = surface_values(p)
+  end
+  for kind in pairs({ recipe = true, entity = true }) do
+    for name, p in pairs(table_of(kind)) do
+      local conditions = get(p, "surface_conditions")
+      if conditions and next(conditions) and not hidden(p) then
+        local only, n = nil, 0
+        for place, own in pairs(places) do
+          if meets(conditions, own) then
+            only, n = place, n + 1
+          end
+        end
+        if n == 1 and out[only] then
+          table.insert(out[only][kind], name)
+        end
+      end
+    end
+  end
+  return out
 end
 
 local function build()
-  local l = { made = {}, used = {}, recycled = {}, machines = {}, unlocked = {}, mined = {} }
+  local l = { made = {}, used = {}, recycled = {}, machines = {}, unlocked = {}, mined = {}, places = {}, placed_by = {}, only = exclusives() }
   for name, r in pairs(table_of("recipe")) do
     local recycling = false
     for _, cat in pairs(get(r, "categories") or { get(r, "category") }) do
@@ -125,6 +172,11 @@ local function build()
       l.machines[cat] = l.machines[cat] or {}
       table.insert(l.machines[cat], name)
     end
+    local auto = get(e, "autoplace_specification")
+    if auto and auto.control then
+      l.placed_by[auto.control] = l.placed_by[auto.control] or {}
+      table.insert(l.placed_by[auto.control], name)
+    end
     local mp = get(e, "mineable_properties")
     if mp and mp.minable and not hidden(e) then
       for _, p in pairs(mp.products or {}) do
@@ -139,10 +191,13 @@ local function build()
       if effect.type == "unlock-recipe" and effect.recipe then
         l.unlocked[effect.recipe] = l.unlocked[effect.recipe] or {}
         table.insert(l.unlocked[effect.recipe], name)
+      elseif effect.type == "unlock-space-location" and effect.space_location then
+        l.places[effect.space_location] = l.places[effect.space_location] or {}
+        table.insert(l.places[effect.space_location], name)
       end
     end
   end
-  for _, list in pairs({ l.made, l.used, l.recycled, l.machines, l.unlocked, l.mined }) do
+  for _, list in pairs({ l.made, l.used, l.recycled, l.machines, l.unlocked, l.mined, l.places }) do
     for _, names in pairs(list) do
       table.sort(names)
     end
@@ -171,11 +226,14 @@ end
 -- [kind, name, group, subgroup, order]: what Factoriopedia's grid lists. An entity placed by an
 -- item, and a recipe named after its product, are on that item's page instead.
 local function index_records()
-  local out, groups = {}, {}
+  local out, groups, keys = {}, {}, {}
   local function add(kind, name, proto, order_prefix)
     local g, sg, go, sgo = group_of(proto)
     groups[g] = go
-    out[#out + 1] = { kind, name, g, sg, sgo .. "|" .. (order_prefix or "") .. (get(proto, "order") or "") }
+    local order = (order_prefix or "") .. (get(proto, "order") or "")
+    local rec = { kind, name, g, sg, sgo .. "|" .. order }
+    keys[rec] = { g, sgo, sg, order, name }
+    out[#out + 1] = rec
   end
   for name, p in pairs(table_of("item")) do
     if not hidden(p) then
@@ -218,6 +276,11 @@ local function index_records()
       add(get(p, "type") == "planet" and "planet" or "space-location", name, p)
     end
   end
+  for name, p in pairs(table_of("space_connection")) do
+    if not hidden(p) then
+      add("space-connection", name, p)
+    end
+  end
   for name, p in pairs(table_of("quality")) do
     if not hidden(p) then
       add("quality", name, p, string.format("%03d", get(p, "level") or 0))
@@ -225,19 +288,13 @@ local function index_records()
   end
   for name, p in pairs(table_of("technology")) do
     if not hidden(p) then
-      out[#out + 1] = { "technology", name, "technologies", "technologies", get(p, "order") or "" }
+      local rec = { "technology", name, "technologies", "technologies", get(p, "order") or "" }
+      keys[rec] = { rec[3], "", "", rec[5], name }
+      out[#out + 1] = rec
     end
   end
   groups.technologies = "zzz"
-  table.sort(out, function(a, b)
-    if a[3] ~= b[3] then
-      return a[3] < b[3]
-    end
-    if a[5] ~= b[5] then
-      return a[5] < b[5]
-    end
-    return a[2] < b[2]
-  end)
+  table.sort(out, function(a, b) return before(keys[a], keys[b]) end)
   local g = {}
   for name, order in pairs(groups) do
     g[#g + 1] = { name, order }
@@ -276,6 +333,87 @@ function M.index()
   end
 end
 
+---------------------------------------------------------------------------------------------
+-- The signal index (`sigx`): what Factorio's signal chooser can offer, in the order it shows it
+
+-- SignalIDType -> the prototypes it names.
+local SIGNAL_TABLES = { item = "item", fluid = "fluid", virtual = "virtual_signal", entity = "entity", recipe = "recipe",
+  ["space-location"] = "space_location", ["asteroid-chunk"] = "asteroid_chunk", quality = "quality" }
+
+-- `hidden_in_factoriopedia` doesn't count here: it hides a page, not a signal. A recipe's and an asteroid chunk's
+-- `hide_from_signal_gui` is worked out by the game (a recipe with its product's icon), so it is read.
+local function signal_hidden(proto)
+  return get(proto, "hidden") == true or get(proto, "parameter") == true or get(proto, "hide_from_signal_gui") == true
+end
+
+-- An entity some shown item places is that item's signal.
+local function placed_by_item(proto, items)
+  for _, it in pairs(get(proto, "items_to_place_this") or {}) do
+    local item = items[type(it) == "table" and it.name or it]
+    if item and not signal_hidden(item) then
+      return true
+    end
+  end
+  return false
+end
+
+-- {{type, name, group, subgroup, order}, ...} sorted as shown, and the groups {{name, order}, ...}.
+local function signal_records()
+  local out, group_order, subgroup_order = {}, {}, {}
+  local items = table_of("item")
+  for kind, key in pairs(SIGNAL_TABLES) do
+    for name, p in pairs(table_of(key)) do
+      if not signal_hidden(p)
+        and (kind ~= "entity" or (get(p, "selectable_in_game") ~= false and not placed_by_item(p, items))) then
+        local g, sg, go, sgo = group_of(p)
+        group_order[g], subgroup_order[sg] = go, sgo
+        out[#out + 1] = { kind, name, g, sg, get(p, "order") or "" }
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a[3] ~= b[3] then
+      local x, y = group_order[a[3]], group_order[b[3]]
+      return x == y and a[3] < b[3] or x < y
+    end
+    if a[4] ~= b[4] then
+      local x, y = subgroup_order[a[4]], subgroup_order[b[4]]
+      return x == y and a[4] < b[4] or x < y
+    end
+    if a[5] ~= b[5] then
+      return a[5] < b[5]
+    end
+    return a[2] == b[2] and a[1] < b[1] or a[2] < b[2]
+  end)
+  local groups = {}
+  for name, order in pairs(group_order) do
+    groups[#groups + 1] = { name, order }
+  end
+  table.sort(groups, function(a, b) return a[2] == b[2] and a[1] < b[1] or a[2] < b[2] end)
+  return out, groups
+end
+
+-- Prototypes only: made once per load.
+local signal_cache
+
+function M.warm_signals()
+  signal_cache = signal_cache or { signal_records() }
+end
+
+-- {}: the whole signal index as `sigx` parts (reliable), its groups (tabs) with the first part.
+function M.signals()
+  M.warm_signals()
+  local list, groups = signal_cache[1], signal_cache[2]
+  local parts = math.max(1, math.ceil(#list / INDEX_PER_MESSAGE))
+  for part = 1, parts do
+    local slice = {}
+    for i = (part - 1) * INDEX_PER_MESSAGE + 1, math.min(part * INDEX_PER_MESSAGE, #list) do
+      slice[#slice + 1] = list[i]
+    end
+    transport.send_reliable({ t = "sigx", part = part, parts = parts, l = slice, g = part == 1 and groups or nil })
+  end
+end
+
 -- QOL E5: Factorio 2.1.7's "Show unresearched" button (hide unresearched content), kept per save
 -- as 2.1.9 does (there in LuaPlayer::hide_locked_prototypes_in_factoriopedia; the bridge's character
 -- has no player, so in storage). Which index entries are still locked for the character's force,
@@ -301,6 +439,11 @@ local function locked_entries(force)
       locked = ok and done == false
     elseif kind == "planet" or kind == "space-location" then
       locked = call(force, "is_space_location_unlocked", name) == false
+    elseif kind == "space-connection" then
+      local conn = table_of("space_connection")[name]
+      local from, to = conn and get(conn, "from"), conn and get(conn, "to")
+      locked = (from and call(force, "is_space_location_unlocked", from.name) == false)
+        or (to and call(force, "is_space_location_unlocked", to.name) == false) or false
     elseif kind == "quality" then
       locked = call(force, "is_quality_unlocked", name) == false
     elseif kind == "item" or kind == "fluid" then
@@ -322,23 +465,25 @@ local function locked_entries(force)
   return out
 end
 
--- {hide?: 0/1}: sets the save's choice when given; answers `plock` {hide, l} (in parts), `l` the
--- locked entries while hiding (none otherwise).
+-- {hide?: 0/1, all?: 0/1}: sets the save's choice when given; answers `plock` {hide, all?, l} (in parts), `l` the
+-- locked entries while hiding or when `all` is 1 (none otherwise).
 function M.locked(cmd)
   local s = storage.f3d
   if cmd.hide == 0 or cmd.hide == 1 then
     s.pedia_hide = cmd.hide == 1 or nil
   end
   local hide = s.pedia_hide == true
+  local want_all = cmd.all == 1
   local c = puppet.get()
-  local list = (hide and c) and locked_entries(c.force) or {}
+  local list = ((hide or want_all) and c) and locked_entries(c.force) or {}
   local parts = math.max(1, math.ceil(#list / INDEX_PER_MESSAGE))
   for part = 1, parts do
     local slice = {}
     for i = (part - 1) * INDEX_PER_MESSAGE + 1, math.min(part * INDEX_PER_MESSAGE, #list) do
       slice[#slice + 1] = list[i]
     end
-    transport.send_reliable({ t = "plock", part = part, parts = parts, hide = hide and 1 or 0, l = slice })
+    transport.send_reliable({ t = "plock", part = part, parts = parts, hide = hide and 1 or 0,
+      all = want_all and 1 or nil, l = slice })
   end
 end
 
@@ -596,9 +741,9 @@ local function item_page(name, p, d)
   end
   -- Armour: resistances and the equipment grid.
   d.res = resistances(p)
-  local grid = get(p, "equipment_grid")
-  d.grid = type(grid) == "table" and { get(grid, "width"), get(grid, "height") } or nil
-  local bonus = get(p, "inventory_size_bonus")
+  local grid = get(p, "equipment_grid") -- (a LuaObject: userdata to type(), never a table)
+  d.grid = grid and { get(grid, "width"), get(grid, "height") } or nil
+  local bonus = call(p, "get_inventory_size_bonus", "normal") -- (armour alone; 2.1 has no attribute for it)
   d.bonus = type(bonus) == "number" and bonus > 0 and bonus or nil
   d.made = capped(l.made[key])
   d.used = capped(l.used[key])
@@ -607,7 +752,8 @@ local function item_page(name, p, d)
   d.rocket = nil
   local launch = get(p, "rocket_launch_products")
   if launch and #launch > 0 then
-    d.rocket = amounts(launch)
+    d.rocket = products.amounts(launch)
+    d.rocket_detail = products.detail(launch)
   end
   -- The entity the item builds: its stats go on the same page, as in Factoriopedia.
   if place and not hidden(place) then
@@ -658,6 +804,7 @@ function M.entity_page(name, e, d)
   local show_res = hide == false or MILITARY_TYPES[d.type or ""] == true
   d.hres = (d.hp and show_res) and 1 or nil
   d.size = { get(e, "tile_width"), get(e, "tile_height") }
+  d.sc = conditions.list(e)
   local energy, drain, src = energy_source(e)
   d.etype = energy
   d.drain = drain and drain > 0 and drain or nil
@@ -730,8 +877,8 @@ function M.entity_page(name, e, d)
   end
   local mp = get(e, "mineable_properties")
   if mp and mp.minable then
-    d.mine = amounts(mp.products)
-    d.mine_detail = amount_detail(mp.products)
+    d.mine = products.amounts(mp.products)
+    d.mine_detail = products.detail(mp.products)
     d.mtime = round(mp.mining_time, 2)
     d.fluid_req = mp.required_fluid
   end
@@ -837,10 +984,11 @@ end
 
 local function recipe_page(name, r, d)
   local l = lookup()
-  d.ing = amounts(get(r, "ingredients"))
-  d.prod = amounts(get(r, "products"))
-  d.prod_detail = amount_detail(get(r, "products"))
+  d.ing = products.amounts(get(r, "ingredients"))
+  d.prod = products.amounts(get(r, "products"))
+  d.prod_detail = products.detail(get(r, "products"))
   d.time = round(get(r, "energy"), 3)
+  d.sc = conditions.list(r)
   d.cats = get(r, "categories") or { get(r, "category") }
   local made_in, seen = {}, {}
   for _, cat in pairs(d.cats or {}) do
@@ -936,7 +1084,8 @@ local function tile_page(name, t, d)
   d.items = names_of(get(t, "items_to_place_this"))
   local mp = get(t, "mineable_properties")
   if mp and mp.minable then
-    d.mine = amounts(mp.products)
+    d.mine = products.amounts(mp.products)
+    d.mine_detail = products.detail(mp.products)
     d.mtime = round(mp.mining_time, 2)
   end
   local f = get(t, "fluid")
@@ -946,11 +1095,106 @@ local function tile_page(name, t, d)
   d.foundation = get(t, "is_foundation") and 1 or nil
 end
 
+-- Names of prototypes of a kind as Factorio lays them out: by group, subgroup, their own order, then name.
+local function in_order(names, kind)
+  local protos, keys = table_of(kind), {}
+  for _, n in ipairs(names) do
+    local _, subgroup, group_order, subgroup_order = group_of(protos[n])
+    keys[n] = { group_order, subgroup_order, subgroup, get(protos[n], "order") or "", n }
+  end
+  table.sort(names, function(a, b) return before(keys[a], keys[b]) end)
+  return names
+end
+
+-- The prototypes of a kind Factoriopedia lists for these names (a set), in order: one hidden there or gone is left
+-- out, one that names another in its place (factoriopedia_alternative: a red tree the plain one) gives that.
+local function listed(set, kind)
+  local protos, seen, out = table_of(kind), {}, {}
+  for n in pairs(set) do
+    local proto = protos[n]
+    local other = proto and get(proto, "factoriopedia_alternative")
+    if other then
+      proto = protos[other.name] or proto
+    end
+    if proto and not seen[proto.name] and not hidden(proto) then
+      seen[proto.name] = true
+      out[#out + 1] = proto.name
+    end
+  end
+  return in_order(out, kind)
+end
+
+-- What a planet's ground holds (Factoriopedia's "Contains"), from its map_gen_settings: [[kind, name], ...], the
+-- entities it places by name or by an autoplace control of its own (Nauvis' trees and nests), then its waters' fluids.
+local function contents(p)
+  local settings = get(p, "map_gen_settings")
+  if type(settings) ~= "table" then
+    return nil
+  end
+  local places = settings.autoplace_settings or {}
+  local controls = settings.autoplace_controls or {}
+  local entities, fluids, out = {}, {}, {}
+  for n in pairs(places.entity and places.entity.settings or {}) do
+    entities[n] = true
+  end
+  for control in pairs(controls) do
+    for _, n in ipairs(lookup().placed_by[control] or {}) do
+      entities[n] = true
+    end
+  end
+  local tiles = table_of("tile")
+  for n in pairs(places.tile and places.tile.settings or {}) do
+    local fluid = tiles[n] and get(tiles[n], "fluid")
+    if fluid then
+      fluids[fluid.name] = true
+    end
+  end
+  for _, n in ipairs(listed(entities, "entity")) do
+    out[#out + 1] = { "entity", n }
+  end
+  for _, n in ipairs(listed(fluids, "fluid")) do
+    out[#out + 1] = { "fluid", n }
+  end
+  return #out > 0 and out or nil
+end
+
+-- The asteroids over a planet, [[kind, name], ...]: the bigger ones, then the chunks (as their items).
+local function asteroids(p)
+  local chunks, big, out = {}, {}, {}
+  for _, a in pairs(get(p, "asteroid_spawn_definitions") or {}) do
+    if (a.probability or 0) > 0 then
+      (a.type == "asteroid-chunk" and chunks or big)[a.asteroid] = true
+    end
+  end
+  for _, n in ipairs(listed(big, "entity")) do
+    out[#out + 1] = { "entity", n }
+  end
+  for _, n in ipairs(listed(chunks, "asteroid_chunk")) do
+    out[#out + 1] = { "item", n }
+  end
+  return #out > 0 and out or nil
+end
+
 local function location_page(name, p, d)
   d.props = {}
-  for k, v in pairs(get(p, "surface_properties") or {}) do
-    d.props[k] = round(v, 3)
+  if get(p, "type") == "planet" then
+    for k, v in pairs(surface_values(p)) do
+      d.props[k] = round(v, 3)
+    end
+    d.times = {}
+    for k, p2 in pairs(table_of("surface_property")) do
+      if get(p2, "is_time") then
+        d.times[#d.times + 1] = k
+      end
+    end
+    table.sort(d.times)
+    local only = lookup().only[name]
+    d.only_recipes = only and capped(in_order(only.recipe, "recipe"))
+    d.only_entities = only and capped(in_order(only.entity, "entity"))
+    d.contains = capped(contents(p))
   end
+  d.asteroids = capped(asteroids(p))
+  d.unlocked = capped(lookup().places[name])
   d.dist = round(get(p, "distance"), 2)
   d.solar = round(get(p, "solar_power_in_space"), 2)
   d.kind = get(p, "type")
@@ -986,10 +1230,46 @@ local function quality_page(name, q, d)
   d.mult = mult
 end
 
+local function connection_page(name, conn, d)
+  local from, to = get(conn, "from"), get(conn, "to")
+  d.from = from and from.name or nil
+  d.to = to and to.name or nil
+  d.length = round(get(conn, "length"), 0)
+  local defs = get(conn, "asteroid_spawn_definitions")
+  if type(defs) == "table" then
+    local spawns = {}
+    for _, a in pairs(defs) do
+      if type(a) == "table" and type(a.asteroid) == "string" then
+        local kind = a.type == "asteroid-chunk" and "item" or "entity"
+        local pts = {}
+        if type(a.spawn_points) == "table" then
+          for _, pt in ipairs(a.spawn_points) do
+            if type(pt) == "table" then
+              pts[#pts + 1] = { round(pt.distance or 0, 4), round(pt.probability or 0, 6) }
+            end
+          end
+          table.sort(pts, function(x, y) return x[1] < y[1] end)
+        elseif type(a.probability) == "number" and a.probability > 0 then
+          local dist = type(a.distance) == "number" and a.distance or 0.5
+          pts[1] = { round(dist, 4), round(a.probability, 6) }
+        end
+        if #pts > 0 then
+          spawns[#spawns + 1] = { kind, a.asteroid, pts }
+        end
+      end
+    end
+    table.sort(spawns, function(a, b) return a[2] < b[2] end)
+    if #spawns > 0 then
+      d.spawns = spawns
+    end
+  end
+end
+
 local PAGES = {
   item = { "item", item_page }, fluid = { "fluid", fluid_page }, entity = { "entity", M.entity_page },
   recipe = { "recipe", recipe_page }, technology = { "technology", technology_page }, tile = { "tile", tile_page },
   planet = { "space_location", location_page }, ["space-location"] = { "space_location", location_page },
+  ["space-connection"] = { "space_connection", connection_page },
   quality = { "quality", quality_page },
 }
 
@@ -997,6 +1277,23 @@ local PAGES = {
 -- once made (an entity's page looks through every recipe: 5-15 ms).
 local FORCE_PAGES = { recipe = true, technology = true }
 local page_cache = {}
+
+-- The evolution factor on a planet, as `/evolution` gives it (console.lua), in 1/10000; -1 where there is no surface yet.
+-- Said by itself: it moves on in play, and the pages are kept, here and on the client's disk.
+local function evolution(name)
+  local ok, factor = pcall(function()
+    local planet = game.planets[name]
+    local surface = planet and planet.surface
+    return surface and game.forces["enemy"].get_evolution_factor(surface)
+  end)
+  return ok and type(factor) == "number" and math.floor(factor * 10000 + 0.5) or -1
+end
+
+-- {kind, name, live = 1}: no page, only what changes on it, a planet's `ev`.
+function M.live(cmd)
+  local kind, name = tostring(cmd.kind or ""), tostring(cmd.name or "")
+  transport.send_now({ t = "pedia", kind = kind, name = name, found = 1, ev = kind == "planet" and evolution(name) or -1 })
+end
 
 -- {kind, name}: `pedia` with that page, or `found = 0` when there is no such prototype.
 function M.page(cmd)

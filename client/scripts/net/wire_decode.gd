@@ -14,6 +14,9 @@ extends RefCounted
 ##   kind 21   `st` (wire version 3, reliable): k, r, then blocks l, lc, ao (empty: absent)
 ##   kind 22   `ih` (wire version 3): k, part, parts, p, then one block of hands (IH_STRIDE numbers, whole)
 ##   kind 23   `rb` (wire version 4): k, part, parts, p, sm, snap, then blocks u (RB_STRIDE numbers each), g
+##   kind 24   `pb` (wire version 11): k u32, e, on, part, parts u8, the counts of items, lanes and gone lanes u32,
+##             then n (u32, u16, u8 each), d (u48 each), l (key u48, count u8, then u32, u16 an item) and qu's text
+##   kind 25   `mst` (wire version 12, reliable): k, r, count u32, then unit u32, status u8, second byte u8 a machine
 ## A block is width u8 (4 or 8), count u32, then `count` signed numbers, read with one call
 ## (PackedByteArray.to_int32_array: no GDScript loop over them). Every length is checked against the
 ## datagram: a bad frame drops the rest of it (counted in Bridge.stats "bad_frames").
@@ -32,8 +35,8 @@ const WIRE_MAGIC := 0xF3
 ## 8 bs's lane groups' summaries (`gs`: a block after sb's, which a part with them always has, sx's to sb's maybe
 ## empty; belt_groups.gd); 9 bs's item spoilage ticks (`sp`: a block after gr's, maybe empty); 10 bs's piece
 ## fingerprints (`pf`: a block after sp's, `[unit, line, tick, total, mid_pos, hash]` joined to stride 5
-## `[key, tick, total, mid_pos, hash]`). A datagram's second byte is the version the bridge answered.
-const WIRE_VERSION := 10
+## `[key, tick, total, mid_pos, hash]`); 11 pb too; 12 mst too. A datagram's second byte is the version the bridge answered.
+const WIRE_VERSION := 12
 const KIND_JSON := 0
 const KIND_DG := 1
 const KIND_MV := 16
@@ -44,6 +47,8 @@ const KIND_ENTS := 20
 const KIND_ST := 21
 const KIND_IH := 22
 const KIND_RB := 23
+const KIND_PB := 24
+const KIND_MST := 25
 const RB_STRIDE := 11
 ## An `ents` record in its block: unit, prototype id, x, y (1/256 tile), direction. Its extras, when it has
 ## any, are in the message's `xe` (Bridge parses the frame's JSON text, `xt`) at the same place as its index

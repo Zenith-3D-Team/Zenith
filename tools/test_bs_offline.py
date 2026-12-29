@@ -25,11 +25,11 @@ def check(cond, what):
         print("FAIL:", what)
 
 
-def made_up():
-    # Belts at x 0.5, 1.5, 2.5 (y 0.5) heading east: a line's position 0 is its exit (east) edge.
+def made_up(far=0):
+    # Belts at x 0.5, 1.5, 2.5 (y 0.5), `far` tiles further east, heading east: a line's position 0 is its exit (east) edge.
     lanes = []
     for b in range(3):
-        x0 = b * 256
+        x0 = (far + b) * 256
         for i, dy in ((1, -60), (2, 60)):
             lanes.append([1000 + b, "transport-belt", "transport-belt", "straight", 4, i, 256,
                           [x0 + 256, 128 + dy], [x0 + 128, 128 + dy], [x0 + 1, 128 + dy], 8, 1, {}])
@@ -88,6 +88,14 @@ def main():
     check(counts.get("acc_rounds", 0) > 0 and counts.get("acc_drift_wanted", 0) > 0,
           "the accuracy counters run (acc_rounds, acc_drift_wanted): %s" % {k: v for k, v in counts.items() if k.startswith("acc_")})
     check(counts.get("acc_drift_left", 0) <= counts.get("acc_drift_wanted", 0), "acc_*_left never exceeds acc_*_wanted")
+    # Away from where the made-up game's character stands, on ground only the recording says somebody has seen.
+    with tempfile.TemporaryDirectory() as d:
+        truth, out = pathlib.Path(d) / "truth.json", pathlib.Path(d) / "stream.jsonl"
+        truth.write_text(json.dumps(made_up(1000)))
+        bs_offline.main(["--mod", str(ROOT / "mod" / "factorio-3d-bridge"), "--truth", str(truth), "--out", str(out),
+                         "--focus", "1001.5,0.5", "--radius", "16", "--cap", "6000", "--quiet"])
+        far = {k for l in out.read_text().splitlines() if l.strip() for k in json.loads(l).get("lm", [])[::12]}
+    check(keys <= far, "belts far from the character are loaded too, their ground being explored: %s" % sorted(far))
     if failures:
         print("%d check(s) failed" % len(failures))
         sys.exit(1)

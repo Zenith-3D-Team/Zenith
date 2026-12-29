@@ -21,6 +21,7 @@ extends Node
 ## `factorio/core_split_notice`). Nothing to split (one core class, one big core, over 64 CPUs) only logs.
 ## Every outcome logs one `[core-split]` line.
 
+const Programs := preload("res://scripts/menu/programs.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Notice := preload("res://scripts/ui/factorio/core_split_notice.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -221,6 +222,7 @@ static func watch_step(w: Dictionary, now: float, ready: bool, tick: int) -> boo
 func _ready() -> void:
 	name = "CoreSplit"
 	_timer = Timer.new()
+	_timer.ignore_time_scale = true  # (a paused game's clock stands, menu_pause.gd)
 	_timer.wait_time = 1.0
 	_timer.timeout.connect(_tick)
 	add_child(_timer)
@@ -349,7 +351,7 @@ func _tick() -> void:
 	if state != "applied" or _pid <= 0:
 		_timer.stop()
 		return
-	if not OS.is_process_running(_pid):
+	if not Programs.running(_pid):
 		stop()
 		return
 	var ready := false
@@ -411,7 +413,7 @@ func _powershell(args: Array) -> String:
 	var started := Time.get_ticks_msec()
 	var out := ""
 	while true:
-		await get_tree().create_timer(0.1).timeout
+		await get_tree().create_timer(0.1, true, false, true).timeout
 		var running := OS.is_process_running(pid)
 		for _i in 16:
 			var line := io.get_line() if io != null else ""
@@ -421,6 +423,6 @@ func _powershell(args: Array) -> String:
 		if not running:
 			break
 		if Time.get_ticks_msec() - started > ANSWER_MSEC:
-			OS.kill(pid)
+			Programs.stop(pid)
 			return "error no answer in %d s" % (ANSWER_MSEC / 1000)
 	return out.strip_edges()

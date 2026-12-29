@@ -476,7 +476,8 @@ def planks(p, a, b, y0, y1, count, mat, out=0.025, gap=0.025):
 
 
 CARGO_SECTION = mirrored([(1.0, 1.1), (1.0, 1.45), (0.42, 2.15)])
-CARGO_BAND = mirrored([(1.03, 1.08), (1.03, 1.47), (0.44, 2.19)])
+INSIDE = "soot_hold"  # a colour of its own (part_colors_overrides): no picture shows the hold
+kit.MATERIALS.setdefault(INSIDE, ("1c1512", 0.95, 0.0, None, 0))
 
 
 @model("cargo-wagon")
@@ -487,13 +488,29 @@ def cargo_wagon():
     straps round the bay; riveted steel frames stand between the bays and at the ends, a rail
     runs along each side where the chamfer meets it, and a lamp shines at each corner of the
     roof. The roof slopes down at both ends to the buffer beams, a small box on each end; the
-    floor hangs lower between the bogies (at +-2)."""
+    floor hangs lower between the bogies (at +-2).
+
+    The roof halves and the chamfers under them are doors, one part for each side's three bays
+    (`anim_door_wagon_w`, `_e`), over a dark hold. Factorio's open from the middle of the roof
+    and from the foot of the chamfer at once, both towards the shoulder between them, so that is
+    where their origin is: the client folds them towards it."""
     p = Part()
     axles = []
     for y in (-2.0, 2.0):
         axles += bogie(p, y)
-    # The dark carcass the planks lie on, so the gaps between them read dark.
-    along_y(p, CARGO_SECTION, -3.0, 3.0, "steel_dark", bevel=0.02)
+    doors = {sx: Part("anim_door_wagon_" + ("w" if sx < 0 else "e"), pivot=(sx * 0.42, 0.0, 2.13)) for sx in (-1, 1)}
+    # The tub, and the hold in it as seen with the doors open.
+    p.slab(-1.0, -3.0, 1.1, 1.0, 3.0, 1.18, "steel_dark")
+    p.slab(-0.94, -3.0, 1.18, 0.94, 3.0, 1.21, INSIDE)
+    for sx in (-1, 1):
+        x0, x1 = sorted((sx * 0.96, sx * 1.0))
+        p.slab(x0, -3.0, 1.18, x1, 3.0, 1.45, "steel_dark")
+        x0, x1 = sorted((sx * 0.94, sx * 0.96))
+        p.slab(x0, -3.0, 1.21, x1, 3.0, 1.43, INSIDE)
+        # The shoulder the doors fold up behind.
+        p.beam((sx * 0.43, -3.0, 2.17), (sx * 0.43, 3.0, 2.17), 0.07, 0.06, "steel", up=(sx * 0.6, 0, 0.8))
+    for y0, y1 in ((-3.0, -2.93), (-1.09, -0.95), (0.95, 1.09), (2.93, 3.0)):
+        along_y(p, CARGO_SECTION, y0, y1, INSIDE)
     for sy in (-1, 1):
         end_taper(p, CARGO_SECTION, sy * 3.0, sy * 3.38, "steel", 1.15, 0.45)
         buffers(p, sy * 3.42)
@@ -506,12 +523,17 @@ def cargo_wagon():
     # Three planked bays.
     for k in range(3):
         y0, y1 = -2.96 + k * 2.0, -1.08 + k * 2.0
-        planks(p, (0.4, 2.15), (-0.4, 2.15), y0, y1, 5, "paint_grey")
-        for sx in (-1, 1):
-            planks(p, (sx * 1.0, 1.47), (sx * 0.43, 2.14), y0, y1, 4, "paint_grey")
+        for sx, door in doors.items():
+            # The dark plates the planks lie on, so the gaps between them read dark.
+            door.beam((sx * 0.215, y0, 2.13), (sx * 0.215, y1, 2.13), 0.41, 0.04, "steel_dark")
+            door.beam((sx * 0.695, y0, 1.79), (sx * 0.695, y1, 1.79), 0.86, 0.04, "steel_dark", up=(sx * 0.77, 0, 0.64))
+            planks(door, (sx * 0.015, 2.15), (sx * 0.4, 2.15), y0, y1, 3, "paint_grey")
+            planks(door, (sx * 1.0, 1.47), (sx * 0.43, 2.14), y0, y1, 4, "paint_grey")
             planks(p, (sx * 1.0, 1.12), (sx * 1.0, 1.43), y0, y1, 2, "paint_grey")
-        for y in (y0 + 0.42, y1 - 0.42):
-            along_y(p, CARGO_BAND, y - 0.035, y + 0.035, "steel_dark")
+            for y in (y0 + 0.42, y1 - 0.42):
+                door.beam((sx * 0.03, y, 2.17), (sx * 0.42, y, 2.17), 0.07, 0.04, "steel_dark")
+                door.beam((sx * 0.43, y, 2.165), (sx * 1.015, y, 1.46), 0.07, 0.04, "steel_dark", up=(sx * 0.77, 0, 0.64))
+                p.slab(min(sx * 1.0, sx * 1.03), y - 0.035, 1.08, max(sx * 1.0, sx * 1.03), y + 0.035, 1.47, "steel_dark")
     # Riveted frames between the bays and at the ends, rails along the sides.
     frame = mirrored([(1.05, 1.02), (1.05, 1.49), (0.45, 2.21)])
     for y in (-3.0, -1.02, 1.02, 3.0):
@@ -525,7 +547,7 @@ def cargo_wagon():
         detail.rivet_line(p, (sx * 1.065, -2.9, 1.08), (sx * 1.065, 2.9, 1.08), 24, "X")
         for sy in (-1, 1):
             p.sphere((sx * 0.42, sy * 3.0, 2.2), 0.05, "ceramic", segs=8, rings=4)
-    return [p] + axles
+    return [p] + axles + list(doors.values())
 
 
 @model("infinity-cargo-wagon")

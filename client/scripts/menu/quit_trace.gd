@@ -2,7 +2,7 @@ extends RefCounted
 ## One line when the client quits, and why: "[quit] <reason>; uptime 12.3 s; game joined: yes".
 ## Every quit path of ours calls note() right before get_tree().quit(); a quit that doesn't (a test's or probe's own
 ## get_tree().quit(), the engine ending) is caught by Bridge's _exit_tree through note_unrecorded().
-## Mod-less, no files, only one printed line (stdout, so it lands in the --log-file).
+## Mod-less, no files, only one line, written as errors are: on the disk at once, for the launcher, which tells a crash by its absence.
 
 static var _noted := false
 
@@ -26,7 +26,7 @@ static func note(reason: String) -> void:
 	if _noted:
 		return
 	_noted = true
-	print(line(reason))
+	printerr(line(reason))  # (what print() writes stays in memory in a download, and is gone when the program is ended by force)
 
 
 ## For Bridge._exit_tree: the tree is leaving and nobody gave a reason.

@@ -485,7 +485,7 @@ def run_cert_workload(cert_v2_on):
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 96})
     if cert_v2_on:
         for o in ("grp on", "grp_sum off", "grp_read off", "hrun_compress on", "split_learn on",
-                  "split_quiet on", "cert_reads on", "cert_v2 on", "cert_confirm 6", "cert_ceil 900", "mach_anchor on"):
+                  "split_quiet on", "cert_reads on", "cert_v2 on", "cert_confirm 6", "cert_ceil 900", "cert_view 0", "mach_anchor on"):  # (cert_v2 alone: neither regular check)
             e2_opt(o)
         hello = {"t": "hello", "v": 1, "sid": "e2-v2", "w": 0, "z": 1, "bl": 1, "bs": 1,
                  "lg": 1, "sxp": 1, "sp": 1, "hp": 1, "cr": 1, "ef": 1, "gh": 1}
@@ -561,6 +561,7 @@ check(wskip_v2 > 0, f"Pillar 4 watch_order gating skips certified quiet belts: c
 check(reads_v2 <= reads_base and pc_v2 < pc_base,
       f"Pillar 4 cert_v2 reduces steady polls on 40-tile bus+splitter+anchor: reads {reads_base}->{reads_v2}, pc {pc_base}->{pc_v2}")
 e2_opt("cert_ceil default")
+e2_opt("cert_view default")
 
 # Downstream uncertainty propagation (-250 score, iv = 12) on bre / mismatch
 fresh_world()

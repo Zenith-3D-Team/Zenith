@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Welcome to Zenith</title>
+<meta name="zenith-doc" content="group=Start here; order=101; summary=What Zenith is, and where to find what you need.">
+<style>
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+
+</style>
+</head>
+<body>
+<main>
+<h1>Welcome to Zenith</h1>
+<p class="lead">Zenith lets you play your own Factorio saves in 3D. Factorio still runs the game in the background; Zenith draws it and sends your moves back.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
+
+<div class="short"><h2>In short</h2><ul>
+<li>You need <strong>Factorio 2.1</strong> on the same PC, with Windows or Linux. Space Age is optional.</li>
+<li>It is the real game: your saves, mods and recipes are Factorio's own.</li>
+<li>You play your Factorio saves themselves, so your progress is there in Factorio too. Before Zenith writes to a save for the first time, it asks you and keeps a backup.</li>
+</ul></div>
+
+<h2>What do you want to do?</h2>
+<h3>Get going</h3>
+<ul class="cards">
+<li><a href="play.html"><b>Start my first game</b><span>Install, start, and the keys you need</span></a></li>
+<li><a href="frontend.html"><b>Play a save I already have</b><span>What happens to it, and how it stays safe</span></a></li>
+<li><a href="multiplayer.html"><b>Play with friends</b><span>Host, join, or use another PC as the server</span></a></li>
+</ul>
+<h3>Fix something</h3>
+<ul class="cards">
+<li><a href="rendering.html"><b>It runs slowly or stutters</b><span>What to change first</span></a></li>
+<li><a href="belt-v2.html"><b>Belts look wrong</b><span>How to switch to the older belt engine</span></a></li>
+<li data-web><a href="play.html"><b>Something else is wrong</b><span>Common problems, further down the set-up page</span></a></li>
+<template data-launcher><li><a href="problems.html"><b>Something else is wrong</b><span>What you see, and what to do, from every page</span></a></li></template>
+</ul>
+<h3>Make it yours</h3>
+<ul class="cards">
+<li><a href="settings.html"><b>Change a setting</b><span>Which page has what</span></a></li>
+<li><a href="models.html"><b>Change how buildings look</b><span>Model packs</span></a></li>
+<li><a href="addons.html"><b>Weather, hills, looks</b><span>Switch add-ons on or off</span></a></li>
+</ul>
+<h3>Understand it</h3>
+<ul class="cards">
+<li><a href="architecture.html"><b>How does it work?</b><span>Factorio, the bridge mod and Zenith</span></a></li>
+<li><a href="glossary.html"><b>What does that word mean?</b><span>Every special word, explained</span></a></li>
+<li><a href="testing.html"><b>I want to work on Zenith</b><span>Start with testing, then the bridge mod</span></a></li>
+</ul>
+
+<h2>New in 0.3.4</h2>
+<ul>
+<li><strong>Your worlds in one list,</strong> Factorio's and Zenith's. What you do in Zenith is there in Factorio too. Zenith offers to put your older Zenith worlds there as well. <a href="frontend.html#zenith-and-factorio-the-same-save">More</a></li>
+<li><strong>Built-in models:</strong> almost 600 are new or redone, from machines and vehicles to items. <a href="models.html">More</a></li>
+<li><strong>Nauvis:</strong> new trees, cliffs, boulders and plants. <a href="terrain.html">More</a></li>
+<li><strong>Space platforms</strong> open straight in 3D. <a href="space-age.html">More</a></li>
+<li><strong>Keys as in Factorio:</strong> <kbd>H</kbd> and <kbd>V</kbd> flip what you hold, and <kbd>Esc</kbd> pauses a game you play alone. <a href="ui.html">More</a></li>
+<li><strong>Views:</strong> one key, <kbd>F6</kbd>, for Factorio's own flat view. <a href="camera.html">More</a></li>
+<li><strong>Sounds:</strong> robots, trains, turrets, creatures and more sound as they do in Factorio. <a href="sounds.html">More</a></li>
+<li><strong>Graphics settings</strong> are sorted into pages. <a href="settings.html">More</a></li>
+<li><strong>Cozy, Grim Industrial and Cell Shaded</strong> are no longer in the download. You install them as add-ons. <a href="addons.html">More</a></li>
+</ul>
+
+<h2>New in 0.3.3</h2>
+<ul>
+<li><strong>Belts:</strong> a new belt engine moves whole lines of belts at once. It is on by default and still being finished. <a href="belt-v2.html">More</a></li>
+<li><strong>Map:</strong> it is kept between games, so it opens at once the next time. <a href="map.html">More</a></li>
+<li><strong>Views:</strong> the flat view, where far things look as big as near ones, stays on until you turn it off. <a href="camera.html">More</a></li>
+<li><strong>Load game</strong> opens over the running game, without going back to the main menu. <a href="frontend.html">More</a></li>
+<li><strong>Tooltips add-on:</strong> more detail when you point at a machine. It is off until you turn it on. <a href="addons.html">More</a></li>
+</ul>
+
+<h2>How these pages are laid out</h2>
+<p>Each page starts with the short answer, then what you see in the game, the settings that belong to it, and what to do when something looks wrong. <strong>Technical details</strong> at the bottom is for people who work on Zenith. You can skip it.</p>
+<p>Zenith is an unofficial fan project. It is not made, endorsed or supported by Wube Software; Factorio is theirs.</p>
+
+<p class="next"><strong>Read next:</strong> <a href="play.html">Set up and play</a> · <a href="architecture.html">How Zenith works</a></p>
+</main>
+<script>
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
+</body>
+</html>

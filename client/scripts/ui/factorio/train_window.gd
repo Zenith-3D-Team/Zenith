@@ -29,6 +29,8 @@ static var loco_tab := "schedule"
 static var stop_tab := "on_the_way"
 ## R4: remote driving from the locomotive window and remote view (`--remote-drive=off` restores the disabled button).
 static var remote_drive_on := not Switches.has("--remote-drive=off")
+## The train stop window's map button (`--stop-map-button=off`: none, as before).
+static var stop_map_button := not Switches.has("--stop-map-button=off")
 
 ## The "[2]" after a train group's name.
 const GROUP_COUNT := Color8(128, 206, 240)
@@ -216,6 +218,7 @@ static func group_dialog(screen, tr: Dictionary) -> void:
 	var field := MenuKit.textbox(current, "[No group assigned]")
 	field.name = "GroupField"
 	field.custom_minimum_size.x = Kit.px(260)
+	LogicKit.icon_textbox(field, screen, "train_group")
 	row.add_child(field)
 	var apply := func() -> void:
 		var all := Input.is_key_pressed(KEY_CTRL) and current != ""
@@ -371,6 +374,7 @@ static func schedule(screen, tr: Dictionary) -> Control:
 	# S7: the bridge's schedule stations no stop has (sx) and the names with disabled stops (sd).
 	kind["missing"] = tr.get("sx") if tr.get("sx") is Array else []
 	kind["disabled"] = tr.get("sd") if tr.get("sd") is Dictionary else {}
+	kind["standing"] = int(tr.get("manual", 0)) == 1
 	# S5: the current record's conditions go green as they are fulfilled (refresh() follows `tr.wp`).
 	var wait := {"frames": [], "bar": null, "conditions": []}
 	if ScheduleEditor.wait_progress_on:
@@ -378,12 +382,13 @@ static func schedule(screen, tr: Dictionary) -> Control:
 		screen.set_meta("wait_view", wait)
 	var frame := Kit.panel("FDeepFrame")
 	var list := EntityPanels.column(4)
+	ScheduleEditor.stripe(frame)
 	frame.add_child(LogicKit.padded(list, 4, 4))
 	ScheduleEditor.records(screen, list, records, int(sched.get("current", 0)), kind, true, send, "stations")
 	if ScheduleEditor.wait_progress_on:
 		ScheduleEditor.show_wait(wait, tr.get("wp"))
 	list.add_child(ScheduleEditor.add_station(screen, records, kind, send, true))
-	var interrupts: Array = sched.get("interrupts", []) if sched.get("interrupts") is Array else []
+	var interrupts: Array = (sched.get("interrupts") as Array).duplicate(true) if sched.get("interrupts") is Array else []
 	ScheduleEditor.interrupts(screen, list, interrupts, kind, tr.get("ints") if tr.get("ints") is Array else [])
 	box.add_child(frame)
 	return box
@@ -411,10 +416,15 @@ static func stop(screen, st: Dictionary, body: VBoxContainer) -> void:
 	field.name = "StopNameField"
 	field.visible = false
 	field.custom_minimum_size.x = Kit.px(170)
-	field.text_submitted.connect(func(t: String) -> void:
+	var renamed := func(t: String, all: bool) -> void:
 		field.release_focus()
 		if t.strip_edges() != "":
-			screen.model.set_stop(screen.unit, t.strip_edges(), -2, Input.is_key_pressed(KEY_CTRL)))
+			screen.model.set_stop(screen.unit, t.strip_edges(), -2, all)
+	# (A box left by a click never renames every stop of the name, whatever key is held.)
+	EntityPanels.send_text_when_left(field, func(t: String) -> void: renamed.call(t, Input.is_key_pressed(KEY_CTRL)),
+		func(t: String) -> void: renamed.call(t, false),
+		func() -> bool: return screen.picker != null and screen.picker.writes_into(field))
+	LogicKit.icon_textbox(field, screen, "train_stop_name")
 	head.add_child(field)
 	if stop_name_count and st.has("named"):
 		# "[3]": the stops with this name (the bridge's `named`), as the train group's count.
@@ -433,6 +443,12 @@ static func stop(screen, st: Dictionary, body: VBoxContainer) -> void:
 	head.add_child(rename)
 	var colors := LogicKit.color_buttons(screen, screen._last.get("col", [255, 255, 255]))
 	LogicKit.push_right(head, colors)
+	var at = stop_on_map(screen)
+	if at is Vector2:
+		var show := LogicKit.tool_button("icons/mip/map.png", "Show on map",
+			func() -> void: screen.remote_follow.call(0, at))
+		show.name = "ShowOnMap"
+		head.add_child(show)
 	var strip := LogicKit.bleed(sh[0])
 	strip.add_theme_constant_override("margin_right", 0)
 	left.add_child(strip)
@@ -475,6 +491,19 @@ static func stop(screen, st: Dictionary, body: VBoxContainer) -> void:
 	left.add_child(pri_row)
 	cols.add_child(_stop_trains(screen, st))
 	body.add_child(cols)
+
+
+## Where the stop window's map button looks (tiles): where the stop was opened (`screen.target`, 1/256).
+## null without a remote view, on another surface than the character's, while a train is driven from
+## here (looking elsewhere would leave the drive), or with `--stop-map-button=off`.
+static func stop_on_map(screen) -> Variant:
+	var t: Dictionary = screen.target
+	if not stop_map_button or not screen.remote_follow.is_valid() or int(screen.remote_drive_unit) != 0 or not t.has("x") or not t.has("y"):
+		return null
+	var si := int(t.get("si", 0))
+	if si > 0 and si != int(screen.model.character_si):
+		return null
+	return Vector2(int(t["x"]), int(t["y"])) / 256.0
 
 
 ## The right side: the two tabs and a card per train, or Factorio's red banner.

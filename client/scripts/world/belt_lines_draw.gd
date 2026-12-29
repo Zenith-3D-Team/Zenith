@@ -20,6 +20,7 @@ extends Node3D
 ## belt_lines_draw_gpu.cpp, belt_lines_v2.gdshaderinc) through ItemCards (`record_tex = 2`); `--belt-v2-draw=cpu`
 ## evaluates buffers on the CPU worker pool (`belt_base = -2`).
 
+const Workers := preload("res://scripts/world/workers.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const ItemCards := preload("res://scripts/world/item_cards.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -31,10 +32,20 @@ const LOD_EVERY := 0.25  # seconds between ItemCards.update_distance_lod calls (
 ## "gpu" (default) or "cpu" (--belt-v2-draw=cpu).
 var mode := "gpu":
 	set(value):
+		if playback or live:
+			value = "cpu"  # (--belt-v2-playback and --belt-playback=live fill the CPU path's buffers)
 		if value == mode:
 			return
 		mode = value
 		_apply_mode()
+## --belt-v2-playback=<file> (Experimental, a side-by-side test): inside the file's recording the items are drawn between
+## its readings (tools/belt_playback_make.py) instead of where v2 predicts them, on the CPU path (belt_lines_draw_playback.cpp).
+var playback := false
+## --belt-playback=live (Experimental, group belt-playback): items on the lanes the bridge reads drawn between two readings,
+## the rest by v2, on the CPU path (belt_lines_draw_live.cpp). Set by play_live().
+var live := false
+var playback_reached := -1  # the newest game tick the client was given (belt_items.gd): no later reading is used
+const PLAYBACK_LOG_EVERY := 600
 ## (round 21) --belt-v2-first-capture=worker|old: the first capture after an attach (a whole engine's records: 100-300 ms at a
 ## station's start) runs on the engine's worker as an empty job; frames until it is in draw nothing (old = on the main thread)
 var first_capture_worker := true
@@ -202,6 +213,11 @@ var patch_rehome := true
 ## tick, most of the line was drawn sheared between its two layouts. C++ (CPU and GPU mirror) and the shader alike.
 var draw_jump := 0.5
 var draw_jump_hold := true
+## --belt-blend-limit=on|off (default on): a frame between two ticks blends an item along its line only over a step belt
+## motion explains (forward the line's speed and a correction of up to 32 on it but under one slot, backward a correction of up to 40, in 1/256 tile); a longer one is records of alike items changing places
+## on a standing lane, and they stay at the first tick's place till the next. off = before: any step up to 128, so a
+## stretch of the lane flashed aside for one frame. The shader reads the limit from f3d_v2_lines (belt_lines_draw_gpu.cpp).
+var blend_limit := true
 ## --belt-v2-rehome-partial=on|off (v2-rebuild-frame, default on): --belt-v2-patch-rehome also on a partial resync. The
 ## client's every capture is one (the reads rewind the engine), so the re-home never ran in game: after a belt was mined or
 ## placed a whole line was drawn on its new layout from its old places, over other items, for the drawn clock's lag
@@ -318,11 +334,8 @@ var stats_fast := Switches.on("--belt-v2-stats-fast"):
 var log_periodic := Switches.on("--belt-v2-log-periodic", false)
 ## --belt-v2-gpu-shadow=on|off (Diagnostic, default off): enable GPU shadow-state auditing.
 var gpu_shadow_on := false
-## --belt-v2-gpu-job-cfg=on|off (Compatibility, default on): snapshot per-job req_square / view_cfg at submit.
 var gpu_job_cfg := true
-## --belt-v2-presented-truth=on|off (Compatibility, default on): evaluate truth_points() from presented generation.
 var gpu_presented_truth := true
-## --belt-v2-seam-hold=on|off (Experimental, default on): keep unbuilt/held far chunks drawn in near V2 during radius shrink.
 var seam_hold := true
 ## --belt-v2-mv-fast=on|off (Compatibility, default on): fast C++ MV buffer packing on GPU path.
 var gpu_mv_fast := true
@@ -419,9 +432,6 @@ func _init() -> void:
 	name = "BeltLinesDraw"
 	var cli_args: PackedStringArray = OS.get_cmdline_args() + Switches.args()
 	gpu_shadow_on = Switches.on_in(cli_args, "--belt-v2-gpu-shadow", false)
-	gpu_job_cfg = Switches.on_in(cli_args, "--belt-v2-gpu-job-cfg", true)
-	gpu_presented_truth = Switches.on_in(cli_args, "--belt-v2-presented-truth", true)
-	seam_hold = Switches.on_in(cli_args, "--belt-v2-seam-hold", true)
 	gpu_mv_fast = Switches.on_in(cli_args, "--belt-v2-mv-fast", true)
 	snap_delta = Switches.on_in(cli_args, "--belt-v2-snap-delta", true)
 	gpu_worker_wtp = Switches.value_in(cli_args, "--belt-v2-gpu-worker", "cpp") == "wtp"
@@ -550,6 +560,10 @@ func _init() -> void:
 			draw_jump_hold = false
 		elif a == "--belt-v2-jump-hold=on":
 			draw_jump_hold = true
+		elif a == "--belt-blend-limit=off" or a == "--belt-blend-limit=old":
+			blend_limit = false
+		elif a == "--belt-blend-limit=on":
+			blend_limit = true
 		elif a == "--belt-v2-frame-lean=off":
 			frame_lean = false
 		elif a == "--belt-v2-frame-lean=on":
@@ -675,6 +689,8 @@ func _init() -> void:
 			native.call("set_draw_jump", draw_jump)
 		if native.has_method("set_draw_jump_hold"):
 			native.call("set_draw_jump_hold", draw_jump_hold)
+		if native.has_method("set_blend_limit"):
+			native.call("set_blend_limit", blend_limit)
 		RenderingServer.global_shader_parameter_set(&"f3d_v2_jump", -draw_jump if draw_jump_hold else draw_jump)
 		RenderingServer.global_shader_parameter_set(&"f3d_v2_fast_fetch", 1.0 if gpu_fast_fetch else 0.0)
 		if native.has_method("set_gpu_vars_all"):
@@ -722,9 +738,11 @@ func _init() -> void:
 			native.call("set_snap_delta", snap_delta)
 		if native.has_method("set_gpu_worker_wtp"):
 			native.call("set_gpu_worker_wtp", gpu_worker_wtp)
+	_load_playback(Switches.value_in(cli_args, "--belt-v2-playback", ""))
 	_cards = ItemCards.new()
 	_cards.name = "Cards"
 	_cards.protos = protos
+	_cards.belt_footprints = true
 	_cards.contact = true
 	_cards.casts_shadow = false
 	_cards.render_layers = ItemCards.BELT_LAYER
@@ -739,6 +757,28 @@ func _init() -> void:
 		_cards.mv_buf_getter = mv_getter
 	add_child(_cards)
 	_apply_mode()
+
+
+func _load_playback(path: String) -> void:
+	if path == "" or native == null or not native.has_method("load_playback"):
+		return
+	if not bool(native.call("load_playback", path)):
+		push_error("--belt-v2-playback: %s is not a playback file: Belt v2 draws as ever" % path)
+		return
+	playback = true
+	draw_snap = true
+	mode = "cpu"
+	print("[playback] %s" % path)
+
+
+## (--belt-playback=live) The readings (a BeltPlaybackLive) drawn beside v2's items from now on. Before the first frame.
+func play_live(source: RefCounted) -> void:
+	if source == null or native == null or not native.has_method("set_playback_live"):
+		return
+	native.call("set_playback_live", source)
+	live = true
+	draw_snap = true
+	mode = "cpu"
 
 
 func _exit_tree() -> void:
@@ -1064,6 +1104,11 @@ func _frame_pre(line_ids: PackedInt64Array, drawn_tick: float, view: Vector4) ->
 	if native == null or _engine == null:
 		return NAN
 	_tf0 = Time.get_ticks_usec()
+	if playback:
+		native.call("set_playback_reached", playback_reached)
+		var ps: Dictionary = native.call("playback_stats")
+		if int(ps["frames"]) > 0 and int(ps["frames"]) % PLAYBACK_LOG_EVERY == 0:
+			print("[playback] %s" % ps)
 	if _first_queued and not _first_done:
 		# (the worker's first capture runs: no frame, no capture, nothing on the tables' lock from the main thread)
 		if bool(_engine.call("busy")):
@@ -1258,8 +1303,9 @@ func _mark_presented(tick := -1.0, square := Vector3(0.0, 0.0, -1.0)) -> void:
 		_present_clock.call("mark_presented", presented_tick)
 
 
-func _apply_staged_gpu(staged_ok: bool, cam: Camera3D, prep: Dictionary, wait_us: int, fallback_tick: float, fallback_sq: Vector3) -> bool:
-	if not staged_ok:
+## `cam`: the camera the frame was staged for, a frame ago with the pipeline, and it may be freed by now (hence untyped).
+func _apply_staged_gpu(staged_ok: bool, cam: Variant, prep: Dictionary, wait_us: int, fallback_tick: float, fallback_sq: Vector3) -> bool:
+	if not staged_ok or (typeof(cam) == TYPE_OBJECT and not is_instance_valid(cam)):
 		if native != null and _v2_gpu != native and native.has_method("gpu_apply_staged"):
 			native.call("gpu_apply_staged", _cards, false, 0, 0.0, 0.0)
 		_last_uploaded = false
@@ -1409,7 +1455,7 @@ func frame_begin(line_ids: PackedInt64Array, drawn_tick: float, camera: Camera3D
 			_pipe_task_ok = bool(native.call("gpu_worker_submit", line_ids, t_p1, bool(prep1["want_mv"]), int(prep1["mv_band"]), _sample_square))
 		else:
 			_pipe_task_cpp = false
-			_pipe_task = WorkerThreadPool.add_task(
+			_pipe_task = Workers.add_frame(
 				_pipe_run_gpu.bind(line_ids, t_p1, bool(prep1["want_mv"]), int(prep1["mv_band"]), _sample_square),
 				frame_nowait, "belt v2 gpu pipe")
 		_pt("add_task", tat1)
@@ -1467,7 +1513,7 @@ func frame_begin(line_ids: PackedInt64Array, drawn_tick: float, camera: Camera3D
 			_pend_gpu_ok = bool(native.call("gpu_worker_submit", line_ids, t, bool(prep["want_mv"]), int(prep["mv_band"]), _sample_square))
 		else:
 			_task_cpp = false
-			_task = WorkerThreadPool.add_task(
+			_task = Workers.add_frame(
 				_frame_run_gpu.bind(line_ids, t, bool(prep["want_mv"]), int(prep["mv_band"]), _sample_square),
 				frame_nowait, "belt v2 gpu frame")
 		_pt("add_task", tat)
@@ -1479,7 +1525,7 @@ func frame_begin(line_ids: PackedInt64Array, drawn_tick: float, camera: Camera3D
 	_last_uploaded = false
 	_task_t0 = Time.get_ticks_usec()
 	var tat := Time.get_ticks_usec()
-	_task = WorkerThreadPool.add_task(_frame_run.bind(line_ids, t), frame_nowait, "belt v2 frame")
+	_task = Workers.add_frame(_frame_run.bind(line_ids, t), frame_nowait, "belt v2 frame")
 	_pt("add_task", tat)
 	_pt("begin_total", tfb)
 

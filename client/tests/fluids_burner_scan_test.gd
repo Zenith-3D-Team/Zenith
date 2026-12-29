@@ -26,6 +26,7 @@ const MACHINES := 20  # assemblers with two fluid boxes each, working
 const INSERTERS := 40  # of which BURNERS are burner inserters; every hand moving
 const BURNERS := 6
 const RUNS := 15
+const TANK_FLOATS := 20  # a tank window's in its MultiMesh's buffer
 
 var _fails := 0
 var _unit := 1000
@@ -116,9 +117,11 @@ func _run() -> void:
 	# fluid_name(id): the test's ids 0 water, 1 crude oil.
 	w.protos.fluid_names[0] = "water"
 	w.protos.fluid_names[1] = "crude-oil"
+	w.protos.fluid_names[2] = "steam"
 	await process_frame
 	print("world: %d entities, %d fluid boxes, %d inserters (%d burner)" % [w.entities.size(), fl.size() / 6,
 		inserters.size(), burner_units.size()])
+	await _tank_windows(w, fl, tanks)
 	await _fluids(w, fl, tanks, plain)
 	await _burners(w, inserters, burner_units)
 	await _fx_scan(w, inserters)
@@ -147,15 +150,108 @@ static func _with_amount(fl: Array, u: int, amount: int) -> Array:
 	return out
 
 
-## The tank windows drawn, as sorted strings (order is the walk's, not the drawing's).
+## The tank windows drawn, as sorted strings (order is the walk's, not the drawing's), without the time their
+## glide began.
 static func _spots(fp) -> Array:
 	var out: Array = []
-	var xf: Array = fp.window_spots[0]
-	var col: Array = fp.window_spots[1]
-	for i in xf.size():
-		out.append("%s %s" % [str(xf[i]), str(col[i])])
+	var buffer: PackedFloat32Array = fp.tank_buffer
+	for at in range(0, buffer.size(), TANK_FLOATS):
+		out.append(str(buffer.slice(at, at + TANK_FLOATS - 2)))
 	out.sort()
 	return out
+
+
+## The tank window drawn for a tank at (x, y), its 20 floats, or empty. Its transform stands on the wall's axis:
+## that plus the wall's radius is where the glass is, just inside the tank's south edge.
+static func _window_at(fp, x: float, y: float) -> PackedFloat32Array:
+	var buffer: PackedFloat32Array = fp.tank_buffer
+	for at in range(0, buffer.size(), TANK_FLOATS):
+		var one := buffer.slice(at, at + TANK_FLOATS)
+		var south := one[11] + one[10] - y
+		if is_equal_approx(one[3], x) and south > 1.0 and south < 1.5:
+			return one
+	return PackedFloat32Array()
+
+
+## The part of `fl` read 24 tiles round `focus`, without unit `out`.
+static func _read_round(w, fl: Array, focus: Vector2, out: int) -> Array:
+	var part: Array = []
+	for i in range(0, fl.size(), 6):
+		var off: Vector2 = (w.entities[int(fl[i])].pos - focus).abs()
+		if int(fl[i]) != out and maxf(off.x, off.y) <= 24.0:
+			part.append_array(fl.slice(i, i + 6))
+	return part
+
+
+## N8: what a tank shows. Off without the switch; empty ones have their glass; one too far off to be read keeps its
+## level; steam is a cloud; and the shader compiles.
+func _tank_windows(w, fl: Array, tanks: Array) -> void:
+	_check(not FluidsPower.tank_windows, "tank windows are off without --tank-window=on")
+	var off = await _make_fp(w, true)
+	off.handle(_fl_msg(1, fl))
+	off._process(0.0)
+	_check(off.tank_buffer.is_empty() and off._windows == null, "off: no tank window, not even a node for them")
+	off.queue_free()
+	await process_frame
+	FluidsPower.tank_windows = true
+	var fp = await _make_fp(w, true)
+	var uniforms: Array = []
+	for u: Dictionary in (fp._windows.material_override as ShaderMaterial).shader.get_shader_uniform_list():
+		uniforms.append(str(u["name"]))
+	_check("glide" in uniforms and "frame" in uniforms, "tank_window.gdshader compiles (its uniforms: %s)" % str(uniforms))
+	var near := 0
+	var far := 0
+	for u: int in tanks:
+		var pos: Vector2 = w.entities[u].pos
+		if pos.is_equal_approx(Vector2(5.5, 8.5)):
+			near = u
+		elif pos.is_equal_approx(Vector2(69.5, 8.5)):
+			far = u
+	_check(near != 0 and far != 0, "a tank near the focus and one far from it")
+	w.set_focus(Vector2.ZERO)
+	fp.handle(_fl_msg(1, fl))
+	fp._process(0.0)
+	var one := _window_at(fp, 5.5, 8.5)
+	var linear := Color(0.2, 0.4, 1.0).srgb_to_linear()
+	_check(one.size() == TANK_FLOATS and is_equal_approx(one[17], 0.48) and is_equal_approx(one[16], 0.48),
+		"a tank first seen shows its level at once (12000 of 25000): %s" % str(one))
+	_check(one.size() == TANK_FLOATS and is_equal_approx(one[12], linear.r) and is_equal_approx(one[13], linear.g)
+		and is_equal_approx(one[14], linear.b), "in the fluid's own colour, linear")
+	# What is read round (0, 0), 24 tiles each way, without the near tank: that is empty, the far one just not read.
+	var left := _read_round(w, fl, Vector2.ZERO, near)
+	var half := _fl_msg(20, left)
+	half["part"] = 2
+	half["parts"] = 2
+	fp.handle(half)
+	fp._process(0.0)
+	one = _window_at(fp, 5.5, 8.5)
+	_check(one.size() == TANK_FLOATS and is_equal_approx(one[17], 0.48), "with a part of the fl lost no tank is called empty")
+	fp.handle(_fl_msg(2, left))
+	fp._process(0.0)
+	one = _window_at(fp, 5.5, 8.5)
+	_check(one.size() == TANK_FLOATS and one[17] == 0.0, "an empty tank keeps its window, its level going to nothing")
+	one = _window_at(fp, 69.5, 8.5)
+	_check(one.size() == TANK_FLOATS and is_equal_approx(one[17], 0.48), "a tank too far to be read keeps the level last read")
+	w.set_focus(Vector2(64.0, 0.0))
+	fp._update_windows()
+	one = _window_at(fp, 69.5, 8.5)
+	_check(one.size() == TANK_FLOATS and is_equal_approx(one[17], 0.48), "also beside it, until an fl was read there")
+	fp.handle(_fl_msg(3, _read_round(w, fl, Vector2(64.0, 0.0), far)))
+	fp._process(0.0)
+	one = _window_at(fp, 69.5, 8.5)
+	_check(one.size() == TANK_FLOATS and one[17] == 0.0, "drained while away: empty once read again")
+	w.set_focus(Vector2.ZERO)
+	fp.handle(_fl_msg(4, left + [near, 1, 2, 25000, 25000, 165]))
+	fp._process(0.0)
+	one = _window_at(fp, 5.5, 8.5)
+	_check(one.size() == TANK_FLOATS and one[19] > 1.5, "steam is drawn as a gas")
+	fp._window_chunks.clear()
+	fp.fluids = {}
+	w.entities_changed.emit(Vector2i(0, 0))
+	_check(fp._windows_dirty, "a tank placed empty gets its window at once")
+	fp.queue_free()
+	FluidsPower.tank_windows = false
+	await process_frame
 
 
 func _make_fp(w, index: bool):
@@ -241,8 +337,8 @@ func _fluids(w, fl: Array, tanks: Array, plain: Array) -> void:
 	_check(results[true][0] == results[false][0] and results[true][1] == results[false][1],
 		"index and old draw the same tank windows and pipe columns (%d)" % (results[true][0] as Array).size())
 	print("pipe columns drawn: %s" % str((results[true][0] as Array).back()))
-	_check((results[true][0] as Array).size() - 1 == 2 * CHUNKS * CHUNKS * TANKS,
-		"every tank drew its glass and level (%d)" % (results[true][0] as Array).size())
+	_check((results[true][0] as Array).size() - 1 == CHUNKS * CHUNKS * TANKS,
+		"every tank drew its window (%d)" % (results[true][0] as Array).size())
 	FluidsPower.windows_index = was_index
 	FluidsPower.tank_windows = was_tanks
 
@@ -500,6 +596,9 @@ func _fx_scan_slice_plumes_test(w) -> void:
 		"fx-scan-slice plumes=on: _scan_step() skips stone-furnace emitter and keeps thruster")
 	_check(fx_new._emitters.keys() == fx_old._emitters.keys(),
 		"fx-scan-slice plumes=on: _emitters parity with _scan()")
+	if fx_new._emitters.has(u_thru):
+		_check(fx_new._emitters[u_thru].thrust_axis.is_equal_approx(Vector3.BACK),
+			"fallback thruster sparks travel aft parallel to the deck")
 
 	# With MachinePlumes.enabled = false: both legacy emitters spawned in both paths.
 	MachinePlumes.enabled = false

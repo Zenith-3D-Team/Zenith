@@ -17,9 +17,10 @@ extends Control
 ## list are brought to it once they are laid out (J17: a window just shown has no scroll range yet,
 ## and the view stayed at the top of the tree, the furthest prerequisites).
 ##
-## From the mod's `techs` and `rs` (ui_model.gd). Clicking a technology anywhere selects it; the
-## buttons send `research` and `research_cancel`. Trigger technologies show their task ("Craft 50
-## Iron plate"), infinite ones their level and cost formula, a stopped one its kept progress.
+## From the mod's `techs` and `rs` (ui_model.gd). Clicking a technology anywhere selects it, Shift+click
+## or a double-click queues it instead; the buttons, and the red one on a queue slot under the mouse,
+## send `research` and `research_cancel`; the slot's handle drags it to another place (`research_move`).
+## Trigger technologies show their task ("Craft 50 Iron plate"), infinite ones their level and cost formula, a stopped one its kept progress.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const UiModel := preload("res://scripts/ui/factorio/ui_model.gd")
@@ -31,8 +32,11 @@ const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const CraftingPanel := preload("res://scripts/ui/factorio/crafting_panel.gd")
 const Switches := preload("res://scripts/switches.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
 
 signal close_requested
+## Something the window wouldn't do, and why, in words for the player.
+signal refused(text: String)
 
 ## Factorio's layout at 1920x1080, 100% (GUI pixels).
 const LEFT_WIDTH := 540
@@ -45,6 +49,8 @@ const BIG_CARD := Vector2(136, 200)
 const GAP := Vector2(5, 25)
 ## Lines in one gap between rows are this far apart.
 const LANE := 4
+## How many rows of successors to show under the selected technology (Factorio's tree shows four rows under Automation).
+const TREE_BELOW_ROWS := 4
 const STATE_NAMES := ["Not available", "Available", "Researched"]
 
 
@@ -110,6 +116,17 @@ var research_chain := Switches.on("--research-chain")
 ## (slot_state). Factorio's own queue takes only a technology whose prerequisites are all researched or
 ## queued, and the wiki's orange is those; --research-orange=factorio draws only them orange.
 var orange_factorio := Switches.has("--research-orange=factorio")
+## Shift+click and double-click queue a technology, and a queue slot under the mouse has its remove button and handle.
+## --research-queue-clicks=off: a click only selects.
+var queue_clicks := Switches.on("--research-queue-clicks")
+## The technology the last click selected and what it changed, for a second click that makes it a double-click.
+var _clicked := ""
+var _before_click := {}
+## Where the tree's view goes back to after a double-click (_apply_center), or null: to _center_target.
+var _center_view: Variant = null
+## tech -> when (msec) a click asked to queue it: not asked again before the queue shows it, or ASK_AGAIN_MS.
+var _asked := {}
+const ASK_AGAIN_MS := 2000
 ## M3: a recipe the technology unlocks, among its Effects, has Factorio's recipe tooltip: "<name> (Recipe)",
 ## its ingredients, crafting time, products and Total raw, then the item's own lines (Slot.info), from the hand
 ## recipe's details or the recipe's Factoriopedia page asked for as the mouse comes on it (J14's way; nothing
@@ -126,6 +143,8 @@ var _blocked := {}
 ## frame, so the first open adds no list nodes. While open, an `rs` with nothing else changed updates only
 ## the research's progress. --research-list=old: the JSON key and the list freed and made again, as before.
 var list_old := Switches.has("--research-list=old")
+## --research-tree-rows=old: only the direct successors (1 row) under the selected technology, as before.
+var tree_rows_old := Switches.has("--research-tree-rows=old")
 const PREBUILD_STEP := 12
 var _sorted_cache: Array = []
 var _sorted_key := ""
@@ -330,6 +349,50 @@ func select(tech: String) -> void:
 	_center_on(tech)
 
 
+func _slot_clicked(tech: String) -> void:
+	_clicked = tech
+	_before_click = {"selected": selected, "history": _history.duplicate(), "at": _history_at,
+		"view": Vector2(_tree_scroll.scroll_horizontal, _tree_scroll.scroll_vertical)}
+	select(tech)
+
+
+func _slot_input(event: InputEvent, tech: String, slot: TechSlot) -> void:
+	var mb := event as InputEventMouseButton
+	if not queue_clicks or slot.disabled or mb == null or not mb.pressed or mb.button_index != MOUSE_BUTTON_LEFT or not mb.shift_pressed:
+		return
+	slot.accept_event()
+	if not mb.double_click:
+		_queue(tech)
+
+
+func _queue(tech: String) -> void:
+	var now := Time.get_ticks_msec()
+	if can_queue(tech) and now - int(_asked.get(tech, -ASK_AGAIN_MS)) >= ASK_AGAIN_MS:
+		_asked[tech] = now
+		model.start_research(tech)
+
+
+## A double-click's second press, taken before any slot has it: the first one selected the technology, which moved
+## the tree, so another may be under the mouse by now. Puts the selection back and queues the one clicked.
+func _input(event: InputEvent) -> void:
+	var mb := event as InputEventMouseButton
+	if mb == null or not mb.pressed or _clicked == "":
+		return
+	var tech := _clicked
+	_clicked = ""
+	if not queue_clicks or not mb.double_click or mb.button_index != MOUSE_BUTTON_LEFT or not is_visible_in_tree():
+		return
+	get_viewport().set_input_as_handled()
+	if not can_queue(tech):
+		return
+	selected = _before_click["selected"]
+	_history = _before_click["history"]
+	_history_at = _before_click["at"]
+	refresh.call_deferred()
+	_center_on(selected, _before_click["view"])
+	_queue(tech)
+
+
 func go_back() -> void:
 	if _history_at > 0:
 		_history_at -= 1
@@ -349,8 +412,9 @@ func go_forward() -> void:
 ## Brings a technology into view in the tree (in the middle) and in the list. Tried again over the
 ## next frames until it holds: the window just shown (or the tree just rebuilt) isn't laid out, and a
 ## scroll set before its range is known is clamped to the top.
-func _center_on(tech: String) -> void:
+func _center_on(tech: String, view: Variant = null) -> void:
 	_center_target = tech
+	_center_view = view
 	_center_frames = CENTER_FRAMES
 	set_process(true)
 
@@ -375,19 +439,22 @@ func _apply_center() -> bool:
 	if s != null and is_instance_valid(s) and _tree_scroll.size.x > 0.0:
 		var c: Vector2 = (s as Control).position + (s as Control).size * 0.5
 		var room := (_tree.size - _tree_scroll.size).max(Vector2.ZERO)
-		var want := (c - _tree_scroll.size * 0.5).clamp(Vector2.ZERO, room)
+		var want: Vector2 = (c - _tree_scroll.size * 0.5 if _center_view == null else _center_view as Vector2).clamp(Vector2.ZERO, room)
 		_tree_scroll.scroll_horizontal = int(want.x)
 		_tree_scroll.scroll_vertical = int(want.y)
 		held = absi(_tree_scroll.scroll_horizontal - int(want.x)) <= 1 and absi(_tree_scroll.scroll_vertical - int(want.y)) <= 1 \
 			and _tree.size.y >= _tree.custom_minimum_size.y - 1.0
 	var l = _slots.get(tech)
-	if l != null and is_instance_valid(l) and (l as Control).is_visible_in_tree():
+	if _center_view == null and l != null and is_instance_valid(l) and (l as Control).is_visible_in_tree():
 		_list_scroll.ensure_control_visible(l)
 	return held
 
 
 func refresh() -> void:
 	_blocked.clear()
+	for t: String in _asked.keys():
+		if _place(t) > 0:
+			_asked.erase(t)
 	# Closed, it waits for open(), which refreshes: research progress (`rs`) comes about once a second
 	# and rebuilding the tree each time cost ~9 ms on the main thread (D6).
 	if not is_inside_tree() or not visible:
@@ -471,6 +538,18 @@ func queue_refusal(tech: String) -> String:
 	if _queued().size() + missing.size() + 1 > QUEUE_SLOTS:
 		return "Research queue full"
 	return ""
+
+
+## Whether `tech` is one Start research / Add to queue is offered for: not researched, not queued, and not a
+## trigger technology, which unlocks by doing its task, never in labs (the bridge refused one with "Can't
+## research ... yet", issue #7).
+func _offered(tech: String) -> bool:
+	var info: Dictionary = model.techs.get(tech, {})
+	return not info.is_empty() and int(info["state"]) != 2 and _place(tech) == 0 and str(info.get("trigger", "")) == ""
+
+
+func can_queue(tech: String) -> bool:
+	return _offered(tech) and queue_refusal(tech) == ""
 
 
 ## The slot `tech` is drawn with: the bridge's state (0 red, 1 yellow, 2 green), or orange
@@ -658,7 +737,8 @@ func _build_tree() -> void:
 	var margin := Kit.pxv(48, 40)
 	var view := _tree_scroll.size if _tree_scroll.size.x > 0.0 else Kit.pxv(1300, 900)
 	var layout: Dictionary = UiCore.get_instance().research_build_tree_layout(model.techs,
-		PackedStringArray(_sorted_techs()), selected, essential_only, cell, big, gap, margin, view, Kit.scale)
+		PackedStringArray(_sorted_techs()), selected, essential_only, cell, big, gap, margin, view, Kit.scale) if tree_rows_old \
+		else _tree_layout(cell, big, gap, margin, view)
 	if bool(layout.get("empty", true)):
 		_tree.custom_minimum_size = Kit.pxv(300, 60)
 		_tree.lines = []
@@ -683,6 +763,262 @@ func _build_tree() -> void:
 	_tree.queue_redraw()
 
 
+## Builds the tree layout with all prerequisites above `selected` and up to TREE_BELOW_ROWS rows of
+## successors below it, ordered by barycenter and routed with orthogonal grey lines in lanes/channels.
+func _tree_layout(cell: Vector2, big: Vector2, gap: Vector2, margin: Vector2, view: Vector2) -> Dictionary:
+	if model.techs.is_empty() or selected == "" or not model.techs.has(selected):
+		return {"empty": true}
+	var sorted := _sorted_techs()
+	var up := {selected: 0}
+	var todo: Array = [selected]
+	var head := 0
+	var max_hops := model.techs.size()
+	while head < todo.size():
+		var t := str(todo[head])
+		head += 1
+		var cur_d := int(up[t])
+		if cur_d > max_hops:
+			continue
+		var pres: Array = (model.techs[t] as Dictionary).get("prerequisites", [])
+		for p in pres:
+			var pn := str(p)
+			if not model.techs.has(pn) or not _shown(pn):
+				continue
+			var d := cur_d + 1
+			if not up.has(pn) or int(up[pn]) < d:
+				up[pn] = d
+				todo.append(pn)
+	# Successor adjacency in sorted order.
+	var children_of := {}
+	for t in sorted:
+		var tn := str(t)
+		var pres: Array = (model.techs[tn] as Dictionary).get("prerequisites", [])
+		for p in pres:
+			var pn := str(p)
+			if not children_of.has(pn):
+				children_of[pn] = []
+			(children_of[pn] as Array).append(tn)
+	var down := {selected: 0}
+	var dtodo: Array = [selected]
+	var dhead := 0
+	var dv := 0
+	var dcap := maxi(64, model.techs.size() * 8)
+	while dhead < dtodo.size() and dv < dcap:
+		var t := str(dtodo[dhead])
+		dhead += 1
+		dv += 1
+		var cur_d := int(down[t])
+		if cur_d >= TREE_BELOW_ROWS:
+			continue
+		for child in children_of.get(t, []):
+			var cn := str(child)
+			if not _shown(cn) or up.has(cn):
+				continue
+			var d := cur_d + 1
+			if not down.has(cn) or int(down[cn]) < d:
+				down[cn] = d
+				dtodo.append(cn)
+	var rows := {}
+	for t in up:
+		var r := -int(up[t])
+		if not rows.has(r):
+			rows[r] = []
+		(rows[r] as Array).append(str(t))
+	for t in down:
+		var d := int(down[t])
+		if d > 0:
+			if not rows.has(d):
+				rows[d] = []
+			(rows[d] as Array).append(str(t))
+	var order_rank := {}
+	for i in sorted.size():
+		order_rank[str(sorted[i])] = i
+	var by_rank := func(a: String, b: String) -> bool:
+		return int(order_rank.get(a, 0)) < int(order_rank.get(b, 0))
+	for r in rows:
+		(rows[r] as Array).sort_custom(by_rank)
+	var row_keys: Array = rows.keys()
+	row_keys.sort()
+	# Barycenter ordering: upward from selected, then downward from selected.
+	var x_of := {selected: 0.0}
+	var min_row := int(row_keys[0])
+	var max_row := int(row_keys[row_keys.size() - 1])
+	for r in range(-1, min_row - 1, -1):
+		if not rows.has(r):
+			continue
+		var list: Array = rows[r]
+		var mean := {}
+		for t in list:
+			var tn := str(t)
+			var sum := 0.0
+			var cnt := 0
+			for ch in children_of.get(tn, []):
+				if x_of.has(ch):
+					sum += float(x_of[ch])
+					cnt += 1
+			mean[tn] = 0.0 if cnt == 0 else sum / float(cnt)
+		list.sort_custom(func(a: String, b: String) -> bool:
+			var ma := float(mean[a])
+			var mb := float(mean[b])
+			if ma != mb:
+				return ma < mb
+			return int(order_rank.get(a, 0)) < int(order_rank.get(b, 0)))
+		for i in list.size():
+			x_of[str(list[i])] = float(i) - float(list.size() - 1) * 0.5
+	for r in range(1, max_row + 1):
+		if not rows.has(r):
+			continue
+		var list: Array = rows[r]
+		var mean := {}
+		for t in list:
+			var tn := str(t)
+			var sum := 0.0
+			var cnt := 0
+			for p in (model.techs[tn] as Dictionary).get("prerequisites", []):
+				if x_of.has(str(p)):
+					sum += float(x_of[str(p)])
+					cnt += 1
+			mean[tn] = 0.0 if cnt == 0 else sum / float(cnt)
+		list.sort_custom(func(a: String, b: String) -> bool:
+			var ma := float(mean[a])
+			var mb := float(mean[b])
+			if ma != mb:
+				return ma < mb
+			return int(order_rank.get(a, 0)) < int(order_rank.get(b, 0)))
+		for i in list.size():
+			x_of[str(list[i])] = float(i) - float(list.size() - 1) * 0.5
+	var widest := 1
+	for r in row_keys:
+		widest = maxi(widest, (rows[r] as Array).size())
+	var width := maxf(margin.x * 2.0 + float(widest) * (cell.x + gap.x) + big.x, view.x)
+	var pos_map := {}
+	var row_of := {}
+	var row_span := {}
+	var placed: Array = []
+	var y := margin.y
+	for r_val in row_keys:
+		var r := int(r_val)
+		var list: Array = rows[r]
+		var h := big.y if r == 0 else cell.y
+		var row_w := 0.0
+		for t in list:
+			row_w += (big.x if str(t) == selected else cell.x) + gap.x
+		row_w -= gap.x
+		var x := (width - row_w) * 0.5
+		for t in list:
+			var tn := str(t)
+			var sz := big if tn == selected else cell
+			var rect := Rect2(Vector2(x, y + (h - sz.y) * 0.5), sz)
+			pos_map[tn] = rect
+			row_of[tn] = r
+			placed.append({"t": tn, "rect": rect, "big": tn == selected})
+			x += sz.x + gap.x
+		row_span[r] = [y, y + h]
+		y += h + gap.y
+	var edges: Array = []
+	for tn in pos_map:
+		var rt := int(row_of[tn])
+		for p in (model.techs[tn] as Dictionary).get("prerequisites", []):
+			var pn := str(p)
+			if row_of.has(pn) and int(row_of[pn]) < rt:
+				edges.append([pn, tn, edges.size()])
+	var outs := {}
+	var ins := {}
+	for e in edges:
+		var f := str(e[0])
+		var to := str(e[1])
+		var idx := int(e[2])
+		if not outs.has(f):
+			outs[f] = []
+		(outs[f] as Array).append(idx)
+		if not ins.has(to):
+			ins[to] = []
+		(ins[to] as Array).append(idx)
+	var px16 := roundf(16.0 * Kit.scale)
+	var px12 := roundf(12.0 * Kit.scale)
+	var px1 := roundf(1.0 * Kit.scale)
+	var px_lane := roundf(float(LANE) * Kit.scale)
+	var step := float(maxi(2, roundi(4.0 * Kit.scale)))
+	var spread := func(rect: Rect2, i: int, n: int) -> float:
+		if n <= 1:
+			return roundf(rect.get_center().x)
+		var room := minf(rect.size.x - px16, px12 * float(n - 1))
+		return roundf(rect.get_center().x - room * 0.5 + room * float(i) / float(n - 1))
+	var exit_x: Array = []
+	var entry_x: Array = []
+	exit_x.resize(edges.size())
+	entry_x.resize(edges.size())
+	for f in outs:
+		var vec: Array = outs[f]
+		vec.sort_custom(func(a: int, b: int) -> bool:
+			return (pos_map[edges[a][1]] as Rect2).get_center().x < (pos_map[edges[b][1]] as Rect2).get_center().x)
+		var rect: Rect2 = pos_map[f]
+		for i in vec.size():
+			exit_x[int(vec[i])] = spread.call(rect, i, vec.size())
+	for to in ins:
+		var vec: Array = ins[to]
+		vec.sort_custom(func(a: int, b: int) -> bool:
+			return (pos_map[edges[a][0]] as Rect2).get_center().x < (pos_map[edges[b][0]] as Rect2).get_center().x)
+		var rect: Rect2 = pos_map[to]
+		for i in vec.size():
+			entry_x[int(vec[i])] = spread.call(rect, i, vec.size())
+	var lane_count := {}
+	var get_lane := func(r: int) -> float:
+		var top: float = float(row_span[r - 1][1]) if row_span.has(r - 1) else float(row_span[r][0]) - gap.y
+		var bottom := float(row_span[r][0])
+		var room := maxi(1, int((bottom - top - px_lane * 2.0) / maxf(1.0, px_lane)) + 1)
+		var k := int(lane_count.get(r, 0))
+		lane_count[r] = k + 1
+		return roundf(top + px_lane + px_lane * float(k % room)) + 0.5
+	var used_channels: Array = []
+	var lines: Array = []
+	for e in edges:
+		var a: Rect2 = pos_map[e[0]]
+		var b: Rect2 = pos_map[e[1]]
+		var ra := int(row_of[e[0]])
+		var rb := int(row_of[e[1]])
+		var idx := int(e[2])
+		var x0 := float(exit_x[idx]) + 0.5
+		var x1 := float(entry_x[idx]) + 0.5
+		var pts := PackedVector2Array([Vector2(x0, a.position.y + a.size.y)])
+		if rb == ra + 1:
+			var ly: float = get_lane.call(rb)
+			pts.append(Vector2(x0, ly))
+			pts.append(Vector2(x1, ly))
+			pts.append(Vector2(x1, b.position.y))
+		else:
+			var y1: float = get_lane.call(ra + 1)
+			var y2: float = get_lane.call(rb)
+			var channel := x1
+			for k in 400:
+				var sign := 1.0 if k % 2 == 1 else -1.0
+				var cx := x1 + ceilf(float(k) * 0.5) * step * sign
+				var free_x := true
+				for pk in pos_map:
+					var pr := int(row_of[pk])
+					if pr > ra and pr < rb:
+						var grown: Rect2 = (pos_map[pk] as Rect2).grow(px1)
+						if grown.has_point(Vector2(cx, (pos_map[pk] as Rect2).get_center().y)):
+							free_x = false
+							break
+				if free_x:
+					for u in used_channels:
+						if absf(float(u[0]) - cx) < step * 0.5 and not (int(u[2]) <= ra or int(u[1]) >= rb):
+							free_x = false
+							break
+				if free_x:
+					channel = roundf(cx) + 0.5
+					break
+			used_channels.append([channel, ra, rb])
+			pts.append(Vector2(x0, y1))
+			pts.append(Vector2(channel, y1))
+			pts.append(Vector2(channel, y2))
+			pts.append(Vector2(x1, y2))
+			pts.append(Vector2(x1, b.position.y))
+		lines.append(pts)
+	return {"empty": false, "placed": placed, "lines": lines, "min_size": Vector2(width, maxf(y + margin.y, view.y))}
+
+
 ## The search finds a technology by its name or by what it unlocks.
 func _matches(t: String, query: String) -> bool:
 	return UiCore.get_instance().research_matches(model.techs, t, query, title_of(t), Kit.recipe_name)
@@ -704,7 +1040,8 @@ func required_by(t: String) -> Array:
 func _tech_slot(t: String) -> TechSlot:
 	var s := TechSlot.new()
 	_fill_slot(s, t)
-	s.pressed.connect(select.bind(t))
+	s.pressed.connect(_slot_clicked.bind(t))
+	s.gui_input.connect(_slot_input.bind(t, s))
 	return s
 
 
@@ -732,8 +1069,8 @@ func _fill_slot(s: TechSlot, t: String) -> void:
 	if max_level == -1:
 		s.level_range = "%d - ∞" % s.level
 	if list_old:
-		s.tip_lines = _cost_lines(info)
-		s.tip_lines.append(["Click: select", "", Kit.DISABLED_TEXT])
+		var costs := _cost_lines(info)
+		s.tip_fn = func() -> Array: return costs + _click_lines(t)  # (what a click does changes with the queue)
 	else:
 		s.tip_lines = []
 		s.tip_fn = _slot_tip.bind(t)
@@ -743,7 +1080,14 @@ func _fill_slot(s: TechSlot, t: String) -> void:
 func _slot_tip(t: String) -> Array:
 	var info: Dictionary = model.techs.get(t, {})
 	var lines: Array = _cost_lines(info) if info.has("ingredients") else []
-	lines.append(["Click: select", "", Kit.DISABLED_TEXT])
+	lines.append_array(_click_lines(t))
+	return lines
+
+
+func _click_lines(t: String) -> Array:
+	var lines := [["Click: select", "", Kit.DISABLED_TEXT]]
+	if queue_clicks and can_queue(t):
+		lines.append(["Shift+click or double-click: add to queue", "", Kit.DISABLED_TEXT])
 	return lines
 
 
@@ -803,6 +1147,24 @@ static func _time_text(seconds: float) -> String:
 	return "%dh %dm" % [s / 3600, (s % 3600) / 60]
 
 
+## Puts a queued technology where `to_tech` is in the queue ("": last), as Factorio's handle does, unless one would
+## come before what it needs. By names: the queue may have changed while the mouse was held.
+func move_in_queue(tech: String, to_tech: String) -> void:
+	var order: Array = model.queue_order()
+	var to := order.find(to_tech) + 1 if to_tech != "" else order.size()
+	if to < 1 or not order.has(tech):
+		return
+	order.erase(tech)
+	order.insert(to - 1, tech)
+	for i in order.size():
+		for pre in (model.techs.get(order[i], {}) as Dictionary).get("prerequisites", []):
+			if model.techs.has(pre) and int(model.techs[pre]["state"]) != 2 and not order.slice(0, i).has(pre):
+				var said := LocaleNames.core_text("gui-technology-queue.cannot-move-because-of-prerequisite")
+				refused.emit(said if said != "" else "%s needs %s first" % [title_of(str(order[i])), title_of(str(pre))])
+				return
+	model.move_research(tech, to)
+
+
 ## Factorio's queue: seven technology slots, the first being researched; empty places dark.
 func _refresh_queue() -> void:
 	var sig := JSON.stringify([model.research, model.research_queue, selected, model.techs.size()])
@@ -824,6 +1186,7 @@ func _refresh_queue() -> void:
 	for q in model.research_queue:
 		if not queued.has(str(q)) and model.techs.has(str(q)):
 			queued.append(str(q))
+	var takes := func(_at: Vector2, data: Variant) -> bool: return data is Dictionary and data.has("queue_tech")
 	for i in QUEUE_SLOTS:
 		if i < queued.size():
 			var t: String = queued[i]
@@ -832,6 +1195,9 @@ func _refresh_queue() -> void:
 			s.set_meta("tech", t)
 			s.set_pressed_no_signal(t == selected)
 			s.set_progress(model.research_progress if t == model.research else -1.0, _place(t))
+			if queue_clicks:
+				s.add_remove_button("Cancel research" if t == model.research else "Remove from queue", model.cancel_research.bind(t))
+				s.add_drag_handle(takes, func(_at: Vector2, data: Variant) -> void: move_in_queue(str(data["queue_tech"]), t))
 			_queue_box.add_child(s)
 		else:
 			var empty := Panel.new()
@@ -841,7 +1207,7 @@ func _refresh_queue() -> void:
 			st.border_color = Color8(20, 20, 20)
 			st.set_border_width_all(Kit.px(2))
 			empty.add_theme_stylebox_override("panel", st)
-			empty.mouse_filter = Control.MOUSE_FILTER_IGNORE
+			empty.set_drag_forwarding(Callable(), takes, func(_at: Vector2, data: Variant) -> void: move_in_queue(str(data["queue_tech"]), ""))
 			_queue_box.add_child(empty)
 
 
@@ -967,10 +1333,8 @@ func _refresh_details() -> void:
 		var cancel := _dialog_button("Cancel research" if place == 1 else "Remove from queue", "FRedButton")
 		cancel.pressed.connect(func() -> void: model.cancel_research(selected))
 		buttons.add_child(cancel)
-	# A trigger technology unlocks by doing its task, never in labs: Factorio shows no button for it
-	# (the bridge refused one with "Can't research ... yet", issue #7).
 	# One whose prerequisites aren't researched takes the missing ones into the queue first (L12).
-	if state != 2 and place == 0 and str(info.get("trigger", "")) == "":
+	if _offered(selected):
 		var start := _dialog_button("Start research" if model.research == "" else "Add to queue", "")
 		var why := queue_refusal(selected)
 		start.disabled = why != ""

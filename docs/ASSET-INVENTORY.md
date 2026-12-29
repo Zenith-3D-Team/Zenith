@@ -1,8 +1,8 @@
 # Asset Inventory: 2D Sprites → 3D Models
 
-Every visible Factorio entity that needs a 3D model, grouped into **families** so tier variants share meshes where possible. Prototypes come from **Factorio 2.1.23** (base game, Space Age, Elevated Rails). Authoritative tracker status lives in [docs/tracker/models.json](tracker/models.json).
+Every visible Factorio entity that needs a 3D model, grouped into **families** so tier variants share meshes where possible. Prototypes come from **Factorio 2.1.23** (base game, Space Age, Elevated Rails). The current status per model is kept in the working repo (`docs/tracker/models.json`, not published).
 
-For conventions and the Blender/glTF pipeline, see [PLAN.md §6](PLAN.md#6-converting-the-2d-sprites-into-3d-models), [MODELLERS.md](MODELLERS.md), and `client/assets/models/README.md`.
+For conventions and the Blender/glTF pipeline, see [PLAN.md §6](PLAN.md#6-converting-the-2d-sprites-into-3d-models), the [model pack standard](MODEL-PACK-STANDARD.md), and `client/assets/models/README.md`.
 
 ## Built-in pack counts
 
@@ -10,8 +10,8 @@ For conventions and the Blender/glTF pipeline, see [PLAN.md §6](PLAN.md#6-conve
 |---|---|---:|---|
 | **FUE5 (Adapted)** | Textured PBR models converted from FUE5 (`CC BY-NC-SA 3.0`, `fue5.py` + `bake_fue5_pbr.py`) | **142** | Highest default priority among built-ins; covers 39+ base machines, belts, pipes, walls, rail signals, inserters & robots |
 | **Wube3DP (Adapted)** | Scaled, sprite-matched models from Wube printables (`CC BY-NC`, `wube.py` + `bake_pbr.py`) | **94** | Character, biters, spitters, assembler-1, chests, drill, furnaces, belts, inserters, walls |
-| **Placeholders** | Sprite-matched procedural Blender models covering every base & Space Age family | **575** | `377` entity/variant `.glb`s + `198` `items/` meshes (`3D` items on belts/ground) |
-| **Total built-in** | Shipped across `client/assets/models/packs/` | **811** | Plus **Factorio** runtime 2D sprite pack & optional Vasillo **Zenith.zip** PBR pack |
+| **Placeholders** | Sprite-matched procedural Blender models covering every base & Space Age family | **741** | `499` entity/variant `.glb`s + `33` `decoratives/` + `209` `items/` meshes (`3D` items on belts/ground) |
+| **Total built-in** | Shipped across `client/assets/models/packs/` | **977** | Plus **Factorio** runtime 2D sprite pack & optional Vasillo **Zenith.zip** PBR pack |
 
 Every family has a dedicated model except `crude-oil` (still an unchecked blockout). Motion uses either separate shader-driven `anim_*` objects, single-action baked glTF skeletal animations, shader vertex rigs (creatures/character), or mod-driven aims/positions (`turrets.gd`, `collectors.gd`, `inserter_arms.gd`).
 
@@ -32,10 +32,11 @@ Every family has a dedicated model except `crude-oil` (still an unchecked blocko
 | Family | Prototypes | Models | Animation / Drawing Technique | Status |
 |---|---|---|---|---|
 | Character | `character` | 1 rig + gun, corpse | Wube printable rig: idle, run (4.77 tiles/loop), mine, shoot, flashlight | animated |
+| Mech armour | `character-mech-armor` | 1 rig, 3,904 triangles | 11 joints, masked player enamel, 1024² PBR maps, walk and flight | animated |
 | Transport belt | `transport-belt`, `fast-`, `express-` | Straight, L/R curves | Shader-scrolling `belt_surface` slats/chevrons + tier paint (FUE5 adapted pack also covered) | in-client *(FUE5 unverified in-window)* |
 | Underground belt | `underground-belt`, `fast-`, `express-` | Entrance, exit | Inner belt scrolls + tier paint (Wube3DP + FUE5 adapted) | in-client |
 | Splitter | `splitter`, `fast-`, `express-` | 1 (+ FUE5 4 tiers) | Scrolling belts + 32-frame gear/crank animation (`fue5.py` adapted overlap 0.76–0.87; ours 0.79–0.92) | in-client |
-| Inserters | `burner-`, `inserter`, `long-handed-`, `fast-`, `bulk-inserter` | Direction bases + arm kits | Arm stretches between shoulder and mod hand target (`FUE5` uses rigged arm pack, watermarked textures) | animated *(FUE5 blockout)* |
+| Inserters | `burner-`, `inserter`, `long-handed-`, `fast-`, `bulk-inserter` | Direction bases + arm kits | Arm stretches between shoulder and mod hand target (`FUE5` uses its rigged arm in flat colours: its watermarked pictures aren't used) | animated *(FUE5 blockout)* |
 | Chests | `wooden-chest`, `iron-chest`, `steel-chest` | 3 | Static (`FUE5` default, `Wube3DP` 0.95–0.97 fallback) | in-client |
 | Mining drills | `burner-mining-drill`, `electric-mining-drill` | 2 (direction variants + `-wet`) | Auger spin, burner rocker gears/rod/fire (`FUE5` electric drill default, `Wube3DP` fallback) | modelled |
 | Furnaces | `stone-furnace`, `steel-furnace` | 2 | Animated burner fire glow (`FUE5` default, `Wube3DP` fallback) | in-client |
@@ -43,15 +44,16 @@ Every family has a dedicated model except `crude-oil` (still an unchecked blocko
 | Steam power | `offshore-pump`, `boiler`, `steam-engine` | 3 (direction bases) | Boiler fire, flywheel spin, pump pistons (`FUE5` boiler & steam engine default) | in-client |
 | Electric poles | `small-`, `medium-`, `big-electric-pole`, `substation` | 4 | Catenary wires attached to prototype insulators (`FUE5` default, `Wube3DP` small pole fallback) | modelled *(FUE5 wire pins unverified)* |
 | Pipes | `pipe`, `pipe-to-ground` | 16 shapes (+ windows) + 4 dirs | Connection bitmask (`extra.pc`) selects shape & window/cover (`Wube3DP` + `FUE5` 17-piece kit) | in-client |
-| Lab | `lab` | 1 | Activity pulse (`FUE5` default; glow restoration pending) | in-client |
+| Lab | `lab` | 1 | Glazed dome with research carousel (Placeholders default, FUE5 selectable) | in-client |
 | Gun turret | `gun-turret` | 1 | Aims toward mod turret target, folds/recoils, muzzle flash (`FUE5` default) | textured |
 | Wall & gate | `stone-wall`, `gate` | Neighbor shapes + fill + gate | Bitmask wall joins + proximity-opening gate (`Wube3DP` + `FUE5` 21-piece kit) | in-client |
 | Car | `car` | 1 | Orientation + turret gun tracks aim (`vehicles.py`) | textured |
 | Ores | `iron-ore`, `copper-ore`, `coal`, `stone` | 4 rock sets (3 richness stages) | Scattered/tiered instances by tile ore count | in-client |
-| Trees | `tree-01` … `tree-09` (+ colour variants) | 9 | Shader leaf-card crowns (`tree_looks.json` tints/grain) | in-client |
+| Trees | `tree-01` … `tree-09` (+ colour variants) | 9 | Shader leaf-card crowns (`nature_looks.json` tints/grain) | in-client |
 | Dead trees | `dead-dry-hairy-tree`, `dead-grey-trunk`, `dead-tree-desert`, `dry-hairy-tree`, `dry-tree` | 5 | Static trunk/branch meshes | textured |
-| Rocks | `big-rock`, `huge-rock`, `big-sand-rock` | 3 | Static meshes | in-client |
-| Cliffs | `cliff` (+ `vulcanus`, `gleba`, `fulgora`) | 5 piece families (with variants) | Oriented block-wall system (`cliff_wall.gd`; planet variants blockout) | textured |
+| Rocks | `big-rock`, `huge-rock`, `big-sand-rock` | 3 | PBR outcrops with shared sediment maps | in-client |
+| Decorative stones | `medium-rock`, `small-rock`, `tiny-rock`, `medium-sand-rock`, `small-sand-rock` | 5 | Instanced fragments in Placeholders | in-client |
+| Cliffs | `cliff` (+ `vulcanus`, `gleba`, `fulgora`) | 5 piece families (with variants) | Nauvis: joining PBR sections in Placeholders, or one generated wall (`cliff_wall.gd`, off by default); planet variants blockout | textured |
 | Fish | `fish` | 1 | Subtle tail sway | in-client |
 | Biters | `small-`, `medium-`, `big-`, `behemoth-biter` | Rigged body + attack + 4 corpses | Wube3DP mesh scaled/tinted per tier; shader limb walk + corpse poses | animated |
 | Spitters | `small-`, `medium-`, `big-`, `behemoth-spitter` | Rigged body + attack + 4 corpses | As biters | animated |
@@ -117,7 +119,10 @@ Every family has a dedicated model except `crude-oil` (still an unchecked blocko
 | Gleba flora | `yumako-tree`, `jellystem`, `boompuff`, `cuttlepop`, `funneltrunk`, `hairyclubnub`, `lickmaw`, `slipstack`, `stingfrond`, `sunnycomb`, `teflilly`, `water-cane`, `copper/iron-stromatolite` | 14 | Static meshes (wind shader pending) | textured |
 | Gleba enemies | `wriggler-`, `strafer-`, `stomper-pentapod`, `stomper-shell`, `gleba-spawner` (`-small`) | Wriggler, 3 strafers, 3 stompers, shells, 2 spawners + corpse | IK walking legs, shader wriggle, swelling spawners | animated *(mock)* |
 | Aquilo | `lithium-iceberg-big/huge`, `lithium-brine`, `fluorine-vent` | 4 | Static meshes | in-client |
-| Asteroids | `small/medium/big/huge` × `metallic/carbonic/oxide/promethium-asteroid` | 16 | Tumble rotation | textured |
+| Asteroids | `small/medium/big/huge` x `metallic/carbonic/oxide/promethium-asteroid` | 16 | Tumbling PBR bodies with one surface each | in-client |
+| Asteroid chunks | `<composition>-asteroid-chunk.glb` and `items/<composition>-asteroid-chunk.glb` | 4 + 4 | Centred debris for drift and collector claws, flat bases for belts | in-client |
+
+After generic model and item exports, run `python tools/model_art/asteroid_family.py` for orbital bodies and chunks, then `python tools/models/nature/surface_rocks.py` for the 18 planetary outcrops. The Nauvis pack builder also generates the five decorative stones. Both standalone exporters accept `--out` for staging.
 
 ---
 
@@ -125,6 +130,7 @@ Every family has a dedicated model except `crude-oil` (still an unchecked blocko
 
 | Element | How the client draws it |
 |---|---|
+| Planets from orbit | Five rotating spheres in `space_sky.gdshader` with surface and cloud maps from the local install |
 | Terrain & player floors | Factorio install tile textures (`stone-path`, `concrete`, space foundation) + coastal/water shaders (or pack `tiles/` overrides) |
 | Decoratives & grass | Factorio sprite-sheet MultiMesh batches (`decoratives.gd`), or pack-provided 3D `.glb`/2D `decoratives/` overrides |
 | Items on belts/ground/hands | **198** 3D item meshes in `Placeholders` (`items/`) + Factorio icon cards for everything else / distant belts |

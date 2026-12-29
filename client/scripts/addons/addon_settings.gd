@@ -18,6 +18,7 @@ extends RefCounted
 signal changed(id: String, value: Variant)
 
 const Settings := preload("res://scripts/menu/settings.gd")
+const SettingTypes := preload("res://scripts/menu/setting_types.gd")
 const Switches := preload("res://scripts/switches.gd")
 const TYPES := ["bool", "number", "choice", "text"]
 
@@ -72,6 +73,8 @@ func add(id: String, type: String, default: Variant, label: String, options := {
 			def["default"] = str(default)
 	_defs[id] = def
 	_cache.erase(id)
+	if _host != null:
+		_host.settings_declared()
 	return value(id)
 
 
@@ -153,7 +156,8 @@ func section() -> String:
 static func _clean(def: Dictionary, v: Variant) -> Variant:
 	match str(def["type"]):
 		"bool":
-			return bool(v) if (v is bool or v is int or v is float) else bool(def["default"])
+			var on: Variant = SettingTypes.as_like(v, true)
+			return on if on != null else bool(def["default"])
 		"number":
 			var f := float(v) if (v is int or v is float or (v is String and (v as String).is_valid_float())) else float(def["default"])
 			f = clampf(f, float(def["min"]), float(def["max"]))

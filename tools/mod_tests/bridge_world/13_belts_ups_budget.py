@@ -40,8 +40,12 @@ for sw in ("bs_budget_yield", "budget_account", "spread_bursts"):
     check(sw in list(bu_perf.ORDER.values()), f"perf.lua: {sw} listed in ORDER")
 
 # 2. effective_far_tier() across rate 0/1/2/3, explicit overrides, and switch-off.
+# (With view_pace 3, as before it: what call_pace's own levels cut. The default, belts on screen kept: 86_view_pace.py.)
+bu_view_pace = bu_opts.OPTIONS.view_pace
+bu_opts.OPTIONS.view_pace = 3
 bu_set_perf()
 g.storage.f3d_bs = None
+bu_opts.mark_dirty()
 bu_opts.read_options()
 # A healthy budget (DEFAULT 300): under call_pace a budget <= 160 raises the pace level by itself
 # (budget.pressure(), belt_sim_options.pace_level), so rate 0 alone is only "rate 0" at full budget.
@@ -176,6 +180,8 @@ cp_helpers = lua.eval("""function()
   local O = package.loaded["scripts.belt_sim_options"]
   local B = package.loaded["scripts.budget"]
   storage.f3d_perf = { call_pace = true }
+  local keep = O.OPTIONS.edge_keep
+  O.OPTIONS.edge_keep = 0  -- (as before it; the edge kept at levels 2 and 3: 56_belt_edge_flow.py)
   local function snap(rl, bud)
     storage.f3d.rate = rl > 0 and rl or nil
     B.set({ u = bud })
@@ -189,6 +195,7 @@ cp_helpers = lua.eval("""function()
   local r3 = snap(3, 30)
   storage.f3d_perf = { call_pace = false }
   local off = snap(3, 30)
+  O.OPTIONS.edge_keep = keep
   storage.f3d.rate = nil
   storage.f3d_perf = nil
   return { r0, r1, r2, r3, off }
@@ -414,6 +421,8 @@ send({"t": "focus", "x": fixed(bu_saved_focus[0]), "y": fixed(bu_saved_focus[1])
 g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": bu_saved_detail_r})
 g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": bu_saved_detail_i})
 g.storage.f3d_bs = None
+bu_opts.OPTIONS.view_pace = bu_view_pace
+bu_opts.mark_dirty()
 bu_opts.read_options()
 bu_set_perf()
 bu_bs.reset()

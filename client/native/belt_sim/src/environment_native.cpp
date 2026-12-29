@@ -374,75 +374,296 @@ PackedFloat32Array EnvironmentNative::fp_pack_no_power_icons(const PackedVector2
 	return out;
 }
 
-Array EnvironmentNative::fp_pack_tank_windows(const PackedVector2Array &p_pos, const PackedFloat32Array &p_tops,
-		const PackedFloat32Array &p_faces, const PackedFloat32Array &p_ghs,
-		const PackedFloat32Array &p_amounts, const PackedFloat32Array &p_caps,
-		const PackedColorArray &p_fluid_cols, double p_win_w, double p_win_h, double p_win_mid) const {
-	int64_t n = p_pos.size();
-	n = std::min(n, p_tops.size());
-	n = std::min(n, p_faces.size());
-	n = std::min(n, p_ghs.size());
-	n = std::min(n, p_amounts.size());
-	n = std::min(n, p_caps.size());
-	n = std::min(n, p_fluid_cols.size());
-
-	TypedArray<Transform3D> xforms;
-	PackedColorArray colors;
-	if (n <= 0) {
-		Array empty_res;
-		empty_res.append(xforms);
-		empty_res.append(colors);
-		return empty_res;
+// The frame and glass of a storage tank's window for shaders/tank_window.gdshader, which bends it round the
+// tank: [vertices, normals, uvs, uv2s, indices]. Vertex xy: shares of the glass's half size, z: tiles out of
+// the wall; uv: tiles further out along the wall (the frame's width); uv2.x: 0 glass, 1 the frame's front,
+// 2 its sides.
+Array EnvironmentNative::fp_build_tank_window_mesh(double p_frame, double p_proud, double p_behind) const {
+	constexpr int SEGS = 6; // across the glass, so it follows the wall
+	constexpr float GLASS_OUT = 0.012f;
+	const float f = (float)p_frame;
+	const float out_z = (float)p_proud;
+	const float back_z = -(float)p_behind;
+	struct Edge {
+		float share;
+		float more;
+	};
+	Edge xs[SEGS + 3];
+	xs[0] = { -1.0f, -f };
+	for (int i = 0; i <= SEGS; i++) {
+		xs[i + 1] = { -1.0f + 2.0f * (float)i / (float)SEGS, 0.0f };
 	}
+	xs[SEGS + 2] = { 1.0f, f };
+	const Edge ys[4] = { { -1.0f, -f }, { -1.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, f } };
 
-	const Vector2 *pp = p_pos.ptr();
-	const float *tp = p_tops.ptr();
-	const float *fp = p_faces.ptr();
-	const float *gp = p_ghs.ptr();
-	const float *ap = p_amounts.ptr();
-	const float *cp = p_caps.ptr();
-	const Color *fcp = p_fluid_cols.ptr();
-
-	std::vector<Transform3D> xf_vec;
-	std::vector<Color> col_vec;
-	xf_vec.reserve((size_t)n * 2);
-	col_vec.reserve((size_t)n * 2);
-
-	const Color bg_col(0.08f, 0.09f, 0.1f, 1.0f);
-	const Color white(1.0f, 1.0f, 1.0f, 1.0f);
-
-	for (int64_t i = 0; i < n; i++) {
-		const double cap = std::max((double)cp[i], 1.0);
-		const double fill = clampd((double)ap[i] / cap, 0.0, 1.0);
-		const double top = (double)tp[i];
-		const double face = (double)fp[i];
-		const double middle = top * p_win_mid;
-		const double sw = p_win_w;
-		const double sh = std::min(p_win_h, top * 0.6);
-		const Vector3 at(pp[i].x, (float)(middle + (double)gp[i]), (float)face);
-
-		xf_vec.push_back(Transform3D(Basis::from_scale(Vector3((float)(sw + 0.08), (float)(sh + 0.08), 0.03f)), at));
-		col_vec.push_back(bg_col);
-
-		if (fill > 0.0) {
-			const double h = sh * fill;
-			xf_vec.push_back(Transform3D(Basis::from_scale(Vector3((float)sw, (float)h, 0.03f)),
-					at + Vector3(0.0f, (float)((h - sh) * 0.5), 0.012f)));
-			col_vec.push_back(fcp[i].lerp(white, 0.08f));
+	PackedVector3Array verts;
+	PackedVector3Array norms;
+	PackedVector2Array uvs;
+	PackedVector2Array uv2s;
+	PackedInt32Array idx;
+	// Four corners round a face, in either order: turned clockwise seen from `n`, Godot's front.
+	auto quad = [&](const Edge *ex, const Edge *ey, const float *ez, const Vector3 &n, float part) {
+		const int32_t base = (int32_t)verts.size();
+		Vector3 at[4];
+		for (int k = 0; k < 4; k++) {
+			at[k] = Vector3(ex[k].share + ex[k].more, ey[k].share + ey[k].more, ez[k]);
+			verts.push_back(Vector3(ex[k].share, ey[k].share, ez[k]));
+			norms.push_back(n);
+			uvs.push_back(Vector2(ex[k].more, ey[k].more));
+			uv2s.push_back(Vector2(part, 0.0f));
+		}
+		const bool counter = (at[1] - at[0]).cross(at[2] - at[0]).dot(n) > 0.0f;
+		const int32_t order[6] = { 0, counter ? 2 : 1, counter ? 1 : 2, 0, counter ? 3 : 2, counter ? 2 : 3 };
+		for (int32_t o : order) {
+			idx.push_back(base + o);
+		}
+	};
+	auto facing = [&](int x, int y, float z, float part) {
+		const Edge ex[4] = { xs[x], xs[x + 1], xs[x + 1], xs[x] };
+		const Edge ey[4] = { ys[y], ys[y], ys[y + 1], ys[y + 1] };
+		const float ez[4] = { z, z, z, z };
+		quad(ex, ey, ez, Vector3(0, 0, 1), part);
+	};
+	auto level_side = [&](int x, int y, float z0, float z1, float ny) { // along x, facing up or down
+		const Edge ex[4] = { xs[x], xs[x + 1], xs[x + 1], xs[x] };
+		const Edge ey[4] = { ys[y], ys[y], ys[y], ys[y] };
+		const float ez[4] = { z0, z0, z1, z1 };
+		quad(ex, ey, ez, Vector3(0, ny, 0), 2.0f);
+	};
+	auto upright_side = [&](int x, int y, float z0, float z1, float nx) { // along y, facing left or right
+		const Edge ex[4] = { xs[x], xs[x], xs[x], xs[x] };
+		const Edge ey[4] = { ys[y], ys[y + 1], ys[y + 1], ys[y] };
+		const float ez[4] = { z0, z0, z1, z1 };
+		quad(ex, ey, ez, Vector3(nx, 0, 0), 2.0f);
+	};
+	constexpr int CELLS = SEGS + 2;
+	for (int x = 0; x < CELLS; x++) {
+		const bool side = x == 0 || x == CELLS - 1;
+		for (int y = 0; y < 3; y++) {
+			const bool glass = !side && y == 1;
+			facing(x, y, glass ? GLASS_OUT : out_z, glass ? 0.0f : 1.0f);
+		}
+		level_side(x, 0, back_z, out_z, -1.0f);
+		level_side(x, 3, back_z, out_z, 1.0f);
+		if (!side) {
+			level_side(x, 1, GLASS_OUT, out_z, 1.0f);
+			level_side(x, 2, GLASS_OUT, out_z, -1.0f);
 		}
 	}
-
-	const int64_t out_n = (int64_t)xf_vec.size();
-	xforms.resize(out_n);
-	colors.resize(out_n);
-	Color *cw = colors.ptrw();
-	for (int64_t i = 0; i < out_n; i++) {
-		xforms[i] = xf_vec[(size_t)i];
-		cw[i] = col_vec[(size_t)i];
+	for (int y = 0; y < 3; y++) {
+		upright_side(0, y, back_z, out_z, -1.0f);
+		upright_side(CELLS, y, back_z, out_z, 1.0f);
 	}
+	upright_side(1, 1, GLASS_OUT, out_z, 1.0f);
+	upright_side(CELLS - 1, 1, GLASS_OUT, out_z, -1.0f);
+
 	Array out;
-	out.append(xforms);
-	out.append(colors);
+	out.append(verts);
+	out.append(norms);
+	out.append(uvs);
+	out.append(uv2s);
+	out.append(idx);
+	return out;
+}
+
+// Where a window goes on a tank's model nobody measured by hand: the wall seen from the south (+z), turned by
+// `p_turn`. [the wall's distance south of the middle, its radius, the window's middle height, half its glass's
+// width and height], in Factorio's proportions of the wall (its picture's glass: 0.56 of the wall's height, half
+// as wide as high, just over the wall's middle); empty without an upright wall of half a tile.
+PackedFloat32Array EnvironmentNative::fp_measure_tank_wall(const Array &p_surfaces, const Basis &p_turn) const {
+	constexpr int ROWS = 48;
+	constexpr double ROW = 0.05;
+	constexpr int COLS = 3;
+	constexpr double SIDE = 0.2;
+	constexpr double SAME_WALL = 0.04;
+	constexpr double FLAT_RADIUS = 50.0;
+	constexpr int64_t VERTEX = 0; // Mesh::ARRAY_VERTEX, ARRAY_INDEX
+	constexpr int64_t INDEX = 12;
+	constexpr double NOTHING = -1e9;
+	const double cols[COLS] = { -SIDE, 0.0, SIDE };
+	double reach[COLS][ROWS];
+	for (auto &col : reach) {
+		std::fill(col, col + ROWS, NOTHING);
+	}
+	for (int64_t s = 0; s < p_surfaces.size(); s++) {
+		if (p_surfaces[s].get_type() != Variant::ARRAY) {
+			continue;
+		}
+		const Array arrays = p_surfaces[s];
+		if (arrays.size() <= INDEX || arrays[VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY) {
+			continue;
+		}
+		const PackedVector3Array verts = arrays[VERTEX];
+		const Variant kept_idx = arrays[INDEX];
+		const PackedInt32Array idx = kept_idx.get_type() == Variant::PACKED_INT32_ARRAY
+				? kept_idx.operator PackedInt32Array()
+				: PackedInt32Array();
+		const int64_t vn = verts.size();
+		std::vector<Vector3> pts((size_t)vn);
+		for (int64_t i = 0; i < vn; i++) {
+			pts[(size_t)i] = p_turn.xform(verts[i]);
+		}
+		const bool indexed = !idx.is_empty();
+		const int32_t *ip = idx.ptr();
+		const int64_t n = indexed ? idx.size() : vn;
+		for (int64_t i = 0; i + 2 < n; i += 3) {
+			const int64_t ia = indexed ? ip[i] : i;
+			const int64_t ib = indexed ? ip[i + 1] : i + 1;
+			const int64_t ic = indexed ? ip[i + 2] : i + 2;
+			if (std::min(ia, std::min(ib, ic)) < 0 || std::max(ia, std::max(ib, ic)) >= vn) {
+				continue;
+			}
+			const Vector3 &a = pts[(size_t)ia];
+			const Vector3 &b = pts[(size_t)ib];
+			const Vector3 &c = pts[(size_t)ic];
+			const double det = ((double)b.x - a.x) * ((double)c.y - a.y) - ((double)c.x - a.x) * ((double)b.y - a.y);
+			if (std::abs(det) < 1e-12 || std::max(a.z, std::max(b.z, c.z)) <= 0.0f) {
+				continue;
+			}
+			const double x0 = std::min(a.x, std::min(b.x, c.x));
+			const double x1 = std::max(a.x, std::max(b.x, c.x));
+			const double y0 = std::min(a.y, std::min(b.y, c.y));
+			const double y1 = std::max(a.y, std::max(b.y, c.y));
+			const int r0 = (int)clampd(std::ceil(y0 / ROW - 0.5), 0.0, (double)ROWS);
+			const int r1 = (int)clampd(std::floor(y1 / ROW - 0.5), -1.0, (double)(ROWS - 1));
+			for (int k = 0; k < COLS; k++) {
+				if (cols[k] < x0 || cols[k] > x1) {
+					continue;
+				}
+				for (int r = r0; r <= r1; r++) {
+					const double px = cols[k] - a.x;
+					const double py = ((double)r + 0.5) * ROW - a.y;
+					const double u = (px * ((double)c.y - a.y) - ((double)c.x - a.x) * py) / det;
+					const double v = (((double)b.x - a.x) * py - px * ((double)b.y - a.y)) / det;
+					if (u < -1e-6 || v < -1e-6 || u + v > 1.0 + 1e-6) {
+						continue;
+					}
+					const double z = a.z + u * ((double)b.z - a.z) + v * ((double)c.z - a.z);
+					reach[k][r] = std::max(reach[k][r], z);
+				}
+			}
+		}
+	}
+	int first = 0;
+	int count = 0;
+	for (int i = 0; i < ROWS; i++) {
+		double lo = reach[1][i];
+		double hi = lo;
+		int j = i;
+		for (; j < ROWS; j++) {
+			if (reach[0][j] <= 0.0 || reach[1][j] <= 0.0 || reach[2][j] <= 0.0) {
+				break;
+			}
+			lo = std::min(lo, reach[1][j]);
+			hi = std::max(hi, reach[1][j]);
+			if (hi - lo > SAME_WALL) {
+				break;
+			}
+		}
+		if (j - i > count) {
+			first = i;
+			count = j - i;
+		}
+	}
+	PackedFloat32Array out;
+	const double wall = count * ROW;
+	if (wall < 0.5 - 1e-6) {
+		return out;
+	}
+	double face = 0.0;
+	double bend = 0.0;
+	for (int i = first; i < first + count; i++) {
+		face = std::max(face, reach[1][i]);
+		bend += reach[1][i] - 0.5 * (reach[0][i] + reach[2][i]);
+	}
+	bend /= count;
+	const double half_h = clampd(wall * 0.28, 0.15, 0.4);
+	out.resize(5);
+	float *w = out.ptrw();
+	w[0] = (float)face;
+	w[1] = (float)(bend < 0.002 ? FLAT_RADIUS : clampd((SIDE * SIDE + bend * bend) / (2.0 * bend), 0.4, FLAT_RADIUS));
+	w[2] = (float)(first * ROW + wall * 0.51);
+	w[3] = (float)(half_h * 0.5);
+	w[4] = (float)half_h;
+	return out;
+}
+
+// The tank windows' MultiMesh buffer (transform, colour, custom data: 20 floats each) and whether a level is
+// still on its way: [buffer, moving]. A shape is 6 floats: fp_measure_tank_wall's five and the frame's shade.
+// A fill below 0 is unknown (nothing read there now): the last one stays, -1 before the first. `p_cols` linear, alpha 1 for a gas.
+// The transform's scale carries the glass's half size and the wall's radius, its origin is on the wall's axis.
+// `p_clock` is the shader's f3d_anim_time (below 0: none, levels jump). Tanks not listed are forgotten.
+Array EnvironmentNative::fp_pack_tank_windows(const PackedInt64Array &p_units, const PackedVector2Array &p_pos,
+		const PackedFloat32Array &p_shapes, const PackedFloat32Array &p_fills, const PackedColorArray &p_cols,
+		const Vector2 &p_clock, double p_glide) {
+	constexpr int SHAPE = 6;
+	constexpr int STRIDE = 20;
+	int64_t n = std::min(p_units.size(), p_pos.size());
+	n = std::min(n, p_shapes.size() / SHAPE);
+	n = std::min(n, std::min(p_fills.size(), p_cols.size()));
+	const bool clocked = p_clock.x >= 0.0f && p_glide > 0.0;
+	const bool odd = p_clock.y < p_clock.x;
+	const float now = odd ? p_clock.y : p_clock.x;
+	std::unordered_map<int64_t, TankLevel> levels;
+	levels.reserve((size_t)n);
+	PackedFloat32Array buffer;
+	buffer.resize(n * STRIDE);
+	float *w = buffer.ptrw();
+	bool moving = false;
+	for (int64_t i = 0; i < n; i++) {
+		const float fill = p_fills[i];
+		TankLevel level;
+		const auto was = tank_levels_.find(p_units[i]);
+		if (was == tank_levels_.end() || !was->second.known) {
+			level.from = level.to = fill >= 0.0f ? fill : -1.0f;
+			level.col = p_cols[i];
+			level.known = fill >= 0.0f;
+		} else {
+			level = was->second;
+			const float age = (level.odd ? p_clock.y : p_clock.x) - level.start;
+			const float share = !clocked || age < 0.0f ? 1.0f : clampf_val(age / (float)p_glide, 0.0f, 1.0f);
+			if (share >= 1.0f) {
+				level.from = level.to;
+			}
+			if (fill >= 0.0f && std::abs(fill - level.to) > 1e-5f) {
+				level.from += (level.to - level.from) * share;
+				level.to = fill;
+				level.start = now;
+				level.odd = odd;
+				if (!clocked) {
+					level.from = fill;
+				}
+			}
+			if (fill > 0.0f) { // (an emptying tank keeps its fluid's colour)
+				level.col = p_cols[i];
+			}
+		}
+		moving = moving || level.from != level.to;
+		levels[p_units[i]] = level;
+
+		const float *shape = p_shapes.ptr() + i * SHAPE;
+		const Vector2 pos = p_pos[i];
+		float *o = w + i * STRIDE;
+		std::fill(o, o + STRIDE, 0.0f);
+		o[0] = shape[3];
+		o[3] = pos.x;
+		o[5] = shape[4];
+		o[7] = shape[2];
+		o[10] = shape[1];
+		o[11] = pos.y + shape[0] - shape[1];
+		o[12] = level.col.r;
+		o[13] = level.col.g;
+		o[14] = level.col.b;
+		o[15] = shape[5];
+		o[16] = level.from;
+		o[17] = level.to;
+		o[18] = level.start;
+		o[19] = (level.odd ? 1.0f : 0.0f) + (level.col.a > 0.5f ? 2.0f : 0.0f);
+	}
+	tank_levels_.swap(levels);
+	Array out;
+	out.append(buffer);
+	out.append(moving);
 	return out;
 }
 
@@ -1352,6 +1573,92 @@ PackedFloat32Array EnvironmentNative::rkt_pack_asteroid_chunks(const PackedVecto
 	return out;
 }
 
+// One frame of a layer of passing asteroids: [the rocks that went round this frame, then a MultiMesh
+// buffer for each slot (a model; p_caps: its instance count)]. A rock's z runs on by the distance
+// travelled, wrapped into a box p_params[LENGTH] long round the platform; its size goes to nothing over
+// the last FADE tiles at both ends, so going round is never seen, and near the camera (NEAR0 to NEAR1).
+Array EnvironmentNative::rkt_pack_passing(const PackedVector3Array &p_pos, const PackedFloat32Array &p_size,
+		const PackedFloat32Array &p_phase, const PackedInt32Array &p_slot, const PackedInt32Array &p_caps,
+		const PackedFloat64Array &p_params, const Vector3 &p_camera) const {
+	enum { DIST, LAST_DIST, LENGTH, FADE, WEST, EAST, CENTRE_Z, NEAR0, NEAR1, SHOWN, SPIN, PARAMS };
+	Array out;
+	const int64_t n = std::min(std::min(p_pos.size(), p_size.size()), std::min(p_phase.size(), p_slot.size()));
+	const int64_t slots = p_caps.size();
+	if (p_params.size() < PARAMS || p_params[LENGTH] <= 0.0) {
+		return out;
+	}
+	const double *q = p_params.ptr();
+	const double length = q[LENGTH];
+	std::vector<PackedFloat32Array> buffers((size_t)slots);
+	std::vector<float *> at((size_t)slots, nullptr);
+	std::vector<int32_t> used((size_t)slots, 0);
+	for (int64_t s = 0; s < slots; s++) {
+		buffers[(size_t)s].resize((int64_t)std::max(0, p_caps[s]) * 12);
+		buffers[(size_t)s].fill(0.0f);
+		at[(size_t)s] = buffers[(size_t)s].ptrw();
+	}
+	PackedInt32Array wrapped;
+	const Vector3 *pp = p_pos.ptr();
+	for (int64_t i = 0; i < n; i++) {
+		const double run = pp[i].z + q[DIST];
+		const double lap = std::floor(run / length);
+		if (lap != std::floor((pp[i].z + q[LAST_DIST]) / length)) {
+			wrapped.push_back((int32_t)i);
+		}
+		const int32_t s = p_slot[i];
+		if (s < 0 || s >= slots || used[(size_t)s] >= p_caps[s]) {
+			continue;
+		}
+		float *o = at[(size_t)s] + (int64_t)(used[(size_t)s]++) * 12;
+		const double along = run - lap * length;
+		const Vector3 p((float)((pp[i].x < 0.0f ? q[WEST] : q[EAST]) + pp[i].x), pp[i].y,
+				(float)(q[CENTRE_Z] - length * 0.5 + along));
+		double k = clampd(std::min(along, length - along) / std::max(q[FADE], 0.001), 0.0, 1.0);
+		k = k * k * (3.0 - 2.0 * k) * q[SHOWN];
+		if (q[NEAR1] > q[NEAR0]) {
+			const double c = clampd((p.distance_to(p_camera) - q[NEAR0]) / (q[NEAR1] - q[NEAR0]), 0.0, 1.0);
+			k *= c * c * (3.0 - 2.0 * c);
+		}
+		const float scale = (float)std::max(k * p_size[i], 0.0001);
+		// Each rock turns about an axis of its own, some faster than others.
+		const double a = p_phase[i];
+		const Vector3 axis = Vector3((float)std::sin(a * 5.0), (float)std::cos(a * 3.0) + 1.3f, (float)std::sin(a * 7.0 + 1.0)).normalized();
+		const double rate = 0.6 + 0.4 * std::sin(a * 11.0);
+		const Basis b = Basis(axis, (float)std::fmod(q[SPIN] * rate + a, TAU_VAL)).scaled(Vector3(scale, scale, scale));
+		o[0] = b.rows[0][0]; o[1] = b.rows[0][1]; o[2] = b.rows[0][2]; o[3] = p.x;
+		o[4] = b.rows[1][0]; o[5] = b.rows[1][1]; o[6] = b.rows[1][2]; o[7] = p.y;
+		o[8] = b.rows[2][0]; o[9] = b.rows[2][1]; o[10] = b.rows[2][2]; o[11] = p.z;
+	}
+	out.push_back(wrapped);
+	for (int64_t s = 0; s < slots; s++) {
+		out.push_back(buffers[(size_t)s]);
+	}
+	return out;
+}
+
+// The tiles of a chunk (p_size a side) that are a platform's deck: not empty space (p_kinds 2) nor
+// unknown ids. An empty rect without any.
+Rect2i EnvironmentNative::rkt_deck_rect(const PackedInt32Array &p_ids, const PackedByteArray &p_kinds, int p_size) const {
+	if (p_size <= 0 || p_ids.size() != (int64_t)p_size * p_size) {
+		return Rect2i();
+	}
+	const int32_t *ids = p_ids.ptr();
+	const uint8_t *kinds = p_kinds.ptr();
+	int x0 = p_size, y0 = p_size, x1 = -1, y1 = -1;
+	for (int y = 0; y < p_size; y++) {
+		for (int x = 0; x < p_size; x++) {
+			const int32_t id = ids[y * p_size + x];
+			if (id >= 0 && id < p_kinds.size() && kinds[id] != 2) {
+				x0 = std::min(x0, x);
+				x1 = std::max(x1, x);
+				y0 = std::min(y0, y);
+				y1 = std::max(y1, y);
+			}
+		}
+	}
+	return x1 < 0 ? Rect2i() : Rect2i(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+
 // --- RocketVfx -----------------------------------------------------------------------------------
 
 void EnvironmentNative::rvfx_reset() {
@@ -2100,8 +2407,11 @@ void EnvironmentNative::_bind_methods() {
 			&EnvironmentNative::fp_compute_pipe_cavity);
 	ClassDB::bind_method(D_METHOD("fp_pack_no_power_icons", "pos", "tops", "icon_size"),
 			&EnvironmentNative::fp_pack_no_power_icons);
-	ClassDB::bind_method(D_METHOD("fp_pack_tank_windows", "pos", "tops", "faces", "ghs", "amounts", "caps",
-			"fluid_cols", "win_w", "win_h", "win_mid"), &EnvironmentNative::fp_pack_tank_windows);
+	ClassDB::bind_method(D_METHOD("fp_build_tank_window_mesh", "frame", "proud", "behind"),
+			&EnvironmentNative::fp_build_tank_window_mesh);
+	ClassDB::bind_method(D_METHOD("fp_measure_tank_wall", "surfaces", "turn"), &EnvironmentNative::fp_measure_tank_wall);
+	ClassDB::bind_method(D_METHOD("fp_pack_tank_windows", "units", "pos", "shapes", "fills", "cols", "clock", "glide"),
+			&EnvironmentNative::fp_pack_tank_windows);
 	ClassDB::bind_method(D_METHOD("fp_fl_windows_changed", "units", "before", "after"),
 			&EnvironmentNative::fp_fl_windows_changed);
 
@@ -2145,6 +2455,9 @@ void EnvironmentNative::_bind_methods() {
 			&EnvironmentNative::rkt_step_silo);
 	ClassDB::bind_method(D_METHOD("rkt_pack_asteroid_chunks", "pos", "vel", "off", "phase", "held",
 			"dt", "t", "scale", "height", "settle", "mm_cap"), &EnvironmentNative::rkt_pack_asteroid_chunks);
+	ClassDB::bind_method(D_METHOD("rkt_pack_passing", "pos", "size", "phase", "slot", "caps", "params", "camera"),
+			&EnvironmentNative::rkt_pack_passing);
+	ClassDB::bind_method(D_METHOD("rkt_deck_rect", "ids", "kinds", "size"), &EnvironmentNative::rkt_deck_rect);
 
 	ClassDB::bind_method(D_METHOD("rvfx_reset"), &EnvironmentNative::rvfx_reset);
 	ClassDB::bind_method(D_METHOD("rvfx_smoke_count"), &EnvironmentNative::rvfx_smoke_count);

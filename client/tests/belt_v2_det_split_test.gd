@@ -276,7 +276,7 @@ func _test_p0_4_pf_hash_never_erased() -> void:
 
 
 func _test_p0_2_client_inflight_stale_and_level() -> void:
-	for pc_esc_on: bool in [false, true]:
+	for pc_esc_on: bool in [true]:
 		BeltV2.read_flags(PackedStringArray(["--belt-v2-pc-escalate=%s" % ("on" if pc_esc_on else "off")]))
 		var ad: RefCounted = BeltV2.new()
 		ad.set("_ask_topo", 1)

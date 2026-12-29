@@ -27,11 +27,16 @@ if options.OPTIONS.pflow_verify == nil then
   options.OPTIONS.pflow_verify = 36
   options.OPTION_ORDER[#options.OPTION_ORDER + 1] = "pflow_verify"
 end
+-- (pflow_lean) A side with a lane that isn't packed with one kind can't start to flow steady: observe() leaves it at the
+-- first such lane, before asking the splitter's settings.
+if options.OPTIONS.pflow_lean == nil then
+  options.OPTIONS.pflow_lean = true
+  options.OPTION_ORDER[#options.OPTION_ORDER + 1] = "pflow_lean"
+end
 options.read_options()
 
 local GAP = 64
 local CONFIRM_NEED = 2
-
 local ST_LEARN = 0
 local ST_JAM = 1
 local ST_FLOW = 2
@@ -151,7 +156,7 @@ local function cleanup_det_pflow(b, now)
     b.det_pflow_on = nil
     b.det_audits_this_tick = nil
     b.det_audit_tick = nil
-    b.pf_err_t = nil
+    b.pf_err_t, b.pf_err_s = nil, nil
     local pf = b.pflow
     if pf then
       local keys = {}
@@ -184,6 +189,7 @@ local function is_steady_pflow_st(st)
 end
 
 local function emit_sxp_row(p, unit, side, now, since, f0, f1)
+  H.let_note(unit, side, since or now, f0, f1)
   BS.counts.sxp_rows = (BS.counts.sxp_rows or 0) + 1
   if not p then
     return
@@ -269,11 +275,14 @@ local function side_is_far(b, unit, rec)
   if not (f and rec and type(rec[2]) == "number" and type(rec[3]) == "number") then
     return false
   end
+  if H.ahead.has(b, unit) then
+    return false
+  end
   local dx = rec[2] - f.x
   local dy = rec[3] - f.y
   if dx < 0 then dx = -dx end
   if dy < 0 then dy = -dy end
-  return math_max(dx, dy) > (tonumber(O.splitter_near) or 56)
+  return math_max(dx, dy) > options.splitter_near()
 end
 
 local function clear_unit_state(b, unit)
@@ -1167,6 +1176,27 @@ local function learn_step(b, belt, unit, rec, lines, side, pf, k, cur_ex, now, p
   snapshot_lanes(s, lrs, nil, now)
 end
 
+-- (pflow_lean) Whether learn_step would only clear side `side`: one of its lanes isn't read yet or isn't packed with one
+-- kind (inspect_side's answer "not packed", found at the first such lane).
+local function not_packed(b, unit, lines, side)
+  local lanes, base = b.lanes, unit * LANE_KEYS
+  local i0, i1, o0, o1 = H.side_lines(lines, side)
+  local lr = lanes[base + i0]
+  if not (lr and packed_lane_info(lr)) then
+    return true
+  end
+  lr = lanes[base + i1]
+  if not (lr and packed_lane_info(lr)) then
+    return true
+  end
+  lr = lanes[base + o0]
+  if not (lr and packed_lane_info(lr)) then
+    return true
+  end
+  lr = lanes[base + o1]
+  return not (lr and packed_lane_info(lr))
+end
+
 -- Called from `step_watch` after `watch_split` reads/hints complete (before `clear_step_dc`).
 function M.observe(b, belt, unit, rec, lines, now, p, far, meta_changed, _changed)
   if mode_of() == "off" then
@@ -1201,8 +1231,12 @@ function M.observe(b, belt, unit, rec, lines, now, p, far, meta_changed, _change
       pf[k] = nil
     else
       local err_t = sq_active and b.pf_err_t and b.pf_err_t[k]
-      if err_t and now - err_t < 120 and not (pf[k] and is_steady_pflow_st(pf[k].st)) then
+      local steady = pf[k] and is_steady_pflow_st(pf[k].st)
+      if err_t and now - err_t < 120 and not steady then
         pf[k] = nil
+      elseif O.pflow_lean and not steady and not (pf[k] and pf[k].pending_jam) and not_packed(b, unit, lines, side) then
+        pf[k] = nil
+        count("pf_rested")
       else
         if cur_ex == nil then
           cur_ex = get_cur_ex(b, belt, unit, rec)
@@ -1233,19 +1267,17 @@ function M.observe(b, belt, unit, rec, lines, now, p, far, meta_changed, _change
 end
 
 function M.quiet_side(b, unit, side, now)
-  if not (M.on() and b and b.pflow and unit) then
-    return false
-  end
-  local s = b.pflow[unit * 2 + side]
-  return s ~= nil and is_steady_pflow_st(s.st) and s.skip_t == (now or game.tick)
+  -- (The state first, the switch after: most sides have none, and this is asked several times a lane.)
+  local pf = b and b.pflow
+  local s = pf and unit and pf[unit * 2 + side]
+  return s ~= nil and s ~= false and s.skip_t == (now or game.tick) and is_steady_pflow_st(s.st) and M.on()
 end
 
 function M.quiet_lane(b, unit, i, lines, now)
-  if not (M.on() and b and b.pflow and lines and (lines.input or 0) > 0) then
+  if not (b and b.pflow and lines and (lines.input or 0) > 0) then
     return false
   end
-  local side = H.line_side(lines, i)
-  return M.quiet_side(b, unit, side, now)
+  return M.quiet_side(b, unit, lines.input == 2 and 0 or (i - 1) % 2, now)
 end
 
 local function emit_jam_out_lane(rec, unit, i, now, p, b)
@@ -1393,7 +1425,18 @@ local function fail_verify(b, unit, side, base, li, n, is_error, reason)
   if is_error then
     count("pf_fail_error")
     if O.det_split and b then
-      b.pf_err_t = b.pf_err_t or {}
+      -- (An error counts for 120 ticks: the older ones are left out now and then.)
+      local errs, now = b.pf_err_t or {}, game.tick
+      if now - (b.pf_err_s or 0) >= 600 then
+        local kept = {}
+        for k, t in pairs(errs) do
+          if now - t < 120 then
+            kept[k] = t
+          end
+        end
+        errs, b.pf_err_s = kept, now
+      end
+      b.pf_err_t = errs
       b.pf_err_t[unit * 2 + side] = game.tick
     end
   else
@@ -1547,7 +1590,7 @@ local function verify_side(b, belt, unit, rec, lines, side, s, cur_ex, now, p)
       end
       if det_equiv and BS.identity and H.front_moved then
         local v_dt = now - (pl.v_t or s.last_t or now)
-        local _, fu, bu, checked_items = H.front_moved(line, lr, f, unit, li)
+        local _, fu, bu, checked_items = H.front_moved(line, lr, f, unit, li, true)
         units = units + n * H.ITEM_UNITS
         lr[12] = now
         local exp_name = registry.item_name(s.kind)

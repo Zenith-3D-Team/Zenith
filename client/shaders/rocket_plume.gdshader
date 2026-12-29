@@ -9,28 +9,33 @@ render_mode unshaded, blend_add, depth_draw_never, cull_disabled, fog_disabled, 
 uniform float throttle = 0.0;
 uniform float plume_length = 16.0;
 uniform float is_core = 1.0;
-uniform float time_offset = 0.0;
+uniform float launch_time = 0.0;
 
 varying vec2 v_uv;
-varying vec3 v_obj_n;
-varying vec3 v_obj_pos;
+varying vec2 v_radial;
+
+// Compression cells stay attached to the bell. Only the exhaust flows through them.
+float compression(float f) {
+	float phase = 6.283185 * (4.0 * f - 0.32) + 0.20 * sin(launch_time * 7.0 + f * 4.0);
+	float wave = 0.5 + 0.5 * cos(phase);
+	return wave * wave * smoothstep(0.0, 0.08, f) * (1.0 - smoothstep(0.48, 0.92, f));
+}
 
 void vertex() {
 	v_uv = UV;
-	float t = TIME + time_offset;
+	float t = launch_time;
 	vec3 pos = VERTEX;
 	if (is_core <= 1.5) {
 		float y_frac = clamp(-VERTEX.y, 0.0, 1.0);
 		// Supersonic acoustic flutter & shear expansion along the plume tail.
-		float flutter = (0.04 + 0.14 * y_frac) * throttle * (1.0 - 0.45 * is_core);
+		float flutter = 0.18 * y_frac * throttle * (1.0 - 0.45 * is_core);
 		float angle = atan(VERTEX.z, VERTEX.x);
 		float wave = sin(y_frac * 22.0 - t * 44.0 + angle * 2.0) + 0.5 * cos(y_frac * 35.0 - t * 61.0 - angle * 3.0);
 		pos.y *= plume_length;
 		float radial_grow = 1.0 + wave * flutter + (1.0 - is_core) * 0.22 * pow(y_frac, 1.3);
-		pos.xz *= radial_grow;
+		pos.xz *= radial_grow * (1.0 - 0.32 * is_core * compression(y_frac));
 	}
-	v_obj_pos = pos;
-	v_obj_n = NORMAL;
+	v_radial = pos.xz;
 	VERTEX = ground_lift_origin(pos, MODEL_MATRIX);
 }
 
@@ -46,16 +51,15 @@ void fragment() {
 		ALBEDO = glow_col * glow;
 		ALPHA = clamp(glow, 0.0, 1.0);
 	} else {
-		float t = TIME + time_offset;
+		float t = launch_time;
 		float y_frac = clamp(v_uv.y, 0.0, 1.0);
-		float angle = atan(v_obj_pos.z, v_obj_pos.x);
 
 		// Soft view-angle Fresnel edge falloff: eliminates hard cone silhouettes from every angle.
 		float ndotv = abs(dot(normalize(NORMAL), normalize(VIEW)));
 		float edge_soft = pow(ndotv, mix(1.45, 2.15, is_core));
 
-		// Fast downward-scrolling combustion turbulence.
-		vec2 flow_uv = vec2(angle * 2.5, y_frac * 5.2 - t * 18.0);
+		// Sample around the circumference without an angular wrap seam.
+		vec2 flow_uv = normalize(v_radial) * 1.7 + vec2(y_frac * 2.3, y_frac * 6.0 - t * 13.0);
 		float turb_a = fbm3(flow_uv);
 		float turb_b = vnoise(flow_uv * 2.4 + vec2(3.7, -t * 24.0));
 		float turb = turb_a * 0.65 + turb_b * 0.35;
@@ -65,16 +69,12 @@ void fragment() {
 			smoothstep(0.15, 0.65, throttle));
 
 		// Lengthwise taper & turbulent flame breakup near the tail.
-		float head_in = smoothstep(0.0, 0.05, y_frac);
 		float tail_cut = 1.0 - smoothstep(mix(0.45, 0.62, is_core) - 0.18 * (1.0 - turb), 1.0, y_frac);
-		float density = edge_soft * head_in * tail_cut * sputter * throttle;
+		float density = edge_soft * tail_cut * sputter * throttle;
 
 		vec3 col;
 		if (is_core > 0.5) {
-			// 5 pulsating Mach shock diamonds down the supersonic core.
-			float shock_wave = pow(0.5 + 0.5 * cos(y_frac * 28.0 - t * 20.0), 4.5);
-			float shock_mask = smoothstep(0.03, 0.16, y_frac) * (1.0 - smoothstep(0.55, 0.92, y_frac));
-			float diamond = shock_wave * shock_mask;
+			float diamond = compression(y_frac);
 			vec3 throat = vec3(2.9, 3.0, 3.5);
 			vec3 mid = vec3(3.0, 2.25, 1.05);
 			vec3 tip = vec3(2.1, 0.65, 0.12);

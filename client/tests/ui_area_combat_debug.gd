@@ -190,9 +190,8 @@ func _turrets_far() -> void:
 class FakeCollectors extends Node:
 	var calls := 0
 
-	func part_transform(_unit: int, _part, _base: Transform3D, _delta: float, _custom: Color) -> Transform3D:
-		calls += 1
-		return Transform3D.IDENTITY
+	func step_groups(groups: Array, _delta: float) -> void:
+		calls += groups.size()
 
 
 func _turret_lights() -> void:
@@ -291,6 +290,11 @@ func _ride_before_silo() -> void:
 	var mine: Dictionary = layer._launch_at(Vector2(10, 10))
 	check(layer._launches.size() == 2 and bool(mine.get("driven", false)) and not bool(other.get("driven", false)) and float(mine.get("h", 0.0)) > 0.0,
 		"once the silo is there the ridden rocket starts from it and follows the game's height (%.1f)" % float(mine.get("h", 0.0)))
+	layer._on_launch(77, Vector2(10, 10), "")
+	check(layer._launches.size() == 2 and layer._launch_at(Vector2(10, 10)).node == mine.node,
+		"an event arriving after boarding keeps the ridden vehicle and the other silo's flight")
+	silo_movers.world.free()
+	layer.movers = null
 	ride.queue_free()
 	layer.queue_free()
 
@@ -559,7 +563,9 @@ func _asteroid_chunks() -> void:
 	layer._on_launch(1, Vector2(5, 5), "platform-1")
 	var launches_elsewhere: int = layer._launches.size()
 	layer._on_launch(1, Vector2(5, 5), "nauvis")
-	check(launches_elsewhere == 0 and layer._launches.size() == 1 and Visuals.flying_height("rocket-silo-rocket") < -10.0
+	var seated_y := Visuals.flying_height("rocket-silo-rocket")
+	check(launches_elsewhere == 0 and layer._launches.size() == 1 and seated_y < 0.0
+		and is_equal_approx(seated_y, -RocketsScript.launch_profile().sink)
 		and Visuals.flying_height("logistic-robot") >= 2.0,
 		"a launch on another surface isn't drawn here; the waiting rocket sits in its shaft; robots fly above the machines (H1, H6, H11)")
 	# A rocket that arrives before its silo's chunk is hidden, and shown again once the silo is there.
@@ -603,10 +609,10 @@ func _asteroid_chunks() -> void:
 	var half := rising.position.y
 	layer._update_silos(4.0)
 	layer._hide_flying_rockets()
-	# (The launch VFX's 26-tile shaft lifts its rocket from RISE_DEPTH_3D down; --rocket-vfx=old from RISE_DEPTH.)
+	# The elevator travel is independent of the vehicle's seated depth.
 	var rise_depth: float = RocketsScript.RISE_DEPTH_3D if ModelLibrary.rocket_vfx_enhanced else RocketsScript.RISE_DEPTH
-	check(is_equal_approx(deep, -Visuals.ROCKET_SINK - rise_depth) and half > deep + 2.0 and half < -Visuals.ROCKET_SINK - 2.0
-		and is_equal_approx(rising.position.y, -Visuals.ROCKET_SINK), "a silo's rocket waits down the shaft while the doors open, then rises over 7 s (H16): %.1f, %.1f, %.1f" % [deep, half, rising.position.y])
+	check(is_equal_approx(deep, seated_y - rise_depth) and half > deep + 2.0 and half < seated_y - 2.0
+		and is_equal_approx(rising.position.y, seated_y), "a silo's rocket waits down the shaft while the doors open, then rises over 7 s (H16): %.1f, %.1f, %.1f" % [deep, half, rising.position.y])
 	# The launch: engines over 5.5 s, held in the shaft until it lets go, then Factorio's climb.
 	check(RocketsScript.ignition_at(0.0) == 0.0 and is_equal_approx(RocketsScript.ignition_at(RocketsScript.IGNITE_AFTER + RocketsScript.ENGINE_START), 1.0)
 		and absf(RocketsScript.climb_at(5.0) - 7.0) < 0.5 and absf(RocketsScript.climb_at(20.0) - 200.0) < 15.0, "a rocket's engines take 5.5 s to start and it climbs 7 tiles in 5 s, 200 in 20 (H16)")
@@ -629,7 +635,7 @@ func _asteroid_chunks() -> void:
 	for i in 20:
 		layer._update_launches(1.0)
 	var doors_free: bool = not layer.in_shaft(Vector2(70, 70)) and not anim_doors._silo_open(77, Vector2(70, 70), false)
-	check(held_open and is_equal_approx(on_pad, -Visuals.ROCKET_SINK) and absf(still - on_pad) < 0.01 and doors_free,
+	check(held_open and is_equal_approx(on_pad, seated_y) and absf(still - on_pad) < 0.01 and doors_free,
 		"a launch holds its silo's doors open until it is out of the shaft, and stays put until the engines have started (H16)")
 	silo_movers.world.working[77] = 2
 	var opening: bool = anim_doors._silo_open(77, Vector2(5, 5), false)
@@ -680,7 +686,7 @@ func _rocket_launch_vfx() -> void:
 	check(absf(de.z) < 0.001 and absf(dw.z) < 0.001 and de.x >= 2.6 and dw.x <= -2.6,
 		"rocket silo doors retract cleanly along +-X without diagonal Z shear")
 
-	# 2. Both default (fue5) and placeholders rocket-silo models strip blocking pit caps, clip doors, and retain contact masks.
+	# 2. The default and both built-in silos strip pit caps, clip doors, and retain contact masks.
 	var check_silo_model := func(model_name: String, label: String) -> void:
 		var mesh := ModelLibrary.mesh_for(model_name)
 		var parts := ModelLibrary.parts_for(model_name)
@@ -752,6 +758,7 @@ func _rocket_launch_vfx() -> void:
 				label, spec, flat_blocking, total_tris, clip_set, hole_dark_texels, outer_dark_texels])
 	check_silo_model.call("rocket-silo", "default")
 	check_silo_model.call("rocket-silo@builtin:placeholders", "placeholders")
+	check_silo_model.call("rocket-silo@builtin:fue5", "FUE5")
 
 	# 3. 3D shaft, elevator, and clamp arm meshes all have strictly front-facing winding matching vertex normals.
 	var count_bad_winding := func(am: ArrayMesh) -> int:
@@ -886,7 +893,7 @@ func _rocket_launch_vfx() -> void:
 	sm.world = world_stub
 
 	var rocket_mover := Node3D.new()
-	rocket_mover.position = Vector3(24.0, -VisualsScript.ROCKET_SINK, 27.5)
+	rocket_mover.position = Vector3(24.0, VisualsScript.flying_height("rocket-silo-rocket"), 27.5)
 	sm.pairs = [[999, rocket_mover]]
 
 	var cm2 := ChunkModel.new()
@@ -925,7 +932,7 @@ func _rocket_launch_vfx() -> void:
 	var hole_spec := ModelLibrary.silo_hole_spec("rocket-silo")
 	var centered := absf(rocket_mover.position.x - (24.0 + hole_spec.x)) < 0.02 and absf(rocket_mover.position.z - (24.0 + hole_spec.y)) < 0.02
 	check(rocket_mover.visible and centered and y_start < y_mid and y_mid < y_end
-		and is_equal_approx(y_end, -VisualsScript.ROCKET_SINK) and mid_lift > 0.3 and end_lift > 0.99 and vfx.smoke_count() == 0,
+		and is_equal_approx(y_end, VisualsScript.flying_height("rocket-silo-rocket")) and mid_lift > 0.3 and end_lift > 0.99 and vfx.smoke_count() == 0,
 		"SILO_RISING smoothly elevates & centers rocket and cradle without vanishing or smoking (y %.1f->%.1f->%.1f, lift=%.2f)" % [
 			y_start, y_mid, y_end, end_lift])
 
@@ -940,17 +947,28 @@ func _rocket_launch_vfx() -> void:
 	check(shaft_obj.clamps >= 0.99 and clamped_up and rocket_mover.visible and vfx.smoke_count() == 0 and not shaft_obj.pit_light.visible,
 		"SILO_UP engages hold-down clamps silently with zero idle smoke or idle light")
 
-	# Launch sequence: clamps retract, 5-act plume + sparks + pyroclastic smoke + blast ring fire cleanly,
-	# and side engine nozzles drive angled side plumes & hill-lifted throat shader.
-	var rocket_mesh := ModelLibrary.mesh_for("rocket-silo-rocket")
+	# The rebuilt vehicle has four vertical bells, FUE5's two are canted outboard.
 	var side_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket")
-	var ph_mesh := ModelLibrary.mesh_for("rocket-silo-rocket@builtin:placeholders")
 	var ph_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket@builtin:placeholders")
-	var side_detect_ok := (rocket_mesh == null or (side_nozzles.size() == 2
-		and absf((side_nozzles[0]["dir"] as Vector3).x) > 0.20
-		and (side_nozzles[0]["dir"] as Vector3).y < -0.5)) and (ph_mesh == null or ph_nozzles.size() == 4)
-	check(side_detect_ok,
-		"auto-detected side engine nozzles for rocket models (default=%d, placeholders=%d)" % [side_nozzles.size(), ph_nozzles.size()])
+	var fue_nozzles := ModelLibrary.rocket_side_nozzles("rocket-silo-rocket@builtin:fue5")
+	var bell_axes := [Vector3.RIGHT, Vector3.LEFT, Vector3.BACK, Vector3.FORWARD]
+	var straight_ok := ph_nozzles.size() == bell_axes.size()
+	for i in mini(ph_nozzles.size(), bell_axes.size()):
+		var nozzle: Dictionary = ph_nozzles[i]
+		var mouth: Vector3 = bell_axes[i] * 1.525 + Vector3.UP * 0.73
+		straight_ok = straight_ok and (nozzle.pos as Vector3).distance_to(mouth) < 0.003 \
+			and (nozzle.dir as Vector3).is_equal_approx(Vector3.DOWN) and absf(nozzle.radius - 0.404) < 0.01
+	check(straight_ok, "Zenith rocket exhaust starts at all four vertical bell mouths")
+	var canted_ok := fue_nozzles.size() == 2
+	for nozzle: Dictionary in fue_nozzles:
+		var axis: Vector3 = nozzle.dir
+		canted_ok = canted_ok and axis.y < -0.5 and axis.x * signf(nozzle.pos.x) > 0.20
+	check(canted_ok, "FUE5 rocket keeps both outboard exhaust directions")
+	var rocket_source := ModelLibrary.source_of("rocket-silo-rocket")
+	if rocket_source == ModelLibrary.source_of("rocket-silo-rocket@builtin:placeholders"):
+		check(side_nozzles == ph_nozzles, "default rocket uses the rebuilt four-bell layout")
+	elif rocket_source == ModelLibrary.source_of("rocket-silo-rocket@builtin:fue5"):
+		check(side_nozzles == fue_nozzles, "legacy rocket uses the FUE5 layout")
 
 	rlayer._on_launch(77, Vector2(24.0, 24.0), "")
 	for _step in 30:
@@ -965,11 +983,13 @@ func _rocket_launch_vfx() -> void:
 	if plume != null and not side_nozzles.is_empty():
 		var active_sides: Array = plume.side_plumes
 		side_plume_ok = active_sides.size() == side_nozzles.size()
-		for sp_var: Variant in active_sides:
-			var sp: Dictionary = sp_var
+		for i in mini(active_sides.size(), side_nozzles.size()):
+			var sp: Dictionary = active_sides[i]
 			var sp_root: Node3D = sp["root"]
 			var plen := float((sp["core_mat"] as ShaderMaterial).get_shader_parameter("plume_length"))
-			if (-sp_root.basis.y).y >= -0.85 or plen <= 1.0 or plen >= 6.0:
+			var anchor: Vector3 = plume.root.position + sp_root.position
+			if not anchor.is_equal_approx(side_nozzles[i].pos) or not (-sp_root.basis.y).is_equal_approx(side_nozzles[i].dir) \
+					or plen <= 1.0 or plen >= 6.0:
 				side_plume_ok = false
 	var shaft_lit: bool = shaft_obj.fire_glow > 0.5 and shaft_obj.pit_light.visible and shaft_obj.ring.visible and shaft_obj.clamps < 0.05
 	for _step in 10:
@@ -978,7 +998,7 @@ func _rocket_launch_vfx() -> void:
 	world_stub.working[77] = RocketsScript.SILO_CLOSING
 	for _step in 12:
 		rlayer._process(0.25)
-	check(pre_liftoff_smoke > 20 and pre_liftoff_sparks > 0 and plume_on and throat_shader_ok and side_plume_ok and shaft_lit and lifted and shaft_obj.lift < 0.5,
+	check((pre_liftoff_smoke > 20) == RocketVfxScript.launch_cloud and pre_liftoff_sparks > 0 and plume_on and throat_shader_ok and side_plume_ok and shaft_lit and lifted and shaft_obj.lift < 0.5,
 		"5-act launch retracts clamps, drives side & main plumes/sparks/smoke/ring, and SILO_CLOSING lowers cradle")
 
 	rlayer.reset()
@@ -1025,48 +1045,26 @@ func _collectors() -> void:
 		for i in int(round(seconds * 60.0)):
 			layer._process(dt)
 			layer.advance(5, base, dt)
-	# --collector-cache: every part's transform the same with the cache as worked out from scratch.
-	var parity := func(arm: int) -> Array:
-		var worst := 0.0
-		var c: Variant = layer._collectors.get(5)
-		if c == null or arm >= c.list.size():
-			return [INF, 0]
-		for part: ModelLibrary.AnimPart in parts.values():
-			var was_on: bool = CollectorLayer.cache_on
-			CollectorLayer.cache_on = true
-			var cached: Transform3D = layer._arm_transform(c, c.list[arm], part)
-			var again: Transform3D = layer._arm_transform(c, c.list[arm], part)
-			CollectorLayer.cache_on = false
-			var fresh: Transform3D = layer._arm_transform(c, c.list[arm], part)
-			CollectorLayer.cache_on = was_on
-			worst = maxf(worst, maxf((cached.origin - fresh.origin).length(), (cached.basis.x - fresh.basis.x).length()
-				+ (cached.basis.y - fresh.basis.y).length() + (cached.basis.z - fresh.basis.z).length()))
-			if again != cached:
-				worst = INF
-		return [worst, parts.size()]
-	var parity_worst := 0.0
+	# (Where every part is, --collector-cache on and off: collector_arms_native_test.gd.)
 	layer.handle({"t": "acol", "l": [[5, 1, 200, 1, []]]})
 	var chunk := {"name": "metallic-asteroid-chunk", "position": Vector2(10, 14), "velocity": Vector2.ZERO}
 	cm.set_chunks([chunk])
 	var rest := base * CollectorLayer.HEAD_REST
 	var far := rest.distance_to(Vector3(10, CollectorLayer.CHUNK_HEIGHT, 14))
 	run.call(0.2)
-	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	var head := layer.head_of(5)
 	check(layer.arm_state(5)[0] == "reach" and absf(head.distance_to(rest) - 12.0 * 0.2) < 0.15,
 		"collectors: the head flies at the chunk at the arm's speed, 0.2 tiles a tick (%.2f tiles in 0.2 s)" % head.distance_to(rest))
 	var link_a: ModelLibrary.AnimPart = parts[CollectorLayer.LINK_PREFIX + "a"]
 	var link_x: ModelLibrary.AnimPart = parts[CollectorLayer.LINK_PREFIX + "x"]
-	var a_at := base * (layer.part_transform(5, link_a, base, 0.0) * link_a.pivot.origin)
-	var x_xf: Transform3D = layer.part_transform(5, link_x, base, 0.0)
+	var a_at := base * (layer.part_of_arm(5, 0, link_a) * link_a.pivot.origin)
+	var x_xf: Transform3D = layer.part_of_arm(5, 0, link_x)
 	check(a_at.distance_to(head) < 0.6 and x_xf == Transform3D.IDENTITY,
 		"collectors: the first link follows just behind the head, the last stays stowed on a short reach")
 	run.call((far - CollectorLayer.HEAD_RADIUS) / 12.0 - 0.2 + 0.05)
 	check(layer.arm_state(5) == ["back", "metallic-asteroid-chunk"] and chunk.get("held", false),
 		"collectors: the head takes the chunk when it reaches it (%.2f s for %.1f tiles) and pulls it in" % [(far - 0.6) / 12.0, far])
-	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	run.call(far / 12.0 + 0.1)
-	parity_worst = maxf(parity_worst, parity.call(0)[0])
 	check(layer.arm_state(5) == ["idle", ""] and layer.head_of(5).distance_to(rest) < 0.01,
 		"collectors: the arm is back at rest and the chunk dropped in")
 	cm.set_chunks([])
@@ -1092,8 +1090,6 @@ func _collectors() -> void:
 	cm.set_chunks([{"name": "metallic-asteroid-chunk", "position": Vector2(8, 13), "velocity": Vector2.ZERO},
 		{"name": "oxide-asteroid-chunk", "position": Vector2(13, 13), "velocity": Vector2.ZERO}])
 	run.call(0.2)
-	parity_worst = maxf(parity_worst, maxf(parity.call(0)[0], parity.call(1)[0]))
-	check(parity_worst < 1e-5, "collectors: --collector-cache gives every part the transform worked out from scratch (reach, back, rest, a second arm; worst %.6f)" % parity_worst)
 	check(layer.arm_state(5, 0)[0] == "reach" and layer.arm_state(5, 1)[0] == "reach"
 		and layer.head_of(5, 0).distance_to(layer.head_of(5, 1)) > 1.0, "collectors: two arms go for two chunks at once")
 	# G10: switched off (2), arms reaching out turn back and fold home; held (0) they'd stay out.
@@ -1596,7 +1592,7 @@ func _debug_menu(hud: Hud) -> void:
 	# With RCON (a stand-in main): Pause goes through the bridge with the timeout held off; the
 	# bridge is silent until Resume, which runs over RCON.
 	var rcon_gs := GDScript.new()
-	rcon_gs.source_code = "extends Node\nvar ran: Array = []\nfunc _has_rcon() -> bool:\n\treturn true\nfunc _run_command(c: String) -> String:\n\tran.append(c)\n\treturn \"\"\n"
+	rcon_gs.source_code = "extends Node\nvar ran: Array = []\nvar replies: Array = []\nfunc _has_rcon() -> bool:\n\treturn true\nfunc _run_command(c: String) -> String:\n\tran.append(c)\n\treturn str(replies.pop_front()) if not replies.is_empty() else \"resumed\\n\"\n"
 	rcon_gs.reload()
 	var rcon_main: Node = rcon_gs.new()
 	add_child(rcon_main)
@@ -1615,7 +1611,7 @@ func _debug_menu(hud: Hud) -> void:
 	check(sent().filter(func(c: Dictionary) -> bool: return c.get("t") == "cmd").is_empty(), "debug menu: paused, it doesn't ask the silent bridge")
 	pause.pressed.emit()
 	await get_tree().process_frame
-	check(rcon_main.ran == ["/sc game.tick_paused = false"] and not Bridge._quiet_by.has("debug menu") and not dm.paused_here()
+	check(rcon_main.ran == ["/f3d-pause off"] and not Bridge._quiet_by.has("debug menu") and not dm.paused_here()
 		and str(sent_one("cmd").get("text")) == "/f3d-debug", "debug menu: Resume runs over RCON, lets the timeout run and asks the state: %s" % [rcon_main.ran])
 	var paused := state.duplicate()
 	paused["pa"] = 1
@@ -1641,6 +1637,17 @@ func _debug_menu(hud: Hud) -> void:
 	check(dm.why() == "" and slider.editable, "debug menu: a late answer still shows the game's state")
 	m.handle({"t": "cmdr", "id": late_id, "l": [], "dbg": paused})
 	check(dm.state().get("pa", 0) == 0, "debug menu: an answer read early isn't taken again in its turn")
+	# A bridge that hasn't got the command: Lua. A save's first Lua command isn't run and answers nothing: it goes again, once.
+	var unknown := "Unknown command \"f3d-pause\". Type /h or /help for more help about commands.\n"
+	var game_pause = load("res://scripts/net/game_pause.gd")
+	for c: Array in [[["resumed\n"], true, 1, "resumed by the bridge's command alone"],
+			[[unknown, "", "resumed\n"], true, 3, "an older bridge: with Lua, sent again when Factorio held it back"],
+			[[unknown, "", ""], false, 3, "one held back twice isn't called resumed"],
+			[["No answer from the server over RCON (RCON timed out)"], false, 1, "one the server didn't answer isn't called resumed"]]:
+		rcon_main.ran.clear()
+		rcon_main.replies = c[0]
+		var resumed: bool = await game_pause.resume(rcon_main, "test")
+		check(resumed == c[1] and rcon_main.ran.size() == c[2], "game_pause: %s: %s, sent %d" % [c[3], resumed, rcon_main.ran.size()])
 	dm.main = null
 	rcon_main.queue_free()
 	Bridge.connected = was_connected
@@ -2321,14 +2328,15 @@ func _console(hud: Hud) -> void:
 	var lua: String = ConsoleCommands.rewrite_lua("game.player.insert{name='iron-plate'} game.player.print(#game.players) game.print('x')")
 	check(lua == "__zp.insert{name='iron-plate'} __zprint(#game.players) __zgprint('x')", "game.player becomes the bridge's player, game.players stays: %s" % lua)
 	var cmd: String = ConsoleCommands.lua_command("/c __factorio-3d-bridge__ game.player.name")
-	check(cmd.begins_with("/c __factorio-3d-bridge__ local __zr = ") and cmd.contains("pcall(function() __zp.name\n")
+	check(cmd.begins_with("/c __factorio-3d-bridge__ local __zr = ") and cmd.contains("[=[__zp.name\n]=]")
 		and cmd.count("\n") == 1, "the prelude goes after a mod's name, on the user's first line")
 	# Not connected over RCON: /editor, /screenshot, /whisper go to the bridge; /admin still needs Factorio itself.
 	con.has_rcon = func() -> bool: return false
 	var r: String = await con.run("/admin")
 	check(r.contains("Ctrl+F9"), "/admin: press Ctrl+F9 for Factorio itself: %s" % r)
+	get_tree().create_timer(0.05).timeout.connect(func() -> void: m.handle({"t": "cmdr", "id": m._command_id, "l": [], "ok": 0}))
 	r = await con.run("/kick bob")
-	check(r.contains("needs RCON"), "/kick needs RCON: %s" % r)
+	check(r.contains("needs RCON") and sent_one("cmd").get("text") == "/kick bob", "/kick on a bridge that doesn't know it needs RCON: %s" % r)
 	r = await con.run("/c game.player.print(1)")
 	check(r.contains("needs RCON") and sent_one("cmd").is_empty(), "Lua never goes through the bridge")
 	var answer := func(lines: Array) -> void:
@@ -2358,6 +2366,21 @@ func _console(hud: Hud) -> void:
 	check(r == "from rcon" and to_rcon[-1] == "/whisper bob hello", "/whisper goes over RCON when there is one")
 	r = await con.run("/sc game.player.surface.name")
 	check(str(to_rcon[-1]).begins_with("/sc local __zr") and str(to_rcon[-1]).contains("__zp.surface.name"), "/sc goes over RCON with the prelude")
+	check(ConsoleCommands.lua_string("a[b[1]]=]\n") == "[==[a[b[1]]=]\n]==]", "code holding ]=] doesn't end its own string: %s" % ConsoleCommands.lua_string("a[b[1]]=]\n"))
+	# A save's first Lua command isn't run: Factorio only warns, and sends nothing over RCON.
+	var lua_says := [""]
+	con.rcon = func(_c: String) -> String: return lua_says[0]
+	r = await con.run("/c game.speed = 1")
+	check(r == ConsoleCommands.LUA_HELD, "a Lua command Factorio held back says to repeat it: %s" % r)
+	lua_says[0] = "__zran\n"
+	r = await con.run("/c game.speed = 1")
+	check(r == "", "one that ran and printed nothing says nothing: %s" % r)
+	lua_says[0] = "hi\nho\n__zran\n"
+	r = await con.run("/c rcon.print('hi') rcon.print('ho')")
+	check(r == "hi\nho", "one that printed shows only that: %s" % r)
+	con.rcon = func(c: String) -> String:
+		to_rcon.append(c)
+		return "from rcon"
 	answer.call(["Researched every technology"])
 	r = await con.run("/cheat")
 	var rcon_before := to_rcon.size()

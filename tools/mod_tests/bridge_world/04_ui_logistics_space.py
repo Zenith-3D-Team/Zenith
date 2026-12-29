@@ -47,7 +47,7 @@ tick(2)
 
 # L7: Factorio builds out of the cursor's stack. The client names the main inventory slot its hand holds the
 # item from (`hs`), and that stack pays for a build or a Z, in its own quality; without `hs`, as before (any
-# stack of the item: the fake's remove takes the last).
+# stack of the item: the first there is).
 set_slot = lua.eval("function(inv, i, name, count, quality) inv[i].set_stack(name and { name = name, count = count, quality = quality } or nil) end")
 slot_now = lua.eval("function(inv, i) local s = inv[i]; if s.valid_for_read then return s.count end return 0 end")
 inv_size = lua.eval("function(inv) return #inv end")(inv)
@@ -57,6 +57,8 @@ set_slot(inv, hs_b, "wooden-chest", 5, None)
 set_slot(inv, hs_c, "wooden-chest", 4, "rare")
 def chest_stacks():
     return [slot_now(inv, hs_a), slot_now(inv, hs_b), slot_now(inv, hs_c)]
+def normal_chests():
+    return inv.get_item_count(lua.table_from({"name": "wooden-chest", "quality": "normal"}))
 def chest_at(x, y):
     found = list(puppet.surface.find_entities_filtered(lua.table_from({"name": "wooden-chest", "position": lua.table_from({"x": x, "y": y})})).values())
     return found[0] if found else None
@@ -67,22 +69,23 @@ tick(2)
 built_hs = [chest_at(-3.5 - k, 3.5) for k in range(3)]
 check(all(built_hs) and chest_stacks() == [0, 5, 4],
       f"L7: builds naming the held stack's slot (hs) take all three from that stack: built {[bool(b) for b in built_hs]}, stacks {chest_stacks()}")
+normal0 = normal_chests()
 send({"t": "build", "item": "wooden-chest", "x": fixed(-3.5), "y": fixed(4.5), "d": 0, "hs": hs_a})
 tick(2)
-check(chest_stacks() == [0, 4, 4] and chest_at(-3.5, 4.5),
+check(normal_chests() == normal0 - 1 and chest_stacks()[2] == 4 and chest_at(-3.5, 4.5),
       f"L7: an hs whose stack is used up still builds, from another normal stack: {chest_stacks()}")
 send({"t": "build", "item": "wooden-chest", "x": fixed(-4.5), "y": fixed(4.5), "d": 0, "hs": hs_c})
 tick(2)
 rare_built = chest_at(-4.5, 4.5)
-check(chest_stacks() == [0, 4, 3] and rare_built and rare_built.quality.name == "rare",
+check(normal_chests() == normal0 - 1 and chest_stacks()[2] == 3 and rare_built and rare_built.quality.name == "rare",
       f"L7: the held stack's own quality is what is built (a rare stack held, no q sent): {chest_stacks()}")
 send({"t": "build", "item": "wooden-chest", "x": fixed(-5.5), "y": fixed(4.5), "d": 0})
 tick(2)
-check(sum(chest_stacks()[:2]) == 3 and chest_stacks()[2] == 3 and chest_at(-5.5, 4.5) and chest_at(-5.5, 4.5).quality.name == "normal",
+check(normal_chests() == normal0 - 2 and chest_stacks()[2] == 3 and chest_at(-5.5, 4.5) and chest_at(-5.5, 4.5).quality.name == "normal",
       f"L7: without hs a normal one pays, as before: {chest_stacks()}")
 send({"t": "build", "item": "wooden-chest", "x": fixed(-6.5), "y": fixed(4.5), "d": 0, "hs": 1})
 tick(2)
-check(sum(chest_stacks()[:2]) == 2 and chest_at(-6.5, 4.5),
+check(normal_chests() == normal0 - 3 and chest_stacks()[2] == 3 and chest_at(-6.5, 4.5),
       f"L7: an hs naming a slot that holds another item is passed over: {chest_stacks()}")
 for spot in [(-3.5, 3.5), (-4.5, 3.5), (-5.5, 3.5), (-3.5, 4.5), (-4.5, 4.5), (-5.5, 4.5), (-6.5, 4.5)]:
     if chest_at(*spot):
@@ -666,10 +669,11 @@ while (int(lua.eval("game.tick")) - k_start) % 1200:  # the checks after keep th
 take()
 
 # Chat: the client's line goes to the game's chat; players' lines come back.
-F.printed = lua.table()
+F.prints = lua.table()
 send({"t": "chat", "text": "hello factory"})
 tick(2)
-check(any("hello factory" in str(p) and "[Zenith]" in str(p) for p in F.printed.values()), f"chat prints in the game as [Zenith]: {list(F.printed.values())}")
+check([(p.to, p.text.endswith("]Zenith[/color]: hello factory")) for p in F.prints.values()] == [("force player", True)],
+      f"chat is said to the character's force: {[(p.to, p.text) for p in F.prints.values()]}")
 check(any(m["text"] == "hello factory" and m["from"] == "Zenith" for m in of_type(take(), "chat")), "and echoes to the client, from Zenith")
 
 # Statistics.
@@ -697,17 +701,40 @@ check(poll and poll[-1]["si"] == 0 and {r[0] for r in poll[-1]["l"]} == {"assemb
 check(items and [g[0] for g in items[-1]["gr"]] == ["iron-gear-wheel"] and items[-1]["gr"][0][1][0] == 1,
       f"graph lines for the items asked for: {items[-1:]}")
 
-# An electric network's statistics from one of its poles, with its accumulators' storage.
+# An electric network's statistics from one of its poles, with its accumulators' storage and storage graph.
 epole = spawn("small-electric-pole", 30.5, 30.5, force="player")
-send(dict(open_cmd(epole), t="stats", kind="electric", prec=1))
+send(dict(open_cmd(epole), t="stats", kind="electric", prec=1, g=[], sg=[]))
 tick(2)
 st = [m for m in of_type(take(), "stats") if m["kind"] == "electric"]
 check(st and {r[0] for r in st[-1]["l"]} >= {"assembling-machine-1", "steam-engine"} and "si" not in st[-1]
       and st[-1].get("st") == [["accumulator", 1250000, 2500000]],
       f"electric network statistics: consumption, production and accumulator storage (st): {st[-1:]}")
+check(st and st[-1].get("sgr") and st[-1]["sgr"][0][0] == "accumulator" and len(st[-1]["sgr"][0][1]) == 60,
+      f"electric network statistics: accumulator graph lines (sgr): {st[-1:]}")
 check(st and st[-1].get("ef") == [500, 1000, 500, 2000, 2500000, 5000000],
       f"and the network's last update (flow_last_tick) for the summary bars: {st[-1:]}")
 epole.destroy()
+# Quality filtering in statistics (separate, merged, specific quality).
+lua.execute('F.flow_quality = { item = { uncommon = { ["iron-plate"] = { 30, 10 } } } }')
+send({"t": "stats", "kind": "item", "prec": 2, "q": "separate", "g": []})
+tick(3)
+sep_st = [m for m in of_type(take(), "stats") if m.get("q") == "separate"]
+send({"t": "stats", "kind": "item", "prec": 2, "q": "merged", "g": []})
+tick(3)
+mrg_st = [m for m in of_type(take(), "stats") if m.get("q") == "merged"]
+send({"t": "stats", "kind": "item", "prec": 2, "q": "uncommon", "g": []})
+tick(3)
+unc_st = [m for m in of_type(take(), "stats") if m.get("q") == "uncommon"]
+sep_keys = {r[0] for r in (sep_st[-1]["l"] if sep_st else [])}
+merged_iron = next((r for r in (mrg_st[-1]["l"] if mrg_st else []) if r[0] == "iron-plate"), None)
+unc_rows = unc_st[-1]["l"] if unc_st else []
+check("iron-plate" in sep_keys and "iron-plate@uncommon" in sep_keys,
+      f"stats q=separate lists normal and non-normal quality rows: {sep_keys}")
+check(merged_iron is not None and merged_iron[3] == 150,
+      f"stats q=merged sums all qualities into one row: {merged_iron}")
+check(len(unc_rows) == 1 and unc_rows[0][0] == "iron-plate@uncommon" and unc_rows[0][3] == 30,
+      f"stats q=uncommon filters to uncommon only: {unc_rows}")
+lua.execute('F.flow_quality = nil')
 send({"t": "stats", "kind": "item", "prec": 9})
 tick(2)
 st = of_type(take(), "stats")
@@ -715,15 +742,18 @@ check(st and st[-1]["prec"] == 9 and st[-1]["l"][0][0] == "iron-plate" and st[-1
       f"All (prec 9): rows by all-time totals: {st[-1:]}")
 
 # The Bonuses and Permissions windows.
+lua.execute('rawset(game.forces.player.recipes["iron-plate"], "productivity_bonus", 0.2)')
 send({"t": "bonuses"})
 send({"t": "perms"})
 tick(2)
+lua.execute('rawset(game.forces.player.recipes["iron-plate"], "productivity_bonus", 0)')
 msgs = take()
 bonus = of_type(msgs, "bonus")
 kinds = {r[0]: r for r in bonus[-1]["l"]} if bonus else {}
 check(kinds.get("inserter_stack_size_bonus", [0, 0])[1] == 1 and kinds.get("ammo_damage:bullet", [0, 0, 0])[1:] == [0.8, ["firearm-magazine"]]
-      and kinds.get("turret_attack:gun-turret", [0, 0])[1] == 0.4 and "gun_speed:bullet" not in kinds,
-      f"bonus: the force's bonuses that aren't zero, with their items: {bonus[-1:]}")
+      and kinds.get("turret_attack:gun-turret", [0, 0])[1] == 0.4 and "gun_speed:bullet" not in kinds
+      and kinds.get("recipe_productivity:iron-plate", [0, 0, 0])[1:] == [0.2, ["iron-plate"]],
+      f"bonus: the force's bonuses that aren't zero (including recipe productivity), with their items: {bonus[-1:]}")
 perms = of_type(msgs, "perms")
 check(perms and perms[-1]["l"][0][0] == "Default" and len(perms[-1]["l"]) == 2, f"perms: the permission groups and their players: {perms[-1:]}")
 
@@ -736,12 +766,14 @@ check(pidx and pidx[0]["part"] == 1 and pidx[0]["g"] and ["item", "iron-plate"] 
       and any(r[0] == "technology" and r[1] == "automation" for r in entries)
       and any(r[0] == "quality" and r[1] == "normal" for r in entries)
       and any(r[0] == "planet" and r[1] == "vulcanus" for r in entries)
+      and any(r[0] == "space-connection" and r[1] == "nauvis-vulcanus" for r in entries)
       and not any(r[0] == "entity" and r[1] == "transport-belt" for r in entries),
-      f"pidx lists items, technologies, qualities, planets; a placed entity is on its item's page: {entries[:8]}")
+      f"pidx lists items, technologies, qualities, planets, space connections; a placed entity is on its item's page: {entries[:8]}")
 send({"t": "pedia", "kind": "item", "name": "transport-belt"})
 send({"t": "pedia", "kind": "recipe", "name": "iron-gear-wheel"})
 send({"t": "pedia", "kind": "technology", "name": "automation"})
 send({"t": "pedia", "kind": "planet", "name": "nauvis"})
+send({"t": "pedia", "kind": "space-connection", "name": "nauvis-vulcanus"})
 send({"t": "pedia", "kind": "item", "name": "no-such-item"})
 send({"t": "pedia", "kind": "recipe", "name": "uranium-processing"})
 send({"t": "pedia", "kind": "entity", "name": "huge-rock"})
@@ -749,7 +781,7 @@ send({"t": "pedia", "kind": "recipe", "name": "transport-belt"})
 send({"t": "pedia", "kind": "entity", "name": "stone-wall"})
 for n in ("gun-turret", "laser-turret"):
     send({"t": "pedia", "kind": "entity", "name": n})
-for n in ("firearm-magazine", "pistol", "grenade", "heavy-armor", "rocket"):
+for n in ("firearm-magazine", "pistol", "grenade", "heavy-armor", "power-armor", "rocket"):
     send({"t": "pedia", "kind": "item", "name": n})
 tick(12)  # answered under the work budget (requests.lua), a few a tick
 pages = {(m["kind"], m["name"]): m for m in of_type(take(), "pedia")}
@@ -766,6 +798,10 @@ check(auto.get("effects") == [["unlock-recipe", "iron-gear-wheel", 0]] and auto.
 nauvis = pages.get(("planet", "nauvis"), {}).get("d", {})
 check(["vulcanus", 15000] in nauvis.get("links", []) and ["solar-system-edge", 100000] in nauvis.get("links", []),
       f"a planet's page: its connections: {nauvis}")
+route = pages.get(("space-connection", "nauvis-vulcanus"), {}).get("d", {})
+check(route.get("from") == "nauvis" and route.get("to") == "vulcanus" and route.get("length") == 15000
+      and route.get("spawns") == [["item", "metallic-asteroid-chunk", [[0.1, 0.01], [0.9, 0.02]]]],
+      f"a space connection's page: endpoints, length, asteroid spawn curve: {route}")
 check(pages.get(("item", "no-such-item"), {}).get("found") == 0, "an unknown page answers found 0")
 magazine = pages.get(("item", "firearm-magazine"), {}).get("d", {})
 pistol = pages.get(("item", "pistol"), {}).get("d", {})
@@ -775,6 +811,11 @@ check(magazine.get("mag") == 10 and magazine.get("ammo") == "bullet" and magazin
       and pages.get(("item", "grenade"), {}).get("d", {}).get("arange") == 15
       and armor.get("res") == [["physical", 6, 30], ["explosion", 20, 30], ["fire", 0, 30]],
       f"ammo: magazine size, category, damage; a gun's and a capsule's range; armour's resistances in order: {magazine} {pistol} {armor.get('res')}")
+power = pages.get(("item", "power-armor"), {}).get("d", {})
+check(power.get("bonus") == 20 and "bonus" not in armor,
+      f"armour's page: the inventory slots it adds, left out when none: {power} {armor.get('bonus')}")
+check(power.get("grid") == [6, 8] and "grid" not in armor,
+      f"armour's page: its equipment grid's width and height, left out without one: {power.get('grid')} {armor.get('grid')}")
 # Q3x: turrets' attack (`tur`) and ammo whose damage is in the projectile it names.
 gun_t = pages.get(("entity", "gun-turret"), {}).get("d", {})
 laser_t = pages.get(("entity", "laser-turret"), {}).get("d", {})
@@ -1236,12 +1277,34 @@ tick(2)
 gui = guis(take(), fins)
 check(gui and gui[-1]["ins"]["f"][:3] == ["iron-plate", "", ""] and gui[-1]["ins"]["m"] == "blacklist" and gui[-1]["ins"]["use"] == 1
       and gui[-1]["ins"]["st"] == 2, f"set_inserter sets filters, mode and stack size: {gui[-1:]}")
+# Audit F126: filters show and take a quality and a comparison, both ways.
+send({"t": "set_inserter", "u": fins.unit_number, "f": ["iron-plate", "copper-plate", ""], "q": ["rare", "normal", "rare"],
+      "qc": ["=", "=", ">"]})
+tick(2)
+ins = (guis(take(), fins) or [{}])[-1].get("ins", {})
+check(ins.get("f", [])[:3] == ["iron-plate", "copper-plate", ""] and ins.get("q", [])[:3] == ["rare", "normal", "rare"]
+      and ins.get("qc", [])[:3] == ["=", "=", ">"], f"set_inserter takes qualities and comparisons and shows them: {ins}")
+send({"t": "set_inserter", "u": fins.unit_number, "f": ["iron-plate", "copper-plate", ""]})  # (a client before q)
+tick(2)
+send({"t": "set_inserter", "u": fins.unit_number, "st": 1})
+tick(2)
+ins = (guis(take(), fins) or [{}])[-1].get("ins", {})
+check(ins.get("q", [""])[0] == "rare" and ins["f"][0] == "iron-plate", f"names alone leave a rare filter rare: {ins}")
+send({"t": "set_inserter", "u": fins.unit_number, "f": ["iron-plate", "", ""], "q": ["normal", "", ""], "qc": ["=", "", ""], "st": 2})
+tick(2)
+ins = (guis(take(), fins) or [{}])[-1].get("ins", {})
+check(ins.get("f", [])[:3] == ["iron-plate", "", ""] and "q" not in ins, f"plain filters again: no q: {ins}")
 spl = spawn("splitter", -1.0, 2.5, force="player")
 send(open_cmd(spl))
 send({"t": "set_splitter", "u": spl.unit_number, "i": "left", "o": "right", "f": "iron-plate"})
 tick(2)
 gui = guis(take(), spl)
 check(gui and gui[-1]["spl"] == {"i": "left", "o": "right", "f": "iron-plate"}, f"set_splitter: {gui[-1:]}")
+send({"t": "set_splitter", "u": spl.unit_number, "f": "iron-plate", "q": "rare", "qc": "="})
+tick(2)
+gui = guis(take(), spl)
+check(gui and gui[-1]["spl"] == {"i": "left", "o": "right", "f": "iron-plate", "q": "rare", "qc": "="},
+      f"set_splitter takes a quality and shows it: {gui[-1:]}")
 # Alt-mode's priority arrows: extra.spr / aiu spr (input then output side, l/n/r).
 spl_state = lua.eval('function(e) local i, a, v, s = package.loaded["scripts.alt_mode"].state(e) return s, v end')
 spl_spr, spl_sig = spl_state(spl)
@@ -1340,6 +1403,20 @@ send({"t": "set_section", "u": 0, "i": 2, "del": 1})
 tick(1)
 clog = of_type(take(), "clog")
 check(clog and len(clog[-1]["sec"]) == 1, f"set_section u=0 del removes the character's section: {clog[-1:]}")
+# A character nobody has coloured (a server's, before a player took it) says black; Factorio draws it, and its turrets, in
+# the force's colour.
+g.storage.f3d.own_color = None
+g.storage.f3d.puppet.color = lua.table_from({"r": 0, "g": 0, "b": 0, "a": 0})
+g.game.forces.player.color = lua.table_from({"r": 0.8, "g": 0.4, "b": 0.2, "a": 0.5})
+for _ in range(121):
+    tick(1)
+ccol = of_type(take(), "ccol")
+check(ccol and ccol[-1]["c"] == [204, 102, 51], f"a character without a colour wears its force's: {ccol}")
+g.game.forces.player.color = None
+send({"t": "set_char_color", "c": [0, 0, 0]})
+tick(1)
+ccol = of_type(take(), "ccol")
+check(ccol and ccol[-1]["c"] == [0, 0, 0], f"black that was chosen stays black: {ccol}")
 send({"t": "set_char_color", "c": [10, 200, 30]})
 tick(1)
 ccol = of_type(take(), "ccol")
@@ -1451,27 +1528,6 @@ def sync_r(by):
         expected_r = rs[-1] + 1
 
 
-PORT_B = CLIENT_PORT + 1
-
-
-def take_by_port():
-    """Everything sent, by port; reliable numbering checked per client."""
-    by, seq = {}, {}
-    for item in F.take_sent().values():
-        port, data = item[1], sent_data(item)
-        for msg in protocol.split_datagram(data):
-            for problem in protocol.problems(msg):
-                check(False, f"protocol: {problem}")
-            if "r" in msg:
-                if msg["t"] == "welcome":
-                    seq[port] = msg["r"]
-                elif port in seq:
-                    check(msg["r"] == seq[port], f"reliable gap on port {port}: {msg['r']} after {seq[port] - 1}")
-                seq[port] = msg["r"] + 1
-            by.setdefault(port, []).append(msg)
-    return by
-
-
 take()
 send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
 send({"t": "hello", "v": 1, "sid": "b", "w": 0, "z": 1}, port=PORT_B)
@@ -1502,6 +1558,17 @@ tick(2)
 by = take_by_port()
 adds = {port: [m for m in of_type(msgs, "add") if m["e"][0] == made.unit_number] for port, msgs in by.items()}
 check(adds.get(CLIENT_PORT) and adds.get(PORT_B), f"a building event reaches both clients: {sorted(adds)}")
+# The same event raised by the bridge itself, while it serves the second client (what that player builds).
+made2 = spawn("wooden-chest", 5.5, 3.5, force="player")
+lua.eval("function(state, raise, entity) package.loaded['scripts.session'].serve(state, function() raise('script_raised_built', { entity = entity }) end) end")(
+    b_state, F["raise"], made2)
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
+send({"t": "hello", "v": 1, "sid": "b", "w": 1, "z": 1}, port=PORT_B)
+tick(2)
+by = take_by_port()
+adds = {port: len([m for m in of_type(msgs, "add") if m["e"][0] == made2.unit_number]) for port, msgs in by.items()}
+check(adds.get(CLIENT_PORT) == 1 and adds.get(PORT_B) == 1, f"what the second player builds reaches both clients once: {adds}")
+made2.destroy()
 # Each client's movers come from its own focus (the list found was once shared between clients).
 far_car = spawn("car", 2000.5, 2000.5, force="player")
 send({"t": "focus", "x": 2000 * 256, "y": 2000 * 256, "r": 32}, port=PORT_B)
@@ -1615,6 +1682,7 @@ nest.units = lua.table_from([pod])
 if g.storage.f3d.planets_empty is not None:
     g.storage.f3d.planets_empty.sp = None
 cold = spawn("inserter", px - 3.5, py + 3.5, force="player", frozen=True)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "life_sp on"}))
 # Nauvis needs no heating (fz's scan is skipped under event_gate); this check stands in for Aquilo.
 F.surface.planet.prototype.entities_require_heating = True
 F["raise"]("on_tower_planted_seed", lua.table_from({"tower": tower, "plant": plant, "seed": lua.table_from({"name": "yumako-seed"})}))
@@ -1629,8 +1697,10 @@ mine = [gr for gr in groups if gr[1:3] == [fixed(px + 4.5), fixed(py + 4.5)]]
 check(mine and 400 <= mine[0][3] <= 600, f"pg: a plant halfway grown: {mine}")
 sp = [v for m in of_type(msgs, "sp") for v in m["l"]]
 check([nest.unit_number, 1] in [sp[i:i + 2] for i in range(0, len(sp), 2)], f"sp: a spawner and its units out: {sp}")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "life_sp default"}))
 fz = [v for m in of_type(msgs, "fz") for v in m["l"]]
 check(cold.unit_number in fz, f"fz: a frozen inserter: {fz}")
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1})  # still there (unheard for 600 ticks it is dropped)
 # Where the planet's machines need no heating, event_gate skips the scan; with event_gate off it scans anyway.
 F.surface.planet.prototype.entities_require_heating = False
 tick(1)
@@ -1638,6 +1708,13 @@ while g.game.tick % 60:
     tick(1)
 fz_skip = [v for m in of_type(take(), "fz") for v in m["l"]]
 check(cold.unit_number not in fz_skip, f"fz: no scan on a planet without heating (event_gate): {fz_skip}")
+fz_empty = []
+for _ in range(3):
+    tick(1)
+    while g.game.tick % 60:
+        tick(1)
+    fz_empty.append(len(of_type(take(), "fz")))
+check(fz_empty == [1, 1, 0], f"fz: the empty list goes three times in all, then no more: {fz_empty}")
 F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "event_gate off"}))
 tick(1)
 while g.game.tick % 60:
@@ -1650,6 +1727,7 @@ tick(4)
 legs = [r for m in of_type(take(), "legs") for r in m["l"] if r[0] == pod.unit_number]
 check(legs and len(legs[-1][1]) == 10 and legs[-1][1][:2] == [fixed(px + 8.0 - 3.7), fixed(py - 6.0 - 5.1)],
       f"legs: a pentapod's five feet, from the spider-leg entities after it (no get_spider_legs on a spider unit): {legs[-1:]}")
+plant.tick_grown = g.game.tick + 100  # not grown yet, however long the checks above took
 send(open_cmd(tower))
 tick(2)
 gui = guis(take(), tower)
@@ -1668,9 +1746,11 @@ slots = [m["l"]["main"] for m in of_type(take(), "slots")]
 check(slots and ["yumako", 5, "normal", 750] in slots[-1], f"slots: a spoiling stack carries its freshness: {[s for s in (slots[-1] if slots else []) if s]}")
 belt2 = spawn("transport-belt", px + 1.5, py + 2.5, force="player")
 F.put_on_belt(belt2, 1, "yumako", 0.5, 4242, 0.5)
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "belt_fresh on"}))
 tick(12)
 bf = [v for m in of_type(take(), "bf") for v in m["l"]]
 check([4242, 500] in [bf[i:i + 2] for i in range(0, len(bf), 2)], f"bf: freshness of spoiling items on belts: {bf[:8]}")
+F.commands["f3d-perf"](lua.table_from({"name": "f3d-perf", "parameter": "belt_fresh default"}))
 
 silo = spawn("wooden-chest", px + 3.5, py - 3.5, force="player")
 F["raise"]("on_rocket_launch_ordered", lua.table_from({"rocket": silo, "rocket_silo": silo}))
@@ -1843,7 +1923,7 @@ tick(1)
 plat.surface.props.gravity = 10
 said = texts(take())
 ghost_names = sorted(e.ghost_name for e in plat.surface.entities.values() if e.name == "entity-ghost")
-check(ghost_names == ["wooden-chest"] and "Can't place that there" in said and any("gravity" in t for t in said),
+check(ghost_names == ["wooden-chest"] and "Cannot build on Empty space" in said and any("gravity" in t for t in said),
       f"view: no ghost on empty space, nor one the platform's gravity forbids (F6): {ghost_names} {said}")
 # F6: modules from the remote view: a ghost keeps them in its insert plan.
 send({"t": "build", "item": "assembling-machine-1", "x": 5 * 256 + 128, "y": -5 * 256 - 128, "d": 0})
@@ -1876,17 +1956,30 @@ send({"t": "mine", "u": 0, "p": 0, "x": 2 * 256, "y": 2 * 256})
 tick(1)
 check(any("another surface" in x for x in texts(take())), "view: mining by hand waits while another surface is shown")
 check(g.storage.f3d.act_si is None, "view: the surface override ends with the command")
+# A click with the spidertron remote on the platform's view doesn't send a spidertron of Nauvis there.
+away_spider = spawn("spidertron", -3.0, 9.0, force="player")
+send({"t": "spider_go", "l": [away_spider.unit_number], "x": fixed(20), "y": fixed(-5)})
+tick(1)
+check(len(of_type(take(), "spd")) == 0 and not list((away_spider.autopilot_destinations or {}).values()),
+      "view: spider_go leaves a spidertron on another surface where it is")
+away_spider.destroy()
 send({"t": "view", "si": 0})
 tick(2)
 vs = of_type(take(), "surface")
 check(vs and vs[0]["surface"] == "nauvis" and "view" not in vs[0], f"view 0: back to the character's surface: {vs}")
 
+# Nobody goes up without a rocket, but a player whom Factorio lets cheat (05_gear_console_audit.py has one).
 send({"t": "plat_board", "i": 1})
+tick(2)
+msgs = take()
+check(puppet.surface.name == "nauvis" and not of_type(msgs, "surface") and any("Only a rocket goes up" in t for t in texts(msgs)),
+      f"plat_board without a rocket is refused: {puppet.surface.name} {texts(msgs)}")
+platform_console("board 1")
 tick(2)
 msgs = take()
 surf = of_type(msgs, "surface")
 check(surf and surf[0]["surface"] == "platform-1" and surf[0]["pf"] == 1 and "planet" not in surf[0] and surf[0]["si"] == plat.surface.index,
-      f"plat_board: the character moves to the platform and the client is told (surface): {surf}")
+      f"/f3d-platform board: the character moves to the platform and the client is told (surface): {surf}")
 check(puppet.surface.name == "platform-1" and not of_type(msgs, "welcome"), "a surface change is not a new handshake")
 check(len(list(g.storage.f3d.subs.items())) == 0, "the old surface's subscriptions are dropped")
 send({"t": "sub", "c": [[0, 0], [-1, -1]]})
@@ -1900,15 +1993,15 @@ check(len(hub_recs) == 1 and hub_recs[0][0] == plat.hub.unit_number, f"the hub i
 pm = next_plat()
 check(pm.get("on") == 1 and "here" not in pm, f"plat: on the platform, on names it: {pm}")
 
-send({"t": "plat_go", "i": 1, "to": "vulcanus"})
-send({"t": "plat_go", "i": 1, "to": "aquilo"})
-send({"t": "plat_go", "i": 7, "to": "vulcanus"})
+plat.get_schedule().set_records(lua.table_from([{"station": "vulcanus"}], recursive=True))
+plat.paused = False
+send({"t": "plat_pause", "i": 7, "p": 1})
 tick(1)
 msgs = take()
-check("Can't travel to aquilo" in texts(msgs) and "No such platform" in texts(msgs), f"plat_go refuses unknown places and platforms: {texts(msgs)}")
+check("No such platform" in texts(msgs), f"plat_pause refuses unknown platforms: {texts(msgs)}")
 rec = next_plat()["l"][0]
 check(rec.get("sch") == {"c": 1, "l": ["vulcanus"]} and rec.get("pa") == 0 and rec.get("st") == "waiting_at_station",
-      f"plat_go: a one-stop schedule and unpaused: {rec}")
+      f"plat: a one-stop schedule and unpaused: {rec}")
 # H7: stopped, a platform names where its schedule takes it next.
 check(rec.get("loc") == "nauvis" and rec.get("nx") == "vulcanus", f"plat: waiting at nauvis, the next stop: {rec}")
 pdata = F.platform_data[plat]
@@ -1972,11 +2065,12 @@ tick(2)
 surf = of_type(take(), "surface")
 check(surf and surf[0]["surface"] == "vulcanus" and surf[0]["planet"] == "vulcanus" and "pf" not in surf[0] and puppet.surface.name == "vulcanus",
       f"plat_board 0 drops to the planet the platform is stopped at, making its surface: {surf}")
-send({"t": "plat_board", "i": 1})
+platform_console("board 1")
 tick(2)
-check(puppet.surface.name == "platform-1", "and plat_board takes it back up to the platform in orbit there")
+check(puppet.surface.name == "platform-1", "and /f3d-platform board takes it back up to the platform in orbit there")
 planet = of_type(take(), "planet")
 check(planet and planet[-1]["name"] == "space", f"planet: on a platform it is space: {planet[-1:]}")
+check(planet and "lut" not in planet[-1], "planet: a platform has no colours of the day")
 # In the hub (where a rocket leaves it) the character can't be a passenger or move on its surface,
 # so land hops it to the planet and back beside the hub first.
 F.entity_data(puppet).hub = plat.hub
@@ -2008,7 +2102,7 @@ msgs = take()
 me = of_type(msgs, "me")
 check(puppet.surface.name == "vulcanus" and me and "pod" not in me[-1] and of_type(msgs, "surface"),
       f"the pod lands and the character stands on the planet: {me[-1:]}")
-send({"t": "plat_board", "i": 1})
+platform_console("board 1")
 tick(2)
 take()
 F["raise"]("on_space_platform_changed_state", lua.table_from({"platform": plat, "old_state": g.defines.space_platform_state.on_the_path}))
@@ -2017,12 +2111,14 @@ pst = of_type(take(), "pst")
 check(pst and pst[-1]["i"] == 1 and pst[-1]["old"] == "on_the_path" and pst[-1]["loc"] == "vulcanus", f"pst: a platform arriving: {pst}")
 
 send({"t": "plat_pause", "i": 1, "p": 1})
-send({"t": "plat_sched", "i": 1, "l": ["nauvis", "vulcanus", "nowhere"], "c": 2})
+plat.get_schedule().set_records(lua.table_from([{"station": "nauvis"}, {"station": "vulcanus"}], recursive=True))
+plat.get_schedule().go_to_station(2)
+plat.paused = True
 tick(1)
 take()
 rec = next_plat()["l"][0]
 check(rec.get("pa") == 1 and rec.get("st") == "paused" and rec.get("sch") == {"c": 2, "l": ["nauvis", "vulcanus"]},
-      f"plat_pause and plat_sched (unknown places dropped, current record set): {rec}")
+      f"plat: paused, and its schedule with the current record: {rec}")
 lines = platform_console("leave nauvis")
 tick(2)
 surf = of_type(take(), "surface")
@@ -2075,6 +2171,20 @@ rk = gs[-1].get("rk", {}) if gs else {}
 check(gs and gs[-1]["kind"] == "silo" and rk.get("st") == "building_rocket" and rk.get("auto") == 0
       and [2, "Platform 2", "waiting_for_starter_pack"] in rk.get("to", []) and "rocket" in gs[-1].get("slots", {}),
       f"a silo's screen: status, automatic launch, platforms to launch to, the rocket's cargo: {gs[-1:]}")
+check(rk.get("pl") == 1 and "tl" not in rk and [s.get("man") for s in gs[-1].get("lc", {}).get("sec", [])] == [0],
+      f"a silo's screen: it supplies platforms, travel is researched, its own section isn't manual: {rk} {gs[-1].get('lc')}")
+# A request by hand (i 0) adds a manual section beside the silo's own; the own one takes none.
+send({"t": "set_section", "u": silo_e.unit_number, "i": 0, "f": [["iron-plate", "normal", 100, -1, "", -1]]})
+tick(2)
+secs = [m.get("lc", {}).get("sec", []) for m in guis(take(), silo_e)][-1]
+check([s["man"] for s in secs] == [0, 1] and secs[1]["f"] == [["iron-plate", "normal", 100, -1, "", -1]],
+      f"a silo's request by hand: {secs}")
+send({"t": "set_section", "u": silo_e.unit_number, "i": 2, "del": 1})
+g.game.forces.player.unlock_travel_to_space_platforms = False
+tick(2)
+rk = guis(take(), silo_e)[-1]["rk"]
+check(rk.get("tl") == 1, f"travel not researched: {rk}")
+g.game.forces.player.unlock_travel_to_space_platforms = True
 send({"t": "set_silo", "u": silo_e.unit_number, "auto": 1, "tr": 1})
 send({"t": "silo_launch", "u": silo_e.unit_number, "to": 2})
 tick(1)
@@ -2093,6 +2203,44 @@ tick(1)
 take()
 check(F.launched.type == g.defines.cargo_destination.station and same(F.launched.station, plat2.hub),
       "silo_launch to a built platform lands at its hub")
+
+# No platform given: Space Age's silo keeps its rocket, which would have nowhere to take its cargo.
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.rocket_ready
+send({"t": "silo_launch", "u": silo_e.unit_number})
+tick(2)
+msgs = take()
+gs = guis(msgs, silo_e)
+check(silo_e.rocket_silo_status == g.defines.rocket_silo_status.rocket_ready
+      and "The rocket needs a space platform in orbit to go to" in texts(msgs),
+      f"silo_launch with no platform is refused by a silo that launches to platforms: {texts(msgs)}")
+check(gs and gs[-1].get("rk", {}).get("pf") == 1, f"rk.pf 1: its rockets need a platform: {gs[-1:]}")
+if gs:
+    # The client decides from pf whether there is a Launch button: a wrong value is a protocol problem,
+    # none at all (an older mod) isn't.
+    rk_pf = lambda **kw: protocol.problems({**gs[-1], "rk": {**{k: v for k, v in gs[-1]["rk"].items() if k != "pf"}, **kw}})
+    check(rk_pf() == [] and rk_pf(pf=0) == [] and rk_pf(pf=1) == [], f"rk.pf 0, 1 or left out is valid: {rk_pf()}")
+    check(any("rk" in p for p in rk_pf(pf=2)) and any("rk" in p for p in rk_pf(pf="1")), "rk.pf of any other value is reported")
+# The base game's: the rocket launches without a destination; Factorio decides.
+silo_e.prototype.launch_to_space_platforms = None
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.building_rocket
+F.launched = None
+send({"t": "silo_launch", "u": silo_e.unit_number})
+tick(1)
+check(F.launched is None and "The rocket isn't ready" in texts(take()),
+      "silo_launch with no platform and no rocket ready is refused")
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.rocket_ready
+F.launched = None
+send({"t": "silo_launch", "u": silo_e.unit_number})
+tick(1)
+take()
+check(silo_e.rocket_silo_status == g.defines.rocket_silo_status.launch_started and F.launched is None,
+      "silo_launch with no platform launches the ready rocket with no destination")
+send(open_cmd(silo_e))
+tick(2)
+gs = guis(take(), silo_e)
+check(gs and gs[-1].get("rk", {}).get("pf") == 0, f"rk.pf 0: the base game's rockets just launch: {gs[-1:]}")
+silo_e.prototype.launch_to_space_platforms = True
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.launch_started
 
 # Build new space platform straight from an open rocket silo carrying a starter pack in its rocket
 # inventory (even when the character's main inventory has none).
@@ -2113,6 +2261,24 @@ check(plat3 is not None and F.launched and F.launched.type == g.defines.cargo_de
       and same(F.launched.space_platform, plat3)
       and any("launching starter pack" in t for t in texts(msgs_sp)),
       f"plat_new from ready silo creates platform and launches starter pack: {texts(msgs_sp)}")
+
+# Automatic requests on and no pack anywhere: the platform is made and waits; with them off it is refused.
+silo_e.get_inventory(g.defines.inventory.rocket_silo_rocket).clear()
+silo_e.rocket_silo_status = g.defines.rocket_silo_status.building_rocket
+silo_e.use_transitional_requests = False
+send({"t": "plat_new", "u": silo_e.unit_number})
+tick(1)
+check("You need a space platform starter pack" in texts(take()) and g.game.forces.player.platforms[4] is None,
+      "plat_new without a pack or automatic requests is refused")
+silo_e.use_transitional_requests = True
+F.launched = None
+send({"t": "plat_new", "u": silo_e.unit_number})
+tick(1)
+msgs_tr = texts(take())
+plat4 = g.game.forces.player.platforms[4]
+check(plat4 is not None and F.launched is None and any("the silo requests its starter pack" in t for t in msgs_tr),
+      f"plat_new with automatic requests on needs no pack: {msgs_tr}")
+g.game.forces.player.platforms[4] = None
 
 # Riding the rocket up (#10): into its pod, up to the platform's hub, and inside the hub (#17).
 send({"t": "ride", "u": silo_e.unit_number, "to": 2})
@@ -2220,6 +2386,18 @@ tick(1)
 hr = {m["q"]: m for m in of_type(take(), "hinfo")}.get(8, {})
 check(hr.get("rn") == [fixed(rp2.position.x), fixed(rp2.position.y)],
       f"hinfo for a roboport: the roboports it links to (H14): {hr}")
+# A logistic chest's: the nearest roboport of its network and the ones that links to; none outside a network.
+F.network = F.make_network(9, lua.table_from([0, 0, 0, 0]), lua.table_from([]), lua.table_from([rp2.logistic_cell, rp1.logistic_cell]))
+net_chest = spawn("requester-chest", pp.x + 405.5, pp.y + 5.5, force="player")
+F.network = None
+lone_chest = spawn("requester-chest", pp.x + 600.5, pp.y + 5.5, force="player")
+for q, c in ((9, net_chest), (10, lone_chest)):
+    send({"t": "hinfo", "q": q, "u": c.unit_number, "p": 0, "x": fixed(c.position.x), "y": fixed(c.position.y)})
+tick(1)
+hc = {m["q"]: m for m in of_type(take(), "hinfo")}
+check(hc.get(9, {}).get("rn") == [fixed(rp1.position.x), fixed(rp1.position.y), fixed(rp2.position.x), fixed(rp2.position.y)],
+      f"hinfo for a chest in a network: its nearest roboport, then the ones linked to that: {hc.get(9)}")
+check(10 in hc and "rn" not in hc[10], f"hinfo for a chest outside any network has no rn: {hc.get(10)}")
 
 send({"t": "close"})
 
@@ -2240,7 +2418,34 @@ gs = guis(take(), pad)
 p_ = gs[-1].get("pad", {}) if gs else {}
 check(p_.get("cb") == {"read": 0, "req": 1, "empty": 0} and p_.get("sec", [{}])[0].get("f") == [["iron-plate", "normal", 200, -1, "", -1]],
       f"set_pad and set_section on a landing pad: {p_}")
+# A transfer out of the pad's trash slots takes the pad's stack, never the character's own trash.
+pad_trash, own_trash = F.inventories[pad]["trash"], puppet.get_inventory(g.defines.inventory.character_trash)
+pad_trash.insert(lua.table_from({"name": "copper-cable", "count": 7}))
+own_trash.insert(lua.table_from({"name": "wood", "count": 5}))
+wood_had = own_trash.get_item_count("wood")
+cable_had = puppet.get_main_inventory().get_item_count("copper-cable")
+send({"t": "xfer", "from": "trash", "fi": 1, "k": "stack", "u": pad.unit_number})
+tick(2)
+take()
+check(pad_trash.get_item_count("copper-cable") == 0 and own_trash.get_item_count("wood") == wood_had
+      and puppet.get_main_inventory().get_item_count("copper-cable") == cable_had + 7,
+      f"xfer from a building's trash: its stack moves ({pad_trash.get_item_count('copper-cable')} left), the character's trash stays "
+      f"({own_trash.get_item_count('wood')} of {wood_had} wood)")
+own_trash.remove(lua.table_from({"name": "wood", "count": 5}))
 send({"t": "close"})
+# A cargo bay opens the landing pad it is joined to (its state names the pad: the client goes over to it); one
+# standing alone opens nothing.
+bay = spawn("cargo-bay", pp.x + 6.5, pp.y + 6.5, force="player")
+send(open_cmd(bay))
+tick(2)
+check(not of_type(take(), "gui"), "a cargo bay standing alone opens nothing")
+bay.cargo_bay_connection_owner = pad
+send(open_cmd(bay))
+tick(2)
+gs = guis(take(), pad)
+check(gs and gs[-1]["kind"] == "pad" and gs[-1]["u"] == pad.unit_number, f"a joined cargo bay opens its landing pad: {gs[-1:]}")
+send({"t": "close"})
+bay.destroy()
 
 col = spawn("asteroid-collector", pp.x - 3.5, pp.y - 5.5, force="player")
 send(open_cmd(col))
@@ -2262,7 +2467,7 @@ tick(12)
 bq = of_type(take(), "bq")
 check(bq and bq[0]["l"] == [] and len(bq) == 1, f"bq: one empty list clears it, then nothing: {bq}")
 
-send({"t": "plat_board", "i": 2})
+platform_console("board 2")
 tick(2)
 msgs = take()
 planet = of_type(msgs, "planet")
@@ -2276,7 +2481,8 @@ tick(1)
 check(any(t.startswith("Can't build here: gravity is 0") for t in texts(take())),
       "building something that needs gravity on a platform says why it can't")
 nb = g.package.loaded["scripts.space"].blocked(plat2.surface)
-check(to_py(nb) == [[eid["burner-inserter"], "gravity", 0.1, 1e9]], f"planet.nb: what can't be built on this surface: {to_py(nb)}")
+# (The lightning rod too: a platform has no lightning, and Factorio says so.)
+check(sorted(to_py(nb)) == sorted([[eid["burner-inserter"], "gravity", 0.1, 1e9], [eid["lightning-rod"], "lightning", 1, 1e9]]), f"planet.nb: what can't be built on this surface: {to_py(nb)}")
 
 send(open_cmd(hub))
 tick(2)
@@ -2881,7 +3087,8 @@ lua.execute("""local net, ap = ...
   net.active_providers[1] = ap""", al_net, ap_chest)
 F.lnets = lua.table_from({"nauvis": lua.table_from([al_net])})
 g.package.loaded["scripts.alerts"].reset()
-tick(130)
+tick(200)  # (each kind of scan has its turn)
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1})  # keep-alive: the client times out after 600 ticks
 al_msgs = of_type(take(), "al")
 al_kinds = {a[0]: a for a in al_msgs[-1]["l"]} if al_msgs else {}
 check("no_storage" in al_kinds and al_kinds["no_storage"][2][0][4] == ap_chest.unit_number,
@@ -2913,3 +3120,30 @@ lua.execute("""local c = ...
 tick(2)
 take()
 
+
+# A starter pack of higher quality is one too: the platform is made for it, in its quality.
+send({"t": "hello", "v": 1, "sid": "s1", "w": 1})
+tick(2)
+take()
+pk_inv = g.storage.f3d.puppet.get_main_inventory()
+for pk_i in range(1, len(pk_inv) + 1):
+    if pk_inv[pk_i].valid_for_read and pk_inv[pk_i].name == "space-platform-starter-pack":
+        pk_inv[pk_i].clear()
+pk_inv.insert(lua.table_from({"name": "space-platform-starter-pack", "count": 1, "quality": "rare"}))
+pk_force = g.game.forces.player
+pk_make = pk_force.create_space_platform
+pk_specs = []
+
+
+def pk_spy(spec):
+    pk_specs.append(to_py(spec))
+    return pk_make(spec)
+
+
+pk_force.create_space_platform = pk_spy
+send({"t": "plat_new"})
+tick(1)
+pk_said = texts(take())
+pk_force.create_space_platform = pk_make
+check(pk_specs and pk_specs[-1]["starter_pack"] == {"name": "space-platform-starter-pack", "quality": "rare"},
+      f"plat_new: a rare starter pack is used, in its quality: {pk_specs} {pk_said}")

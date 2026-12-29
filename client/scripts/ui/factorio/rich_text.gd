@@ -1,10 +1,13 @@
 extends RefCounted
 ## Factorio's rich text (chat, train stop names, labels, map tags): [item=iron-plate] and the other
 ## icon tags (fluid, entity, recipe, technology, virtual-signal, tile, planet, space-location,
-## quality, item-group, img=type/name) drawn as their icons, [color=…]…[/color] (names, r,g,b in
-## 0-1 or 0-255, #rrggbb), [font=default-bold]…[/font], [gps=x,y,surface] as Factorio's map pin and
-## the position (a link: clicking it looks there and pings the map), and [train=id] /
-## [train-stop=unit] as their icons. Unknown tags stay as written, as Factorio leaves them.
+## space-platform=index, quality, item-group, achievement, shortcut, tip, space-age, armor=player,
+## special-item=blueprint string, img=type/name or type.name) drawn as their icons, [color=…]…[/color]
+## (names, r,g,b in 0-1 or 0-255, #rrggbb), [font=default-bold]…[/font], [tooltip=text,locale key]
+## as the text with that tooltip, [gps=x,y,surface] as Factorio's map pin and the position (a link:
+## clicking it looks there and pings the map), and [train=id] / [train-stop=unit] as their icons.
+## Unknown tags stay as written, as Factorio leaves them. The parser is C++ only
+## (UiCoreNative::rich_parse, which also holds the list of icon tags).
 ##
 ## `fill` writes into a RichTextLabel (links come back through its meta_clicked as
 ## "gps:x,y,surface"); `plain` gives the text without tags; `draw` draws it on a CanvasItem (the
@@ -13,6 +16,8 @@ extends RefCounted
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
 const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const LocaleNames := preload("res://scripts/world/locale_names.gd")
+const AchievementsWindow := preload("res://scripts/ui/factorio/achievements_window.gd")
 const UiCore := preload("res://scripts/ui/factorio/ui_core_native.gd")
 
 ## Factorio's named colours (the chat's player colours).
@@ -23,12 +28,18 @@ const COLORS := {
 	"black": Color(0.5, 0.5, 0.5), "gray": Color(0.7, 0.7, 0.7), "brown": Color(0.757, 0.522, 0.371),
 	"cyan": Color(0.335, 0.918, 0.866), "acid": Color(0.708, 0.996, 0.134),
 }
-const ICON_TAGS := ["item", "fluid", "entity", "recipe", "technology", "virtual-signal", "tile", "planet", "space-location",
-	"quality", "item-group", "achievement", "space-platform", "armor", "special-item", "img"]
+## Shortcuts whose picture isn't named after them (base's shortcuts.lua); "give-x" is "new-x".
+const SHORTCUT_ICONS := {"toggle-alt-mode": "alt-mode", "toggle-equipment-movement-bonus": "toggle-exoskeleton",
+	"give-spidertron-remote": "new-rts-tool", "give-discharge-defense-remote": "discharge-defense-remote",
+	"give-artillery-targeting-remote": "artillery-targeting-remote", "toggle-tall-entity-visibility": "tall-entities"}
 const GPS_COLOR := Color(0.55, 0.85, 1.0)
 
+## The armour item a player wears ("" none), by their name; factorio_ui.gd sets it.
+static var armor_of := Callable()
 
-## Tokens: {"t": "text", "s", "color" (Color or null), "font" ("" / "bold" / "semibold")},
+
+## Tokens: {"t": "text", "s", "color" (Color or null), "font" ("" / "bold" / "semibold"), "tip" (only a
+## tooltip tag's: its locale key)},
 ## {"t": "icon", "kind", "name", "quality"}, {"t": "gps", "at": Vector2, "surface"},
 ## {"t": "train", "id"}, {"t": "train-stop", "id"}.
 static func parse(text: String) -> Array:
@@ -43,6 +54,8 @@ static func color_of(value: String) -> Variant:
 
 ## The icon a rich text tag (or Factoriopedia) shows for a kind of thing; null without one.
 static func icon(kind: String, name: String) -> Texture2D:
+	if kind != "special-item" and (name.contains("/") or name.contains("\\") or name.contains("..")):
+		return null  # (that one's is a blueprint string; the others' names go into files' paths, and anybody can write one in the chat)
 	match kind:
 		"technology":
 			return GuiAssets.tech_icon(name)
@@ -50,10 +63,25 @@ static func icon(kind: String, name: String) -> Texture2D:
 			return ItemIcons.texture_for("quality-" + name)
 		"item-group":
 			return GuiAssets.group_icon(name)
-		"entity", "planet", "space-location", "space-platform", "tile", "achievement":
+		"achievement":
+			return AchievementsWindow.picture(name)
+		"shortcut":
+			return GuiAssets.shortcut_icon(str(SHORTCUT_ICONS.get(name, "new-" + name.trim_prefix("give-") if name.begins_with("give-") else name)))
+		"tip":
+			return GuiAssets.core_sprite("icons/tip.png")
+		"space-age":
+			return GuiAssets.core_sprite("icons/space-age.png")
+		"special-item":
+			return ItemIcons.texture_for("blueprint")
+		"armor":
+			var worn := str(armor_of.call(name)) if armor_of.is_valid() else ""
+			return Kit.item_icon(worn) if worn != "" else null
+		"entity", "planet", "space-location", "space-connection", "space-platform", "tile":
 			var t := ItemIcons.texture_for(name)
 			if t == null and kind == "entity":
 				t = GuiAssets.core_sprite("icons/entity/%s.png" % name)
+			if t == null and kind == "space-connection":
+				t = GuiAssets.core_sprite("icons/space-age.png")
 			if t != null:
 				return t
 			return Kit.item_icon(name) if kind != "space-platform" else ItemIcons.texture_for("space-platform-hub")
@@ -69,6 +97,11 @@ static func icon(kind: String, name: String) -> Texture2D:
 ## The text without tags: icons by their names in brackets, as plain text shows them.
 static func plain(text: String) -> String:
 	return UiCore.get_instance().rich_plain(text, Kit.pretty)
+
+
+## An icon token's name in words.
+static func _icon_name(tok: Dictionary) -> String:
+	return Kit.pretty("blueprint" if str(tok["kind"]) == "special-item" else str(tok["name"]))
 
 
 static func has_tags(text: String) -> bool:
@@ -88,16 +121,20 @@ static func fill(label: RichTextLabel, text: String, color := Color.WHITE, icon_
 				var font := Kit.font(f) if f != "" else null
 				if font != null:
 					label.push_font(font)
+				if tok.has("tip"):
+					label.push_hint(LocaleNames.localise([str(tok["tip"])]))
 				label.add_text(str(tok["s"]))
+				if tok.has("tip"):
+					label.pop()
 				if font != null:
 					label.pop()
 				label.pop()
 			"icon":
 				var t := icon(str(tok["kind"]), str(tok["name"]))
 				if t != null:
-					label.add_image(t, size, size, Color.WHITE, INLINE_ALIGNMENT_CENTER, Rect2(), null, false, Kit.pretty(str(tok["name"])))
+					label.add_image(t, size, size, Color.WHITE, INLINE_ALIGNMENT_CENTER, Rect2(), null, false, _icon_name(tok))
 				else:
-					label.add_text("[%s]" % Kit.pretty(str(tok["name"])))
+					label.add_text("[%s]" % _icon_name(tok))
 				var q := str(tok["quality"])
 				if q != "" and q != "normal":
 					var qt := icon("quality", q)
@@ -190,7 +227,7 @@ static func plain_token(tok: Dictionary) -> String:
 		"text":
 			return str(tok["s"])
 		"icon":
-			return "[%s]" % Kit.pretty(str(tok["name"]))
+			return "[%s]" % _icon_name(tok)
 		"gps":
 			return "[%d, %d]" % [roundi((tok["at"] as Vector2).x), roundi((tok["at"] as Vector2).y)]
 	return "[%s %d]" % [str(tok["t"]), int(tok["id"])]

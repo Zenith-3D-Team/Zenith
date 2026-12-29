@@ -116,9 +116,22 @@ func _menu_backdrop() -> void:
 	Settings.set_value("interface", "backdrop", "default")
 	builtin.call("backdrop = default")
 	Settings.set_value("interface", "backdrop", "snapshot")
-	MenuBackgroundScript.force_default = true
+	MenuBackgroundScript.forced = "default"
 	builtin.call("--menu-backdrop=default")
-	MenuBackgroundScript.force_default = false
+	MenuBackgroundScript.forced = ""
+	# The one built in before 0.3.4: by the setting and by --menu-backdrop=aquilo.
+	var older: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(BackdropListScript.BUILT_IN["default-aquilo"][0]))
+	for by_switch in [false, true]:
+		Settings.set_value("interface", "backdrop", "snapshot" if by_switch else "default-aquilo")
+		MenuBackgroundScript.forced = "default-aquilo" if by_switch else ""
+		var b: Node = MenuBackgroundScript.new()
+		add_child(b)
+		check(b.source == "default" and b._view == BackdropRecorderScript.camera_transform(older.get("camera")) and b._view != shipped_view,
+			"backdrop: the built-in one before 0.3.4 is still there (%s)" % ("--menu-backdrop=aquilo" if by_switch else "the list"))
+		remove_child(b)
+		b.queue_free()
+	MenuBackgroundScript.forced = ""
+	Settings.set_value("interface", "backdrop", "snapshot")
 	MenuBackgroundScript.snapshot_path = "user://ui-test-no-backdrop.json.gz"
 	builtin.call("the file missing")
 	MenuBackgroundScript.snapshot_path = "user://ui-test-broken-backdrop.json.gz"
@@ -188,7 +201,7 @@ func _menu_backdrop() -> void:
 		reset.pressed.emit()
 	window = fe._overlays.back() if not fe._overlays.is_empty() else null
 	check(Settings.get_value("interface", "backdrop") == "default" and fe._background != bg_was and fe._background.source == "default"
-		and window != null and (window.find_child("Shown", true, false) as Label).text.begins_with("Shown now: Zenith's own factory"),
+		and window != null and (window.find_child("Shown", true, false) as Label).text.begins_with("Shown now: Zenith's own space platform"),
 		"backdrop: Default backdrop resets the setting and the background is made again")
 	# The snapshot put into the list: its Use shows it.
 	var listed_id: String = BackdropListScript.new_id(1700000000)
@@ -240,6 +253,9 @@ func _menu_backdrop() -> void:
 	var names_esc: Array = use.get_parent().get_children().map(func(b: Node) -> String: return b.name) if use != null else []
 	check(use != null and use.text == "Use this view as the menu backdrop" and not use.disabled and names_esc.find("UseAsBackdrop") == names_esc.find("ModelPacks") + 1,
 		"backdrop: the Esc menu has Use this view as the menu backdrop, beside Model packs")
+	await _backdrop_in_every_build(fe, fake_main)
+	fe._toggle_esc_menu()
+	use = fe._esc_menu.find_child("UseAsBackdrop", true, false) as Button
 	if use != null:
 		use.pressed.emit()
 	check(fe._esc_menu == null and fe._recording_backdrop and rec2.recording() and not fe._progress.is_empty()
@@ -268,6 +284,49 @@ func _menu_backdrop() -> void:
 
 ## The recorded messages to a backdrop recorder: the handshake's prototypes (`protos`), or the rest
 ## with the clock moved on as they came, then on until it is done.
+
+
+## The backdrop's settings are everyone's, in a public build as in one with the testing tools, at the main menu and in a
+## game: the list, the turn and the sounds in Menu backdrop, and the Esc menu's button, greyed only with the reason.
+func _backdrop_in_every_build(fe: Node, fake_main: Node) -> void:
+	var dev_was: int = Settings.dev_tools_override
+	var state_was: int = fe.state
+	fe._close_esc_menu()
+	for dev in [0, 1]:
+		Settings.dev_tools_override = dev
+		var build := "with the testing tools" if dev == 1 else "public build"
+		fe.state = FrontEndScript.State.PLAYING
+		fe._toggle_esc_menu()
+		var use := fe._esc_menu.find_child("UseAsBackdrop", true, false) as Button
+		var open := fe._esc_menu.find_child("MenuBackdrop", true, false) as Button
+		check(use != null and use.visible and not use.disabled and open != null and open.visible and not open.disabled,
+			"backdrop, %s: the Esc menu takes the view and opens Menu backdrop" % build)
+		open.pressed.emit()
+		var window: Node = fe._overlays.back() if not fe._overlays.is_empty() else null
+		check(window != null and window.find_child("Turn", true, false) != null and window.find_child("Sounds", true, false) != null
+			and _backdrop_use(window, "Default") != null and _backdrop_use(window, "default-aquilo") != null
+			and not (window.find_child("ChooseFromAWorld", true, false) as Button).visible,
+			"backdrop, %s: in a game it has the list, the turn and the sounds" % build)
+		(window.find_child("Sounds", true, false) as CheckBox).button_pressed = false
+		check(Settings.get_value("interface", "backdrop_sounds") == false, "backdrop, %s: the sounds' tick is kept" % build)
+		Settings.reset_value("interface", "backdrop_sounds")
+		fe._pop_overlay()
+		if fe._esc_menu != null:
+			fe._close_esc_menu()
+		var rec: Variant = fake_main.backdrop_recorder
+		fake_main.backdrop_recorder = null
+		fe._toggle_esc_menu()
+		use = fe._esc_menu.find_child("UseAsBackdrop", true, false) as Button
+		check(use.disabled and use.tooltip_text.contains("isn't ready"), "backdrop, %s: greyed it says why: %s" % [build, use.tooltip_text])
+		fe._close_esc_menu()
+		fake_main.backdrop_recorder = rec
+		fe.state = FrontEndScript.State.MENU
+		fe._show_main_menu()
+		var entry := fe._page.find_child("Menubackdrop", true, false) as Button
+		check(entry != null and entry.visible and not entry.disabled, "backdrop, %s: the main menu has it" % build)
+	Settings.dev_tools_override = dev_was
+	fe.state = state_was
+	await get_tree().process_frame
 
 
 func _feed_backdrop(rec: Node, source: Array, protos: bool) -> void:
@@ -461,8 +520,12 @@ func _menu_backdrop_cases() -> void:
 		and bg.camera.global_transform.is_equal_approx(view) and bg._center == spot and near > 50 and near == bg.world.entities.size(),
 		"backdrop cases: the menu draws the far spot (%d of %d entities round it) from the ortho view" % [near, bg.world.entities.size()])
 	# The sway: a quarter period on, the view turned SWAY_DEGREES about the upright through the spot.
+	Settings.set_value("interface", "backdrop_turn", false)
+	bg._turned = 0.0
+	bg._sway = 1.0
 	bg._time = (PI / 2.0) / MenuBackgroundScript.SWAY_SPEED
 	bg._place_camera()
+	Settings.reset_value("interface", "backdrop_turn")
 	var pivot := Vector3(spot.x, 0.0, spot.y)
 	var a := Vector2(view.basis.z.x, view.basis.z.z).angle_to(Vector2(bg.camera.transform.basis.z.x, bg.camera.transform.basis.z.z))
 	var flat := func(v: Vector3) -> float: return Vector2(v.x - pivot.x, v.z - pivot.z).length()
@@ -475,6 +538,7 @@ func _menu_backdrop_cases() -> void:
 	later["v"] = BackdropRecorderScript.VERSION + 1
 	BackdropRecorderScript.write(file, later)
 	check(BackdropRecorderScript.read(file).is_empty(), "backdrop cases: a file of another version doesn't read")
+	_backdrop_wrong_types(file, parsed, draw, drop)
 	bg = draw.call()
 	check(bg.source == "default" and bg._view != null and bg.world.entities.size() > 50, "backdrop cases: the built-in world (from its saved view) for a file of another version")
 	drop.call(bg)
@@ -855,7 +919,8 @@ func _menu_backdrop_cases() -> void:
 	fe._clear_overlays()
 	var saves: Array = []
 	var greyed: Array = []
-	for name in ["first", "second"]:
+	var told := ""
+	for name in ["first", "play.example.org:34200"]:
 		outcome.clear()
 		fe.session_address = name
 		fe._toggle_esc_menu()
@@ -867,10 +932,15 @@ func _menu_backdrop_cases() -> void:
 		again.pressed.emit()
 		fe._close_esc_menu()
 		_feed_backdrop(rec, source, false)
-		saves.append([outcome.duplicate(), str(BackdropRecorderScript.read(file).get("save", "")), fe._recording_backdrop])
-	check(window_said.contains("before") and saves == [[[file], "first", false], [[file], "second", false]] and resyncs.call() == 2
+		var snap_now: Dictionary = BackdropRecorderScript.read(file)
+		told = str(snap_now.get("name", "")) + str(snap_now)
+		saves.append([outcome.duplicate(), str(snap_now.get("save", "")), fe._recording_backdrop])
+	check(window_said.contains("before") and saves == [[[file], "first", false], [[file], "Multiplayer", false]] and resyncs.call() == 2
 		and not FileAccess.file_exists(file + ".tmp") and Settings.get_value("interface", "backdrop") == cases_id and BackdropListScript.entries().map(func(e: Dictionary) -> String: return str(e["id"])) == [cases_id],
 		"backdrop cases: a snapshot there before, then two recordings in one game (--menu-backdrop-save=overwrite): both done, the second replaces the first: %s, %d resyncs, listed %s" % [saves, resyncs.call(), BackdropListScript.entries().map(func(e: Dictionary) -> String: return str(e["id"]))])
+	check(told.begins_with("Multiplayer, ") and not told.contains("example.org") and BackdropListScript.game_name("[2001:db8::1]:34200") == "Multiplayer"
+		and BackdropListScript.game_name("127.0.0.1:34200") == "Multiplayer" and BackdropListScript.game_name("My base: 2") == "My base: 2" and BackdropListScript.game_name("Base") == "Base",
+		"backdrop cases: a joined game's recording names no server address, a save's name stays: %s" % told.left(60))
 	check(greyed == [true, true], "backdrop cases: the button is greyed while a recording runs, a press then sends nothing: %s" % [greyed])
 	# Stopped without a word (as a script error in its end would): the box goes, the input comes back.
 	fe._clear_overlays()
@@ -967,9 +1037,9 @@ func _menu_backdrop_cases() -> void:
 	Settings.use_file(Settings.path)
 	check(kept == "snapshot" and Settings.get_value("interface", "backdrop") == "snapshot" and MenuBackgroundScript.wants_snapshot(),
 		"backdrop cases: the choice is in %s and read back after a restart" % Settings.path.get_file())
-	MenuBackgroundScript.force_default = true
+	MenuBackgroundScript.forced = "default"
 	check(not MenuBackgroundScript.wants_snapshot(), "backdrop cases: --menu-backdrop=default overrules it")
-	MenuBackgroundScript.force_default = false
+	MenuBackgroundScript.forced = ""
 
 	rec.queue_free()
 	Settings.reset_value("interface", "backdrop")
@@ -986,6 +1056,39 @@ func _menu_backdrop_cases() -> void:
 
 
 ## The mock's chunks and entities (no prototypes, no live updates) moved by `d` chunks.
+
+
+## A file that is JSON, but with another kind of value where the menu needs a number or a list: the built-in world is drawn,
+## as for any other bad file, not an empty one.
+func _backdrop_wrong_types(file: String, good: Dictionary, draw: Callable, drop: Callable) -> void:
+	var was := FileAccess.get_file_as_bytes(file)
+	var whole := good.duplicate()
+	whole["messages"] = [(good["messages"] as Array).filter(func(m: Dictionary) -> bool: return m.get("t") == "chunk")[0]]
+	whole["v"] = BackdropRecorderScript.VERSION
+	whole["camera"] = {"xf": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 20, 0], "fov": 60, "proj": "perspective"}
+	var write := func(data: Dictionary) -> void:
+		check(BackdropRecorderScript.write(file, data), "backdrop types: the test's file is written")
+	write.call(whole)
+	check(not BackdropRecorderScript.read(file).is_empty(), "backdrop types: the file as it should be reads")
+	for shipped: String in ["res://data/menu_world.json", "res://data/menu_world_aquilo.json"]:
+		write.call((JSON.parse_string(FileAccess.get_file_as_string(shipped)) as Dictionary).merged({"v": BackdropRecorderScript.VERSION}, true))
+		check(not BackdropRecorderScript.read(file).is_empty(), "backdrop types: what the recorder wrote passes: %s" % shipped.get_file())
+	var wrong := {"center": [5, [1], ["a", 2], {"x": 1}], "camera": [{"xf": [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, [], 0]}, whole["camera"].merged({"fov": []}, true),
+		whole["camera"].merged({"size": {}, "proj": "orthogonal"}, true)], "puppet": [[1]], "space": [[], {}], "taken": [[]]}
+	for key: String in wrong:
+		for value: Variant in wrong[key]:
+			write.call(whole.merged({key: value}, true))
+			check(BackdropRecorderScript.read(file).is_empty(), "backdrop types: %s as %s doesn't read" % [key, JSON.stringify(value)])
+	for part: Dictionary in [{"dt": [0]}, {"k": {}}, {"dt": "soon"}]:
+		var data := whole.duplicate(true)
+		(data["messages"] as Array).append({"t": "mv", "k": 5, "dt": 0.5, "l": []}.merged(part, true))
+		write.call(data)
+		check(BackdropRecorderScript.read(file).is_empty(), "backdrop types: a message with %s doesn't read" % JSON.stringify(part))
+	write.call(whole.merged({"center": 5}, true))
+	var bg: Node = draw.call()
+	check(bg.source == "default" and not bg.world.entities.is_empty(), "backdrop types: the menu has the built-in world then: %s, %d buildings" % [bg.source, bg.world.entities.size()])
+	drop.call(bg)
+	FileAccess.open(file, FileAccess.WRITE).store_buffer(was)
 
 
 func _backdrop_moved(source: Array, d: Vector2i) -> Array:
@@ -1024,10 +1127,10 @@ func _menu_backdrop_list() -> void:
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(MOCK_MENU_WORLD))
 	var source: Array = parsed["messages"]
 
-	# The default as shipped (the owner's space platform over Aquilo since 0.3.1, tools/make_menu_backdrop.py):
+	# The default as shipped (the owner's space platform at the solar system's edge since 0.3.4, tools/make_menu_backdrop.py):
 	# a busy platform with its camera, space and its planet, nothing typed (no save, time, name or stop names),
 	# and the two cuts that change nothing drawn: no chunk's decoded `_tiles`, every inserter hands' list
-	# delta-coded. (0.2.2's Nauvis factory had over 40 `ents` and 4000 entities; this one 25 and 787.)
+	# delta-coded. (0.2.2's Nauvis factory had over 40 `ents` and 4000 entities; 0.3.1's platform over Aquilo 25 and 787; this one 25 and 1220.)
 	var shipped: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(MenuBackgroundScript.DATA))
 	var kinds := {}
 	var tiles_left := 0
@@ -1049,8 +1152,8 @@ func _menu_backdrop_list() -> void:
 	check(not shipped.has("save") and not shipped.has("taken") and not shipped.has("name") and typed.is_empty()
 		and BackdropRecorderScript.camera_transform(shipped.get("camera")) != null and int(kinds.get("chunk", 0)) == 25
 		and int(kinds.get("ents", 0)) >= 25 and int(kinds.get("bs", 0)) > 50 and int(kinds.get("ih", 0)) > 50 and tiles_left == 0 and plain_ih == 0
-		and shipped.get("space") == true and str(shipped.get("planet")) == "aquilo",
-		"backdrop list: the shipped default: 25 chunks, its camera, live belts and hands, space over Aquilo, no typed text %s, no _tiles (%d), ih delta-coded (%d plain): %s" % [typed, tiles_left, plain_ih, kinds])
+		and shipped.get("space") == true and str(shipped.get("planet")) == "solar-system-edge",
+		"backdrop list: the shipped default: 25 chunks, its camera, live belts and hands, space at the system's edge, no typed text %s, no _tiles (%d), ih delta-coded (%d plain): %s" % [typed, tiles_left, plain_ih, kinds])
 	Settings.set_value("interface", "backdrop", "default")
 	var shown_default: Node = MenuBackgroundScript.new()
 	add_child(shown_default)
@@ -1116,7 +1219,7 @@ func _menu_backdrop_list() -> void:
 	var marked: Array = rows.filter(func(r: Node) -> bool: return r.get_meta("in_use", false)).map(func(r: Node) -> String: return str(r.name))
 	var use_b := _backdrop_use(window, ids[1])
 	var other_b := _backdrop_use(window, ids[0])
-	check(row_names == ["Default", ids[1], ids[0]] and marked == [ids[1]] and use_b != null and use_b.disabled and use_b.text == "In use"
+	check(row_names == ["Default", "default-aquilo", ids[1], ids[0]] and marked == [ids[1]] and use_b != null and use_b.disabled and use_b.text == "In use"
 		and other_b != null and not other_b.disabled and other_b.text == "Use"
 		and window.find_child("OpenFolder", true, false) != null and (window.find_child("Shown", true, false) as Label).text.contains("Beta game, ")
 		and fe._background.source == "snapshot",
@@ -1165,7 +1268,7 @@ func _menu_backdrop_list() -> void:
 	rows = (window.find_child("Buttons", true, false) as Node).get_children()
 	check(not FileAccess.file_exists(BackdropListScript.path_of(ids[0])) and BackdropListScript.entries().size() == 1
 		and Settings.get_value("interface", "backdrop") == "default" and fe._background.source == "default"
-		and rows.map(func(r: Node) -> String: return str(r.name)) == ["Default", ids[1]] and (rows[0] as Node).get_meta("in_use", false),
+		and rows.map(func(r: Node) -> String: return str(r.name)) == ["Default", "default-aquilo", ids[1]] and (rows[0] as Node).get_meta("in_use", false),
 		"backdrop list: Delete deletes the file and its entry; the one in use was it, so Default shows and is marked")
 	# Use on the other, then Default.
 	_backdrop_use(window, ids[1]).pressed.emit()
@@ -1174,7 +1277,7 @@ func _menu_backdrop_list() -> void:
 	_backdrop_use(window, "Default").pressed.emit()
 	window = fe._overlays.back()
 	check(after_use == ids[1] and Settings.get_value("interface", "backdrop") == "default" and fe._background.source == "default"
-		and _backdrop_use(window, "Default").disabled and (window.find_child("Shown", true, false) as Label).text.begins_with("Shown now: Zenith's own factory"),
+		and _backdrop_use(window, "Default").disabled and (window.find_child("Shown", true, false) as Label).text.begins_with("Shown now: Zenith's own space platform"),
 		"backdrop list: Default's Use puts Zenith's own back, marked")
 	# A broken file in the list: the menu falls back to Default, which the window marks, and says so.
 	var broken := "backdrop-20000101-000000"
@@ -1391,3 +1494,1226 @@ func _menu_backdrop_ground() -> void:
 
 ## The debug menu's Lighting tab: moving a slider changes Looks' global, Reset puts the default back, a public build
 ## changes nothing, Copy values gives the numbers.
+
+
+## The square's edge as a bridge would tell it, for _menu_backdrop_live(): straight belts along x (1 item a 64/256 of a
+## tile, `speed` 1/256 tile a tick, 0 standing), line `n` on row `y`, its belts from tile x0 to x1. The game's truth at a
+## tick: item j of the line lies at j * 64 + speed * (tick - k0) (1/256 tile) from the line's start.
+class EdgeLine:
+	var unit := 0
+	var y := 0
+	var x0 := 0
+	var x1 := 0
+	var speed := 0
+	var k0 := 0
+
+	func _init(unit_: int, y_: int, x0_: int, x1_: int, speed_: int, k0_: int) -> void:
+		unit = unit_
+		y = y_
+		x0 = x0_
+		x1 = x1_
+		speed = speed_
+		k0 = k0_
+
+	func key(x: int) -> int:
+		return (unit + x - x0) * 8 + 1
+
+	func lm(x: int) -> Array:
+		var at := x * 256
+		var row := y * 256 + 72
+		return [key(x), 1, 256, maxi(speed, 8), at + 256, row, at + 128, row, at, row, 0, 0]
+
+	func sl(x: int, tick: int) -> Array:
+		var from := (x - x0) * 256
+		var items: Array = []
+		var j := floori((from + 255 - speed * (tick - k0)) / 64.0)
+		while j * 64 + speed * (tick - k0) >= from:
+			items.append_array([unit * 1000 + 500 + j, 1, from + 255 - (j * 64 + speed * (tick - k0)), 1])
+			j -= 1
+		return [key(x), tick, items.size() / 4] + items
+
+
+## A recording of `lines` with the mock's square, by a stand-in bridge that tells each lane once and after that only
+## what it is asked for (`answers` false: not even that, as before the recorder asked). `extras`: [seconds, message].
+func _backdrop_edge_recording(file: String, source: Array, lines: Array, k0: int, answers: bool, extras := []) -> Dictionary:
+	var rec: Node = BackdropRecorderScript.new()
+	rec.path = file
+	add_child(rec)
+	rec.set_process(false)
+	_feed_backdrop(rec, source, true)
+	var capture_was = Bridge.capture
+	Bridge.capture = []
+	rec.record(Vector2(16, 16), {})
+	for e: Array in extras:
+		if float(e[0]) < 0.0:
+			rec.on_message(e[1])
+	for m: Dictionary in source:
+		if m["t"] == "chunk" or m["t"] == "ents":
+			rec.on_message(m)
+	for update in 90:
+		var k := k0 + update * 6
+		var lm: Array = []
+		var sl: Array = []
+		for text: String in Bridge.capture:
+			var asked = JSON.parse_string(text)
+			if asked is Dictionary and asked.get("t") == "bre" and answers:
+				for key in asked["l"]:
+					for line: EdgeLine in lines:
+						var x: int = (int(key) - 1) / 8 - line.unit + line.x0
+						if x >= line.x0 and x <= line.x1:
+							lm.append_array(line.lm(x))
+							sl.append_array(line.sl(x, k))
+		Bridge.capture.clear()
+		if update == 0:
+			for line: EdgeLine in lines:
+				for x in range(line.x0, line.x1 + 1):
+					lm.append_array(line.lm(x))
+					sl.append_array(line.sl(x, k))
+		rec.on_message({"t": "bs", "k": k, "p": 6, "part": 1, "parts": 1, "fx": 4096, "fy": 4096, "fr": 160, "lm": lm, "sl": sl})
+		for e: Array in extras:
+			if floori(float(e[0]) * 10.0) == update:
+				rec.on_message(e[1])
+		rec.advance(0.1)
+		if rec.writing():
+			break
+	rec.wait_written()
+	Bridge.capture = capture_was
+	remove_child(rec)
+	rec.queue_free()
+	return BackdropRecorderScript.read(file)
+
+
+## What of a line's belts moves in the menu: its lanes with items, those of them whose items moved on or left over the
+## last second of `seconds` drawn, and its items at the end.
+func _backdrop_edge_played(line: EdgeLine, bg: Node, was: Dictionary) -> Array:
+	var now := _backdrop_items(bg)
+	var with := 0
+	var moved := 0
+	var items := 0
+	for x in range(line.x0, line.x1 + 1):
+		var key := line.key(x)
+		items += (now.get(key, {}) as Dictionary).size()
+		var before: Dictionary = was.get(key, {})
+		if before.is_empty():
+			continue
+		with += 1
+		var after: Dictionary = now.get(key, {})
+		for uid: int in before:
+			if not after.has(uid) or after[uid] != before[uid]:
+				moved += 1
+				break
+	return [with, moved, items]
+
+
+## The belt engine's items: lane key -> {uid: place}.
+func _backdrop_items(bg: Node) -> Dictionary:
+	var out := {}
+	var adapter: RefCounted = bg._belt_items.v2_adapter()
+	if adapter == null:
+		return out
+	var flat: PackedInt64Array = adapter.eng.call("items")
+	for i in range(0, flat.size() - 4, 5):
+		if not out.has(flat[i + 1]):
+			out[flat[i + 1]] = {}
+		out[flat[i + 1]][flat[i]] = flat[i + 2]
+	return out
+
+
+## What moves in a backdrop (backdrop-pass): every tick a message carries moves on with the loop; the robots, the hands'
+## records, the drills' schedules and the crossings are kept, cut to the square; the belts at the square's edge go on as
+## they did in the game; the layers have what main.gd gives them; a view on another planet is lit as there.
+func _menu_backdrop_live() -> void:
+	var cam_was := get_viewport().get_camera_3d()
+	var file := "user://ui-test-backdrop-live.json.gz"
+	var path_was: String = MenuBackgroundScript.snapshot_path
+	MenuBackgroundScript.snapshot_path = file
+	Settings.hold("interface", {"backdrop": "snapshot"})
+	var parsed: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(MOCK_MENU_WORLD))
+	var source: Array = parsed["messages"]
+
+	# Every list's ticks move on, nothing else does (a tick of 0 means none).
+	var bs := {"t": "bs", "k": 100, "sl": [9, 101, 2, 7, 1, 0, 1, 8, 1, 64, 1, 17, 102, 0], "pc": [9, 103, 2, 0, 64], "sx": [5, 0, 104, 11, 12, 13, 14, 5, 1, 105, -1, 95, 21, 22],
+		"sh": [9, 106], "ew": [9, 107, 7, 3], "pf": [9, 108, 2, -1, 55], "ss": [41, 1, 9, 60, 1, 1, 500, 5, 90, 1, 0, 49, 1, 0, -1, 0, 1, 0, 0, 0, 1, 3],
+		"sv": [41, 1, 109, 1, 2, 0, 7, 0, 0, 5, 92, 500], "sb": [41, 1], "sp": [7, 900], "pu": [9, 7, 8], "lm": [9, 1, 256, 8, 0, 0, 0, 0, 0, 0, 0, 0]}
+	var want := bs.duplicate(true)
+	want.merge({"k": 1100, "sl": [9, 1101, 2, 7, 1, 0, 1, 8, 1, 64, 1, 17, 1102, 0], "pc": [9, 1103, 2, 0, 64], "sx": [5, 0, 1104, 11, 12, 13, 14, 5, 1, 1105, -1, 1095, 21, 22],
+		"sh": [9, 1106], "ew": [9, 1107, 7, 3], "pf": [9, 1108, 2, -1, 55], "ss": [41, 1, 9, 60, 1, 1, 500, 5, 1090, 1, 0, 49, 1, 0, -1, 0, 1, 0, 0, 0, 1, 3],
+		"sv": [41, 1, 1109, 1, 2, 0, 7, 0, 0, 5, 1092, 500], "sp": [7, 1900]}, true)
+	var pairs := [[bs, want],
+		[{"t": "rb", "k": 100, "u": [3, 55, 98, 0, 0, 9, 9, 0, 0, 0, 0]}, {"t": "rb", "k": 1100, "u": [3, 55, 1098, 0, 0, 9, 9, 0, 0, 0, 0]}],
+		[{"t": "hsw", "k": 100, "l": [1, 3, 99, 1, 1, 0, 9, 5, 1, 2, 3]}, {"t": "hsw", "k": 1100, "l": [1, 3, 1099, 1, 1, 0, 9, 5, 1, 2, 3]}],
+		[{"t": "ie", "k": 100, "l": [1, 3, 99, 1, 1, 0, 9, 5, 0]}, {"t": "ie", "k": 1100, "l": [1, 3, 1099, 1, 1, 0, 9, 5, 0]}],
+		[{"t": "ef", "k": 100, "l": [9, 97, 64, 8]}, {"t": "ef", "k": 1100, "l": [9, 1097, 64, 8]}]]
+	var wrong: Array = []
+	for pair: Array in pairs:
+		var msg: Dictionary = MenuBackgroundScript._packed(pair[0])
+		var got: Dictionary = MenuBackgroundScript._moved_on(msg, MenuBackgroundScript._tick_places(pair[0]), 1000)
+		for key: String in pair[1]:
+			if var_to_str(Array(got[key]) if got[key] is PackedInt64Array else got[key]) != var_to_str(pair[1][key]):
+				wrong.append([pair[0]["t"], key, got[key]])
+	check(wrong.is_empty(), "backdrop live: a loop later every tick of `bs`, `rb`, `hsw`, `ie` and `ef` is a loop later, all else the same: %s" % [wrong])
+
+	# The belts at the square's edge (its tiles go from -64 to 95): a line that runs out of it, one that stands there,
+	# one that comes in on one side and leaves on the other. And what else a bridge sends now, of the square and of its surroundings.
+	var k0 := 5000
+	var out_line := EdgeLine.new(70000, 10, 76, 110, 8, k0)
+	var standing := EdgeLine.new(71000, 12, 76, 110, 0, k0)
+	var in_line := EdgeLine.new(72000, 14, -80, 110, 8, k0)
+	var lines := [out_line, standing, in_line]
+	var arm := 0
+	for m: Dictionary in source:
+		if m["t"] == "ents":
+			for e in m["e"]:
+				if arm == 0 and e is Array and int(e[0]) != 0:
+					arm = int(e[0])
+	var here := out_line.key(80)
+	var away := out_line.key(108)
+	var robot := func(unit: int, x: int, to: int, t0: int) -> Array:
+		return [unit, 55, t0, x * 256, 2560, to * 256, 2560, 0, 0, 0, 0]
+	var extras := [
+		[-1.0, {"t": "rb", "k": k0 - 4, "p": 60, "sm": 1000, "part": 1, "parts": 1, "snap": 1, "u": robot.call(901, 10, 20, k0 - 4) + robot.call(902, 200, 220, k0 - 4)}],
+		[0.2, {"t": "rb", "k": k0 + 12, "p": 60, "sm": 1000, "part": 1, "parts": 1, "u": robot.call(903, 30, 40, k0 + 12)}],
+		[3.0, {"t": "rb", "k": k0 + 180, "p": 60, "sm": 1000, "part": 1, "parts": 1, "u": robot.call(901, 20, 20, k0 + 180) + robot.call(904, 120, 60, k0 + 180), "g": [902, 903]}],
+		[5.0, {"t": "rb", "k": k0 + 300, "p": 60, "sm": 1000, "part": 1, "parts": 1, "u": robot.call(904, 150, 160, k0 + 300)}],
+		[1.0, {"t": "hsw", "k": k0 + 60, "part": 1, "parts": 1, "z": 1, "l": [1, arm, k0 + 58, 1, 1, 0, 9, 5, 1, 2, 3, 1, 500000, 1, 0, 0, 0, 0, 0, 0, 0, 0]}],
+		[1.0, {"t": "bs", "k": k0 + 60, "p": 6, "part": 1, "parts": 1,
+			"ss": [8 * 600 + 1, 1, here, 60, 1, 1, 9, 5, k0, 1, 0, 8 * 601 + 1, 1, away, 60, 1, 1, 9, 5, k0, 1, 0],
+			"sv": [8 * 600 + 1, 1, k0 + 58, 1, 2, 0, 7, 0, 0, 5, k0, 9, 8 * 601 + 1, 1, k0 + 58, 1, 2, 0, 7, 0, 0, 5, k0, 9],
+			"sb": [8 * 600 + 1, 1, 8 * 601 + 1, 1], "sx": [70004, 0, k0 + 58, 1, 2, 3, 4, 70032, 0, k0 + 58, 1, 2, 3, 4],
+			"pf": [here, k0 + 58, 4, -1, 9, away, k0 + 58, 4, -1, 9]}],
+	]
+	var snap := _backdrop_edge_recording(file, source, lines, k0, true, extras)
+	var by := {}
+	for m: Dictionary in snap.get("messages", []):
+		if not by.has(m["t"]):
+			by[m["t"]] = []
+		by[m["t"]].append(m)
+	var told: Dictionary = {}
+	for m: Dictionary in by.get("bs", []):
+		if m.has("ss"):
+			told = m
+	check(arm != 0 and _ints(told.get("ss", [])) == [8 * 600 + 1, 1, here, 60, 1, 1, 9, 5, k0, 1, 0] and (told.get("sv", []) as Array).size() == 12
+		and _ints(told.get("sb", [])) == [8 * 600 + 1, 1] and _ints(told.get("sx", [])) == [70004, 0, k0 + 58, 1, 2, 3, 4] and _ints(told.get("pf", [])) == [here, k0 + 58, 4, -1, 9],
+		"backdrop live: the drills' schedules, crossings and fingerprints of the square's lanes are kept, no others: %s" % [told])
+	var hands: Array = by.get("hsw", [])
+	check(hands.size() == 1 and not hands[0].has("z") and _ints(hands[0]["l"]) == [1, arm, k0 + 58, 1, 1, 0, 9, 5, 1, 2, 3],
+		"backdrop live: the square's inserters' hand records are kept, written out plain: %s" % [hands])
+	var robots: Array = by.get("rb", [])
+	var starts: Array = robots.filter(func(m: Dictionary) -> bool: return m.has("snap"))
+	var start_units: Array = []
+	if starts.size() == 1:
+		for i in range(0, starts[0]["u"].size(), 11):
+			start_units.append(int(starts[0]["u"][i]))
+	check(starts.size() == 1 and start_units == [901, 903] and starts[0] == robots[0] and float(robots[0]["dt"]) == 0.0
+		and robots.size() == 4 and _ints(robots[2]["g"]) == [903] and _ints(robots[3]["g"]) == [904] and (robots[3]["u"] as Array).is_empty(),
+		"backdrop live: the robots of the square at the start are one snap, later ones come and go: %s" % [robots])
+	# The runs of the lane that leads out: the whole recording at the belt's speed; of the standing one: none.
+	var far := {out_line.key(95): [0, 0, 1 << 40, 0], in_line.key(95): [0, 0, 1 << 40, 0], standing.key(95): [0, 0, 1 << 40, 0]}
+	var others := 0
+	for m: Dictionary in by.get("ef", []):
+		var l: Array = _ints(m["l"])
+		for i in range(0, l.size(), 4):
+			if not far.has(l[i]):
+				others += 1
+				continue
+			var f: Array = far[l[i]]
+			f[0] += l[i + 2]
+			f[1] += l[i + 3]
+			f[2] = mini(f[2], l[i + 1])
+			f[3] = maxi(f[3], l[i + 1] + l[i + 3])
+	var f_out: Array = far[out_line.key(95)]
+	var f_stand: Array = far[standing.key(95)]
+	check(others == 0 and f_out[2] <= k0 + 1 and f_out[3] >= k0 + 470 and f_out[1] == f_out[3] - f_out[2] and absi(f_out[0] - f_out[1] * 8) <= 8
+		and f_stand[0] == 0 and f_stand[1] >= 400,
+		"backdrop live: the edge lanes' runs [distance, ticks, first, last]: one that runs %s, one that stands %s" % [f_out, f_stand])
+
+	# Played: the three lines over the second second, with the edge asked for and without (as before).
+	var results := {}
+	for answers: bool in [false, true]:
+		var played := _backdrop_edge_recording(file, source, lines, k0, answers, extras)
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		if bg._belt_items.v2_adapter() == null:
+			print("NOT RUN: the backdrop's live belts (no native belt library)")
+			bg.queue_free()
+			break
+		var was := {}
+		var t0 := Time.get_ticks_msec()
+		while Time.get_ticks_msec() - t0 < 6000:
+			await get_tree().process_frame
+			if was.is_empty() and Time.get_ticks_msec() - t0 >= 5000:
+				was = _backdrop_items(bg)
+		results[answers] = lines.map(func(line: EdgeLine) -> Array: return _backdrop_edge_played(line, bg, was))
+		if answers:
+			var units: Array = bg._movers._sim_movers.keys()
+			units.sort()
+			check(units.has(901) and not units.has(902) and not units.has(903), "backdrop live: the robots drawn after 5 s: %s" % [units])
+			# The loop's end, robot 904 still there: the next loop starts with the start's robots only.
+			bg._clock = bg._length
+			for i in 4:
+				await get_tree().process_frame
+			units = bg._movers._sim_movers.keys()
+			units.sort()
+			check(bg._loop == 1 and units == [901, 903], "backdrop live: the next loop starts with the robots of the start: %s" % [units])
+			check(bg._movers.world == bg.world and bg._belt_items.world == bg.world, "backdrop live: the movers and the belts have the menu's world")
+		remove_child(bg)
+		bg.queue_free()
+		check(not played.is_empty(), "backdrop live: recorded (%s)" % answers)
+	if results.size() == 2:
+		print("backdrop live: [lanes with items, moving, items] of the lines out, standing, through: before %s, now %s" % [results[false], results[true]])
+		var o: Array = results[true][0]
+		var o_was: Array = results[false][0]
+		# (Its first belts run empty meanwhile: nothing feeds the line there.)
+		check(o[0] >= 10 and o[1] == o[0] and o_was[1] <= 2, "backdrop live: a line that runs out of the square runs on (%s; held at the edge before: %s)" % [o, o_was])
+		check(results[true][1][1] == 0 and results[true][1][2] == 80, "backdrop live: a line that stands at the edge stands: %s" % [results[true][1]])
+		var i_now: Array = results[true][2]
+		check(i_now[1] >= 155 and i_now[2] >= 620 and results[false][2][1] <= 2, "backdrop live: a line through the square runs on, fed at its edge (%s of 160 belts and 640 items; before: %s)" % [i_now, results[false][2]])
+
+	# What main.gd gives the layers from `eprops`; the light of the planet the view was on.
+	var other := parsed.duplicate(true)
+	other["v"] = 1
+	(other["messages"] as Array).append({"t": "eprops", "l": [[8, 0, 0, 0, {"ip": [0, -1], "id": [0, 1.2], "fb": [[-1, -1, 0, "i"]]}]], "dt": 0.0})
+	for planet: String in ["", "vulcanus", "unheard-of"]:
+		other["planet"] = planet
+		BackdropRecorderScript.write(file, other)
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		var sun: DirectionalLight3D = bg.find_children("*", "DirectionalLight3D", false, false)[0]
+		var rig: Dictionary = LooksScript.noon_rig("factorio", "vulcanus" if planet == "vulcanus" else "nauvis")
+		check(sun.light_color.is_equal_approx(rig["sun_color"]) and is_equal_approx(sun.light_energy, float(rig["sun_energy"])),
+			"backdrop live: a view on the ground of \"%s\" is lit as there: %s" % [planet, sun.light_color])
+		if planet == "":
+			check(bg._arms.eprops.has(8) and is_same(bg._arms.eprops, bg._belt_items.eprops) and is_same(bg._arms.eprops, bg._movers.eprops),
+				"backdrop live: the arms, belts and movers have the file's eprops: %s" % [bg._arms.eprops])
+			check(bg.world._fluid_ports.has(8), "backdrop live: the world has the machines' pipe connections from them (pipe covers): %s" % [bg.world._fluid_ports])
+		remove_child(bg)
+		bg.queue_free()
+	check(LooksScript.noon_rig("factorio", "vulcanus")["sun_color"] != LooksScript.noon_rig()["sun_color"], "backdrop live: (Vulcanus's sun isn't Nauvis's)")
+	# Robots that nothing is told of while it records (they stand, or fly on): the start's snap all the same.
+	var still := _backdrop_edge_recording(file, source, lines, k0, true, [[-1.0, {"t": "rb", "k": k0 - 4, "p": 60, "sm": 1400, "part": 1, "parts": 1,
+		"snap": 1, "u": robot.call(901, 10, 20, k0 - 4) + robot.call(902, 200, 220, k0 - 4)}]])
+	robots = still["messages"].filter(func(m: Dictionary) -> bool: return m["t"] == "rb")
+	check(robots.size() == 1 and robots[0].get("snap") == 1.0 and robots[0]["sm"] == 1400.0 and robots[0]["u"].size() == 11 and int(robots[0]["u"][0]) == 901,
+		"backdrop live: robots with no `rb` while it records are in the start's snap: %s" % [robots])
+	await _backdrop_loops(file, parsed)
+	_backdrop_cut_lists()
+	_backdrop_named()
+	_backdrop_told_again()
+	await _backdrop_lead(file, source)
+	await _backdrop_silo(file)
+	await _backdrop_again_and_again(file, source)
+	await _backdrop_cut_down(file, source)
+	MenuBackgroundScript.snapshot_path = path_was
+	DirAccess.remove_absolute(file)
+	Settings.release("interface")
+	TerrainTextures.forget_surfaces()
+	if cam_was != null:
+		cam_was.make_current()
+	await get_tree().process_frame
+
+
+## A file of 2 seconds by hand, played three times: a line of belts told at the start, one told only after 1.2 s (the square
+## said to be nothing until then), a thing that moves 4 tiles. Every loop has all belts from its start and is as the first:
+## told by the recording's tick the belts are at, as a slow frame sees them later (and Godot counts one short).
+func _backdrop_loops(file: String, parsed: Dictionary) -> void:
+	var data := parsed.duplicate(true)
+	data["v"] = 1
+	var car: Array = []
+	for m: Dictionary in data["messages"]:
+		if car.is_empty() and m["t"] == "mv" and not (m["l"] as Array).is_empty():
+			car = [990001, m["l"][0][1]]
+	data["messages"] = data["messages"].filter(func(m: Dictionary) -> bool: return not MenuBackgroundScript.LIVE.has(m["t"]))
+	var k0 := 9000
+	var early := EdgeLine.new(80000, 10, 0, 39, 8, k0)
+	var late := EdgeLine.new(81000, 12, 0, 39, 8, k0)
+	for update in 20:
+		var m := {"t": "bs", "k": k0 + update * 6, "p": 6, "part": 1, "parts": 1, "fx": 0, "fy": 0, "fr": 0 if update < 12 else 160, "dt": update * 0.1}
+		var line: EdgeLine = early if update == 0 else (late if update == 12 else null)
+		if line != null:
+			# (Items on its middle 20 belts, 3 a belt: they run on 4 tiles in a loop, none in, none out.)
+			m["lm"] = []
+			m["sl"] = []
+			for x in range(line.x0, line.x1 + 1):
+				var lane := line.lm(x)
+				if line == late and x == 39:
+					lane[11] = -1
+				m["lm"].append_array(lane)
+				m["sl"].append_array([line.key(x), m["k"], 3 if x >= 10 and x < 30 else 0])
+				if x >= 10 and x < 30:
+					for j in 3:
+						m["sl"].append_array([line.unit * 100 + x * 3 + j, 1, 40 + j * 80, 1])
+		if update == 6:  # (a front of the late line's, from before it was read: an item that its first read has further on)
+			m["ew"] = [late.key(20), m["k"], late.unit * 100 + 26 * 3, 40]
+			m["pc"] = [late.key(22), m["k"], 1, 0, 64]
+		if update == 14:  # (and one of a belt that leads on inside the square, as the file's belts told late have them)
+			m["ew"] = [late.key(20), m["k"], late.unit * 100 + 26 * 3, 40]
+		data["messages"].append(m)
+		data["messages"].append({"t": "mv", "k": m["k"], "p": 6, "l": [[car[0], car[1], 5 * 256 + update * 51, 2560]], "dt": m["dt"]})
+	BackdropRecorderScript.write(file, data)
+	var bg: Node = MenuBackgroundScript.new()
+	add_child(bg)
+	if bg._belt_items.v2_adapter() == null:
+		print("NOT RUN: the backdrop's loops (no native belt library)")
+		bg.queue_free()
+		return
+	var by_tick: Array = []  # of each look: item -> how far along its line, less what it runs in the ticks gone by
+	var ticks: Array = []
+	var seen: Array = []  # [loop, second, each line's [first belt with items, last, items]]
+	var bare := 0  # frames of loops 2 and 3 with no items drawn
+	var engines := {}  # the belt engines and drawings the loops had
+	var drawings := {}
+	var jumps: Array = []
+	var t0 := Time.get_ticks_msec()
+	for at: Vector2 in [Vector2(0, 0.6), Vector2(0, 1.7), Vector2(1, 0.6), Vector2(1, 1.7), Vector2(2, 0.6), Vector2(2, 1.7)]:
+		while (bg._loop < int(at.x) or bg._clock < at.y or bg._maker != null) and Time.get_ticks_msec() - t0 < 60000:
+			var loop_was: int = bg._loop
+			await get_tree().process_frame
+			if bg._loop > 0:
+				bare += int(bg._belt_items.count() <= 0)
+			engines[bg._belt_items.v2_adapter().get_instance_id()] = true
+			drawings[bg._belt_items._v2_draw.get_instance_id() if bg._belt_items._v2_draw != null else 0] = true
+			if bg._loop > loop_was:
+				await get_tree().process_frame
+				await get_tree().process_frame
+				jumps.append([snappedf(bg._movers._movers[car[0]].node.position.x, 0.1), snappedf(bg._clock, 0.01)])
+		var items := _backdrop_items(bg)
+		var row: Array = []
+		var tick: int = int(bg._belt_items.v2_adapter().eng.call("tick")) - bg._loop * bg._tick_span - k0
+		ticks.append([bg._loop, tick])
+		var at_start := {}
+		for line: EdgeLine in [early, late]:
+			for x in 40:
+				var on_belt: Dictionary = items.get(line.key(x), {})
+				for id: int in on_belt:
+					at_start[id] = x * 256 - int(on_belt[id]) - line.speed * tick
+		by_tick.append(at_start)
+		for line: EdgeLine in [early, late]:
+			var with: Array = range(40).filter(func(x: int) -> bool: return not (items.get(line.key(x), {}) as Dictionary).is_empty())
+			row.append([with.min() if not with.is_empty() else -1, with.max() if not with.is_empty() else -1, with.reduce(func(n: int, x: int) -> int: return n + items[line.key(x)].size(), 0)])
+		seen.append(row)
+	var looks_in: Array = ticks.map(func(t: Array) -> int: return t[0])
+	var same: bool = looks_in == [0, 0, 1, 1, 2, 2] and by_tick[0].size() == 120 and by_tick.all(func(d: Dictionary) -> bool: return d == by_tick[0])
+	var left: Array = []  # what is still told of the lanes after the opening
+	for entry: Array in bg._live:
+		for key: String in ["lm", "sl", "ew", "pc"]:
+			if entry[1].has(key) and not entry[1][key].is_empty():
+				left.append([key, entry[1][key]])
+	check(left.is_empty() and bg._opening[0]["lm"].size() == 80 * 12, "backdrop loops: the first reads are the opening's, fronts and checks from before them are not played: %s" % [left])
+	check(seen[0][1][2] == 60 and absi(seen[0][1][0] - seen[0][0][0]) <= 1, "backdrop loops: a belt told late is there from the start: %s" % [seen[0]])
+	check(same, "backdrop loops: loops 2 and 3 have every item where loop 1 has it, by the recording's tick ([loop, tick]: %s; [first belt, last, items] of two lines: %s)" % [ticks, seen])
+	drawings.erase(0)  # (none yet, in the first frames)
+	check(bare == 0 and engines.size() == 3 and drawings.size() == 1 and bg._last_engine.is_empty(),
+		"backdrop loops: no frame without items at a new loop's start (%d): an engine for each loop (%d), one drawing (%d), the last engine let go" % [bare, engines.size(), drawings.size()])
+	check(jumps.size() == 2 and jumps.all(func(j: Array) -> bool: return j[0] > 4.4 and j[0] < 5.6 + 2.0 * float(j[1])), "backdrop loops: what moved is back at its start at once, not gliding there ([place, second]): %s" % [jumps])
+	remove_child(bg)
+	bg.queue_free()
+
+
+## The qualities' names of the belts' items stay names, in a live message and in the opening.
+func _backdrop_named() -> void:
+	var named: Dictionary = MenuBackgroundScript._packed({"t": "bs", "k": 100, "qu": [501, "rare"], "lm": [81, 1, 256, 8, 0, 0, 0, 0, 0, 0, 0, 0], "sl": [81, 100, 1, 501, 1, 40, 1]})
+	check(named["qu"] is Array and named["qu"] == [501, "rare"] and named["lm"] is PackedInt64Array, "backdrop names: `qu` keeps its names, the rest is packed: %s" % [named])
+	var opening: Dictionary = MenuBackgroundScript._opening_of([[0.0, named]], 99)
+	check(opening["qu"] is Array and opening["qu"] == [501, "rare"] and opening["sl"].size() == 7, "backdrop names: the opening has them too: %s" % [opening])
+
+
+## A belt told again as it was: nothing new, unless it was taken away or told otherwise in between. And a front told of a lane
+## that leads out only later stays, one told before the belt it feeds was known goes.
+func _backdrop_told_again() -> void:
+	var row := func(key: int, next: int) -> Array: return [key, 1, 256, 8, 0, 0, 0, 0, 0, 0, 0, next]
+	var play := func(updates: Array) -> Array:
+		var live: Array = []
+		for u: Dictionary in updates:
+			var msg := {"t": "bs", "k": 100 + live.size() * 6}
+			msg.merge(u)
+			live.append([live.size() * 0.1, MenuBackgroundScript._packed(msg)])
+		var opening: Dictionary = MenuBackgroundScript._opening_of(live, 99)
+		return [Array(opening["lm"]), live.map(func(e: Array) -> Array: return Array(e[1].get("lm", []))), live.map(func(e: Array) -> Array: return Array(e[1].get("ew", [])))]
+	var a: Array = row.call(81, 91)
+	var out: Array = row.call(81, -1)
+	var wall := [81, 100, 7, 40]
+	var same: Array = play.call([{"lm": a}, {"lm": a}])
+	check(same[0] == a and same[1] == [[], []], "backdrop told again: as it was, nothing: %s" % [same])
+	var back: Array = play.call([{"lm": a}, {"dl": [81]}, {"lm": a}])
+	check(back[0] == a and back[1] == [[], [], a], "backdrop told again: after it was taken away it is told: %s" % [back])
+	var there_and_back: Array = play.call([{"lm": a}, {"lm": out, "ew": wall}, {"lm": a}])
+	check(there_and_back[0] == a and there_and_back[1] == [[], out, a], "backdrop told again: led elsewhere and back, both are told: %s" % [there_and_back])
+	var read := [81, 100, 0]
+	var later: Array = play.call([{"lm": a, "sl": read}, {"lm": out, "ew": wall}])
+	check(later[2] == [[], wall], "backdrop told again: the front of a lane that leads out from then on stays: %s" % [later])
+	var known: Array = play.call([{"lm": out, "sl": read}, {"ew": wall}, {"lm": a}])
+	check(known[0] == a and known[1] == [[], [], []] and known[2] == [[], [], []], "backdrop told again: one told before the belt it feeds was known goes: %s" % [known])
+
+
+## The game's belt engine, as the recorder asks it (_backdrop_lead()): an EdgeLine's belts on one tick.
+class LeadEngine:
+	var line: EdgeLine
+	var at := 0
+	var clock := -1  # (the tick it says it is at, when that isn't `at`)
+	const MADE_UP := (1 << 51) | (1 << 49)  # (an item the engine made up itself: it counts these from 1)
+
+	func snapshot() -> PackedInt64Array:
+		var out := PackedInt64Array()
+		for x in range(line.x1, line.x0 - 1, -1):
+			var told := line.sl(x, at)
+			for i in range(3, told.size(), 4):
+				var id: int = told[i] if told[i] % 50 != 0 else MADE_UP | (told[i] / 50 % 1000)
+				out.append_array(PackedInt64Array([told[0], told[i + 2], id, told[i + 1], told[i + 3]]))
+		return out
+
+	func tick() -> int:
+		return at if clock < 0 else clock
+
+	func idle() -> bool:
+		return true
+
+
+class LeadAdapter:
+	var eng := LeadEngine.new()
+	var _held: Array = []
+	var keys := PackedInt64Array()
+
+	func v2_keys() -> PackedInt64Array:
+		return keys
+
+
+class LeadBelts:
+	var v2: LeadAdapter = LeadAdapter.new()
+
+	func v2_adapter() -> LeadAdapter:
+		return v2
+
+
+## A line of belts that runs out of the square, which the bridge tells lane by lane over 3 s, as a busy square's. `lead`: with the game's
+## belt engine at hand (12 ticks behind the bridge), else as without one. `whole_at`: the update from which `ld` is gone; `fr_at`:
+## from which `fr` covers the square. `late`: the seconds before the first chunk. `more`: other lanes the engine has, empty.
+## Returns [the file, the `bre`s sent, how it ended, the tick the engine was at when the seconds started].
+func _backdrop_lead_recording(file: String, source: Array, line: EdgeLine, opts := {}) -> Array:
+	var o := {"lead": true, "whole_at": 34, "fr_at": 1000, "step": 0.1, "late": 0.0, "extras": [], "leave_out": [], "more": [], "gone_at": -1, "clock": -1, "info": {}, "world": null, "standing": Callable()}
+	o.merge(opts, true)
+	var rec: Node = BackdropRecorderScript.new()
+	rec.path = file
+	DirAccess.remove_absolute(file)
+	add_child(rec)
+	rec.set_process(false)
+	_feed_backdrop(rec, source, true)
+	var ended: Array = []
+	rec.done.connect(func(_path: String) -> void: ended.append("done"))
+	rec.failed.connect(func(reason: String) -> void: ended.append(reason))
+	var belts := LeadBelts.new()
+	belts.v2.eng.line = line
+	belts.v2.eng.clock = o["clock"]
+	var lanes := range(line.x0, line.x1 + 1)
+	belts.v2.keys = PackedInt64Array(lanes.map(line.key).filter(func(key: int) -> bool: return not o["leave_out"].has(key)) + o["more"])
+	if o["lead"]:
+		rec.belts = belts
+	rec.world = o["world"]
+	rec.standing = o["standing"]
+	var capture_was = Bridge.capture
+	Bridge.capture = []
+	rec.record(Vector2(16, 16), {}, o["info"])
+	while rec._elapsed < o["late"]:
+		rec.advance(0.5)
+	for m: Dictionary in source:
+		if m["t"] == "chunk" or m["t"] == "ents":
+			rec.on_message(m)
+	var began := -1
+	var answered := 0
+	for update in 200:
+		var k := line.k0 + update * 6
+		var lm: Array = []
+		var sl: Array = []
+		for i in range(update * 5, mini(lanes.size(), update * 5 + 5)):
+			lm.append_array(line.lm(lanes[-1 - i]))
+			sl.append_array(line.sl(lanes[-1 - i], k))
+		while answered < Bridge.capture.size():
+			var asks: Variant = JSON.parse_string(Bridge.capture[answered])
+			answered += 1
+			if asks is Dictionary and asks.get("t") == "bre":
+				for key in asks["l"]:
+					lm.append_array(line.lm(line.x0 + int(key) / 8 - line.unit))
+					sl.append_array(line.sl(line.x0 + int(key) / 8 - line.unit, k))
+		var msg := {"t": "bs", "k": k, "p": 6, "part": 1, "parts": 1, "w": 1, "fx": 4096, "fy": 4096, "fr": 200 if update >= o["fr_at"] else 20, "lm": lm, "sl": sl}
+		if update < o["whole_at"]:
+			msg["ld"] = 1
+		rec.on_message(msg)
+		for e: Array in o["extras"]:
+			if int(e[0]) == update:
+				rec.on_message(e[1])
+		if update == o["gone_at"]:
+			belts.v2 = null
+		if belts.v2 != null:
+			belts.v2.eng.at = k - 12
+		rec.advance(o["step"])
+		if began < 0 and rec._started >= 0.0:
+			began = k - 12
+		if not rec._recording:
+			break
+	rec.wait_written()
+	var asked: Array = Bridge.capture.map(func(text: String) -> Variant: return JSON.parse_string(text)).filter(func(m: Variant) -> bool: return m is Dictionary and m.get("t") == "bre")
+	Bridge.capture = capture_was
+	remove_child(rec)
+	rec.queue_free()
+	return [BackdropRecorderScript.read(file), asked, ended, began]
+
+
+## A busy square's belts come lane by lane over some seconds: the recording's seconds start when all are there, with every
+## lane's items from the game's belt engine on one tick, and what else stood then; so in the menu the whole line runs.
+func _backdrop_lead(file: String, source: Array) -> void:
+	var line := EdgeLine.new(73000, 16, -60, 110, 8, 5000)
+	var units: Array = []
+	for m: Dictionary in source:
+		if m["t"] == "ents":
+			for e in m["e"]:
+				if e is Array and int(e[0]) != 0:
+					units.append(int(e[0]))
+	var unit: int = units[0]
+	var far := 500000  # (an inserter outside the square)
+	var here := line.key(0)
+	var swing := func(of: int, tick: int, ticks: int) -> Array: return [1, of, tick, 1, 1, 0, ticks, 5, 1, 2, 3]
+	# Two drills on an empty belt, a put every 40 ticks, the next one announced (flag 4): for 5262, and for 5250.
+	var ore := EdgeLine.new(74000, 20, 4, 4, 8, 5000)
+	var drill := func(of: int, t0: int, flags: int) -> Array: return [8 * of + 1, 1, t0 + 2, flags, 0, 0, 0, -1, 0, 0, t0, 419431]
+	var drills: Array = []
+	for row: Array in [[610, 5220], [611, 5208]]:
+		drills.append_array([8 * row[0] + 1, 1, ore.key(4), 128, 1, 1, 419431, 0, row[1], 1, 0])
+	var mining := [
+		[2, {"t": "bs", "k": 5012, "p": 6, "part": 2, "parts": 2, "lm": ore.lm(4), "sl": [ore.key(4), 5012, 0], "ss": drills}],
+		[38, {"t": "bs", "k": 5228, "p": 6, "part": 2, "parts": 2, "sv": drill.call(610, 5220, 5) + drill.call(611, 5208, 5)}],
+	]
+	# (The seconds start with update 44, k 5264, the engine at 5252.)
+	var extras := [
+		[2, {"t": "mv", "k": 5012, "part": 1, "parts": 1, "l": [[801, 7, 2560, 2560, 0], [802, 7, 2560, 5120, 0]]}],
+		[43, {"t": "mv", "k": 5258, "part": 1, "parts": 1, "l": [[801, 7, 2816, 2560, 0], [803, 7, 90000, 2560, 0]]}],
+		[3, {"t": "ie", "k": 5018, "part": 1, "parts": 1, "l": [1, unit, 5017, 1, 3, 0, 9, 9, 0, 6, unit, 5017, here, 5, 77, 1, 1, 0]}],
+		[20, {"t": "ie", "k": 5120, "part": 1, "parts": 1, "l": [2, unit, 5119, 0, 3, 0, 11, 11, 0]}],
+		[41, {"t": "hsw", "k": 5246, "part": 1, "parts": 1, "l": swing.call(unit, 5230, 30) + swing.call(far, 5230, 30), "bs": [unit, 4]}],
+		[42, {"t": "hsw", "k": 5250, "part": 1, "parts": 1, "l": [1, units[1], 5230, 1, 12, 0, 5, 5, 1, 2, 3, 1, units[2], 5230, 1, 2, 0, 10, 5, 1, 2, 3]}],
+		[43, {"t": "bs", "k": 5258, "p": 6, "part": 2, "parts": 2, "sx": [73004, 0, 5258, -1, 5257, 0, 0]}],
+		[44, {"t": "hsw", "k": 5264, "part": 1, "parts": 1, "l": swing.call(unit, 5263, 40)}],
+		[5, {"t": "gi", "k": 5030, "part": 1, "parts": 1, "l": [3, 256, 256]}],
+		[30, {"t": "gi", "k": 5180, "part": 1, "parts": 1, "l": [4, 512, 512, 4, 90000, 512]}],
+		[4, {"t": "bs", "k": 5024, "p": 6, "part": 2, "parts": 2, "ss": [8 * 600 + 1, 1, here, 60, 1, 1, 9, 5, 5000, 1, 0, 8 * 602 + 1, 1, here, 60, 1, 1, 9, 5, 5000, 1, 0], "of": [73010, 1],
+			"sx": [73004, 0, 5020, -1, 4000, 21, 22, 73004, 1, 5020, -1, 4000, 31, 0, 73005, 0, 5020, -1, 4000, 41, 0]}],
+		[9, {"t": "bs", "k": 5054, "p": 6, "part": 2, "parts": 2, "ss": [8 * 602 + 1, 1, here, 60, 1, 1, 9, 5, 5000, 2, 4], "of": [73010, 0],
+			"sx": [73004, 1, 5050, -1, 5048, 0, 0, 73005, 0, 5050, 41, 42, 43, 44]}],
+	]
+	var run := _backdrop_lead_recording(file, source, line, {"extras": extras})
+	var live: Array = (run[0].get("messages", []) as Array).filter(func(m: Dictionary) -> bool: return BackdropRecorderScript.LIVE.has(m["t"]))
+	var belts: Array = live.filter(func(m: Dictionary) -> bool: return m["t"] == "bs")
+	var at: int = run[3]
+	check(run[2] == ["done"] and at == 5252 and not belts.is_empty() and belts[0].get("whole") == 1.0 and int(belts[0]["k"]) == at and float(belts[0]["dt"]) == 0.0
+		and belts[0] == live[0] and float(belts[-1]["dt"]) >= 7.8,
+		"backdrop lead: the seconds start when the square is told whole: at tick %s, ended %s, the last at %s s" % [at, run[2], belts[-1]["dt"] if not belts.is_empty() else "-"])
+	if belts.is_empty():
+		return
+	var want := {}
+	for x in range(line.x0, 96):
+		want[line.key(x)] = line.sl(x, at)
+	var got := {}
+	var sl: Array = _ints(belts[0]["sl"])
+	var i := 0
+	while i + 2 < sl.size():
+		got[sl[i]] = sl.slice(i, i + 3 + sl[i + 2] * 4)
+		i += 3 + sl[i + 2] * 4
+	# (An item the game's engine made up has a new number, none the menu's engine comes to: it counts from 1 again.)
+	var made_up := {}
+	for key: int in got:
+		for j in range(3, mini(got[key].size(), want.get(key, []).size()), 4):
+			if got[key][j] & LeadEngine.MADE_UP != 0:
+				made_up[got[key][j]] = want[key][j]
+				got[key][j] = want[key][j]
+	check(made_up.size() > 5 and made_up.values().all(func(id: int) -> bool: return id % 50 == 0) and made_up.keys().all(func(id: int) -> bool: return id & ((1 << 40) - 1) <= made_up.size() and id & (1 << 40) != 0),
+		"backdrop lead: the items the engine made up have numbers of their own: %s" % [made_up.keys().slice(0, 3)])
+	var wrong := want.keys().filter(func(key: int) -> bool: return got.get(key) != want[key])
+	check(wrong.is_empty() and got.size() == want.size() and (belts[0]["lm"] as Array).size() == want.size() * 12,
+		"backdrop lead: the file begins with every lane's items on that one tick (%d lanes, wrong %s)" % [got.size(), wrong.slice(0, 3).map(func(key: int) -> Array: return [want[key], got.get(key)])])
+	check(_ints(belts[0]["ss"]) == [8 * 600 + 1, 1, here, 60, 1, 1, 9, 5, 5000, 1, 0] and _ints(belts[0]["of"]) == [73010, 0]
+		and belts.size() >= 4 and int(belts[1]["k"]) == 5258 and int(belts[2]["k"]) == 5258 and int(belts[3]["k"]) == 5264 and float(belts[3]["dt"]) == 0.0,
+		"backdrop lead: the drills' schedules and stopped belts as last told, and the updates the engine hadn't come to: %s" % [belts.slice(1, 4)])
+	check(_ints(belts[0]["sx"]) == [73004, 0, at, -1, 4000, 21, 22],
+		"backdrop lead: the splitters whose queues stand, as standing at the start (the bridge says so every 300 ticks): %s" % [belts[0]["sx"]])
+	var by := func(t: String) -> Array: return live.filter(func(m: Dictionary) -> bool: return m["t"] == t and float(m["dt"]) == 0.0).map(func(m: Dictionary) -> Array: return _ints(m["l"]))
+	check(by.call("mv") == [[[801, 7, 2816, 2560, 0]]] and by.call("ie") == [[2, unit, 5119, 0, 3, 0, 11, 11, 0]] and by.call("gi") == [[4, 512, 512]],
+		"backdrop lead: what moves, the hands and the ground's items as last told: %s, %s, %s" % [by.call("mv"), by.call("ie"), by.call("gi")])
+	var swings: Array = live.filter(func(m: Dictionary) -> bool: return m["t"] == "hsw")
+	check(swings.size() == 2 and _ints(swings[0]["l"]) == swing.call(unit, 5230, 30) + [1, units[1], 5230, 1, 9, 0, 29, 5, 1, 2, 3] and _ints(swings[0]["bs"]) == [unit, 4] and int(swings[0]["k"]) == at,
+		"backdrop lead: a swing that lands after the start goes with it, one half put down (3 of 12, 8 ticks apart) with the rest: %s" % [swings])
+
+	# In the menu: the line's belts over a second, begun so and begun with each lane as it was told (as before).
+	var moving := {}
+	for lead: bool in [false, true]:
+		var made := _backdrop_lead_recording(file, source, line, {"lead": lead, "extras": mining, "more": [ore.key(4)]})
+		if lead:
+			var whole: Dictionary = made[0]["messages"].filter(func(m: Dictionary) -> bool: return m["t"] == "bs")[0]
+			check(_ints(whole["sv"]) == drill.call(610, 5220, 5) + drill.call(611, 5208, 1), "backdrop lead: the drills' puts announced, but for one that has come: %s" % [whole["sv"]])
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		if bg._belt_items.v2_adapter() == null:
+			print("NOT RUN: the backdrop's belts from one tick, played (no native belt library)")
+			bg.queue_free()
+			break
+		while bg._maker != null or bg._clock < 0.5:
+			await get_tree().process_frame
+		if lead:
+			check(int(bg._opening[0]["k"]) == at, "backdrop lead: the loops open on the tick the belts were taken at: %s" % [bg._opening[0]["k"]])
+		var was := _backdrop_items(bg)
+		while bg._clock < 1.5:
+			await get_tree().process_frame
+		moving[lead] = _backdrop_edge_played(line, bg, was)
+		if lead:
+			var snap: PackedInt64Array = bg._belt_items.v2_adapter().eng.call("snapshot")
+			var ores := range(0, snap.size(), 5).filter(func(j: int) -> bool: return snap[j] == ore.key(4)).size()
+			check(ores == 1, "backdrop lead: the announced put comes in the menu, the one before the start not again: %d" % ores)
+		remove_child(bg)
+		bg.queue_free()
+	if moving.size() == 2:
+		print("backdrop lead: [lanes with items, moving, items] begun lane by lane %s, on one tick %s" % [moving[false], moving[true]])
+		check(moving[true][0] >= 140 and moving[true][1] >= moving[true][0] - 1, "backdrop lead: the whole line runs in the menu: %s" % [moving])
+
+	# A lane the engine doesn't have is asked for; a square never told whole starts all the same; an engine gone ends it.
+	var asked := _backdrop_lead_recording(file, source, line, {"leave_out": [here]})
+	var first: Dictionary = asked[0]["messages"].filter(func(m: Dictionary) -> bool: return m["t"] == "bs")[0]
+	check(asked[1].size() > run[1].size() and asked[1].any(func(m: Dictionary) -> bool: return _ints(m["l"]) == [here]) and not _ints(first["sl"]).has(here) and _ints(first["lm"]).has(here),
+		"backdrop lead: a lane the engine doesn't have is asked for: %s" % [asked[1].slice(0, 2)])
+	var never := _backdrop_lead_recording(file, source, line, {"whole_at": 1000, "step": 0.5})
+	check(never[2] == ["done"] and never[3] == 5000 + 29 * 6 - 12, "backdrop lead: a square never told whole starts after 15 s: %s at %s" % [never[2], never[3]])
+	var late := _backdrop_lead_recording(file, source, line, {"whole_at": 1000, "step": 0.5, "late": 12.0})
+	check(late[2] == ["done"], "backdrop lead: with the first chunk after 12 s too (35 s in all): %s" % [late[2]])
+	var covered := _backdrop_lead_recording(file, source, line, {"whole_at": 1000, "fr_at": 34})
+	check(covered[2] == ["done"] and covered[3] == at, "backdrop lead: the square told whole though lanes past it are not: %s at %s" % [covered[2], covered[3]])
+	var gone := _backdrop_lead_recording(file, source, line, {"gone_at": 38})
+	check(gone[2].size() == 1 and gone[2] != ["done"] and gone[0].is_empty(), "backdrop lead: the belts started over meanwhile: not recorded (%s)" % [gone[2]])
+
+
+## A rocket silo in the view has its shaft under the opening, as in a game (the sky showed through); a view without one no such
+## layer. Its rocket up (state 4) is told among many states, as on a busy square: these waited for a frame that never came.
+func _backdrop_silo(file: String) -> void:
+	var data: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(MOCK_MENU_WORLD))
+	data["v"] = 1
+	var silo := -1  # the prototype's id
+	for m: Dictionary in data["messages"]:
+		if m["t"] == "protos":
+			for row: Array in m["l"]:
+				if row[2] == "rocket-silo":
+					silo = int(row[0])
+	var unit := 0
+	for m: Dictionary in data["messages"]:
+		if m["t"] == "ents":
+			for e: Array in m["e"]:
+				if int(e[1]) == silo:
+					unit = int(e[0])
+	var states: Array = []
+	for i in 100:
+		states.append_array([880000 + i, 1])
+	data["messages"].append({"t": "st", "l": states + [unit, 4]})
+	var found: Array = []
+	for there in [true, false]:
+		if not there:
+			for m: Dictionary in data["messages"]:
+				if m["t"] == "ents":
+					m["e"] = (m["e"] as Array).filter(func(e: Array) -> bool: return int(e[1]) != silo)
+		BackdropRecorderScript.write(file, data)
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		for i in 10:
+			await get_tree().process_frame
+		var layer: Node = bg._layers.rockets
+		found.append([bg.world.silo_positions.size(), layer != null, layer._vfx.shaft_count() if layer != null and layer._vfx != null else 0, int(bg.world.working.get(unit, -1))])
+		remove_child(bg)
+		bg.queue_free()
+	check(found == [[1, true, 1, 4], [0, true, 0, 4]], "backdrop silo: [silos, the rockets' layer, shafts, the silo's state] with a silo and without: %s" % [found])
+
+
+## The rarer lists cut to the square (testing pass): a delta-coded `hsw` whose middle record goes out, `ie` with its items
+## put on lanes and their spoil ticks, a `bs`'s `gh`, `qu` and `sp`; and a file without the new keys as it always played.
+func _backdrop_cut_lists() -> void:
+	var here := Vector2i(0, 0)
+	var lanes := {81: [here, here, here, 0], 91: [Vector2i(9, 0), Vector2i(9, 0), Vector2i(9, 0), 0]}
+	var units := {5: here, 6: Vector2i(9, 0), 7: Vector2i(-2, 2)}
+	var cut := func(msg: Dictionary, radius: int) -> Dictionary:
+		return _ints_of(BackdropRecorderScript.cut_live(msg, radius, here, lanes, units))
+	var hands := {"t": "hsw", "k": 100, "z": 1, "l": [1, 5, 90, 1, 1, 0, 9, 5, 1, 2, 3, 0, 1, 2, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 3, 1, 1, 0, 1, 1, 0, 0, 0]}
+	var first := [1, 5, 90, 1, 1, 0, 9, 5, 1, 2, 3]
+	var third := [2, 7, 95, 2, 2, 0, 11, 7, 1, 2, 3]
+	var wide: Dictionary = cut.call(hands, 2)
+	var narrow: Dictionary = cut.call(wide, 1)
+	check(wide["l"] == first + third and not wide.has("z") and narrow["l"] == first and hands.has("z"),
+		"backdrop cut lists: `hsw` cut to the square, the records after a dropped one still right, again at 3 x 3: %s, %s" % [wide, narrow])
+	var events := {"t": "ie", "k": 100, "l": [1, 5, 90, 1, 1, 0, 9, 5, 0, 1, 6, 90, 1, 1, 0, 9, 5, 0, 6, 0, 91, 81, 0, 501, 3, 1, 0, 6, 0, 91, 91, 0, 502, 3, 1, 0],
+		"sp": [501, 900, 502, 900], "bs": [5, 1, 6, 1]}
+	var ie: Dictionary = cut.call(events, 2)
+	check(ie["l"] == [1, 5, 90, 1, 1, 0, 9, 5, 0, 6, 0, 91, 81, 0, 501, 3, 1, 0] and ie["sp"] == [501, 900] and ie["bs"] == [5, 1],
+		"backdrop cut lists: `ie` by its inserter or the lane put on, `sp` and `bs` with it: %s" % [ie])
+	var belts := {"t": "bs", "k": 100, "sl": [81, 100, 1, 501, 3, 64, 1, 91, 100, 1, 502, 3, 64, 1], "gh": [81, 100, 1, 2, 3, 4, 5, 6, 91, 100, 1, 2, 3, 4, 5, 6],
+		"qu": [501, "rare", 502, "rare"], "sp": [501, 900, 502, 900]}
+	var bs: Dictionary = cut.call(belts, 2)
+	check(bs["sl"] == [81, 100, 1, 501, 3, 64, 1] and bs["gh"] == [81, 100, 1, 2, 3, 4, 5, 6] and bs["qu"] == [501, "rare"] and bs["sp"] == [501, 900],
+		"backdrop cut lists: a `bs`'s `gh`, `qu` and `sp` are the square's lanes' and items' only: %s" % [bs])
+	# An old file (version 1, none of the new keys): in its first loop every live update is handed on as it is in the file.
+	var old: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(MOCK_MENU_WORLD))
+	var others: Array = []
+	var live := 0
+	for m: Dictionary in old["messages"]:
+		if not BackdropRecorderScript.LIVE.has(str(m["t"])):
+			continue
+		live += 1
+		var on: Dictionary = MenuBackgroundScript._moved_on(MenuBackgroundScript._packed(m), MenuBackgroundScript._tick_places(m), 0)
+		if JSON.stringify(_ints_of(on)) != JSON.stringify(_ints_of(m)):
+			others.append(m["t"])
+	check(live > 50 and others.is_empty(), "backdrop cut lists: packing an old file's %d updates and moving them on by nothing changes none: %s" % [live, others])
+
+
+## A message with its lists as plain lists of ints.
+func _ints_of(msg: Dictionary) -> Dictionary:
+	var out := {}
+	for key: String in msg:
+		out[key] = _ints(Array(msg[key]) if msg[key] is PackedInt64Array else msg[key])
+	return out
+
+
+## Cancelled halfway, then recorded again elsewhere: nothing of the first is in the second (its lanes at the edge, its
+## robots, its drills). And the front end's planet for a view on the ground.
+func _backdrop_again_and_again(file: String, source: Array) -> void:
+	var rec: Node = BackdropRecorderScript.new()
+	rec.path = file
+	add_child(rec)
+	rec.set_process(false)
+	_feed_backdrop(rec, source, true)
+	var capture_was = Bridge.capture
+	Bridge.capture = []
+	var line := EdgeLine.new(70000, 10, 90, 100, 8, 5000)
+	var lm: Array = []
+	for x in range(line.x0, line.x1 + 1):
+		lm.append_array(line.lm(x))
+	rec.record(Vector2(16, 16), {})
+	rec.on_message({"t": "rb", "k": 4990, "p": 60, "sm": 1000, "part": 1, "parts": 1, "snap": 1, "u": [901, 55, 4990, 2560, 2560, 5120, 2560, 0, 0, 0, 0]})
+	for m: Dictionary in source:
+		if m["t"] == "chunk" or m["t"] == "ents":
+			rec.on_message(m)
+	rec.on_message({"t": "bs", "k": 5000, "p": 6, "part": 1, "parts": 1, "lm": lm, "ss": [4801, 1, line.key(90), 60, 1, 1, 9, 5, 5000, 1, 0]})
+	rec.advance(1.0)
+	var had: Array = [rec._edge.size(), rec._robots.size(), rec._sources.size(), rec._lanes.size(), rec._edge_asked]
+	rec.cancel()
+	Bridge.capture.clear()
+	check(had[0] > 0 and had[1] == 1 and had[2] == 1 and rec.record(Vector2(16, 16), {}) and rec._edge.is_empty() and rec._robots.is_empty()
+		and rec._sources.is_empty() and rec._lanes.is_empty() and rec._units.is_empty() and rec._edge_asked < 0,
+		"backdrop again: a recording after a cancelled one starts with nothing of it (it had %s)" % [had])
+	_feed_backdrop(rec, source, false)
+	var keys := lm.filter(func(v: int) -> bool: return v > 500000)
+	var asked: Array = Bridge.capture.filter(func(t: String) -> bool: return t.contains("\"bre\"") and keys.any(func(k: int) -> bool: return t.contains(str(k))))
+	var robots := (BackdropRecorderScript.read(file).get("messages", []) as Array).filter(func(m: Dictionary) -> bool: return m["t"] == "rb")
+	check(asked.is_empty() and robots.is_empty() and FileAccess.file_exists(file),
+		"backdrop again: its file has none of the cancelled one's robots, nor were its lanes asked for: %s, %s" % [robots, asked])
+
+	# The planet of a view on the ground, as the front end stores it; on a platform the one it is stopped at.
+	var fe: Node = FrontEndScript.new()
+	add_child(fe)
+	await get_tree().process_frame
+	var stand := GDScript.new()
+	stand.source_code = "extends Node\nvar hud = null\nvar addons = null\nvar world = null\nvar rig = null\nvar avatar = null\nvar backdrop_recorder = null\nvar _space = false\nvar _sky_planet = \"aquilo\"\nvar _planet_sky = null\nvar space_sky = null\nvar passing_asteroids = null\nfunc set_game_input(_on: bool) -> void:\n\tpass\n"
+	stand.reload()
+	var sky := GDScript.new()
+	sky.source_code = "extends Node\nvar planet = \"gleba\"\nvar spin = self\nfunc told() -> Dictionary:\n\treturn {\"of\": name}\n"
+	sky.reload()
+	var rig_script := GDScript.new()
+	rig_script.source_code = "extends Node3D\nvar camera := Camera3D.new()\nfunc _ready() -> void:\n\tadd_child(camera)\nfunc focus_point() -> Vector2:\n\treturn Vector2(16, 16)\n"
+	rig_script.reload()
+	var fake_main: Node = stand.new()
+	fe.add_child(fake_main)
+	fe.main = fake_main
+	var rig: Node3D = rig_script.new()
+	fake_main.add_child(rig)
+	fake_main.rig = rig
+	fake_main.backdrop_recorder = rec
+	fake_main._planet_sky = sky.new()
+	fake_main.add_child(fake_main._planet_sky)
+	for part: String in ["space_sky", "passing_asteroids"]:
+		var told: Node = sky.new()
+		told.name = part
+		fake_main.set(part, told)
+		fake_main.add_child(told)
+	fe.state = FrontEndScript.State.PLAYING
+	fe._played_seconds = 25.0
+	var stored: Array = []
+	var moving: Array = []
+	for space: bool in [false, true]:
+		fake_main._space = space
+		fe._record_backdrop()
+		stored.append([rec._info.get("planet"), rec._info.get("space", false)])
+		rec._note_standing()  # (the seconds start)
+		moving.append(["spin", "passing"].map(func(key: String) -> String: return str(rec._info.get(key, {}).get("of", ""))))
+		rec.cancel()
+		fe._end_backdrop_recording()
+	check(stored == [["gleba", false], ["aquilo", true]], "backdrop again: the planet is stored on the ground too: %s" % [stored])
+	check(moving == [["", ""], ["space_sky", "passing_asteroids"]], "backdrop again: on a platform, how the planets and the rocks it passes stand: %s" % [moving])
+	fe._clear_overlays()
+	fe.main = null
+	remove_child(fe)
+	fe.queue_free()
+	Bridge.capture = capture_was
+	remove_child(rec)
+	rec.queue_free()
+
+
+## A busy square kept to 3 x 3 chunks, and to a still picture, with robots, hands' records and lanes at the edge in it:
+## what is outside is out, and the menu opens and loops both.
+func _backdrop_cut_down(file: String, source: Array) -> void:
+	var lines := [EdgeLine.new(70000, 10, 40, 110, 8, 5000)]
+	var rec: Node = BackdropRecorderScript.new()
+	add_child(rec)
+	rec.set_process(false)
+	_feed_backdrop(rec, source, true)
+	var capture_was = Bridge.capture
+	Bridge.capture = []
+	rec.record(Vector2(16, 16), {})
+	rec.on_message({"t": "rb", "k": 4996, "p": 60, "sm": 1000, "part": 1, "parts": 1, "snap": 1,
+		"u": [901, 55, 4996, 2560, 2560, 5120, 2560, 0, 0, 0, 0, 902, 55, 4996, 80 * 256, 2560, 90 * 256, 2560, 0, 0, 0, 0]})
+	for m: Dictionary in source:
+		if m["t"] == "chunk" or m["t"] == "ents":
+			rec.on_message(m)
+	for update in 20:
+		var lm: Array = []
+		var sl: Array = []
+		for x in range(lines[0].x0, lines[0].x1 + 1):
+			lm.append_array(lines[0].lm(x))
+			sl.append_array(lines[0].sl(x, 5000 + update * 6))
+		rec.on_message({"t": "bs", "k": 5000 + update * 6, "p": 6, "part": 1, "parts": 1, "fx": 4096, "fy": 4096, "fr": 160, "lm": lm, "sl": sl})
+		if update == 9:
+			rec.on_message({"t": "rb", "k": 5054, "p": 60, "sm": 1000, "part": 1, "parts": 1, "u": [901, 55, 5054, 5120, 2560, 2560, 2560, 0, 0, 0, 0]})
+		rec.advance(0.1)
+	for live: bool in [true, false]:
+		var data: Dictionary = rec.snapshot(1, live)
+		var far := 0
+		var live_kinds := {}
+		var start: Array = []
+		for m: Dictionary in data["messages"]:
+			if BackdropRecorderScript.LIVE.has(str(m["t"])):
+				live_kinds[m["t"]] = true
+			if m["t"] == "chunk" or m["t"] == "ents":
+				far += 1 if maxi(absi(int(m["cx"])), absi(int(m["cy"]))) > 1 else 0
+			elif m["t"] == "bs":
+				for i in range(0, (m["lm"] as Array).size(), 12):
+					far += 1 if int(m["lm"][i + 6]) >= 64 * 256 else 0
+			elif m["t"] == "rb" and m.has("snap"):
+				start = m["u"].slice(0, 1) if (m["u"] as Array).size() == 11 else m["u"]
+		check(far == 0 and (live_kinds.has("bs") and live_kinds.has("ef") and start == [901] if live else live_kinds.is_empty()),
+			"backdrop cut down: 3 x 3 %s: nothing from outside (%d), its live kinds %s, robots at the start %s" % ["live" if live else "still", far, live_kinds.keys(), start])
+		check(BackdropRecorderScript.write(file, data), "backdrop cut down: written")
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		for i in 3:
+			bg._clock = bg._length
+			await get_tree().process_frame
+			await get_tree().process_frame
+		check(bg.source == "snapshot" and bg.world.entities.size() > 20 and bg._loop >= 3,
+			"backdrop cut down: the menu opens and loops it (%s, %d entities, loop %d)" % [bg.source, bg.world.entities.size(), bg._loop])
+		remove_child(bg)
+		bg.queue_free()
+	rec.cancel()
+	Bridge.capture = capture_was
+	remove_child(rec)
+	rec.queue_free()
+
+
+## The Menu backdrop window and the menu's own background (backdrop-pass): the default's name, a rename told at once, a
+## file parsed once, and the background made again when the model packs changed while a window was open.
+## The menu draws as sparingly as a game (the default's full models in four shadow maps cost a GTX 1070 its 60 fps):
+## one shadow map fitted to the view, shadows from the stand-ins, lighter levels; Settings' changes reach it, and
+## --menu-backdrop-detail=full is as before.
+## Turrets' heads have levels like their bodies: a switch leaves each head turned as it was, and they cast their own shadow.
+func _turret_heads(world: Node) -> void:
+	var heads := 0
+	var turned := 0
+	var shadowless := 0
+	for cv: Node in world.chunks.values():
+		for mmi: MultiMeshInstance3D in cv._lods:
+			var st: Object = cv._lods[mmi]
+			if st.group == null or st.group.part == null or st.group.part.kind != "turret_head":
+				continue
+			heads += 1
+			if mmi.cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+				shadowless += 1
+			var levels: Array = ModelLods.levels(st.model)
+			if levels.is_empty():
+				continue
+			var mm := mmi.multimesh
+			var was: Array = range(mm.instance_count).map(func(i: int) -> Transform3D: return mm.get_instance_transform(i))
+			var level: int = st.level
+			for to: int in [0 if level > 0 else 1, level]:
+				cv._switch_level(mmi, st, to, levels)
+				for i in mm.instance_count:
+					turned += int(not mm.get_instance_transform(i).is_equal_approx(was[i]))
+	check(heads > 0 and turned == 0 and shadowless == 0, "backdrop detail: turrets' heads take levels (%d groups), %d turned by a switch, %d without a shadow" % [heads, turned, shadowless])
+
+
+func _menu_backdrop_detail() -> void:
+	var cam_was := get_viewport().get_camera_3d()
+	var threshold_was := get_viewport().mesh_lod_threshold
+	Settings.hold("interface", {"backdrop": "default", "backdrop_sounds": false})
+	Settings.hold("graphics", {"shadows": "high", "shadow_distance": 0, "lod_quality": "medium", "lod_distance": 0})
+	var full_was: bool = MenuBackgroundScript.full_detail
+	for full: bool in [false, true]:
+		MenuBackgroundScript.full_detail = full
+		var burns: Script = MenuBackgroundScript.BackdropLayers.TreeBurns
+		burns.trees[Vector2i(128, 128)] = burns.lit(Vector2i(128, 128), false, false)  # (as a game just left leaves them)
+		var bg: Node = MenuBackgroundScript.new()
+		add_child(bg)
+		check(burns.trees.is_empty() and burns.fires.is_empty(), "backdrop: no tree is charred and no fire smokes from the game just left")
+		if not full and bg._shadows == null:
+			print("NOT RUN: the backdrop's detail (no native library)")
+			remove_child(bg)
+			bg.queue_free()
+			break
+		var stood := 0  # shadow stand-ins drawn
+		var lighter := 0  # models at a lighter level
+		var painted := {}  # turrets (in their force's colour) whose stand-in casts
+		var bare: Array = []  # models whose stand-in is drawn while they cast too
+		var t0 := Time.get_ticks_msec()
+		while Time.get_ticks_msec() - t0 < (4000 if full else 60000) and (stood < 20 or lighter < 5 or painted.size() < 3):
+			await get_tree().process_frame
+			stood = 0
+			lighter = 0
+			bare.clear()
+			painted.clear()
+			for cv: Node in bg.world.chunks.values():
+				for key: Variant in cv._shadows:
+					if key is Array and key[1] is Color and (cv._shadows[key] as Node3D).visible:
+						painted[key[0]] = true
+				for pair: Array in cv._shadow_pairs:
+					if (pair[1] as Node3D).visible:
+						stood += 1
+						if pair[0].cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+							bare.append(pair[0])
+				for level: int in cv.lod_levels().values():
+					lighter += int(level > 0)
+		var flashes: Script = MenuBackgroundScript.BackdropLayers.WeaponFx.CombatLights
+		var items: Script = MenuBackgroundScript.BeltItemLayer
+		check((items.shadows_within < 0.0) != full and items.ItemCards.near_look and not (bg._belt_items._cards.casts_shadow and not full),
+			"backdrop detail: items on belts are as near the player, and cast no shadows only not with =full")
+		check((bg._layers.passing.lighter == 0.0) == full, "backdrop detail: the passing asteroids are whole only with =full")
+		check(flashes.wanted == full, "backdrop detail: shots' lights cast shadows only with =full")
+		check((is_equal_approx(ChunkView.levels_lighter, 1.0) and ChunkView.shadows_share == 0.0) == full, "backdrop detail: machines and their shadows are lighter, only not with =full")
+		var sun: DirectionalLight3D = bg._sun
+		if full:
+			# (Stand-ins made by an earlier world are used, as they were.)
+			check(bg._shadows == null and lighter == 0 and sun.directional_shadow_mode == DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS and is_equal_approx(sun.directional_shadow_max_distance, 120.0),
+				"backdrop detail: --menu-backdrop-detail=full is as before: %d lighter, mode %d, %.0f tiles" % [lighter, sun.directional_shadow_mode, sun.directional_shadow_max_distance])
+		else:
+			check(stood >= 20 and lighter >= 5 and bare.is_empty(), "backdrop detail: %d stand-ins cast for their models (%d of which cast too), %d models at a lighter level" % [stood, bare.size(), lighter])
+			check(painted.size() >= 3, "backdrop detail: turrets in their colour cast by a stand-in too: %d kinds" % painted.size())
+			_turret_heads(bg.world)
+			var modes := {}
+			for at in 12:  # (all the way round)
+				bg._turned = TAU * at / 12.0
+				await get_tree().process_frame
+				await get_tree().process_frame
+				modes[int(sun.directional_shadow_mode)] = true
+				modes[sun.directional_shadow_max_distance > 120.01] = true
+			check(modes.size() == 2 and modes.has(int(DirectionalLight3D.SHADOW_ORTHOGONAL)) and modes.has(false), "backdrop detail: one shadow map, within 120 tiles, all the way round: %s" % [modes])
+			check(is_equal_approx(get_viewport().mesh_lod_threshold, ModelLods.lod_threshold * maxf(get_window().size.y, 1.0) / ModelLods.counted_lines(get_window().size.y)), "backdrop detail: Level of detail is the setting's")
+			Settings.hold("graphics", {"shadows": "off"})
+			bg._on_setting("graphics", "shadows")
+			await get_tree().process_frame
+			check(not sun.shadow_enabled, "backdrop detail: shadows switched off in Settings go")
+			Settings.hold("graphics", {"shadows": "low", "shadow_distance": 50})
+			bg._on_setting("graphics", "shadows")
+			await get_tree().process_frame
+			check(sun.shadow_enabled and sun.directional_shadow_max_distance <= 50.01, "backdrop detail: and come back, as near as Settings' distance: %.0f" % sun.directional_shadow_max_distance)
+			Settings.hold("graphics", {"shadows": "high", "shadow_distance": 0})
+		remove_child(bg)
+		check(ChunkView.levels_lighter == 1.0 and ChunkView.shadows_share == 0.0, "backdrop detail: a game's machines are as they were once the menu is gone")
+		check(ChunkView.fade_budget == -1, "backdrop detail: chunks cross-fade their levels again once the menu is gone")
+		check(is_equal_approx(items.shadows_within, 45.0) and not items.ItemCards.near_look, "backdrop detail: a game's items are as they were once the menu is gone")
+		check(flashes.wanted, "backdrop detail: a game's shots' lights cast again once the menu is gone")
+		bg.queue_free()
+		await get_tree().process_frame
+	MenuBackgroundScript.full_detail = full_was
+	Settings.release("graphics")
+	Settings.release("interface")
+	ModelLods.apply_quality(str(Settings.get_value("graphics", "lod_quality")), get_viewport(), float(Settings.get_value("graphics", "lod_distance")))
+	TerrainTextures.forget_surfaces()  # (as the next game's handshake does)
+	get_viewport().mesh_lod_threshold = threshold_was
+	if cam_was != null:
+		cam_was.make_current()
+
+
+func _menu_backdrop_pace() -> void:
+	var Pace: Script = MenuBackgroundScript.BackdropPace
+	var step_was: int = Pace.step
+	# [what, the card's ms, a frame's ms, the steps it has taken after a minute]
+	for case: Array in [["a card that keeps up", 9.0, 16.7, 0], ["one held up by something else", 9.0, 30.0, 0],
+			["a fast one resting at a low clock", 16.0, 16.7, 0], ["one that isn't measured", 0.0, 40.0, 0],
+			["one that is too slow whatever is done", 40.0, 40.0, Pace.STEPS.size() - 1]]:
+		var pace: RefCounted = Pace.new()
+		pace.start_over()
+		var first := -1.0
+		var t := 0.0
+		while t < 60.0:
+			t += case[2] / 1000.0
+			if pace.frame(case[2] / 1000.0, case[1], 1.0 / 60.0, t > 5.0) and first < 0.0:
+				first = t
+		check(Pace.step == int(case[3]), "backdrop pace: %s takes %d steps: %d" % [case[0], case[3], Pace.step])
+		check(first < 0.0 or first > 7.0, "backdrop pace: nothing is judged while its models are being made: %.1f s" % first)
+	var pace: RefCounted = Pace.new()
+	pace.start_over()
+	for i in 6000:  # (the card takes 24 ms for the whole picture, and less with its size)
+		var share: float = Pace.STEPS[Pace.step][0]
+		var ms := 6.0 + 18.0 * share * share
+		pace.frame(maxf(ms, 16.7) / 1000.0, ms, 1.0 / 60.0, true)
+	check(Pace.step == 2, "backdrop pace: it stops at the first step that is enough: %d" % Pace.step)
+	pace.start_over()
+	for i in 6000:
+		pace.frame(0.0333, 20.0, 1.0 / 30.0, true)
+	check(Pace.step == 0, "backdrop pace: a frame limit of 30 is kept to, not 60")
+	# The step in the menu's own picture, and none of it in a game's.
+	var cam_was := get_viewport().get_camera_3d()
+	var threshold_was := get_viewport().mesh_lod_threshold
+	Settings.hold("interface", {"backdrop": "default", "backdrop_sounds": false})
+	Settings.hold("graphics", {"shadows": "high", "shadow_distance": 0})
+	Pace.step = 3
+	var bg: Node = MenuBackgroundScript.new()
+	add_child(bg)
+	await get_tree().process_frame
+	check(is_equal_approx(Settings.picture_share, 0.65), "backdrop pace: a later visit starts at the step found: %.2f" % Settings.picture_share)
+	if bg._shadows != null:
+		check(bg._shadows.quality == "low" and bg._sun.directional_shadow_max_distance <= 60.01, "backdrop pace: small shadows, %.0f tiles" % bg._sun.directional_shadow_max_distance)
+	bg._on_setting("graphics", "render_scale")
+	check(Pace.step == 0 and Settings.picture_share == 1.0 and (bg._shadows == null or bg._shadows.quality == "high"), "backdrop pace: a graphics setting changed: whole again, and looked at anew")
+	Pace.step = 2
+	bg._take_step()
+	remove_child(bg)
+	check(Settings.picture_share == 1.0, "backdrop pace: a game's picture has its whole size")
+	bg.queue_free()
+	TerrainTextures.forget_surfaces()
+	Pace.step = step_was
+	Settings.release("graphics")
+	Settings.release("interface")
+	get_viewport().mesh_lod_threshold = threshold_was
+	if cam_was != null:
+		cam_was.make_current()
+	await get_tree().process_frame
+
+
+func _menu_backdrop_window() -> void:
+	var cam_was := get_viewport().get_camera_3d()
+	var list_was := _backdrop_list_folder("user://ui-test-backdrops-window")
+	var parsed: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(MOCK_MENU_WORLD))
+	parsed["v"] = 1
+	parsed["save"] = "world"
+	var cam := Camera3D.new()
+	add_child(cam)
+	cam.look_at_from_position(Vector3(40, 50, 60), Vector3(16, 0, 16))
+	parsed["camera"] = BackdropRecorderScript.camera_dict(cam)
+	parsed["center"] = [16.0, 16.0]
+	cam.free()
+	var id: String = BackdropListScript.new_id(1700000000)
+	DirAccess.make_dir_recursive_absolute(BackdropListScript.dir)
+	BackdropRecorderScript.write(BackdropListScript.path_of(id), parsed)
+	BackdropListScript.add(id, "First name", 1700000000)
+	Settings.set_value("interface", "backdrop", "default")
+	var fe: Node = FrontEndScript.new()
+	add_child(fe)
+	await get_tree().process_frame
+	var stand := GDScript.new()
+	stand.source_code = "extends Node\nvar hud = null\nvar addons = null\nvar world = null\nvar rig = null\nvar avatar = null\nvar backdrop_recorder = null\nvar _planet_sky = null\nfunc set_game_input(_on: bool) -> void:\n\tpass\n"
+	stand.reload()
+	var fake_main: Node = stand.new()
+	fe.add_child(fake_main)
+	fe.main = fake_main
+	fe._show_background(true)
+	fe._show_backdrop_window()
+	var window: Node = fe._overlays.back()
+	var row: Node = window.find_child("Buttons", true, false).get_node("Default")
+	check((row.get_node("Name") as Label).text == "Default: Zenith's own space platform"
+		and (window.find_child("Shown", true, false) as Label).text.begins_with("Shown now: Zenith's own space platform (the default)."),
+		"backdrop window: the default is called what it is, a space platform")
+	var before: int = BackdropRecorderScript.parses
+	_backdrop_use(window, id).pressed.emit()
+	window = fe._overlays.back()
+	var once: int = BackdropRecorderScript.parses - before
+	fe._pop_overlay()
+	fe._show_backdrop_window()
+	window = fe._overlays.back()
+	check(once == 1 and BackdropRecorderScript.parses - before == 1 and fe._background.source == "snapshot",
+		"backdrop window: Use reads the file once, opening the window again not at all (%d, %d)" % [once, BackdropRecorderScript.parses - before])
+	var shown := window.find_child("Shown", true, false) as Label
+	var edit := window.find_child("Buttons", true, false).get_node(id).get_node("Name") as LineEdit
+	var texts: Array = [shown.text.get_slice("\n", 0)]
+	for to: String in ["Second name", "First name"]:
+		edit.text = to
+		edit.text_submitted.emit(to)
+		texts.append(shown.text.get_slice("\n", 0))
+	check(texts == ["Shown now: \"First name\".", "Shown now: \"Second name\".", "Shown now: \"First name\"."] and BackdropListScript.name_of(id) == "First name",
+		"backdrop window: a rename shows in Shown now, back again too: %s" % [texts])
+	# The camera's turn: on unless switched off, off and on at once behind the window, kept for the next start.
+	var bg: Node = fe._background
+	var box := window.find_child("Turn", true, false) as CheckBox
+	check(box.button_pressed and bg._turning, "backdrop window: the camera turns unless told not to")
+	box.button_pressed = false
+	check(not bg._turning and Settings.get_value("interface", "backdrop_turn") == false, "backdrop window: unticked it is kept off")
+	bg._turned = 0.0
+	var from_spot := func() -> Vector2: return Vector2(bg.camera.position.x, bg.camera.position.z) - bg._center
+	bg._process(4.0)
+	var still: Array = [bg._turned, bg.camera.position.y, from_spot.call().length()]
+	box.button_pressed = true
+	bg._process(4.0)
+	var was: Vector2 = from_spot.call()
+	bg._process(10.0)
+	var by := rad_to_deg(absf(was.angle_to(from_spot.call())))
+	check(bool(Settings.get_value("interface", "backdrop_turn")) and still[0] == 0.0 and absf(by - 30.0) < 0.5,
+		"backdrop window: ticked, the camera goes round the view, 30 degrees in 10 s: %.1f" % by)
+	check(absf(bg.camera.position.y - still[1]) < 0.01 and absf(from_spot.call().length() - still[2]) < 0.01,
+		"backdrop window: at its height and distance")
+	var again: Node = MenuBackgroundScript.new()
+	add_child(again)
+	check(again._turning, "backdrop window: another backdrop turns too, and so it does after a start")
+	again.free()
+	fe._pop_overlay()
+	fe._show_backdrop_window()
+	window = fe._overlays.back()
+	box = window.find_child("Turn", true, false) as CheckBox
+	check(box.button_pressed, "backdrop window: opened again it is still ticked")
+	box.button_pressed = false
+	for i in 200:
+		bg._process(0.1)
+	check(not bg._turning and bg._turned == 0.0, "backdrop window: unticked, the camera comes back to where it was")
+	# Another file under the same name (written again): read again.
+	parsed["save"] = "another world"
+	BackdropRecorderScript.write(BackdropListScript.path_of(id), parsed)
+	check(BackdropRecorderScript.head(BackdropListScript.path_of(id))["save"] == "another world", "backdrop window: a file written again is read again")
+	fe._pop_overlay()
+
+	# The model packs changed in Settings (a look with its own packs): made again once, when Settings closes.
+	fe._process(0.0)
+	var bg_was: Node = fe._background
+	var settings := Control.new()
+	fe._settings = settings
+	fe._process(0.0)
+	fe._settings = null
+	fe._process(0.0)
+	check(fe._background == bg_was, "backdrop window: Settings closed with the packs unchanged keeps the background")
+	fe._settings = settings
+	fe._process(0.0)
+	ModelPacksScript.version += 2
+	fe._process(0.0)
+	var during: Node = fe._background
+	fe._settings = null
+	fe._process(0.0)
+	var made: Node = fe._background
+	fe._process(0.0)
+	check(during == bg_was and made != bg_was and made != null and fe._background == made,
+		"backdrop window: the packs changed by a look: the background is made again once, when Settings closes")
+	ModelPacksScript.version -= 2
+	settings.free()
+	fe._show_background(false)
+	check(not made.is_inside_tree(), "backdrop window: left for a game, the background is out of the tree before the game is made")
+	fe.main = null
+	fe.queue_free()
+	Settings.reset_value("interface", "backdrop")
+	Settings.reset_value("interface", "backdrop_turn")
+	_backdrop_list_folder("", list_was)
+	TerrainTextures.forget_surfaces()
+	if cam_was != null:
+		cam_was.make_current()
+	await get_tree().process_frame

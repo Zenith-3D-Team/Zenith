@@ -12,9 +12,11 @@
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
 #include "res://shaders/pollution.gdshaderinc"
+#define LAMP_ON_GROUND
 #include "res://shaders/lamp_light.gdshaderinc"
 
 global uniform float f3d_tree_matte;
+global uniform float f3d_tree_far_light;
 global uniform float f3d_look_model_fill;
 global uniform float f3d_look_ground_specular;
 
@@ -34,7 +36,9 @@ uniform float mask_size = 128.0;
 #endif
 
 #ifdef LOD_WATER
+#include "res://shaders/water_look.gdshaderinc"
 uniform vec3 sky_tint : source_color = vec3(0.50, 0.62, 0.72);
+uniform bool water_old = false;  // --water-look=old
 #endif
 
 varying vec2 world_xz;
@@ -155,6 +159,10 @@ void fragment() {
 	vec3 face = cross(dFdx(VERTEX), dFdy(VERTEX));
 	vec3 n = dot(face, face) > 1e-20 ? normalize(face) : vec3(0.0, 0.0, 1.0);
 	NORMAL = dot(n, VIEW) < 0.0 ? -n : n;
+	if (kind == 2) {
+		// A tree's cone faces look nearly sideways: lit leaning upwards, about as bright as the close leaves.
+		NORMAL = normalize(mix(NORMAL, (VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz, 0.3 * f3d_tree_far_light));
+	}
 	float up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
 	if (kind == 3 && up > 0.5) {
 		vec3 gn = normalize(hill_normal);
@@ -202,10 +210,13 @@ void fragment() {
 		if (glow > 0.0 && night_level > 0.01 && glow_strength > 0.0) {
 			float pin = 0.45 + 0.55 * smoothstep(0.30, 0.85, vnoise(world_xz * 0.25 + 3.1));
 			vec3 glow_col = mix(col, vec3(1.0, 0.78, 0.45), 0.55);
-			em += glow_col * (glow * 0.34 * pin) * night_level * glow_strength;
+			// (Where the lamps' own map lights the place this stands for them no longer.)
+			em += glow_col * (glow * 0.34 * pin) * night_level * glow_strength * (1.0 - lamp_day_share(world_xz));
 		}
 	}
-	if (kind != 1) {
+	if (f3d_lamp_tint.w > 0.5 && (kind == 0 || kind == 2)) {
+		em += lamp_day_surface(col, metal, rough, world_xz, normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz), normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz));
+	} else if (kind != 1) {
 		em += lamp_light_emission(col, world_xz, max(world_y, 0.0), up);
 	}
 
@@ -243,11 +254,18 @@ void fragment() {
 	vec3 a = noised(world_xz * 0.35 + vec2(t * 0.11, t * 0.07));
 	vec3 b = noised(world_xz * 1.1 + vec2(-t * 0.16, t * 0.11) + 13.1);
 	vec2 grad = ripple_att * (a.yz * 0.35 * 0.22 + b.yz * 1.1 * 0.07);
+	// (As water.gdshader: from above no sky, sun or shaded ripples.)
+	float along = water_old ? 1.0 : water_along(normalize(CAMERA_POSITION_WORLD - vec3(world_xz.x, world_y, world_xz.y)).y);
+	grad *= mix(0.3, 1.0, along);
 	vec3 n = normalize(vec3(-grad.x, 1.0, -grad.y));
 	NORMAL = normalize((VIEW_MATRIX * vec4(n, 0.0)).xyz);
 
 	float fouled = lod_pollution_dying(world_xz);
-	float sky_share = 1.0;
+	// How much sky the tile shows, as tile_reflect for the near water (lod_mesher_native.cpp: in the roughness, marked by
+	// full metal; a library from before says nothing: 1).
+	float said = floor(clamp(COLOR.a, 0.0, 1.0) * 255.0 + 0.5);
+	float shine = !water_old && said > 239.5 ? mod(said, 16.0) / 15.0 : 1.0;
+	float sky_share = shine;
 	if (fouled > 0.0) {
 		float lum = dot(water, vec3(0.3, 0.59, 0.11));
 		vec3 algae = lum * vec3(0.8, 1.25, 0.45) + vec3(0.015, 0.04, 0.0);
@@ -255,17 +273,18 @@ void fragment() {
 		sky_share *= 1.0 - 0.5 * fouled;
 	}
 
-	float wobble = 0.85 + 0.15 * (a.x * 0.6 + b.x * 0.4) * ripple_att;
+	float wobble = water_old ? 0.85 + 0.15 * (a.x * 0.6 + b.x * 0.4) * ripple_att : 1.0;
 	vec3 base = water * wobble;
 	float facing = clamp(dot(NORMAL, VIEW), 0.0, 1.0);
 	float fresnel = 0.08 + 0.92 * pow(1.0 - facing, 4.0);
-	vec3 col = mix(base, sky_tint, clamp(fresnel * mix(0.42, 0.60, ripple_att), 0.0, mix(0.28, 0.40, ripple_att)) * sky_share);
+	float sky = water_old ? clamp(fresnel * mix(0.42, 0.60, ripple_att), 0.0, mix(0.28, 0.40, ripple_att)) : water_sky(facing) * mix(0.7, 1.0, ripple_att);
+	vec3 col = mix(base, sky_tint, sky * sky_share);
 	vec3 water_em = lamp_light_emission(col, world_xz, 0.0, 1.0) * 0.85;
 	float fade = lod_horizon_fade(world_xz, CAMERA_POSITION_WORLD.xz);
 	ALBEDO = col * (1.0 - fade);
 	ROUGHNESS = mix(0.46, 0.18, ripple_att);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.42, 0.60, ripple_att) * (1.0 - fade);
+	SPECULAR = mix(0.42, 0.60, ripple_att) * along * (water_old ? 1.0 : sky_share) * (1.0 - fade);
 	EMISSION = water_em * (1.0 - fade) + horizon_color * fade;
 }
 #endif

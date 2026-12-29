@@ -80,6 +80,7 @@ class _FakeRconServer:
 		if tcp_server.is_connection_available():
 			drop_peer()
 			peer = tcp_server.take_connection()
+			peer.set_no_delay(true)  # (else Linux holds a small packet back for longer than the test waits)
 		if peer == null:
 			return
 		peer.poll()

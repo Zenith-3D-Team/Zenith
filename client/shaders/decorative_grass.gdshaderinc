@@ -10,12 +10,38 @@ global uniform float f3d_grass_wind;  // 1 with wind, 0 still
 global uniform vec4 f3d_look_foliage_wilt;  // amount, dynamic_mode, sensitivity, floor
 
 const float GRASS_EASE = 10.0;
+const float GRASS_NEAR_RANGE = 50.0;
+
+// Long ranges are for grass only. Flat shading, mesh plants and bushes retain
+// the usual footprint. At long range the ground colour fills between clumps.
+float long_grass_grow(float range_at) {
+	return f3d_grass.w * (1.0 - smoothstep(f3d_grass.z - 22.0, f3d_grass.z, range_at));
+}
+
+// The near chunk retains both representations until every patch has finished
+// this transition. Both meshes share the exact same surviving vertices.
+float grass_lod(float range_at) {
+	return smoothstep(11.0, 23.0, range_at);
+}
 
 float grass_grow(vec2 xz) {
 	if (f3d_grass.z <= 0.0 || f3d_grass.w <= 0.0) {
 		return 0.0;
 	}
-	return f3d_grass.w * (1.0 - smoothstep(f3d_grass.z - GRASS_EASE, f3d_grass.z, distance(xz, f3d_grass.xy)));
+	float grass_reach = min(f3d_grass.z, GRASS_NEAR_RANGE);
+	return f3d_grass.w * (1.0 - smoothstep(grass_reach - GRASS_EASE, grass_reach, distance(xz, f3d_grass.xy)));
+}
+
+// How much of a tile's further pieces (decoratives.gd PIECES_FAR) stands: all of it near by, none past half the
+// range (GRASS_NEAR_RANGE at most), each going at its own distance. `few`: the first instances, one piece a tile's
+// worth of them, stand as they are; 0: all do.
+float pieces_grow(float id, float few, float range_at) {
+	if (few <= 0.0 || id < few) {
+		return 1.0;
+	}
+	float grass_reach = min(f3d_grass.z, GRASS_NEAR_RANGE);
+	float from = grass_reach * (0.25 + 0.15 * fract(id * 0.618034));
+	return 1.0 - smoothstep(from, from + grass_reach * 0.1, range_at);
 }
 
 // The ground plants' surface (owner: grass turned white with the sun low behind it). Godot's Fresnel

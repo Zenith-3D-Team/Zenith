@@ -145,9 +145,10 @@ func _ensure_synthetic_pools(sprites: SpriteFx, wf: WeaponFx) -> void:
 	for sname in ["smoke-fast", "soft-fire-smoke"]:
 		var ts: Dictionary = wf.data.get("ts", {}).get(sname, {})
 		var dur := maxf(float(ts.get("dur", 60)), 1.0)
+		var fade := clampf(float(ts.get("fade", 0)) / dur, 0.1, 0.9)
 		for v in ts.get("a", []):
 			if v is Array and not v.is_empty() and v[0] is Array:
-				_force_pool(sprites, wf, v[0], true, false, 400, 0.0, clampf(float(ts.get("fade", 0)) / dur, 0.1, 0.9), tex)
+				_force_pool(sprites, wf, v[0], true, false, 400, 0.0, fade, tex, WeaponFx._smoke_extra(fade))
 	for stname in ["flamethrower-fire-stream", "acid-stream-spitter-small"]:
 		var st: Dictionary = wf.data.get("st", {}).get(stname, {})
 		for v in st.get("p", []).slice(0, 1):
@@ -161,9 +162,8 @@ func _ensure_synthetic_pools(sprites: SpriteFx, wf: WeaponFx) -> void:
 
 
 func _force_pool(sprites: SpriteFx, wf: WeaponFx, layer: Array, cyclic: bool, flat: bool, capacity: int,
-		fade_in: float, fade_out: float, tex: Texture2D) -> void:
-	var key := "%s@%s:%dx%d:%d%s%s" % [str(layer[0]), str(layer[10]), int(layer[1]), int(layer[2]), int(layer[3]),
-		"c" if cyclic else "", "f" if flat else ""]
+		fade_in: float, fade_out: float, tex: Texture2D, extra := "") -> void:
+	var key := WeaponFx._pool_key(layer, cyclic, flat, extra)
 	if not sprites.has_pool(key):
 		sprites.add_pool(key, tex, Vector2.ONE, maxi(int(layer[3]), 1), float(layer[2]) / maxf(float(layer[1]), 1.0),
 			int(layer[8]) == 1, cyclic, flat, capacity, int(layer[11]) == 1, fade_in, fade_out)
@@ -224,6 +224,24 @@ func _test_weapon_fx_culling_parity() -> void:
 		sprites._process(1.0 / 60.0)
 	_check(rocket_layers > 0 and sprites.count() == rocket_layers,
 		"off-screen rocket emits 0 smoke trail cards (only rocket's own %d cards: %d)" % [rocket_layers, sprites.count()])
+
+	# 3. Shot from a plane in the air (planes.gd): from its height, down to the others' over some tiles.
+	wf.reset()
+	sprites.clear()
+	var was: Variant = wf.avatar
+	var flown: Node3D = load("res://scripts/player/avatar.gd").new()
+	flown.vehicle = 7
+	flown.ride_lift = Vector3(0.0, 8.0, 0.0)
+	wf.avatar = flown
+	var heights: Array[float] = []
+	for f in range(20):
+		wf.handle({"t": "pj", "k": 300 + f * 2, "p": [301, "rocket", f * 512, 0], "b": [], "x": [], "e": []})
+		wf._process(1.0 / 60.0)
+		heights.append((wf._flying[301].cards[0][0] as SpriteFx.Card).pos.y)
+	_check(heights[0] > 8.0 and heights[-1] < 1.5 and heights[5] < heights[0] and heights[12] < heights[5],
+		"a rocket shot from a plane starts up there and comes down: %s" % [heights])
+	wf.avatar = was
+	flown.free()
 
 	holder.queue_free()
 	await process_frame

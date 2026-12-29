@@ -1,0 +1,9 @@
+{
+	"id": "fps-caps-driver",
+	"name": "Frame cap comparison",
+	"version": "1.0.0",
+	"api": 1,
+	"entry": "main.gd",
+	"author": "Zenith tests (tools/bench/fps_caps)",
+	"description": "Test tool only: walks the same small loop under one frame cap after another and records what each frame cost. Never shipped."
+}

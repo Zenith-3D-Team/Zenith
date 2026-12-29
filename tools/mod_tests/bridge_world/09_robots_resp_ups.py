@@ -2114,7 +2114,7 @@ def mtr_pass(on, u):
         got += of_type(take(), "mtr")
         if n == 1 and on and not got:
             job = ups_map.trains_job()
-            mtr_pass.in_storage = any("mtr" in str(k) and k != "mtr_ask" for k in g.storage.f3d.keys())
+            mtr_pass.in_storage = any("mtr" in str(k) and k not in ("mtr_ask", "mtr_si") for k in g.storage.f3d.keys())
             # (asked again mid-pass: the pass under way answers it, nothing restarts)
             alive(20)
             n += 20

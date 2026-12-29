@@ -13,6 +13,7 @@ extends Node3D
 
 const BoltShader := preload("res://shaders/lightning_bolt.gdshader")
 const GroundHeight := preload("res://scripts/world/ground_height.gd")
+const MomentHold := preload("res://scripts/world/moment_hold.gd")
 
 ## Seconds a bolt is drawn (the prototype's effect_duration, 36 ticks).
 const LIFE := 0.6
@@ -130,7 +131,7 @@ func _process(delta: float) -> void:
 	var eye := cam.global_position if cam != null else Vector3(0.0, 100.0, 0.0)
 	var left: Array[Bolt] = []
 	for b in bolts:
-		b.age += delta
+		b.age += 0.0 if MomentHold.on else delta  # (as its flash, screen_flash.gd)
 		if b.age < LIFE:
 			left.append(b)
 		elif b.light != null:

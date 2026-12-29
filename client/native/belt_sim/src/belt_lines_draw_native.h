@@ -47,6 +47,11 @@
 #include <unordered_map>
 #include <vector>
 
+namespace beltlive {
+struct Net;
+struct Spot;
+} // namespace beltlive
+
 namespace godot {
 
 class BeltLinesDrawNative : public RefCounted {
@@ -200,6 +205,7 @@ public:
 		bool has = false;
 		bool hidden = false;
 		int n = 2;
+		int32_t meta_len = -1;
 		float x[CURVE_PTS] = {};
 		float z[CURVE_PTS] = {};
 		float x0 = 0.0f, x1 = 0.0f, z0 = 0.0f, z1 = 0.0f; // (rebuild_geo) its points' bounds
@@ -381,6 +387,7 @@ public:
 		int64_t geo_epoch = -1;
 		int64_t patch_seq = 0;
 		int32_t ghost_base = INT32_MAX; // (--belt-v2-gone-ghost) lines from here on: gone pieces' old lines (always drawn)
+		std::shared_ptr<const beltlive::Net> net; // (--belt-playback=live) else none
 	};
 	struct EvalSnap {
 		std::vector<SnapItem> items;
@@ -625,6 +632,7 @@ private:
 	size_t geo_pieces_ = 0;
 	int64_t geo_epoch_seen_ = -1, geo_seq_ = 0; // (M2 step 6) the engine's piece log the geometry is made up to
 	Geo geo_of(size_t i) const;
+	Geo geo_from_meta(const std::vector<int32_t> &m) const;
 	void refresh_geo();
 	float height_ = 0.0f;
 	double curve_blend_ = 0.75;
@@ -777,6 +785,39 @@ private:
 		const float dx = bx - ax, dz = bz - az;
 		return j > 0.0f && dx * dx + dz * dz > j * j;
 	}
+	// (--belt-blend-limit=on|off, default on) How far apart (1/256 tile) an item's places at two ticks may be on the same
+	// line and still be blended for the frames between them. The two are always one tick apart (floor(clock) and the
+	// next), whatever the clock's rate. Forward (the place gets smaller), belt motion explains the line's speed, and a
+	// correction up to BLEND_EASED on top is caught up smoothly (eff_ease_snap_val); but under a slot (BLEND_SLOT), the
+	// step of two alike items changing places on a standing lane, unless the line itself is that fast. Backward no belt
+	// moves: a correction only, BLEND_BACK. Never over BLEND_FAR, the limit for every line before (off; and a line so
+	// fast), and still where a place becomes a way through the world (a ring's seam, whose places wrap: the line's
+	// limit, whichever way).
+	// A longer step is records of alike items changing places: every one of them stands at the first tick's place till
+	// the next tick (as --belt-v2-jump-hold), so the lane is a whole tick's picture in every frame.
+	// The snapshot drawing hands the forward limit to the shader in f3d_v2_lines (w: 0 = not drawn, else this limit;
+	// 1 = drawn, written by a library from before the switch: the shader takes BLEND_FAR).
+	static constexpr int32_t BLEND_FAR = 128;
+	static constexpr int32_t BLEND_EASED = 32;
+	static constexpr int32_t BLEND_MARGIN = 8;
+	static constexpr int32_t BLEND_SLOT = 63; // (a slot is 64)
+	static constexpr int32_t BLEND_BACK = BLEND_EASED + BLEND_MARGIN;
+	static inline std::atomic<bool> blend_limit_{ true };
+	static inline int32_t blend_limit_for(int32_t speed) {
+		if (!blend_limit_.load(std::memory_order_relaxed)) {
+			return BLEND_FAR;
+		}
+		return std::min(BLEND_FAR, std::max(speed + BLEND_MARGIN, std::min(BLEND_SLOT, speed + BLEND_EASED)));
+	}
+	// Whether an item's step along its line, from one tick's place to the next's, is blended; limit: blend_limit_for().
+	static inline bool step_blends(double from, double to, int32_t limit) {
+		return to > from ? to - from <= double(limit < BLEND_FAR ? std::min(limit, BLEND_BACK) : limit) : from - to <= double(limit);
+	}
+	// Two world points of the same line's ticks more than BLEND_FAR apart along it: a ring's seam is a tick's way.
+	static inline bool same_line_jump_far(float ax, float az, float bx, float bz, int32_t limit) {
+		const float dx = bx - ax, dz = bz - az, m = float(limit) / 256.0f;
+		return (limit < BLEND_FAR && dx * dx + dz * dz > m * m) || jump_far(ax, az, bx, bz);
+	}
 	struct LayP {
 		int64_t key = 0;
 		int32_t off = 0;
@@ -909,6 +950,29 @@ private:
 	void sync_view_to_tables_locked();
 	void sync_tables_to_view_locked();
 	Array frame_snap(const PackedInt64Array &lines, double drawn);
+	// (--belt-v2-playback, belt_lines_draw_playback.cpp) recorded readings drawn instead of v2's items; frame-owned
+	struct Playback;
+	std::shared_ptr<Playback> pb_;
+	std::atomic<int64_t> metas_gen_{ 0 }; // raised whenever metas_ or the curves' blend change
+	bool playback_covers(double drawn) const;
+	void playback_geo();
+	bool playback_point(int32_t lane, double place, float &x, float &z) const;
+	void playback_put(int64_t uid, int32_t kind, int32_t stack, const KindInfo &ki, const Vector3 &pos);
+	Array playback_upload();
+	Array frame_playback(const FrameCfg &cfg, double drawn);
+	// One item's instances, as eval_chunk_snap lays them, at the end of `out`; the bounds of `n` such grown.
+	static void put_item(int64_t uid, int64_t var, int32_t stack, const KindInfo &ki, const Vector3 &pos, std::vector<float> &out, int &n, Vector3 &lo, Vector3 &hi);
+	// (--belt-playback=live, belt_lines_draw_live.cpp) the bridge's readings beside v2's items, in frame_snap(). Set
+	// before the first frame (under the tables' lock); its contents are the frame's.
+	struct LiveDraw;
+	std::shared_ptr<LiveDraw> live_;
+	std::shared_ptr<const beltlive::Net> build_live_net_locked();
+	void live_begin(const EvalSnap &snap, double drawn, size_t chunks, int64_t t_start);
+	bool live_take(int c, const EvalSnap &snap, const GeoSnap *gsnap, float height, const SnapItem &it, int32_t kind, int32_t stack, double drawn, int32_t line, double place, Vector3 &pos, bool &hidden);
+	void live_settle();
+	static bool live_point(const GeoSnap *gsnap, const beltlive::Net &net, const beltlive::Spot &s, float height, Vector3 &pos, bool &hidden);
+	void live_end(const GeoSnap *gsnap, const FrameCfg &cfg, size_t c);
+	void live_done();
 	Array truth_points_from_bufs(const PackedFloat32Array &rects) const;
 	static const Entry *entry_at_hist(const Hist &h, int64_t t);
 	static const Entry *skip_dead_snap(const Hist &h, const Entry *e, const EvalSnap &snap);
@@ -919,6 +983,7 @@ private:
 	static int32_t piece_at_snap(const EvalSnap &snap, const SnapLine &L, int32_t d);
 	static int32_t piece_at_topo(const TopoSnap &topo, const TopoLine &L, int32_t d);
 	static void point_snap(const EvalSnap &snap, const GeoSnap *gsnap, int32_t line, double place, float &x, float &z, bool &hidden);
+	static int32_t snap_blend_limit(const EvalSnap &snap, int32_t line);
 	static bool eval_item_snap(const EvalSnap &snap, const GeoSnap *gsnap, float height, const SnapItem &it, double drawn, Vector3 &pos, int32_t &line, double &place, bool &hidden);
 	static bool eval_item_place_snap(const EvalSnap &snap, const SnapItem &it, double drawn, int32_t &line, double &place, const Entry *&out_e0, const Entry *&out_e1, int32_t &out_p0, int32_t &out_p1);
 	bool hold_back_step(SmoothState &sm, const EvalSnap &snap, const FrameCfg &cfg, double drawn, int32_t line, double &place, bool place_valid = true);
@@ -1188,6 +1253,8 @@ private:
 	bool gpu_prev_fastpath_ = true;
 	float gpu_mv_prev_height_ = 0.0f;
 	float gpu_mv_prev_draw_jump_ = -1.0f;
+	int32_t gpu_lines_limit_sent_ = 0; // blend_limit_for(0) the lines table was written with
+	int32_t gpu_mv_prev_limit_ = 0;
 
 	const EvalSnap *gpu_active_snap_ = nullptr;
 	double gpu_active_drawn_ = 0.0;
@@ -1702,6 +1769,8 @@ public:
 	double get_draw_jump() const { return double(draw_jump_.load(std::memory_order_relaxed)); }
 	void set_draw_jump_hold(bool on) { draw_jump_hold_.store(on, std::memory_order_relaxed); }
 	bool get_draw_jump_hold() const { return draw_jump_hold_.load(std::memory_order_relaxed); }
+	void set_blend_limit(bool on) { blend_limit_.store(on, std::memory_order_relaxed); }
+	bool get_blend_limit() const { return blend_limit_.load(std::memory_order_relaxed); }
 	void set_sweep_first(bool on) { sweep_first_ = on; }
 	// (v2-worker-cost, --belt-v2-line-at-index=off) slow_path's line_at from a per-line index of the engine's undo
 	// records built once a capture (Engine::build_undo_index); off: line_at walks every record from the engine's tick
@@ -1857,6 +1926,17 @@ public:
 	// Places the items of `lines` at `drawn` (a float tick) into the per-kind buffers. Returns [[key, n, cap], ...]
 	// for the kinds whose count changed or that hold items (their buffers rewritten).
 	Array frame(const PackedInt64Array &lines, double drawn);
+	// (--belt-v2-playback) the file loaded (false: not one); the newest game tick the client has been given, each frame
+	bool load_playback(const String &path);
+	void set_playback_reached(int64_t tick);
+	Dictionary playback_stats() const;
+	// (--belt-playback=live) the readings to draw beside v2's items: a BeltPlaybackLive, null for none. Before the first
+	// frame. The trace (tests): uid, kind, x, z, who drew it (1 playback, 2 v2, 3 v2 for being near the edge), lane key and place (-1: under the
+	// ground) of every item of the last frame.
+	void set_playback_live(const Ref<RefCounted> &source);
+	void set_live_trace(bool on);
+	PackedFloat64Array live_trace(const PackedFloat64Array &rect) const;
+	PackedInt64Array live_covered() const; // the lanes playback answered for in the last frame
 	PackedFloat32Array buf(int64_t key) const;
 	AABB bounds(int64_t key) const;
 	PackedInt64Array keys() const;

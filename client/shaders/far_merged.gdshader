@@ -75,7 +75,6 @@ void fragment() {
 	float up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
 	ALBEDO = col * mix(1.0, mix(part_light.x, part_light.y, up), pc);
 	EMISSION = ALBEDO * f3d_look_model_fill * (0.35 + 0.65 * max(dot(NORMAL, VIEW), 0.0));
-	EMISSION += lamp_light_emission(ALBEDO, world_pos.xz, world_pos.y, up);
 	// Trunks and plants merge into a surface of their own (nature on): matte as the near trees
 	// (factorio_material.gdshaderinc); buildings keep their values.
 	float matte = nature ? f3d_tree_matte * (1.0 - pc) * (1.0 - metal) : 0.0;
@@ -88,4 +87,5 @@ void fragment() {
 		ROUGHNESS = mix(ROUGHNESS, 0.26, wet * 0.7);
 		SPECULAR = max(SPECULAR, 0.45 * wet);
 	}
+	EMISSION += f3d_lamp_tint.w > 0.5 ? LAMP_DAY_EMISSION : lamp_light_emission(ALBEDO, world_pos.xz, world_pos.y, up);
 }

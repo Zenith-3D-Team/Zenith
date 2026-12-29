@@ -157,9 +157,9 @@ static func cone_chunk_range_at(c: Vector2i) -> Vector2:
 	return Vector2(CONE_CHUNK_BOTTOM + lift.x, CONE_CHUNK_TOP + lift.y)
 
 
-## Chunks in `ring_offsets` (sorted nearest first) within `cone_r` that overlap the padded camera cone
-## or its `±CONE_COLLAR_CHUNKS` lens collar.
-static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, cone_r: int, max_subs: int) -> Array:
+## Chunks in `ring_offsets` (sorted nearest first) within `cone_r` that overlap the padded camera cone,
+## its `±CONE_COLLAR_CHUNKS` lens collar, or (when `lead` is non-zero) the ±1 neighborhood of `lead`.
+static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, cone_r: int, max_subs: int, lead := Vector2i.ZERO) -> Array:
 	if cam == null or cone_r < 0 or max_subs <= 0:
 		return []
 	var collar := mini(CONE_COLLAR_CHUNKS, cone_r)
@@ -167,7 +167,7 @@ static func cone_chunks(cam: Camera3D, vp_size: Vector2, ring_offsets: Array, co
 	var per_chunk := GroundHeight.is_on() and GroundHeight.hill_blocks and GroundHeight._blocks() != null and GroundHeight._on
 	return _nat().call("cone_chunks", cam, vp_size, ring_offsets, cone_r, max_subs, collar, y_range, per_chunk,
 		GroundHeight._g_b0, GroundHeight._g_n, GroundHeight._g_range,
-		GroundHeight._fading, GroundHeight._p_on, GroundHeight._p_b0, GroundHeight._p_n, GroundHeight._p_range)
+		GroundHeight._fading, GroundHeight._p_on, GroundHeight._p_b0, GroundHeight._p_n, GroundHeight._p_range, lead)
 
 
 ## Live-entity focus anchored smoothly in the near cone ahead of the camera without horizon snaps.

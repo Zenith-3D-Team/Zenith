@@ -96,6 +96,7 @@ SPIDER_FEET = [
 ARTILLERY_PIVOTS = {
     "body": (0.0, 0.0, 0.0),
     "anim_turret_head": (0.0, -2.07, 1.9),
+    "anim_turret_barrel": (0.0, -2.07, 1.9),
     "anim_wheel_rail": (0.0, -2.5, 0.36),
     "anim_wheel_rail.001": (0.0, -1.5, 0.36),
     "anim_wheel_rail.002": (0.0, 1.5, 0.36),
@@ -104,6 +105,8 @@ ARTILLERY_PIVOTS = {
 
 INFINITY_CARGO_PIVOTS = {
     "body": (0.0, 0.0, 0.0),
+    "anim_door_wagon_w": (-0.42, 0.0, 2.13),
+    "anim_door_wagon_e": (0.42, 0.0, 2.13),
     "anim_wheel_rail": (0.0, -2.5, 0.36),
     "anim_wheel_rail.001": (0.0, -1.5, 0.36),
     "anim_wheel_rail.002": (0.0, 1.5, 0.36),
@@ -480,7 +483,7 @@ def _rail_axle(part, y, gauge_half=0.75, r=0.36):
             part.beam("rustic_steel", p0, p1, 0.044, 0.030, up=(sx, 0.0, 0.0))
 
 
-def _rail_bogie(body, y, frame_mat="pole_rust", dark_mat="iron", steel_mat="rustic_steel"):
+def _rail_bogie(body, y, frame_mat="pole_rust", dark_mat="iron", steel_mat="rustic_steel", open_frame=False):
     """Twin-axle industrial bogie sideframes, coil springs, brake shoes, and bolster beam."""
     for sx in (-1.0, 1.0):
         fx = sx * 0.89
@@ -489,7 +492,15 @@ def _rail_bogie(body, y, frame_mat="pole_rust", dark_mat="iron", steel_mat="rust
             (y + 0.68, 0.66), (y + 0.30, 0.82), (y - 0.30, 0.82),
             (y - 0.68, 0.66), (y - 0.86, 0.44),
         ]
-        _extrude_yz(body, frame_mat, pts, fx - 0.055, fx + 0.055)
+        if open_frame:
+            # Artillery sideframes expose the running wheels below the top chord.
+            for sign in (-1, 1):
+                body.beam(frame_mat, (fx, y + sign * 0.5, 0.42), (fx, y + sign * 0.62, 0.582),
+                          0.092, 0.078, up=X)
+                body.beam(frame_mat, (fx, y + sign * 0.62, 0.582), (fx, y + sign * 0.19, 0.717),
+                          0.096, 0.078, up=X)
+        else:
+            _extrude_yz(body, frame_mat, pts, fx - 0.055, fx + 0.055)
         _slab(body, dark_mat, fx - 0.068, y - 0.78, 0.25, fx + 0.068, y + 0.78, 0.32)
         _slab(body, dark_mat, fx - 0.072, y - 0.26, 0.66, fx + 0.072, y + 0.26, 0.86)
         # Twin coil spring nest inside bolster window.
@@ -543,7 +554,7 @@ def _rail_buffers(body, y_end):
 # 1. CAR (Factorio armored off-road industrial buggy)
 
 def build_car():
-    """Grimy dark-steel/weathered-bronze/tan Factorio buggy facing north (+Y). <= 16 swatches."""
+    """Chipped ivory and dark-steel Factorio buggy facing north (+Y). <= 16 swatches."""
     m = Model("car")
     body = m.body
 
@@ -580,24 +591,25 @@ def build_car():
             body.cyl("iron", (sx * 0.44, wy + dy * 0.4, r + 0.51),
                      (sx * 0.62, wy + dy * 1.55, r + 0.22), 0.020, 6)
 
+        guard = body
         if is_front:
             sname = "anim_steer_front" if sx < 0 else "anim_steer_front.001"
-            fp = m.part(sname, pivot=(wx, wy, r), axis=Z, motion=None)
-            # Low weathered dark-steel flared mudguard (matches Factorio's dark grimy metal!).
-            _cycle_fender(fp, wx, wy, r, r + 0.016, r + 0.044, 0.350, 38.0, 146.0, segs=12,
-                          mat="deck", liner_mat="black")
-            # Subtle dark iron rim edge trim & mount stays.
-            _cycle_fender(fp, wx, wy, r, r + 0.042, r + 0.050, 0.038, 38.0, 146.0, segs=10,
-                          mat="iron", liner_mat="black")
-            fp.cyl("patina", (sx * 0.60, wy - 0.08, r + 0.08), (sx * 0.60, wy - 0.21, r + 0.26), 0.018, 6)
-            fp.cyl("patina", (sx * 0.60, wy + 0.08, r + 0.08), (sx * 0.60, wy + 0.19, r + 0.26), 0.018, 6)
-        else:
-            _cycle_fender(body, wx, wy, r, r + 0.016, r + 0.046, 0.395, 34.0, 152.0, segs=12,
-                          mat="deck", liner_mat="black")
-            _cycle_fender(body, wx, wy, r, r + 0.044, r + 0.052, 0.042, 34.0, 152.0, segs=10,
-                          mat="iron", liner_mat="black")
-            body.cyl("patina", (sx * 0.60, wy - 0.09, r + 0.08), (sx * 0.60, wy - 0.24, r + 0.30), 0.019, 6)
-            body.cyl("patina", (sx * 0.60, wy + 0.09, r + 0.08), (sx * 0.60, wy + 0.23, r + 0.30), 0.019, 6)
+            guard = m.part(sname, pivot=(wx, wy, r), axis=Z, motion=None)
+        # The painted arches steer with their stays. Keep the stays inboard
+        # of the rotating rubber and bolt them through the lip of the arch.
+        _cycle_fender(guard, wx, wy, r, r + 0.024, r + 0.050, width + 0.045,
+                      65, 151, segs=10, mat="paint/rustic_enamel", liner_mat="patina")
+        inner = wx - sx * (width * 0.5 + 0.024)
+        # A rolled outer lip follows the wheel arc.
+        _cycle_fender(guard, wx + sx * (width * 0.5 + 0.016), wy, r, r + 0.031, r + 0.056,
+                      0.022, 65, 151, segs=8, mat="paint/patina", liner_mat="black")
+        for angle in (73, 141):
+            dy, dz = cos(radians(angle)), sin(radians(angle))
+            hub = (inner, wy, r)
+            joint = (inner, wy + dy * (r + 0.035), r + dz * (r + 0.035))
+            guard.cyl("iron", hub, joint, 0.020, 6)
+            guard.cyl("patina", joint, add(joint, (sx * 0.056, 0, 0)), 0.029, 6)
+        guard.cyl("gunmetal", (inner - sx * 0.043, wy, r), (inner + sx * 0.02, wy, r), 0.066, 8)
 
     # Skeletal chassis tub, dark steel side frame rails & rear live axle differential.
     _slab(body, "charcoal", -0.42, -1.08, 0.24, 0.42, 1.24, 0.46, bevel=0.025)
@@ -615,27 +627,31 @@ def build_car():
         _rivet_line(body, (sx * 0.38, 0.40, 0.935), (sx * 0.38, 1.12, 0.642), 6, (0, 0.38, 0.92), mat="iron")
     _extrude_yz(body, "black", [(0.34, 0.44), (1.16, 0.44), (1.16, 0.56), (0.38, 0.89), (0.34, 0.89)],
                 -0.31, 0.31)
-    # 11 crisp weathered dark-steel/bronze transverse louver slats over the sloped hood.
+    # Rolled steel louvres, with a rust line below each overlapping lip.
     for k in range(11):
         t = (k + 0.5) / 11
         gy = 0.38 + 0.77 * t
         gz = 0.92 - 0.33 * t
-        smat = "patina" if k % 3 == 0 else "rib"
+        smat = "patina" if k % 3 == 0 else "pole_rust"
         body.beam(smat, (-0.31, gy, gz), (0.31, gy, gz), 0.042, 0.022, up=(0, 0.38, 0.92))
-    body.beam("iron", (0.0, 0.36, 0.92), (0.0, 1.16, 0.58), 0.036, 0.032, up=(0, 0.4, 1))
+        body.cyl("rustic_steel", (-0.31, gy + 0.018, gz + 0.01),
+                 (0.31, gy + 0.018, gz + 0.01), 0.012, 5, caps=False)
+    for sx in (-1, 1):
+        body.beam("iron", (sx * 0.316, 0.36, 0.92), (sx * 0.316, 1.16, 0.58),
+                  0.04, 0.036, up=(0, 0.4, 1))
 
     # Rounded dark armored nose, riveted rust inspection plate, front tubular brush guard & headlights.
     _extrude_yz(body, "deck", [(1.08, 0.37), (1.35, 0.37), (1.35, 0.55), (1.24, 0.65), (1.08, 0.65)],
                 -0.42, 0.42)
-    _slab(body, "patina", -0.25, 1.24, 0.42, 0.25, 1.37, 0.59, bevel=0.015)
+    _slab(body, "enamel", -0.25, 1.24, 0.42, 0.25, 1.37, 0.59, bevel=0.015)
     _slab(body, "iron", -0.42, 1.14, 0.61, 0.42, 1.28, 0.66, bevel=0.012)
     _rivet_line(body, (-0.20, 1.372, 0.54), (0.20, 1.372, 0.54), 5, (0, 1, 0), mat="iron")
     # Front tubular steel brush guard / bumper.
     body.cyl("iron", (-0.52, 1.39, 0.40), (0.52, 1.39, 0.40), 0.034, 8)
-    body.cyl("iron", (-0.42, 1.38, 0.72), (0.42, 1.38, 0.72), 0.020, 6)
+    body.cyl("iron", (-0.42, 1.38, 0.59), (0.42, 1.38, 0.59), 0.020, 6)
     for sx in (-1.0, 1.0):
         body.cyl("iron", (sx * 0.50, 1.39, 0.40), (sx * 0.40, 1.26, 0.40), 0.028, 6)
-        body.cyl("iron", (sx * 0.40, 1.38, 0.40), (sx * 0.40, 1.38, 0.72), 0.020, 6)
+        body.cyl("iron", (sx * 0.40, 1.38, 0.40), (sx * 0.40, 1.38, 0.59), 0.020, 6)
         # Round headlight pod with brass bezel (matches ref-south!).
         body.cyl("gunmetal", (sx * 0.36, 1.22, 0.63), (sx * 0.36, 1.345, 0.63), 0.082, 12)
         body.ring("rustic_brass", (sx * 0.36, 1.325, 0.63), (sx * 0.36, 1.356, 0.63), 0.084, 0.060, 12)
@@ -647,15 +663,15 @@ def build_car():
 
     # Low grimy armored cabin with rounded-corner doors, dark recessed side viewports & rusted seams.
     cab_sec = _mirrored_xz([(0.47, 0.46), (0.47, 0.80), (0.39, 0.96)])
-    _extrude_xz(body, "deck", cab_sec, -0.34, 0.34)
+    _extrude_xz(body, "paint/deck", cab_sec, -0.34, 0.34)
     # Front armored visor strip (low slit, matches real car).
     _slab(body, "iron", -0.37, 0.31, 0.83, 0.37, 0.37, 0.96, bevel=0.01)
     _slab(body, "black", -0.31, 0.355, 0.855, 0.31, 0.382, 0.925)
     for sx in (-1.0, 1.0):
         # Armored side door panel with thick bronze/patina bevel frame & dark recessed slit.
         x0, x1 = sorted((sx * 0.45, sx * 0.515))
-        _slab(body, "patina", x0, -0.26, 0.46, x1, 0.26, 0.83, bevel=0.022)
-        _slab(body, "deck", min(sx * 0.48, sx * 0.525), -0.21, 0.50,
+        _slab(body, "paint/patina", x0, -0.26, 0.46, x1, 0.26, 0.83, bevel=0.022)
+        _slab(body, "paint/enamel", min(sx * 0.48, sx * 0.525), -0.21, 0.50,
               max(sx * 0.48, sx * 0.525), 0.21, 0.79, bevel=0.018)
         _slab(body, "iron", min(sx * 0.512, sx * 0.534), -0.14, 0.60,
               max(sx * 0.512, sx * 0.534), 0.14, 0.75, bevel=0.012)
@@ -664,11 +680,15 @@ def build_car():
         for ry, rz in ((-0.20, 0.51), (0.20, 0.51), (-0.20, 0.78), (0.20, 0.78)):
             _rivet_line(body, (sx * 0.525, ry, rz), (sx * 0.525, ry, rz), 1, (sx, 0, 0), r=0.014, mat="iron")
         # Rear quarter intake armor panel.
-        _slab(body, "patina", min(sx * 0.38, sx * 0.49), -0.54, 0.47,
+        _slab(body, "paint/patina", min(sx * 0.38, sx * 0.49), -0.54, 0.47,
               max(sx * 0.38, sx * 0.49), -0.32, 0.76, bevel=0.015)
 
     # Dark weathered cab roof plate & bolted turret collar ring.
-    _slab(body, "patina", -0.39, -0.31, 0.94, 0.39, 0.32, 0.99, bevel=0.015)
+    _slab(body, "paint/enamel", -0.39, -0.31, 0.94, 0.39, 0.32, 0.99, bevel=0.015)
+    for sx in (-1, 1):
+        body.beam("paint/rustic_enamel", (sx * 0.425, -0.305, 0.90), (sx * 0.425, 0.32, 0.90),
+                  0.083, 0.093)
+        body.cyl("iron", (sx * 0.433, -0.30, 0.954), (sx * 0.433, 0.34, 0.954), 0.018, 6)
     body.ring("gunmetal", (0.0, 0.0, 0.97), (0.0, 0.0, 1.03), 0.28, 0.19, 14)
     _bolt_ring(body, (0.0, 0.0, 1.03), Z, 0.235, 8, r=0.015, mat="iron")
 
@@ -684,7 +704,7 @@ def build_car():
         body.cyl("pole_rust", (sx * 0.36, -0.30, 0.94), (sx * 0.32, -0.92, 0.74), 0.019, 6)
     body.cyl("iron", (-0.38, -0.70, 0.92), (0.38, -0.70, 0.92), 0.026, 6)
     # Cross bar tying rear roll cage over the fan shroud.
-    body.cyl("pole_rust", (-0.36, -0.98, 0.80), (0.36, -0.98, 0.80), 0.022, 6)
+    body.cyl("pole_rust", (-0.38, -0.74, 0.89), (0.38, -0.74, 0.89), 0.022, 6)
 
     # Exposed V-engine block, cooling fins & intake manifold pipes.
     _slab(body, "black", -0.24, -0.90, 0.42, 0.24, -0.33, 0.78, bevel=0.02)
@@ -711,11 +731,11 @@ def build_car():
     # Spinning engine cooling fan at exact placeholder pivot (rolls about Y -> Godot Z).
     fan = m.part("anim_engine_fan", pivot=CAR_PIVOTS["anim_engine_fan"], axis=Y, motion=None)
     fan.cyl("iron", (0.0, -0.99, 0.70), (0.0, -0.93, 0.70), 0.056, 8)
-    for k in range(6):
-        ang = tau * k / 6
+    for k in range(9):
+        ang = tau * k / 9
         bx = cos(ang) * 0.115
         bz = 0.70 + sin(ang) * 0.115
-        fan.box("rustic_steel", (bx, -0.96, bz), (0.135, 0.014, 0.046), rot=(0.0, -ang + 0.35, 0.0))
+        fan.box("rustic_steel", (bx, -0.96, bz), (0.145, 0.012, 0.040), rot=(0.46, -ang + 0.14, 0.0))
 
     # Rear tubular bumper bar with rusted corner brackets.
     body.cyl("iron", (-0.54, -1.11, 0.40), (0.54, -1.11, 0.40), 0.036, 8)
@@ -728,8 +748,15 @@ def build_car():
         (0.14, -0.44, 0.90),
         (0.32, -0.62, 1.02),
         (0.34, -0.84, 0.96),
-        (0.20, -0.98, 0.76),
+        (0.264, -0.966, 0.746),
     ], 0.048, n=6, bend_r=0.09, bend_steps=2)
+    # Reinforcing hoops run across the intake, perpendicular to each straight run.
+    for a, b in [((0.32, -0.62, 1.02), (0.34, -0.84, 0.96)),
+                 ((0.34, -0.84, 0.96), (0.264, -0.966, 0.746))]:
+        axis = unit(sub(b, a))
+        for k in range(4):
+            center = add(a, mul(sub(b, a), (k + 1) / 5))
+            body.cyl("black", add(center, mul(axis, -0.012)), add(center, mul(axis, 0.012)), 0.057, 7)
     # Thinner corrugated hoses tucked behind front wheels.
     for sx in (-1.0, 1.0):
         _curved_pipe(body, "rustic_hazard", [
@@ -739,9 +766,9 @@ def build_car():
         ], 0.032, n=5, bend_r=0.05, bend_steps=1)
 
     # Compact low-profile gunmetal roof MG turret (`anim_turret_head`) + barrel (`anim_turret_barrel`).
-    tz = CAR_PIVOTS["anim_turret_head"][2]
+    tz = CAR_PIVOTS["anim_turret_head"][2] + 0.10
     th = m.part("anim_turret_head", pivot=CAR_PIVOTS["anim_turret_head"], axis=Z, motion=None)
-    th.cyl("iron", (0.0, 0.0, tz + 0.02), (0.0, 0.0, tz + 0.14), 0.098, 10)
+    th.cyl("iron", (0.0, 0.0, tz - 0.10), (0.0, 0.0, tz + 0.14), 0.098, 10)
     _slab(th, "patina", -0.12, -0.06, tz + 0.13, 0.12, 0.07, tz + 0.22, bevel=0.015)
     _slab(th, "gunmetal", -0.11, -0.30, tz + 0.19, 0.09, 0.15, tz + 0.38, bevel=0.02)
     _slab(th, "iron", -0.08, -0.26, tz + 0.37, 0.06, 0.09, tz + 0.42, bevel=0.012)
@@ -761,8 +788,8 @@ def build_car():
     for y in (0.19, 0.26, 0.33):
         tb.cyl("black", (-0.01, y - 0.014, tz + 0.31), (-0.01, y + 0.014, tz + 0.31), 0.049, 10)
     tb.cyl("iron", (-0.01, 0.38, tz + 0.31), (-0.01, 0.56, tz + 0.31), 0.025, 10)
-    tb.cyl("black", (-0.01, 0.53, tz + 0.31), (-0.01, 0.59, tz + 0.31), 0.036, 10)
-    tb.cyl("charcoal", (-0.01, 0.585, tz + 0.31), (-0.01, 0.602, tz + 0.31), 0.018, 8)
+    tb.ring("iron", (-0.01, 0.53, tz + 0.31), (-0.01, 0.602, tz + 0.31), 0.036, 0.021, 10)
+    tb.cyl("black", (-0.01, 0.56, tz + 0.31), (-0.01, 0.565, tz + 0.31), 0.021, 10)
     return m
 
 
@@ -862,19 +889,21 @@ def build_tank():
                       (w * 0.96, 0.032, 0.014), rot=(rot_x, 0.0, 0.0))
 
     # Lower heavy armored hull spine.
-    _slab(body, "patina", -0.49, -1.28, 0.24, 0.49, 1.38, 0.74, bevel=0.03)
+    _slab(body, "patina", -0.47, -1.10, 0.32, 0.47, 1.38, 0.74, bevel=0.03)
 
     # Heavy sloped dark-steel armored fenders + asymmetric Factorio side details.
     for sx in (-1.0, 1.0):
         x0, x1 = sorted((sx * 0.45, sx * 0.88))
-        _slab(body, "iron", x0, -0.78, 0.67, x1, 0.72, 0.78, bevel=0.02)
+        _slab(body, "iron", x0, -0.78, 0.69, x1, 0.72, 0.80, bevel=0.02)
         _rivet_line(body, (sx * 0.885, -0.60, 0.73), (sx * 0.885, 0.56, 0.73), 6, (sx, 0, 0), r=0.016, mat="rust_smooth")
     # RIGHT side (+X): two chunky bolted dark steel vertical side-skirt armor flaps (ref-east.png!).
     for dy0, dy1 in ((-0.36, -0.02), (0.02, 0.36)):
-        _slab(body, "iron", 0.72, dy0, 0.48, 0.92, dy1, 0.84, bevel=0.015)
-        _rivet_line(body, (0.924, dy0 + 0.08, 0.76), (0.924, dy1 - 0.08, 0.76), 2, (1, 0, 0), r=0.018, mat="rust_smooth")
+        _slab(body, "paint/iron", 0.86, dy0, 0.48, 0.96, dy1, 0.84, bevel=0.015)
+        _rivet_line(body, (0.961, dy0 + 0.08, 0.76), (0.961, dy1 - 0.08, 0.76), 2, (1, 0, 0), r=0.018, mat="rust_smooth")
     # LEFT side (-X): signature perforated steel catwalk running board & pipe handrail (ref-west/north!).
-    _slab(body, "perforated", -0.98, -1.32, 0.64, -0.74, -0.34, 0.72, bevel=0.012)
+    _slab(body, "perforated", -1.02, -1.32, 0.694, -0.69, -0.34, 0.75, bevel=0.012)
+    for y in (-1.29, -0.38):
+        body.beam("rust_smooth", (-1.02, y, 0.754), (-0.69, y, 0.754), 0.034, 0.035)
     _curved_pipe(body, "rust_smooth", [
         (-0.98, -1.30, 0.72), (-0.98, -1.30, 0.86), (-0.98, -0.36, 0.86), (-0.98, -0.36, 0.72),
     ], 0.018, n=5, bend_r=0.04, bend_steps=1)
@@ -885,17 +914,19 @@ def build_tank():
         (1.58, 0.74), (1.64, 0.44), (1.55, 0.26), (1.38, 0.25),
     ]
     for sx in (-1.0, 1.0):
-        x0, x1 = sorted((sx * 0.20, sx * 0.90))
-        _extrude_yz(body, "rust_smooth", wing_prof, x0, x1)
+        # Both blades sweep back from the notch. Their outer tips sit lower.
+        inner = [(sx * 0.22, y + 0.115, z * 1.11 + 0.07) for y, z in wing_prof]
+        body.prism("rust_smooth", inner, (sx * 0.64, -0.185, -0.095))
+        body.beam("patina", (sx * 0.22, 1.75, 0.87), (sx * 0.86, 1.565, 0.775), 0.084, 0.048)
         body.beam("iron", (sx * 0.44, 1.22, 0.56), (sx * 0.56, 1.62, 0.38), 0.12, 0.08, up=Z)
         body.beam("iron", (sx * 0.38, 1.32, 0.34), (sx * 0.52, 1.58, 0.24), 0.10, 0.07, up=Z)
-        for z in (0.28, 0.54):
-            _rivet_line(body, (sx * 0.62, 1.72, z), (sx * 0.62, 1.72, z), 1, (0, 1, 0), r=0.022, mat="pole_rust")
-    _slab(body, "patina", -0.22, 1.44, 0.14, 0.22, 1.64, 0.38, bevel=0.018)
+        _rivet_line(body, (sx * 0.32, 1.862, 0.54), (sx * 0.76, 1.736, 0.48), 3,
+                    (sx * 0.29, 1, 0), r=0.032, h=0.03, mat="iron")
+    _slab(body, "patina", -0.29, 1.36, 0.36, 0.29, 1.79, 0.54, bevel=0.018)
 
     # Front weathered engine deck, pale steel cowl hood & 4 thick curved exhaust manifold pipes/side.
-    _slab(body, "patina", -0.37, 0.52, 0.72, 0.37, 1.36, 1.02, bevel=0.025)
-    _slab(body, "tank_steel", -0.26, 0.58, 1.00, 0.26, 1.28, 1.09, bevel=0.016)
+    _slab(body, "paint/patina", -0.37, 0.52, 0.72, 0.37, 1.36, 1.02, bevel=0.025)
+    _slab(body, "paint/tank_steel", -0.26, 0.58, 1.00, 0.26, 1.28, 1.09, bevel=0.016)
     _slab(body, "iron", -0.025, 0.58, 1.08, 0.025, 1.26, 1.11)
     for dy in (0.78, 1.08):
         _slab(body, "rust_smooth", -0.08, dy - 0.03, 1.08, 0.08, dy + 0.03, 1.12)
@@ -905,16 +936,19 @@ def build_tank():
             _curved_pipe(body, "gunmetal", [
                 (sx * 0.32, py, 0.94),
                 (sx * 0.53, py, 0.91),
-                (sx * 0.57, py, 0.73),
-            ], 0.044, n=6, bend_r=0.06, bend_steps=2)
+                (sx * 0.57, py, 0.71),
+            ], 0.062, n=7, bend_r=0.08, bend_steps=2)
 
+        body.beam("iron", (sx * 0.52, 0.58, 0.725), (sx * 0.52, 1.3, 0.725), 0.22, 0.07)
     # Recessed twin headlight bay + guard rail.
     _slab(body, "iron", -0.26, 1.26, 0.66, 0.26, 1.40, 0.92, bevel=0.018)
     _slab(body, "black", -0.22, 1.37, 0.70, 0.22, 1.41, 0.86)
     body.cyl("rustic_steel", (-0.24, 1.415, 0.87), (0.24, 1.415, 0.87), 0.022, 6)
     hl = m.part("anim_headlight", pivot=TANK_PIVOTS["anim_headlight"], axis=Z, motion=None)
     for sx in (-1.0, 1.0):
-        hl.cyl("lamp", (sx * 0.12, 1.387, 0.78), (sx * 0.12, 1.403, 0.78), 0.052, 12)
+        body.ring("gunmetal", (sx * 0.12, 1.402, 0.78), (sx * 0.12, 1.434, 0.78),
+                  0.067, 0.053, 10)
+        hl.cyl("lamp", (sx * 0.12, 1.401, 0.78), (sx * 0.12, 1.425, 0.78), 0.052, 12)
 
     # Low sloped trapezoidal weathered armored casemate hull (dark weathered steel/patina).
     bot_poly = [(-0.68, -0.60), (0.68, -0.60), (0.68, 0.44), (0.48, 0.62), (-0.48, 0.62), (-0.68, 0.44)]
@@ -922,12 +956,12 @@ def build_tank():
     zb, zt = 0.74, 1.34
     bot3 = [(x, y, zb) for x, y in bot_poly]
     top3 = [(x, y, zt) for x, y in top_poly]
-    body.face("patina", top3)
+    body.face("paint/patina", top3)
     body.face("patina", bot3[::-1])
     for i in range(len(bot_poly)):
         j = (i + 1) % len(bot_poly)
         fmat = "iron" if i in (1, 5) else "patina"
-        body.face(fmat, [bot3[i], bot3[j], top3[j], top3[i]])
+        body.face("paint/" + fmat, [bot3[i], bot3[j], top3[j], top3[i]])
 
     # Front driver viewport slit on sloped glacis.
     _slab(body, "tank_steel", -0.22, 0.52, 1.08, 0.22, 0.62, 1.24, bevel=0.014)
@@ -953,42 +987,45 @@ def build_tank():
             body.cyl("rust_smooth", (sx * 0.59, -0.58, z - 0.018), (sx * 0.59, -0.58, z + 0.018), 0.118, 10)
 
     # Rear horizontal weathered pale-teal-cream cylindrical fuel tank + bolted cap + rack!
-    _slab(body, "patina", -0.56, -1.28, 0.72, 0.56, -0.60, 0.80, bevel=0.018)
-    body.cyl("rustic_enamel", (-0.43, -0.94, 1.03), (0.43, -0.94, 1.03), 0.265, 14)
+    _slab(body, "paint/patina", -0.56, -1.28, 0.72, 0.56, -0.60, 0.80, bevel=0.018)
+    body.cyl("enamel", (-0.43, -0.94, 1.08), (0.43, -0.94, 1.08), 0.291, 14)
     for sx in (-1.0, 1.0):
-        _sphere(body, "rustic_enamel", (sx * 0.43, -0.94, 1.03), 0.265, segs=12, rings=4, scale=(0.45, 1.0, 1.0))
-        body.cyl("iron", (sx * 0.25 - 0.02, -0.94, 1.03), (sx * 0.25 + 0.02, -0.94, 1.03), 0.280, 14)
-    body.cyl("rustic_enamel", (0.0, -0.94, 1.28), (0.0, -0.94, 1.34), 0.165, 10)
-    _bolt_ring(body, (0.0, -0.94, 1.34), Z, 0.125, 8, r=0.018, mat="rust_smooth")
+        _sphere(body, "enamel", (sx * 0.43, -0.94, 1.08), 0.291, segs=12, rings=4, scale=(0.45, 1.0, 1.0))
+        body.cyl("iron", (sx * 0.30 - 0.02, -0.94, 1.08), (sx * 0.30 + 0.02, -0.94, 1.08), 0.307, 14)
+    body.cyl("enamel", (0.0, -0.94, 1.34), (0.0, -0.94, 1.406), 0.165, 10)
+    _bolt_ring(body, (0.0, -0.94, 1.406), Z, 0.125, 8, r=0.018, mat="rust_smooth")
     for sx in (-1.0, 1.0):
-        _curved_pipe(body, "iron", [
+        _curved_pipe(body, "paint/iron", [
             (sx * 0.56, -0.60, 1.24),
             (sx * 0.56, -1.28, 1.24),
             (sx * 0.56, -1.28, 0.78),
         ], 0.038, n=6, bend_r=0.06, bend_steps=2)
-    body.cyl("iron", (-0.56, -1.28, 1.24), (0.56, -1.28, 1.24), 0.038, 6)
+    body.cyl("paint/iron", (-0.56, -1.28, 1.24), (0.56, -1.28, 1.24), 0.038, 6)
+    for sx in (-1, 1):
+        body.cyl("iron", (sx * 0.535, -0.94, 1.08), (sx * 0.59, -0.94, 1.08), 0.085, 8)
+        body.cyl("enamel", (sx * 0.59, -0.94, 1.08), (sx * 0.626, -0.94, 1.08), 0.057, 8)
     for rx in (-0.18, 0.0, 0.18):
-        body.cyl("iron", (rx, -1.43, 0.58), (rx, -1.27, 0.58), 0.048, 8)
-        body.cyl("black", (rx, -1.44, 0.58), (rx, -1.42, 0.58), 0.034, 6)
+        body.ring("iron", (rx, -1.428, 0.58), (rx, -1.092, 0.58), 0.055, 0.036, 8)
+        body.cyl("black", (rx, -1.366, 0.58), (rx, -1.354, 0.58), 0.034, 6)
 
     # Low, compact, heavily riveted curved gunmetal dome turret (`anim_turret_head` at pivot (0,0,1.4)).
     tz = TANK_PIVOTS["anim_turret_head"][2]
     th = m.part("anim_turret_head", pivot=TANK_PIVOTS["anim_turret_head"], axis=Z, motion=None)
-    th.cyl("iron", (0.0, 0.0, tz - 0.04), (0.0, 0.0, tz + 0.06), 0.55, 18)
+    th.cyl("paint/iron", (0.0, 0.0, tz - 0.04), (0.0, 0.0, tz + 0.06), 0.55, 18)
     # Squat smooth hemispherical dark cast-steel dome (matches Factorio's dark riveted grey dome!).
     turret_profile = [
         (0.56, 0.04), (0.57, 0.14), (0.53, 0.27), (0.45, 0.38), (0.34, 0.45), (0.30, 0.48),
     ]
-    _dome_profile(th, "iron", (0.0, 0.0, tz), turret_profile, segs=20, cap_top=True)
+    _dome_profile(th, "paint/iron", (0.0, 0.0, tz), turret_profile, segs=20, cap_top=True)
     # Prominent ring of 16 raised dark rusted dome rivets around shoulder.
-    _bolt_ring(th, (0.0, 0.0, tz + 0.33), Z, 0.49, 16, r=0.022, h=0.034, mat="rust_smooth")
+    _bolt_ring(th, (0.0, 0.0, tz + 0.33), Z, 0.477, 16, r=0.034, h=0.055, mat="charcoal")
     # Recessed dark vision-slit cupola collar + smooth rounded top commander hatch.
     th.cyl("black", (0.0, 0.0, tz + 0.46), (0.0, 0.0, tz + 0.54), 0.28, 14)
     for k in range(6):
         ang = tau * k / 6
         th.box("iron", (0.285 * cos(ang), 0.285 * sin(ang), tz + 0.50), (0.028, 0.028, 0.09), rot=(0.0, 0.0, ang))
-    cupola_profile = [(0.32, 0.53), (0.30, 0.60), (0.22, 0.66), (0.0, 0.69)]
-    _dome_profile(th, "iron", (0.0, 0.0, tz), cupola_profile, segs=18, cap_top=False)
+    cupola_profile = [(0.365, 0.53), (0.337, 0.60), (0.26, 0.66), (0.0, 0.69)]
+    _dome_profile(th, "gunmetal", (0.0, 0.0, tz), cupola_profile, segs=18, cap_top=False)
     th.cyl("patina", (0.0, -0.01, tz + 0.66), (0.0, -0.01, tz + 0.71), 0.145, 10)
     _bolt_ring(th, (0.0, -0.01, tz + 0.71), Z, 0.105, 6, r=0.018, mat="rust_smooth")
     # Signature thick rusted-iron hinge strap wrapping down the BACK of the cupola (`-Y`).
@@ -998,21 +1035,31 @@ def build_tank():
         (-0.47, tz + 0.27), (-0.49, tz + 0.14),
     ]
     _extrude_yz(th, "rust_smooth", strap, -0.09, 0.09)
+    th.cyl("iron", (-0.153, -0.35, tz + 0.566), (0.153, -0.35, tz + 0.566), 0.046, 8)
+    for side in (-1, 1):
+        th.cyl("rust_smooth", (side * 0.09, -0.35, tz + 0.566),
+               (side * 0.146, -0.35, tz + 0.566), 0.061, 8)
     # Compact armored front gun mantlet & twin recoil housings.
-    _slab(th, "patina", -0.25, 0.34, tz + 0.08, 0.25, 0.58, tz + 0.38, bevel=0.02)
+    _slab(th, "paint/patina", -0.25, 0.34, tz + 0.08, 0.25, 0.58, tz + 0.38, bevel=0.02)
     for sx in (-1.0, 1.0):
-        th.cyl("iron", (sx * 0.115, 0.44, tz + 0.25), (sx * 0.115, 0.64, tz + 0.25), 0.092, 12)
+        # The receiver stays with the turret. Allow both air-cooled jackets
+        # to slide into their sleeves, including the cannon's full 0.22 stroke.
+        th.ring("iron", (sx * 0.115, 0.44, tz + 0.25), (sx * 0.115, 0.64, tz + 0.25),
+                0.100, 0.076, 12)
+        th.ring("rust_smooth", (sx * 0.115, 0.61, tz + 0.25), (sx * 0.115, 0.66, tz + 0.25),
+                0.108, 0.076, 12)
 
     # Iconic Factorio twin side-by-side tank barrels (`anim_turret_barrel` & `anim_turret_coax`).
     def _build_twin_barrel(part, bx):
         bz = tz + 0.25
-        part.cyl("iron", (bx, 0.58, bz), (bx, 0.78, bz), 0.072, 12)
-        part.cyl("tank_steel", (bx, 0.76, bz), (bx, 1.08, bz), 0.056, 12, r2=0.044)
+        part.cyl("gunmetal", (bx, 0.45, bz), (bx, 0.90, bz), 0.072, 12)
+        part.cyl("tank_steel", (bx, 0.89, bz), (bx, 1.08, bz), 0.056, 12, r2=0.044)
+        part.cyl("rust_smooth", (bx, 0.86, bz), (bx, 0.90, bz), 0.074, 10)
         part.cyl("gunmetal", (bx, 1.06, bz), (bx, 1.24, bz), 0.044, 12)
-        part.cyl("iron", (bx, 1.22, bz), (bx, 1.38, bz), 0.058, 12)
+        part.ring("iron", (bx, 1.22, bz), (bx, 1.38, bz), 0.058, 0.035, 12)
         for dy in (1.26, 1.33):
-            part.cyl("black", (bx, dy - 0.015, bz), (bx, dy + 0.015, bz), 0.062, 12)
-        part.cyl("black", (bx, 1.375, bz), (bx, 1.392, bz), 0.032, 10)
+            part.ring("black", (bx, dy - 0.015, bz), (bx, dy + 0.015, bz), 0.062, 0.054, 10)
+        part.cyl("black", (bx, 1.24, bz), (bx, 1.25, bz), 0.035, 10)
 
     tb = m.part("anim_turret_barrel", pivot=TANK_PIVOTS["anim_turret_barrel"], axis=Z, motion=None)
     _build_twin_barrel(tb, -0.115)
@@ -1024,6 +1071,27 @@ def build_tank():
 # ---------------------------------------------------------------------------------------------
 # 3. SPIDERTRON (Rounded armored gunmetal carapace dome + glowing RED optical sensors)
 
+def _spider_shaft(part, start, end, radius, turns):
+    """Steel strut, helical sleeve and end fittings, in the limb's local frame."""
+    displacement = sub(end, start)
+    axis = unit(displacement)
+    u = unit(cross(axis, Z))
+    v = cross(axis, u)
+    part.cyl("iron", start, end, radius, 8)
+    for origin, direction in ((start, axis), (end, mul(axis, -1))):
+        part.cyl("gunmetal", origin, add(origin, mul(direction, 0.25)), radius * 1.33, 7, r2=radius * 1.16)
+        part.cyl("rust_smooth", add(origin, mul(direction, 0.21)),
+                 add(origin, mul(direction, 0.265)), radius * 1.29, 7, caps=False)
+    a = add(start, mul(axis, 0.24))
+    span = sub(displacement, mul(axis, 0.48))
+    points = []
+    for k in range(turns * 7 + 1):
+        angle = k * tau / 7
+        radial = add(mul(u, cos(angle)), mul(v, sin(angle)))
+        points.append(add(add(a, mul(span, k / (turns * 7))), mul(radial, radius * 1.08)))
+    part.pipe("rustic_chrome", points, 0.020, 3)
+
+
 def build_spidertron():
     """Weathered gunmetal/bronze Factorio spidertron facing north (+Y). <= 16 swatches."""
     m = Model("spidertron")
@@ -1031,13 +1099,13 @@ def build_spidertron():
     zb = 2.55
 
     # Wide circular bronze/rusted-iron undercarriage bowl & toothed waist gear ring.
-    body.cyl("patina", (0.0, 0.0, zb - 0.14), (0.0, 0.0, zb + 0.16), 0.72, 22, r2=1.02)
-    body.ring("rust_smooth", (0.0, 0.0, zb + 0.03), (0.0, 0.0, zb + 0.15), 1.07, 0.85, 22)
-    body.ring("pole_rust", (0.0, 0.0, zb - 0.04), (0.0, 0.0, zb + 0.04), 1.02, 0.86, 22)
+    body.cyl("patina", (0.0, 0.0, zb - 0.14), (0.0, 0.0, zb + 0.16), 0.62, 22, r2=0.84)
+    body.ring("rust_smooth", (0.0, 0.0, zb + 0.03), (0.0, 0.0, zb + 0.15), 0.882, 0.78, 22)
+    body.ring("pole_rust", (0.0, 0.0, zb - 0.04), (0.0, 0.0, zb + 0.04), 0.875, 0.78, 22)
     # Toothed waist ring lugs matching real Factorio sprite.
     for k in range(16):
         a = tau * k / 16
-        body.box("iron", (1.03 * cos(a), 1.03 * sin(a), zb + 0.01), (0.06, 0.09, 0.08), rot=(0.0, 0.0, a))
+        body.box("iron", (0.87 * cos(a), 0.87 * sin(a), zb + 0.01), (0.06, 0.09, 0.08), rot=(0.0, 0.0, a))
     body.cyl("iron", (0.0, 0.0, zb - 0.28), (0.0, 0.0, zb - 0.12), 0.60, 16)
     _sphere(body, "charcoal", (0.0, 0.0, zb - 0.28), 0.42, segs=12, rings=4, scale=(1.0, 1.0, 0.45))
 
@@ -1054,141 +1122,190 @@ def build_spidertron():
         hx, hy, hz = SPIDER_PIVOTS[hk]
         ang = atan2(hy, hx)
         # Weathered bronze hip ball + angled dark steel armored housing hood.
-        _sphere(body, "patina", (hx, hy, hz), 0.155, segs=10, rings=4)
-        body.box("iron", (hx * 0.90, hy * 0.90, hz + 0.06), (0.28, 0.26, 0.16), rot=(0.0, 0.0, ang))
+        _sphere(body, "patina", (hx, hy, hz), 0.143, segs=8, rings=3)
+        body.box("paint/iron", (hx * 0.87, hy * 0.87, hz - 0.064), (0.28, 0.26, 0.16), rot=(0.0, 0.0, ang))
         body.beam("iron", (hx * 0.66, hy * 0.66, zb - 0.22), (hx * 1.04, hy * 1.04, hz), 0.11, 0.09)
+
+        # Fork plates flank the hip so the strut can swing above the pin.
+        across = (-sin(ang), cos(ang), 0)
+        for side in (-1, 1):
+            offset = mul(across, side * 0.142)
+            body.beam("iron", add((hx * 0.74, hy * 0.74, hz), offset),
+                      add((hx * 1.03, hy * 1.03, hz - 0.078), offset), 0.044, 0.145)
+        body.cyl("rustic_brass", sub((hx, hy, hz), mul(across, 0.18)),
+                 add((hx, hy, hz), mul(across, 0.18)), 0.065, 7)
 
     # Rotating wide, low, smoothly rounded armored steel carapace dome (`anim_torso`).
     torso = m.part("anim_torso", pivot=SPIDER_PIVOTS["anim_torso"], axis=Z, motion=None)
     # Iconic wide low rounded gunmetal dome covering the waist ring.
     dome_prof = [
-        (0.92, 0.08), (0.94, 0.18), (0.91, 0.34), (0.83, 0.52),
-        (0.70, 0.70), (0.52, 0.85), (0.30, 0.95), (0.0, 1.00),
+        (0.795, 0.135), (0.815, 0.24), (0.79, 0.43), (0.74, 0.55),
+        (0.61, 0.69), (0.49, 0.77), (0.28, 0.81), (0.0, 0.82),
     ]
-    _dome_profile(torso, "gunmetal", (0.0, 0.0, zb), dome_prof, segs=22, scale_xy=(1.0, 1.04), cap_top=False)
-    # Heavy bolted waist collar rim beneath the dome.
-    torso.ring("patina", (0.0, 0.0, zb + 0.09), (0.0, 0.0, zb + 0.20), 0.95, 0.82, 22)
-    _bolt_ring(torso, (0.0, 0.0, zb + 0.20), Z, 0.89, 16, r=0.022, mat="iron")
-    # Curved riveted bronze-iron panel seam straps dividing the steel carapace into plates!
-    for s_ang in (-0.38, 0.38):
-        pts_a = []
-        for k in range(7):
-            t = -0.82 + 1.64 * k / 6
-            # Arc over dome top along X = const-ish curve
-            dy = t * 0.88
-            dx = s_ang * (0.90 - 0.22 * t * t)
-            r_xy = hypot(dx, dy / 1.04)
-            dz = 0.18 + 0.82 * sqrt(max(0.0, 1.0 - min(0.98, r_xy / 0.96) ** 2))
-            pts_a.append((dx, dy, zb + dz))
-        torso.pipe("rust_smooth", pts_a, 0.036, 5)
-    # Transverse brow seam strap across the front dome separating nose hood from main dome.
-    brow_pts = []
-    for k in range(9):
-        a = radians(25.0 + 130.0 * k / 8)
-        r_b = 0.84
-        brow_pts.append((r_b * cos(a), r_b * sin(a) * 1.04, zb + 0.50 + 0.14 * sin(a)))
-    torso.pipe("patina", brow_pts, 0.036, 5)
-    for k in range(7):
-        p = brow_pts[k + 1]
-        _sphere(torso, "iron", p, 0.024, segs=5, rings=2)
+    _dome_profile(torso, "paint/gunmetal", (0, 0, zb), dome_prof, segs=20, cap_top=False)
+    torso.ring("patina", (0, 0, zb + 0.16), (0, 0, zb + 0.22), 0.84, 0.74, 20)
+    _bolt_ring(torso, (0, 0, zb + 0.22), Z, 0.815, 16, r=0.019, mat="iron")
+    # The eye hood and the shell around the launcher are separate castings.
+    _sphere(torso, "paint/gunmetal", (0, 0.353, zb + 0.61), 0.575,
+            segs=20, rings=10, scale=(1.075, 0.915, 0.62))
+    _sphere(torso, "paint/gunmetal", (0, -0.48, zb + 0.49), 0.55,
+            segs=16, rings=8, scale=(1.12, 0.79, 0.76))
+    for side in (-1, 1):
+        torso.pipe("patina", [(side * x, y, zb + z) for x, y, z in (
+            (0, -0.075, 0.827), (0.29, -0.044, 0.82), (0.51, 0.056, 0.73),
+            (0.61, 0.27, 0.60), (0.62, 0.49, 0.47), (0.49, 0.71, 0.44),
+            (0.31, 0.786, 0.49), (0, 0.869, 0.55))], 0.026, 5)
+    for side in (-1, 1):
+        for dz in (-0.11, 0.11):
+            torso.box("iron", (side * 0.761, 0, zb + 0.409 + dz), (0.068, 0.17, 0.052))
 
     # Front prominent glowing RED optical sensor cluster facing north (+Y, matches ref-south.png!).
     # Large central recessed cyclops red lens inside dark flanged barrel housing.
-    torso.cyl("iron", (0.0, 0.66, zb + 0.34), (0.0, 0.99, zb + 0.34), 0.220, 14)
-    torso.ring("charcoal", (0.0, 0.95, zb + 0.34), (0.0, 1.03, zb + 0.34), 0.220, 0.155, 14)
-    _sphere(torso, "signal_red", (0.0, 0.97, zb + 0.34), 0.155, segs=12, rings=5, scale=(1.0, 0.45, 1.0))
+    torso.cyl("iron", (0.0, 0.66, zb + 0.34), (0.0, 0.99, zb + 0.34), 0.187, 14)
+    torso.ring("charcoal", (0.0, 0.95, zb + 0.34), (0.0, 1.03, zb + 0.34), 0.187, 0.134, 14)
+    _sphere(torso, "signal_red", (0.0, 1.019, zb + 0.34), 0.14, segs=12, rings=5, scale=(1.0, 0.45, 1.0))
     # Flanking pairs of smaller recessed glowing RED eyes + upper stalks sitting proud of dome surface!
     eye_specs = (
-        (0.32, 0.87, 0.33, 0.088), (-0.32, 0.87, 0.33, 0.088),
-        (0.54, 0.77, 0.30, 0.064), (-0.54, 0.77, 0.30, 0.064),
+        (0.305, 0.794, 0.335, 0.078), (-0.305, 0.794, 0.335, 0.078),
+        (0.46, 0.695, 0.30, 0.057), (-0.46, 0.695, 0.30, 0.057),
         # Upper asymmetrical red sensor stalks protruding clearly from dome crown (ref-north/east/south/west!).
-        (0.38, 0.44, 0.86, 0.072), (-0.44, 0.36, 0.82, 0.075),
-        (0.68, 0.30, 0.62, 0.064),
+        (0.443, 0.32, 0.869, 0.061), (-0.443, 0.32, 0.869, 0.061),
+        (0.613, 0.44, 0.596, 0.057), (-0.613, 0.44, 0.596, 0.057),
     )
     for ex, ey, ez, er in eye_specs:
         d_vec = unit((ex, ey, max(0.18, ez - 0.18)))
         base = sub((ex, ey, zb + ez), mul(d_vec, er * 2.2))
         tip = add((ex, ey, zb + ez), mul(d_vec, er * 0.4))
-        torso.cyl("iron", base, tip, er * 1.42, 10)
-        torso.cyl("charcoal", sub(tip, mul(d_vec, er * 0.35)), add(tip, mul(d_vec, er * 0.15)), er * 1.22, 10)
-        _sphere(torso, "signal_red", add(tip, mul(d_vec, er * 0.18)), er * 0.90, segs=8, rings=4)
+        torso.cyl("iron", base, tip, er * 1.42, 7)
+        torso.cyl("charcoal", sub(tip, mul(d_vec, er * 0.35)), add(tip, mul(d_vec, er * 0.15)), er * 1.22, 7)
+        _sphere(torso, "signal_red", add(tip, mul(d_vec, er * 0.18)), er * 0.88, segs=7, rings=3)
 
-    # Low-profile sloped rear 4-tube rocket launcher bay tucked flush into dome (matches ref-north!).
-    _slab(torso, "patina", -0.42, -0.98, zb + 0.34, 0.42, -0.60, zb + 0.80, bevel=0.04)
-    _slab(torso, "iron", -0.44, -1.00, zb + 0.38, 0.44, -0.88, zb + 0.76, bevel=0.02)
-    for k in range(4):
-        rx = -0.27 + k * 0.18
-        torso.cyl("charcoal", (rx, -1.02, zb + 0.57), (rx, -0.86, zb + 0.57), 0.072, 10)
-        torso.cyl("black", (rx, -1.03, zb + 0.57), (rx, -0.97, zb + 0.57), 0.056, 8)
-        _sphere(torso, "signal_red", (rx, -0.98, zb + 0.57), 0.048, segs=8, rings=3, scale=(1.0, 0.55, 1.0))
-    # Rear rocket bay dorsal louver ribs.
-    for x in (-0.30, -0.10, 0.10, 0.30):
-        _slab(torso, "gunmetal", x - 0.022, -0.95, zb + 0.78, x + 0.022, -0.66, zb + 0.83)
+    # The four launch ports point forward above a ribbed, inclined rear cover.
+    bay = (0, -0.782, zb + 0.615)
+    incline = (-0.66, 0, 0)
+    def on_bay(x, y, z):
+        return add(bay, rotate((x, y, z), incline))
+
+    torso.box("paint/patina", bay, (0.69, 0.315, 0.58), bevel=0.038, rot=incline)
+    torso.box("paint/gunmetal", on_bay(0, -0.155, 0), (0.64, 0.056, 0.51), bevel=0.022, rot=incline)
+    for x in (-0.237, -0.079, 0.079, 0.237):
+        torso.box("rustic_chrome", on_bay(x, -0.19, 0), (0.032, 0.031, 0.314), rot=incline)
+        torso.ring("rust_smooth", on_bay(x, -0.055, 0.27), on_bay(x, -0.055, 0.325),
+                   0.073, 0.05, 8)
+        torso.cyl("red", on_bay(x, -0.055, 0.29), on_bay(x, -0.055, 0.304), 0.05, 8)
 
     # RIGHT cheek (+X): circular hinged crew hatch door with porthole & louver step (ref-east.png!).
     torso.cyl("rust_smooth", (0.72, -0.12, zb + 0.42), (0.86, -0.12, zb + 0.42), 0.25, 14)
-    torso.cyl("gunmetal", (0.79, -0.12, zb + 0.42), (0.88, -0.12, zb + 0.42), 0.20, 14)
+    torso.cyl("paint/gunmetal", (0.79, -0.12, zb + 0.42), (0.88, -0.12, zb + 0.42), 0.20, 14)
     torso.cyl("black", (0.85, -0.06, zb + 0.45), (0.90, -0.06, zb + 0.45), 0.065, 10)
     for dz in (-0.09, 0.09):
         torso.box("pole_rust", (0.86, -0.28, zb + 0.42 + dz), (0.04, 0.09, 0.036))
     _slab(torso, "iron", 0.76, -0.34, zb + 0.18, 0.96, 0.10, zb + 0.22)
 
     # LEFT cheek (-X): round bronze/oxide turret radar dome + twin angled whip antennas (ref-west.png!).
+    torso.cyl("rust_smooth", (-0.72, -0.08, zb + 0.42), (-0.824, -0.08, zb + 0.42), 0.235, 12)
+    torso.cyl("paint/gunmetal", (-0.81, -0.08, zb + 0.42), (-0.837, -0.08, zb + 0.42), 0.196, 12)
+    torso.cyl("black", (-0.83, -0.02, zb + 0.448), (-0.85, -0.02, zb + 0.448), 0.053, 8)
     _sphere(torso, "patina", (-0.64, -0.32, zb + 0.62), 0.21, segs=12, rings=5)
     torso.cyl("iron", (-0.72, -0.32, zb + 0.62), (-0.82, -0.32, zb + 0.62), 0.10, 8)
     for dy in (-0.04, 0.04):
         torso.cyl("charcoal", (-0.64, -0.32 + dy, zb + 0.76), (-0.64, -0.38 + dy, zb + 0.88), 0.028, 6)
-        torso.cyl("rustic_chrome", (-0.64, -0.38 + dy, zb + 0.86), (-0.82, -0.78 + dy, zb + 1.56), 0.014, 6)
-    _sphere(torso, "signal_red", (-0.82, -0.82, zb + 1.58), 0.028, segs=6, rings=3)
+        torso.cyl("rustic_chrome", (-0.64, -0.38 + dy, zb + 0.86), (-0.77, -0.72 + dy, zb + 1.26 + dy), 0.014, 6)
 
     # 8 articulated weathered iron/bronze hydraulic legs at exact placeholder hip & knee pivots.
     for hk, kk, foot in zip(hip_keys, knee_keys, SPIDER_FEET):
         hip = SPIDER_PIVOTS[hk]
         knee = SPIDER_PIVOTS[kk]
-        span_u = sub(knee, hip)
-        u_dir = unit(span_u)
-        side = unit(cross(u_dir, Z))
-
-        # Upper leg (`anim_leg_upper*`).
+        # Each coil is attached to one shaft, clear of the rotating knuckle.
         up_part = m.part(hk, pivot=hip, axis=Z, motion=None)
-        for s in (-1.0, 1.0):
-            off = mul(side, s * 0.068)
-            up_part.beam("iron", add(hip, off), add(knee, off), 0.052, 0.075, up=Z)
-            up_part.beam("patina", add(hip, add(off, (0, 0, 0.04))),
-                         add(knee, add(off, (0, 0, 0.04))), 0.040, 0.032, up=Z)
-        for t in (0.25, 0.50, 0.75):
-            mid = add(hip, mul(span_u, t))
-            up_part.cyl("gunmetal", sub(mid, mul(side, 0.075)), add(mid, mul(side, 0.075)), 0.022, 6)
-        p_a = add(hip, add(mul(span_u, 0.14), (0, 0, 0.105)))
-        p_m = add(hip, add(mul(span_u, 0.55), (0, 0, 0.105)))
-        p_b = add(hip, add(mul(span_u, 0.90), (0, 0, 0.105)))
-        up_part.cyl("iron", p_a, p_m, 0.042, 8)
-        up_part.cyl("rustic_chrome", p_m, p_b, 0.024, 8)
-        up_part.cyl("rustic_brass", add(p_a, mul(u_dir, -0.02)), add(p_a, mul(u_dir, 0.02)), 0.048, 8)
-
-        # Lower leg (`anim_leg_lower*`).
+        _spider_shaft(up_part, hip, knee, 0.098, 3)
         lo_part = m.part(kk, pivot=knee, axis=Z, motion=None)
-        span_l = sub(foot, knee)
-        l_dir = unit(span_l)
-        l_side = unit(cross(l_dir, Z))
-        lo_part.cyl("iron", sub(knee, mul(l_side, 0.13)), add(knee, mul(l_side, 0.13)), 0.115, 10)
-        lo_part.cyl("rustic_brass", sub(knee, mul(l_side, 0.15)), add(knee, mul(l_side, 0.15)), 0.058, 8)
-        ankle = add(foot, (0.0, 0.0, 0.16))
-        lo_part.cyl("iron", knee, ankle, 0.072, 8, r2=0.048)
-        lo_part.cyl("patina", add(knee, mul(span_l, 0.08)), add(knee, mul(span_l, 0.52)),
-                    0.094, 8, r2=0.074)
-        for s in (-1.0, 1.0):
-            r_off = mul(l_side, s * 0.078)
-            lo_part.cyl("rustic_chrome", add(knee, r_off), add(add(knee, mul(span_l, 0.60)), mul(r_off, 0.72)),
-                        0.020, 6)
-        _sphere(lo_part, "rustic_brass", ankle, 0.068, segs=8, rings=4)
-        lo_part.cyl("gunmetal", (foot[0], foot[1], 0.045), (foot[0], foot[1], 0.15), 0.135, 10, r2=0.082)
-        lo_part.cyl("rubber", (foot[0], foot[1], 0.0), (foot[0], foot[1], 0.052), 0.155, 10)
+        side = unit(cross(sub(foot, knee), Z))
+        lo_part.cyl("iron", sub(knee, mul(side, 0.125)), add(knee, mul(side, 0.125)), 0.13, 9)
+        lo_part.cyl("rustic_brass", sub(knee, mul(side, 0.14)), add(knee, mul(side, 0.14)), 0.078, 7)
+        ankle = add(foot, (0, 0, 0.285))
+        _spider_shaft(lo_part, knee, ankle, 0.083, 4)
+        # A slim articulated toe below the shin guard, tapering to the foot target.
+        lo_part.cyl("gunmetal", ankle, add(foot, (0, 0, 0.10)), 0.065, 7, r2=0.035)
+        lo_part.cyl("charcoal", add(foot, (0, 0, 0.12)), foot, 0.042, 6, r2=0.026)
     return m
 
 
 # ---------------------------------------------------------------------------------------------
 # 4. ARTILLERY WAGON (Recessed circular turret pit + hazard chevron end-cap + brass shell rack)
+
+def _wagon_gun(model, ry, zr):
+    """Coaxial yaw pivots. The client slides only the upper carriage along local -Y."""
+    head = model.part("anim_turret_head", pivot=ARTILLERY_PIVOTS["anim_turret_head"], axis=Z)
+    gun = model.part("anim_turret_barrel", pivot=ARTILLERY_PIVOTS["anim_turret_barrel"], axis=Z)
+    head.ring("gunmetal", (0, ry, zr), (0, ry, zr + 0.14), 0.91, 0.72, 22)
+    head.cyl("charcoal", (0, ry, zr - 0.04), (0, ry, zr + 0.14), 0.724, 20)
+    # The two side plates clear the shoes over the full 0.30 tile recoil stroke.
+    cheek = [(ry + y, zr + z) for y, z in [(-0.68, 0.12), (0.60, 0.12), (0.72, 0.69),
+                                           (0.58, 0.84), (0.21, 0.48), (-0.58, 0.36)]]
+    for side in (-1, 1):
+        x = side * 0.445
+        _extrude_yz(head, "iron", cheek, *sorted((side * 0.538, side * 0.627)))
+        head.box("gunmetal", (side * 0.272, ry - 0.09, zr + 0.19), (0.17, 1.432, 0.117))
+        head.box("iron", (side * 0.456, ry - 0.19, zr + 0.21), (0.198, 0.946, 0.15))
+        head.cyl("gunmetal", (side * 0.538, ry + 0.564, zr + 0.651),
+                 (side * 0.668, ry + 0.564, zr + 0.651), 0.118, 10)
+        head.cyl("iron", (side * 0.664, ry + 0.564, zr + 0.651),
+                 (side * 0.701, ry + 0.564, zr + 0.651), 0.062, 8)
+        head.box("iron", (side * 0.842, ry - 0.228, zr + 0.153), (0.225, 0.333, 0.085))
+        head.cyl("signal_red", (side * 0.87, ry - 0.254, zr + 0.19),
+                 (side * 0.87, ry - 0.254, zr + 0.26), 0.042, 7)
+        # Stationary cylinders receive the rods from the sliding crosshead.
+        z = zr + 0.362
+        head.ring("iron", (x, ry - 0.628, z), (x, ry + 0.126, z), 0.087, 0.052, 9)
+        head.ring("gunmetal", (x, ry + 0.062, z), (x, ry + 0.137, z), 0.096, 0.05, 9)
+        gun.cyl("rustic_chrome", (x, ry - 0.124, z), (x, ry + 0.573, z), 0.044, 8)
+        gun.beam("iron", (x, ry + 0.546, z), (side * 0.19, ry + 0.546, zr + 0.934), 0.113, 0.09)
+        head.pipe("rustic_copper", [(x, ry - 0.602, z), (x, ry - 0.743, z),
+                                    (x, ry - 0.786, zr + 0.238), (x, ry - 0.593, zr + 0.206)], 0.028, 6)
+
+        # The diagonal brace carries the cheek load down to the rotating rim.
+        head.beam("gunmetal", (side * 0.641, ry - 0.08, zr + 0.23),
+                  (side * 0.641, ry + 0.566, zr + 0.65), 0.06, 0.055, up=X)
+        _rivet_line(head, (side * 0.63, ry - 0.485, zr + 0.292),
+                    (side * 0.63, ry + 0.10, zr + 0.34), 4, (side, 0, 0), r=0.022)
+        gun.cyl("iron", (side * 0.302, ry - 0.181, zr + 0.66),
+                (side * 0.394, ry - 0.181, zr + 0.66), 0.126, 10)
+        gun.cyl("gunmetal", (side * 0.382, ry - 0.181, zr + 0.66),
+                (side * 0.416, ry - 0.181, zr + 0.66), 0.082, 9)
+
+    # Saddle, breech and tube form one moving unit. Only the tube is inclined.
+    gun.box("iron", (0, ry - 0.037, zr + 0.309), (0.696, 1.11, 0.12), bevel=0.018)
+    gun.box("gunmetal", (0, ry - 0.116, zr + 0.601), (0.633, 0.878, 0.57), bevel=0.067)
+    gun.box("iron", (0, ry - 0.613, zr + 0.605), (0.554, 0.155, 0.443), bevel=0.037)
+    gun.cyl("gunmetal", (0, ry - 0.691, zr + 0.608), (0, ry - 0.748, zr + 0.608), 0.201, 12)
+    gun.box("iron", (0, ry - 0.29, zr + 0.91), (0.553, 0.144, 0.108), bevel=0.018)
+    _rivet_line(gun, (-0.22, ry - 0.29, zr + 0.964), (0.22, ry - 0.29, zr + 0.964), 5, Z, r=0.026)
+    gun.cyl("iron", (0.225, ry + 0.06, zr + 0.815), (0.225, ry + 0.06, zr + 1.14), 0.093, 10)
+    gun.cyl("gunmetal", (0.225, ry + 0.06, zr + 1.124), (0.225, ry + 0.06, zr + 1.17), 0.112, 10)
+    _curved_pipe(gun, "gunmetal", [(-0.218, ry - 0.386, zr + 0.841),
+                                      (-0.218, ry - 0.386, zr + 1.102),
+                                      (-0.218, ry - 0.024, zr + 1.102),
+                                      (-0.218, ry - 0.024, zr + 0.88)],
+                 0.018, n=5, bend_r=0.034, bend_steps=2)
+    for x in (-0.112, 0, 0.112):
+        gun.pipe("rustic_copper", [(x, ry - 0.41, zr + 0.866), (x, ry - 0.68, zr + 0.866),
+                                   (x, ry - 0.773, zr + 0.73), (x, ry - 0.729, zr + 0.619)], 0.027, 5)
+    elevation = radians(28.0)
+    bore = (0, cos(elevation), sin(elevation))
+
+    def at(distance):
+        return add((0, ry, zr + 0.81), mul(bore, distance))
+
+    gun.cyl("iron", at(-0.385), at(0.63), 0.281, 16)
+    gun.cyl("gunmetal", at(0.42), at(0.78), 0.295, 16, r2=0.24)
+    gun.cyl("iron", at(0.49), at(0.554), 0.305, 16, caps=False)
+    gun.cyl("steel", at(0.764), at(2.044), 0.237, 16, r2=0.220)
+    gun.cyl("black", at(2.043), at(2.64), 0.219, 16, r2=0.214)
+    gun.cyl("steel", at(2.639), at(3.89), 0.215, 16, r2=0.194)
+    gun.ring("gunmetal", at(3.885), at(4.039), 0.201, 0.141, 18)
+    gun.cyl("black", at(3.89), at(3.904), 0.141, 16)
+
 
 def build_artillery_wagon():
     """Factorio railway artillery wagon facing north (+Y). <= 16 swatches."""
@@ -1201,44 +1318,53 @@ def build_artillery_wagon():
         wp = m.part(wn, pivot=ARTILLERY_PIVOTS[wn], axis=X, motion=None)
         _rail_axle(wp, y, gauge_half=0.75, r=0.36)
 
-    # Twin 2-axle bogies.
-    _rail_bogie(body, -2.0, frame_mat="pole_rust", dark_mat="iron", steel_mat="rustic_steel")
-    _rail_bogie(body, 2.0, frame_mat="pole_rust", dark_mat="iron", steel_mat="rustic_steel")
+    # Open bogie frames leave the wheels visible.
+    _rail_bogie(body, -2.0, open_frame=True)
+    _rail_bogie(body, 2.0, open_frame=True)
 
     # Heavy riveted dark flatcar chassis & end buffers/couplers.
-    deck_sec = _mirrored_xz([(0.95, 0.85), (1.02, 1.22)])
-    _extrude_xz(body, "gunmetal", deck_sec, -3.22, 3.22)
+    deck_sec = _mirrored_xz([(0.84, 0.85), (0.91, 1.22)])
+    _extrude_xz(body, "iron", deck_sec, -3.22, -0.99)
+    _extrude_xz(body, "iron", deck_sec, 1.03, 3.22)
+    _slab(body, "charcoal", -0.761, -1.01, 0.85, 0.761, 1.05, 1.22)
+    for side in (-1, 1):
+        x = side * 0.859
+        body.beam("iron", (x, -1.22, 1.179), (x, -0.78, 0.907), 0.091, 0.11, up=X)
+        body.beam("iron", (x, -0.78, 0.907), (x, 0.633, 0.907), 0.091, 0.11, up=X)
+        body.beam("iron", (x, 0.633, 0.907), (x, 1.25, 1.297), 0.091, 0.11, up=X)
     _slab(body, "iron", -0.84, -3.12, 0.72, 0.84, 3.12, 0.86)
     for sx in (-1.0, 1.0):
-        _rivet_line(body, (sx * 1.022, -3.08, 1.12), (sx * 1.022, 3.08, 1.12), 12, (sx, 0, 0), r=0.017)
+        for sy in (-1, 1):
+            _rivet_line(body, (sx * 0.893, sy * 1.16, 1.12), (sx * 0.893, sy * 3.08, 1.12),
+                        5, (sx, 0, 0), r=0.017)
     for sy in (-1.0, 1.0):
         _rail_buffers(body, sy * 3.28)
 
-    # Tall sloped hazard-striped rear ammo bunker end-cap (`y = +1.50..3.08`, matches ref-north/east/south!).
+    # Sloping ammunition bunker opposite the gun.
     # Chamfered cross-section profile with continuous wrapped diagonal yellow/black hazard stripes.
-    y_b0, y_b1 = 1.50, 3.06
-    z_bot, z_mid, z_top = 1.22, 1.88, 2.26
-    hw_bot, hw_top = 0.88, 0.62
+    y_b0, y_b1 = 1.60, 3.116
+    z_bot, z_mid, z_top = 1.22, 1.99, 2.40
+    hw_bot, hw_top = 0.852, 0.635
     # Solid dark steel inner bunker core & rear bulkhead backing.
     bunk_sec = _mirrored_xz([(hw_bot - 0.01, z_bot), (hw_bot - 0.01, z_mid), (hw_top - 0.01, z_top)])
     _extrude_xz(body, "iron", bunk_sec, y_b0, y_b1 - 0.02)
     # Clean UV-mapped hazard panels on left/right lower walls & upper sloped shoulders.
     for sx in (-1.0, 1.0):
         if sx > 0:
-            _hazard_quad(body, "rustic_hazard", [
+            _hazard_quad(body, "hazard", [
                 (hw_bot, y_b0 + 0.04, z_bot + 0.04), (hw_bot, y_b1, z_bot + 0.04),
                 (hw_bot, y_b1, z_mid), (hw_bot, y_b0 + 0.04, z_mid),
             ], 0.0, 0.0, 1.0, 0.55)
-            _hazard_quad(body, "rustic_hazard", [
+            _hazard_quad(body, "hazard", [
                 (hw_bot, y_b0 + 0.04, z_mid), (hw_bot, y_b1, z_mid),
                 (hw_top, y_b1, z_top), (hw_top, y_b0 + 0.04, z_top),
             ], 0.0, 0.55, 1.0, 1.0)
         else:
-            _hazard_quad(body, "rustic_hazard", [
+            _hazard_quad(body, "hazard", [
                 (-hw_bot, y_b1, z_bot + 0.04), (-hw_bot, y_b0 + 0.04, z_bot + 0.04),
                 (-hw_bot, y_b0 + 0.04, z_mid), (-hw_bot, y_b1, z_mid),
             ], 0.0, 0.0, 1.0, 0.55)
-            _hazard_quad(body, "rustic_hazard", [
+            _hazard_quad(body, "hazard", [
                 (-hw_bot, y_b1, z_mid), (-hw_bot, y_b0 + 0.04, z_mid),
                 (-hw_top, y_b0 + 0.04, z_top), (-hw_top, y_b1, z_top),
             ], 0.0, 0.55, 1.0, 1.0)
@@ -1246,64 +1372,86 @@ def build_artillery_wagon():
         _rivet_line(body, (sx * hw_bot, y_b0 + 0.10, z_mid), (sx * hw_bot, y_b1 - 0.06, z_mid), 6, (sx, 0, 0), r=0.016)
     # Mirrored bold V-chevron hazard stripes across end face (`y = y_b1 + 0.004`, outward +Y normal!).
     y_ef = y_b1 + 0.004
-    _hazard_quad(body, "rustic_hazard", [
+    _hazard_quad(body, "hazard", [
         (0.0, y_ef, z_bot + 0.04), (-hw_bot, y_ef, z_bot + 0.04),
         (-hw_bot, y_ef, z_mid), (0.0, y_ef, z_mid),
     ], 1.0, 0.0, 0.0, 0.55)
-    _hazard_quad(body, "rustic_hazard", [
+    _hazard_quad(body, "hazard", [
         (hw_bot, y_ef, z_bot + 0.04), (0.0, y_ef, z_bot + 0.04),
         (0.0, y_ef, z_mid), (hw_bot, y_ef, z_mid),
     ], 0.0, 0.0, 1.0, 0.55)
-    _hazard_quad(body, "rustic_hazard", [
+    _hazard_quad(body, "hazard", [
         (0.0, y_ef, z_mid), (-hw_bot, y_ef, z_mid),
         (-hw_top, y_ef, z_top), (0.0, y_ef, z_top),
     ], 1.0, 0.55, 0.0, 1.0)
-    _hazard_quad(body, "rustic_hazard", [
+    _hazard_quad(body, "hazard", [
         (hw_bot, y_ef, z_mid), (0.0, y_ef, z_mid),
         (0.0, y_ef, z_top), (hw_top, y_ef, z_top),
     ], 0.0, 0.55, 1.0, 1.0)
     # Top dark louvered radiator panel on bunker roof + red corner marker lights.
-    _slab(body, "iron", -0.56, y_b0 + 0.14, z_top - 0.02, 0.56, y_b1 - 0.12, z_top + 0.05, bevel=0.015)
-    _slab(body, "grille", -0.50, y_b0 + 0.22, z_top + 0.03, 0.50, y_b1 - 0.20, z_top + 0.075)
-    for k in range(6):
-        ry = y_b0 + 0.30 + k * 0.19
-        _slab(body, "charcoal", -0.49, ry - 0.02, z_top + 0.06, 0.49, ry + 0.02, z_top + 0.088)
+    # Offset lengthwise ribs leave the stripe wrapping over the left shoulder.
+    _slab(body, "iron", -0.39, 1.74, z_top - 0.02, 0.656, 2.905, z_top + 0.055, bevel=0.018)
+    _slab(body, "black", -0.35, 1.78, z_top + 0.038, 0.62, 2.87, z_top + 0.065)
+    for k in range(9):
+        rx = -0.311 + k * 0.11
+        body.box("iron", (rx, 2.32, z_top + 0.074), (0.085, 1.055, 0.037))
+    _hazard_quad(body, "hazard", [(-hw_top, y_b0 + 0.04, z_top + 0.003),
+                                  (hw_top, y_b0 + 0.04, z_top + 0.003),
+                                  (hw_top, y_b1, z_top + 0.003), (-hw_top, y_b1, z_top + 0.003)])
     for sx in (-1.0, 1.0):
         _sphere(body, "signal_red", (sx * 0.58, y_b1 - 0.06, z_top + 0.04), 0.046, segs=6, rings=3)
         _sphere(body, "signal_red", (sx * 0.78, y_b1 - 0.04, z_mid - 0.02), 0.042, segs=6, rings=3)
     # End grab handle rail + front-facing warm amber lamp over shell rack (signature ref-3q detail!).
     _curved_pipe(body, "rustic_steel", [
-        (-0.28, y_b1, 1.98), (-0.28, y_b1 + 0.12, 2.00), (0.28, y_b1 + 0.12, 2.00), (0.28, y_b1, 1.98),
+        (-0.28, y_b1, 2.30), (-0.28, y_b1 + 0.12, 2.495), (0.28, y_b1 + 0.12, 2.495), (0.28, y_b1, 2.30),
     ], 0.024, n=6, bend_r=0.04, bend_steps=2)
-    _slab(body, "iron", -0.44, y_b0 - 0.06, 1.36, 0.44, y_b0 + 0.02, 2.16, bevel=0.012)
-    _slab(body, "lamp", 0.24, y_b0 - 0.08, 1.92, 0.40, y_b0 - 0.04, 2.04)
+    # Curved feed cover bridges the magazine and shell carrier.
+    _extrude_yz(body, "gunmetal", [(1.015, 1.34), (1.613, 1.34), (1.613, 2.36),
+                                  (1.29, 2.32), (1.015, 2.19)], -0.81, 0.81)
+    body.box("iron", (0.293, 1.25, 2.322), (0.31, 0.161, 0.072), rot=(0.36, 0, 0))
+    body.box("lamp", (0.293, 1.238, 2.357), (0.206, 0.104, 0.036), rot=(0.36, 0, 0))
+    for sx in (-1, 1):
+        body.cyl("iron", (sx * 0.614, 0.968, 2.034), (sx * 0.87, 0.968, 2.034), 0.127, 9)
+        body.cyl("rustic_copper", (sx * 0.866, 0.968, 2.034), (sx * 0.911, 0.968, 2.034), 0.081, 8)
+        body.beam("iron", (sx * 0.769, 0.672, 1.47), (sx * 0.769, 0.962, 2.041), 0.083, 0.11)
+        body.cyl("black", (sx * 0.76, 1.15, 1.563), (sx * 0.76, 1.15, 2.24), 0.058, 7)
 
-    # Open mid-car steel shell rack with 5 exposed brass artillery shells & twin diagonal cross-braces!
+    # Five brass shells in the open rack between the bogies.
     _slab(body, "black", -0.70, -0.96, 1.22, 0.70, y_b0, 1.33)
     for sx in (-1.0, 1.0):
         # Angled steel lower rack side skirts & rivet lines.
-        _slab(body, "iron", min(sx * 0.62, sx * 0.96), -0.92, 1.22,
-              max(sx * 0.62, sx * 0.96), y_b0 - 0.02, 1.56, bevel=0.025)
-        _rivet_line(body, (sx * 0.965, -0.82, 1.46), (sx * 0.965, 1.36, 1.46), 9, (sx, 0, 0), r=0.015)
+        _slab(body, "iron", min(sx * 0.62, sx * 0.884), -0.92, 1.22,
+              max(sx * 0.62, sx * 0.884), y_b0 - 0.02, 1.56, bevel=0.025)
+        _rivet_line(body, (sx * 0.888, -0.82, 1.46), (sx * 0.888, 1.36, 1.46), 9, (sx, 0, 0), r=0.015)
         # Longitudinal shell cradle rails & twin signature diagonal cross-braces over shells!
         body.beam("iron", (sx * 0.56, -0.96, 1.32), (sx * 0.56, y_b0, 1.32), 0.072, 0.065)
-        body.beam("rustic_steel", (sx * 0.56, -0.96, 1.82), (sx * 0.68, y_b0 - 0.02, 2.08), 0.064, 0.056)
-        body.beam("gunmetal", (sx * 0.60, -0.45, 1.52), (sx * 0.64, 0.55, 2.02), 0.052, 0.048)
+        body.beam("iron", (sx * 0.56, -0.96, 1.61), (sx * 0.60, 0.11, 1.71), 0.065, 0.057)
+        body.beam("iron", (sx * 0.60, 0.11, 1.71), (sx * 0.68, 0.93, 2.06), 0.065, 0.057)
+        body.beam("gunmetal", (sx * 0.60, -0.45, 1.52), (sx * 0.643, 0.55, 1.896), 0.052, 0.048)
         body.beam("gunmetal", (sx * 0.60, 0.55, 1.52), (sx * 0.64, 1.42, 2.04), 0.052, 0.048)
-        for ry in (-0.86, -0.16, 0.54, 1.24):
-            body.beam("iron", (sx * 0.56, ry, 1.30), (sx * 0.58, ry, 1.86), 0.060, 0.060, up=Y)
+        for ry, h in ((-0.86, 1.63), (-0.16, 1.68), (0.54, 1.91), (1.24, 1.86)):
+            body.beam("iron", (sx * 0.56, ry, 1.30), (sx * 0.618, ry, h), 0.060, 0.060, up=Y)
         # Hydraulic conduit running beside shell rack.
         body.cyl("rustic_copper", (sx * 0.80, -0.52, 1.60), (sx * 0.80, 1.12, 1.60), 0.052, 8)
-    # 5 chunky brass/gold artillery shells lined up neatly in the steel rack.
-    for sy in (-0.64, -0.22, 0.20, 0.62, 1.04):
-        body.cyl("rustic_brass", (-0.44, sy, 1.52), (0.36, sy, 1.52), 0.150, 14)
-        body.cyl("rustic_copper", (-0.46, sy, 1.52), (-0.42, sy, 1.52), 0.158, 12)
-        body.cyl("iron", (0.36, sy, 1.52), (0.60, sy, 1.52), 0.150, 14, r2=0.048)
+        body.cyl("iron", (sx * 0.80, -0.52, 1.535), (sx * 0.80, -0.52, 1.655), 0.069, 7)
+        for y in (0.39, 0.58, 0.77, 0.96):
+            body.ring("gunmetal", (sx * 0.88, y, 1.327), (sx * 0.916, y, 1.327),
+                      0.079, 0.059, 6)
+            body.cyl("black", (sx * 0.885, y, 1.327), (sx * 0.893, y, 1.327), 0.06, 6, caps=True)
+    # Driving bands and tapered shell noses sit between the rails.
+    for sy in (-0.70, -0.325, 0.05, 0.425, 0.80):
+        body.cyl("rustic_brass", (-0.44, sy, 1.52), (0.36, sy, 1.52), 0.150, 8)
+        body.cyl("rustic_copper", (-0.46, sy, 1.52), (-0.42, sy, 1.52), 0.158, 7)
+        body.cyl("iron", (0.36, sy, 1.52), (0.60, sy, 1.52), 0.150, 8, r2=0.048)
         # Subtle steel driving band on brass casing.
-        body.cyl("rustic_steel", (-0.12, sy, 1.52), (-0.06, sy, 1.52), 0.155, 12)
-    # Twin diagonal top cross-straps tying the rack frame across the exposed shells!
-    body.beam("rustic_steel", (-0.62, -0.28, 1.88), (0.62, 0.42, 1.96), 0.058, 0.042)
-    body.beam("rustic_steel", (0.62, -0.28, 1.88), (-0.62, 0.42, 1.96), 0.058, 0.042)
+        body.cyl("rustic_steel", (-0.12, sy, 1.52), (-0.06, sy, 1.52), 0.155, 8, caps=False)
+    # Two parallel guides rise over the brass shells into the feed cover.
+    for sx in (-1, 1):
+        guides = [(sx * 0.236, y, z) for y, z in [(-1.06, 1.75), (0.04, 1.775),
+                                                 (0.49, 2.001), (1.04, 2.06)]]
+        for p0, p1 in zip(guides, guides[1:]):
+            body.beam("rustic_steel", p0, p1, 0.085, 0.058)
+    body.cyl("iron", (-0.745, 0.94, 2.034), (0.745, 0.94, 2.034), 0.065, 8)
 
     # Compact recessed curved dark-steel circular turret pit (`y = -2.07`).
     ry, zr = -2.07, 1.9
@@ -1318,69 +1466,18 @@ def build_artillery_wagon():
     body.ring("iron", (0.0, ry, 1.76), (0.0, ry, zr), 1.08, 0.78, 24)
     body.cyl("black", (0.0, ry, 1.50), (0.0, ry, 1.62), 0.80, 22)
     _bolt_ring(body, (0.0, ry, zr), Z, 0.96, 16, r=0.026, mat="rustic_steel")
-    # Side blister with spoked handwheel & rear marker lights.
-    body.cyl("gunmetal", (-0.96, -1.35, 1.48), (-0.96, -1.35, 1.88), 0.19, 12)
-    body.ring("rustic_steel", (-0.96, -1.35, 1.90), (-0.96, -1.35, 1.94), 0.14, 0.11, 12)
+    # A short stanchion carries the handwheel to the left of the ring.
+    body.box("iron", (-0.865, -1.35, 1.43), (0.354, 0.309, 0.144), bevel=0.016)
+    body.cyl("gunmetal", (-0.96, -1.35, 1.48), (-0.96, -1.35, 1.88), 0.19, 10)
+    body.ring("rustic_steel", (-0.96, -1.35, 1.90), (-0.96, -1.35, 1.94), 0.14, 0.11, 10)
+    body.cyl("iron", (-0.96, -1.35, 1.86), (-0.96, -1.35, 1.965), 0.042, 7)
     for k in range(3):
         a = tau * k / 3
         body.beam("rustic_steel", (-0.96, -1.35, 1.92),
                   (-0.96 + 0.12 * cos(a), -1.35 + 0.12 * sin(a), 1.92), 0.018, 0.018)
     _slab(body, "black", 0.72, -3.14, 1.50, 0.96, -2.84, 1.72, bevel=0.02)
 
-    # Compact curved cast-steel cannon carriage + long tapered howitzer barrel (`anim_turret_head`).
-    head = m.part("anim_turret_head", pivot=ARTILLERY_PIVOTS["anim_turret_head"], axis=Z, motion=None)
-    k = 1.18
-    # Slewing rim & two side red marker pips.
-    head.ring("gunmetal", (0.0, ry, zr), (0.0, ry, zr + 0.12), 0.79 * k, 0.61 * k, 22)
-    for a_deg in (20, 160, 200, 340):
-        ar = radians(a_deg)
-        _sphere(head, "signal_red", (0.76 * k * cos(ar), ry + 0.76 * k * sin(ar), zr + 0.14),
-                0.044, segs=6, rings=3)
-    # Recessed inner turret pit floor ring.
-    head.cyl("charcoal", (0.0, ry, zr + 0.02), (0.0, ry, zr + 0.14), 0.61 * k, 18)
-
-    # Compact curved cast-steel side trunnion cheeks & rounded breech block.
-    zc = zr + 0.80 * k
-    _slab(head, "gunmetal", -0.34 * k, ry - 0.48 * k, zr + 0.18,
-          0.34 * k, ry + 0.24 * k, zc + 0.16 * k, bevel=0.06)
-    _slab(head, "iron", -0.26 * k, ry - 0.70 * k, zc - 0.24 * k,
-          0.26 * k, ry - 0.24 * k, zc + 0.22 * k, bevel=0.05)
-    for sx in (-1.0, 1.0):
-        head.cyl("gunmetal", (sx * 0.34 * k, ry - 0.05 * k, zc),
-                 (sx * 0.48 * k, ry - 0.05 * k, zc), 0.21 * k, 12)
-        head.cyl("rustic_steel", (sx * 0.47 * k, ry - 0.05 * k, zc),
-                 (sx * 0.54 * k, ry - 0.05 * k, zc), 0.10 * k, 8)
-        # Signature curved copper hydraulic coil hose behind breech (matches ref-east/south/3q!).
-        _curved_pipe(head, "rustic_copper", [
-            (sx * 0.26 * k, ry - 0.52 * k, zc + 0.12 * k),
-            (sx * 0.46 * k, ry - 0.68 * k, zc - 0.12 * k),
-            (sx * 0.50 * k, ry - 0.44 * k, zr + 0.30),
-        ], 0.036 * k, n=6, bend_r=0.08, bend_steps=2)
-    _sphere(head, "gunmetal", (0.28 * k, ry - 0.44 * k, zc + 0.24 * k), 0.115 * k, segs=8, rings=4)
-    head.cyl("iron", (-0.18 * k, ry - 0.30 * k, zc + 0.16 * k),
-             (-0.18 * k, ry - 0.30 * k, zc + 0.36 * k), 0.08 * k, 8)
-
-    # Thick long tapered steel howitzer barrel with crisp matte-black recoil slot near mid-barrel!
-    elev = radians(21.0)
-    d = (0.0, cos(elev), sin(elev))
-    perp = (0.0, -sin(elev), cos(elev))
-    root = (0.0, ry - 0.05 * k, zc + 0.04 * k)
-    # Breech & collared trunnion ring.
-    head.cyl("iron", add(root, mul(d, -0.42 * k)), add(root, mul(d, 0.56 * k)), 0.22 * k, 16)
-    head.cyl("gunmetal", add(root, mul(d, 0.50 * k)), add(root, mul(d, 0.72 * k)), 0.245 * k, 16)
-    # Thick tapered steel outer jacket.
-    head.cyl("rustic_steel", add(root, mul(d, 0.70 * k)), add(root, mul(d, 1.98)), 0.195, 18, r2=0.172)
-    # Crisp matte-black recoil slot / cutout band near mid-barrel (matches ref-north/east/south/west/3q!).
-    head.cyl("black", add(root, mul(d, 1.94)), add(root, mul(d, 2.52)), 0.175, 18, r2=0.164)
-    # Long smooth tapered upper steel barrel tube extending to muzzle.
-    head.cyl("rustic_steel", add(root, mul(d, 2.50)), add(root, mul(d, 4.18)), 0.160, 18, r2=0.138)
-    head.cyl("gunmetal", add(root, mul(d, 4.08)), add(root, mul(d, 4.28)), 0.156, 18)
-    head.cyl("black", add(root, mul(d, 4.26)), add(root, mul(d, 4.31)), 0.105, 12)
-    # Twin compact recoil recuperators tucked under barrel root.
-    for sx in (-1.0, 1.0):
-        off = add((sx * 0.20, 0.0, 0.0), mul(perp, -0.22))
-        head.cyl("iron", add(add(root, off), mul(d, 0.08)), add(add(root, off), mul(d, 1.02)), 0.064, 10)
-        head.cyl("rustic_chrome", add(add(root, off), mul(d, 0.99)), add(add(root, off), mul(d, 1.48)), 0.042, 8)
+    _wagon_gun(m, ry, zr)
     return m
 
 
@@ -1409,9 +1506,18 @@ def build_infinity_cargo_wagon():
         ], 0.042, n=6, bend_r=0.06, bend_steps=2)
     _slab(body, "iron", -0.96, -3.12, 0.96, 0.96, 3.12, 1.12)
 
-    # Main 3-bay chamfered dark-gunmetal steel boxcar body (NO glowing bright magenta!).
+    # Main 3-bay chamfered dark-gunmetal steel boxcar body (NO glowing bright magenta!): a tub with a
+    # dark hold; the roof halves and the shoulders are the doors, folded by the client towards their
+    # origin on the shoulder's edge (as tools/models/vehicles.py's cargo wagon).
     car_sec = _mirrored_xz([(1.00, 1.10), (1.00, 1.46), (0.44, 2.15)])
-    _extrude_xz(body, "tarnish", car_sec, -3.00, 3.00)
+    doors = {sx: m.part(n, pivot=INFINITY_CARGO_PIVOTS[n], axis=Y, motion=None)
+             for sx, n in ((-1.0, "anim_door_wagon_w"), (1.0, "anim_door_wagon_e"))}
+    _slab(body, "tarnish", -1.00, -3.00, 1.10, 1.00, 3.00, 1.18)
+    _slab(body, "charcoal", -0.96, -3.00, 1.17, 0.96, 3.00, 1.21)
+    for sx in (-1.0, 1.0):
+        _slab(body, "charcoal", min(sx * 0.95, sx * 1.00), -3.00, 1.18, max(sx * 0.95, sx * 1.00), 3.00, 1.46)
+    for y0, y1 in ((-3.00, -2.91), (-1.11, -0.93), (0.93, 1.11), (2.91, 3.00)):
+        _extrude_xz(body, "charcoal", car_sec, y0, y1)
 
     # Sloped end bulkheads, protruding rounded buffer bellows housing, ladders & warm corner lights.
     for sy in (-1.0, 1.0):
@@ -1439,22 +1545,26 @@ def build_infinity_cargo_wagon():
                           (0.0, sy, 0.0), width=0.26, rung_step=0.28, mat="rustic_steel")
 
     # 3 recessed bays: deeply ribbed corrugated steel roof hatches + clamping straps + side doors!
-    band_sec = _mirrored_xz([(1.045, 1.08), (1.045, 1.48), (0.46, 2.21)])
     for k in range(3):
         y0 = -2.92 + k * 2.00
         y1 = -1.12 + k * 2.00
-        # Recessed dark roof hatch well & thick raised steel perimeter frame.
-        _slab(body, "charcoal", -0.40, y0 + 0.12, 2.13, 0.40, y1 - 0.12, 2.19)
+        # Dark door plates under the thick raised steel perimeter frame.
+        for sx, door in doors.items():
+            _slab(door, "charcoal", min(sx * 0.01, sx * 0.42), y0, 2.12, max(sx * 0.01, sx * 0.42), y1, 2.17)
+            door.beam("tarnish", (sx * 0.705, y0, 1.79), (sx * 0.705, y1, 1.79), 0.87, 0.04, up=(sx * 0.776, 0.0, 0.63))
         for dx in (-0.38, 0.38):
             _slab(body, "iron", dx - 0.045, y0 + 0.10, 2.15, dx + 0.045, y1 - 0.10, 2.23)
         for dy in (y0 + 0.12, y1 - 0.12):
             _slab(body, "iron", -0.42, dy - 0.045, 2.15, 0.42, dy + 0.045, 2.23)
         # Longitudinal corrugated roof ribs running along Y inside each bay.
         for rx in (-0.25, -0.10, 0.10, 0.25):
-            _slab(body, "rib", rx - 0.048, y0 + 0.18, 2.18, rx + 0.048, y1 - 0.18, 2.225)
+            _slab(doors[-1.0 if rx < 0 else 1.0], "rib", rx - 0.048, y0 + 0.18, 2.18, rx + 0.048, y1 - 0.18, 2.225)
         # 2 signature raised curved transverse clamping straps over the roof hatch ribs.
         for sy_pos in (y0 + 0.44, y1 - 0.44):
-            _extrude_xz(body, "gunmetal", band_sec, sy_pos - 0.042, sy_pos + 0.042)
+            for sx, door in doors.items():
+                door.beam("gunmetal", (sx * 0.02, sy_pos, 2.19), (sx * 0.45, sy_pos, 2.19), 0.084, 0.05)
+                door.beam("gunmetal", (sx * 0.45, sy_pos, 2.19), (sx * 1.03, sy_pos, 1.475), 0.084, 0.05,
+                          up=(sx * 0.776, 0.0, 0.63))
 
         # Sloped ribbed steel side doors + vertical locking bars + subtle muted purple accent stripe!
         for sx in (-1.0, 1.0):
@@ -1462,7 +1572,7 @@ def build_infinity_cargo_wagon():
             for t in (0.18, 0.40, 0.62, 0.84):
                 px = sx * (1.00 - (1.00 - 0.44) * t)
                 pz = 1.46 + (2.15 - 1.46) * t
-                body.beam("rib", (px + sx * 0.022, y0 + 0.12, pz),
+                doors[sx].beam("rib", (px + sx * 0.022, y0 + 0.12, pz),
                           (px + sx * 0.022, y1 - 0.12, pz), 0.072, 0.038, up=(sx * 0.72, 0.0, 0.69))
             # Lower heavy framed recessed side door panel in dark gunmetal/iron.
             _slab(body, "iron", min(sx * 0.995, sx * 1.050), y0 + 0.12, 1.12,

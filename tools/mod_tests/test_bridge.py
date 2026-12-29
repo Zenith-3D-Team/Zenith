@@ -5,6 +5,7 @@
     python3 tools/mod_tests/test_bridge.py --list
     python3 tools/mod_tests/test_bridge.py --only 22_eprops_parts --timings
     python3 tools/mod_tests/test_bridge.py --area sched,mp --timings
+    python3 tools/mod_tests/test_bridge.py --shard 2/6 [--binary]
 
 Lupa embeds Lua 5.2, the version Factorio uses. The fake API raises on unknown keys like the
 real one, so wrong property reads show up here instead of as an in-game crash.
@@ -14,7 +15,10 @@ from __future__ import annotations
 import argparse
 import ast
 import fnmatch
+import functools
+import json
 import pathlib
+import re
 import sys
 import time
 
@@ -22,54 +26,89 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import bridge_harness  # noqa: E402
-
 BRIDGE_AREAS: dict[str, tuple[str, ...]] = {
     "world": (
         "01_world_belts_inserters", "08_fresh_worlds_link", "19_world_sounds",
         "22_eprops_parts", "53_alt_now", "53_pip_area", "57_cliff_destroy", "57_turret_color",
         "68_fg_cache_resume", "72_bridge_034_machines_events", "73_bridge_034_streaming_inval",
-        "74_bridge_034_corrective_events",
+        "74_bridge_034_corrective_events", "78_display_panel", "79_shared_revs", "80_rev_extra_events", "79_event_sounds",
+        "80_team_sight", "81_team_sight_world", "82_team_sight_streams", "83_nests_seen", "94_speakers", "94_speakers_peers",
+        "95_tree_looks",
+        "98_smoke_data", "94_surface_outbox",
+        "84_blasts", "85_remains", "93_building_joins", "96_heat_temperatures", "97_mover_looks", "99_far_shore",
+        "108_platform_delete", "112_second_look_world",
+        "84_save_back", "92_opt_in_lists", "93_machine_state", "93_new_worlds", "94_wire_connectors", "96_combinators_mines", "99_pipe_gui_closed",
+        "97_combinator_two_clients", "100_train_stop_lights", "103_frozen_cells", "104_status_icons", "106_worms_beacons", "107_stickers",
+        "109_chart_gate", "113_walls_constants", "123_planes", "115_version_step", "116_mod_drawings", "117_every_client",
+        "91_module_lookups", "91_chart_join", "91_two_client_chart", "91_world_facts", "92_save_name", "99_thruster_fluids",
     ),
     "gameplay": (
-        "02_walking_combat_mining", "03_research_circuits_map", "04_ui_logistics_space",
+        "02_walking_combat_mining", "03_research_circuits_map", "04_ui_logistics_space", "92_own_hub_window",
         "05_gear_console_audit", "10_regression_bugs", "13_train_stop_picks", "18_*",
-        "50_remote_drive_guard", "53_pip_area", "57_turret_color", "59_belt_v2_spaceage",
+        "50_remote_drive_guard", "53_pip_area", "57_turret_color", "59_belt_v2_spaceage", "91_hands_rules", "90_blast_marks",
+        "99_map_planning", "84_blasts", "85_remains", "84_save_back", "89_hands_keep_items", "90_hand_craft_counts",
+        "92_recipe_chances", "99_permissions", "101_signal_index", "91_paste_modes", "93_ending", "93_food_icons",
+        "94_queue_order_clients", "95_mod_settings", "97_surface_conditions", "102_mod_shortcuts", "103_super_decon_loaders",
+        "105_trunks_corpses", "107_chat_lines", "110_second_look_commands", "114_reach_goal",
+        "91_books_by_number", "91_whose_trash", "91_replace_keeps_items", "93_only_what_changed",
+        "93_requests_and_schedules", "93_save_back_seats", "93_paste_keeps_items", "95_big_books",
+        "95_planner_filter_update", "95_ui_machines", "96_long_lists", "99_mod_alerts", "124_lnet_quality_missing", "125_disco_science", "126_section_delete_shifted", "127_old_radar_lists", "95_vehicle_equipment_requests", "96_carriage_ghosts", "96_other_mods_items",
+        "96_vehicle_ghosts", "119_schedule_edits", "92_played_in_factorio",
+        "96_vehicle_ghosts", "97_craftable_dirty", "98_kept_objects", "99_wall_fight",
+        "118_cancel_and_mine", "119_quickbar_quality", "120_hit_fx_swept", "122_old_client_note",
+        "123_capsules_two_players",
     ),
     "belts": (
         "06_belt_sim_core", "07_belt_sim_switches", "13_belts_ups_budget", "15_splitter_fixes",
         "20_belt_graph_sleep", "23_far_static", "24_belt_fullsim_*", "25_belt_fullsim_*",
         "26_belt_fullsim_*", "27_belt_fullsim_*", "33_*", "34_belt_bytes", "42_belt_group_sum",
         "43_belt_group_read", "44_belt_bridge_gating", "45_belt_walk_prio", "47_hand_puts",
-        "48_split_quiet", "49_cert_reads", "51_belt_pace", "56_belt_edge_flow", "70_belt_logic_viewer",
-        "57_belt_mach_anchor", "58_belt_v2_perf_r2", "59_belt_v2_spaceage", "62_belt_actors_index", "63_ug_geom_cache",
-        "64_team_b_queues", "65_scan_chunk_idx", "66_anchor_chest_and_prod", "67_pflow_shadow_and_skip",
+        "48_split_quiet", "49_cert_reads", "51_belt_pace", "56_belt_edge_flow", "56_edge_flow_end", "70_belt_logic_viewer",
+        "57_belt_mach_anchor", "58_belt_v2_perf_r2", "59_belt_v2_spaceage", "62_belt_actors_index", "63_ug_geom_cache", "63_loader_geom_cache",
+        "64_team_b_queues", "65_scan_chunk_idx", "66_anchor_chest_and_prod", "67_pflow_shadow_and_skip", "81_loader_shape_early_pick",
         "70_det_split_optin", "71_bridge_034_belts_splitters", "72_bridge_034_machines_events",
         "73_bridge_034_streaming_inval", "74_bridge_034_corrective_events", "75_bridge_budgets", "76_launch_session",
-        "77_bridge_proportionality",
+        "77_bridge_proportionality", "83_belt_playback", "84_hand_counts", "87_splitter_ahead", "87_told_again",
+        "91_module_lookups", "92_anchor_queue",
+        "99_belt_join*",
+        "77_bridge_proportionality", "83_belt_playback", "84_hand_counts", "61_split_hrun_cert", "84_split_turns", "85_cert_view", "85_view_turn",
+        "86_view_pace", "87_splitter_screen", "88_bre_flood", "91_module_lookups", "91_anchor_view", "122_belts_after",
     ),
     "sched": (
+        "60_sched_craft_swing", "91_anchor_view",
         "34_belt_sched", "35_belt_sched_mach", "36_belt_sched_loader", "36_two_peer_sched",
         "37_sched_shed_lean", "38_sched_plain_reads", "39_belt_sched_noread",
         "40_belt_sched_mach_noread", "41_belt_sched_loader_noread", "46_belt_sched_world",
         "49_cert_reads", "57_belt_mach_anchor", "62_belt_actors_index", "64_team_b_queues", "66_anchor_chest_and_prod",
         "72_bridge_034_machines_events", "74_bridge_034_corrective_events", "75_bridge_budgets",
-        "77_bridge_proportionality",
+        "77_bridge_proportionality", "92_anchor_queue",
     ),
-    "robots": ("09_robots_resp_ups", "12_robots_ins_mov_budget", "14_robot_sched", "69_obs_share"),
+    "robots": ("09_robots_resp_ups", "12_robots_ins_mov_budget", "14_robot_sched", "69_obs_share", "121_robots_home",
+               "122_robot_cargo_jump", "123_robot_hidden_speed"),
     "budget": (
         "10_gc_churn_ups", "11_budget_core_ups", "12_robots_ins_mov_budget",
         "13_belts_ups_budget", "20_event_gated_polling", "29_mp_floor_split_idle",
         "51_belt_pace", "52_gc_short", "58_belt_v2_perf_r2", "68_fg_cache_resume", "69_obs_share",
-        "73_bridge_034_streaming_inval", "74_bridge_034_corrective_events", "75_bridge_budgets",
+        "73_bridge_034_streaming_inval", "74_bridge_034_corrective_events", "75_bridge_budgets", "99_pollution_spread",
+        "73_bridge_034_streaming_inval", "74_bridge_034_corrective_events", "75_bridge_budgets", "94_pace",
+        "84_blasts", "85_remains", "84_split_turns", "85_cert_view", "85_view_turn", "88_bre_flood", "99_map_planning", "91_anchor_view", "99_luatick_ammo", "99_luatick_movers",
     ),
     "mp": (
         "16_two_peer_determinism", "21_status_other_clients", "26_belt_fullsim_mp",
         "28_two_client_inserters", "29_mp_floor_split_idle", "30_gov_pressure",
         "31_gov_wire", "32_relay_mux", "36_two_peer_sched",
         "71_bridge_034_belts_splitters", "72_bridge_034_machines_events", "74_bridge_034_corrective_events",
+        "80_team_sight", "81_team_sight_world", "82_team_sight_streams", "83_nests_seen", "91_own_character_back", "95_who_plays", "91_chart_join", "99_roboport_cells_peers", "99_z_join_in_step", "99_z_join_trains", "99_z_join_inserters",
+        "99_belt_join*",
+        "80_team_sight", "81_team_sight_world", "82_team_sight_streams", "83_nests_seen", "94_speakers_peers",
+        "95_tree_looks", "94_pace", "94_pace_peers", "84_blasts", "85_remains", "99_map_planning",
+        "99_permissions", "107_chat_lines", "93_ending", "93_new_worlds", "94_queue_order_clients", "97_combinator_two_clients",
+        "109_chart_gate", "112_second_look_world", "115_version_step", "117_every_client",
+        "91_own_character_back", "95_who_plays", "91_chart_join", "91_two_client_chart", "92_played_in_factorio",
+        "79_shared_revs", "80_rev_extra_events",
     ),
-    "qol": ("17_live_inserter_radius", "18_*", "19_world_sounds", "22_eprops_parts", "53_alt_now", "57_cliff_destroy"),
+    "qol": ("17_live_inserter_radius", "18_*", "19_world_sounds", "22_eprops_parts", "53_alt_now", "57_cliff_destroy",
+            "91_big_copy"),
 }
 
 # Standalone slices that reuse Python test classes/helpers from earlier standalone slices.
@@ -83,6 +122,11 @@ SLICE_REQUIRES: dict[str, tuple[str, ...]] = {
     "44_belt_bridge_gating": ("34_belt_sched", "35_belt_sched_mach", "36_belt_sched_loader"),
     "46_belt_sched_world": ("34_belt_sched", "35_belt_sched_mach", "36_belt_sched_loader"),
     "47_hand_puts": ("35_belt_sched_mach",),
+    "109_chart_gate": ("82_team_sight_streams",),
+    "91_chart_join": ("16_two_peer_determinism",),
+    "99_belt_join": ("34_belt_sched", "35_belt_sched_mach"),
+    "99_belt_join_alone": ("34_belt_sched", "35_belt_sched_mach"),
+    "99_belt_join_options": ("34_belt_sched", "35_belt_sched_mach"),
 }
 
 
@@ -111,6 +155,18 @@ def _starts_fresh(src: str) -> bool:
     return "fresh_world(" in src
 
 
+@functools.lru_cache(maxsize=None)
+def slice_files() -> list[pathlib.Path]:
+    """The slices by number: a slice may go on in the world of the one before it, and as text 102_ comes before 10_."""
+    found = (HERE / "bridge_world").glob("[0-9][0-9]*_*.py")
+    return sorted(found, key=lambda p: (int(re.match(r"\d+", p.stem)[0]), p.stem))
+
+
+@functools.lru_cache(maxsize=None)
+def _fresh(path: pathlib.Path) -> bool:
+    return _starts_fresh(path.read_text(encoding="utf-8"))
+
+
 def _areas_for(stem: str) -> list[str]:
     return [area for area, patterns in BRIDGE_AREAS.items() if any(fnmatch.fnmatch(stem, pat) for pat in patterns)]
 
@@ -134,36 +190,13 @@ def _chain_root(slices: list[pathlib.Path], fresh_flags: dict[str, bool], idx: i
     return slices[0].stem
 
 
-def resolve_slices(
-    all_slices: list[pathlib.Path],
-    only_patterns: list[str] | None = None,
-    area_names: list[str] | None = None,
-) -> tuple[list[pathlib.Path], list[str], list[str]]:
-    """Return (ordered_slices_to_run, explicitly_selected_stems, auto_included_prereq_stems)."""
-    if area_names:
-        unknown = [a for a in area_names if a not in BRIDGE_AREAS]
-        if unknown:
-            raise SystemExit(f"unknown bridge area(s): {', '.join(unknown)} (valid: {', '.join(sorted(BRIDGE_AREAS))})")
-    if not only_patterns and not area_names:
-        stems = [p.stem for p in all_slices]
-        return list(all_slices), stems, []
-
-    area_patterns = [pat for a in (area_names or []) for pat in BRIDGE_AREAS[a]]
-    fresh_flags = {p.stem: _starts_fresh(p.read_text(encoding="utf-8")) for p in all_slices}
+def _resolve(all_slices: list[pathlib.Path], chosen: list[str]) -> list[str]:
+    """The chosen slices and every one they need: the world they go on in, and helpers; in the suite's order."""
+    fresh_flags = {p.stem: _fresh(p) for p in all_slices}
     by_stem = {p.stem: p for p in all_slices}
     index_of = {p.stem: i for i, p in enumerate(all_slices)}
-
-    selected: list[str] = []
-    for p in all_slices:
-        hit_only = bool(only_patterns) and _match_only(p.stem, only_patterns)
-        hit_area = bool(area_patterns) and any(fnmatch.fnmatch(p.stem, pat) for pat in area_patterns)
-        if hit_only or hit_area:
-            selected.append(p.stem)
-    if not selected:
-        raise SystemExit("no bridge_world slices matched --only / --area (use --list to inspect slices)")
-
-    needed: set[str] = set(selected)
-    queue = list(selected)
+    needed: set[str] = set(chosen)
+    queue = list(chosen)
     while queue:
         stem = queue.pop(0)
         for req in SLICE_REQUIRES.get(stem, ()):
@@ -180,13 +213,141 @@ def resolve_slices(
                 if fresh_flags[prev_stem]:
                     break
 
+    return [p.stem for p in all_slices if p.stem in needed]
+
+
+def resolve_slices(
+    all_slices: list[pathlib.Path],
+    only_patterns: list[str] | None = None,
+    area_names: list[str] | None = None,
+) -> tuple[list[pathlib.Path], list[str], list[str]]:
+    """Return (ordered_slices_to_run, explicitly_selected_stems, auto_included_prereq_stems)."""
+    if area_names:
+        unknown = [a for a in area_names if a not in BRIDGE_AREAS]
+        if unknown:
+            raise SystemExit(f"unknown bridge area(s): {', '.join(unknown)} (valid: {', '.join(sorted(BRIDGE_AREAS))})")
+    if not only_patterns and not area_names:
+        stems = [p.stem for p in all_slices]
+        return list(all_slices), stems, []
+
+    area_patterns = [pat for a in (area_names or []) for pat in BRIDGE_AREAS[a]]
+
+    selected: list[str] = []
+    for p in all_slices:
+        hit_only = bool(only_patterns) and _match_only(p.stem, only_patterns)
+        hit_area = bool(area_patterns) and any(fnmatch.fnmatch(p.stem, pat) for pat in area_patterns)
+        if hit_only or hit_area:
+            selected.append(p.stem)
+    if not selected:
+        raise SystemExit("no bridge_world slices matched --only / --area (use --list to inspect slices)")
+
+    needed = set(_resolve(all_slices, selected))
     ordered = [p for p in all_slices if p.stem in needed]
     prereqs = [p.stem for p in ordered if p.stem not in set(selected)]
     return ordered, selected, prereqs
 
 
+BINARY_KINDS_PART = "13_belts_ups_budget"  # its shard checks that every binary kind came: its group's slices make them all
+UPS_TESTS = "bridge_ups_tests"  # run_bridge_ups_tests() below, run after the slices
+
+# Seconds each part takes (`--timings`, the plain run, on the owner's PC; GitHub's machine takes near five times as long),
+# from one second up: only to give the shards about the same work. A part that isn't here counts as one second; update it when `check.py`'s shards drift apart.
+PART_SECONDS: dict[str, float] = {
+    "01_world_belts_inserters": 1.5, "02_walking_combat_mining": 4.4, "03_research_circuits_map": 1.8,
+    "04_ui_logistics_space": 3.0, "05_gear_console_audit": 1.4, "06_belt_sim_core": 4.3, "07_belt_sim_switches": 4.5,
+    "08_fresh_worlds_link": 3.3, "09_robots_resp_ups": 1.7, "16_two_peer_determinism": 1.6, "23_far_static": 2.2,
+    "24_belt_fullsim_bands": 4.7, "25_belt_fullsim_load": 5.5, "26_belt_fullsim_mp": 2.0, "30_gov_pressure": 5.6,
+    "33_split_far_crossing": 1.2, "33_split_release": 1.2, "34_belt_sched": 6.0, "35_belt_sched_mach": 5.6,
+    "36_belt_sched_loader": 6.2, "36_two_peer_sched": 18.6, "37_sched_shed_lean": 2.9, "38_sched_plain_reads": 8.7,
+    "39_belt_sched_noread": 4.3, "40_belt_sched_mach_noread": 5.4, "41_belt_sched_loader_noread": 2.7,
+    "44_belt_bridge_gating": 3.6, "46_belt_sched_world": 8.2, "47_hand_puts": 7.7, "48_split_quiet": 9.2,
+    "49_cert_reads": 2.4, "52_gc_short": 3.8, "56_belt_edge_flow": 13.1, "56_edge_flow_end": 4.9, "58_belt_v2_perf_r2": 1.6,
+    "60_sched_craft_swing": 2.3, "61_split_hrun_cert": 1.2, "67_pflow_shadow_and_skip": 1.8, "70_det_split_optin": 1.1,
+    "71_bridge_034_belts_splitters": 1.4, "72_bridge_034_machines_events": 1.5, "73_bridge_034_streaming_inval": 2.2,
+    "74_bridge_034_corrective_events": 1.2, "77_bridge_proportionality": 5.4, "80_rev_extra_events": 3.2,
+    "80_team_sight": 1.6, "81_team_sight_world": 1.1, "82_team_sight_streams": 5.9, "83_belt_playback": 14.3,
+    "84_blasts": 1.8, "84_hand_counts": 1.4, "85_remains": 2.4, "85_view_turn": 14.7, "87_splitter_ahead": 2.3,
+    "87_told_again": 6.6, "91_anchor_view": 1.2, "91_big_copy": 2.2, "91_chart_join": 2.6, "91_own_character_back": 1.9,
+    "92_anchor_queue": 2.8, "92_played_in_factorio": 2.2, "93_machine_state": 3.0, "93_new_worlds": 2.0,
+    "93_requests_and_schedules": 1.8, "93_save_back_seats": 1.1, "94_pace": 3.5, "94_pace_peers": 3.0,
+    "94_speakers_peers": 15.3, "95_tree_looks": 2.9, "95_who_plays": 10.4, "99_belt_join": 31.8, "99_belt_join_alone": 40.5,
+    "99_belt_join_options": 30.0, "99_far_shore": 5.3, "99_map_planning": 1.9, "99_pollution_spread": 2.4,
+    "99_z_join_in_step": 20.6, "99_z_join_trains": 1.1, "103_frozen_cells": 1.9, "106_worms_beacons": 1.5,
+    "108_platform_delete": 5.3, "109_chart_gate": 4.0, "112_second_look_world": 1.6,
+}
+
+
+def shard_units(all_slices: list[pathlib.Path]) -> list[tuple[str, ...]]:
+    """The suite's parts in groups that must run in one process, in order: a slice that goes on in the world of the one
+    before it stays with it. Every part is in one group."""
+    groups: list[list[str]] = []
+    for path in all_slices:
+        if groups and not _fresh(path):
+            groups[-1].append(path.stem)
+        else:
+            groups.append([path.stem])
+    return [*(tuple(g) for g in groups), (UPS_TESTS,)]
+
+
+def _helpers(parts: list[str]) -> set[str]:
+    """The slices whose Python helpers these parts use, and those they use."""
+    out: set[str] = set()
+    queue = list(parts)
+    while queue:
+        new = set(SLICE_REQUIRES.get(queue.pop(), ())) - out
+        out |= new
+        queue += new
+    return out
+
+
+def needed_before(all_slices: list[pathlib.Path], parts: list[str]) -> list[str]:
+    """The slices these parts need run before them and aren't among them: the ones whose world they go on in, and helpers."""
+    slices = [s for s in parts if s != UPS_TESTS]
+    return [s for s in _resolve(all_slices, slices) if s not in parts] if slices else []
+
+
+def deal(all_slices: list[pathlib.Path], parts: list[str], n: int) -> list[list[str]]:
+    """Chosen parts in at most n runs of about the same length; what needs the same slices before it stays together."""
+    def seconds(some: list[str]) -> float:
+        return sum(PART_SECONDS.get(s, 1.0) for s in [*some, *needed_before(all_slices, some)])
+
+    groups = [[s for s in g if s in parts] for g in shard_units(all_slices)]
+    out: list[list[str]] = [[] for _ in range(n)]
+    for group in sorted((g for g in groups if g), key=lambda g: (-seconds(g), g)):
+        min(out, key=lambda o: seconds([*o, *group])).extend(group)
+    return [o for o in out if o]
+
+
+def shards(all_slices: list[pathlib.Path], n: int) -> list[tuple[list[str], list[str]]]:
+    """Each of n shards: (its parts, the slices it runs besides, only for their helpers: they are another shard's parts).
+    The longest group first, always to the shard that is the shortest with it."""
+    def seconds(parts) -> float:
+        return sum(PART_SECONDS.get(s, 1.0) for s in parts)
+
+    order = {p.stem: i for i, p in enumerate(all_slices)}
+    own: list[list[str]] = [[] for _ in range(n)]
+    for group in sorted(shard_units(all_slices), key=lambda g: (-seconds(g), g)):
+        i = min(range(n), key=lambda k: seconds({*own[k], *group} | _helpers([*own[k], *group])))
+        own[i] += group
+
+    def in_order(parts) -> list[str]:
+        return sorted(parts, key=lambda s: order.get(s, len(order)))
+
+    return [(in_order(parts), in_order(_helpers(parts) - set(parts))) for parts in own]
+
+
+def _parse_shard(raw: str) -> tuple[int, int]:
+    try:
+        i, n = (int(v) for v in raw.split("/"))
+    except ValueError:
+        i, n = 0, 0
+    if not 1 <= i <= n:
+        raise SystemExit(f"--shard {raw!r}: expected i/n with 1 <= i <= n, such as 2/6")
+    return i, n
+
+
 def _print_list(all_slices: list[pathlib.Path]) -> None:
-    fresh_flags = {p.stem: _starts_fresh(p.read_text(encoding="utf-8")) for p in all_slices}
+    fresh_flags = {p.stem: _fresh(p) for p in all_slices}
     width = max(len(p.stem) for p in all_slices)
     print(f"bridge_world slices ({len(all_slices)} total); areas: {', '.join(sorted(BRIDGE_AREAS))}\n")
     for i, p in enumerate(all_slices):
@@ -198,6 +359,8 @@ def _print_list(all_slices: list[pathlib.Path]) -> None:
         else:
             dep = f"needs {_chain_root(all_slices, fresh_flags, i)}..{stem}"
         print(f"  {stem:<{width}}  [{areas:<16}]  {dep}")
+
+
 def run_bridge_ups_tests(ns: dict) -> None:
     """Unit, parity, and two-peer determinism tests for all 5 bridge UPS optimizations."""
     import json
@@ -934,11 +1097,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ups-only", action="store_true", help="run only the 5 bridge-ups optimization tests")
     ap.add_argument("--only", help="comma-separated slice names, prefixes, or globs")
     ap.add_argument("--area", help=f"comma-separated bridge areas ({', '.join(sorted(BRIDGE_AREAS))})")
+    ap.add_argument("--shard", metavar="I/N", help="run the I-th of N parts of about the same length (all N together: the whole suite)")
+    ap.add_argument("--parts", help="exactly these parts, comma-separated full names, and what they need run before them (check.py)")
     ap.add_argument("--list", action="store_true", help="list all slices, areas, and dependency status")
+    ap.add_argument("--record", metavar="FILE", help="write every check (slice, place, result, text), one a line, for compare_records.py")
     ap.add_argument("--timings", action="store_true", help="print per-slice timings after the run")
     args = ap.parse_args(argv)
+    import bridge_harness  # (here: check.py reads this file's lists with a Python that may lack lupa)
 
-    all_slices = sorted((HERE / "bridge_world").glob("[0-9][0-9]_*.py"))
+    all_slices = slice_files()
     if not all_slices:
         raise RuntimeError("no bridge_world slices found")
 
@@ -948,16 +1115,43 @@ def main(argv: list[str] | None = None) -> int:
 
     only_patterns = [s for s in args.only.split(",") if s.strip()] if args.only else None
     area_names = [s.strip() for s in args.area.split(",") if s.strip()] if args.area else None
+    if (args.shard or args.parts) and (only_patterns or area_names or args.ups_only) or args.shard and args.parts:
+        ap.error("--shard and --parts choose the parts themselves: not with each other, --only, --area or --ups-only")
+    shard: list[str] | None = None
+    shard_helpers: list[str] = []
+    if args.shard:
+        i, n = _parse_shard(args.shard)
+        shard, shard_helpers = shards(all_slices, n)[i - 1]
+    if args.parts:
+        shard = args.parts.split(",")
+        unknown = set(shard) - {p.stem for p in all_slices} - {UPS_TESTS}
+        if unknown:
+            raise SystemExit(f"--parts: no such part: {', '.join(sorted(unknown))}")
+        shard_helpers = needed_before(all_slices, shard)
     filtered = bool(only_patterns or area_names)
     ns = vars(bridge_harness)
     timings: list[tuple[float, str]] = []
 
+    now = [""]
+    recorded: list[str] = []
+    if args.record:
+        def record(ok: bool, what: str) -> None:
+            if now[0]:  # (not a slice that runs only for its helpers)
+                at = sys._getframe(2)
+                recorded.append(json.dumps([now[0], f"{pathlib.Path(at.f_code.co_filename).name}:{at.f_lineno}", ok, str(what)]))
+
+        bridge_harness.record = record
+
     if args.ups_only:
         t0 = time.monotonic()
         run_bridge_ups_tests(ns)
-        timings.append((time.monotonic() - t0, "bridge_ups_tests"))
+        timings.append((time.monotonic() - t0, UPS_TESTS))
     else:
         slices, selected, prereqs = resolve_slices(all_slices, only_patterns, area_names)
+        if shard is not None:
+            slices = [p for p in slices if p.stem in shard or p.stem in shard_helpers]
+            print(f"{'shard ' + args.shard if args.shard else 'chosen parts'}: {', '.join(shard)}"
+                  + (f"; only because those need them: {', '.join(shard_helpers)}" if shard_helpers else ""), flush=True)
         if prereqs:
             print(f"selected {len(selected)} slice(s) + {len(prereqs)} prerequisite(s): {', '.join(prereqs)}", flush=True)
         elif filtered:
@@ -965,16 +1159,21 @@ def main(argv: list[str] | None = None) -> int:
 
         for path in slices:
             t0 = time.monotonic()
+            now[0] = path.stem if path.stem not in shard_helpers else ""
             src = path.read_text(encoding="utf-8")
             exec(compile(src, str(path), "exec"), ns)
+            bridge_harness.check_swallowed(path.stem)
             timings.append((time.monotonic() - t0, path.stem))
 
-        if not filtered:
+        if not filtered and (shard is None or UPS_TESTS in shard):
+            now[0] = UPS_TESTS
             t0 = time.monotonic()
             run_bridge_ups_tests(ns)
-            timings.append((time.monotonic() - t0, "bridge_ups_tests"))
+            bridge_harness.check_swallowed(UPS_TESTS)
+            timings.append((time.monotonic() - t0, UPS_TESTS))
 
-    if bridge_harness.BINARY and not filtered and not args.ups_only:
+    if bridge_harness.BINARY and not filtered and not args.ups_only and not args.parts and (shard is None or BINARY_KINDS_PART in shard):
+        now[0] = "--binary"
         bridge_harness.check(
             {
                 bridge_harness.protocol.KIND_MV,
@@ -984,6 +1183,9 @@ def main(argv: list[str] | None = None) -> int:
             } <= bridge_harness.binary_kinds,
             f"--binary: mv, bs, bfar and rb came as binary frames: kinds {sorted(bridge_harness.binary_kinds)}",
         )
+
+    if args.record:
+        pathlib.Path(args.record).write_text("\n".join(recorded) + "\n", encoding="utf-8")
 
     if args.timings:
         print("\nSlice timings (slowest first):")

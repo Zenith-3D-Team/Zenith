@@ -73,7 +73,10 @@ static func allows(name: String) -> bool:
 ## A refusal the client makes itself: the message, and cannot_build. `wide` true for the refusals W2b
 ## added (silent with `--action-sounds=build`), false for W2's building and reach ones.
 static func refuse(hud, text: String, wide := true) -> void:  # hud: a Node in play, a test's stand-in in rail_avoid_test
-	hud.show_message(text)
+	if hud.has_method("show_refusal"):
+		hud.show_refusal(text)
+	else:
+		hud.show_message(text)
 	refuse_sound(REFUSE, wide, text)
 
 

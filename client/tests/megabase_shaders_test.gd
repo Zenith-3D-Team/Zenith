@@ -40,6 +40,7 @@ func _run_all() -> void:
 	_test_switches_registered()
 	_test_ao_deadzone()
 	_test_volumetrics_and_remote_fog()
+	_test_exploration_mask()
 	_test_contact_shade()
 	_test_lod_common_hill_normal()
 	_test_god_rays_rd_safety_and_texture_uploads()
@@ -118,6 +119,7 @@ func _test_volumetrics_and_remote_fog() -> void:
 	var orig_halfres := GodRays.halfres_enabled
 	var orig_pol_hr := Pollution.halfres_enabled
 	var orig_fog_nt := RemoteFog.use_noise_tex
+	var orig_short := RemoteFog.short_uncharted_fog
 
 	# 1. GodRays half-res SubViewport + composite + fallback.
 	var vp := SubViewport.new()
@@ -210,28 +212,260 @@ func _test_volumetrics_and_remote_fog() -> void:
 		"--volumetrics-halfres=off restores full-res Smog quad")
 
 	# 3. RemoteFog tiled noise texture + ALU fbm fallback.
+	var orig_plain := RemoteFog.plain_uncharted_fog
+	var orig_smooth := RemoteFog.smooth_uncharted_fog
+	var orig_projected := RemoteFog.projected_uncharted_fog
+	RemoteFog.smooth_uncharted_fog = false
+	RemoteFog.projected_uncharted_fog = false
 	RemoteFog.use_noise_tex = true
+	RemoteFog.short_uncharted_fog = false
 	var rf := RemoteFog.new()
 	vp.add_child(rf)
 	var rf_mat := (rf.get_node("RemoteFog") as MeshInstance3D).material_override as ShaderMaterial
 	var nt: Variant = rf_mat.get_shader_parameter("noise_tex")
 	check(nt is Texture2D and (nt as Texture2D).get_width() == 256, "RemoteFog binds 256x256 seamless noise_tex")
 	check(bool(rf_mat.get_shader_parameter("use_noise_tex")) == true, "RemoteFog sets use_noise_tex = true")
+	check(rf_mat.get_shader_parameter("canopy_mist") == true, "default mist uses surface height and weather drift")
+	check(rf_mat.get_shader_parameter("chart_size") == float(RemoteFog.SIZE), "fog sends the chart extent")
+	check(rf_mat.get_shader_parameter("full_chunk_mist") == true, "default ground fade spans one chunk")
+	RemoteFog.short_uncharted_fog = true
+	var compact := RemoteFog.new()
+	vp.add_child(compact)
+	check(compact._material.get_shader_parameter("full_chunk_mist") == false and
+		compact._material.get_shader_parameter("canopy_mist") == true,
+		"short retains the original ground fade and treetop response")
+	RemoteFog.short_uncharted_fog = orig_short
+	RemoteFog.plain_uncharted_fog = true
+	var plain := RemoteFog.new()
+	vp.add_child(plain)
+	check(plain._groves == null and plain._material.get_shader_parameter("canopy_mist") == true,
+		"plain keeps wind and terrain-aware mist without decorative treetops")
+	RemoteFog.plain_uncharted_fog = false
+	RemoteFog.projected_uncharted_fog = true
+	var projected := RemoteFog.new()
+	vp.add_child(projected)
+	check(projected._groves == null and projected._material.get_shader_parameter("canopy_mist") == false and
+		projected._material.get_shader_parameter("wisps") == true, "projected mode retains the ground-plane wisps")
+	RemoteFog.projected_uncharted_fog = false
 	var rf_sh := load("res://shaders/remote_fog.gdshader") as Shader
 	check(rf_sh != null and rf_sh.code.contains("texture(noise_tex") and rf_sh.code.contains("fbm("),
 		"remote_fog.gdshader provides both sampled noise_tex and fbm fallback")
 
 	RemoteFog.use_noise_tex = false
+	RemoteFog.smooth_uncharted_fog = true
 	var rf_old := RemoteFog.new()
 	vp.add_child(rf_old)
 	var rf_old_mat := (rf_old.get_node("RemoteFog") as MeshInstance3D).material_override as ShaderMaterial
 	check(bool(rf_old_mat.get_shader_parameter("use_noise_tex")) == false,
 		"--volumetrics-halfres=off disables noise_tex in RemoteFog")
+	check(rf_old_mat.get_shader_parameter("wisps") == false and rf_old_mat.get_shader_parameter("canopy_mist") == false,
+		"smooth exploration fog keeps broad banks only")
+	RemoteFog.plain_uncharted_fog = orig_plain
+	RemoteFog.smooth_uncharted_fog = orig_smooth
+	RemoteFog.projected_uncharted_fog = orig_projected
 
 	GodRays.halfres_enabled = orig_halfres
 	Pollution.halfres_enabled = orig_pol_hr
 	RemoteFog.use_noise_tex = orig_fog_nt
 	vp.free()
+
+
+class FogWorld extends Node3D:
+	var chunks := {}
+	var surface_index := 1
+
+	func has_ground() -> bool:
+		return true
+
+
+class ChartBridge extends RefCounted:
+	var world_ready := false
+	var lod_supported := false
+
+
+class ChartModel extends RefCounted:
+	var map_chart_same := false
+	var map_chart_preserved := false
+	var map_charts := {}
+	var surface := 1
+	var requests := []
+
+	func shown_surface() -> int:
+		return surface
+
+	func request_map(lo: Vector2i, hi: Vector2i, res: int) -> void:
+		requests.append([lo, hi, res])
+
+
+func _test_exploration_mask() -> void:
+	var dh = load("res://scripts/world/distant_horizon.gd").new()
+	var world := FogWorld.new()
+	var orig_plain := RemoteFog.plain_uncharted_fog
+	var orig_smooth := RemoteFog.smooth_uncharted_fog
+	var orig_projected := RemoteFog.projected_uncharted_fog
+	var orig_old := RemoteFog.old_uncharted_fog
+	var orig_black := RemoteFog.black_uncharted_fog
+	RemoteFog.plain_uncharted_fog = false
+	RemoteFog.smooth_uncharted_fog = false
+	RemoteFog.projected_uncharted_fog = false
+	RemoteFog.old_uncharted_fog = false
+	RemoteFog.black_uncharted_fog = false
+	var orig_muted := RemoteFog.muted_uncharted_fog
+	RemoteFog.muted_uncharted_fog = true
+	var muted := RemoteFog.new()
+	root.add_child(muted)
+	check(muted._material.get_shader_parameter("clear_crowns") == false and
+		muted._grove_material.get_shader_parameter("clear_crowns") == false,
+		"muted restores the previous crowns in both fog passes")
+	muted.free()
+	RemoteFog.muted_uncharted_fog = false
+	var fog := RemoteFog.new()
+	root.add_child(fog)
+	check(fog._material.get_shader_parameter("clear_crowns") == true and
+		fog._grove_material.get_shader_parameter("clear_crowns") == true,
+		"default raises both real and decorative treetop visibility")
+	RemoteFog.muted_uncharted_fog = orig_muted
+	fog.distant_horizon = dh
+	fog.world = world
+	world.chunks[Vector2i(1, 0)] = world
+	var params := RemoteFog.FOG_SHADER.get_shader_uniform_list().map(func(u: Dictionary) -> String: return str(u["name"]))
+	check(params.has("previous_seen") and params.has("exploration") and params.has("horizon") and params.has("wisps"),
+		"exploration and radar variants compile in Godot")
+	# A uniform named size shadows ground_height.gdshaderinc's ivec2 size on Forward+.
+	check(params.has("chart_size") and params.has("canopy_mist") and not params.has("size"),
+		"chart extent cannot shadow the ground-height shader's texture size")
+	var bridge := ChartBridge.new()
+	bridge.world_ready = true
+	fog.await_chart(bridge)
+	fog.update(false, Vector2.ZERO)
+	check(not fog.exploring() and fog.seen(Vector2.ZERO), "a bridge that sends no chart (before 0.3.0) leaves the world uncovered")
+	bridge.lod_supported = true
+	fog.await_chart(bridge)
+	fog.update(false, Vector2.ZERO)
+	check(fog.exploring() and not fog.seen(Vector2.ZERO), "awaiting chart cannot flash ground")
+	var groves := fog._groves
+	check(groves.visible and fog._grove_material.render_priority > fog._material.render_priority,
+		"Nauvis treetops draw over the opaque mist")
+	var batch := groves.multimesh
+	for other in [{"planet": "vulcanus"}, {"surface": "test-lab"}, {"pf": 3}]:
+		fog.reset(other)
+		fog.expect_chart = true
+		fog.update(false, Vector2.ZERO)
+		check(not groves.visible, "Nauvis groves stay off other surfaces")
+	fog.reset({"planet": "nauvis"})
+	fog.expect_chart = true
+	fog.update(false, Vector2.ZERO)
+	check(groves.visible and groves.multimesh == batch, "returning to Nauvis reuses the same grove batch")
+	for bad in [[0, 0, 1, 0, 12, 8], [0, 0, 2, 0, 1, 1], [0, 0, 1.5], [0, "0", 1], [0, 0], {}]:
+		fog.reset({"si": 1, "x": 0, "y": 0, "fog": bad})
+		check(fog._chart_edits.is_empty(), "reject malformed arrival chart without applying any prefix")
+	fog.reset({"si": 2, "x": 0, "y": 0, "fog": [0, 0, 1]})
+	check(fog._chart_edits.is_empty(), "other surfaces cannot seed visibility")
+	fog.reset({"si": 1, "x": -1, "y": 0, "fog": [0.0, -16.0, 1.0, 0.0, 1.0, 1.0]})
+	fog.expect_chart = true
+	fog.update(false, Vector2.ZERO)
+	check(not dh._charted_known and fog.seen(Vector2(32.0, 1.0)) and fog.seen(Vector2(-512.0, 1.0))
+		and not fog.seen(Vector2.ZERO), "verified initial chart works before lodm and uses negative chunk floors")
+	fog.reset()
+	fog.expect_chart = true
+	fog.update(false, Vector2.ZERO)
+	check(not fog.seen(Vector2(32.0, 1.0)), "a legacy welcome does not inherit the previous chart")
+	fog.reset({"si": 1, "x": 0, "y": 0, "fog": [0, 1, 1]})
+	fog.expect_chart = true
+	fog.update(false, Vector2.ZERO)
+	var first := {"t": "lodm", "q": 1, "part": 1, "parts": 2, "w": [[0, -1, 2]]}
+	dh.handle(first)
+	dh.handle(first)
+	fog.update(false, Vector2.ZERO)
+	check(not dh._charted_known and not fog.seen(Vector2.ZERO) and fog.seen(Vector2(32.0, 1.0)),
+		"duplicate chart page cannot reveal a partial map or erase the verified preview")
+	dh.handle({"t": "lodm", "q": 1, "part": 2, "parts": 2, "w": [[-1, -2, 2]]})
+	fog.update(false, Vector2.ZERO)
+	check(fog._image.get_pixelv(Vector2i(1, 0) - fog._origin).r < 0.5,
+		"streamed ground alone must never reveal an uncharted chunk")
+	check(fog.seen(Vector2(-0.1, 0.0)) and not fog.seen(Vector2(32.0, 1.0)),
+		"fog hides unknown objects at the exact edge of a chart run")
+	check(fog._reveal < 1.0 and fog.seen(Vector2(-64.0, -32.0)), "new terrain eases out of mist")
+	check(fog._grove_material.get_shader_parameter("seen_texture") == fog._texture and
+		fog._grove_material.get_shader_parameter("previous_seen") == fog._previous and
+		is_equal_approx(float(fog._grove_material.get_shader_parameter("reveal")), fog._reveal),
+		"groves follow both chart textures and their reveal fade")
+	var rev := fog.exploration_revision
+	fog.update(false, Vector2.ZERO)
+	check(fog.exploration_revision == rev, "stable chart does not upload again")
+	var model := ChartModel.new()
+	fog.model = model
+	var c := Vector2i(1, 0)
+	model.map_charts[c] = null
+	fog.chart_changed(c)
+	# (Charted: chunks -2 and -1 of row -1, -1 of row 0. The character stands in chunk -1, 0.)
+	fog.refresh_frontier(Vector2(-0.5, 0.0), 0.05)
+	check(model.requests.is_empty(), "the bridge gets a moment to explore the chunk just entered")
+	fog.refresh_frontier(Vector2(-0.5, 0.0), 0.1)
+	fog.refresh_frontier(Vector2(-0.5, 0.0), 0.1)
+	check(model.requests == [[Vector2i(-3, -2), Vector2i(1, 2), 32]], "then the ground ahead is asked for once (%s)" % [model.requests])
+	for i in 200:
+		fog.refresh_frontier(Vector2(-0.5, 0.0), 0.1)
+	check(model.requests.size() in [5, 6], "seldom while nothing comes: %d questions in 20 s" % model.requests.size())
+	fog.reveal_radius = 0
+	fog.refresh_frontier(Vector2(-33.0, 0.0), 0.2)
+	check(model.requests[-1] == [Vector2i(-2, 0), Vector2i(-2, 0), 32], "another chunk entered: at once, only what is not explored")
+	var asked: int = model.requests.size()
+	fog.refresh_frontier(Vector2(-0.5, 0.0), 0.2)
+	check(model.requests.size() == asked, "explored ground is not asked for")
+	fog.reveal_radius = 2
+	model.surface = 2
+	model.map_chart_same = true
+	fog.chart_changed(c)
+	fog.update(false, Vector2.ZERO)
+	check(not fog.seen(Vector2(33, 0)), "foreign surface and null charts cannot grant visibility")
+	model.surface = 1
+	fog.chart_changed(c)
+	fog.update(false, Vector2.ZERO)
+	check(fog.seen(Vector2(33, 0)), "same-stamp reply confirms discovery without waiting for a full chart")
+	model.map_chart_same = false
+	fog.chart_changed(c)
+	fog.update(false, Vector2.ZERO)
+	check(not fog.seen(Vector2(33, 0)), "unknown immediately replaces a formerly visible chart")
+	fog.model = null
+	fog.world = null
+	fog.update(true, Vector2.ZERO)
+	check(fog.exploring() and not fog.seen(Vector2(33, 0)), "entering remote view awaits coverage under mist")
+	fog.handle({"t": "cov", "si": 1, "l": [3, 0, 0]})
+	fog.update(true, Vector2.ZERO)
+	check(not fog.exploring() and fog.hiding() and fog.seen(Vector2(100, 1)) and not fog.seen(Vector2.ZERO),
+		"remote radar uses its own visibility")
+	check(not groves.visible, "radar coverage never draws decorative treetops")
+	fog.update(false, Vector2.ZERO, true)
+	check(not groves.visible, "space has no treetops")
+	check(not fog._quad.visible and fog.seen(Vector2.ZERO), "space skips both masks")
+	fog.update(false, Vector2.ZERO)
+	check(fog._reveal == 1.0 and not fog.seen(Vector2(100, 1)), "no blending from radar mask")
+	dh.map_old = true
+	dh._charted = {Vector2i(300, -201): true}
+	fog.update(false, Vector2(9600, -6410))
+	check(groves.visible and groves.multimesh == batch and
+		fog._grove_material.get_shader_parameter("origin_chunk") == Vector2(fog._origin),
+		"the treetop draw follows a chart recenter without rebuilding")
+	check(fog.seen(Vector2(9601, -6410)) and not fog.seen(Vector2.ZERO) and fog._reveal == 1.0,
+		"legacy chart and recentring cannot reuse the previous texture")
+	fog.reset()
+	fog.world = world
+	RemoteFog.black_uncharted_fog = true
+	fog.update(false, Vector2.ZERO)
+	check(not fog.exploring() and fog._quad.visible and fog._image.get_pixelv(c - fog._origin).r > 0.5,
+		"black compatibility still unions loaded ground")
+	RemoteFog.old_uncharted_fog = true
+	fog.update(false, Vector2.ZERO)
+	check(not fog._quad.visible, "old compatibility leaves normal view uncovered")
+	RemoteFog.plain_uncharted_fog = orig_plain
+	RemoteFog.smooth_uncharted_fog = orig_smooth
+	RemoteFog.projected_uncharted_fog = orig_projected
+	RemoteFog.old_uncharted_fog = orig_old
+	RemoteFog.black_uncharted_fog = orig_black
+	fog.free()
+	world.free()
+	dh.free()
 
 
 func _test_contact_shade() -> void:

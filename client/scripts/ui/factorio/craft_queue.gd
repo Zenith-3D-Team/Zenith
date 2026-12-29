@@ -160,6 +160,7 @@ func _show_entry(s: Slot, i: int) -> void:
 		s.set_progress(-1.0)
 	s.set_meta("index", 0 if e.get("predicted", false) else int(e.get("index", i + 1)))
 	s.set_meta("count", int(e.get("count", 1)))
+	s.set_meta("recipe", recipe)
 	s.set_tip("%s (Recipe)" % Kit.recipe_name(recipe), CraftingPanel.recipe_tip_lines(model, r))
 
 
@@ -309,7 +310,7 @@ func _new_slot(_i: int) -> Slot:
 		if shift:
 			n = int(s.get_meta("count", 1))
 		_cancel_at = Time.get_ticks_msec()
-		model.cancel_craft(int(s.get_meta("index", 1)), n)
+		model.cancel_craft(int(s.get_meta("index", 1)), n, str(s.get_meta("recipe", "")))
 	s.clicked.connect(on_click)
 	add_child(s)
 	return s

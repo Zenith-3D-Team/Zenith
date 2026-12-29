@@ -235,6 +235,17 @@ func _test_map_layers_overlays_and_coverage() -> void:
 		"query_electric_rects transforms and batches electric supply areas")
 	var tc: PackedFloat32Array = nat.call("query_turret_circles", Vector2(16, 16), Vector2(40, 40), 2.0, Vector2(200, 200))
 	_check(tc.size() == 3 and is_equal_approx(tc[2], 36.0), "query_turret_circles batches turret circles")
+	# An artillery turret far outside the view whose range's edge crosses it; not one that covers it all or doesn't reach.
+	var ring := func(x: float, r: float) -> int:
+		return int(nat.call("set_chunk_chart", Vector2i(int(x) / 32, 0), true, 0, [["a", x, 16.0, r]]))
+	var far_mask: int = ring.call(576.0, 560.0)
+	var same_mask: int = ring.call(576.0, 560.0)
+	var wider_mask: int = ring.call(576.0, 570.0)
+	ring.call(640.0, 900.0)
+	ring.call(704.0, 560.0)
+	var ac: PackedFloat32Array = nat.call("query_artillery_circles", Vector2(16, 16), Vector2(40, 40), 2.0, Vector2(200, 200))
+	_check(far_mask == 65 and same_mask == 0 and wider_mask == 64 and ac == PackedFloat32Array([1220.0, 100.0, 1140.0]),
+		"A4: artillery ranges: a bit of their own, drawn where their edge crosses the view (%d/%d/%d %s)" % [far_mask, same_mask, wider_mask, ac])
 	var wl: PackedVector2Array = nat.call("query_wire_lines", Vector2(16, 16), Vector2(40, 40), 2.0, Vector2(200, 200))
 	_check(wl.size() == 2, "query_wire_lines returns segment endpoints")
 
@@ -258,6 +269,17 @@ func _test_map_layers_overlays_and_coverage() -> void:
 	# (0,2) is covered -> splits [-2..2] into [-2,-1] (len 2) and [1,2] (len 2)
 	_check(runs == PackedInt32Array([-2, 2, 2, 1, 2, 2]),
 		"compute_unseen_runs merges consecutive unseen chunks and splits on covered chunks (%s)" % [runs])
+	# A roboport of a very wide radius (40,000 tiles) covers without a list of every chunk.
+	var t_wide := Time.get_ticks_usec()
+	nat.call("set_coverage", [], true, false, PackedInt32Array([0, 0, 0, 40000 * 256]))
+	var wide_us := Time.get_ticks_usec() - t_wide
+	var wide_runs: PackedInt32Array = nat.call("compute_unseen_runs", Vector2i(-4, 0), Vector2i(4, 4), Vector2(900, 900), false, 112.0, true)
+	_check(wide_runs.is_empty() and wide_us < 200000, "a wide roboport covers in %d us (%s)" % [wide_us, wide_runs])
+	# An ingredient amount over 32 bits is held at the largest one.
+	var wide_recipe: Array = [{"name": "w", "hand": true, "server_craftable": -1, "ingredients": [["iron-plate", 1 << 32]]}]
+	nat.call("set_recipes_table", wide_recipe)
+	_check((nat.call("compute_craftable_counts", {"iron-plate": 5}, 1 << 30) as PackedInt32Array)[0] == 0,
+		"an ingredient amount over 32 bits: none craftable")
 	var s_near1 := int(nat.call("near_coverage_sig", Vector2(10, 10), 112.0))
 	var s_near2 := int(nat.call("near_coverage_sig", Vector2(500, 500), 112.0))
 	_check(s_near1 != s_near2, "near_coverage_sig changes as character moves")

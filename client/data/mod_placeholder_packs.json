@@ -1,0 +1,151 @@
+{
+	"note": "Zenith's unofficial placeholder model packs (addon_recommend.gd), all in one repository. published: known to be out when this Zenith was made, so offered without asking GitHub (placeholder_check.gd); true only once download_url exists. A pack that isn't out yet then says published false itself.",
+	"download_url": "https://github.com/Zenith-3D-Team/Zenith-Mod-Models/releases/latest",
+	"published": false,
+	"packs": [
+		{
+			"id": "cargo-ships-models",
+			"name": "Cargo Ships Models (placeholder)",
+			"mods": [
+				"cargo-ships",
+				"cargo-ships-graphics",
+				"cargo-ships-oil-rig",
+				"cargo-ships-floating-electric-pole"
+			],
+			"mod_titles": [
+				"Cargo Ships",
+				"Cargo Ships",
+				"Cargo Ships",
+				"Cargo Ships"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/cargo-ships",
+				"https://mods.factorio.com/mod/cargo-ships-graphics",
+				"https://mods.factorio.com/mod/cargo-ships-oil-rig",
+				"https://mods.factorio.com/mod/cargo-ships-floating-electric-pole"
+			],
+			"mod_authors": [
+				"schnurrebutz (rude_grass)",
+				"schnurrebutz (rude_grass)",
+				"robot256",
+				"robot256"
+			]
+		},
+		{
+			"id": "fluid-must-flow-models",
+			"name": "Fluid Must Flow Models (placeholder)",
+			"mods": [
+				"FluidMustFlow"
+			],
+			"mod_titles": [
+				"Fluid Must Flow"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/FluidMustFlow"
+			],
+			"mod_authors": [
+				"Linver, Krastor and raiguard"
+			]
+		},
+		{
+			"id": "flare-stack-models",
+			"name": "Flare Stack Models (placeholder)",
+			"mods": [
+				"Flare Stack"
+			],
+			"mod_titles": [
+				"Flare Stack"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/Flare%20Stack"
+			],
+			"mod_authors": [
+				"GotLag, pepoluan and others"
+			]
+		},
+		{
+			"id": "aircraft-models",
+			"name": "Aircraft Models (placeholder)",
+			"mods": [
+				"Aircraft",
+				"Aircraft-space-age"
+			],
+			"mod_titles": [
+				"Aircraft",
+				"Aircraft"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/Aircraft",
+				"https://mods.factorio.com/mod/Aircraft-space-age"
+			],
+			"mod_authors": [
+				"Thomasnotused (copyright Stifling_Bossness)",
+				"MeteorSwarm (copyright Nicholas Gower)"
+			]
+		},
+		{
+			"id": "ks-power-models",
+			"name": "KS Power Models (placeholder)",
+			"mods": [
+				"KS_Power"
+			],
+			"mod_titles": [
+				"KS Power"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/KS_Power"
+			],
+			"mod_authors": [
+				"Klonan"
+			]
+		},
+		{
+			"id": "mining-drones-models",
+			"name": "Mining Drones Models (placeholder)",
+			"mods": [
+				"Mining_Drones"
+			],
+			"mod_titles": [
+				"Mining Drones"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/Mining_Drones"
+			],
+			"mod_authors": [
+				"Klonan"
+			]
+		},
+		{
+			"id": "helicopter-models",
+			"name": "Helicopter Models (placeholder)",
+			"mods": [
+				"HelicopterRevival"
+			],
+			"mod_titles": [
+				"HelicopterRevival"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/HelicopterRevival"
+			],
+			"mod_authors": [
+				"kumpuu, twilightthepony, TheKingJo and contributors"
+			]
+		},
+		{
+			"id": "krastorio-2-models",
+			"name": "Krastorio 2 Models (placeholder)",
+			"mods": [
+				"Krastorio2"
+			],
+			"mod_titles": [
+				"Krastorio 2"
+			],
+			"mod_urls": [
+				"https://mods.factorio.com/mod/Krastorio2"
+			],
+			"mod_authors": [
+				"Krastor, Linver and raiguard"
+			]
+		}
+	]
+}

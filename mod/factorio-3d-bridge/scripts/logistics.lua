@@ -13,6 +13,7 @@ local rate = require("scripts.rate")
 local robots = require("scripts.robots")
 local perf = require("scripts.perf")
 local tracker = require("scripts.tracker")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -218,6 +219,13 @@ local function logistic_mode(e)
   if t == "spider-vehicle" then
     return "requester"
   end
+  if t == "car" then
+    local ok_s, secs = pcall(function() return e.get_logistic_sections() end)
+    if ok_s and secs then
+      return "requester"
+    end
+    return nil
+  end
   if t ~= "logistic-container" then
     return nil
   end
@@ -337,7 +345,7 @@ local function signature(state)
     parts[#parts + 1] = table.concat(r, ":")
   end
   for _, sec in ipairs(state.sec or {}) do
-    parts[#parts + 1] = table.concat({ sec.i, sec.g, sec.on, sec.m, sec.man, #sec.f }, "/")
+    parts[#parts + 1] = table.concat({ sec.i, sec.g, sec.on, sec.m, sec.man, sec.n, #sec.f }, "/")
     for _, f in ipairs(sec.f) do
       parts[#parts + 1] = table.concat(f, ":")
     end
@@ -392,6 +400,17 @@ function M.set_char_section(cmd)
   send_character(c, false)
 end
 
+-- {}: the group popup asks, on opening in the character's window, what each group holds (`lgd`). Not part of `clog`:
+-- it walks every group's members, and a `clog` goes with no window open.
+function M.lg_info()
+  local c = puppet.get()
+  if not c then
+    return
+  end
+  local ok, groups = pcall(function() return c.force.get_logistic_groups() end)
+  transport.send_reliable({ t = "lgd", lgd = ok and space.group_details(c.force, groups) or {} })
+end
+
 -- {c = [r, g, b]}: the character's colour, and its player's (and chat colour) when a player
 -- plays it.
 function M.set_char_color(cmd)
@@ -410,6 +429,10 @@ function M.set_char_color(cmd)
     return puppet.refuse_any("Can't set the colour: " .. tostring(err))
   end
   local okp, p = pcall(function() return c.player end)
+  -- A character of no player's: which one was coloured and how, for the one after its death (puppet.lua).
+  if not (okp and p) then
+    storage.f3d.own_color = { u = c.unit_number, r = color.r, g = color.g, b = color.b }
+  end
   if okp and p then
     pcall(function()
       p.color = color
@@ -433,6 +456,15 @@ function M.send_color(c, force)
   local rgb = { math.floor((col.r or 0) * 255 + 0.5), math.floor((col.g or 0) * 255 + 0.5), math.floor((col.b or 0) * 255 + 0.5) }
   local sig = table.concat(rgb, ",")
   local s = storage.f3d
+  -- A character no player has coloured says black; Factorio draws it, and the turrets, in its force's colour.
+  if sig == "0,0,0" and not (s.own_color and s.own_color.u == c.unit_number) then
+    local okp, player = pcall(function() return c.player end)
+    local okf, own = pcall(function() return c.force.color end)
+    if not (okp and player) and okf and own then
+      rgb = { math.floor((own.r or 0) * 255 + 0.5), math.floor((own.g or 0) * 255 + 0.5), math.floor((own.b or 0) * 255 + 0.5) }
+      sig = table.concat(rgb, ",")
+    end
+  end
   if force or sig ~= s.ccol_sig then
     s.ccol_sig = sig
     transport.send_reliable({ t = "ccol", c = rgb })
@@ -491,7 +523,7 @@ local function robot_cargo(s, r)
   local found = world.surface().find_entities_filtered({
     area = { { f.x - r, f.y - r }, { f.x + r, f.y + r } }, type = types, limit = MAX_ROBOTS,
   })
-  for _, robot in pairs(found) do
+  for _, robot in pairs(teams.only(found, true)) do
     local inventory = robot.get_inventory(index)
     local stack = inventory and inventory[1]
     if robot.unit_number and stack and stack.valid_for_read then
@@ -518,7 +550,7 @@ function M.tick()
   end
   local t = game.tick
   if t % CHARACTER_INTERVAL == 0 then
-    local gate = perf.on("event_gate")
+    local gate = perf.gate_waits()
     local unlocked = false
     if gate and not s.clog_has_point then
       local ok, has = pcall(function() return c.force.character_logistic_requests end)
@@ -535,11 +567,18 @@ function M.tick()
     local p = c.position
     local si = c.surface.index
     local skip_ln = false
+    -- (event_gate_exact: the network is read every time; unchanged counts wait for the idle interval to go again.)
+    local exact = perf.on("event_gate") and perf.on("event_gate_exact")
+    local hush = false
     if perf.on("event_gate") and s.ln_idle and s.ln_tick and s.ln_si == si
         and t - s.ln_tick < NETWORK_IDLE_INTERVAL then
       local dx, dy = p.x - (s.ln_x or p.x), p.y - (s.ln_y or p.y)
       if dx * dx + dy * dy < 1 then
-        skip_ln = true
+        if exact then
+          hush = true
+        else
+          skip_ln = true
+        end
       end
     end
     if skip_ln then
@@ -551,7 +590,12 @@ function M.tick()
       s.ln_tick = t
       s.ln_x, s.ln_y, s.ln_si = p.x, p.y, si
       s.ln_idle = (not info) or (info.log[1] == info.log[2] and info.con[1] == info.con[2])
-      transport.send_now(info and { t = "ln", id = info.id, log = info.log, con = info.con } or { t = "ln", id = 0 })
+      local sig = exact and (info and table.concat({ info.id, info.log[1], info.log[2], info.con[1], info.con[2] }, ":")
+        or "0") or nil
+      if not (hush and sig == s.ln_sig and t - (s.ln_sent_tick or 0) < NETWORK_IDLE_INTERVAL) then
+        s.ln_sig, s.ln_sent_tick = sig, t
+        transport.send_now(info and { t = "ln", id = info.id, log = info.log, con = info.con } or { t = "ln", id = 0 })
+      end
     end
   end
   if not robots.active() and rate.due("rc", CARGO_INTERVAL) then
@@ -586,6 +630,7 @@ local MEMBER_POINTS = {
   ["space-platform-hub"] = "space_platform_hub_requester",
   ["character"] = "character_requester",
   ["spider-vehicle"] = "spidertron_requester",
+  ["car"] = "car_requester",
 }
 
 local function count(list)
@@ -661,11 +706,15 @@ local function sum_entity_requests(e, pt, acc)
               local amt = math.max(0, math.floor((tonumber(f.min) or 0) * mult + 0.5))
               if amt > 0 then
                 local key = name .. "/" .. q
+                local cmp = space.normalize_comparator(v.comparator)
                 local rec = acc[key]
                 if rec then
                   rec[2] = rec[2] + amt
+                  if rec[4] ~= cmp then
+                    rec[4] = "="
+                  end
                 else
-                  acc[key] = { name, amt, q }
+                  acc[key] = { name, amt, q, cmp }
                 end
               end
             end
@@ -687,6 +736,30 @@ local function chest_item_count(e, item, q)
   end
   local ok3, cnt = pcall(function() return inv.get_item_count({ name = item, quality = q }) end)
   return (ok3 and type(cnt) == "number") and cnt or 0
+end
+
+local COMPARE = {
+  [">"] = function(a, b) return a > b end,
+  ["<"] = function(a, b) return a < b end,
+  ["\226\137\165"] = function(a, b) return a >= b end, -- ≥
+  ["\226\137\164"] = function(a, b) return a <= b end, -- ≤
+  ["\226\137\160"] = function(a, b) return a ~= b end, -- ≠
+}
+
+-- How many of `item` in `have` ("item/quality" -> count) a request of quality `q` and comparator `cmp` takes.
+local function matching_count(have, item, q, cmp)
+  local test = COMPARE[cmp]
+  local wanted = test and prototypes.quality[q]
+  if not wanted then
+    return have[item .. "/" .. q] or 0
+  end
+  local n = 0
+  for name, quality in pairs(prototypes.quality) do
+    if test(quality.level, wanted.level) then
+      n = n + (have[item .. "/" .. name] or 0)
+    end
+  end
+  return n
 end
 
 local function trim_list(list, cap)
@@ -857,7 +930,7 @@ function M.network(cmd)
 
   local req = {}
   for key, r in pairs(req_acc) do
-    local missing = math.max(0, r[2] - (have_map[key] or 0))
+    local missing = math.max(0, r[2] - matching_count(have_map, r[1], r[3], r[4]))
     local rec = { r[1], r[2], missing }
     if r[3] ~= "normal" then
       rec[4] = r[3]

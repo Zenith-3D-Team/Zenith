@@ -31,6 +31,9 @@ from PIL import Image
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tools"))
 import factorio_install  # noqa: E402
+import frame_cap  # noqa: E402
+import owner_game  # noqa: E402
+import own_server  # noqa: E402
 import safe_delete  # noqa: E402
 
 EXE = pathlib.Path(factorio_install.exe())
@@ -70,17 +73,23 @@ def folder(name, mods, space_age=False):
     return h
 
 
+def note_of(h):
+    """Beside the run's folder, not in it: folder() empties the folder."""
+    h = pathlib.Path(h)
+    return own_server.note_path(h.parent, "factorio_reference-" + h.name)
+
+
 def stop(h):
-    marker = str(h).replace("'", "''")
-    ps = ("Get-CimInstance Win32_Process -Filter \"Name='factorio.exe'\" | "
-          f"Where-Object {{ $_.CommandLine -like '*{marker}*' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}")
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+    """Only a game this tool noted it started (tools/own_server.py), never one picked by its folder's name."""
+    own_server.stop(note_of(h))
     time.sleep(2)
 
 
 def factorio(h, *args, cwd_bin=True, **kw):
-    return subprocess.Popen([str(EXE), "--config", str(h / "config.ini"), "--mod-directory", str(h / "mods")] + list(args),
+    p = owner_game.open_window([str(EXE), "--config", str(h / "config.ini"), "--mod-directory", str(h / "mods")] + list(args),
                             cwd=str(EXE.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
+    own_server.record(note_of(h), p.pid)
+    return p
 
 
 def make_save():
@@ -119,7 +128,7 @@ def factorio_pictures(save, daytimes, gleba):
     return refs
 
 
-def zenith_pictures(save, looks, daytimes, extra):
+def zenith_pictures(save, looks, daytimes, extra, cap):
     scene = ROOT / "tools" / "look" / "zenith-look-scene"
     h = folder("server", [scene, ROOT / "mod" / "factorio-3d-bridge"])
     copy = WORK / "server.zip"
@@ -146,7 +155,7 @@ def zenith_pictures(save, looks, daytimes, extra):
                         # Zenith's defaults, not this PC's own settings (brightness, saturation...)
                         f"--settings-file={WORK / 'settings.cfg'}"] + extra
                 with open(WORK / f"zenith-{look}{tag(d)}.log", "w", encoding="utf-8", errors="ignore") as out:
-                    c = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
+                    c = owner_game.open_window(cap.apply(args), stdout=out, stderr=subprocess.STDOUT)
                     deadline = time.time() + 120
                     while time.time() < deadline and c.poll() is None and not dest.exists():
                         time.sleep(1)
@@ -154,6 +163,7 @@ def zenith_pictures(save, looks, daytimes, extra):
                     if c.poll() is None:
                         c.kill()
                     c.wait(timeout=30)
+                log("  " + cap.result(log=WORK / f"zenith-{look}{tag(d)}.godot.log"))
                 if dest.exists():
                     shots[(look, d)] = dest
                 else:
@@ -256,6 +266,7 @@ def main():
     ap.add_argument("--daytimes", default=",".join(str(d) for d in DAYTIMES),
                     help="the times of day to compare (any of %s)" % (DAYTIMES,))
     ap.add_argument("--gleba", action="store_true", help="with Space Age on, picture Gleba's ground through its dusk too")
+    frame_cap.add_argument(ap, "look")
     a = ap.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     looks = [s for s in a.looks.split(",") if s]
@@ -278,7 +289,7 @@ def main():
                      if (WORK / f"zenith-{k}{tag(d)}.png").exists()}
         else:
             log("Zenith's pictures:", ", ".join(looks))
-            shots = zenith_pictures(save, looks, daytimes, a.zenith_arg)
+            shots = zenith_pictures(save, looks, daytimes, a.zenith_arg, frame_cap.choose("look", a.fps_cap))
     finally:
         if added and appid.exists():
             appid.unlink()

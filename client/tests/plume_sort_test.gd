@@ -21,8 +21,8 @@ func _fill(plumes: MachinePlumes, n: int, rng: RandomNumberGenerator) -> void:
 	var t_now: float = plumes._sim_time
 	for i in n:
 		var life := rng.randf_range(2.0, 8.0)
-		var kind := rng.randi_range(0, 2)
-		var style := 0.0 if kind == 0 else (0.66 if kind == 1 else 0.9)
+		var kind := rng.randi_range(0, 3)
+		var style: float = [0.0, 0.66, 0.9, MachinePlumes.STYLE_SOURCE][kind]
 		var basis := Basis(Vector3(0.3, 1.0, life), Vector3(rng.randf_range(-0.5, 0.5), rng.randf_range(0.2, 1.5), rng.randf_range(-0.5, 0.5)),
 			Vector3(rng.randf_range(0.0, 1.0), rng.randf_range(0.0, 0.3), 0.0))
 		var origin := Vector3(rng.randf_range(-60.0, 60.0), rng.randf_range(0.0, 6.0), rng.randf_range(-60.0, 60.0))

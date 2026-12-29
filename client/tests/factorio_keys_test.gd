@@ -78,6 +78,7 @@ func _initialize() -> void:
 	_refresh_from_main()
 	_debug_line()
 	_old_keys()
+	_missing_hotkeys()
 	print("FACTORIO KEYS FAILS: %d" % _fails)
 	quit(1 if _fails > 0 else 0)
 
@@ -88,24 +89,24 @@ func _report() -> void:
 	var text := "\n".join(_config(["toggle-driving=TAB", "move-up=UP", "move-up-alternative=KP_8", "rotate-alternative=SHIFT + ALT + T",
 		"next-weapon=", "pipette=mouse-button-3", "shoot-selected=CONTROL + mouse-button-1",
 		"larger-terrain-building-area-alternative=SHIFT + ALT + mouse-wheel-up", "move-up-controller=controller-dpup",
-		"zoom-out=CONTROL + J", "copy=CONTROL + SHIFT + C", "toggle-console=GRAVE"]))
+		"zoom-out=CONTROL + J", "copy=CONTROL + SHIFT + C", "toggle-console=GRAVE", "debug-toggle-atlas-gui=CONTROL + K"]))
 	var r: Dictionary = FactorioKeys.report(text)
 	var keys: Dictionary = r["keys"]
 	_check(keys == {"enter_vehicle": [KEY_TAB, -1], "move_up": [KEY_UP, KEY_KP_8], "rotate": [-1, KEY_T | KEY_MASK_SHIFT | KEY_MASK_ALT],
-		"next_gun": [0, -1], "copy": [KEY_C | KEY_MASK_CTRL | KEY_MASK_SHIFT, -1], "toggle_console": [KEY_QUOTELEFT, -1],
+		"next_gun": [0, -1], "copy": [KEY_C | KEY_MASK_CTRL | KEY_MASK_SHIFT, -1], "toggle_console": [KEY_QUOTELEFT, -1], "zoom_out": [KEY_J | KEY_MASK_CTRL, -1],
 		"toggle_map": [KEY_TAB, KEY_M]},
 		"config.ini's set lines become Zenith's keys over its \"; \" defaults (Map's Tab and M from them): %s" % [keys])
 	_check(r["defaults"] == [["toggle-map", "toggle_map", 0, KEY_TAB], ["toggle-map-alternative", "toggle_map", 1, KEY_M]],
 		"defaults lists the \"; \" lines taken: a set line for the slot, a controller line or another section's leave theirs out: %s" % [r["defaults"]])
 	var copied: Array = r["copied"]
-	_check(copied.size() == 7 and copied.has(["next-weapon", "next_gun", 0, 0]),
+	_check(copied.size() == 8 and copied.has(["next-weapon", "next_gun", 0, 0]),
 		"copied lists each set line taken, a cleared one as 0: %s" % [copied])
 	var why := {}
 	for s in r["skipped"]:
 		why[str(s[0])] = str(s[2])
 	_check(why.size() == 5 and why["pipette"].contains("mouse button") and why["shoot-selected"].contains("mouse button")
 		and why["larger-terrain-building-area-alternative"].contains("wheel") and why["move-up-controller"].contains("controller")
-		and why["zoom-out"].contains("no key"), "skipped lists mouse buttons, the wheel, controller lines and controls Zenith hasn't: %s" % [why])
+		and why["debug-toggle-atlas-gui"].contains("no key"), "skipped lists mouse buttons, the wheel, controller lines and controls Zenith hasn't: %s" % [why])
 	_check(FactorioKeys.report("")["keys"].is_empty() and FactorioKeys.report("[controls]\n; move-up=W\n")["copied"].is_empty(),
 		"no file: nothing; only defaults: nothing copied")
 	var only: Dictionary = FactorioKeys.report("[controls]\r\n; move-up=W\r\n; move-up-alternative=\r\n; pipette=mouse-button-3\r\n;comment\r\n")
@@ -441,7 +442,7 @@ const PLAYER_SET := ["move-up=E", "move-down=D", "move-left=S", "move-right=F", 
 	"logistic-networks="]
 ## The set lines above Zenith can't follow, and why (a word of factorio_keys.gd's reason).
 const PLAYER_SKIPPED := {"pipette": "mouse button", "shoot-selected": "mouse button", "larger-terrain-building-area": "wheel",
-	"zoom-out": "no key", "zoom-in-alternative": "no key", "move-up-controller": "controller", "flip-horizontal": "doesn't know"}
+	"move-up-controller": "controller", "flip-horizontal": "doesn't know"}
 
 ## settings.cfg exactly as Zenith 0.2.1's own code (release 833f2cf4's settings.gd) wrote it for a player with
 ## the config.ini above who then changed, in Zenith's Settings > Controls: Enter/leave vehicle's key to G,
@@ -590,12 +591,12 @@ func _player() -> void:
 	var text: String = load("res://scripts/menu/settings_window.gd").copy_report_text(r)
 	# Keys as Factorio shows them, skipped lines by Zenith's control names (Factorio's where Zenith has none).
 	var name_of := func(a: String) -> String: return ControlsInfo.name_of(a)
-	_check(text.contains("Copied (29):") and text.contains("Not copied (7):")
+	_check(text.contains("Copied (31):") and text.contains("Not copied (5):")
 		and text.contains("  %s: Middle-click (a mouse button" % name_of.call("pipette"))
 		and text.contains("  %s: Control + Left-click (a mouse button" % name_of.call("shoot_cursor"))
 		and text.contains("  %s: Shift + Alt + Mouse wheel up (the mouse wheel" % name_of.call("larger_tile_area"))
 		and text.contains("  %s (controller): controller-dpup" % name_of.call("move_up"))
-		and text.contains("  zoom-out: Control + J (Zenith has no key") and text.contains("  %s: AC_BACK (a key Zenith" % name_of.call("flip_horizontal"))
+		and text.contains("  %s: Control + J\n" % name_of.call("zoom_out")) and text.contains("  %s: AC_BACK (a key Zenith" % name_of.call("flip_horizontal"))
 		and text.contains("  %s: `\n" % name_of.call("toggle_console")) and text.contains("  %s: Control + Shift + C\n" % name_of.call("copy"))
 		and text.contains("  %s: Caps Lock\n" % name_of.call("clear_cursor")) and text.contains("  %s (alternative): Numpad 1\n" % name_of.call("quickbar_1"))
 		and not text.contains("QuoteLeft") and not text.contains("Kp ") and text.contains("put back to Factorio's: 4")
@@ -886,6 +887,68 @@ func _old_keys() -> void:
 	FactorioKeys.test_config = ""
 	Settings.set_value("factorio", "use_factorio_keys", false)
 	Settings.apply_bindings()
+
+
+## Factorio's controls Zenith had no key for: their names and keys from config.ini, the built-in defaults
+## without one, 0.2.2's with the switch, and a key the player saved on another control kept by it.
+func _missing_hotkeys() -> void:
+	var dir := _dir.path_join("missing")
+	var ini := dir.path_join("config.ini")
+	Settings.path = dir.path_join("settings.cfg")
+	Settings._loaded = false
+	Controls.old_defaults_override = 0
+	Settings.set_value("factorio", "use_factorio_keys", false)
+	Settings.apply_bindings()
+	var ctrl_shift_z := KEY_Z | KEY_MASK_CTRL | KEY_MASK_SHIFT
+	var keys := {"toggle_trains": KEY_O, "give_artillery_remote": KEY_T | KEY_MASK_ALT, "give_discharge_remote": KEY_Y | KEY_MASK_ALT,
+		"give_spidertron_remote": KEY_A | KEY_MASK_ALT, "toggle_rail_layer": KEY_G, "open_logistics": KEY_F1,
+		"open_character_info": KEY_F2, "open_crafting": KEY_F3, "increase_ui_scale": KEY_KP_ADD | KEY_MASK_CTRL,
+		"decrease_ui_scale": KEY_KP_SUBTRACT | KEY_MASK_CTRL, "reset_ui_scale": KEY_KP_0 | KEY_MASK_CTRL}
+	for action in keys:
+		_check(Settings.keys_for(action)[0] == keys[action] and _fires(keys[action], action),
+			"no config.ini: %s on Factorio's %s: %s" % [action, Settings.key_text(keys[action]), Settings.keys_for(action)])
+	_check(_fires(ctrl_shift_z, "redo") and _fires(KEY_Y | KEY_MASK_CTRL, "redo") and not _fires(ctrl_shift_z, "undo"), "redo: Ctrl+Y and Ctrl+Shift+Z")
+	Controls.old_defaults_override = 1
+	Settings.apply_bindings()
+	_check(Settings.keys_for("toggle_rail_layer") == [KEY_R | KEY_MASK_ALT, 0] and Settings.keys_for("increase_ui_scale") == [KEY_EQUAL | KEY_MASK_CTRL, 0]
+		and Settings.keys_for("reset_ui_scale") == [KEY_0 | KEY_MASK_CTRL, 0], "Zenith 0.2.2's keys: the rail layer on Alt+R, the UI scale on Ctrl+=, -, 0")
+	_check(_fires(KEY_F1, "toggle_help") and _fires(KEY_F2, "toggle_factoriopedia") and not _fires(KEY_F1, "open_logistics")
+		and not _fires(KEY_F2, "open_character_info") and _all_clashes().is_empty(), "Zenith 0.2.2's keys: F1 the help, F2 Factoriopedia")
+	Controls.old_defaults_override = 0
+	Settings.apply_bindings()
+	_check(Settings.keys_for("toggle_help") == [0, 0] and Settings.keys_for("toggle_factoriopedia") == [0, 0]
+		and Settings.bindable_actions().has("toggle_help") and Settings.bindable_actions().has("toggle_factoriopedia"),
+		"the help and Factoriopedia have no key by default and can be bound")
+
+	# Every one read from config.ini, those Factorio leaves unbound too, and named in Factorio's groups.
+	var set_lines: Array = ["open-trains-gui=F7", "controller-gui-logistics-tab=F9", "controller-gui-character-tab=F10", "controller-gui-crafting-tab=F11", "give-artillery-targeting-remote=ALT + 1", "give-discharge-defense-remote=ALT + 2",
+		"give-spidertron-remote=ALT + 3", "give-blueprint-book=ALT + 4", "next-active-quick-bar=PAGEUP", "previous-active-quick-bar=PAGEDOWN"]
+	for i in range(1, 11):
+		set_lines.append("quick-bar-button-%d-secondary=CONTROL + %d" % [i, i % 10])
+	_write(ini, ["[controls]"] + set_lines)
+	var r: Dictionary = FactorioKeys.report(FileAccess.get_file_as_string(ini))
+	_check((r["skipped"] as Array).is_empty() and (r["copied"] as Array).size() == set_lines.size(), "none of them skipped: %s" % [r["skipped"]])
+	for c in r["copied"]:
+		_check(Settings.bindable_actions().has(c[1]) and ControlsInfo.ACTIONS.has(c[1]), "%s is a control in Settings" % c[1])
+	_check(r["keys"].get("quickbar_secondary_10") == [KEY_0 | KEY_MASK_CTRL, -1] and ControlsInfo.group_of("quickbar_secondary_10") == "Quickbar"
+		and ControlsInfo.name_of("next_quickbar") == "Next active quickbar" and ControlsInfo.name_of("toggle_trains") == "Toggle train overview",
+		"the second row's keys and Factorio's names")
+
+	# A key the player saved on a control of their own stays that control's; the new default gives way to it.
+	Settings.set_value("controls", "camera_left", "O,Alt+T")
+	Settings._loaded = false
+	Settings.apply_bindings()
+	_check(_fires(KEY_O, "camera_left") and not _fires(KEY_O, "toggle_trains") and not _fires(KEY_T | KEY_MASK_ALT, "give_artillery_remote")
+		and Settings.conflicts("camera_left", KEY_O).is_empty() and _fires(KEY_Y | KEY_MASK_ALT, "give_discharge_remote"),
+		"a saved O keeps turning the camera: %s" % [Settings.keys_for("toggle_trains")])
+	Settings.bind_slot("toggle_trains", 0, KEY_O)
+	_check(_fires(KEY_O, "toggle_trains") and Settings.conflicts("camera_left", KEY_O) == ["toggle_trains"], "bound to O by hand it is, and shown as a clash")
+	Settings.bind("toggle_trains", [])
+	Settings.bind("camera_left", [])
+	_check(_fires(KEY_O, "toggle_trains") and _fires(KEY_T | KEY_MASK_ALT, "give_artillery_remote") and _all_clashes().is_empty(),
+		"the saved binding reset: O is the train overview's again")
+	Settings.bind("toggle_trains", [])
+	Controls.old_defaults_override = -1
 
 
 ## Run with -- --keys-defaults=old: the switch on for this run although settings.cfg says off, and shown so.

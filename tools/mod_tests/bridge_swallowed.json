@@ -1,0 +1,1973 @@
+{
+"about": "Calls and keys the mod's files (not the belt files) ask for in a pcall and fake_factorio.lua refuses, from before the watch (bridge_harness.py): not looked at yet, most of them answered by the game. Take a line out when the fake answers it; add none.",
+"yet": [
+[
+"[string \"<python>\"]",
+"LuaItemStack doesn't contain key ammo"
+],
+[
+"[string \"<python>\"]",
+"LuaTechnologyPrototype doesn't contain key research_trigger"
+],
+[
+"alerts.lua",
+"attempt to index field '?' (a nil value)"
+],
+[
+"alt_mode.lua",
+"LuaEntity (entity-ghost) doesn't contain key filter_slot_count"
+],
+[
+"alt_mode.lua",
+"LuaEntity (entity-ghost) doesn't contain key get_recipe"
+],
+[
+"alt_mode.lua",
+"LuaEntity (loader) doesn't contain key filter_slot_count"
+],
+[
+"alt_mode.lua",
+"LuaEntity (logistic-container) doesn't contain key filter_slot_count"
+],
+[
+"alt_mode.lua",
+"LuaEntity (logistic-container) doesn't contain key get_logistic_sections"
+],
+[
+"alt_mode.lua",
+"LuaEntity (mining-drill) doesn't contain key filter_slot_count"
+],
+[
+"alt_mode.lua",
+"defines.inventory doesn't contain key assembling_machine_modules"
+],
+[
+"building.lua",
+"LuaEntity (assembling-machine) doesn't contain key insert_plan"
+],
+[
+"building.lua",
+"LuaEntity (assembling-machine) doesn't contain key loader_type"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key color"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key enable_logistics_while_moving"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key entity_label"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key get_logistic_sections"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (car) doesn't contain key vehicle_automatic_targeting_parameters"
+],
+[
+"building.lua",
+"LuaEntity (cargo-wagon) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (cargo-wagon) doesn't contain key loader_type"
+],
+[
+"building.lua",
+"LuaEntity (entity-ghost) doesn't contain key belt_to_ground_type"
+],
+[
+"building.lua",
+"LuaEntity (entity-ghost) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (entity-ghost) doesn't contain key orientation"
+],
+[
+"building.lua",
+"LuaEntity (lamp) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (lamp) doesn't contain key insert_plan"
+],
+[
+"building.lua",
+"LuaEntity (lamp) doesn't contain key loader_type"
+],
+[
+"building.lua",
+"LuaEntity (locomotive) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (locomotive) doesn't contain key insert_plan"
+],
+[
+"building.lua",
+"LuaEntity (locomotive) doesn't contain key loader_type"
+],
+[
+"building.lua",
+"LuaEntity (spider-vehicle) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (spider-vehicle) doesn't contain key insert_plan"
+],
+[
+"building.lua",
+"LuaEntity (straight-rail) doesn't contain key get_recipe"
+],
+[
+"building.lua",
+"LuaEntity (straight-rail) doesn't contain key insert_plan"
+],
+[
+"building.lua",
+"LuaEntity (straight-rail) doesn't contain key loader_type"
+],
+[
+"building.lua",
+"LuaEquipment doesn't contain key burner"
+],
+[
+"building.lua",
+"attempt to index field 'grid' (a nil value)"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key circuit_condition"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key circuit_hand_read_mode"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key circuit_recipe_finished_signal"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key circuit_working_signal"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key color_mode"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key enabled"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key input_networks"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key logistic_condition"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key object_name"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key output_networks"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key read_contents"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key read_contents_mode"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key read_empty_slots"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key read_fuel"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key sections_count"
+],
+[
+"change_detect.lua",
+"LuaControlBehavior doesn't contain key type"
+],
+[
+"change_detect.lua",
+"LuaEntity (assembling-machine) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (furnace) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (inserter) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (lamp) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (lane-splitter) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (linked-belt) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (loader) doesn't contain key belt_stack_size_override"
+],
+[
+"change_detect.lua",
+"LuaEntity (loader) doesn't contain key filter_slot_count"
+],
+[
+"change_detect.lua",
+"LuaEntity (loader) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (mining-drill) doesn't contain key get_control_behavior"
+],
+[
+"change_detect.lua",
+"LuaEntity (mining-drill) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (rocket-silo) doesn't contain key get_control_behavior"
+],
+[
+"change_detect.lua",
+"LuaEntity (rocket-silo) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (splitter) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (transport-belt) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaEntity (underground-belt) doesn't contain key insert_plan"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key color_mode"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key enabled"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key object_name"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key read_contents_mode"
+],
+[
+"change_detect.lua",
+"LuaInserterControlBehavior doesn't contain key sections_count"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key circuit_hand_read_mode"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key enabled"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key object_name"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key read_contents_mode"
+],
+[
+"change_detect.lua",
+"LuaLampControlBehavior doesn't contain key sections_count"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key circuit_condition"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key circuit_hand_read_mode"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key color_mode"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key enabled"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key input_networks"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key logistic_condition"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key object_name"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key output_networks"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key read_contents_mode"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key sections_count"
+],
+[
+"change_detect.lua",
+"LuaSplitterControlBehavior doesn't contain key type"
+],
+[
+"change_detect.lua",
+"LuaTechnology doesn't contain key valid"
+],
+[
+"change_detect.lua",
+"LuaTechnologyPrototype doesn't contain key effects"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key circuit_hand_read_mode"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key color_mode"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key enabled"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key input_networks"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key object_name"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key output_networks"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key sections_count"
+],
+[
+"change_detect.lua",
+"LuaTransportBeltControlBehavior doesn't contain key type"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (agricultural-tower) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (ammo-turret) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (artillery-turret) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (asteroid-collector) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (boiler) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (car) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (cargo-wagon) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (entity-ghost) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (locomotive) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (rail-signal) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (roboport) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (rocket-silo) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (space-platform-hub) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (spider-vehicle) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaEntity (storage-tank) doesn't contain key get_control_behavior"
+],
+[
+"circuit_settings.lua",
+"LuaSurface doesn't contain key find_logistic_network_by_position"
+],
+[
+"circuits.lua",
+"LuaEntity (agricultural-tower) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (ammo-turret) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (arithmetic-combinator) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (artillery-turret) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (assembling-machine) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (asteroid-collector) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (boiler) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (car) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (cargo-landing-pad) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (cargo-wagon) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (constant-combinator) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (container) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (entity-ghost) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (furnace) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (lab) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (locomotive) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (logistic-container) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (rail-signal) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (roboport) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (rocket-silo) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (space-platform-hub) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (spider-vehicle) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (splitter) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (storage-tank) doesn't contain key get_circuit_network"
+],
+[
+"circuits.lua",
+"LuaEntity (transport-belt) doesn't contain key get_circuit_network"
+],
+[
+"combat.lua",
+"LuaItemStack doesn't contain key ammo"
+],
+[
+"corpses.lua",
+"attempt to index field 'prototype' (a nil value)"
+],
+[
+"driving.lua",
+"LuaEntity (character) doesn't contain key character"
+],
+[
+"entity_ui.lua",
+"LuaBurner doesn't contain key currently_burning"
+],
+[
+"entity_ui.lua",
+"LuaEntity (artillery-turret) doesn't contain key priority_targets"
+],
+[
+"entity_ui.lua",
+"LuaEntity (inserter) doesn't contain key inserter_spoil_priority"
+],
+[
+"entity_ui.lua",
+"LuaEntity (locomotive) doesn't contain key color"
+],
+[
+"entity_ui.lua",
+"LuaEntity (train-stop) doesn't contain key color"
+],
+[
+"equipment.lua",
+"LuaEntity (car) doesn't contain key allow_dispatching_robots"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_crafting_speed_modifier"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_health_bonus"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_maximum_following_robot_count_bonus"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_running_speed"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_running_speed_modifier"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key character_trash_slot_count_bonus"
+],
+[
+"equipment.lua",
+"LuaEntity (character) doesn't contain key loot_pickup_distance"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key character_health_bonus"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key character_inventory_slots_bonus"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key character_running_speed_modifier"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key character_trash_slot_count"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key manual_crafting_speed_modifier"
+],
+[
+"equipment.lua",
+"LuaForce doesn't contain key maximum_following_robot_count"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key artillery_range_modifier"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key beacon_distribution_modifier"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_build_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_health_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_inventory_slots_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_item_drop_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_item_pickup_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_loot_pickup_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_reach_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_resource_reach_distance_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_running_speed_modifier"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key character_trash_slot_count"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key following_robots_lifetime_modifier"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key manual_crafting_speed_modifier"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key maximum_following_robot_count"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key mining_drill_productivity_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key train_braking_force_bonus"
+],
+[
+"force_info.lua",
+"LuaForce doesn't contain key worker_robots_storage_bonus"
+],
+[
+"force_info.lua",
+"attempt to call field 'get_ammo_type' (a nil value)"
+],
+[
+"force_info.lua",
+"attempt to index field 'ammo_category' (a nil value)"
+],
+[
+"history.lua",
+"LuaItemStack doesn't contain key get_blueprint_entities"
+],
+[
+"history.lua",
+"LuaSurface doesn't contain key find_tiles_filtered"
+],
+[
+"hover_details.lua",
+"LuaEntity (infinity-pipe) doesn't contain key get_infinity_pipe_filter"
+],
+[
+"hover_details.lua",
+"LuaEntity (inserter) doesn't contain key inserter_spoil_priority"
+],
+[
+"hover_details.lua",
+"LuaEntity (pump) doesn't contain key pumped_last_tick"
+],
+[
+"hover_details.lua",
+"LuaEntity (reactor) doesn't contain key neighbour_bonus"
+],
+[
+"hover_details.lua",
+"attempt to call field '?' (a nil value)"
+],
+[
+"inventory.lua",
+"attempt to call a nil value"
+],
+[
+"lod.lua",
+"LuaSurface doesn't contain key pollutant_type"
+],
+[
+"lod.lua",
+"defines.events doesn't contain key on_entity_upgraded"
+],
+[
+"logistics.lua",
+"LuaEntity (entity-ghost) doesn't contain key logistic_cell"
+],
+[
+"logistics.lua",
+"LuaEntity (logistic-container) doesn't contain key get_requester_point"
+],
+[
+"machine_info.lua",
+"LuaBurner doesn't contain key currently_burning"
+],
+[
+"machine_info.lua",
+"LuaEntity (agricultural-tower) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (agricultural-tower) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (ammo-turret) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (ammo-turret) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (arithmetic-combinator) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (arithmetic-combinator) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (artillery-turret) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (artillery-turret) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (assembling-machine) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (assembling-machine) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (asteroid-collector) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (asteroid-collector) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (boiler) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (boiler) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (car) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (car) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (cargo-landing-pad) doesn't contain key get_logistic_point"
+],
+[
+"machine_info.lua",
+"LuaEntity (cargo-landing-pad) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (cargo-wagon) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (cargo-wagon) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (constant-combinator) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (container) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (container) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (display-panel) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (display-panel) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (entity-ghost) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (entity-ghost) doesn't contain key previous_recipe"
+],
+[
+"machine_info.lua",
+"LuaEntity (entity-ghost) doesn't contain key productivity_bonus"
+],
+[
+"machine_info.lua",
+"LuaEntity (entity-ghost) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (furnace) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (furnace) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (inserter) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (inserter) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (lab) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (lab) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (lamp) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (lamp) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (locomotive) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (locomotive) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (logistic-container) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (logistic-container) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (mining-drill) doesn't contain key bonus_progress"
+],
+[
+"machine_info.lua",
+"LuaEntity (mining-drill) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (power-switch) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (power-switch) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (rail-signal) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (rail-signal) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (roboport) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (rocket-silo) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (rocket-silo) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (space-platform-hub) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (spider-vehicle) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (splitter) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (splitter) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (storage-tank) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (storage-tank) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (train-stop) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (train-stop) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaEntity (transport-belt) doesn't contain key get_logistic_sections"
+],
+[
+"machine_info.lua",
+"LuaEntity (transport-belt) doesn't contain key temperature"
+],
+[
+"machine_info.lua",
+"LuaItemPrototype doesn't contain key weight"
+],
+[
+"machine_info.lua",
+"UtilityConstants doesn't contain key default_rocket_lift_weight"
+],
+[
+"map.lua",
+"LuaEntity (cargo-wagon) doesn't contain key color"
+],
+[
+"map.lua",
+"LuaEntity (locomotive) doesn't contain key color"
+],
+[
+"map.lua",
+"attempt to call a nil value"
+],
+[
+"map.lua",
+"defines.events doesn't contain key on_entity_upgraded"
+],
+[
+"map_inval.lua",
+"LuaEntity (assembling-machine) doesn't contain key color"
+],
+[
+"map_inval.lua",
+"LuaEntity (container) doesn't contain key backer_name"
+],
+[
+"map_inval.lua",
+"LuaEntity (container) doesn't contain key color"
+],
+[
+"map_inval.lua",
+"attempt to call field 'to_be_deconstructed' (a nil value)"
+],
+[
+"map_inval.lua",
+"attempt to call field 'to_be_upgraded' (a nil value)"
+],
+[
+"mod_gui.lua",
+"LuaPlayer doesn't contain key display_resolution"
+],
+[
+"mod_gui.lua",
+"LuaPlayer doesn't contain key display_scale"
+],
+[
+"modules.lua",
+"LuaBurner doesn't contain key currently_burning"
+],
+[
+"modules.lua",
+"LuaEntity (agricultural-tower) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (boiler) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (boiler) doesn't contain key temperature"
+],
+[
+"modules.lua",
+"LuaEntity (entity-ghost) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (entity-ghost) doesn't contain key logistic_cell"
+],
+[
+"modules.lua",
+"LuaEntity (entity-ghost) doesn't contain key removal_plan"
+],
+[
+"modules.lua",
+"LuaEntity (generator) doesn't contain key temperature"
+],
+[
+"modules.lua",
+"LuaEntity (lab) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (lab) doesn't contain key get_recipe"
+],
+[
+"modules.lua",
+"LuaEntity (lamp) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (mining-drill) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (rail-signal) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (storage-tank) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaEntity (transport-belt) doesn't contain key effects"
+],
+[
+"modules.lua",
+"LuaLogisticCell doesn't contain key logistic_network"
+],
+[
+"modules.lua",
+"LuaRecipePrototype doesn't contain key maximum_productivity"
+],
+[
+"modules.lua",
+"attempt to call field '?' (a nil value)"
+],
+[
+"modules.lua",
+"attempt to call field 'get_researching_speed' (a nil value)"
+],
+[
+"modules.lua",
+"defines.inventory doesn't contain key assembling_machine_output"
+],
+[
+"modules.lua",
+"defines.inventory doesn't contain key furnace_result"
+],
+[
+"pedia.lua",
+"LuaQualityPrototype doesn't contain key group"
+],
+[
+"pedia.lua",
+"LuaQualityPrototype doesn't contain key hidden_in_factoriopedia"
+],
+[
+"pedia.lua",
+"LuaQualityPrototype doesn't contain key parameter"
+],
+[
+"pedia.lua",
+"LuaQualityPrototype doesn't contain key subgroup"
+],
+[
+"pedia.lua",
+"LuaRecipe doesn't contain key allowed_effects"
+],
+[
+"pedia.lua",
+"LuaRecipe doesn't contain key emissions_multiplier"
+],
+[
+"pedia.lua",
+"LuaRecipe doesn't contain key hidden_in_factoriopedia"
+],
+[
+"pedia.lua",
+"LuaRecipe doesn't contain key maximum_productivity"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key distance"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key group"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key hidden"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key hidden_in_factoriopedia"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key order"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key parameter"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key solar_power_in_space"
+],
+[
+"pedia.lua",
+"LuaSpaceLocationPrototype doesn't contain key subgroup"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key group"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key hidden_in_factoriopedia"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key order"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key parameter"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key prerequisites"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key research_trigger"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key research_unit_count_formula"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key subgroup"
+],
+[
+"pedia.lua",
+"LuaTechnologyPrototype doesn't contain key successors"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key group"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key hidden"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key hidden_in_factoriopedia"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key order"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key parameter"
+],
+[
+"pedia.lua",
+"LuaTilePrototype doesn't contain key subgroup"
+],
+[
+"pedia.lua",
+"attempt to call field '?' (a nil value)"
+],
+[
+"planets.lua",
+"LuaEntity (spider-vehicle) doesn't contain key get_spider_legs"
+],
+[
+"planners.lua",
+"LuaItemStack doesn't contain key item_number"
+],
+[
+"planners.lua",
+"LuaPlayer doesn't contain key blueprints"
+],
+[
+"players.lua",
+"LuaPlayer doesn't contain key afk_time"
+],
+[
+"players.lua",
+"LuaPlayer doesn't contain key physical_surface"
+],
+[
+"players.lua",
+"LuaPlayer doesn't contain key tag"
+],
+[
+"pollution.lua",
+"LuaSurface doesn't contain key get_total_pollution"
+],
+[
+"pollution.lua",
+"LuaSurface doesn't contain key pollutant_type"
+],
+[
+"puppet.lua",
+"LuaRecipePrototype doesn't contain key hidden_from_player_crafting"
+],
+[
+"puppet.lua",
+"attempt to index field 'quality' (a nil value)"
+],
+[
+"research.lua",
+"LuaTechnology doesn't contain key force"
+],
+[
+"research.lua",
+"LuaTechnology doesn't contain key saved_progress"
+],
+[
+"research.lua",
+"LuaTechnologyPrototype doesn't contain key research_trigger"
+],
+[
+"research.lua",
+"LuaTechnologyPrototype doesn't contain key research_unit_count_formula"
+],
+[
+"save_back.lua",
+"LuaEntity (character) doesn't contain key following_robots"
+],
+[
+"screens.lua",
+"LuaCargoLandingPadControlBehavior doesn't contain key type"
+],
+[
+"screens.lua",
+"LuaControlBehavior doesn't contain key type"
+],
+[
+"screens.lua",
+"LuaEntity (agricultural-tower) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (ammo-turret) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (arithmetic-combinator) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (artillery-turret) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (assembling-machine) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (asteroid-collector) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (boiler) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (car) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (cargo-landing-pad) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (cargo-wagon) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (constant-combinator) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (container) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (display-panel) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (furnace) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (inserter) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (lab) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (lamp) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (locomotive) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (logistic-container) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (power-switch) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (rail-signal) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (roboport) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (rocket-silo) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (space-platform-hub) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (spider-vehicle) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (splitter) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (storage-tank) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (train-stop) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaEntity (transport-belt) doesn't contain key temperature"
+],
+[
+"screens.lua",
+"LuaPowerSwitchControlBehavior doesn't contain key type"
+],
+[
+"screens.lua",
+"LuaSplitterControlBehavior doesn't contain key type"
+],
+[
+"screens.lua",
+"LuaTransportBeltControlBehavior doesn't contain key type"
+],
+[
+"screens.lua",
+"attempt to index field 'quality' (a nil value)"
+],
+[
+"screens.lua",
+"defines.inventory doesn't contain key assembling_machine_input"
+],
+[
+"space.lua",
+"LuaEntity (rocket-silo) doesn't contain key get_logistic_sections"
+],
+[
+"space.lua",
+"LuaSpaceLocationPrototype doesn't contain key hidden"
+],
+[
+"space.lua",
+"LuaSurface doesn't contain key ignore_surface_conditions"
+],
+[
+"stacks.lua",
+"LuaItemPrototype doesn't contain key type"
+],
+[
+"stacks.lua",
+"LuaItemStack doesn't contain key ammo"
+],
+[
+"stacks.lua",
+"LuaItemStack doesn't contain key durability"
+],
+[
+"stacks.lua",
+"attempt to index field 'quality' (a nil value)"
+],
+[
+"stacks.lua",
+"defines.inventory doesn't contain key crafter_input"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_build_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_crafting_speed_modifier"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_health_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_item_drop_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_item_pickup_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_loot_pickup_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_maximum_following_robot_count_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_reach_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_resource_reach_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_running_speed_modifier"
+],
+[
+"takeover.lua",
+"LuaEntity (character) doesn't contain key character_trash_slot_count_bonus"
+],
+[
+"takeover.lua",
+"LuaInventory doesn't contain key supports_filters"
+],
+[
+"takeover.lua",
+"LuaItemStack doesn't contain key swap_stack"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_build_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_crafting_speed_modifier"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_health_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_item_drop_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_item_pickup_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_loot_pickup_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_maximum_following_robot_count_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_mining_speed_modifier"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_reach_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_resource_reach_distance_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_running_speed_modifier"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key character_trash_slot_count_bonus"
+],
+[
+"takeover.lua",
+"LuaPlayer doesn't contain key physical_controller_type"
+],
+[
+"takeover.lua",
+"attempt to index local 'h' (a nil value)"
+],
+[
+"tiles.lua",
+"LuaTilePrototype doesn't contain key next_direction"
+],
+[
+"tiles.lua",
+"attempt to index field 'ammo_type' (a nil value)"
+],
+[
+"tiles.lua",
+"attempt to index field 'attack_parameters' (a nil value)"
+],
+[
+"trains.lua",
+"LuaEntity (cargo-wagon) doesn't contain key backer_name"
+],
+[
+"trains.lua",
+"LuaEntity (cargo-wagon) doesn't contain key color"
+],
+[
+"trains.lua",
+"LuaEntity (locomotive) doesn't contain key backer_name"
+],
+[
+"trains.lua",
+"LuaEntity (locomotive) doesn't contain key color"
+],
+[
+"trains.lua",
+"LuaEntity (locomotive) doesn't contain key copy_color_from_train_stop"
+],
+[
+"turrets.lua",
+"LuaItemPrototype doesn't contain key magazine_size"
+],
+[
+"turrets.lua",
+"LuaItemStack doesn't contain key ammo"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key always_on"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key backer_name"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key color"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key combinator_description"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key filter_slot_count"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key get_logistic_sections"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key insert_plan"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key request_from_buffers"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key splitter_input_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key splitter_output_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key storage_filter"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key train_stop_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (assembling-machine) doesn't contain key use_filters"
+],
+[
+"ui_actions.lua",
+"LuaEntity (constant-combinator) doesn't contain key frozen"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key always_on"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key backer_name"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key color"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key combinator_description"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key filter_slot_count"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key get_logistic_sections"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key get_recipe"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key insert_plan"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key request_from_buffers"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key splitter_input_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key splitter_output_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key storage_filter"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key train_stop_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (container) doesn't contain key use_filters"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key always_on"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key backer_name"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key color"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key combinator_description"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key get_logistic_sections"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key get_recipe"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key insert_plan"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key request_from_buffers"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key splitter_input_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key splitter_output_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key storage_filter"
+],
+[
+"ui_actions.lua",
+"LuaEntity (inserter) doesn't contain key train_stop_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (locomotive) doesn't contain key frozen"
+],
+[
+"ui_actions.lua",
+"LuaEntity (power-switch) doesn't contain key frozen"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key always_on"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key backer_name"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key color"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key combinator_description"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key filter_slot_count"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key get_logistic_sections"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key get_recipe"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key insert_plan"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key request_from_buffers"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key storage_filter"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key train_stop_priority"
+],
+[
+"ui_actions.lua",
+"LuaEntity (splitter) doesn't contain key use_filters"
+],
+[
+"ui_actions.lua",
+"LuaEntity (transport-belt) doesn't contain key can_insert"
+],
+[
+"ui_actions.lua",
+"LuaInserterControlBehavior doesn't contain key circuit_mode_of_operation"
+],
+[
+"ui_actions.lua",
+"LuaInserterControlBehavior doesn't contain key circuit_read_contents"
+],
+[
+"ui_actions.lua",
+"LuaInserterControlBehavior doesn't contain key enabled"
+],
+[
+"ui_actions.lua",
+"LuaInserterControlBehavior doesn't contain key parameters"
+],
+[
+"ui_actions.lua",
+"LuaInserterControlBehavior doesn't contain key sections_count"
+],
+[
+"ui_actions.lua",
+"LuaItemStack doesn't contain key blueprint_description"
+],
+[
+"ui_actions.lua",
+"attempt to call field 'get_inserter_rotation_speed' (a nil value)"
+],
+[
+"ui_actions.lua",
+"attempt to call field 'get_max_circuit_wire_distance' (a nil value)"
+],
+[
+"ui_actions.lua",
+"attempt to call field 'get_max_wire_distance' (a nil value)"
+],
+[
+"wiring.lua",
+"attempt to index field '?' (a nil value)"
+],
+[
+"world_chunk.lua",
+"LuaEntity (character-corpse) doesn't contain key color"
+],
+[
+"world_chunk.lua",
+"LuaEntity (train-stop) doesn't contain key color"
+],
+[
+"world_facts.lua",
+"LuaForce doesn't contain key is_space_location_unlocked"
+],
+[
+"world_facts.lua",
+"LuaForce doesn't contain key technologies"
+],
+[
+"zenith_button.lua",
+"LuaPlayer doesn't contain key mod_settings"
+]
+]
+}

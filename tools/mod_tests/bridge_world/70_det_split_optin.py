@@ -249,22 +249,24 @@ lv_now = int(lua.eval("function(k) return storage.f3d.bs.bre_lv[k] or 0 end")(k_
 check(lv_now == 5, f"P0 #2 M.resend_now overrides L2 with level 5: got {lv_now}")
 ds_step(6)
 
-# Eviction check with `bre_coalesce on`, `bre_bump on`, fill 2048 entries + 1 extra.
+# Eviction check with `bre_coalesce on`, `bre_bump on`, fill 1536 entries + 1 extra.
 ds_opt("bre_coalesce on")
 ds_opt("bre_bump on")
 ev_ok = bool(lua.eval("""function()
   local bs = package.loaded["scripts.belt_sim"]
   local b = storage.f3d.bs
-  -- Fill BRE_KEEP=2048 fake queued keys across valid batch calls of 512, then push 1 more to evict key 900001.
-  for batch = 0, 3 do
+  -- Fill BRE_KEEP=1536 fake queued keys across valid batch calls of 512, then push 1 more to evict key 900001.
+  for batch = 0, 2 do
     local t, lvs = {}, {}
     for j = 1, 512 do
       t[j] = 900000 + batch * 512 + j
       lvs[j] = 2
     end
+    b.bre_t = nil  -- (a tick of its own: BRE_KEEP lanes a tick at most)
     bs.resend({ l = t, lv = lvs })
   end
   local before_900001 = b.bre_lv[900001]
+  b.bre_t = nil
   bs.resend({ l = { 999999 }, lv = { 2 } })
   local after_900001 = b.bre_lv[900001]
   local has_999999 = b.bre_lv[999999]

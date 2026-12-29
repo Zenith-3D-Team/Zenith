@@ -187,7 +187,7 @@ static int classify_dict(const Dictionary &d, bool ef_belt_lane) {
 				lane = BridgeQueueNative::LANE_BELT;
 			} else if (std::memcmp(t, "gui", 3) == 0 || std::memcmp(t, "inv", 3) == 0 ||
 					std::memcmp(t, "mnd", 3) == 0 || std::memcmp(t, "pku", 3) == 0 ||
-					std::memcmp(t, "msg", 3) == 0) {
+					std::memcmp(t, "msg", 3) == 0 || std::memcmp(t, "won", 3) == 0) {
 				lane = BridgeQueueNative::LANE_PRIO;
 			}
 			break;
@@ -196,7 +196,7 @@ static int classify_dict(const Dictionary &d, bool ef_belt_lane) {
 				flags |= BridgeQueueNative::FLAG_CHUNK_OR_ENTS;
 			} else if (std::memcmp(t, "shot", 4) == 0 || std::memcmp(t, "guns", 4) == 0 ||
 					std::memcmp(t, "clip", 4) == 0 || std::memcmp(t, "hist", 4) == 0 ||
-					std::memcmp(t, "cmdr", 4) == 0) {
+					std::memcmp(t, "cmdr", 4) == 0 || std::memcmp(t, "spks", 4) == 0) {
 				lane = BridgeQueueNative::LANE_PRIO;
 			}
 			break;
@@ -275,6 +275,7 @@ static const std::unordered_set<std::string> &priority_command_set() {
 		"copy", "paste", "paste_settings", "undo", "redo",
 		"qb_set", "qb_sel", "qb_page",
 		"set_recipe", "set_bar", "set_inserter", "set_splitter", "set_switch",
+		"set_loader", "set_editor_entity",
 		"set_panel", "set_cb", "set_cc", "set_color", "set_lamp",
 		"set_desc", "set_speaker", "set_pump", "set_targets", "set_vehicle",
 		"set_artillery", "set_requests", "set_storage_filter", "set_chest_logistics",
@@ -286,8 +287,8 @@ static const std::unordered_set<std::string> &priority_command_set() {
 		"repair", "pause", "focus", "sub", "bre", "nack",
 		"modreq", "unghost", "respawn", "flush", "spider_go",
 		"set_hub", "set_pad", "set_silo", "silo_launch", "set_collector",
-		"ride", "land", "plat_new", "plat_board", "plat_pause", "plat_go", "plat_sched",
-		"view", "research", "research_cancel", "bp_page", "bp_del", "bp_set",
+		"ride", "land", "plat_new", "plat_board", "plat_pause", "plat_del", "plat_name",
+		"view", "research", "research_cancel", "research_move", "bp_page", "bp_del", "bp_set",
 		"tag_add", "tag_del", "mpress", "mset",
 		"filter_copy", "filter_paste",
 		"toggle_entity"

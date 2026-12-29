@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
 NVIDIA DLSS's window test (FSR 4 plan, step 7): Zenith's patched Godot on Direct3D 12 with its debug layer, drawing
-through ZenithDlssUpscaler (Zenith's own Streamline build, the owner's own nvngx_dlss.dll), checked for zero
-debug-layer errors, pictures that aren't black, no network connection from the program or anything it starts, and
-no NVIDIA updater (nvngx_update.exe) started.
+through ZenithDlssUpscaler (Zenith's own Streamline interposer, NVIDIA's own three files), checked for zero
+debug-layer errors, pictures that aren't black, no network connection from the program itself, and no updater
+(nvngx_update.exe) started by Streamline. The driver's own starts of it are counted and listed.
 
 .DESCRIPTION
 Exports tools/godot/hook_test with tools/godot/dlss_test on top (a tiny project, not Zenith) with the patched template
@@ -13,23 +13,24 @@ with --gpu-validation (the D3D12 debug layer) and its own log. dlss_test.gd draw
 (DLAA), at 0.67 (Quality) and 0.5 (Performance) with motion, then lets go and shuts Streamline down.
 
 vendor/nvidia gets:
-  - sl.interposer.dll, sl.common.dll, sl.dlss.dll and zenith-sl-manifest.txt from -Streamline (by default the main
-    checkout's git-ignored art-src/vendor-runtimes/streamline-built, made by tools/dlss/build_streamline.ps1);
+  - sl.interposer.dll and zenith-sl-manifest.txt from -Streamline (by default the main checkout's git-ignored
+    art-src/vendor-runtimes/streamline-interposer, made by tools/dlss/build_streamline.ps1);
+  - sl.common.dll and sl.dlss.dll from -NvidiaSl: NVIDIA's own signed ones (tools/dlss/README.md says from where);
   - nvngx_dlss.dll from -NgxDll (by default art-src/vendor-runtimes/nvidia/nvngx_dlss.dll): NVIDIA's own DLSS, which
-    the owner downloads: github.com/NVIDIA/DLSS, release v310.9.16 (released with Streamline v2.14.16), file
-    lib/Windows_x86_64/rel/nvngx_dlss.dll (tools/dlss/README.md).
+    the owner downloads; the same Streamline zip has it (tools/dlss/README.md).
 
 While it runs, a watcher looks every 0.25 s at the TCP connections and UDP endpoints of the program and every
-process under it, and at every process started on the PC: any connection to an address that isn't this PC, any
-child process, or any nvngx_update.exe fails the test (an nvngx_update.exe whose parent isn't ours is reported too,
-since NVIDIA's driver may run its own). A connection that opens and closes between two looks can be missed; for a
+process under it, and at every process started on the PC: a connection of the program's own to an address that isn't
+this PC, any other child process, or an nvngx_update.exe Streamline started ("-feature sl_sdk_2 -type zip") fails the
+test. The ones NVIDIA's driver starts under our process ("-feature dlss ... -bootstrap") and their connections are
+listed: no build of ours can stop those, so Zenith asks the player first (tools/dlss/README.md). A connection that opens and closes between two looks can be missed; for a
 full capture run Windows' pktmon as administrator alongside (-Pktmon).
 
 Opens a window for about a minute: run it only when nobody is using the PC. Needs an NVIDIA RTX card, and Windows'
 optional feature "Graphics Tools" for the debug layer (d3d12SDKLayers.dll).
 
     powershell -ExecutionPolicy Bypass -File tools\godot\dlss_window_test.ps1 -Godot <Godot 4.8 editor exe>
-        [-Template <windows_release_x86_64.exe>] [-Streamline <dir>] [-NgxDll <nvngx_dlss.dll>] [-Out <dir>]
+        [-Template <windows_release_x86_64.exe>] -NvidiaSl <dir> [-Streamline <dir>] [-NgxDll <nvngx_dlss.dll>] [-Out <dir>]
         [-Frames 120] [-JitterFlip | -JitterFlipY] [-DirectBarriers] [-Pktmon] [-HeadlessOnly]
 
 -JitterFlip / -JitterFlipY hand DLSS the jitter negated (if the pictures shimmer); -DirectBarriers tries the second
@@ -41,6 +42,7 @@ param(
 	[string]$Godot = $env:GODOT,
 	[string]$Template = "",
 	[string]$Streamline = "",
+	[string]$NvidiaSl = "",
 	[string]$NgxDll = "",
 	[string]$Out = "",
 	[int]$Frames = 120,
@@ -49,23 +51,26 @@ param(
 	[switch]$DirectBarriers,
 	[switch]$Pktmon,
 	[int]$TimeoutSec = 300,
+	[string]$FpsCap = "auto",  # tools/frame_cap.py's switch: auto = 60 (what is judged is pictures and errors), a number, 0 = none
 	[switch]$HeadlessOnly
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "..\owner_game.ps1")
+if (-not $HeadlessOnly) { Stop-IfOwnerPlaying }
 
 $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $Main = Split-Path -Parent (git -C $Repo rev-parse --path-format=absolute --git-common-dir)
 if (-not $Template) { $Template = Join-Path $Main "art-src\godot-build\out\4.8-clang\windows_release_x86_64.exe" }
 if (-not $Godot) { $Godot = Join-Path $Main "art-src\godot-build\out\4.8-clang\godot_editor_x86_64_console.exe" }
 if (-not $Out) { $Out = Join-Path $Main "art-src\dlss-window-test" }
-if (-not $Streamline) { $Streamline = Join-Path $Main "art-src\vendor-runtimes\streamline-built" }
+if (-not $Streamline) { $Streamline = Join-Path $Main "art-src\vendor-runtimes\streamline-interposer" }
+if (-not $NvidiaSl) { throw "-NvidiaSl <dir>: the folder with NVIDIA's own sl.common.dll and sl.dlss.dll" }
 if (-not $NgxDll) { $NgxDll = Join-Path $Main "art-src\vendor-runtimes\nvidia\nvngx_dlss.dll" }
-$SlFiles = @("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt")
-foreach ($f in $SlFiles) {
-	if (-not (Test-Path (Join-Path $Streamline $f))) { throw "missing: $Streamline\$f (tools\dlss\build_streamline.ps1, or -Streamline)" }
-}
+$SlFiles = @("sl.interposer.dll", "zenith-sl-manifest.txt" | ForEach-Object { Join-Path $Streamline $_ }) +
+	@("sl.common.dll", "sl.dlss.dll" | ForEach-Object { Join-Path $NvidiaSl $_ })
+foreach ($f in $SlFiles) { if (-not (Test-Path $f)) { throw "missing: $f (tools\dlss\README.md)" } }
 if (-not (Test-Path $NgxDll)) {
-	throw "missing: $NgxDll (NVIDIA's nvngx_dlss.dll from github.com/NVIDIA/DLSS, lib/Windows_x86_64/rel/; or -NgxDll)"
+	throw "missing: $NgxDll (NVIDIA's nvngx_dlss.dll: tools\dlss\README.md; or -NgxDll)"
 }
 $Dll = Join-Path $Repo "client\native\bin\upscalers.windows.template_release.x86_64.dll"
 foreach ($f in @($Godot, $Template, $Dll)) {
@@ -114,7 +119,7 @@ if (-not (Test-Path (Join-Path $export "upscalers.windows.template_release.x86_6
 }
 $nvidia = Join-Path $export "vendor\nvidia"
 New-Item -ItemType Directory -Force $nvidia | Out-Null
-foreach ($f in $SlFiles) { Copy-Item (Join-Path $Streamline $f) $nvidia }
+foreach ($f in $SlFiles) { Copy-Item $f $nvidia }
 Copy-Item $NgxDll (Join-Path $nvidia "nvngx_dlss.dll")
 $ngxVersion = (Get-Item (Join-Path $nvidia "nvngx_dlss.dll")).VersionInfo.FileVersion
 $ngxSig = Get-AuthenticodeSignature (Join-Path $nvidia "nvngx_dlss.dll")
@@ -124,7 +129,7 @@ Write-Host ("nvngx_dlss.dll {0}, signature {1} ({2})" -f $ngxVersion, $ngxSig.St
 $log = Join-Path $Out "godot.log"
 $argv = @("--audio-driver", "Dummy", "--log-file", "`"$log`"")
 if ($HeadlessOnly) { $argv = @("--headless") + $argv }
-else { $argv += @("--rendering-driver", "d3d12", "--gpu-validation") }
+else { $argv += @("--rendering-driver", "d3d12", "--gpu-validation", "--disable-vsync", "--max-fps", $(if ($FpsCap -eq "auto") { "60" } else { $FpsCap })) }
 $argv += @("--", "--out=`"$Out`"", "--frames=$Frames")
 if ($JitterFlip) { $argv += "--dlss-jitter=flip" } elseif ($JitterFlipY) { $argv += "--dlss-jitter=flip-y" }
 if ($DirectBarriers) { $argv += "--dlss-barriers=direct" }
@@ -142,8 +147,10 @@ $updaters = @{}
 function Test-Local([string]$addr) {
 	return $addr -match '^(127\.|0\.0\.0\.0|::1?$|::$|::ffff:127\.)' -or $addr -eq "*"
 }
+if (-not $HeadlessOnly) { Stop-IfOwnerPlaying }
 $p = Start-Process $exe -ArgumentList $argv -PassThru -NoNewWindow
 $null = $p.Handle
+if (-not $HeadlessOnly) { Start-OwnerGuard $p.Id }
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $tree = @{ [int]$p.Id = "DlssTest.exe" }
 try {
@@ -158,6 +165,9 @@ try {
 			$name = [string]$t.Name
 			$procId = [int]$t.ProcessId
 			$parent = [int]$t.ParentProcessId
+			# Windows gives a finished process's number to a new one: a parent of another name now isn't ours any more.
+			$now = if ($tree.ContainsKey($parent)) { Get-Process -Id $parent -ErrorAction SilentlyContinue }
+			if ($now -and $now.ProcessName -ne [IO.Path]::GetFileNameWithoutExtension($tree[$parent])) { $tree.Remove($parent) }
 			if ($tree.ContainsKey($parent)) {
 				$tree[$procId] = $name
 				$children["$procId"] = "$name (parent $parent): $($t.CommandLine)"
@@ -167,6 +177,8 @@ try {
 			}
 			Remove-Event -EventIdentifier $e.EventIdentifier
 		}
+		# A process that has ended leaves the list: Windows gives its number to a program of somebody else's.
+		foreach ($k in @($tree.Keys)) { if ($k -ne $p.Id -and -not (Get-Process -Id $k -ErrorAction SilentlyContinue)) { $tree.Remove($k) } }
 		foreach ($procId in @($tree.Keys)) {
 			foreach ($c in @(Get-NetTCPConnection -OwningProcess $procId -ErrorAction SilentlyContinue)) {
 				if ($c.State -ne "Listen" -and $c.State -ne "Bound" -and -not (Test-Local $c.RemoteAddress)) {
@@ -181,6 +193,7 @@ try {
 		}
 		Start-Sleep -Milliseconds 250
 	}
+	if (-not $HeadlessOnly) { Stop-IfOwnerPlaying }
 	$code = $p.ExitCode
 } finally {
 	Unregister-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue
@@ -188,6 +201,9 @@ try {
 	if ($Pktmon) { pktmon stop | Out-Null }
 }
 $oursUpdaters = @($updaters.Values | Where-Object { $_ -match '\(ours\)' })
+$slUpdaters = @($oursUpdaters | Where-Object { $_ -match 'sl_sdk|-type\s+zip' })  # Streamline's; the rest are the driver's
+$otherChildren = @($children.Values | Where-Object { $_ -notmatch '^(nvngx_update|conhost)\.exe' })
+$itself = @($connections.Keys | Where-Object { $_ -match "^(tcp|udp) $([regex]::Escape((Split-Path -Leaf $exe))) " })
 @{
 	connections = $connections; children = $children; updaters = $updaters
 	pktmon = $(if ($Pktmon) { $pktmonFile } else { "" })
@@ -207,15 +223,15 @@ Write-Host ("driver {0}, adapter {1}, Streamline headers {2}, runtime '{3}', DLS
 	$result.built_with_sl, $result.runtime_problem, $result.dlss_file_version, $result.passed)
 $slMessages | Select-Object -First 15 | ForEach-Object { Write-Host "  $_" }
 Write-Host ("D3D12 debug layer: {0} error(s), {1} warning(s); {2} error line(s) in all" -f $layerErrors.Count, $layerWarnings.Count, $errors.Count)
-Write-Host ("network: {0} connection(s)/endpoint(s); {1} child process(es); nvngx_update.exe: {2} ours, {3} in all" -f $connections.Count,
-	$children.Count, $oursUpdaters.Count, $updaters.Count)
+Write-Host ("network: {0} connection(s)/endpoint(s); {1} child process(es); nvngx_update.exe: {2} by Streamline, {3} by the driver under us, {4} in all" -f $connections.Count,
+	$children.Count, $slUpdaters.Count, ($oursUpdaters.Count - $slUpdaters.Count), $updaters.Count)
 $connections.Keys | ForEach-Object { Write-Host "  $_ ($($connections[$_]))" }
 $children.Values | ForEach-Object { Write-Host "  child: $_" }
 $updaters.Values | ForEach-Object { Write-Host "  nvngx_update.exe: $_" }
 foreach ($f in $result.failed) { Write-Host "  failed: $f" }
 $layerErrors | Select-Object -First 10 | ForEach-Object { Write-Host "  $_" }
-$ok = $result.passed -and $layerErrors.Count -eq 0 -and $code -eq 0 -and $connections.Count -eq 0 -and $children.Count -eq 0 `
-	-and $oursUpdaters.Count -eq 0 -and $presentMissing.Count -eq 0
+$ok = $result.passed -and $layerErrors.Count -eq 0 -and $code -eq 0 -and $itself.Count -eq 0 -and $otherChildren.Count -eq 0 `
+	-and $slUpdaters.Count -eq 0 -and $presentMissing.Count -eq 0
 if ($updaters.Count -gt $oursUpdaters.Count) { Write-Warning "an nvngx_update.exe ran that Zenith didn't start (NVIDIA's driver?): see network.json" }
 if ($presentMissing.Count) { Write-Host "  Streamline says its per-frame present wasn't seen: slHookPresent didn't do its job" }
 if ($HeadlessOnly) { $ok = $result.built_with_sl -and $result.runtime_problem -eq "" -and $result.headless -and $connections.Count -eq 0 -and $children.Count -eq 0 }

@@ -191,10 +191,20 @@ BS = {"on": False}
 
 
 def hello(sid="fuzz", w=1):
-    msg = {"t": "hello", "v": 1, "sid": sid, "w": w, "bl": 1, "bs": 1 if BS["on"] else 0}
+    msg = {"t": "hello", "v": 1, "sid": sid, "w": w, "bl": 1, "bs": 1 if BS["on"] else 0, "mst": 1}
     if BS["on"]:
         msg.update({"b": 1, "dq": 1, "bin": protocol.WIRE_VERSION})
     send(msg)
+
+
+def state_of(port=CLIENT_PORT):
+    """What the bridge keeps for the client on this port, None without one: a client isn't always in the first place
+    (storage.f3d). One that lost its place in the storm goes on beside it with its own character (session.lua
+    place_client), and so does the next Zenith on its port."""
+    first = g.storage.f3d
+    if first.client and first.client.port == port:
+        return first
+    return g.storage.f3d_extra and g.storage.f3d_extra[port]
 
 
 def fuzz_ext(rng, rounds=600):
@@ -307,8 +317,7 @@ def main():
         if not tick(rng.choice([1, 1, 2, 5]), what):
             break
         note_errors(take(), what)
-        client = g.storage.f3d.client
-        if not client or client.port != CLIENT_PORT:
+        if not state_of():
             hello()  # after a bye or a stranger's hello: reconnect, so the next commands count
             tick(1, "a reconnect")
             take()
@@ -328,7 +337,8 @@ def main():
         tick(3, "a new hello")
         waited += 3
         welcomed = any(m.get("t") == "welcome" for m in take())
-    holder = g.storage.f3d.client
+    mine = state_of()
+    holder = (mine or g.storage.f3d).client
     check(welcomed, f"a new client gets a welcome after fuzzing (within {waited} ticks; the session's client "
                     f"{holder and (holder.sid, holder.port, holder.last_seen)} at tick {g.game.tick})")
     send({"t": "sub", "c": [[0, 0]]})
@@ -340,12 +350,20 @@ def main():
         waited += 6
         got = any(m.get("t") == "chunk" for m in take())
     check(got, f"and its chunk (within {waited} ticks)")
+    # Its own character walks, it is told so, and nobody else's does.
+    others = [s for s in [g.storage.f3d, *(g.storage.f3d_extra.values() if g.storage.f3d_extra else [])] if s.client is None or s.client.port != CLIENT_PORT]
+    take()
     for _ in range(3):
         send({"t": "walk", "d": 4})
         tick(3, "walking")
-    c = g.storage.f3d.puppet
+    mine = state_of()
+    c = mine and mine.puppet
     walking = c and c.valid and c.walking_state
     check(bool(walking) and walking.walking and walking.direction == 4, "and walks east (walking_state)")
+    told = [m for m in take() if m.get("t") == "me"]
+    check(bool(told) and bool(c) and told[-1].get("u") == c.unit_number and told[-1].get("w") == 1,
+          f"and is told that this character walks: {told[-1:]}")
+    check(not any(s.puppet and s.puppet.valid and s.puppet.walking_state.walking for s in others), "and no other client's character does")
 
     check(BINARY["datagrams"] > 0 and BINARY["mv"] > 0 and BINARY["v3"] > 0,
           f"the second half's datagrams are binary frames, mv and ents (wire version 3) among them: {BINARY}")

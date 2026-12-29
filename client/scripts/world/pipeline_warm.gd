@@ -25,6 +25,7 @@ const Switches := preload("res://scripts/switches.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const FreeLater := preload("res://scripts/world/free_later.gd")
 
 const HOLD_MSEC := 1000
 ## Bounded ceiling so headless or stalled renderers never hold chunks/loading screens indefinitely.
@@ -49,12 +50,13 @@ static var _root: Node3D
 static var _known := {}  # key -> true: its pipelines compiled (been in the scene long enough)
 static var _pending := {}  # key -> [MultiMeshInstance3D, process frame, msec, rt_seq] while they compile
 static var _blocking_pending := {}  # key -> true for near-spawn blocking warmups (model_ready / mesh_ready)
-static var _users := {}  # MultiMeshInstance3D -> how many keys still wait on it
+static var _users := {}  # GeometryInstance3D -> how many keys still wait on it
 static var _ready := {}  # Mesh -> true: every surface (and moving part + ready extras) of the mesh is warm
+static var _ready_variants := {}  # "id:cs:uc:mi" -> true: non-default mesh_ready variant is warm
 static var _models := {}  # of those, the models chunks draw (their levels and stand-ins warmed too)
 static var _extras := {}  # model Mesh -> [levels warmed, stand-in warmed]
 static var _extras_wait := {}  # model Mesh -> true while waiting on ModelLods levels or proxy warmup
-static var _whole_done := {}  # Mesh -> true: its fade variants (opaque_fade.gd) asked to be warmed
+static var _whole_done := {}  # Mesh (or variant key) -> true: its fade variants (opaque_fade.gd) asked to be warmed
 static var _whole_mats := {}  # a whole Shader -> the material the warming instance wears
 static var _extras_gen := -1
 static var _extras_proxy_gen := -1
@@ -86,6 +88,7 @@ static var _saved_msec := 0
 static var listed := 0
 static var _preload: Array[String] = []
 static var _preload_warm: Array[String] = []
+static var _preload_blocking := {}
 static var _preload_warm_i := 0
 
 
@@ -151,13 +154,13 @@ static func model_ready(mesh: Mesh, proto_name: String, proto_type: String, extr
 		return true
 	if not _ready.has(mesh):
 		var parts := ModelLibrary.parts_for_entity(proto_name, proto_type, extra, dir)
-		var warm := _mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true)
+		var warm := _mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true, false, false)
 		_track_model(mesh)
 		if not ModelLods.full_detail and _root != null and is_instance_valid(_root):
 			ModelLods.proxy_for(mesh)
 		for part in parts:
 			if part.mesh != null:
-				if not _mesh_ready(part.mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true):
+				if not _mesh_ready(part.mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true, false, false):
 					warm = false
 				_track_model(part.mesh)
 				if ModelLods.part_has_levels(part) and _root != null and is_instance_valid(_root):
@@ -179,13 +182,31 @@ static func model_ready(mesh: Mesh, proto_name: String, proto_type: String, extr
 
 
 ## model_ready() for a mesh without moving parts or a name to note (remnants, sprite cards).
-static func mesh_ready(mesh: Mesh) -> bool:
-	if mesh == null or _ready.has(mesh):
+static func mesh_ready(mesh: Mesh, use_colors := false, as_mesh_instance := false,
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON) -> bool:
+	if mesh == null:
 		return true
+	var complete := Switches.pipe_warm_complete()
+	var default_mode := (not complete) or (not use_colors and not as_mesh_instance
+		and cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_ON)
+	var vkey := ""
+	if default_mode:
+		if _ready.has(mesh):
+			return true
+	else:
+		vkey = "%d:%d:%d:%d" % [mesh.get_instance_id(), int(cast_shadow), 1 if use_colors else 0, 1 if as_mesh_instance else 0]
+		if _ready_variants.has(vkey):
+			return true
 	if not _args_read:
 		_read_args()
-	if not enabled or _mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, true):
-		_ready[mesh] = true
+	var uc := use_colors if complete else false
+	var as_mi := as_mesh_instance if complete else false
+	var cs := cast_shadow if complete else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	if not enabled or _mesh_ready(mesh, null, cs, true, uc, as_mi):
+		if default_mode:
+			_ready[mesh] = true
+		else:
+			_ready_variants[vkey] = true
 		return true
 	models_held += 1
 	return false
@@ -195,45 +216,51 @@ static func mesh_ready(mesh: Mesh) -> bool:
 ## that aren't.
 static func _mesh_ready(mesh: Mesh, override: Material,
 		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON,
-		blocking := false) -> bool:
+		blocking := false, use_colors := false, as_mesh_instance := false) -> bool:
 	if _root == null or not is_instance_valid(_root):
 		return true  # no world to warm in (tests): nothing waits
-	if not _whole_done.has(mesh):
-		_whole_done[mesh] = true
-		_warm_whole(mesh)
+	var complete := Switches.pipe_warm_complete()
+	var uc := use_colors if complete else false
+	var as_mi := as_mesh_instance if complete else false
+	var whole_key: Variant = ("%d:%d:%d" % [mesh.get_instance_id(), 1 if uc else 0, 1 if as_mi else 0]) if complete else mesh
+	if not _whole_done.has(whole_key):
+		_whole_done[whole_key] = true
+		_warm_whole(mesh, uc, as_mi)
 	var missing: Array[String] = []
 	for i in mesh.get_surface_count():
-		var key := _key(mesh, i, override, cast_shadow)
+		var key := _key(mesh, i, override, cast_shadow, uc, as_mi)
 		if not _known.has(key) and not missing.has(key):
 			missing.append(key)
 	if missing.is_empty():
 		return true
-	var mmi: MultiMeshInstance3D = null
+	var gi: GeometryInstance3D = null
 	for key in missing:
 		if blocking:
 			_blocking_pending[key] = true
 		if _pending.has(key):
 			continue
-		if mmi == null:
-			mmi = _instance(mesh, override, cast_shadow)
-		_pending[key] = [mmi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
-		_users[mmi] = int(_users.get(mmi, 0)) + 1
+		if gi == null:
+			gi = _instance(mesh, override, cast_shadow, uc, as_mi)
+		_pending[key] = [gi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
+		_users[gi] = int(_users.get(gi, 0)) + 1
 	return false
 
 
 ## The whole shaders (with the cross-fade's discard) of a mesh's opaque-variant surfaces, warmed too (--opaque-early-z):
 ## a model's materials wear them while it fades (opaque_fade.gd), so their pipelines are made before the first fade
 ## rather than inside it. Nothing waits for these (the draw they serve is a 0.3 s cross-fade).
-static func _warm_whole(mesh: Mesh) -> void:
+static func _warm_whole(mesh: Mesh, use_colors := false, as_mesh_instance := false) -> void:
 	if not OpaqueFade.enabled():
 		return
+	var complete := Switches.pipe_warm_complete()
+	var mode_tag := ("mi:" if as_mesh_instance else ("mmc:" if use_colors else "mm:")) if complete else ""
 	var by_shader := {}  # whole Shader -> [its surfaces' keys not warm yet]
 	for i in mesh.get_surface_count():
 		var m := mesh.surface_get_material(i) as ShaderMaterial
 		if m == null or m.shader == null or not OpaqueFade.has_define(m.shader):
 			continue
 		var whole := OpaqueFade.whole(m.shader)
-		var key := "w%d:%s" % [whole.get_instance_id(), ("f%d" % (mesh as ArrayMesh).surface_get_format(i)) if mesh is ArrayMesh else ("m%d" % mesh.get_instance_id())]
+		var key := "w%s%d:%s" % [mode_tag, whole.get_instance_id(), ("f%d" % (mesh as ArrayMesh).surface_get_format(i)) if mesh is ArrayMesh else ("m%d" % mesh.get_instance_id())]
 		if _known.has(key) or _pending.has(key):
 			continue
 		if not by_shader.has(whole):
@@ -245,18 +272,34 @@ static func _warm_whole(mesh: Mesh) -> void:
 			mat = ShaderMaterial.new()
 			mat.shader = whole
 			_whole_mats[whole] = mat
-		var mmi := _instance(mesh, mat)
+		var gi := _instance(mesh, mat, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, use_colors, as_mesh_instance)
 		for key: String in by_shader[whole]:
-			_pending[key] = [mmi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
-			_users[mmi] = int(_users.get(mmi, 0)) + 1
+			_pending[key] = [gi, Engine.get_process_frames(), Time.get_ticks_msec(), -1]
+			_users[gi] = int(_users.get(gi, 0)) + 1
+
+
+static func _shadow_tag(cast_shadow: GeometryInstance3D.ShadowCastingSetting) -> String:
+	if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_OFF:
+		return "sh0"
+	if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+		return "shO"
+	if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED:
+		return "sh2"
+	return "sh1"
 
 
 ## What a surface's pipelines depend on: its shader (a ShaderMaterial's; another material counts as
-## its own) and next passes, its vertex format, and shadows-only casting mode.
+## its own) and next passes, its vertex format, cast_shadow mode, and draw mode (mi / mm / mmc).
 static func _key(mesh: Mesh, i: int, override: Material,
-		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON) -> String:
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON,
+		use_colors := false, as_mesh_instance := false) -> String:
 	var m: Material = override if override != null else mesh.surface_get_material(i)
-	var key := "s:" if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY else ""
+	var key := ""
+	if Switches.pipe_warm_complete():
+		var mode_tag := "mi" if as_mesh_instance else ("mmc" if use_colors else "mm")
+		key = "%s:%s:" % [_shadow_tag(cast_shadow), mode_tag]
+	else:
+		key = "s:" if cast_shadow == GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY else ""
 	var depth := 0
 	while m != null and depth < 4:
 		var who: Object = m
@@ -273,13 +316,27 @@ static func _key(mesh: Mesh, i: int, override: Material,
 
 
 static func _instance(mesh: Mesh, override: Material,
-		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON) -> MultiMeshInstance3D:
+		cast_shadow: GeometryInstance3D.ShadowCastingSetting = GeometryInstance3D.SHADOW_CASTING_SETTING_ON,
+		use_colors := false, as_mesh_instance := false) -> GeometryInstance3D:
+	if as_mesh_instance and Switches.pipe_warm_complete():
+		var mi := MeshInstance3D.new()
+		mi.mesh = mesh
+		mi.position = FAR
+		mi.cast_shadow = cast_shadow
+		if override != null:
+			mi.material_override = override
+		_root.add_child(mi)
+		instances_made += 1
+		return mi
 	var mm := MultiMesh.new()
 	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_colors = use_colors and Switches.pipe_warm_complete()
 	mm.use_custom_data = true
 	mm.mesh = mesh
 	mm.instance_count = 1
 	mm.set_instance_transform(0, Transform3D(Basis.IDENTITY, FAR))
+	if mm.use_colors:
+		mm.set_instance_color(0, Color.WHITE)
 	mm.set_instance_custom_data(0, Color(0.0, 0.0, 0.0, 0.0))
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
@@ -379,14 +436,17 @@ static func poll() -> bool:
 			_blocking_pending.erase(key)
 			_known[key] = true
 			changed = true
-			var mmi: MultiMeshInstance3D = entry[0]
-			var left := int(_users.get(mmi, 1)) - 1
+			var gi: GeometryInstance3D = entry[0] as GeometryInstance3D
+			var left := int(_users.get(gi, 1)) - 1
 			if left > 0:
-				_users[mmi] = left
+				_users[gi] = left
 			else:
-				_users.erase(mmi)
-				if is_instance_valid(mmi):
-					mmi.queue_free()
+				_users.erase(gi)
+				if gi != null and is_instance_valid(gi):
+					if Switches.pipe_warm_complete() and gi.is_inside_tree():
+						FreeLater.node(gi)
+					else:
+						gi.queue_free()
 	var asked := 0
 	while not _preload.is_empty() and asked < 32 and ModelLibrary.pending_count() < ModelLibrary.load_jobs + 2:
 		var pre_name: String = _preload.pop_back()
@@ -465,22 +525,48 @@ static func _warm_preloaded() -> void:
 		checked += 1
 		if ModelLibrary.ready(n):
 			_preload_warm.remove_at(_preload_warm_i)
+			var is_blocking := bool(_preload_blocking.erase(n))
 			var mesh := ModelLibrary.mesh_for(n)
 			if mesh != null:
-				_mesh_ready(mesh, null)
+				_mesh_ready(mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, is_blocking)
 				_track_model(mesh)
 				if not ModelLods.full_detail:
 					ModelLods.proxy_for(mesh)
 				_warm_extras_for(mesh)
 				for part in ModelLibrary.parts_for(n):
 					if part.mesh != null:
-						_mesh_ready(part.mesh, null)
+						_mesh_ready(part.mesh, null, GeometryInstance3D.SHADOW_CASTING_SETTING_ON, is_blocking)
 						_track_model(part.mesh)
 						if ModelLods.part_has_levels(part):
 							ModelLods.proxy_for(part.mesh)
 						_warm_extras_for(part.mesh)
 		else:
 			_preload_warm_i += 1
+
+
+## True when any preloaded models are still waiting to be queued or warmed (world.gd pre-ready poll).
+static func has_preloads() -> bool:
+	return not _preload.is_empty() or not _preload_warm.is_empty()
+
+
+## Priority-queues models (e.g. character and armour looks at welcome) ahead of the save's list so
+## they parse on workers and compile pipelines while the join loading screen is up.
+static func preload_models(names: Array[String], blocking := false) -> void:
+	if not _args_read:
+		_read_args()
+	if not enabled:
+		return
+	for n: String in names:
+		if n == "":
+			continue
+		if blocking:
+			_preload_blocking[n] = true
+		if not _preload_warm.has(n):
+			ModelLibrary.ready(n)
+			_preload_warm.push_front(n)
+		var idx := _preload.find(n)
+		if idx >= 0:
+			_preload.remove_at(idx)
 
 
 ## Pipelines still being given their time.
@@ -542,6 +628,7 @@ static func on_welcome(save_id: String) -> void:
 	listed = 0
 	_preload.clear()
 	_preload_warm.clear()
+	_preload_blocking.clear()
 	_preload_warm_i = 0
 	if save_id == "" or not FileAccess.file_exists(_path(save_id)):
 		return

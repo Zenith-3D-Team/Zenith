@@ -9,7 +9,8 @@
 --   data.n    how many parts
 --   data.b    bytes in all
 --   data.p<i> part i: a JSON object {"icons": {kind: {name: layers}}, "tiles": {name: rec},
---             "decor": {name: rec}, "ents": {name: rec}}; every name is in one part only
+--             "decor": {name: rec}, "ents": {name: rec}, "looks": {kind: {name: value}}}; every name is in
+--             one part only
 --
 -- Formats (docs/PROTOCOL.md, `gfx`):
 --   icon layers  [[file, icon_size, tint or null, scale or null, shift or null], ...] as
@@ -17,20 +18,29 @@
 --   tile         {"main": [[file, count, size, x, y, line_length, probability, weights or null, scale]],
 --                 "mat": [file, count, scale], "layer": n, "group": layer_group, "water": 0/1,
 --                 "map": [r, g, b] (0-1), "fx": the tile effect's picture when it is a
---                 wetland-water shader}
+--                 wetland-water shader, "tint": [r, g, b] (0-1) over its pictures, "liq": how the game's
+--                 water shader colours it, [r, g, b, a (0-1), dark threshold], "bank": its edge at water,
+--                 [the transition's picture, 1 when it slopes into the water ("short" sides), else 0]}
 --   decorative   {"layer": render_layer, "box": [x1, y1, x2, y2], "pics": [[file, x, y, w, h,
---                 scale, shift x, shift y], ...]} as res://data/decoratives.json
+--                 scale, shift x, shift y, tint?], ...], "more": [the same, ...]} as
+--                 res://data/decoratives.json: tint [r, g, b, a, 1 blended as an overlay or 0
+--                 multiplied]; "more" the pictures after the first MAX_PICS, always there (a client
+--                 before it puts all of "pics" side by side in one texture)
 --   sprite       [[file, x, y, w, h, scale, shift x, shift y], ...]: a `sprite` prototype's layers,
 --                bottom first (mods' GUI pictures: SpritePath "se-..." on a button)
+--   looks        facts for drawing that are no pictures (M.looks)
 --
 -- Nothing here runs at runtime, and it reads only data.raw: the same on every peer.
 
 local M = {}
 
-M.FORMAT = 3  -- 2: sprites; 3: entities' integration patches, always-drawn visualisations, folded turrets, glow layers
+-- 2: sprites; 3: entities' integration patches, always-drawn visualisations, folded turrets, glow layers; 4: entities' wire
+-- points, status lamps and combinator symbols, `looks`, shortcuts' icons
+M.FORMAT = 4
 M.NAME = "zenith-graphics"
 local PART_BYTES = 30000
 local MAX_PICS = 8
+local MAX_ALL_PICS = 64  -- a decorative's pictures, "more" included
 local NULL = setmetatable({}, { __tostring = function() return "null" end })
 M.NULL = NULL
 
@@ -43,7 +53,7 @@ local function is_array(t)
   end
   local n = #t
   if n == 0 then
-    return next(t) == nil and rawget(t, "__array") ~= nil
+    return rawget(t, "__array") ~= nil  -- (the mark itself is a key, so next(t) is never nil)
   end
   for k in pairs(t) do
     if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
@@ -199,7 +209,7 @@ local KIND_OF_TYPE = {
   tile = "tile", ["item-group"] = "item-group", ["item-subgroup"] = false, quality = "quality",
   planet = "space-location", ["space-location"] = "space-location", ["asteroid-chunk"] = "asteroid-chunk",
   ["optimized-decorative"] = false, achievement = false, ["tips-and-tricks-item"] = false,
-  shortcut = false, ["custom-input"] = false, ["mod-data"] = false, ["ammo-category"] = false,
+  shortcut = "shortcut", ["custom-input"] = false, ["mod-data"] = false, ["ammo-category"] = false,
   ["damage-type"] = false, ["recipe-category"] = false, ["fuel-category"] = false,
   ["resource-category"] = false, ["module-category"] = false, ["equipment-category"] = false,
   ["equipment-grid"] = false, ["trigger-target-type"] = false, ["noise-expression"] = false,
@@ -310,6 +320,22 @@ local function rgb(c)
   return { t[1], t[2], t[3] }
 end
 
+-- A ground's own edge at water: the picture of its transition to the tile "water", when it is laid out as the game's
+-- (its row of sides at 1152, the overlay at the left), which is where the client reads the bank's colour.
+local function bank_of(t)
+  for _, tr in ipairs(type(t.transitions) == "table" and t.transitions or {}) do
+    if type(tr) == "table" and type(tr.to_tiles) == "table" and file_of(tr.spritesheet) and type(tr.layout) == "table"
+        and tr.layout.side_y == 1152 then
+      for _, name in ipairs(tr.to_tiles) do
+        if name == "water" then
+          return { tr.spritesheet, (tr.layout.side_tile_height or 1) > 1 and 0 or 1 }
+        end
+      end
+    end
+  end
+  return nil
+end
+
 function M.tile(t, effects)
   local v = type(t.variants) == "table" and t.variants or {}
   local rec = {}
@@ -345,7 +371,19 @@ function M.tile(t, effects)
   local water = layers.water_tile and not (layers.empty_space or layers.out_of_map or layers.lava_tile)
   rec.water = water and 1 or 0
   rec.map = rgb(t.map_color)
+  if not water then
+    rec.bank = bank_of(t)
+  end
+  rec.tint = rgb(t.tint)
   local fx = t.effect and effects and effects[t.effect]
+  if type(fx) == "table" and type(fx.water) == "table" then
+    local kind = fx.water.shader_variation or "water"
+    local c = tint_of(t.effect_color)
+    if (kind == "water" or kind == "wetland-water") and c ~= NULL then
+      local dark = fx.water.dark_threshold
+      rec.liq = { c[1], c[2], c[3], c[4], type(dark) == "table" and tonumber(dark[1]) or 0 }
+    end
+  end
   if type(fx) == "table" and type(fx.water) == "table" and fx.water.shader_variation == "wetland-water" then
     local tex = fx.water.image_textures
     if type(tex) == "table" and type(tex[1]) == "table" and file_of(tex[1].filename) then
@@ -358,7 +396,7 @@ end
 -- Decoratives: a SpriteVariations as plain sprites (decor_index.py's sprites()).
 local function sprites(pictures, out)
   out = out or {}
-  if type(pictures) ~= "table" or #out >= MAX_PICS then
+  if type(pictures) ~= "table" or #out >= MAX_ALL_PICS then
     return out
   end
   if pictures.sheet then
@@ -367,7 +405,8 @@ local function sprites(pictures, out)
   if pictures.layers then
     return sprites(pictures.layers[1], out)
   end
-  if pictures.filename then
+  local files = type(pictures.filenames) == "table" and pictures.filenames or nil
+  if pictures.filename or files then
     local count = pictures.variation_count or 1
     if count > 1 then
       local per_row = pictures.line_length or count
@@ -379,13 +418,19 @@ local function sprites(pictures, out)
       if type(w) == "table" then
         w, h = w[1], w[2]
       end
-      for i = 0, math.min(count, MAX_PICS) - 1 do
+      local per_file = files and (pictures.lines_per_file or 1) or count
+      for i = 0, math.min(count, MAX_ALL_PICS) - 1 do
         local s = {}
+        local row = math.floor(i / per_row)
         for k, val in pairs(pictures) do
           s[k] = val
         end
         s.x = (pictures.x or 0) + (i % per_row) * (w or 0)
-        s.y = (pictures.y or 0) + math.floor(i / per_row) * (h or 0)
+        if files then
+          s.filename = files[math.floor(row / per_file) + 1]
+          row = row % per_file
+        end
+        s.y = (pictures.y or 0) + row * (h or 0)
         s.variation_count = nil
         out[#out + 1] = s
       end
@@ -445,17 +490,25 @@ end
 M.box_of = box_of
 
 function M.decorative(d)
-  local pics = {}
+  local pics, more = {}, {}
   for _, s in ipairs(sprites(d.pictures)) do
     local p = pic(s)
-    if p and #pics < MAX_PICS then
-      pics[#pics + 1] = p
+    if p then
+      local t = tint_of(s.tint)
+      if t ~= NULL and (t[1] ~= 1 or t[2] ~= 1 or t[3] ~= 1 or t[4] ~= 1) then
+        -- (The game multiplies on the "decals" layer whatever tint_as_overlay says: tools/decor_index.py.)
+        t[5] = s.tint_as_overlay and d.render_layer ~= "decals" and 1 or 0
+        p[9] = t
+      end
+      local list = #pics < MAX_PICS and pics or more
+      list[#list + 1] = p
     end
   end
   if #pics == 0 then
     return nil
   end
-  return { layer = d.render_layer or "decorative", box = box_of(d.collision_box), pics = pics }
+  return { layer = d.render_layer or "decorative", box = box_of(d.collision_box), pics = pics,
+    more = #more > 0 and more or { __array = true } }
 end
 
 ---------------------------------------------------------------------------------------------
@@ -755,7 +808,197 @@ function M.entity_pictures(proto)
   return out
 end
 
-function M.entity_entries(raw, entries)
+---------------------------------------------------------------------------------------------
+-- Beside its pictures, an entity's record says where wires meet it (cp, cp2, cpf), what its status lamp looks like
+-- (st) and which pictures a combinator's display shows (sy, sp). Places are in 1/64 tile, whole numbers, as on
+-- the picture: x to the right, y down, from the entity's middle.
+
+local function at64(v)
+  return math.floor(v * 64 + 0.5)
+end
+
+-- A wire connection point as [copper x, y, red x, y, green x, y], without the first two when it takes no copper;
+-- null for a colour without a place, nil without any.
+local function wire_row(point, circuit)
+  local wire = type(point) == "table" and point.wire
+  local copper = vec(type(wire) == "table" and wire.copper)
+  circuit = type(circuit) == "table" and circuit.wire or wire
+  if type(circuit) ~= "table" then
+    return nil
+  end
+  local red, green = vec(circuit.red), vec(circuit.green)
+  if not (copper or red or green) then
+    return nil
+  end
+  local row = copper and { at64(copper[1]), at64(copper[2]) } or {}
+  for _, p in ipairs({ red or false, green or false }) do
+    row[#row + 1] = p and at64(p[1]) or NULL
+    row[#row + 1] = p and at64(p[2]) or NULL
+  end
+  return row
+end
+
+-- The rows of a list of connection points, in Factorio's order (docs/PROTOCOL.md): one when all are the same, null for
+-- one without a place.
+local function wire_rows(points)
+  if type(points) ~= "table" then
+    return nil
+  end
+  local rows, same, any = {}, true, false
+  for i, point in ipairs(points) do
+    local row = wire_row(point)
+    rows[i], any = row or NULL, any or row ~= nil
+    same = same and encode(rows[i]) == encode(rows[1])
+  end
+  return any and (same and { rows[1] } or rows) or nil
+end
+
+-- The rows of a circuit_connector: one CircuitConnectorDefinition or a list of them.
+local function connector_rows(connector)
+  local points = {}
+  for i, c in ipairs(connector.points and { connector } or connector) do
+    points[i] = type(c) == "table" and c.points or {}
+  end
+  return wire_rows(points)
+end
+
+-- The rows for the entity's first wire connector, for its second (a combinator's output, a switch's right), and for the
+-- first of one that stands flipped, where they are others (circuit_connector_flipped: the recycler's). A rail signal's
+-- are those on the ground: on elevated rails its places go by another order (elevated_picture_set).
+function M.wire_points(proto)
+  local switch = proto.circuit_wire_connection_point
+  if type(proto.left_wire_connection_point) == "table" then
+    local left, right = wire_row(proto.left_wire_connection_point, switch), wire_row(proto.right_wire_connection_point, switch)
+    return left and { left }, right and { right }
+  end
+  if proto.input_connection_points then
+    return wire_rows(proto.input_connection_points), wire_rows(proto.output_connection_points)
+  end
+  local points = proto.connection_points or proto.circuit_wire_connection_points
+  local connector = proto.circuit_connector or type(proto.ground_picture_set) == "table" and proto.ground_picture_set.circuit_connector
+  if points or type(connector) ~= "table" then
+    return wire_rows(points)
+  end
+  local rows = connector_rows(connector)
+  local flipped = type(proto.circuit_connector_flipped) == "table" and connector_rows(proto.circuit_connector_flipped)
+  return rows, nil, flipped and encode(flipped) ~= encode(rows or {}) and flipped or nil
+end
+
+-- A sprite or animation as a plain one: layers_of leaves out what is added onto the picture.
+local function plain(spec)
+  if type(spec) ~= "table" then
+    return nil
+  end
+  local out = {}
+  for k, v in pairs(spec) do
+    out[k] = v
+  end
+  out.blend_mode, out.draw_as_light = nil, nil
+  if type(spec.layers) == "table" then
+    out.layers = {}
+    for i, l in ipairs(spec.layers) do
+      out.layers[i] = plain(l)
+    end
+  end
+  return out
+end
+
+-- The lamp that shows a machine's status (its visualisations with apply_tint "status"), or nil: {c = its colours,
+-- n, e?, s?, w? = its picture by direction as an entity's, p? = where its light is, x, y for north, east, south and
+-- west}. The colours in STATUS' order, with Factorio's defaults filled in; null for none.
+local STATUS = { "idle", "no_minable_resources", "full_output", "insufficient_input", "disabled", "no_power", "working", "low_power" }
+function M.status_lamp(proto)
+  local g = type(proto.graphics_set) == "table" and proto.graphics_set or {}
+  local out = {}
+  for _, vis in ipairs(type(g.working_visualisations) == "table" and g.working_visualisations or {}) do
+    if type(vis) == "table" and vis.apply_tint == "status" then
+      for d = 0, 3 do
+        local layers = layers_of(plain(vis[DIR_NAMES[d + 1] .. "_animation"] or vis.animation), d)
+        if layers and not out[DIRS[d + 1]] then
+          out[DIRS[d + 1]] = layers
+        end
+      end
+      if vis.light and not out.p then
+        local p = {}
+        for d = 1, 4 do
+          local at = vec(vis[DIR_NAMES[d] .. "_position"]) or { 0, 0 }
+          p[#p + 1], p[#p + 2] = at64(at[1]), at64(at[2])
+        end
+        out.p = p
+      end
+    end
+  end
+  if not (out.n or out.p) then
+    return nil
+  end
+  for d = 2, 4 do
+    if same_layers(out[DIRS[d]], out.n) then
+      out[DIRS[d]] = nil
+    end
+  end
+  local colors = type(g.status_colors) == "table" and g.status_colors or {}
+  local idle, working = colors.idle or { 1, 1, 1, 1 }, colors.working or { 1, 1, 1, 1 }
+  out.c = {}
+  for i, name in ipairs(STATUS) do
+    out.c[i] = tint_of(colors[name] or name == "working" and working or name == "low_power" and working
+      or name ~= "no_power" and idle)
+  end
+  return out
+end
+
+-- The pictures of a combinator's display, in the order of a record's `op` (circuits.lua OPERATION), as they are for
+-- north: [file, x, y, width, height], or only [x, y] with the rest as the one before, null for none; and their scale
+-- with their middle by direction: [scale, x, y for north, east, south and west].
+local SYMBOLS = {
+  ["arithmetic-combinator"] = { "plus_symbol", "minus_symbol", "multiply_symbol", "divide_symbol", "modulo_symbol", "power_symbol",
+    "left_shift_symbol", "right_shift_symbol", "and_symbol", "or_symbol", "xor_symbol" },
+  ["decider-combinator"] = { "equal_symbol", "greater_symbol", "less_symbol", "not_equal_symbol", "greater_or_equal_symbol",
+    "less_or_equal_symbol" },
+  ["selector-combinator"] = { "max_symbol", "min_symbol", "count_symbol", "random_symbol", "stack_size", "rocket_capacity",
+    "quality_symbol", "time_symbol" },
+}
+function M.symbols(type_name, proto)
+  local list, places, last = {}, nil, nil
+  for i, key in ipairs(SYMBOLS[type_name] or {}) do
+    local spec = proto[key .. "_sprites"]
+    local s = type(spec) == "table" and pic(spec.north or spec.sheet or spec)
+    if s then
+      local text = encode({ s[1], s[4], s[5] })
+      list[i] = text == last and { s[2], s[3] } or { s[1], s[2], s[3], s[4], s[5] }
+      last = text
+      if not places then
+        places = { s[6] }
+        for d = 1, 4 do
+          local turned = type(spec[DIR_NAMES[d]]) == "table" and pic(spec[DIR_NAMES[d]]) or s
+          places[#places + 1], places[#places + 2] = at64(turned[7]), at64(turned[8])
+        end
+      end
+    else
+      list[i] = NULL
+    end
+  end
+  if places then
+    return list, places
+  end
+end
+
+local function add_facts(type_name, proto, rec)
+  local ok, first, second, flipped = pcall(M.wire_points, proto)
+  if ok then
+    rec.cp, rec.cp2, rec.cpf = first or nil, second or nil, flipped or nil
+  end
+  local ok_lamp, lamp = pcall(M.status_lamp, proto)
+  if ok_lamp then
+    rec.st = lamp
+  end
+  local ok_symbols, list, places = pcall(M.symbols, type_name, proto)
+  if ok_symbols then
+    rec.sy, rec.sp = list, places
+  end
+end
+
+-- The types of the entities that can stand in the world.
+local function entity_types(raw)
   local kinds = {}
   for _, type_name in ipairs(sorted_names(raw)) do
     local protos = raw[type_name]
@@ -763,15 +1006,20 @@ function M.entity_entries(raw, entries)
       kinds[#kinds + 1] = type_name
     end
   end
+  return kinds
+end
+
+function M.entity_entries(raw, entries)
   local seen = {}
   local list = {}
-  for _, type_name in ipairs(kinds) do
+  for _, type_name in ipairs(entity_types(raw)) do
     for _, name in ipairs(sorted_names(raw[type_name])) do
       local proto = raw[type_name][name]
       if not seen[name] and type(proto) == "table" and proto.collision_box ~= nil then
         seen[name] = true
         local ok, rec = pcall(M.entity_pictures, proto)
         if ok and rec then
+          add_facts(type_name, proto, rec)
           list[#list + 1] = { name, rec }
         end
       end
@@ -781,6 +1029,110 @@ function M.entity_entries(raw, entries)
   for _, e in ipairs(list) do
     entries[#entries + 1] = { "ents", "", e[1], e[2] }
   end
+end
+
+---------------------------------------------------------------------------------------------
+-- `looks`: facts for drawing that belong to no picture, by kind (docs/PROTOCOL.md):
+--   rt {recipe: n}, tl {n: four colours}: the tints a machine shows while making it (most recipes share theirs)
+--   vt {entity: [[file, which of the four, 1 if drawn at rest too], ...]}: the pictures that take a recipe's tint
+--   rs {resource: stage counts}, richest first; none for one with a single stage (oil)
+--   bt {module: four colours}: what it gives a beacon's lights; bn {beacon: colour} without a module
+--   nw {entity: 1 copper, 2 circuit, 3 both}: wires Factorio doesn't draw at it
+-- Colours are "rrggbbaa"; four of them a list with null for one that isn't set. Each prototype is read on its
+-- own, so an odd one costs only itself.
+
+local TINTS = { "primary", "secondary", "tertiary", "quaternary" }
+
+local function hex(color)
+  local c = tint_of(color)
+  if c == NULL then
+    return NULL
+  end
+  local out = {}
+  for i = 1, 4 do
+    out[i] = string.format("%02x", math.floor(math.max(0, math.min(1, c[i])) * 255 + 0.5))
+  end
+  return table.concat(out)
+end
+
+local function tints(t)
+  if type(t) ~= "table" then
+    return nil
+  end
+  local out, any = {}, false
+  for i, key in ipairs(TINTS) do
+    out[i] = hex(t[key])
+    any = any or out[i] ~= NULL
+  end
+  return any and out or nil
+end
+
+local function tinted_pictures(proto)
+  local g = proto.graphics_set
+  local out = {}
+  for _, vis in ipairs(type(g) == "table" and type(g.working_visualisations) == "table" and g.working_visualisations or {}) do
+    if type(vis) == "table" and vis.apply_recipe_tint then
+      local listed = {}
+      for d = 0, 3 do
+        for _, layer in ipairs(layers_of(plain(vis[DIR_NAMES[d + 1] .. "_animation"] or vis.animation), d) or {}) do
+          for slot, key in ipairs(TINTS) do
+            if vis.apply_recipe_tint == key and not listed[layer[1]] then
+              listed[layer[1]] = true
+              out[#out + 1] = { layer[1], slot, vis.always_draw and 1 or 0 }
+            end
+          end
+        end
+      end
+    end
+  end
+  return #out > 0 and out or nil
+end
+
+function M.looks(raw, entries)
+  local function each(kind, types, read)
+    for _, type_name in ipairs(types) do
+      for _, name in ipairs(sorted_names(type(raw[type_name]) == "table" and raw[type_name] or {})) do
+        local ok, value = pcall(read, raw[type_name][name])
+        if ok and value ~= nil then
+          entries[#entries + 1] = { "looks", kind, name, value }
+        end
+      end
+    end
+  end
+  local numbers, palette = {}, {}
+  each("rt", { "recipe" }, function(r)
+    local four = tints(r.crafting_machine_tint)
+    if not four then
+      return nil
+    end
+    local text = encode(four)
+    if not numbers[text] then
+      palette[#palette + 1] = four
+      numbers[text] = #palette
+    end
+    return numbers[text]
+  end)
+  for i, four in ipairs(palette) do
+    entries[#entries + 1] = { "looks", "tl", tostring(i), four }
+  end
+  local entities = entity_types(raw)
+  each("vt", entities, tinted_pictures)
+  each("rs", { "resource" }, function(r)
+    local counts = {}
+    for i, n in ipairs(r.stage_counts) do
+      counts[i] = n + 0
+    end
+    return #counts > 1 and counts or nil
+  end)
+  each("bt", { "module" }, function(m) return tints(m.beacon_tint) end)
+  each("bn", { "beacon" }, function(b)
+    local c = hex(b.graphics_set.no_modules_tint)
+    return c ~= NULL and c or nil
+  end)
+  each("nw", entities, function(e)
+    local hidden = (e.draw_copper_wires == false and 1 or 0) + (e.draw_circuit_wires == false and 2 or 0)
+    return hidden > 0 and hidden or nil
+  end)
 end
 
 ---------------------------------------------------------------------------------------------
@@ -817,6 +1169,7 @@ function M.entries(raw)
   if M.entity_entries then
     M.entity_entries(raw, entries)
   end
+  M.looks(raw, entries)
   return entries
 end
 

@@ -12,7 +12,10 @@ extends RefCounted
 ## - the drawn clocks stand still: game_clock.gd (movers, robots, trains, vehicles, creatures, the
 ##   character, belt items, a platform's planet), anim.gd (machines' moving parts and lights),
 ##   mover_records.gd's idle clock, the sky's time of day and darkness (main.gd), and effects
-##   (sprite_fx.gd: smoke, fire and explosions hold where they are; fx.gd starts none).
+##   (sprite_fx.gd, weapon_fx.gd, tree_burns.gd, screen_flash.gd: smoke, fire, explosions and burning trees hold where they
+##   are; fx.gd starts none), glow pictures (glow_layers.gd, working_glow.gd), creatures' falls and remains, rockets, pumps'
+##   arms; no speaker's note begins.
+## The Esc menu's pause (menu_pause.gd) holds the picture with it too. Whoever counts time by itself asks `on`.
 ## Chunks, buildings and their states still come and are drawn as they arrive.
 
 ## What waits: movers, belt items (and their far icons, freshness, quality), inserter hands, items

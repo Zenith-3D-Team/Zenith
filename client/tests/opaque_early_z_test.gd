@@ -84,7 +84,7 @@ func _sources() -> void:
 	var at_fade := inc.find("if (f3d_lod_fade != 1.0 && !IN_SHADOW_PASS)")
 	var at_guard := inc.rfind("#ifndef F3D_NO_DISCARD", at_fade)
 	var at_end := inc.find("#endif", at_fade)
-	var at_clip := inc.find("anim_clip_center.z > 0.0")
+	var at_clip := inc.find("anim_clip_center.z > 0.0", maxi(at_fade, 0))  # after the fade: the door's easing in vertex() asks the same
 	check(at_fade > 0 and at_guard > 0 and at_guard < at_fade and at_clip > at_fade and at_end > at_clip,
 		"the cross-fade's and the silo hole's discards are inside #ifndef F3D_NO_DISCARD (factorio_material.gdshaderinc)")
 	check(d.size() >= 6, "factorio_material.gdshaderinc still has its leaf, clip and ragdoll discards (%d)" % d.size())

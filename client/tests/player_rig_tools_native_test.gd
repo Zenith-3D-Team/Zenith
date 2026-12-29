@@ -39,7 +39,9 @@ func _run() -> void:
 	_test_character_pose_fk()
 	_test_character_anim_state_machine()
 	_test_avatar_math()
+	_test_drawn_tick()
 	_test_camera_rig_math()
+	_test_camera_map_view()
 	_test_player_tools_math()
 	_test_benchmarks()
 	_finish()
@@ -120,6 +122,16 @@ func _test_character_anim_state_machine() -> void:
 	check(is_equal_approx(cval, 1.0), "CharacterAnim.curve hits midpoint key (%.3f)" % cval)
 
 
+## Commands whose reach the bridge measures say which of the game's ticks the player saw the character at.
+func _test_drawn_tick() -> void:
+	var a := Avatar.new()
+	check(a.drawn_tick() == -1 and not a.with_tick({"t": "build"}).has("dk"), "nothing heard of the character: no tick")
+	a._clock.tick = 100.0
+	a._clock.gap = 2.0
+	check(a.drawn_tick() == 96 and a.with_tick({"t": "build"})["dk"] == 96, "drawn two sends behind the game's clock: %d" % a.drawn_tick())
+	a.free()
+
+
 func _test_avatar_math() -> void:
 	var nat: RefCounted = ClassDB.instantiate(&"CharacterRigNative")
 	var capped := Avatar.cap_lift(Vector3(3.0, 25.0, -4.0))
@@ -169,6 +181,41 @@ func _test_camera_rig_math() -> void:
 	var gr: Vector3 = nat.call(&"camera_ground_right", Basis.IDENTITY)
 	check(gf.is_equal_approx(Vector3(0, 0, -1)) and gr.is_equal_approx(Vector3(1, 0, 0)),
 		"camera_ground_forward/right flatten basis onto XZ")
+
+
+## The map's remote view and the player's own view under it: turned since F6, it comes back also when the map
+## zoomed in a second time while the remote view stayed open.
+func _test_camera_map_view() -> void:
+	var rig := CameraRig.new()
+	root.add_child(rig)
+	rig.set_ortho_view(true)
+	rig._yaw_goal = 90.0
+	rig._distance_goal = 33.0
+	var own := [rig._yaw_goal, rig._distance_goal]
+	rig.enter_map_view()
+	rig._yaw_goal = 180.0  # turned and zoomed out in the remote view
+	rig._distance_goal = 120.0
+	rig.enter_map_view()
+	rig.leave_map_view()
+	var back := [rig._yaw_goal, rig._distance_goal]
+	check(back == own, "camera: the player's view is back after two zooms in from the map (%s, was %s)" % [back, own])
+	rig._yaw_goal = 45.0
+	rig.enter_map_view()
+	rig._yaw_goal = 180.0
+	rig.leave_map_view()
+	check(rig._yaw_goal == 45.0, "camera: the next remote view keeps the view it was opened from (yaw %s)" % rig._yaw_goal)
+	rig.set_orthographic(false)
+	var settings: Script = load("res://scripts/menu/settings.gd")
+	var writes: int = settings.disk_saves
+	rig.set_ortho_view(true)
+	var file := ConfigFile.new()
+	file.load(settings.path)
+	var saved: Array = ["orthographic", "map_orthographic", "first_person_orthographic"].map(func(k: String) -> bool: return bool(file.get_value("camera", k, false)))
+	check(settings.disk_saves - writes == 1 and saved == [true, true, true],
+		"camera: F6 writes the settings once, all three projections in them (%d writes, %s)" % [settings.disk_saves - writes, saved])
+	rig.set_orthographic(false)
+	root.remove_child(rig)
+	rig.queue_free()
 
 
 func _test_player_tools_math() -> void:

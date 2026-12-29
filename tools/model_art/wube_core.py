@@ -1,11 +1,11 @@
 """Batch 012 — Wube Core generators for the Foundry pack.
 
 Builds 5 Factorio 2.1 HR-matched models in Z-up tile space (+X east, +Y north, +Z up):
-  - wooden-chest         (1x1, <= 900 tris, timber plank crate, mitered gable lid, iron straps)
-  - iron-chest           (1x1, <= 1,000 tris, tapered riveted iron box, recessed lid, bail handle)
-  - steel-chest          (1x1, <= 1,100 tris, ribbed steel strongbox, corner armor, brass latch)
-  - small-electric-pole  (1x1, <= 1,200 tris, weathered timber pole, exact wires.gd POLE_POINTS)
-  - stone-furnace        (2x2, <= 2,800 tris, tapered masonry kiln, south firebox, ember glow)
+  - wooden-chest         (1x1, <= 1,500 tris, timber plank crate, recessed boards and mitred frame)
+  - iron-chest           (1x1, <= 1,500 tris, tapered riveted iron box, recessed lid, bail handle)
+  - steel-chest          (1x1, <= 1,500 tris, ribbed steel strongbox, corner armor, brass latch)
+  - small-electric-pole  (1x1, <= 1,500 tris, weathered timber pole, exact wires.gd POLE_POINTS)
+  - stone-furnace        (2x2, <= 10,000 tris, tapered masonry kiln, south firebox, ember glow)
 """
 from math import atan2, cos, radians, sin, sqrt, tau
 from pathlib import Path
@@ -64,25 +64,6 @@ def _hollow_frustum_rect(part, mat, z0, z1, ox0, oy0, ix0, iy0, ox1, oy1, ix1, i
             part.face(mat, [to[i], to[j], ti[j], ti[i]])
         if cap_bot:
             part.face(mat, [bo[j], bo[i], bi[i], bi[j]])
-
-
-def _oriented_slab(part, mat, p00, p10, p11, p01, thick, n_hint=None):
-    """Quad slab extruded outward along its face normal (skipping hidden back face)."""
-    e1 = sub(p10, p00)
-    e2 = sub(p01, p00)
-    n = unit(cross(e1, e2))
-    if n_hint is not None and dot(n, n_hint) < 0:
-        p00, p10, p11, p01 = p00, p01, p11, p10
-        n = mul(n, -1.0)
-    q00 = add(p00, mul(n, thick))
-    q10 = add(p10, mul(n, thick))
-    q11 = add(p11, mul(n, thick))
-    q01 = add(p01, mul(n, thick))
-    part.face(mat, [q00, q10, q11, q01])
-    part.face(mat, [p00, p10, q10, q00])
-    part.face(mat, [p10, p11, q11, q10])
-    part.face(mat, [p11, p01, q01, q11])
-    part.face(mat, [p01, p00, q00, q01])
 
 
 def _curved_tube(part, mat, pts, r, segs=6):
@@ -200,277 +181,130 @@ def _lathe_z(part, mat, x, y, profile, segs=10, cap_bot=True, cap_top=True):
 
 
 # ---------------------------------------------------------------------------
-# 1. Wooden chest (1x1, <= 900 tris)
+# 1. Wooden chest (1x1, <= 1,500 tris)
 # ---------------------------------------------------------------------------
 
 def build_wooden_chest():
-    """Factorio 2.1 HR wooden crate: mitered twin framed plank lid & iron corner straps."""
+    """Single rebated lid with four broad boards inside a mitred timber frame."""
     m = Model("wooden-chest")
     b = m.body
+    b.box("rustic_flesh_dark", (0, 0, .33), (.83, .64, .65))
+    b.box("scale", (0, 0, .038), (.912, .706, .076), bevel=.012)
+    for sign in (-1, 1):
+        for end in (-1, 1):
+            b.box("scale", (sign*.412, end*.308, .337), (.102, .104, .674), bevel=.01)
+        for k, mat in enumerate(("rustic_yellow", "wood", "gate", "wood")):
+            z = .144 + .14*k
+            b.box(mat, (0, sign*.328, z), (.74, .044, .132), bevel=.009)
+            b.box(mat, (sign*.427, 0, z), (.043, .525, .132), bevel=.009)
 
-    # Solid dark recessed inner plank backing box (keeps seams crisp).
-    b.box("brown", (0.0, 0.0, 0.27), (0.80, 0.80, 0.46))
-
-    # Bottom timber skid / plinth frame sitting squarely on ground z = 0.0.
-    b.box("brown", (0.0, 0.0, 0.03), (0.84, 0.84, 0.06))
-
-    # Horizontal crate slats on all 4 vertical walls (3 courses of weathered wood).
-    slat_mats = ("wood", "rustic_yellow", "wood")
-    for k, zc in enumerate((0.14, 0.27, 0.40)):
-        mat = slat_mats[k]
-        for sy in (-1, 1):
-            b.box(mat, (0.0, sy * 0.405, zc), (0.76, 0.032, 0.105))
-        for sx in (-1, 1):
-            b.box(mat, (sx * 0.405, 0.0, zc), (0.032, 0.76, 0.105))
-
-    # Heavy corner timber framing posts.
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            b.box("wood", (sx * 0.39, sy * 0.39, 0.26), (0.10, 0.10, 0.52))
-
-    # Iron corner straps/bands wrapping upper & lower corners with rivets.
-    for z_band in (0.10, 0.44):
-        for sx in (-1, 1):
-            for sy in (-1, 1):
-                b.box("iron", (sx * 0.402, sy * 0.402, z_band), (0.116, 0.116, 0.042))
-                # Corner bolt heads on outer faces.
-                b.box("rustic_steel", (sx * 0.464, sy * 0.388, z_band), (0.012, 0.022, 0.022))
-                b.box("rustic_steel", (sx * 0.388, sy * 0.464, z_band), (0.022, 0.012, 0.022))
-
-    # Subtle low-pitched twin framed mitered lid matching Factorio's wooden-chest sprite.
-    # Two rectangular plank bays (north & south) with gentle pitch.
-    z_eave, z_ridge = 0.49, 0.52
-    for sy in (-1, 1):
-        y_eave = sy * 0.44
-        y_mid = sy * 0.005
-        # Solid pitched deck slab under slats.
-        p0 = (-0.43, y_eave, z_eave) if sy < 0 else (-0.43, y_mid, z_ridge)
-        p1 = (0.43, y_eave, z_eave) if sy < 0 else (0.43, y_mid, z_ridge)
-        p2 = (0.43, y_mid, z_ridge) if sy < 0 else (0.43, y_eave, z_eave)
-        p3 = (-0.43, y_mid, z_ridge) if sy < 0 else (-0.43, y_eave, z_eave)
-        _oriented_slab(b, "brown", p0, p1, p2, p3, 0.020, n_hint=(0, sy * 0.12, 1))
-
-        # Helper to interpolate z along the sloped lid leaf.
-        def z_lid(yv):
-            t = (abs(yv) - 0.005) / (0.44 - 0.005)
-            return z_ridge + (z_eave - z_ridge) * t
-
-        # 4 horizontal recessed plank slats across the leaf.
-        for k in range(4):
-            ya = sy * (0.078 + k * 0.075)
-            yb = sy * (0.078 + k * 0.075 + 0.062)
-            ym, yn = (ya, yb) if ya < yb else (yb, ya)
-            s_mat = "brown" if (k + (sy > 0)) % 2 == 0 else "wood"
-            _oriented_slab(
-                b, s_mat,
-                (-0.34, ym, z_lid(ym) + 0.016),
-                (0.34, ym, z_lid(ym) + 0.016),
-                (0.34, yn, z_lid(yn) + 0.016),
-                (-0.34, yn, z_lid(yn) + 0.016),
-                0.018,
-                n_hint=(0, sy * 0.12, 1),
-            )
-
-        # Thick raised perimeter frame rails (eave, ridge, west, east).
-        for y_a, y_b in ((0.005, 0.072), (0.378, 0.445)):
-            ya, yb = sy * y_a, sy * y_b
-            ym, yn = (ya, yb) if ya < yb else (yb, ya)
-            _oriented_slab(
-                b, "wood" if y_b > 0.2 else "brown",
-                (-0.445, ym, z_lid(ym) + 0.016),
-                (0.445, ym, z_lid(ym) + 0.016),
-                (0.445, yn, z_lid(yn) + 0.016),
-                (-0.445, yn, z_lid(yn) + 0.016),
-                0.038,
-                n_hint=(0, sy * 0.12, 1),
-            )
-        for sx in (-1, 1):
-            xa, xb = sx * 0.345, sx * 0.445
-            xm, xn = (xa, xb) if xa < xb else (xb, xa)
-            ya, yb = sy * 0.072, sy * 0.378
-            ym, yn = (ya, yb) if ya < yb else (yb, ya)
-            _oriented_slab(
-                b, "wood",
-                (xm, ym, z_lid(ym) + 0.016),
-                (xn, ym, z_lid(ym) + 0.016),
-                (xn, yn, z_lid(yn) + 0.016),
-                (xm, yn, z_lid(yn) + 0.016),
-                0.038,
-                n_hint=(0, sy * 0.12, 1),
-            )
-
-    # Center iron ridge hinges (2 barrels joining the two lid panels).
-    for hx in (-0.24, 0.24):
-        b.cyl("iron", (hx - 0.055, 0.0, 0.556), (hx + 0.055, 0.0, 0.556), 0.016, 6)
-
-    # Front riveted iron latch clasp on the south face.
-    b.box("iron", (0.0, -0.435, 0.44), (0.14, 0.032, 0.11))
-    b.box("rustic_brass", (0.0, -0.456, 0.425), (0.055, 0.022, 0.042))
-    b.box("rustic_steel", (-0.046, -0.454, 0.47), (0.016, 0.014, 0.016))
-    b.box("rustic_steel", (0.046, -0.454, 0.47), (0.016, 0.014, 0.016))
+    # The raised frame shades the ends of the boards. Bevel both edges of
+    # each rail, keeping its 45 degree joint visible at the corners.
+    b.box("rustic_sienna", (0, 0, .642), (.904, .692, .052))
+    for k, mat in enumerate(("gate", "ochre", "gate", "rustic_yellow")):
+        b.box(mat, (0, (k-1.5)*.129, .674), (.757, .125, .044), bevel=.012)
+    for side in range(4):
+        w, depth = (.46, .358) if side % 2 == 0 else (.358, .46)
+        def rail(inset, z, sign):
+            return rotate((sign*(w-inset-.002), inset-depth, z), (0, 0, side*tau/4))
+        profile = [(0, .625), (0, .707), (.014, .723), (.072, .723), (.092, .701), (.092, .625)]
+        for (i, z), (j, h), mat in zip(profile, profile[1:], ("wood", "gate", "gate", "rustic_yellow", "scale")):
+            b.face(mat, [rail(i, z, -1), rail(i, z, 1), rail(j, h, 1), rail(j, h, -1)])
+        for sign in (-1, 1):
+            end = [rail(i, z, sign) for i, z in profile]
+            b.face("scale", end if sign < 0 else end[::-1])
+        b.face("scale", [rail(.092, .625, -1), rail(.092, .625, 1), rail(0, .625, 1), rail(0, .625, -1)])
     return m
 
 
 # ---------------------------------------------------------------------------
-# 2. Iron chest (1x1, <= 1,000 tris)
+# 2. Iron chest (1x1, <= 1,500 tris)
 # ---------------------------------------------------------------------------
 
 def build_iron_chest():
-    """Factorio 2.1 HR iron chest: tapered riveted industrial box with recessed lid & handle."""
+    """Rolled rim, riveted skirt and a hinged bail on the forward part of the tray."""
     m = Model("iron-chest")
     b = m.body
 
-    # Tapered outer armor shell (wider at base z=0, narrower at top z=0.52).
-    _frustum_rect(b, "iron", 0.0, 0.51, -0.45, 0.45, -0.45, 0.45,
-                  -0.385, 0.385, -0.385, 0.385)
+    def shell(mat, low, high, extra=0):
+        def rect(z):
+            w, d = .462-.102*z+extra, .302-.065*z+extra
+            return -w, w, -d, d
+        _frustum_rect(b, mat, low, high, *rect(low), *rect(high))
 
-    # Slightly inset weathered green-iron recessed panels on all 4 sloped faces.
-    def lerp_hw(z):
-        return 0.45 + (0.385 - 0.45) * (z / 0.51)
-
-    z_lo, z_hi = 0.11, 0.40
-    hw_lo, hw_hi = lerp_hw(z_lo) - 0.08, lerp_hw(z_hi) - 0.08
-    for sy in (-1, 1):
-        p0 = (-hw_lo, sy * lerp_hw(z_lo), z_lo)
-        p1 = (hw_lo, sy * lerp_hw(z_lo), z_lo)
-        p2 = (hw_hi, sy * lerp_hw(z_hi), z_hi)
-        p3 = (-hw_hi, sy * lerp_hw(z_hi), z_hi)
-        if sy > 0:
-            p0, p1, p2, p3 = p1, p0, p3, p2
-        _oriented_slab(b, "patina", p0, p1, p2, p3, 0.018, n_hint=(0, sy, 0.13))
-    for sx in (-1, 1):
-        p0 = (sx * lerp_hw(z_lo), -hw_lo, z_lo)
-        p1 = (sx * lerp_hw(z_lo), hw_lo, z_lo)
-        p2 = (sx * lerp_hw(z_hi), hw_hi, z_hi)
-        p3 = (sx * lerp_hw(z_hi), -hw_hi, z_hi)
-        if sx < 0:
-            p0, p1, p2, p3 = p1, p0, p3, p2
-        _oriented_slab(b, "patina", p0, p1, p2, p3, 0.018, n_hint=(sx, 0, 0.13))
-
-    # Corner vertical gusset brackets strengthening the tapered corners.
+    shell("patina", 0, .61)
+    shell("black", 0, .103, .01)
+    shell("black", .496, .599, .012)
     for sx in (-1, 1):
         for sy in (-1, 1):
-            b.beam("gunmetal",
-                   (sx * 0.435, sy * 0.435, 0.015),
-                   (sx * 0.372, sy * 0.372, 0.505),
-                   0.072, 0.072)
+            b.beam("pole_rust", (sx*.427, sy*.271, .023), (sx*.369, sy*.234, .597), .081, .075)
+        # The upper row is staggered half a pitch relative to the skirt.
+        for z, count in ((.052, 5), (.547, 4)):
+            for i in range(count):
+                t = i - .5*(count-1)
+                _rivet_hex(b, "tarnish", (t*.18, sx*(.311-.065*z), z),
+                           (0, sx, .065), r=.031, h=.018, segs=6)
+                _rivet_hex(b, "rustic_steel", (sx*(.471-.102*z), t*.108, z),
+                           (sx, 0, .102), r=.028, h=.017, segs=5)
 
-    # Signature perimeter rivets: 5 on bottom skirt, 4 on upper bezel, all 4 sides.
-    for side in range(4):
-        for x_off in (-0.31, -0.155, 0.0, 0.155, 0.31):
-            hw = lerp_hw(0.062)
-            if side == 0:
-                _rivet_hex(b, "rust_smooth", (x_off, -hw, 0.062), (0, -1, 0.12), r=0.024, h=0.018, segs=4)
-            elif side == 1:
-                _rivet_hex(b, "rust_smooth", (x_off, hw, 0.062), (0, 1, 0.12), r=0.024, h=0.018, segs=4)
-            elif side == 2:
-                _rivet_hex(b, "rust_smooth", (hw, x_off, 0.062), (1, 0, 0.12), r=0.024, h=0.018, segs=4)
-            else:
-                _rivet_hex(b, "rust_smooth", (-hw, x_off, 0.062), (-1, 0, 0.12), r=0.024, h=0.018, segs=4)
-        for x_off in (-0.23, -0.077, 0.077, 0.23):
-            hw = lerp_hw(0.455)
-            if side == 0:
-                _rivet_hex(b, "tarnish", (x_off, -hw, 0.455), (0, -1, 0.12), r=0.022, h=0.016, segs=4)
-            elif side == 1:
-                _rivet_hex(b, "tarnish", (x_off, hw, 0.455), (0, 1, 0.12), r=0.022, h=0.016, segs=4)
-            elif side == 2:
-                _rivet_hex(b, "tarnish", (hw, x_off, 0.455), (1, 0, 0.12), r=0.022, h=0.016, segs=4)
-            else:
-                _rivet_hex(b, "tarnish", (-hw, x_off, 0.455), (-1, 0, 0.12), r=0.022, h=0.016, segs=4)
-
-    # Thick beveled lid overhanging slightly with recessed square inner tray.
-    _frustum_rect(b, "rustic_steel", 0.50, 0.57, -0.405, 0.405, -0.405, 0.405,
-                  -0.395, 0.395, -0.395, 0.395)
-    # Recessed inner plate sitting inside raised rim frame.
-    b.box("tarnish", (0.0, 0.0, 0.574), (0.64, 0.64, 0.018))
-    # Four beveled lid rim lips surrounding the recessed top panel.
-    for sy in (-1, 1):
-        b.box("gunmetal", (0.0, sy * 0.348, 0.594), (0.79, 0.095, 0.058), bevel=0.014)
-    for sx in (-1, 1):
-        b.box("gunmetal", (sx * 0.348, 0.0, 0.594), (0.095, 0.62, 0.058), bevel=0.014)
-
-    # Signature front-center top U-shaped steel bail handle on dark mounting plate.
-    b.box("charcoal", (0.0, -0.06, 0.588), (0.24, 0.10, 0.022))
-    handle_pts = (
-        _quad_curve((-0.075, -0.06, 0.592), (-0.075, -0.06, 0.635), (-0.04, -0.06, 0.642), 2)
-        + _quad_curve((0.04, -0.06, 0.642), (0.075, -0.06, 0.635), (0.075, -0.06, 0.592), 2)
-    )
-    _curved_tube(b, "rustic_steel", handle_pts, 0.015, segs=5)
-
-    # Subtle front latch catch centered on south lid overhang.
-    b.box("charcoal", (0.0, -0.408, 0.535), (0.11, 0.022, 0.052))
-    b.box("rustic_steel", (0.0, -0.422, 0.528), (0.068, 0.016, 0.024))
+    # A dark rebate separates the folded edge from the oxidised centre panel.
+    b.box("iron", (0, 0, .616), (.824, .556, .067), bevel=.018)
+    b.box("black", (0, 0, .652), (.751, .499, .024))
+    b.box("tank_steel", (0, 0, .664), (.683, .427, .038), bevel=.016)
+    for side in (-1, 1):
+        b.box("rail_steel", (0, side*.253, .672), (.79, .055, .078), bevel=.012)
+        b.box("rail_steel", (side*.376, 0, .672), (.056, .459, .078), bevel=.012)
+        b.box("iron", (side*.094, -.142, .697), (.061, .082, .045), bevel=.008)
+        b.cyl("steel", (side*.059, -.136, .719), (side*.12, -.136, .719), .023, 7)
+    b.cyl("tarnish", (-.063, -.136, .719), (.063, -.136, .719), .015, 7)
+    b.pipe("iron", [(-.078, -.136, .719), (-.078, -.095, .776), (-.062, -.086, .789),
+                    (.062, -.086, .789), (.078, -.095, .776), (.078, -.136, .719)], .016, 7)
     return m
 
 
 # ---------------------------------------------------------------------------
-# 3. Steel chest (1x1, <= 1,100 tris)
+# 3. Steel chest (1x1, <= 1,500 tris)
 # ---------------------------------------------------------------------------
 
 def build_steel_chest():
-    """Factorio 2.1 HR steel strongbox: heavy corner armor, 5 vertical ribs & brass latch."""
+    """Five broad pressed flutes between raised corner ears and a recessed toggle."""
     m = Model("steel-chest")
     b = m.body
-
-    # Solid recessed inner vault core.
-    b.box("patina", (0.0, 0.0, 0.31), (0.84, 0.84, 0.58))
-
-    # Heavy bottom perimeter armor skirt sitting flush at z = 0.0.
-    b.box("iron", (0.0, 0.0, 0.045), (0.92, 0.92, 0.09))
-
-    # Mid-height waist armor collar separating side ribs from top cradle.
-    b.box("rustic_steel", (0.0, 0.0, 0.60), (0.92, 0.92, 0.08))
-
-    # Recessed top deck below side armor ears (dark trough under bright ribs).
-    b.box("patina", (0.0, 0.0, 0.642), (0.76, 0.78, 0.028))
-
-    # 5 crisp vertical stiffening ribs across all 4 sides + top lid deck!
-    rib_xs = (-0.28, -0.14, 0.0, 0.14, 0.28)
-    for rx in rib_xs:
-        # South & north wall vertical ribs.
+    b.box("patina", (0, 0, .34), (.854, .565, .622))
+    b.box("pole_rust", (0, 0, .046), (.916, .63, .092), bevel=.014)
+    b.box("iron", (0, 0, .613), (.92, .64, .074), bevel=.012)
+    b.box("rustic_violet_steel", (0, 0, .661), (.80, .552, .044))
+    for side in (-1, 1):
+        for i in range(-2, 3):
+            x = .151*i
+            b.box("iron", (x, side*.291, .332), (.086, .036, .498), bevel=.009)
+        for i in range(-1, 2):
+            b.box("iron", (side*.432, i*.138, .332), (.032, .082, .498), bevel=.009)
+        b.box("rail_steel", (0, side*.291, .678), (.826, .046, .066), bevel=.01)
+        b.box("rustic_violet_steel", (side*.427, 0, .658), (.072, .60, .106), bevel=.012)
         for sy in (-1, 1):
-            b.box("rustic_blue", (rx, sy * 0.435, 0.325), (0.072, 0.042, 0.48))
-        # East & west wall vertical ribs.
-        for sx in (-1, 1):
-            b.box("rustic_blue", (sx * 0.435, rx, 0.325), (0.042, 0.072, 0.48))
-        # Top longitudinal stiffening ribs running N-S across the vault roof.
-        b.box("rustic_blue", (rx, 0.015, 0.682), (0.072, 0.76, 0.068))
-
-    # Heavy raised side armor walls flanking the top ribbed lid (iconic Factorio cradle ears).
-    for sx in (-1, 1):
-        b.box("gunmetal", (sx * 0.415, 0.0, 0.688), (0.095, 0.92, 0.116), bevel=0.018)
-        # Raised front & back corner armor bumpers rising to z = 0.76!
-        for sy in (-1, 1):
-            b.box("rustic_steel", (sx * 0.40, sy * 0.40, 0.715), (0.125, 0.125, 0.09), bevel=0.018)
-    # Rear upper crossbar lip tying the two north corner armor ears together.
-    b.box("gunmetal", (0.0, 0.415, 0.692), (0.74, 0.095, 0.104), bevel=0.016)
-    # Lower front south armor bumper lip framing the ribbed roof front edge.
-    b.box("rustic_steel", (0.0, -0.415, 0.654), (0.74, 0.092, 0.048), bevel=0.012)
-
-    # Full-height heavy corner armor posts anchoring bottom skirt to top bumpers.
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            b.box("iron", (sx * 0.41, sy * 0.41, 0.32), (0.11, 0.11, 0.64))
-            # Outer bumper corner pads at bottom & mid waist.
-            b.box("rustic_steel", (sx * 0.422, sy * 0.422, 0.052), (0.108, 0.108, 0.096))
-
-    # Front brass/copper lock latch centered on the south face.
-    b.box("charcoal", (0.0, -0.448, 0.48), (0.19, 0.028, 0.14))
-    b.box("rustic_steel", (-0.072, -0.464, 0.50), (0.028, 0.024, 0.092))
-    b.box("rustic_steel", (0.072, -0.464, 0.50), (0.028, 0.024, 0.092))
-    b.box("rustic_brass", (0.0, -0.472, 0.458), (0.165, 0.030, 0.052))
-    b.box("rustic_copper", (0.0, -0.486, 0.458), (0.036, 0.012, 0.028))
-
-    # Small recessed rivet accents along lower skirt corners.
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            _rivet_hex(b, "rustic_steel", (sx * 0.41, sy * 0.476, 0.05), (0, sy, 0), r=0.018, h=0.012)
-            _rivet_hex(b, "rustic_steel", (sx * 0.476, sy * 0.41, 0.05), (sx, 0, 0), r=0.018, h=0.012)
+            b.box("patina", (side*.425, sy*.279, .335), (.116, .102, .67), bevel=.015)
+            # The cradle ears turn inwards at both ends of each side rail.
+            b.prism("steel", [(side*x, sy*y, .641) for x, y in
+                              ((.354, .318), (.354, .284), (.422, .245), (.432, .153),
+                               (.477, .153), (.477, .318))], (0, 0, .108))
+    for i in range(-2, 3):
+        x = i*.151
+        # Folded cheeks stay darker than the worn crown of each pressing.
+        _frustum_rect(b, "rustic_violet_steel", .679, .719, x-.069, x+.069, -.264, .264,
+                      x-.044, x+.044, -.249, .249, bottom=False, top=False)
+        b.face("steel", [(x-.044, -.249, .719), (x+.044, -.249, .719),
+                         (x+.044, .249, .719), (x-.044, .249, .719)])
+    b.box("black", (0, -.315, .501), (.196, .032, .154), bevel=.01)
+    for side in (-1, 1):
+        b.box("rustic_brass", (side*.082, -.335, .532), (.026, .028, .108))
+    b.cyl("brass", (-.086, -.348, .475), (.086, -.348, .475), .022, 8)
+    b.cyl("rustic_steel", (-.09, -.336, .577), (.09, -.336, .577), .014, 6)
     return m
 
 
 # ---------------------------------------------------------------------------
-# 4. Small electric pole (1x1, <= 1,200 tris, rigid, exact POLE_POINTS)
+# 4. Small electric pole (1x1, <= 1,500 tris, rigid, exact POLE_POINTS)
 # ---------------------------------------------------------------------------
 
 def _double_shed_insulator(part, x, y, z_wire):
@@ -487,7 +321,7 @@ def _double_shed_insulator(part, x, y, z_wire):
         (z_wire + 0.025, 0.034),
         (z_wire + 0.054, 0.012),
     ]
-    _lathe_z(part, "rustic_enamel", x, y, profile, segs=8, cap_bot=True, cap_top=True)
+    _lathe_z(part, "ceramic", x, y, profile, segs=8, cap_bot=True, cap_top=True)
     # Subtle copper tie-wire collar wrapping the groove at z_wire.
     part.cyl("rustic_copper", (x, y, z_wire - 0.008), (x, y, z_wire + 0.008), 0.031, 6, caps=False)
 
@@ -497,19 +331,19 @@ def build_small_electric_pole():
     m = Model("small-electric-pole")
     b = m.body
 
-    # Shaft center sits slightly south of the north-facing crossarm at y = +0.18.
-    px, py = 0.04, -0.02
+    # The timber rises under the right end of the crossarm, not its centre.
+    px, py = .343, .155
 
     # Cast-iron grounded base pad extending west under the gusset brace (matches ref-north).
-    b.box("iron", (-0.11, py, 0.028), (0.48, 0.24, 0.056), bevel=0.014)
+    b.box("iron", (px-.15, py, .028), (0.48, 0.24, 0.056), bevel=0.014)
     # Rounded west anchor toe & anchor bolt heads.
-    b.cyl("iron", (-0.34, py, 0.0), (-0.34, py, 0.056), 0.11, 8)
-    b.cyl("rustic_steel", (-0.35, py, 0.056), (-0.35, py, 0.088), 0.026, 6)
-    b.cyl("rustic_steel", (0.04, py + 0.10, 0.056), (0.04, py + 0.10, 0.082), 0.022, 6)
-    b.cyl("rustic_steel", (0.04, py - 0.10, 0.056), (0.04, py - 0.10, 0.082), 0.022, 6)
+    b.cyl("iron", (px-.318, py, 0.0), (px-.318, py, 0.063), 0.11, 8)
+    b.cyl("rustic_steel", (px-.318, py, 0.063), (px-.318, py, 0.095), 0.026, 6)
+    b.cyl("rustic_steel", (px, py + .105, 0.056), (px, py + .105, 0.082), 0.022, 6)
+    b.cyl("rustic_steel", (px, py - .105, 0.056), (px, py - .105, 0.082), 0.022, 6)
 
     # Heavy cast-iron base socket sleeve + upper flare collar clamping the wooden pole.
-    _lathe_z(b, "collar", px, py, [
+    _lathe_z(b, "pylon_steel", px, py, [
         (0.04, 0.138),
         (0.46, 0.128),
         (0.52, 0.148),
@@ -525,17 +359,17 @@ def build_small_electric_pole():
               0.020, 5)
 
     # Angled west triangular gusset strut bracing the base socket to the anchor foot.
-    b.beam("collar", (-0.33, py, 0.045), (px - 0.08, py, 0.50), 0.056, 0.068)
+    b.beam("collar", (px-.316, py, .045), (px - 0.08, py, 0.50), 0.056, 0.068)
     # Inner web plate filling the triangle cleanly like ref-north.png.
-    b.face("iron", [(-0.29, py - 0.022, 0.056), (px - 0.08, py - 0.022, 0.056),
+    b.face("iron", [(px-.29, py - 0.022, 0.056), (px - 0.08, py - 0.022, 0.056),
                     (px - 0.08, py - 0.022, 0.44)])
-    b.face("iron", [(px - 0.08, py + 0.022, 0.056), (-0.29, py + 0.022, 0.056),
+    b.face("iron", [(px - 0.08, py + 0.022, 0.056), (px-.29, py + 0.022, 0.056),
                     (px - 0.08, py + 0.022, 0.44)])
 
     # Weathered timber pole: charred creosote base -> warm amber-ochre upper trunk.
     b.cyl("charcoal", (px, py, 0.58), (px, py, 1.04), 0.104, 8, r2=0.098, caps=False)
     b.cyl("brown", (px, py, 1.04), (px, py, 1.48), 0.098, 8, r2=0.092, caps=False)
-    b.cyl("rustic_yellow", (px, py, 1.48), (px, py, 3.06), 0.092, 8, r2=0.076, caps=False)
+    b.cyl("ochre_smooth", (px, py, 1.48), (px, py, 3.06), 0.092, 8, r2=0.076, caps=False)
     b.cyl("wood", (px, py, 3.06), (px, py, 3.60), 0.076, 8, r2=0.068, caps=True)
 
     # Top cast-iron bracket collar band gripping upper trunk.
@@ -552,44 +386,31 @@ def build_small_electric_pole():
     b.beam("wood", (gx - 0.01, wy - 0.015, arm_z - 0.032), (rx + 0.01, wy - 0.015, arm_z - 0.032),
            0.044, 0.036)
 
-    # Center offset arm + angled twin steel knee braces connecting collar to crossarm.
-    b.beam("collar", (px, py + 0.03, 3.54), (wx, wy, arm_z - 0.03), 0.054, 0.058)
-    b.beam("rustic_steel", (px - 0.04, py + 0.02, 3.40), (gx + 0.06, wy, arm_z - 0.04), 0.034, 0.034)
-    b.beam("rustic_steel", (px + 0.04, py + 0.02, 3.40), (rx - 0.06, wy, arm_z - 0.04), 0.034, 0.034)
+    # A short shoe turns out from the top ferrule. The oblique brace
+    # carries the longer unsupported end of the arm.
+    b.box("pylon_steel", (px, py, 3.648), (.127, .106, .186), bevel=.014)
+    b.beam("cap_steel", (px, py, 3.423), (.053, wy, arm_z-.034), .068, .048)
+    b.cyl("rail_steel", (px, py-.086, 3.484), (px, py+.086, 3.484), .028, 6)
+    for x in (gx, wx, rx):
+        b.cyl("iron", (x, wy, 3.732), (x, wy, 3.844), .028, 8)
 
     # Three double-shed ceramic insulators anchored strictly at SMALL_POLE_WIRES.
     for pt in (SMALL_POLE_WIRES["g"], SMALL_POLE_WIRES["w"], SMALL_POLE_WIRES["r"]):
         _double_shed_insulator(b, pt[0], pt[1], pt[2])
 
-    # Iconic Factorio under-arm colored jumper cables (green, copper, red).
-    _curved_tube(b, "rustic_green", _quad_curve(
-        (px - 0.02, py + 0.06, 3.45),
-        (-0.26, 0.14, 3.52),
-        (gx, gy, arm_z - 0.02),
-        steps=5,
-    ), 0.017, segs=5)
-    _curved_tube(b, "rustic_copper", _quad_curve(
-        (px + 0.01, py + 0.06, 3.44),
-        (0.02, 0.15, 3.54),
-        (wx, wy, arm_z - 0.02),
-        steps=5,
-    ), 0.017, segs=5)
-    _curved_tube(b, "rustic_red", _quad_curve(
-        (px + 0.04, py + 0.06, 3.46),
-        (0.32, 0.14, 3.52),
-        (rx, ry, arm_z - 0.02),
-        steps=5,
-    ), 0.017, segs=5)
+    for x, mat, sag in ((gx, "green", .154), (wx, "copper", .102), (rx, "red", .068)):
+        _curved_tube(b, mat, _quad_curve(
+            (px, py-.048, 3.688), ((px+x)*.5, wy-.081, 3.744-sag),
+            (x, wy-.02, 3.801), steps=6), .015, segs=5)
     return m
 
 
 # ---------------------------------------------------------------------------
-# 5. Stone furnace (2x2, <= 2,800 tris, working_glow aligned)
+# 5. Stone furnace (2x2, <= 10,000 tris, working_glow aligned)
 # ---------------------------------------------------------------------------
 
 def _furnace_block(part, mat, face_idx, z0, z1, t0, t1, hw_fn, proud=0.045):
     """Outward-only masonry block anchored on one sloped kiln wall (face_idx: 0=S,1=E,2=N,3=W)."""
-    hw0, hw1 = hw_fn(z0), hw_fn(z1)
     # Inset block along edge fraction t0..t1 (0 = -hw, 1 = +hw).
     s0, s1 = -1.0 + 2.0 * t0, -1.0 + 2.0 * t1
 
@@ -603,110 +424,99 @@ def _furnace_block(part, mat, face_idx, z0, z1, t0, t1, hw_fn, proud=0.045):
         else:                # West (-X)
             return (-hw - off, -s * hw, z)
 
-    p00 = pt(s0, hw0, z0, 0.0)
-    p10 = pt(s1, hw0, z0, 0.0)
-    p11 = pt(s1, hw1, z1, 0.0)
-    p01 = pt(s0, hw1, z1, 0.0)
-    hints = ((0, -1, 0.3), (1, 0, 0.3), (0, 1, 0.3), (-1, 0, 0.3))
-    _oriented_slab(part, mat, p00, p10, p11, p01, proud, n_hint=hints[face_idx])
+    # Splayed joints and chipped edges catch light around the dark mortar.
+    outline = ((.07, 0), (.93, 0), (1, .11), (1, .87),
+               (.91, 1), (.08, 1), (0, .9), (0, .13))
+    def edge(u, v, off):
+        z = z0 + (z1-z0)*v
+        return pt(s0+(s1-s0)*u, hw_fn(z), z, off)
+
+    rings = [[edge(.5+(u-.5)*k, .5+(v-.5)*k, off) for u,v in outline]
+             for k,off in ((1, -.003), (1, proud-.016), (.85, proud))]
+    for inner, outer in zip(rings, rings[1:]):
+        for j in range(8):
+            i = j-1
+            part.face(mat, [inner[i], inner[j], outer[j], outer[i]])
+    part.face(mat, rings[-1])
 
 
 def build_stone_furnace():
-    """Factorio 2.1 HR stone furnace: tapered masonry kiln, south firebox & inner ember glow."""
+    """Battered kiln with a continuous opening from the ash lip to the coals."""
     m = Model("stone-furnace")
     b = m.body
     glow = m.part("glow")
 
     def hw_body(z):
-        # Tapered pyramid kiln: 0.90 half-width at ground -> 0.56 at chimney shoulder z = 1.04.
-        return 0.90 - (0.34 / 1.04) * z
+        return .732 - .355*z
 
-    # Recessed dark mortar core pyramid giving crisp dark stone seams between masonry blocks.
-    _frustum_rect(b, "charcoal", 0.0, 1.04, -0.90, 0.90, -0.90, 0.90,
-                  -0.56, 0.56, -0.56, 0.56)
-
-    # Low stone footing plinth hugging ground plane z = 0.0.
-    _frustum_rect(b, "scale", 0.0, 0.09, -0.94, 0.94, -0.94, 0.94,
-                  -0.91, 0.91, -0.91, 0.91, bottom=False, top=True)
-
-    # 5 masonry block courses climbing the tapered pyramid (muted stone + lower moss weathering).
-    courses = [
-        (0.08, 0.255, (0.04, 0.28, 0.50, 0.72, 0.96), ("moss", "scale", "rustic_olive", "patina")),
-        (0.27, 0.445, (0.04, 0.34, 0.66, 0.96), ("scale", "moss", "tarnish")),
-        (0.46, 0.635, (0.04, 0.26, 0.50, 0.74, 0.96), ("tarnish", "patina", "scale", "tarnish")),
-        (0.65, 0.825, (0.04, 0.34, 0.66, 0.96), ("tarnish", "patina", "scale")),
-        (0.84, 1.02, (0.04, 0.30, 0.52, 0.72, 0.96), ("tarnish", "patina", "tarnish", "scale")),
-    ]
-    for ci, (z0, z1, cuts, palette_cycle) in enumerate(courses):
-        for face_idx in range(4):
-            for bi in range(len(cuts) - 1):
-                t0, t1 = cuts[bi] + 0.014, cuts[bi + 1] - 0.014
-                # Keep south face masonry flanking the firebox arch; open only behind the arch itself.
-                if face_idx == 0 and ci <= 2 and t1 > 0.30 and t0 < 0.70:
+    # Three solid walls. Split the front at the actual edges of the hearth
+    # so its backing cannot cover the client's working fire at (0,-.74,.30).
+    h = .887
+    w = hw_body(h)
+    corners = ((1,-1), (1,1), (-1,1), (-1,-1))
+    for i in range(3):
+        a, c = corners[i:i+2]
+        b.face("charcoal", [(x*hw_body(z), y*hw_body(z), z)
+                             for (x,y),z in ((a,0),(c,0),(c,h),(a,h))])
+    for sign in (-1, 1):
+        front = [(sign*x, -hw_body(z), z) for x,z in
+                 ((.166,0), (.732,0), (w,h), (.166,h))]
+        b.face("charcoal", front[::sign])
+    b.face("charcoal", [(x, -hw_body(z), z) for x,z in
+                         ((-.166,.485),(.166,.485),(.166,h),(-.166,h))])
+    _frustum_rect(b, "scale", 0, .065, -.748,.748,-.748,.748,
+                  -.728,.728,-.728,.728)
+    warm = ("ochre", "rustic_yellow", "crash_ochre", "rustic_yellow")
+    ash = ("rustic_ceramic", "concrete", "tarnish", "concrete")
+    for row in range(6):
+        z = .065 + .137*row
+        for side in range(4):
+            cuts = (.025,.26,.5,.74,.975) if row >= 4 or row%2 else (.025,.33,.67,.975)
+            if side == 0 and row < 4:
+                cuts = (.025,.28,.72,.975)
+            for j,(lo,hi) in enumerate(zip(cuts,cuts[1:])):
+                if side == 0 and row < 4 and j == 1:
                     continue
-                mat = palette_cycle[(bi + face_idx + ci) % len(palette_cycle)]
-                proud = 0.042 + 0.010 * ((bi + ci * 2 + face_idx) % 2)
-                _furnace_block(b, mat, face_idx, z0, z1, t0, t1, hw_body, proud=proud)
+                pale = row == 5 or (row == 4 and j in (0,len(cuts)-2))
+                mat = (ash if pale else warm)[(side+j+row)%4]
+                _furnace_block(b, mat, side, z, z+.129, lo+.007, hi-.007,
+                               hw_body, proud=.044+.009*((row+j+side)%3))
 
-    # Smooth battered corner buttress piers gripping all 4 diagonal hips of the kiln.
-    for sx in (-1, 1):
-        for sy in (-1, 1):
-            b.beam("tarnish" if (sx * sy > 0) else "patina",
-                   (sx * 0.89, sy * 0.89, 0.04),
-                   (sx * 0.56, sy * 0.56, 1.04),
-                   0.16, 0.16)
+    for sx in (-1,1):
+        for sy in (-1,1):
+            b.beam("scale", (sx*.717,sy*.717,.036),
+                   (sx*w,sy*w,h), .094,.107)
+    _frustum_rect(b, "concrete", h-.007,.935, -w,w,-w,w,
+                  -.414,.414,-.414,.414)
+    _hollow_frustum_rect(b, "rustic_ceramic", .933,1.203,
+                         .398,.398,.27,.27, .315,.315,.239,.239)
+    b.box("black", (0,0,.944), (.555,.555,.024))
+    for sign in (-1,1):
+        b.box("tarnish", (0,sign*.277,1.216), (.628,.083,.048), bevel=.009)
+        b.box("tarnish", (sign*.277,0,1.216), (.083,.468,.048), bevel=.009)
+        b.box("rustic_ceramic", (sign*.156,-.699,.05), (.304,.274,.1), bevel=.016)
+        for row in range(3):
+            y = -.820+.027*row
+            b.box(("concrete","rustic_ceramic","enamel")[row],
+                  (sign*(.241-.005*row), (y-.427)*.5, .164+.129*row),
+                  (.149-.01*row,-y-.427,.129), bevel=.016)
+        b.box("charcoal", (sign*.173,-.628,.286), (.021,.409,.373))
+    _frustum_rect(b, "rustic_ceramic", .482,.604, -.303,.303,-.783,-.413,
+                  -.26,.26,-.699,-.413)
+    b.box("enamel", (0,-.747,.508), (.551,.078,.063), bevel=.015)
+    b.box("black", (0,-.438,.288), (.35,.035,.405))
+    b.box("charcoal", (0,-.634,.479), (.33,.401,.018))
+    b.box("scale", (0,-.634,.105), (.331,.393,.018))
 
-    # Stepped stone shoulder collar shelf between coursed masonry and battered chimney.
-    _frustum_rect(b, "patina", 1.01, 1.08, -0.60, 0.60, -0.60, 0.60,
-                  -0.57, 0.57, -0.57, 0.57, bottom=False, top=True)
-
-    # Upper chimney shoulder cap deck & smooth battered stone chimney collar with open flue.
-    _hollow_frustum_rect(
-        b, "tarnish",
-        1.07, 1.54,
-        0.56, 0.56, 0.28, 0.28,
-        0.44, 0.44, 0.24, 0.24,
-        cap_top=True, cap_bot=False,
-    )
-    # Dark soot floor deep inside chimney flue throat so it never shows through ground.
-    b.box("black", (0.0, 0.0, 1.01), (0.58, 0.58, 0.04))
-    # Subtle bevel rim around chimney lip.
-    for sy in (-1, 1):
-        b.box("charcoal", (0.0, sy * 0.34, 1.55), (0.86, 0.18, 0.04))
-    for sx in (-1, 1):
-        b.box("charcoal", (sx * 0.34, 0.0, 1.55), (0.18, 0.52, 0.04))
-
-    # Projecting stepped south firebox mouth aligned with working_glow.gd Z-up (0.0, -0.74, 0.30).
-    # Open mouth spans x in [-0.21, 0.21], y from -0.96 back past -0.74 to -0.46, z in [0.10, 0.54].
-    # Flat ashlar stone threshold sill on ground.
-    b.box("tarnish", (-0.215, -0.77, 0.05), (0.41, 0.38, 0.10))
-    b.box("patina", (0.215, -0.77, 0.05), (0.41, 0.38, 0.10))
-
-    # Left and right stepped stone cheek piers flanking the firebox opening.
-    pier_courses = (
-        (0.10, 0.25, -0.95, 0.22, "tarnish"),
-        (0.25, 0.40, -0.92, 0.20, "patina"),
-        (0.40, 0.55, -0.89, 0.19, "tarnish"),
-    )
-    for sx in (-1, 1):
-        for z0, z1, y_front, w, mat in pier_courses:
-            b.box(mat, (sx * (0.21 + w * 0.5), 0.5 * (y_front - 0.52), 0.5 * (z0 + z1)),
-                  (w, abs(y_front - (-0.52)), z1 - z0 - 0.012))
-
-    # Sloped stone lintel cap / voussoir arch bridging across the top of the firebox mouth.
-    _frustum_rect(b, "patina", 0.54, 0.72, -0.41, 0.41, -0.89, -0.48,
-                  -0.37, 0.37, -0.82, -0.48)
-    # Recessed seam block on front of lintel for authentic Factorio masonry read.
-    b.box("tarnish", (-0.19, -0.875, 0.62), (0.35, 0.04, 0.14))
-    b.box("patina", (0.19, -0.875, 0.62), (0.35, 0.04, 0.14))
-
-    # Deep dark firebox tunnel back wall & ceiling lining (mouth at (0, -0.74, 0.30) stays wide open!).
-    b.box("black", (0.0, -0.52, 0.32), (0.44, 0.08, 0.46))
-    b.box("refractory", (0.0, -0.72, 0.105), (0.42, 0.38, 0.02))
-
-    # Gated working glow part deep inside the firebox mouth (behind y = -0.70 so fire sits in front).
-    glow.box("hot", (0.0, -0.62, 0.135), (0.36, 0.18, 0.055))
-    glow.box("hot", (0.0, -0.57, 0.25), (0.34, 0.04, 0.22))
+    # Only the working state shows the hot bed and the embers at its front.
+    glow.box("hot", (0,-.62,.123), (.296,.22,.023))
+    for j in range(4):
+        for i in range(5):
+            x = (i-2)*.061 + .006*(j%2)
+            y = -.522-j*.068
+            size = .049+.006*((i+2*j)%3)
+            b.box("charcoal" if (i+j)%3 else "black", (x,y,.129),
+                  (size,.061,.041), rot=(.27,.36,.48*i+.07*j))
     # Faceted glowing molten coal lumps on the ember grate.
     for cx, cy, cz, cs in (
         (-0.10, -0.64, 0.165, 0.068),
@@ -715,7 +525,7 @@ def build_stone_furnace():
         (-0.04, -0.68, 0.15, 0.052),
         (0.06, -0.67, 0.152, 0.056),
     ):
-        glow.box("molten", (cx, cy, cz), (cs, cs * 0.85, cs * 0.68), rot=(0.25, 0.35, cx * 5.0))
+        glow.box("molten", (cx, cy, cz-.009), (cs*.77, cs*.68, cs*.5), rot=(.25,.35,cx*5))
     return m
 
 

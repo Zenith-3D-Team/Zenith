@@ -79,8 +79,12 @@ enum {
 	MODE_DLAA = 6,
 };
 
-// The files DLSS needs in the nvidia folder: our Streamline build (and the manifest it wrote) and NVIDIA's own DLSS.
-static const char *SL_DLLS[] = { "sl.interposer.dll", "sl.common.dll", "sl.dlss.dll" };
+// The files DLSS needs in the nvidia folder: our own build of Streamline's open part (and the manifest it wrote), and
+// three files of NVIDIA's own the player puts there: Streamline's two closed parts and DLSS.
+static const char *SL_INTERPOSER = "sl.interposer.dll";
+static const char *SL_NVIDIA_DLLS[] = { "sl.common.dll", "sl.dlss.dll" };
+// The Streamline release NVIDIA's two must be from: the one our interposer is built from.
+static const char *SL_VERSION = "2.14.16";
 static const char *MANIFEST = "zenith-sl-manifest.txt";
 static const char *NGX_DLSS = "nvngx_dlss.dll";
 
@@ -284,8 +288,8 @@ static std::string narrow(const std::wstring &w) {
 
 // "" when the file carries a valid Authenticode signature whose signer's organisation is NVIDIA Corporation; else
 // why not. Windows' own check (WinVerifyTrust) with no network: no revocation check, URLs from the cache only.
-// (Streamline's sl::security::verifyEmbeddedSignature isn't for this file: it wants a second signature made with
-// Streamline's own key, which only Streamline's DLLs carry; nvngx_dlss.dll has one, NVIDIA Corporation's.)
+// (Streamline's sl::security::verifyEmbeddedSignature wants a second signature made with Streamline's own key, which
+// only Streamline's DLLs carry: the interposer runs it on them itself; nvngx_dlss.dll has one, NVIDIA Corporation's.)
 static std::string nvidia_signature_problem(const std::wstring &p_path) {
 	WINTRUST_FILE_INFO file = {};
 	file.cbStruct = sizeof(file);
@@ -322,6 +326,37 @@ static std::string nvidia_signature_problem(const std::wstring &p_path) {
 	return problem;
 }
 
+// The file's version from its resources, "major.minor.build" ("" when it has none).
+static std::string file_version(const std::wstring &p_path) {
+	DWORD ignored = 0;
+	const DWORD size = GetFileVersionInfoSizeW(p_path.c_str(), &ignored);
+	std::vector<unsigned char> data(size);
+	VS_FIXEDFILEINFO *info = nullptr;
+	UINT length = 0;
+	if (size == 0 || !GetFileVersionInfoW(p_path.c_str(), 0, size, data.data()) ||
+			!VerQueryValueW(data.data(), L"\\", (void **)&info, &length) || !info || length < sizeof(VS_FIXEDFILEINFO)) {
+		return "";
+	}
+	return std::to_string(HIWORD(info->dwFileVersionMS)) + "." + std::to_string(LOWORD(info->dwFileVersionMS)) + "." +
+			std::to_string(HIWORD(info->dwFileVersionLS));
+}
+
+// "" when one of Streamline's two closed files is NVIDIA's own, of the release our interposer is built from; else a
+// sentence naming it. (Streamline itself checks NVIDIA's signature once more when it loads them.)
+static std::string nvidia_sl_problem(const std::wstring &p_dir, const char *p_name) {
+	const std::wstring path = p_dir + L"\\" + wide_ascii(p_name);
+	const std::string from = std::string(": take it from NVIDIA's Streamline ") + SL_VERSION + " (folder bin\\x64)";
+	const std::string signature = nvidia_signature_problem(path);
+	if (!signature.empty()) {
+		return std::string(p_name) + " isn't NVIDIA's own file (it " + signature + ")" + from;
+	}
+	const std::string version = file_version(path);
+	if (version != SL_VERSION) {
+		return std::string(p_name) + " is version " + (version.empty() ? "unknown" : version) + ", Zenith needs " + SL_VERSION + from;
+	}
+	return "";
+}
+
 template <typename T>
 static bool proc(HMODULE p_module, const char *p_name, T *&r_fn) {
 	r_fn = reinterpret_cast<T *>(reinterpret_cast<void *>(GetProcAddress(p_module, p_name)));
@@ -338,13 +373,15 @@ static std::string load_runtime(const String &p_dir) {
 	if (dir.empty()) {
 		return "no nvidia folder";
 	}
-	for (const char *f : SL_DLLS) {
+	for (const char *f : { SL_INTERPOSER, MANIFEST }) {
 		if (!file_exists(dir + L"\\" + wide_ascii(f))) {
-			return std::string(f) + " is missing (Zenith's Streamline build, tools/dlss/build_streamline.ps1)";
+			return std::string(f) + " is missing (Zenith's own part of DLSS)";
 		}
 	}
-	if (!file_exists(dir + L"\\" + wide_ascii(MANIFEST))) {
-		return std::string(MANIFEST) + " is missing (written by tools/dlss/build_streamline.ps1)";
+	for (const char *f : SL_NVIDIA_DLLS) {
+		if (!file_exists(dir + L"\\" + wide_ascii(f))) {
+			return std::string(f) + " is missing (NVIDIA's own file, from github.com/NVIDIA-RTX/Streamline, release " + SL_VERSION + ")";
+		}
 	}
 	if (!file_exists(dir + L"\\" + wide_ascii(NGX_DLSS))) {
 		return std::string(NGX_DLSS) + " is missing (NVIDIA's DLSS, from github.com/NVIDIA/DLSS)";
@@ -355,40 +392,42 @@ static std::string load_runtime(const String &p_dir) {
 	if (!signature.empty()) {
 		return std::string(NGX_DLSS) + " " + signature;
 	}
-	// Our Streamline: each DLL must match the manifest our build wrote, held open from hashing to loading.
+	// Streamline's two closed parts: NVIDIA's own signed files, of our interposer's release.
+	for (const char *f : SL_NVIDIA_DLLS) {
+		const std::string why = nvidia_sl_problem(dir, f);
+		if (!why.empty()) {
+			return why;
+		}
+	}
+	// Our interposer must match the manifest our build wrote, held open from hashing to loading.
 	std::vector<std::pair<std::string, std::string>> manifest;
 	if (!read_manifest(dir + L"\\" + wide_ascii(MANIFEST), manifest)) {
 		return std::string(MANIFEST) + " can't be read";
 	}
-	HANDLE held[3] = { INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE };
 	std::string problem;
-	for (int i = 0; i < 3 && problem.empty(); i++) {
-		held[i] = open_locked(dir + L"\\" + wide_ascii(SL_DLLS[i]));
-		if (held[i] == INVALID_HANDLE_VALUE) {
-			problem = std::string(SL_DLLS[i]) + " can't be opened";
-			break;
-		}
-		const std::string hex = sha256_of(held[i]);
+	HANDLE held = open_locked(dir + L"\\" + wide_ascii(SL_INTERPOSER));
+	if (held == INVALID_HANDLE_VALUE) {
+		problem = std::string(SL_INTERPOSER) + " can't be opened";
+	} else {
+		const std::string hex = sha256_of(held);
 		bool listed = false;
 		for (const auto &e : manifest) {
-			listed = listed || (e.first == SL_DLLS[i] && e.second == hex);
+			listed = listed || (e.first == SL_INTERPOSER && e.second == hex);
 		}
 		if (hex.empty() || !listed) {
-			problem = std::string(SL_DLLS[i]) + " doesn't match " + MANIFEST + " (not Zenith's Streamline build)";
+			problem = std::string(SL_INTERPOSER) + " doesn't match " + MANIFEST + " (not Zenith's Streamline build)";
 		}
 	}
 	HMODULE mod = nullptr;
 	if (problem.empty()) {
-		const std::wstring path = dir + L"\\" + wide_ascii(SL_DLLS[0]);
+		const std::wstring path = dir + L"\\" + wide_ascii(SL_INTERPOSER);
 		mod = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 		if (!mod) {
 			problem = "sl.interposer.dll doesn't load (error " + std::to_string(GetLastError()) + ")";
 		}
 	}
-	for (HANDLE h : held) {
-		if (h != INVALID_HANDLE_VALUE) {
-			CloseHandle(h);
-		}
+	if (held != INVALID_HANDLE_VALUE) {
+		CloseHandle(held);
 	}
 	if (!problem.empty()) {
 		return problem;

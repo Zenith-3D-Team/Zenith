@@ -42,6 +42,7 @@ import sys
 import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+EXIT_NOT_RUN = 75  # (check.py lists the check as NOT RUN)
 SCRIPTS = REPO / "client" / "scripts"
 
 # perf-w3-render's files (perf-rd-render plan R1): each blocking read in them is behind a switch or marked.
@@ -214,15 +215,18 @@ def profile_problems(profile: dict, text: str) -> list[str]:
 
 def run_check(godot: str, port: int, out_dir: pathlib.Path, seconds: int, min_free_mb: float,
               profile_name: str | None = None) -> int:
-    if free_mb() < min_free_mb:
-        print(f"render_sync_check: not run, free RAM {free_mb():.0f} MB under {min_free_mb:.0f}")
-        return 0  # (a busy PC is no code fault: not a failure of the suite)
+    free = free_mb()
+    if free < min_free_mb:
+        print(f"NOT RUN: render_sync_check, free RAM {free:.0f} MB under {min_free_mb:.0f}")
+        return EXIT_NOT_RUN  # (a busy PC is no code fault: not a failure, and not a pass)
     out_dir.mkdir(parents=True, exist_ok=True)
     appdata = out_dir / "appdata"
     appdata.mkdir(exist_ok=True)
     cfg = out_dir / "settings.cfg"
     if cfg.exists():
         cfg.unlink()  # a fresh copy each run: the client saves Alt-mode and other toggles into it
+    for old in ("probe.json", "godot.out", "godot.log"):
+        (out_dir / old).unlink(missing_ok=True)  # an earlier run's result must never stand for this one
     flags = (subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS) if os.name == "nt" else 0
     py = sys.executable
     mock_out = open(out_dir / "mock.out", "w")
@@ -249,7 +253,7 @@ def run_check(godot: str, port: int, out_dir: pathlib.Path, seconds: int, min_fr
                          creationflags=flags)
     with open(out_dir / "pids.txt", "a") as f:
         f.write(f"{g.pid} godot\n")
-    stopped = ""
+    stopped, low = "", False
     try:
         while g.poll() is None:
             time.sleep(2)
@@ -257,7 +261,7 @@ def run_check(godot: str, port: int, out_dir: pathlib.Path, seconds: int, min_fr
                 stopped = f"stopped after {seconds} s"
                 break
             if free_mb() < 2000:
-                stopped = "stopped: free RAM under 2000 MB"
+                stopped, low = "stopped: free RAM under 2000 MB", True
                 break
     finally:
         if g.poll() is None:
@@ -284,6 +288,14 @@ def run_check(godot: str, port: int, out_dir: pathlib.Path, seconds: int, min_fr
     if errors:
         for ln in [ln for ln in text.splitlines() if ln.startswith("SCRIPT ERROR")][:10]:
             print("  " + ln.strip())
+        rc = 1
+    if low:
+        if rc:
+            return rc  # (a fault seen before the stop is still a fault)
+        print(f"NOT RUN: render_sync_check, {stopped} while the client ran")
+        return EXIT_NOT_RUN
+    if stopped or g.returncode != 0:
+        print(f"  the client didn't end by itself with exit code 0 ({stopped or 'exit code %s' % g.returncode}; see godot.out)")
         rc = 1
     if not (out_dir / "probe.json").exists():
         print("  the stutter probe wrote nothing: the client didn't get through the walk (see godot.out)")
@@ -328,8 +340,8 @@ def main() -> int:
             print("render_sync_check: Godot not found (--godot or GODOT)")
             return 2
         out = pathlib.Path(args.out) if args.out else main_checkout() / "art-src" / "check-logs" / "render_sync"
-        rc = max(rc, run_check(godot, args.port, out.resolve(), args.seconds, args.min_free_mb,
-                                 "bare" if args.bare else args.profile))
+        ran = run_check(godot, args.port, out.resolve(), args.seconds, args.min_free_mb, "bare" if args.bare else args.profile)
+        rc = rc if rc and ran == EXIT_NOT_RUN else max(rc, ran)  # (a static scan's failure stands)
     return rc
 
 

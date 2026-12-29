@@ -2,11 +2,14 @@ shader_type spatial;
 // Far chunks' tree crowns (far_chunks.gd): each puff is a low-poly opaque octahedron whose baked
 // leaf colour is stored in COLOR (sqrt-encoded linear RGB; a = part-colour share), tinted per
 // tree in Merge.run() and shaped by pollution_at(UV) so dying trees grey, brown and drop their
-// crowns just like Factorio's and the near leaf shader's.
+// crowns just like Factorio's and the near leaf shader's. A tree the game's own look is known of (the
+// bridge's `tv`) has its colour and grey baked in, no crown when it is bare, and a UV outside the
+// pollution's square, so this guess from the pollution leaves it alone (LodMesherNative.merge).
 
 render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
 
 global uniform float f3d_tree_matte;  // looks.gd: 0 = --tree-sheen=old
+global uniform float f3d_tree_far_light;  // looks.gd: 0 = --tree-far-light=old
 
 #include "res://shaders/noise.gdshaderinc"
 #include "res://shaders/ground_height.gdshaderinc"
@@ -63,6 +66,9 @@ void fragment() {
 	vec3 face = cross(dFdx(VERTEX), dFdy(VERTEX));
 	vec3 n = dot(face, face) > 1e-20 ? normalize(face) : vec3(0.0, 0.0, 1.0);
 	NORMAL = dot(n, VERTEX) > 0.0 ? -n : n;
+	// The crowns' flat faces look mostly sideways and so catch less sun than the close leaf cards, whose
+	// normals point out and up: lit as if leaning a little upwards.
+	NORMAL = normalize(mix(NORMAL, (VIEW_MATRIX * vec4(0.0, 1.0, 0.0, 0.0)).xyz, 0.2 * f3d_tree_far_light));
 	float up = clamp((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).y, 0.0, 1.0);
 	float pc = clamp(COLOR.a, 0.0, 1.0);
 	ALBEDO = col * mix(1.0, mix(part_light.x, part_light.y, up), pc);

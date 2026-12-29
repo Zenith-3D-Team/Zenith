@@ -104,6 +104,8 @@ static func watch(model: Object) -> void:
 		return
 	if model.has_signal("chat_received") and not model.chat_received.is_connected(_on_chat):
 		model.chat_received.connect(_on_chat)
+	if model.has_signal("player_died") and not model.player_died.is_connected(_on_player_died):
+		model.player_died.connect(_on_player_died)
 	# Held weakly: a callable binding the model on the model's own signal would keep it (RefCounted) for ever.
 	_watched = weakref(model)
 	_players_seen = false
@@ -287,6 +289,13 @@ static func _on_chat(from: String, _text: String) -> void:
 	# The game's own lines (research, ...) have no sender and their own sounds, not the chat one.
 	if mode == "on" and from != "":
 		_play({"utility": "console_message"})
+
+
+## Another player's death (the own one: combat_sounds.gd).
+static func _on_player_died(index: int) -> void:
+	var model: Object = _watched.get_ref() if _watched != null else null
+	if mode == "on" and model != null and index != 0 and index != int(model.get("me_player")):
+		_play({"utility": "console_player_died"})
 
 
 static func _on_players() -> void:

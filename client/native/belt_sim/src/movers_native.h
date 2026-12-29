@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/aabb.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/basis.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
@@ -99,6 +100,23 @@ private:
 	double rec_tick = 0.0;
 	double rec_rate = 60.0;
 	double rec_seconds = 0.0;
+
+	struct BarPlace {
+		Vector3 foot;
+		Vector3 dims;
+		bool moving = false;
+	};
+	struct Bar {
+		int64_t unit = 0;
+		float ratio = 0.0f;
+		bool shield = false;
+		int row = 0;
+	};
+	std::unordered_map<int64_t, BarPlace> bar_places;
+	std::vector<Bar> bars;
+	size_t bars_next_known = 0;
+	size_t bars_next_unknown = 0;
+	bool bars_dirty = false;
 
 	void rec_grow();
 	void rec_set_epoch(int p_k);
@@ -352,6 +370,32 @@ public:
 	Array demolisher_parts_of(int p_unit) const;
 
 	// --- combat.gd ---
+	// combat.gd: Factorio's health and shield bars, one quad of pips a bar (health_pips.gdshader), 16 floats an instance:
+	// the transform, then (pips, filled, colour, 0). What stands still is kept here from one `hp` message to the next.
+	// Called on the movers' record store, whose slots `pack_health_pips` reads.
+	//
+	// The bars heard: unit -> 0..1 for health and for shields. Returns the units to be told apart: every one said to move
+	// (bars_moving), up to `most` whose place isn't known, and `again` of the known ones, in turn, in case they changed.
+	PackedInt64Array bars_heard(const Dictionary &p_health, const Dictionary &p_shields, int p_most, int p_again);
+	// `dims`: how far the entity reaches from its foot towards the camera in x and in z, and its width. Width 0: not drawn.
+	void bars_place(int64_t p_unit, const Vector3 &p_foot, const Vector3 &p_dims);
+	void bars_moving(int64_t p_unit);
+	void bars_remove(int64_t p_unit);
+	void bars_clear();
+	int bars_count();
+	// Whether what stands still changed since the last bars_pack.
+	bool bars_changed() const { return bars_dirty; }
+	PackedFloat32Array bars_pack(const Basis &p_cam_basis, int p_capacity);
+	// The bars of what moves: each at its record's place (`slots`), at `feet` for a slot of -1, nowhere for -2. `dims`: 4 a
+	// bar, the reach in x and in z (z below 0: x all round), the width and which row the bar is on. `kinds` 1: a shield.
+	PackedFloat32Array pack_health_pips(const Basis &p_cam_basis, const PackedVector3Array &p_feet, const PackedInt32Array &p_slots,
+			const PackedFloat32Array &p_dims, const PackedFloat32Array &p_ratios, const PackedByteArray &p_kinds, int p_capacity) const;
+	// stickers.gd: the cards of one kind of sticker, placed as the bars are. `owners`: 6 a sticker (half width, lowest,
+	// highest, seed, ticks left, how far towards the camera); `counts` cards each. 20 floats an instance: transform, colour,
+	// (frame, 0, 0, 0).
+	PackedFloat32Array pack_stickers(const PackedVector3Array &p_feet, const PackedInt32Array &p_slots,
+			const PackedFloat32Array &p_owners, const PackedInt32Array &p_counts, const Vector3 &p_eye, const Vector2 &p_size,
+			const Color &p_tint, int p_frames, double p_frame, double p_elapsed, int p_capacity) const;
 	Array pack_health_bars(const Basis &p_cam_basis, const PackedVector3Array &p_positions,
 			const PackedFloat32Array &p_ratios, const Vector2 &p_bar_size, int p_capacity) const;
 };

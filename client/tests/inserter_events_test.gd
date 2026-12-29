@@ -1062,16 +1062,10 @@ func _sprite_arms() -> void:
 		arms._process(1.0 / 60.0)
 		arms.sync_arms()  # (--native-inserter-loop: the arms' state copied back to read)
 		drawn = 0
-		for mmi: MultiMeshInstance3D in arms._parts:
-			drawn += mmi.multimesh.visible_instance_count
-		for pieces in arms._model_parts.values():
-			if pieces != null:
-				for mmi: MultiMeshInstance3D in pieces:
-					drawn += mmi.multimesh.visible_instance_count
-		for rig: Dictionary in arms._rigs.values():
-			for mmi in rig.get("mmis", []):
-				if mmi != null:
-					drawn += (mmi as MultiMeshInstance3D).multimesh.visible_instance_count
+		# Live or resting: a hand only synced rests, drawn in the resting arms' own MultiMeshes.
+		for mmi: MultiMeshInstance3D in arms.find_children("*", "MultiMeshInstance3D", true, false):
+			if mmi.multimesh != null and mmi.visible:
+				drawn += maxi(mmi.multimesh.visible_instance_count, 0)
 		if drawn > 0 and ModelLibrary.ready("inserter"):
 			break
 		OS.delay_msec(5)

@@ -20,10 +20,12 @@ env:
 # annotation), and its logs uploaded when it fails.
 jobs:
   # The same command as locally (docs/RUNNING.md "Tests"): the Lua suites against the fake Factorio
-  # API, the mock over UDP, gdparse, the models' check and both fuzzers, each once, then a table.
+  # API, the mock over UDP, gdparse, the models' check and both fuzzers, each once, then a table. With -j the two bridge
+  # suites run in eight parts each: as one process each they'd come near check.py's limit of 600 s a check here
+  # (0.3.3, with half as many parts: 245 and 284 s on one run, and over 15 minutes for the whole step on the other).
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -32,8 +34,8 @@ jobs:
       - name: Install test dependencies
         run: pip install -r requirements-dev.txt
       - name: The fast suites (tools/check.py --all)
-        timeout-minutes: 15
-        run: python tools/check.py --all fast --logs ci-logs
+        timeout-minutes: 35
+        run: python tools/check.py --all fast -j 4 --logs ci-logs
       - name: Upload the suites' output
         if: failure()
         uses: actions/upload-artifact@v7
@@ -47,9 +49,10 @@ jobs:
   # (a GDScript runtime error only stops that call), and all run even when one fails. Without a
   # Factorio install the UI falls back to flat panels, which is what this checks: input paths and
   # model hooks, not looks.
+  # (0.3.3 was stopped here after 22 minutes of the tests, by the job's limit of 30.)
   ui:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -69,22 +72,33 @@ jobs:
           curl -fsSL -o /tmp/godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
           unzip -q /tmp/godot.zip -d ~/godot
           mv ~/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64 ~/godot/godot
-      - name: Cache godot-cpp
+      # godot-cpp with its built objects (two thirds of the build's time) and, beside it, belt_sim.sconsign: without that
+      # file SCons doesn't know the objects and builds them all again.
+      - name: Restore the built godot-cpp
         id: godot-cpp-cache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
-          path: ~/godot-cpp
-          key: godot-cpp-4.5-${{ hashFiles('client/native/belt_sim/SConstruct') }}
+          path: ~/native-cache
+          key: godot-cpp-4.5-built-${{ hashFiles('client/native/belt_sim/SConstruct') }}
       - name: Clone godot-cpp
         if: steps.godot-cpp-cache.outputs.cache-hit != 'true'
         timeout-minutes: 10
-        run: git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git ~/godot-cpp
+        run: git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git ~/native-cache/godot-cpp
+      # (A private repo's runner has 2 cores, a public one's 4: 0.3.4 from nothing was stopped on 2 at 15 minutes, with the
+      # last files compiling.)
       - name: Build native belt_sim (.so)
-        timeout-minutes: 15
+        timeout-minutes: 35
         run: |
           pip install scons
-          scons -C client/native/belt_sim target=template_release platform=linux godot_cpp="$HOME/godot-cpp" -j"$(nproc)"
+          scons -C client/native/belt_sim target=template_release platform=linux godot_cpp="$HOME/native-cache/godot-cpp" -j"$(nproc)"
           python tools/release/leak_scan.py client/native/bin
+      # Kept as soon as it is built: actions/cache alone saves only at the end of a job that passed.
+      - name: Keep the built godot-cpp
+        if: steps.godot-cpp-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/native-cache
+          key: ${{ steps.godot-cpp-cache.outputs.cache-primary-key }}
       - name: Import the project
         timeout-minutes: 10
         run: ~/godot/godot --headless --path client --log-file "$PWD/ci-logs/import.godot.log" --import
@@ -99,7 +113,7 @@ jobs:
       # Each test stops itself on a parse error or past its time limit (client/tests/test_watchdog.gd),
       # and check.py stops one that still runs a minute later.
       - name: The Godot tests (tools/check.py --all godot)
-        timeout-minutes: 20
+        timeout-minutes: 75
         run: GODOT="$HOME/godot/godot" python tools/check.py --all godot --logs ci-logs
       - name: Upload the tests' output
         if: failure()
@@ -149,7 +163,7 @@ jobs:
         timeout-minutes: 25
         run: |
           set -o pipefail
-          python tools/live_check.py 2>&1 | tee live_check.log
+          python tools/live_check.py --scratch-world 2>&1 | tee live_check.log
       - name: Summary
         if: always()
         run: python tools/ci_summary.py live_check live_check.log

@@ -1,12 +1,15 @@
 // The body of belt_lane_model.gdshader and belt_lane_model_blend.gdshader (ITEM_BLEND: an own-look item
 // model's see-through surface, blended in the transparent pass; item_models.gd dressed).
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 #include "res://shaders/item_pbr.gdshaderinc"
 
 uniform float exposure = 0.75;
 // A modeller's item model's base-colour picture (item_models.gd material_for), as item.gdshader's.
 uniform bool use_picture = false;
 uniform sampler2D picture : source_color, filter_linear_mipmap, repeat_enable;
+uniform bool picture_nearest = false;  // the file's sampler asks for texel by texel (model_textures.gd set_nearest)
+uniform sampler2D picture_tex_nearest : source_color, filter_nearest_mipmap, repeat_enable;
 // A surface of a modeller's item model with its file's own material (item_models.gd dressed), as
 // item_own.gdshader's.
 uniform bool own = false;
@@ -24,9 +27,15 @@ uniform vec3 lod_albedo_mean = vec3(1.0);
 varying vec2 world_xz;
 varying flat vec2 belt;
 varying float v_lod_detail;
+varying float v_model_y;  // the height in the model, for item_glass
+
+vec4 item_picture(vec2 uv) {
+	return picture_nearest ? texture(picture_tex_nearest, uv) : texture(picture, uv);
+}
 
 void vertex() {
 	v_lod_detail = 1.0;
+	v_model_y = (VERTEX.y - MODEL_MATRIX[3].y) / max(length(MODEL_MATRIX[1].xyz), 1e-4);
 	world_xz = VERTEX.xz;
 	belt = INSTANCE_CUSTOM.xy;
 	vec2 d_belt = abs(belt - focus);
@@ -56,7 +65,7 @@ void fragment() {
 #endif
 	vec3 albedo = COLOR.rgb;
 	if (own) {
-		vec4 tex = use_picture ? texture(picture, UV) : vec4(1.0);
+		vec4 tex = use_picture ? item_picture(UV) : vec4(1.0);
 		float own_a = color.a * COLOR.a * tex.a;
 #ifdef ITEM_BLEND
 		ALPHA = own_a;
@@ -65,12 +74,15 @@ void fragment() {
 			discard;
 		}
 #endif
-		if (use_picture && lod_fade_albedo && v_lod_detail < 0.999) {
+		if (use_picture && lod_fade_albedo && !flask_part && v_lod_detail < 0.999) {
 			tex.rgb = mix(lod_albedo_mean, tex.rgb, v_lod_detail);
 		}
 		albedo *= color.rgb * tex.rgb;
+		if (glass_lit) {
+			albedo = item_glass(v_model_y, normalize(NORMAL), VIEW, INV_VIEW_MATRIX);
+		}
 	} else if (use_picture) {
-		vec3 pic = texture(picture, UV).rgb;
+		vec3 pic = item_picture(UV).rgb;
 		if (lod_fade_albedo && v_lod_detail < 0.999) {
 			pic = mix(lod_albedo_mean, pic, v_lod_detail);
 		}
@@ -107,4 +119,5 @@ void fragment() {
 		}
 #endif
 	}
+	EMISSION += LAMP_DAY_EMISSION;
 }

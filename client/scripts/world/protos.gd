@@ -2,6 +2,7 @@ extends RefCounted
 ## Entity, tile and item prototypes from the mod's dictionaries, looked up by the small ids
 ## that world messages use.
 
+const SmokeStore := preload("res://scripts/world/smoke_store.gd")
 
 const PF_REMNANT := 1 << 0
 const PF_PIPE_FLUID := 1 << 1
@@ -70,6 +71,8 @@ class EntityProto:
 		return (box_min + box_max) * 0.5
 
 
+## Factorio's smoke sources and standing effects (`smk`, smoke_store.gd).
+var smoke := SmokeStore.new()
 var version := 0
 var _store: Object = null
 var entities := {}  # id -> EntityProto
@@ -119,6 +122,7 @@ func clear() -> void:
 	fluid_names.clear()
 	fluid_colors.clear()
 	item_places.clear()
+	smoke.clear()
 	tile_colors = PackedColorArray()
 	tile_names = PackedStringArray()
 	tile_is_water = PackedByteArray()

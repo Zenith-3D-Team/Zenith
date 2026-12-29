@@ -110,6 +110,18 @@ function BT.loop(belt, x0, y0, x1, y1, item)
   end
   BT.fill(fill, {item}, 1)
 end
+function BT.loop_ccw(belt, x0, y0, x1, y1, item)
+  for x = x0 + 1, x1 do BT.belt(belt, x, y0, 12) end
+  for y = y0 + 1, y1 do BT.belt(belt, x0, y, 8) end
+  for x = x0, x1 - 1 do BT.belt(belt, x, y1, 4) end
+  for y = y0, y1 - 1 do BT.belt(belt, x1, y, 0) end
+  local all = BT.s.find_entities_filtered({area = {{x0, y0}, {x1 + 1, y1 + 1}}, type = "transport-belt"})
+  local fill = {}
+  for _, b in ipairs(all) do
+    if not (b.position.y < y0 + 1 and b.position.x > x1 - 4) then fill[#fill + 1] = b end
+  end
+  BT.fill(fill, {item}, 1)
+end
 function BT.fill(belts, items, stack)
   local k = 0
   for _, b in ipairs(belts) do
@@ -228,7 +240,7 @@ script.on_nth_tick(1, function(ev)
   local w = BT.walk
   if w then
     if not (w.char and w.char.valid) then
-      w.char = BT.s.find_entities_filtered({type = "character", position = {w.x, w.y}, radius = 6, limit = 1})[1]
+      w.char = BT.s.find_entities_filtered({type = "character", position = w.ax == "y" and {w.y, w.x} or {w.x, w.y}, radius = 6, limit = 1})[1]
     end
     if w.char then
       w.x = w.x + w.v * w.dir
@@ -784,7 +796,7 @@ RECORD_LEAD = 120  # ticks from the recorder's set-up to its first recorded tick
 
 def build_commands():
     return [sc(HELPERS_LUA), sc(SETUP_LUA), sc(BUILD_A_LUA), sc(BUILD_B_LUA), sc(BUILD_C_LUA), sc(BUILD_Z_LUA),
-            sc(BUILD_E_LUA), sc(BUILD_R_LUA), sc(BUILD_H_LUA), sc(TICK_LUA)]  # E clears ground R stands on: E first (to move)
+            sc(BUILD_E_LUA), sc(BUILD_R_LUA), sc(BUILD_H_LUA), sc(BUILD_I_LUA), sc(TICK_LUA)]  # E clears ground R stands on: E first (to move)
 
 
 def record_command(station, ticks, name, view=None, delta=0, flush=30, follow=0.0, every=1, lean=0, verify=LEAN_VERIFY, flush_bytes=65536):
@@ -1112,4 +1124,46 @@ local b = s.find_entities_filtered({position = {102, 173.5}, type = "loader"})[1
 BT.pulse[#BT.pulse + 1] = {a, 3, 47, 0}
 BT.pulse[#BT.pulse + 1] = {b, 2, 31, 0}
 rcon.print("station E built: " .. (a and "sink 151" or "NO sink 151") .. ", " .. (b and "sink 101" or "NO sink 101"))
+"""
+
+# --- Station I (owner's report: an inserter putting onto a belt right where another one picks up bugs the lane). Three
+# rows, each cut into two belts: on the left ("put-pick-*") every pair puts and picks on the same tile; on the right
+# ("put-apart-*", the control) the pick is 3 tiles further on. Both use the same lane: a hand puts on the belt's far
+# lane, which is the near lane of the inserter across from it. Rows: nothing else on the belt; a full moving belt; a
+# full standing queue (no sink), where a pick's gap is filled by the put. Each belt has a pair of fast inserters and one
+# with a basic inserter putting. Not in the default stations (`--stations I`).
+for _row, _y, _what in (("empty", 187, "a fast belt with nothing else on it"), ("full", 192, "a full moving express belt"),
+                        ("queue", 197, "a full standing fast belt (no sink)")):
+    REGIONS["put-pick-" + _row] = ("I", (-16, _y - 1, -4, _y + 2), _what + ": inserters put and pick on the same tile")
+    REGIONS["put-apart-" + _row] = ("I", (3, _y - 1, 15, _y + 2), _what + ": the pick 3 tiles after the put (control)")
+STATIONS["I"] = (0.5, 192.5)
+
+BUILD_I_LUA = r"""
+local s, f = BT.s, BT.f
+s.request_to_generate_chunks({0, 192}, 2)
+s.force_generate_chunk_requests()
+BT.clear(-24, 180, 24, 205)
+local eei = s.create_entity({name = "electric-energy-interface", position = {0, 184}, force = f})
+eei.power_production = 1000000000
+eei.electric_buffer_size = 1000000000
+for _, y in ipairs({184, 201}) do for _, x in ipairs({-8, 8}) do s.create_entity({name = "substation", position = {x, y}, force = f}) end end
+local n = 0
+local function pair(put, xa, xb, y)
+  BT.chest(xa + 0.5, y - 1.5, {"iron-plate"}, false)
+  s.create_entity({name = put, position = {xa + 0.5, y - 0.5}, direction = 0, force = f})
+  s.create_entity({name = "fast-inserter", position = {xb + 0.5, y + 1.5}, direction = 0, force = f})
+  BT.chest(xb + 0.5, y + 2.5, nil, true)
+  n = n + 2
+end
+for _, r in ipairs({{187, "fast-transport-belt", false, false}, {192, "express-transport-belt", true, false}, {197, "fast-transport-belt", true, true}}) do
+  local y, belt = r[1], r[2]
+  local items = r[3] and {"iron-plate"} or nil
+  BT.row(belt, -15, -5, y, items, nil, r[4])
+  BT.row(belt, 4, 14, y, items, nil, r[4])
+  pair("fast-inserter", -13, -13, y)
+  pair("inserter", -8, -8, y)
+  pair("fast-inserter", 5, 8, y)
+  pair("inserter", 10, 13, y)
+end
+rcon.print("station I built: " .. n .. " inserters")
 """

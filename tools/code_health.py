@@ -1287,7 +1287,8 @@ def collect_local_telemetry(git_repo: pathlib.Path, art_dir: pathlib.Path | None
             fails = sum(1 for r in recent if r.get("result") == "failed")
             flaky = sum(1 for r in recent if r.get("result") == "flaky")
             ui_rows = [r for r in rows if r.get("check") == "ui_test"]
-            ui_secs = [float(r.get("seconds", 0.0)) for r in ui_rows if r.get("seconds") is not None]
+            ui_secs = [float(r.get("seconds", 0.0)) for r in ui_rows
+                       if r.get("seconds") is not None and not r.get("gentle")]  # (slowed while the owner used the PC: no usual time)
             by_check: dict[str, list[int]] = {}
             for r in recent:
                 name = str(r.get("check", "?"))

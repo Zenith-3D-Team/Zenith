@@ -108,8 +108,7 @@ func message(text: String) -> void:
 
 ## The player is typing in a text box (the chat, a search): keys aren't controls now.
 func typing() -> bool:
-	var focus: Control = _host.get_viewport().gui_get_focus_owner()
-	return focus is LineEdit or focus is TextEdit
+	return _host.typing()
 
 
 ## Zenith's menu (Esc), a dialog or the settings are over the game.

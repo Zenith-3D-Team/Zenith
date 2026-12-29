@@ -2,6 +2,8 @@
 # after a downstream take. The empty sibling must not backdate the release.
 def test_splitter_packed_release(earlier_half=None, advanced=False, warmup=420):
     fresh_world()
+    F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "let_repeat 0"}))
+    # (let_repeat, the row said again: 87_told_again.py; here the rows themselves)
     g.settings["global"]["f3d-detail-interval"] = lua.table_from({"value": 6})
     g.settings["global"]["f3d-detail-radius"] = lua.table_from({"value": 48})
     F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "split_learn off"}))
@@ -91,3 +93,4 @@ for warmup_ticks in (408, 414, 420):
     test_splitter_packed_release(1, warmup=warmup_ticks)
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "split_learn default"}))
 F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "pflow default"}))
+F.commands["f3d-bs"](lua.table_from({"name": "f3d-bs", "parameter": "let_repeat default"}))

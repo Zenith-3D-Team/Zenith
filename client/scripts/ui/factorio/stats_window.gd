@@ -60,6 +60,7 @@ const NO_LINE := Color8(110, 104, 60)
 ## The production window's tabs.
 const TABS := [["item", "Items"], ["fluid", "Fluids"], ["build", "Buildings"], ["pollution", "Pollution"], ["kill", "Kills"]]
 const PRODUCTION := ["item", "fluid", "build", "pollution", "kill"]
+const QUALITY_KINDS := ["item", "build", "kill", "electric"]
 
 
 ## A graph: lines of the drawn rows over the time scale, a grid, the values up the left and the
@@ -129,8 +130,12 @@ var target := {}
 var prec := 1
 ## The surface shown: 0 every surface (Universe statistics), -1 the character's.
 var surface := -1
+## Quality filter: "separate" ("All (separate)"), "merged" ("All (merged)"), or a quality name.
+var quality_filter := "separate"
 ## The rows drawn in the graphs; empty: the busiest of each side.
 var graph_names: Array = []
+## The accumulator rows drawn in the electric window's third graph; empty: the busiest.
+var storage_graph_names: Array = []
 var search := ""
 
 var _title: Label
@@ -146,6 +151,8 @@ var _tab_pane: PanelContainer
 var _panels := HBoxContainer.new()
 var _timer := 0.0
 var _colors := {}
+var _storage_colors := {}
+var _quality_ids: Array = []
 var _rows: Array = []
 var _storage: Array = []
 ## The summary bars of the electric window: [bar, text].
@@ -241,6 +248,9 @@ func _ready() -> void:
 	for i in 3:
 		_sides.append(_side(i))
 	model.stats_received.connect(_on_stats)
+	if model.get("planners") != null:
+		model.planners.qualities_changed.connect(_populate_qualities)
+	_populate_qualities()
 
 
 ## A summary bar of the electric window: its title with Factorio's (i), and a bar with the text
@@ -307,11 +317,12 @@ func _side(index: int) -> Dictionary:
 	universe.toggled.connect(func(on: bool) -> void: _set_surface(0 if on else -1))
 	hb.add_child(universe)
 	var quality := OptionButton.new()
+	quality.name = "Quality"
 	quality.focus_mode = Control.FOCUS_NONE
 	quality.custom_minimum_size = Kit.pxv(140, 28)
-	quality.add_icon_item(GuiAssets.core_sprite("icons/any-quality.png"), "All (separate)")
 	quality.add_theme_constant_override("icon_max_width", Kit.px(20))
 	quality.tooltip_text = "Quality"
+	quality.item_selected.connect(_set_quality_index)
 	hb.add_child(quality)
 	var reset := Button.new()
 	reset.name = "Reset"
@@ -322,7 +333,7 @@ func _side(index: int) -> Dictionary:
 	reset.icon = GuiAssets.core_sprite("icons/mip/reset.png")
 	reset.expand_icon = true
 	reset.add_theme_constant_override("icon_max_width", Kit.px(16))
-	reset.pressed.connect(reset_lines)
+	reset.pressed.connect(reset_storage_lines if index == 2 else reset_lines)
 	hb.add_child(reset)
 	v.add_child(head)
 	var graph := Graph.new()
@@ -356,6 +367,7 @@ func toggle(new_kind: String, new_target := {}) -> void:
 	visible = true
 	if new_kind != was_kind:
 		graph_names = []  # another kind's names (P's items asked for as K's kills drew nothing)
+		storage_graph_names = []
 	_rows = []
 	_storage = []
 	_setup()
@@ -409,6 +421,8 @@ func _setup() -> void:
 	for b in _tabs.get_children():
 		(b as Button).set_pressed_no_signal(str(b.get_meta("kind")) == kind)
 	var names := _columns()
+	_populate_qualities()
+	var show_quality := kind in QUALITY_KINDS
 	for s in _sides:
 		var i: int = s["side"]
 		s["box"].visible = i < names.size()
@@ -416,6 +430,7 @@ func _setup() -> void:
 			s["title"].text = names[i]
 		s["universe"].visible = not electric
 		s["universe"].set_pressed_no_signal(surface == 0)
+		(s["quality"] as OptionButton).visible = show_quality
 	_layout()
 
 
@@ -439,8 +454,60 @@ func _layout() -> void:
 func _switch_tab(k: String) -> void:
 	kind = k
 	graph_names = []
+	storage_graph_names = []
 	_rows = []
 	_setup()
+	_request()
+
+
+func _populate_qualities() -> void:
+	var unlocked: Array = ["normal"]
+	if model != null and model.get("planners") != null:
+		var u: Array = model.planners.unlocked_qualities()
+		if not u.is_empty():
+			unlocked = u
+	var ids: Array = ["separate", "merged"]
+	for q in unlocked:
+		var qs := str(q)
+		if qs != "" and not ids.has(qs):
+			ids.append(qs)
+	if not ids.has(quality_filter):
+		quality_filter = "separate"
+	_quality_ids = ids
+	var any_icon := GuiAssets.core_sprite("icons/any-quality.png")
+	var normal_icon := GuiAssets.data_sprite("base/graphics/icons/quality-normal.png")
+	var sel := _quality_ids.find(quality_filter)
+	for s in _sides:
+		var opt := s["quality"] as OptionButton
+		opt.clear()
+		for id in _quality_ids:
+			var qid := str(id)
+			if qid == "separate":
+				opt.add_icon_item(any_icon, "All (separate)")
+			elif qid == "merged":
+				opt.add_icon_item(any_icon, "All (merged)")
+			else:
+				var icon: Texture2D = normal_icon if qid == "normal" else Slot.quality_icon(qid)
+				opt.add_icon_item(icon, Info.display_name("quality", qid))
+		if sel >= 0:
+			opt.select(sel)
+
+
+func _set_quality_index(idx: int) -> void:
+	if idx < 0 or idx >= _quality_ids.size():
+		return
+	set_quality(str(_quality_ids[idx]))
+
+
+func set_quality(q: String) -> void:
+	if not _quality_ids.has(q):
+		return
+	quality_filter = q
+	var sel := _quality_ids.find(q)
+	for s in _sides:
+		(s["quality"] as OptionButton).select(sel)
+	graph_names = []
+	storage_graph_names = []
 	_request()
 
 
@@ -463,10 +530,28 @@ func reset_lines() -> void:
 	_request()
 
 
+func reset_storage_lines() -> void:
+	storage_graph_names = []
+	_request()
+
+
 func _request() -> void:
 	_timer = REFRESH
 	var g: Array = graph_names if not graph_names.is_empty() else _busiest()
-	model.request_stats(kind, prec, target, surface if kind != "electric" else -1, g)
+	var q := quality_filter if kind in QUALITY_KINDS else ""
+	var sg: Variant = null
+	if kind == "electric":
+		sg = storage_graph_names if not storage_graph_names.is_empty() else _busiest_storage()
+	model.request_stats(kind, prec, target, surface if kind != "electric" else -1, g, q, sg)
+
+
+func _busiest_storage() -> Array:
+	var out: Array = []
+	for r in _storage_rows():
+		out.append(str(r[0]))
+		if out.size() >= GRAPH_LINES:
+			break
+	return out
 
 
 ## The rows the graphs show by default: the busiest few of each side ([] before the first answer,
@@ -493,21 +578,34 @@ func _on_stats(got_kind: String, got_prec: int, rows: Array) -> void:
 	# An older mod answers "All" (9) with 8.
 	if not visible or got_kind != kind or (got_prec != prec and not (prec == ALL and got_prec == 8)):
 		return
+	if model.stats_quality != "" and kind in QUALITY_KINDS and model.stats_quality != quality_filter:
+		return
 	_rows = rows
 	_storage = model.stats_storage
 	_colors.clear()
+	_storage_colors.clear()
 	var lines: Array = model.stats_graph
 	for i in lines.size():
 		if lines[i] is Array and lines[i].size() >= 3:
 			_colors[str(lines[i][0])] = PALETTE[i % PALETTE.size()]
+	var slines: Array = model.stats_storage_graph
+	for i in slines.size():
+		if slines[i] is Array and slines[i].size() >= 2:
+			_storage_colors[str(slines[i][0])] = PALETTE[i % PALETTE.size()]
 	for s in _sides:
 		var g: Graph = s["graph"]
 		var side: int = s["side"]
 		g.lines = []
-		for l in lines:
-			if l is Array and l.size() >= 3 and side < 2:
-				g.lines.append([l[0], l[1 + side]])
-		g.colors = _colors
+		if side < 2:
+			for l in lines:
+				if l is Array and l.size() >= 3:
+					g.lines.append([l[0], l[1 + side]])
+			g.colors = _colors
+		else:
+			for l in slines:
+				if l is Array and l.size() >= 2:
+					g.lines.append([l[0], l[1]])
+			g.colors = _storage_colors
 		g.unit = "W" if kind == "electric" else ""
 		if kind == "electric" and side == 2:
 			g.unit = "J"
@@ -583,20 +681,36 @@ func _blank() -> Control:
 	return p
 
 
+## Splits a stats key ("iron-plate@uncommon" or "iron-plate") into [prototype, quality].
+static func split_key(key: String) -> Array:
+	var at := key.find("@")
+	if at >= 0:
+		return [key.substr(0, at), key.substr(at + 1)]
+	return [key, ""]
+
+
 ## A row: the slot (how many in the time scale, or in all), a bar in the line's colour against the
 ## busiest row, and the rate. Clicking it draws or removes its line.
 func _cell(r: Array, side: int, col: int, top: float) -> Control:
-	var name := str(r[0])
+	var key := str(r[0])
+	var parts := split_key(key)
+	var proto := str(parts[0])
+	var qual := str(parts[1])
 	var p := PanelContainer.new()
-	p.name = "Row_" + name
+	p.name = "Row_" + key.replace("@", "_")
 	p.add_theme_stylebox_override("panel", _row_style())
 	p.custom_minimum_size.y = Kit.px(ROW_HEIGHT)
 	p.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	p.mouse_filter = Control.MOUSE_FILTER_STOP
+	var on_click := func() -> void:
+		if side == 2:
+			toggle_storage_line(key)
+		else:
+			toggle_line(key)
 	p.gui_input.connect(func(e: InputEvent) -> void:
 		var mb := e as InputEventMouseButton
 		if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
-			toggle_line(name))
+			on_click.call())
 	var hb := HBoxContainer.new()
 	hb.add_theme_constant_override("separation", Kit.px(10))
 	hb.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -608,15 +722,18 @@ func _cell(r: Array, side: int, col: int, top: float) -> Control:
 	var count := -1
 	if kind != "electric":
 		count = roundi(value) if prec == ALL else roundi(value * SCALE_SECONDS[prec - 1] / 60.0)
-	s.set_stack(name, count)
+	s.set_stack(proto, count)
+	if qual != "" and qual != "normal":
+		s.quality = qual
 	var names := _columns()
 	if side < 2 and r.size() >= 5:
-		s.set_tip(_display(name), [["%s: %s in all" % [names[0], Kit.count_text(int(r[3]))]], ["%s: %s in all" % [names[1], Kit.count_text(int(r[4]))]]])
+		s.set_tip(_display(key), [["%s: %s in all" % [names[0], Kit.count_text(int(r[3]))]], ["%s: %s in all" % [names[1], Kit.count_text(int(r[4]))]]])
 	else:
-		s.set_tip(_display(name))
-	s.pressed.connect(func() -> void: toggle_line(name))
+		s.set_tip(_display(key))
+	s.pressed.connect(on_click)
 	hb.add_child(s)
-	var b := Kit.progress_bar(_colors.get(name, NO_LINE))
+	var palette_map := _storage_colors if side == 2 else _colors
+	var b := Kit.progress_bar(palette_map.get(key, NO_LINE))
 	b.max_value = maxf(top, 0.0001)
 	b.value = value
 	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -648,12 +765,34 @@ func toggle_line(name: String) -> void:
 	_request()
 
 
-func _display(name: String) -> String:
+## Draws an accumulator row's line in the storage graph or takes it away.
+func toggle_storage_line(name: String) -> void:
+	if storage_graph_names.is_empty():
+		storage_graph_names = _storage_colors.keys()
+	if storage_graph_names.has(name):
+		storage_graph_names.erase(name)
+		if storage_graph_names.is_empty():
+			storage_graph_names = ["-"]
+	else:
+		storage_graph_names.erase("-")
+		storage_graph_names.append(name)
+		while storage_graph_names.size() > GRAPH_LINES:
+			storage_graph_names.pop_front()
+	_request()
+
+
+func _display(key: String) -> String:
+	var parts := split_key(key)
+	var name := str(parts[0])
+	var qual := str(parts[1])
+	var base := Kit.pretty(name)
 	if kind in ["electric", "kill", "build", "pollution"]:
-		return Kit.entity_name(name)
-	if kind == "fluid":
-		return Info.display_name("fluid", name)
-	return Kit.pretty(name)
+		base = Kit.entity_name(name)
+	elif kind == "fluid":
+		base = Info.display_name("fluid", name)
+	if qual != "" and qual != "normal":
+		return "%s (%s)" % [base, Info.display_name("quality", qual)]
+	return base
 
 
 ## Rates as Factorio writes them: "2.4k/m" (per minute averaged over the time scale), totals for

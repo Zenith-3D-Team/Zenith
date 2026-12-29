@@ -91,6 +91,9 @@ def clear_enemies(radius=96, x=None, y=None, units=0):
 
 
 
+SILENT_S = 9.0  # (the bridge drops a client after 10 s without a hello: session.lua's TIMEOUT)
+
+
 class Client:
     def __init__(self, factorio_port=34200, port=34201):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -114,11 +117,23 @@ class Client:
         self.invalid = []
         self.last = {}  # message type (eq: "eq char" / "eq veh") -> the latest one
         self.datagrams = self.binary_datagrams = 0  # received, and of them binary frames (--binary)
+        self.hello_at, self.silent_at = 0.0, 0.0  # the last hello sent, and the last one after a silence (was_silent)
 
     def send(self, msg):
         if BINARY and msg.get("t") == "hello":
             msg = dict(msg, bin=protocol.WIRE_VERSION)  # --binary: binary frames (docs/PROTOCOL.md)
+        if msg.get("t") == "hello":
+            now = time.perf_counter()  # (time.time() stands still for 16 ms at a time on Windows)
+            if self.hello_at and now - self.hello_at > SILENT_S:
+                self.silent_at = now
+            self.hello_at = now
         self.sock.sendto(json.dumps(msg).encode(), self.dest)
+
+    def was_silent(self, since):
+        """Whether since then (time.perf_counter()) no hello went out for so long that the bridge may have dropped this client, its
+        open window with it: a busy PC held the test up. Only then may a check open its window or ask once more; without
+        such a silence, nothing coming is the bridge's fault."""
+        return self.silent_at > since or time.perf_counter() - self.hello_at > SILENT_S
 
     def pump(self, seconds, until=None, every=None):
         """Receives for up to `seconds`; returns all messages. `every` = (interval, msg) to repeat."""
@@ -296,6 +311,21 @@ def handshake(c):
     welcome = of_type(msgs, "welcome")
     report(bool(welcome) and bool(of_type(msgs, "ready")), "handshake: welcome, prototypes, ready")
     return welcome
+
+
+
+def wait_for_wires(c, hello, note, cond):
+    """Gives what comes in to note() until cond() holds or the bridge has looked at every wire near the focus once more
+    (tracker.lua's 8 strips, one at a time), however long a slow PC takes for that. Whether cond() holds."""
+    strip = lambda: int(mod_lua("rcon.print(storage.f3d.wire_strip or 0)"))
+    at, looks, until = strip(), 0, time.time() + 120.0
+    while not cond() and looks <= 8 and time.time() < until:  # (9: the first may have begun before the change)
+        note(c.pump(0.5, every=hello))
+        now = strip()
+        at, looks = now, looks + (now - at) % 8
+    if not cond():
+        note(c.pump(1.0, every=hello))  # (what the last look found is on its way)
+    return cond()
 
 
 

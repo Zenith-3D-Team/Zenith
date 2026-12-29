@@ -121,7 +121,7 @@ func tile_states(item: String, at: Vector2, ghost_mode: bool) -> Array:
 			is_want[i] = 1 if (id >= 0 and id < tcount and tnames[id] == want) else 0
 			is_on[i] = 1 if (id >= 0 and on.has(id)) else 0
 		var codes: PackedInt32Array = nat.call(&"tile_brush_eval", at, size, ids, is_want, is_on,
-			reach_from, pi.build_reach() + 1.5, ghost_mode)
+			reach_from, pi.build_reach(), ghost_mode)
 		const STATE_NAMES := ["", "ok", "bad", "ghost"]
 		for i in n:
 			out.append([coords[i], STATE_NAMES[codes[i]]])
@@ -135,7 +135,7 @@ func tile_states(item: String, at: Vector2, ghost_mode: bool) -> Array:
 			state = "bad"
 		elif ghost_mode:
 			state = "ghost"
-		elif (Vector2(t) + Vector2(0.5, 0.5)).distance_to(reach_from) > pi.build_reach() + 1.5:
+		elif not pi._in_reach(Vector2(t) + Vector2(0.5, 0.5), Vector2i.ONE):
 			state = "bad"
 		out.append([t, state])
 	return out
@@ -173,7 +173,7 @@ func paint(item: String, ground: Vector2, ghost_mode: bool, delta: float) -> voi
 		var hs: int = pi.hud.ui.build_slot()  # the held stack pays, as Factorio's cursor does (L7)
 		if hs > 0:
 			cmd["hs"] = hs
-	Bridge.send(cmd)
+	Bridge.send(pi.avatar.with_tick(cmd) if pi.avatar != null else cmd)
 
 
 ## Holding the right button with a tile in hand mines the placed tiles under the brush.
@@ -186,7 +186,8 @@ func mine(ground: Vector2, delta: float) -> void:
 	if _timer > 0.0:
 		return
 	_timer = REPEAT
-	Bridge.send({"t": "tile_mine", "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size, "st": stroke})
+	var cmd := {"t": "tile_mine", "x": pi.wire(ground.x), "y": pi.wire(ground.y), "n": size, "st": stroke}
+	Bridge.send(pi.avatar.with_tick(cmd) if pi.avatar != null else cmd)
 
 
 func reset_drag() -> void:

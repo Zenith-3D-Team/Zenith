@@ -72,6 +72,14 @@ cl_msgs = take()
 check(cl_names(cl_msgs) == ["wooden-chest"] and any(m["text"] == "Nothing to copy there" for m in of_type(cl_msgs, "msg")),
       f"B3: a copy of nothing keeps the clipboard's copy and sends it again: {of_type(cl_msgs, 'clip')}")
 
+# Alt+B over empty ground: it says so and sends no `clip` (an empty one with the last copy's number empties the
+# client's clipboard while the game keeps it).
+send({"t": "copy", "x1": fixed(cl_x - 30), "y1": fixed(cl_y - 30), "x2": fixed(cl_x - 29), "y2": fixed(cl_y - 29), "cut": 0, "bp": 1})
+tick(2)
+cl_msgs = take()
+check(cl_names(cl_msgs) is None and any(m["text"] == "Nothing to copy there" for m in of_type(cl_msgs, "msg")),
+      f"B3: Alt+B over empty ground leaves the client's clipboard alone: {of_type(cl_msgs, 'clip')}")
+
 # Cut adds to the history too; it holds 20 copies.
 check(cl_names(cl_copy("furnace", cut=1)) == ["stone-furnace"] and g.storage.f3d.clip_at == 0, "B3: a cut is a copy too, now the newest")
 for _ in range(25):
@@ -144,7 +152,13 @@ cl_ghost = spawn("entity-ghost", cl_px + 8.5, cl_py + 2.5, force="player", inner
 cl_ghost.mirroring = True
 cl_rec = to_py(cl_record(cl_ghost))
 check(len(cl_rec) == 6 and cl_rec[5].get("mi") == 1, f"B6: a flipped inserter ghost's record has mi: {cl_rec}")
-for e in (cl_ins_e, cl_ins_n, cl_chest2, cl_ghost):
+cl_tank = spawn("storage-tank", cl_px + 12.5, cl_py + 2.5, force="player")
+cl_plain = to_py(cl_record(cl_tank))
+cl_tank.mirroring = True
+cl_rec = to_py(cl_record(cl_tank))
+check((len(cl_plain) == 5 or "mi" not in cl_plain[5]) and len(cl_rec) == 6 and cl_rec[5].get("mi") == 1,
+      f"a flipped storage tank's record has mi, an unflipped one's not: {cl_plain} {cl_rec}")
+for e in (cl_ins_e, cl_ins_n, cl_chest2, cl_ghost, cl_tank):
     e.destroy()
 tick(2)
 take()

@@ -5,13 +5,18 @@ Factorio's Lua UDP (--enable-lua-udp, helpers.send_udp and recv_udp) reaches onl
 bridge mod can only talk to a Zenith on the server's own PC. Run this beside the server; Zenith on
 another PC connects to it instead (docs/RUNNING.md, "Server on another PC"):
 
-    python3 server/relay.py                      # TCP 34200 on every interface, LAN addresses only
-    python3 server/relay.py --allow 192.168.1.0/24 --allow 10.8.0.5
-    python3 server/relay.py --rcon-port 34198    # Zenith may use the server's RCON through it too
+    python3 server/relay.py --lan                         # TCP 34200 for the home network, with a password
+    python3 server/relay.py --lan --allow 100.64.0.0/10   # a VPN such as Tailscale
+    python3 server/relay.py --lan --rcon-port 34198       # Zenith may use the server's RCON through it too
+
+Without --lan (or --host) it listens on this PC only. The password is made on the first start and kept in
+server/data/relay-password.txt; Zenith asks for it and proves that it knows it without sending it. That protects the
+password, not what follows: the game's traffic isn't encrypted. For a home network or a VPN, never for the internet.
 
 For each Zenith it opens a UDP socket of its own on 127.0.0.1, so the bridge sees an ordinary local
 client (the bridge tells clients apart by the port their hello comes from), and it passes every
-datagram on unchanged, both ways. A Zenith that connects again (a dropped network, a restarted
+datagram on unchanged, both ways, but for two things: a hello gets `rl` 1, so that the bridge knows who came
+over the network, and what isn't a command of a Zenith's own is dropped (from_zenith). A Zenith that connects again (a dropped network, a restarted
 link) with the same session id gets its old port back, so the bridge sees nothing change. Standard
 library only: Linux, Windows, macOS, a Raspberry Pi.
 
@@ -33,9 +38,14 @@ socket"). An older bridge ignores `mux`; --no-mux leaves the socket out.
 
 import argparse
 import collections
+import errno
+import hmac
 import ipaddress
 import json
 import logging
+import os
+import pathlib
+import secrets
 import selectors
 import socket
 import struct
@@ -44,17 +54,38 @@ import time
 
 GAME = b"ZRL1"  # a Zenith's game stream: frames both ways
 RCON = b"ZRC1"  # a Zenith's RCON: bytes piped to the server's RCON port as they are
+GAME_PASSWORD = b"ZRL2"  # the same two at a relay with a password: then NONCE random bytes
+RCON_PASSWORD = b"ZRC2"
+CHALLENGE = b"ZRL?"  # the relay's answer to those: then its own NONCE random bytes (proof())
 REFUSED = b"ZRL!"  # then a frame saying why, and the relay closes
+NONCE = 32
+# How the refusals begin that Zenith answers by asking for the password (bridge.gd RELAY_ASKS).
+NEEDS_PASSWORD = "needs a password"
+WRONG_PASSWORD = "didn't take the password"
 HEADER = struct.Struct(">I")
 MAX_FRAME = 1 << 20  # a datagram is at most 65,507 bytes: anything much bigger isn't Zenith
 DEFAULT_PORT = 34200  # TCP, the same number as the bridge's UDP port: one address to remember
 LAN = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
        "::1/128", "fc00::/7", "fe80::/10"]
+HOME_6 = [ipaddress.ip_network("fe80::/10"), ipaddress.ip_network("fc00::/7")]
+VPN = "100.64.0.0/10"  # what Tailscale and others give; some providers too, so --allow has to name it
 # A connection that hasn't said what it is by then, and how long frames before the first hello
 # wait for it (the hello carries the session id that picks the port).
-GREET_SECONDS = 10.0
+GREET_SECONDS = 5.0
+RCON_SECONDS = 2.0  # for the server's RCON to answer
 HELLO_WAIT_SECONDS = 3.0
 HELLO_WAIT_FRAMES = 64
+# So many wrong passwords from one address (address_key) in TRIES_SECONDS, then none is looked at for as long.
+TRIES = 5
+TRIES_SECONDS = 60.0
+TRIES_KEPT = 1024  # addresses remembered
+PASSWORD_MIN = 12  # characters of one the owner writes: whoever hears a proof can try passwords against it at home
+PASSWORD_MAX = 256  # bytes
+# Connections: from one address in all, and those that haven't said what they are (past so many the oldest goes).
+# (Windows' select takes 512 sockets in all.)
+ADDRESS_MAX = 16
+UNKNOWN_MAX = 32
+PASSWORD_FILE = pathlib.Path(__file__).resolve().parent / "data" / "relay-password.txt"
 # The mux socket (docs/PROTOCOL.md, "The relay's mux socket"): each link says its port to the bridge this often, and the
 # bridge's datagrams for all of them arrive on it as frames [client port u16 LE][length u32 LE][bytes].
 MUX_SECONDS = 1.0
@@ -101,6 +132,70 @@ def hello_sid(data):
     return None
 
 
+def _object(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key twice")  # (the bridge might read the other one)
+    return out
+
+
+def from_zenith(data):
+    """A Zenith's datagram as the bridge may get it, or None: only a JSON object that says what it is. `mux` is the relay's
+    own, and every hello says that it came through the relay (`rl`): nothing a client sends can hide it. Written anew, so
+    that the bridge reads what was read here; a zero character could end its text early."""
+    try:
+        msg = json.loads(data, object_pairs_hook=_object)
+        if not isinstance(msg, dict) or not isinstance(msg.get("t"), str) or msg["t"] == "mux":
+            return None
+        if msg["t"] == "hello":
+            msg["rl"] = 1
+        out = json.dumps(msg, separators=(",", ":"), ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
+        return None
+    return None if b"\\u0000" in out else out
+
+
+def is_loopback(host):
+    """Whether listening on `host` lets only this PC in."""
+    try:
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def address_key(ip):
+    """Whose connections and wrong passwords count together: an address, on the internet an IPv6 one's /64 (one machine has that many;
+    in a home network, fe80::/10 and fc00::/7, everybody shares one)."""
+    addr = ipaddress.ip_address(ip.partition("%")[0])
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 4 or any(addr in net for net in HOME_6):
+        return str(addr)
+    return str(ipaddress.ip_network((addr, 64), strict=False))
+
+
+def proof(password, who, asks, zenith_nonce, relay_nonce):
+    """What shows that `who` ("zenith", "relay") knows the password, without saying it: HMAC-SHA256, new for each connection."""
+    return hmac.new(password.encode(), b"zenith relay " + who.encode() + b" " + asks + zenith_nonce + relay_nonce, "sha256").digest()
+
+
+def load_password(path):
+    """The password in the file `path`, made on the first start (only this user may read it, where the OS has such rights)."""
+    path = pathlib.Path(path)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        letters = "abcdefghjkmnpqrstuvwxyz23456789"  # none that look alike
+        made = "-".join("".join(secrets.choice(letters) for _ in range(4)) for _ in range(4))
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            f.write(made + "\n")
+    password = path.read_text(encoding="utf-8-sig").strip()
+    if len(password.splitlines()) > 1:
+        raise ValueError("%s must have one line, the password" % path)
+    if len(password) < PASSWORD_MIN or len(password.encode()) > PASSWORD_MAX:
+        raise ValueError("the password in %s must have %d to %d characters" % (path, PASSWORD_MIN, PASSWORD_MAX))
+    return password
+
+
 def frame(data):
     return HEADER.pack(len(data)) + data
 
@@ -116,6 +211,7 @@ class Stream:
         self.out_bytes = 0
         self.writing = False  # registered for EVENT_WRITE
         self.closing = None  # close once written, saying this
+        self.connecting = False  # (the server's RCON: not answered yet)
         self.opened = now
         self.heard = now
 
@@ -135,7 +231,10 @@ class Zenith(Stream):
     def __init__(self, sock, addr, now):
         super().__init__(sock, "%s:%d" % (addr[0], addr[1]), now)
         self.ip = addr[0]
-        self.kind = None  # "game" or "rcon" once it said
+        self.kind = None  # "game" or "rcon" once it said (and proved the password)
+        self.asks = None  # the four bytes it said
+        self.nonces = None  # (its, ours) once challenged
+        self.key = address_key(self.ip)
         self.inbuf = bytearray()
         self.link = None  # its Link to the bridge (game)
         self.waiting = []  # frames from before its first hello
@@ -162,11 +261,13 @@ class Link:
 
 
 class Relay:
-    def __init__(self, host="0.0.0.0", port=DEFAULT_PORT, bridge_port=34200, allow=None, rcon_port=0,
-                 max_clients=8, timeout=30.0, keep=30.0, max_buffer=8 << 20, rcvbuf=8 << 20, mux=True):
+    def __init__(self, host="127.0.0.1", port=DEFAULT_PORT, bridge_port=34200, allow=None, rcon_port=0,
+                 max_clients=8, timeout=30.0, keep=30.0, max_buffer=8 << 20, rcvbuf=8 << 20, mux=True, password=""):
         self.bridge = ("127.0.0.1", bridge_port)
         self.allow = parse_allow(allow or ["lan"])
         self.rcon_port = rcon_port
+        self.password = password  # "": none is asked for
+        self.wrong = {}  # address_key -> [wrong passwords, when the first came]
         self.max_clients = max_clients
         self.timeout = timeout
         self.keep = keep
@@ -202,6 +303,7 @@ class Relay:
         self.mux_said = False
         if mux:
             self._open_mux()
+        self.errors_said = set()
         self.stopped = False
         self._house_at = 0.0
 
@@ -216,27 +318,52 @@ class Relay:
     def step(self, wait):
         for key, events in self.sel.select(wait):
             kind, obj = key.data
-            if kind == "listen":
-                self._accept()
-            elif kind == "zenith":
-                if events & selectors.EVENT_READ:
-                    self._read_zenith(obj)
-                if events & selectors.EVENT_WRITE and obj in self.zeniths:
-                    self._flush(obj)
-            elif kind == "udp":
-                self._read_bridge(obj)
-            elif kind == "mux":
-                self._read_mux()
-            elif kind == "pipe":
-                # (Its Zenith may have gone earlier in this round: then its pipe went with it.)
-                if events & selectors.EVENT_READ and obj.pipe is not None:
-                    self._read_pipe(obj)
-                if events & selectors.EVENT_WRITE and obj.pipe is not None:
-                    self._flush(obj.pipe, owner=obj)
+            try:
+                self._serve_one(kind, obj, events)
+            except Exception as e:
+                self._failed(obj.zenith if kind == "udp" else obj, e)
         now = time.monotonic()
         if now - self._house_at >= 0.25:
             self._house_at = now
             self._housekeeping(now)
+
+    def _serve_one(self, kind, obj, events):
+        if kind == "listen":
+            self._accept()
+        elif kind == "zenith":
+            if events & selectors.EVENT_READ and obj in self.zeniths:
+                self._read_zenith(obj)
+            if events & selectors.EVENT_WRITE and obj in self.zeniths:
+                self._flush(obj)
+        elif kind == "udp":
+            self._read_bridge(obj)
+        elif kind == "mux":
+            self._read_mux()
+        elif kind == "pipe":
+            # (Its Zenith may have gone earlier in this round: then its pipe went with it.)
+            if obj.pipe is not None and obj.pipe.connecting:
+                self._rcon_answered(obj)
+                return
+            if events & selectors.EVENT_READ and obj.pipe is not None:
+                self._read_pipe(obj)
+            if events & selectors.EVENT_WRITE and obj.pipe is not None:
+                self._flush(obj.pipe, owner=obj)
+
+    def _failed(self, z, error):
+        """An error nobody expected ends the connection it came from, never the relay. Said once for each place, without
+        what was sent."""
+        at = error.__traceback__
+        while at.tb_next is not None:
+            at = at.tb_next
+        where = type(error).__name__, at.tb_lineno
+        if where not in self.errors_said:
+            self.errors_said.add(where)
+            log.error("%s: %s in line %d of relay.py: please report it", z.name if z is not None else "relay", *where)
+        if z is not None:
+            try:
+                self._drop(z, "an error in the relay")
+            except Exception:
+                log.debug("%s: not closed cleanly", z.name)
 
     def stop(self):
         self.stopped = True
@@ -277,6 +404,14 @@ class Relay:
                 log.info("refused %s:%d: not in --allow", addr[0], addr[1])
                 sock.close()
                 continue
+            key = address_key(addr[0])
+            if sum(1 for z in self.zeniths if z.key == key) >= ADDRESS_MAX:
+                log.info("refused %s:%d: %d connections from there already", addr[0], addr[1], ADDRESS_MAX)
+                sock.close()
+                continue
+            unknown = [z for z in self.zeniths if z.kind is None]
+            if len(unknown) >= UNKNOWN_MAX:
+                self._drop(min(unknown, key=lambda z: z.opened), "said nothing, and others are waiting")
             sock.setblocking(False)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -311,21 +446,30 @@ class Relay:
             return
         if z.kind == "rcon":
             z.pipe.queue(data)
+            if z.pipe.out_bytes > self.max_buffer:
+                self._drop(z, "the server's RCON doesn't take what it sends")
+                return
             self._flush(z.pipe, owner=z)
             return
         z.inbuf += data
         if z.kind is None:
-            if len(z.inbuf) < 4:
+            if z.asks is None:
+                if len(z.inbuf) < 4:
+                    return
+                z.asks = bytes(z.inbuf[:4])
+                del z.inbuf[:4]
+            said = self._checked(z)
+            if said is None:
                 return
-            said = bytes(z.inbuf[:4])
-            del z.inbuf[:4]
             if said == GAME:
                 if sum(1 for o in self.zeniths if o.kind == "game") >= self.max_clients:
                     self._refuse(z, "the relay has %d Zeniths connected already (--max-clients)" % self.max_clients)
                     return
                 z.kind = "game"
-                z.queue(GAME)
+                z.queue(self._greeting(z, GAME))
                 self._flush(z)
+                if z not in self.zeniths:
+                    return
             elif said == RCON:
                 self._open_rcon(z)
                 return
@@ -349,7 +493,55 @@ class Relay:
         if at:
             del buf[:at]
 
+    def _checked(self, z):
+        """GAME or RCON once `z` may have it (or whatever else it said), None: not yet, or refused."""
+        plain = {GAME_PASSWORD: GAME, RCON_PASSWORD: RCON}.get(z.asks)
+        if plain is None:
+            if self.password and z.asks in (GAME, RCON):
+                self._refuse(z, NEEDS_PASSWORD + " (a Zenith that doesn't ask you for it is older than this relay: update it)")
+                return None
+            return z.asks
+        if not self.password:
+            self._refuse(z, "has no password: connect without one")
+            return None
+        if z.nonces is None:
+            if len(z.inbuf) < NONCE:
+                return None
+            z.nonces = bytes(z.inbuf[:NONCE]), secrets.token_bytes(NONCE)
+            del z.inbuf[:NONCE]
+            z.queue(CHALLENGE + z.nonces[1])
+            self._flush(z)
+            if z not in self.zeniths:
+                return None
+        if len(z.inbuf) < NONCE:
+            return None
+        given = bytes(z.inbuf[:NONCE])
+        del z.inbuf[:NONCE]
+        tries = self.wrong.get(z.key)
+        if tries is not None and time.monotonic() - tries[1] > TRIES_SECONDS:
+            del self.wrong[z.key]
+        elif tries is not None and tries[0] >= TRIES:
+            self._refuse(z, "got %d wrong passwords from this address: try again in a minute" % TRIES)
+            return None
+        if hmac.compare_digest(given, proof(self.password, "zenith", z.asks, *z.nonces)):
+            self.wrong.pop(z.key, None)
+            return plain
+        if z.key not in self.wrong:
+            if len(self.wrong) >= TRIES_KEPT:
+                del self.wrong[next(iter(self.wrong))]
+            self.wrong[z.key] = [0, time.monotonic()]
+        self.wrong[z.key][0] += 1
+        self._refuse(z, WRONG_PASSWORD)
+        return None
+
+    def _greeting(self, z, plain):
+        """The answer to one that is let in; to one that was challenged, with the relay's own proof."""
+        return plain + (proof(self.password, "relay", z.asks, *z.nonces) if z.nonces else b"")
+
     def _to_bridge(self, z, data):
+        data = from_zenith(data)
+        if data is None:
+            return
         if z.link is None:
             sid = hello_sid(data)
             if sid is None and len(z.waiting) < HELLO_WAIT_FRAMES \
@@ -385,6 +577,10 @@ class Relay:
                 self._drop(old, "the same Zenith connected again")
             log.info("%s: Zenith back (session %s), on its port 127.0.0.1:%d again", z.name, sid, link.port)
         else:
+            # (Ports kept for Zeniths that are gone: past so many the oldest goes.)
+            gone = [k for k in self.links if k.zenith is None and k.left_at is not None]
+            if len(gone) >= 4 * self.max_clients:
+                self._forget(min(gone, key=lambda k: k.left_at))
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.rcvbuf)
@@ -438,6 +634,8 @@ class Relay:
 
     def _flush(self, s, owner=None):
         """Writes what `s` has waiting. `owner`: the Zenith whose RCON pipe `s` is."""
+        if s.connecting:
+            return
         while s.out:
             head = s.out[0]
             try:
@@ -479,8 +677,16 @@ class Relay:
                 break
             self.own_frames += 1
             self._deliver(link, data)
-        if z is not None and z in self.zeniths:
+        self._flush_safely(z)
+
+    def _flush_safely(self, z):
+        """Writes to `z`, one of several served together: its error is its own."""
+        if z is None or z not in self.zeniths:
+            return
+        try:
             self._flush(z)
+        except Exception as e:
+            self._failed(z, e)
 
     def _deliver(self, link, data):
         """Queues a datagram the bridge sent to `link`'s port to its Zenith (dropped, counted, when none or behind)."""
@@ -559,8 +765,7 @@ class Relay:
                 if link.zenith is not None:
                     touched.add(link.zenith)
         for z in touched:
-            if z in self.zeniths:
-                self._flush(z)
+            self._flush_safely(z)
 
     # --- RCON --------------------------------------------------------------------------------
 
@@ -568,23 +773,43 @@ class Relay:
         if not self.rcon_port:
             self._refuse(z, "this relay doesn't carry RCON (start it with --rcon-port <the server's RCON port>)")
             return
-        try:
-            up = socket.create_connection(("127.0.0.1", self.rcon_port), timeout=2.0)
-        except OSError as e:
-            self._refuse(z, "the server's RCON on port %d doesn't answer (%s)" % (self.rcon_port, e))
+        if not is_allowed(z.ip, parse_allow(["lan", VPN])):
+            self._refuse(z, "RCON never goes over the internet: its password would cross it readable, and it can do everything")
             return
+        if sum(1 for o in self.zeniths if o.kind == "rcon") >= 2 * self.max_clients:
+            self._refuse(z, "the relay has %d RCON connections already" % (2 * self.max_clients))
+            return
+        up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         up.setblocking(False)
         up.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         z.kind = "rcon"
         z.pipe = Stream(up, "rcon", time.monotonic())
-        self.sel.register(up, selectors.EVENT_READ, ("pipe", z))
+        z.pipe.connecting = True  # (nobody waits for it meanwhile)
+        z.pipe.queue(bytes(z.inbuf))
+        z.inbuf.clear()
+        error = up.connect_ex(("127.0.0.1", self.rcon_port))
+        if error not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+            self._no_rcon(z, error)
+            return
+        self.sel.register(up, selectors.EVENT_WRITE, ("pipe", z))
+
+    def _rcon_answered(self, z):
+        error = z.pipe.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            self._no_rcon(z, error)
+            return
+        z.pipe.connecting = False
+        self.sel.modify(z.pipe.sock, selectors.EVENT_READ, ("pipe", z))
         log.info("%s: RCON, to the server's port %d", z.name, self.rcon_port)
-        z.queue(RCON)
+        z.queue(self._greeting(z, RCON))
         self._flush(z)
-        if z.inbuf:
-            z.pipe.queue(bytes(z.inbuf))
-            z.inbuf.clear()
+        if z in self.zeniths:
             self._flush(z.pipe, owner=z)
+
+    def _no_rcon(self, z, error):
+        self._close_pipe(z)
+        z.kind = None
+        self._refuse(z, "the server's RCON on port %d doesn't answer (%s)" % (self.rcon_port, errno.errorcode.get(error, error)))
 
     def _read_pipe(self, z):
         try:
@@ -612,21 +837,29 @@ class Relay:
 
     def _housekeeping(self, now):
         for z in list(self.zeniths):
-            if z.kind is None and now - z.opened > GREET_SECONDS:
-                self._drop(z, "said nothing")
-            elif z.kind == "game" and now - z.heard > self.timeout:
-                self._drop(z, "silent for %g s" % self.timeout)
-            elif z.kind == "game" and z.link is None and z.waiting and now - z.opened > HELLO_WAIT_SECONDS:
-                # Frames without a hello: give it a port of its own anyway.
-                self._attach(z, None)
-                waiting, z.waiting = z.waiting, []
-                for d in waiting:
-                    self._send_bridge(z.link, d)
-            if z.kind == "game" and z.link is not None:
-                self._tell_mux(z.link, now)
+            try:
+                self._look_after(z, now)
+            except Exception as e:
+                self._failed(z, e)
         for link in list(self.links):
             if link.zenith is None and link.left_at is not None and now - link.left_at > self.keep:
                 self._forget(link)
+
+    def _look_after(self, z, now):
+        if z.kind is None and now - z.opened > GREET_SECONDS:
+            self._drop(z, "said nothing")
+        elif z.kind == "game" and now - z.heard > self.timeout:
+            self._drop(z, "silent for %g s" % self.timeout)
+        elif z.pipe is not None and z.pipe.connecting and now - z.pipe.opened > RCON_SECONDS:
+            self._no_rcon(z, errno.ETIMEDOUT)
+        elif z.kind == "game" and z.link is None and z.waiting and now - z.opened > HELLO_WAIT_SECONDS:
+            # Frames without a hello: give it a port of its own anyway.
+            self._attach(z, None)
+            waiting, z.waiting = z.waiting, []
+            for d in waiting:
+                self._send_bridge(z.link, d)
+        if z.kind == "game" and z.link is not None:
+            self._tell_mux(z.link, now)
 
     def _forget(self, link):
         try:
@@ -668,7 +901,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog="docs/RUNNING.md, \"Server on another PC\", says how to set it up.")
-    parser.add_argument("--host", default="0.0.0.0", help="address to listen on (default every interface; :: for IPv6 too)")
+    parser.add_argument("--lan", action="store_true",
+                        help="let other PCs in, not only this one: listens on every interface and asks for the password. For "
+                             "a home network or a VPN, never for the internet: the traffic isn't encrypted")
+    parser.add_argument("--host", help="listen on this address instead (:: for IPv6 too; the default is 127.0.0.1, this PC "
+                                       "only). Any but this PC's own asks for the password, as --lan does")
+    parser.add_argument("--password-file", metavar="FILE",
+                        help="where the password is, one line (default server/data/relay-password.txt); made if there is none")
+    parser.add_argument("--no-password", action="store_true",
+                        help="ask for none: whoever reaches the port plays on your server")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="TCP port Zenith connects to (default %(default)s)")
     parser.add_argument("--bridge-port", type=int, default=34200,
                         help="the server's --enable-lua-udp port on 127.0.0.1 (default %(default)s)")
@@ -697,25 +938,47 @@ def main(argv=None):
         handlers.append(logging.FileHandler(args.log, encoding="utf-8"))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(message)s", datefmt="%H:%M:%S", handlers=handlers)
+    host = args.host or ("0.0.0.0" if args.lan else "127.0.0.1")
+    outside = not is_loopback(host)
+    password = ""
+    if not args.no_password and (outside or args.password_file):
+        where = args.password_file or PASSWORD_FILE
+        try:
+            password = load_password(where)
+        except (OSError, ValueError) as e:
+            log.error("no password: %s", e)
+            return 2
     try:
-        relay = Relay(args.host, args.port, args.bridge_port, args.allow or ["lan"], args.rcon_port, args.max_clients,
-                      args.timeout, args.keep, int(args.max_buffer * (1 << 20)), mux=not args.no_mux)
+        relay = Relay(host, args.port, args.bridge_port, args.allow or ["lan"], args.rcon_port, args.max_clients,
+                      args.timeout, args.keep, int(args.max_buffer * (1 << 20)), mux=not args.no_mux,
+                      password=password)
     except OSError as e:
-        log.error("can't listen on %s:%d: %s", args.host, args.port, e)
+        log.error("can't listen on %s:%d: %s", host, args.port, e)
         return 1
     except ValueError as e:
         log.error("--allow: %s", e)
         return 2
     allow = ", ".join(str(n) for n in relay.allow)
     if any(n.prefixlen == 0 for n in relay.allow):
-        log.warning("--allow any: every address may connect. Never open this port to the internet: the relay "
-                    "has no password, and whoever connects plays on your server.")
+        log.warning("--allow any: every address may connect. Never open this port to the internet: the game's traffic "
+                    "isn't encrypted.")
     log.info("Zenith relay on TCP %s:%d, to the bridge at 127.0.0.1:%d (UDP)%s", relay.address[0], relay.address[1],
              args.bridge_port, ", RCON at 127.0.0.1:%d" % args.rcon_port if args.rcon_port else "")
     log.info("allowed: %s", allow)
-    here = lan_addresses()
+    if password:
+        # (Not into a log somebody may pass on.)
+        if sys.stdout is not None and sys.stdout.isatty():
+            print("password: " + password, flush=True)
+        log.info("Zenith asks for the password. It is in %s", where)
+    elif outside:
+        log.warning("--no-password: whoever reaches this port plays on your server.")
+    if not outside:
+        given = list(sys.argv[1:] if argv is None else argv)
+        log.warning("ONLY THIS PC can connect. To let in other PCs of your home network or VPN, add --lan:  python3 %s",
+                    " ".join(["server/relay.py", "--lan"] + given))
+    here = lan_addresses() if outside else []
     if here:
-        log.info("in Zenith: Play > Connect to address > %s", " or ".join("%s:%d" % (ip, relay.address[1]) for ip in here))
+        log.info("in Zenith: Multiplayer > Connect to address > %s", " or ".join("%s:%d" % (ip, relay.address[1]) for ip in here))
     try:
         relay.serve()
     except KeyboardInterrupt:

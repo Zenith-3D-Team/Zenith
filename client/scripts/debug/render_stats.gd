@@ -68,8 +68,9 @@ static func threaded() -> bool:
 	return false
 
 
-## The numbers: keys draws, prims, objects, vmem (bytes), view_draws, view_prims, shadow_draws, shadow_prims,
-## gpu_ms, cpu_ms (the last four only with a valid `vp`). Threaded: the last ones read on the render thread
+## The numbers: keys draws, prims, objects, vmem, tex_mem, buf_mem (bytes), pl_canvas, pl_mesh, pl_surface,
+## pl_draw, pl_spec, view_draws, view_prims, shadow_draws, shadow_prims, gpu_ms, cpu_ms (the last six only
+## with a valid `vp`). Threaded: the last ones read on the render thread
 ## (empty at first: use .get(key, 0)), a new read asked at most every `every` seconds. `force_copy`: the
 ## render-thread copy even under `--render-reads=old` (the stutter probe, so an A/B of that switch doesn't
 ## measure the probe's own reads).
@@ -106,6 +107,13 @@ static func _read_now(vp: RID) -> Dictionary:
 		"prims": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME),
 		"objects": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_OBJECTS_IN_FRAME),
 		"vmem": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED),
+		"tex_mem": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TEXTURE_MEM_USED),
+		"buf_mem": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_BUFFER_MEM_USED),
+		"pl_canvas": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_CANVAS),
+		"pl_mesh": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_MESH),
+		"pl_surface": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_SURFACE),
+		"pl_draw": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_DRAW),
+		"pl_spec": RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION),
 	}
 	if vp.is_valid():
 		v["view_draws"] = RenderingServer.viewport_get_render_info(vp,

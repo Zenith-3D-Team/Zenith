@@ -4,6 +4,7 @@ extends RefCounted
 ## its type, tinted with its map colour.
 
 const ProtoDB := preload("res://scripts/world/protos.gd")
+const PlainLit := preload("res://scripts/world/plain_lit.gd")
 const TerrainShader := preload("res://shaders/terrain.gdshader")
 const TerrainShoreShader := preload("res://shaders/terrain_shore.gdshader")
 const Switches := preload("res://scripts/switches.gd")
@@ -48,13 +49,12 @@ const CONE_TYPES := {"tree": true, "plant": true}
 ## Types that fly: drawn this high above the ground.
 ## Logistic and construction robots: their model's middle (about 0.3 up) at the 1.5 tiles that
 ## lifts them the one tile up the screen Factorio draws them.
-## How far a waiting rocket's base sits below the ground (its model is 16.9 tiles tall).
+## Original waiting depth for packs without a rocket_sink or launch override.
 const ROCKET_SINK := 15.5
 static var rocket_sink := ROCKET_SINK  # Current pack, updated by Rockets on a model switch.
 ## Heights movers are drawn at by type. Robots fly well above the buildings, as Factorio draws them
 ## (H11: at 1.2 they skimmed the machines). A rocket waiting in its silo stands down in the shaft with
-## only its nose in the open hatch, under the silo's rim (H6: at the ground it towered 17 tiles over the silo); rockets.gd
-## starts a launch from there.
+## its shoulder and nose visible through the hatch. Rockets starts the launch from that same height.
 const FLYING := {"logistic-robot": 2.2, "construction-robot": 2.2, "combat-robot": 2.4, "capture-robot": 2.6,
 	"rocket-silo-rocket": -ROCKET_SINK}
 ## Placeholders are drawn slightly smaller than their box so neighbours stay distinguishable.
@@ -62,10 +62,12 @@ const SHRINK := 0.92
 
 static var _box: BoxMesh
 static var _cone: CylinderMesh
-static var _instance_material: StandardMaterial3D
+static var _instance_material: ShaderMaterial
 static var _terrain_material: ShaderMaterial
 static var _terrain_shore_material: ShaderMaterial
+static var _paving_border_material: ShaderMaterial
 static var _terrain_chunk_mats: Array[WeakRef] = []  # chunks' own copies (make_chunk_terrain_material)
+static var _terrain_chunk_mats_sweep := 256  # the list's length at which its dead refs are dropped
 static var _water_material: ShaderMaterial
 
 
@@ -116,11 +118,9 @@ static func cone_mesh() -> CylinderMesh:
 
 
 ## Takes its albedo from the per-instance colour of a MultiMesh.
-static func instance_material() -> StandardMaterial3D:
+static func instance_material() -> ShaderMaterial:
 	if _instance_material == null:
-		_instance_material = StandardMaterial3D.new()
-		_instance_material.vertex_color_use_as_albedo = true
-		_instance_material.roughness = 0.85
+		_instance_material = PlainLit.make()
 	return _instance_material
 
 
@@ -149,6 +149,8 @@ static func terrain_material() -> ShaderMaterial:
 					set_terrain_param(&"brick_ao", float(v[1]))
 		if not Switches.on("--relief-fade"):
 			set_terrain_param(&"relief_fades", false)
+		if Switches.has("--tile-finish=old") or not Switches.on("--tile-finish"):
+			set_terrain_param(&"tile_finish", false)
 		# --ground-rough=off: 0.2.2's one roughness and specular for natural ground and one for floors,
 		# not each tile family's own (terrain_textures.gd SURFACES).
 		if not Switches.on("--ground-rough"):
@@ -161,6 +163,32 @@ static func terrain_material() -> ShaderMaterial:
 static func terrain_shore_material() -> ShaderMaterial:
 	terrain_material()
 	return _terrain_shore_material if _terrain_shore_material != null else _terrain_material
+
+
+## How high the raised border stones along paving's edges stand (api.terrain.set_paving_borders; tiles, 0: the
+## painted border, as ever). Moving it needs no new ground meshes; world.gd makes them when it leaves 0. The highest
+## keeps the tallest stones (1.3 times as high) under a belt's surface.
+const PAVING_BORDER_MAX := 0.12
+## From this far (tiles) the stones sink into the painted border, gone at the second; their nodes a chunk later.
+const PAVING_BORDER_FADE := Vector2(45.0, 60.0)
+static var paving_borders := 0.0
+
+
+static func set_paving_borders(height: float) -> void:
+	height = clampf(height, 0.0, PAVING_BORDER_MAX) if is_finite(height) and not terrain_opt_old else 0.0
+	if height == paving_borders:
+		return
+	paving_borders = height
+	RenderingServer.global_shader_parameter_set(&"f3d_paving_border",
+		Vector4(height, 1.0 if height > 0.0 else 0.0, PAVING_BORDER_FADE.x, PAVING_BORDER_FADE.y))
+
+
+## The stones' material (paving_border.gdshader).
+static func paving_border_material() -> ShaderMaterial:
+	if _paving_border_material == null:
+		_paving_border_material = ShaderMaterial.new()
+		_paving_border_material.shader = load("res://shaders/paving_border.gdshader") as Shader
+	return _paving_border_material
 
 
 ## Sets a shader parameter on the ground's materials, the interior's and the coast's (both read the same
@@ -186,6 +214,15 @@ static func set_terrain_param(param: StringName, value: Variant) -> void:
 ## duplicate() with --render-reads=old).
 static func make_chunk_terrain_material(base: ShaderMaterial) -> ShaderMaterial:
 	var m := RenderReads.copy_material(base)
+	# set_terrain_param() is hardly called in play: dead refs are dropped here too, each time the list
+	# has doubled, or it would grow with every chunk ever drawn.
+	if _terrain_chunk_mats.size() >= _terrain_chunk_mats_sweep:
+		var alive: Array[WeakRef] = []
+		for ref in _terrain_chunk_mats:
+			if ref.get_ref() != null:
+				alive.append(ref)
+		_terrain_chunk_mats = alive
+		_terrain_chunk_mats_sweep = maxi(256, alive.size() * 2)
 	_terrain_chunk_mats.append(weakref(m))
 	return m
 
@@ -205,14 +242,17 @@ static func water_material() -> ShaderMaterial:
 	if _water_material == null:
 		_water_material = ShaderMaterial.new()
 		_water_material.shader = WaterShader
+		if Switches.value("--water-look") == "old":
+			_water_material.set_shader_parameter(&"water_old", true)
+			_water_material.set_shader_parameter(&"texture_brightness", 0.95)
+		# (As terrain_mesher.gd shore_fill: with any of these the shore is cut out of the land tiles.)
+		_water_material.set_shader_parameter(&"shore_in_water", Switches.value("--shore-line") != "old"
+			and Switches.value("--shore-corners") != "old" and Switches.value("--shore-bank") != "old" and not terrain_opt_old)
 	return _water_material
 
 
-static func solid_material(color: Color) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = color
-	m.roughness = 0.8
-	return m
+static func solid_material(color: Color) -> ShaderMaterial:
+	return PlainLit.make(color, 0.8)
 
 
 static func ghost_material(color: Color) -> StandardMaterial3D:
@@ -248,20 +288,15 @@ const SSCS_CONTACT_SHADOW_SETTING := "rendering/lights_and_shadows/contact_shado
 const AO_MULTIBOUNCE_SETTING := "rendering/lights_and_shadows/multi_bounce_occlusion/enabled"
 
 
-## Active item/contact shadow mode (`--item-contact=sscs|mesh|off`). Defaults to `"sscs"` (Godot 4.8's
-## Screen-Space Contact Shadows on the sun); `mesh` restores the mesh decal boxes, `off` neither.
+## Hybrid adds nearby belt footprints to sun contact shadows. Explicit sscs keeps the sun alone.
 static func item_contact_mode() -> String:
 	var raw := Switches.value("--item-contact", "").to_lower()
-	if raw == "off":
-		return "off"
-	if raw == "mesh":
-		return "mesh"
-	return "sscs"
+	return raw if raw == "sscs" or raw == "mesh" or raw == "off" else "hybrid"
 
 
-## True when Godot 4.8's Screen-Space Contact Shadows are the item/contact mode (`--item-contact`, default sscs).
 static func sscs_active() -> bool:
-	return item_contact_mode() == "sscs"
+	var mode := item_contact_mode()
+	return mode == "hybrid" or mode == "sscs"
 
 
 ## Configures Godot 4.8's Screen-Space Contact Shadows on `sun` and its project setting.

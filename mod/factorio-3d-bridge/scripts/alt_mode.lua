@@ -1,6 +1,7 @@
 -- Alt-mode's icons (issue #9): what each machine is set to make or let through, an assembler's or
 -- furnace's recipe, an inserter's, loader's, splitter's, storage chest's or drill's filters, a
--- requester or buffer chest's first four requests.
+-- requester or buffer chest's first four requests, a constant combinator's first four signals (which the client
+-- shows only with Factorio's "Show combinator settings in Alt-mode").
 --
 -- They ride on the entity records (`extra.ai`, world.lua), so every building the client has loaded
 -- has its icon from the moment it arrives, with no scanning and no limit. What changes them:
@@ -27,6 +28,8 @@ local transport = require("scripts.transport")
 local budget = require("scripts.budget")
 local rate = require("scripts.rate")
 local perf = require("scripts.perf")
+local display_panel = require("scripts.display_panel")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -42,13 +45,16 @@ local ROUND_TICKS = 120
 local TYPES = {
   ["assembling-machine"] = true, furnace = true, ["rocket-silo"] = true, inserter = true, loader = true,
   ["loader-1x1"] = true, splitter = true, ["lane-splitter"] = true, ["logistic-container"] = true,
-  ["mining-drill"] = true,
+  ["mining-drill"] = true, ["constant-combinator"] = true,
+  -- No Alt-mode icon: what it shows over itself (display_panel.lua, `extra.dpm`) rides the same channels.
+  ["display-panel"] = true,
 }
 M.TYPES = TYPES
 -- Their recipe or filters can change with no event if the circuit network sets them.
 local CIRCUIT_SET = {
   ["assembling-machine"] = true, inserter = true, loader = true, ["loader-1x1"] = true, splitter = true,
   ["lane-splitter"] = true, ["mining-drill"] = true, ["logistic-container"] = true,
+  ["display-panel"] = true, -- its message follows its messages' conditions
 }
 
 -- Module-local pcall/sort helpers so hot loops allocate zero closures.
@@ -56,6 +62,7 @@ local function get_name_field(obj) return obj.name end
 local function get_filter_slot_count(e) return e.filter_slot_count end
 local function get_filter_at(e, i) return e.get_filter(i) end
 local function get_logistic_sections(e) return e.get_logistic_sections() end
+local function get_behavior(e) return e.get_control_behavior() end
 local function get_sections(point) return point.sections end
 local function get_section_active(section) return section.active end
 local function get_recipe(e) return e.get_recipe() end
@@ -122,13 +129,14 @@ local function filter_names(e)
   return names
 end
 
--- A requester or buffer chest's requested items, the first `n` different ones in the order of its
--- active sections (owner: a mixed chest shows its first four, each a quarter of the icon). (Read
--- here, not through logistics.lua: world.lua requires this file, and logistics.lua world.lua.)
-local function requested_names(e, n)
-  local names, seen = {}, {}
+-- What the active sections of a requester or buffer chest (its requested items) or, with `signals`, of a constant
+-- combinator (signals of every kind) hold: the first `n` different names in their order (owner: a mixed chest shows
+-- its first four, each a quarter of the icon), and the first one's type. (Read here, not through logistics.lua:
+-- world.lua requires this file, and logistics.lua world.lua.)
+local function section_names(e, n, signals)
+  local names, seen, first = {}, {}, nil
   -- A chest's LuaLogisticSections (logistics.lua reads chests the same way).
-  local ok, point = pcall(get_logistic_sections, e)
+  local ok, point = pcall(signals and get_behavior or get_logistic_sections, e)
   if not (ok and point) then
     return names
   end
@@ -138,18 +146,19 @@ local function requested_names(e, n)
     if not ok3 or active ~= false then
       for _, f in pairs(section.filters or {}) do
         local v = f.value
-        local name = v and (v.type == nil or v.type == "item") and v.name
+        local name = v and (signals or v.type == nil or v.type == "item") and v.name
         if name and not seen[name] then
           seen[name] = true
           names[#names + 1] = name
+          first = first or v.type or "item"
           if #names >= n then
-            return names
+            return names, first
           end
         end
       end
     end
   end
-  return names
+  return names, first
 end
 
 local function entity_type(e)
@@ -223,11 +232,17 @@ function M.icon(e)
       return { "item", name }
     end
     if t == "logistic-container" then
-      local names = requested_names(e, 4)
+      local names = section_names(e, 4)
       if #names > 0 then
         local first = table.remove(names, 1)
         return { "item", first, #names > 0 and names or nil }
       end
+    end
+  elseif t == "constant-combinator" then
+    local names, kind = section_names(e, 4, true)
+    if #names > 0 then
+      local first = table.remove(names, 1)
+      return { kind, first, #names > 0 and names or nil }
     end
   end
   if e.type == "entity-ghost" then
@@ -572,17 +587,22 @@ function M.splitter_prio(e)
 end
 
 -- What Alt-mode shows over the entity: its icon and its arrows (either may be nil), their signature,
--- and a splitter's priorities (M.splitter_prio, nil if none).
+-- a splitter's priorities (M.splitter_prio, nil if none) and a display panel's message
+-- (display_panel.message, nil if none; real panels only, not their ghosts).
 function M.state(e)
   local t = entity_type(e)
   local icon = TYPES[t] and M.icon(e) or nil
   local arrows = (CRAFTERS[t] or t == "mining-drill") and M.arrows(e) or nil
   local spr = (t == "splitter" or t == "lane-splitter") and M.splitter_prio(e) or nil
+  local dpm = e.type == "display-panel" and display_panel.message(e) or nil
   local v = M.signature(icon, arrows)
   if spr then
     v = v .. "#" .. spr
   end
-  return icon, arrows, v, spr
+  if dpm then
+    v = v .. "@" .. display_panel.signature(dpm)
+  end
+  return icon, arrows, v, spr, dpm
 end
 
 local function chunk_key(p)
@@ -601,18 +621,21 @@ local mark_list_dirty
 
 -- world.record calls this for each record it makes of an Alt-mode type, with its icon and extra
 -- (wires in r / g): a furnace, or one a circuit network may set, is watched from then on. Only
--- for a client's own records (storage.f3d has its subscriptions).
-function M.recorded(e, icon, extra, arrows)
+-- for a client's own records (storage.f3d has its subscriptions). `hidden`: a circuit wire the record leaves out.
+function M.recorded(e, icon, extra, arrows, hidden)
   local s = storage.f3d
   local unit = e.unit_number
   if not (s and s.subs and unit) then
     return
   end
-  if e.type == "furnace" or (CIRCUIT_SET[e.type] and extra and (extra.r or extra.g)) then
+  if e.type == "furnace" or (CIRCUIT_SET[e.type] and (hidden or extra and (extra.r or extra.g))) then
     s.altw = s.altw or {}
     local v = M.signature(icon, arrows)
     if extra and extra.spr then
       v = v .. "#" .. extra.spr  -- as M.state's
+    end
+    if extra and extra.dpm then
+      v = v .. "@" .. display_panel.signature(extra.dpm)
     end
     s.altw[unit] = { e = e, v = v, k = chunk_key(e.position) }
   elseif s.altw and s.altw[unit] then
@@ -648,10 +671,10 @@ function M.check(e, known)
     return known
   end
   -- world.is_subscribed, here: world requires this module, and `require` at run time stops the game.
-  if e.surface.index ~= s.surface_index or not s.subs[chunk_key(e.position)] then
+  if e.surface_index ~= s.surface_index or not s.subs[chunk_key(e.position)] then
     return known
   end
-  local icon, arrows, v, spr = M.state(e)
+  local icon, arrows, v, spr, dpm = M.state(e)
   local w = s.altw and s.altw[e.unit_number]
   if w then
     w.v = v
@@ -662,6 +685,8 @@ function M.check(e, known)
     local t = entity_type(e)
     if t == "splitter" or t == "lane-splitter" then
       msg.spr = { { e.unit_number, spr or "" } }  -- its priority arrows ("" none)
+    elseif e.type == "display-panel" then
+      msg.dpm = { display_panel.row(e.unit_number, dpm) }  -- its message ("" none)
     end
     transport.send_reliable_priority(msg, math.floor(p.x / CHUNK), math.floor(p.y / CHUNK))
   end
@@ -1583,7 +1608,7 @@ local function contents_tick()
     budget.spend(price, "altc")
     round.i = round.i + 1
     local unit = valid and e.unit_number
-    if unit and s.subs[chunk_key(e.position)] then
+    if unit and s.subs[chunk_key(e.position)] and not teams.hides(e) then
       if chest then
         local names = M.contents(e)
         local sig = names and table.concat(names, ",") or nil
@@ -1631,7 +1656,7 @@ function M.tick()
   if s.altw_cursor ~= nil and not w[s.altw_cursor] then
     s.altw_cursor = nil -- its entry went (M.recorded): start the round again
   end
-  local out, fa, sp
+  local out, fa, sp, dp
   for _ = 1, WATCH_PER_TICK do
     if not budget.can(WATCH_PRICE, "alt", 0.1) then
       break
@@ -1652,10 +1677,13 @@ function M.tick()
     if not (e.valid and s.subs[entry.k]) then
       s.altw_dead = s.altw_dead or {}
       s.altw_dead[#s.altw_dead + 1] = unit
-    else
-      local icon, arrows, v, spr = M.state(e)
+    elseif not teams.hides(e) then
+      local icon, arrows, v, spr, dpm = M.state(e)
       if v ~= entry.v then
         entry.v = v
+        if M.on_watched_change then
+          M.on_watched_change(e)
+        end
         out = out or {}
         out[#out + 1] = row(unit, icon)
         fa = fa or {}
@@ -1664,12 +1692,15 @@ function M.tick()
         if et == "splitter" or et == "lane-splitter" then
           sp = sp or {}
           sp[#sp + 1] = { unit, spr or "" }
+        elseif e.type == "display-panel" then
+          dp = dp or {}
+          dp[#dp + 1] = display_panel.row(unit, dpm)
         end
       end
     end
   end
   if out then
-    transport.send_reliable({ t = "aiu", l = out, fa = fa, spr = sp })
+    transport.send_reliable({ t = "aiu", l = out, fa = fa, spr = sp, dpm = dp })
   end
 end
 

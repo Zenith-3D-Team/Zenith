@@ -1,235 +1,458 @@
-"""Vulcanus 5x5 Foundry for the Foundry pack.
-
-Blender coordinates: Z up, +Y north, -Y south.
-Matches Factorio's circular terracotta plinth, central tapering blast-furnace
-stack with twin overhead hot-blast crossover ducts & ore hopper, NE caged
-verdigris tower, west molten casting hearth with reciprocating cast-plate
-shuttle, SW vent drum + corrugated hose, twin front cream crucibles, and SE
-tilting molten-metal pouring ladle driven by a meshing 12:24 sector gear train.
-"""
+"""Round five-tile casting works. Z up, +Y north, tapping floor to the south."""
 from math import cos, pi, sin, tau
 
-from forge import Model, Z
-from mechanisms import (
-    check_gear_mesh,
-    corrugated_hose,
-    curved_pipe,
-    dome,
-    gear_wheel,
-    motor_housing,
-    truss_cage,
-)
+from fittings import coupling, section
+import finish
+from forge import GLB, Model, O, Y, Z, add, mul
+from mechanisms import check_gear_mesh, corrugated_hose, curved_pipe, dome, gear_wheel
 
-DURATION = 6.0
-MOD = 0.028
+
+DURATION = 128 / (.16 * 60)  # prototype frames at nominal working speed
+MOD = .028
 N_PIN, N_WHL = 12, 24
-CENTRES = 0.5 * MOD * (N_PIN + N_WHL)  # 0.504
-LADLE_PIVOT = (0.98, -1.52, 1.24)
-PIN_POS = (1.68, -1.86, 0.72)
-WHL_POS = (1.68, -1.86 + CENTRES, 0.72)
-ZERO = (0.0, 0.0, 0.0)
+CENTRES = .5 * MOD * (N_PIN + N_WHL)
+PIN_POS = (1.96, -1.76, .86)
+WHL_POS = (1.96, -1.76 + CENTRES, .86)
+LADLE_PIVOT = (1.264, -1.67, 1.785)
+MOULD = (.492, -1.715, 1.282)
+TIP = .46
+RED, GREEN, CREAM = "rustic_firebrick", "rustic_sage", "rustic_ceramic"
+RUST, CAST, COPPER = "rust_smooth", "rustic_cast", "rustic_copper"
+STEEL, BRIGHT = "rustic_steel", "rustic_chrome"
+YELLOW, BLUE = "rustic_yellow", "rustic_blue"
 
 
-def _static_foundry(p):
-    # Circular terracotta plinth with heavy faceted cast-iron buttress fins & dark deck.
-    p.cyl("iron", (0.0, 0.06, 0.0), (0.0, 0.06, 0.16), 2.46, 24)
-    p.cyl("rustic_terracotta", (0.0, 0.06, 0.16), (0.0, 0.06, 0.62), 2.40, 24)
-    p.cyl("charcoal", (0.0, 0.06, 0.58), (0.0, 0.06, 0.65), 2.18, 24)
-    for i in range(17):
-        a = pi * (1.00 + 1.00 * i / 16)
-        rx, ry = 2.27 * cos(a), 0.06 + 2.27 * sin(a)
-        p.box("rustic_terracotta", (rx, ry, 0.73), (0.50, 0.28, 0.24), rot=(0, 0, a + pi * 0.5))
-        p.box("iron", (rx * 1.035, ry * 1.035, 0.44), (0.20, 0.18, 0.54), rot=(0, 0, a + pi * 0.5))
-    # Rear perimeter machinery & pipe manifolds.
-    for a_deg in (24, 58, 96, 132, 160):
-        a = a_deg * pi / 180
-        rx, ry = 2.20 * cos(a), 0.06 + 2.20 * sin(a)
-        p.box("iron", (rx, ry, 0.52), (0.54, 0.30, 0.56), bevel=0.02, rot=(0, 0, a + pi * 0.5))
-    # Squared SE ladle bay + recessed louvers.
-    p.box("rustic_terracotta", (1.48, -1.62, 0.38), (1.68, 1.24, 0.76), bevel=0.04)
-    p.box("iron", (2.34, -1.62, 0.40), (0.08, 0.64, 0.44))
-    p.box("grille", (2.38, -1.62, 0.40), (0.03, 0.50, 0.32))
-
-    # Tall two-stage blast-furnace stack (z = 0.62..3.04) + iron ribs + bustle pipe + tuyere downcomers.
-    tx, ty = 0.06, 0.08
-    p.cyl("iron", (tx, ty, 0.62), (tx, ty, 0.86), 0.94, 18)
-    p.cyl("rustic_terracotta", (tx, ty, 0.86), (tx, ty, 2.18), 0.88, 18, r2=0.72, caps=False)
-    p.cyl("iron", (tx, ty, 2.14), (tx, ty, 2.32), 0.76, 18)
-    p.cyl("rustic_terracotta", (tx, ty, 2.32), (tx, ty, 3.04), 0.71, 18, r2=0.56)
-    for k in range(8):
-        a = k * tau / 8 + 0.25
-        p.beam("iron", (tx + 0.86 * cos(a), ty + 0.86 * sin(a), 0.86),
-               (tx + 0.71 * cos(a), ty + 0.71 * sin(a), 2.16), 0.065, 0.075)
-        p.beam("iron", (tx + 0.70 * cos(a), ty + 0.70 * sin(a), 2.32),
-               (tx + 0.56 * cos(a), ty + 0.56 * sin(a), 3.02), 0.055, 0.065)
-    for z, r_b in ((1.22, 0.84), (1.72, 0.79), (2.68, 0.66)):
-        p.cyl("iron", (tx, ty, z - 0.03), (tx, ty, z + 0.035), r_b, 18, caps=False)
-    # Hot-blast bustle pipe ring + 4 tuyere blowpipes plunging into lower belly.
-    bustle = [(tx + 0.86 * cos(i * tau / 14), ty + 0.86 * sin(i * tau / 14), 2.36) for i in range(15)]
-    p.pipe("tarnish", bustle, 0.11, 7)
-    for a_deg in (-125, -45, 35, 145):
-        a = a_deg * pi / 180
-        curved_pipe(p, "tarnish",
-                    [(tx + 0.86 * cos(a), ty + 0.86 * sin(a), 2.36),
-                     (tx + 0.84 * cos(a), ty + 0.84 * sin(a), 1.88),
-                     (tx + 0.68 * cos(a), ty + 0.68 * sin(a), 1.72)],
-                    0.075, 6, bend_r=0.10, flanges=False)
-    # Front-base molten slag tap slit.
-    p.box("black", (tx - 0.10, ty - 0.78, 1.24), (0.56, 0.24, 0.28), bevel=0.02)
-    p.box("molten", (tx - 0.10, ty - 0.80, 1.24), (0.40, 0.12, 0.14))
-
-    # Top open steel-framed ore skip-hoist cradle + twin tall vent stacks (z=3.88) + A-frame truss.
-    p.box("rustic_terracotta", (0.36, 0.56, 2.98), (0.98, 1.04, 0.42), bevel=0.03, rot=(0.14, 0.0, 0.0))
-    p.box("charcoal", (0.36, 0.54, 3.16), (0.78, 0.82, 0.14), rot=(0.14, 0.0, 0.0))
-    for ox, oy, oz, orad in ((0.18, 0.42, 3.24, 0.14), (0.46, 0.58, 3.26, 0.16),
-                              (0.62, 0.36, 3.21, 0.13), (0.28, 0.74, 3.24, 0.14)):
-        dome(p, "rust_smooth", (ox, oy, oz - 0.04), orad, orad * 0.85, segs=8, rings=2)
-    # Flanking tall vertical cylindrical vent towers & upper horizontal crossover drum.
-    for vx, vy, top_z in ((-0.26, 0.88, 3.88), (0.96, 0.84, 3.74)):
-        p.cyl("iron", (vx, vy, 2.28), (vx, vy, top_z - 0.24), 0.20, 10)
-        p.cyl("tarnish", (vx, vy, top_z - 0.24), (vx, vy, top_z), 0.22, 10, r2=0.17)
-        p.ring("iron", (vx, vy, top_z - 0.04), (vx, vy, top_z + 0.04), 0.24, 0.14, 10)
-    p.cyl("charcoal", (-0.18, 0.86, 3.44), (0.90, 0.86, 3.44), 0.24, 12)
-    for rx in (0.04, 0.68):
-        p.cyl("tarnish", (rx - 0.12, 0.86, 3.44), (rx + 0.12, 0.86, 3.44), 0.252, 12, caps=False)
-    for rx in (-0.08, 0.36, 0.80):
-        p.cyl("iron", (rx - 0.03, 0.86, 3.44), (rx + 0.03, 0.86, 3.44), 0.268, 12, caps=False)
-    curved_pipe(p, "tarnish", [(tx - 0.36, ty - 0.18, 2.98), (tx - 0.36, ty - 0.04, 3.44), (-0.12, 0.86, 3.44)],
-                0.13, 8, bend_r=0.16, flange_mat="iron")
-    curved_pipe(p, "tarnish", [(tx + 0.36, ty - 0.12, 2.98), (tx + 0.48, ty + 0.18, 3.44), (0.82, 0.86, 3.44)],
-                0.12, 8, bend_r=0.16, flange_mat="iron")
-    for sx in (-0.34, 0.94):
-        p.beam("rustic_steel", (sx, 0.04, 2.86), (sx, 0.86, 3.74), 0.055, 0.055)
-        p.beam("iron", (sx, 1.18, 2.68), (sx, 0.86, 3.74), 0.05, 0.05)
-    p.beam("iron", (-0.38, 0.86, 3.74), (0.98, 0.86, 3.74), 0.055, 0.055)
-    curved_pipe(p, "rustic_copper", [(-0.08, 0.86, 3.68), (-0.08, 0.86, 3.82), (0.84, 0.86, 3.82), (0.84, 0.86, 3.68)],
-                0.04, 6, bend_r=0.06, flanges=False)
-
-    # NE caged verdigris cylinder + East tarnish separator + stepped green housings + piping.
-    p.cyl("verdigris", (1.60, 1.44, 0.64), (1.60, 1.44, 2.48), 0.48, 14)
-    dome(p, "iron", (1.60, 1.44, 2.48), 0.46, 0.28, segs=14, rings=2)
-    p.cyl("iron", (1.60, 1.44, 2.72), (1.60, 1.44, 2.94), 0.14, 10)
-    truss_cage(p, "iron", (1.60, 1.44), 0.54, 0.70, 2.58, posts=6, rings=3)
-
-    p.cyl("tarnish", (1.72, 0.04, 0.64), (1.72, 0.04, 1.84), 0.36, 12)
-    for rz in (1.02, 1.46, 1.82):
-        p.cyl("iron", (1.72, 0.04, rz - 0.03), (1.72, 0.04, rz + 0.04), 0.385, 12, caps=False)
-    dome(p, "tarnish", (1.72, 0.04, 1.84), 0.36, 0.22, segs=12, rings=2)
-    p.box("verdigris", (1.62, -0.60, 0.94), (1.24, 0.76, 0.66), bevel=0.03)
-    p.box("verdigris", (0.62, 1.72, 0.92), (0.98, 0.90, 0.76), bevel=0.03)
-    for bx in (0.94, 1.26, 1.58):
-        p.beam("iron", (bx, -0.22, 0.64), (bx - 0.36, -0.10, 1.50), 0.11, 0.15)
-    curved_pipe(p, "tarnish", [(1.60, 1.44, 2.42), (1.06, 1.18, 2.42), (0.72, 0.86, 2.86)],
-                0.11, 8, bend_r=0.14, flange_mat="iron")
-    curved_pipe(p, "rustic_copper", [(1.52, 0.04, 1.74), (1.14, 0.04, 1.74), (0.86, 0.08, 1.98)],
-                0.06, 6, bend_r=0.08, flanges=False)
-
-    # West rounded cupola oven + slanted cream side awning + diagonal hearth chute & SW green fairing.
-    p.box("verdigris", (-1.68, 0.34, 0.54), (1.24, 1.70, 0.62), bevel=0.04)
-    p.cyl("rustic_terracotta", (-1.64, 1.04, 0.84), (-1.64, 1.04, 1.72), 0.58, 14)
-    dome(p, "rustic_terracotta", (-1.64, 1.04, 1.72), 0.58, 0.28, segs=14, rings=2)
-    for cz in (1.18, 1.56):
-        p.cyl("iron", (-1.64, 1.04, cz - 0.03), (-1.64, 1.04, cz + 0.03), 0.61, 14, caps=False)
-    for ex_w, ey_w in ((-1.86, 1.24), (-1.40, 1.24)):
-        p.cyl("iron", (ex_w, ey_w, 1.78), (ex_w, ey_w, 2.34), 0.12, 8)
-    # Iconic slanted cream side awning overhanging west edge + perforated glowing hearth visor.
-    p.box("rustic_enamel", (-2.24, 0.64, 1.38), (0.36, 0.92, 0.10), rot=(0.0, -0.56, 0.0))
-    p.box("rustic_terracotta", (-1.64, 0.54, 1.64), (1.02, 0.42, 0.30), rot=(0.38, 0.0, 0.0))
-    p.box("black", (-1.64, 0.50, 1.14), (0.84, 0.22, 0.38))
-    p.box("molten", (-1.64, 0.48, 1.14), (0.74, 0.14, 0.30))
-    for kx in (-1.90, -1.72, -1.54, -1.36):
-        p.cyl("molten", (kx, 0.44, 1.60), (kx, 0.44, 1.70), 0.035, 6)
-    curved_pipe(p, "tarnish", [(-1.32, 1.08, 1.94), (-0.98, 0.90, 2.12), (-0.28, 0.36, 1.92)],
-                0.14, 8, bend_r=0.16, flange_mat="iron")
-    corrugated_hose(p, "iron", [(-1.72, -0.32, 0.86), (-1.10, -0.44, 1.06), (-0.64, -0.22, 1.06)],
-                    0.11, segs=6, ring_step=0.12, rib_mat="rustic_steel")
-    # Rounded SW green hydraulic fairing next to molten casting bed.
-    p.cyl("verdigris", (-1.94, -0.82, 0.72), (-1.40, -0.82, 0.72), 0.34, 12)
-    p.box("iron", (-1.68, -0.82, 0.54), (0.64, 0.70, 0.44))
-    # West plate-slide rails & molten pouring trench.
-    p.box("black", (-1.50, -0.05, 0.86), (0.78, 0.96, 0.06))
-    p.box("molten", (-1.50, -0.05, 0.90), (0.56, 0.74, 0.035))
-    for rx in (-1.84, -1.16):
-        p.beam("rustic_steel", (rx, 0.48, 0.94), (rx, -0.60, 0.94), 0.06, 0.06)
-
-    # SW round perforated vent drum + fat corrugated hose connecting to front crucible.
-    p.cyl("rust_smooth", (-1.70, -1.68, 0.22), (-1.70, -1.68, 0.76), 0.62, 14)
-    p.cyl("tarnish", (-1.70, -1.68, 0.76), (-1.70, -1.68, 0.84), 0.56, 14)
-    for k in range(5):
-        a = k * tau / 5
-        p.cyl("charcoal", (-1.70 + 0.28 * cos(a), -1.68 + 0.28 * sin(a), 0.83),
-              (-1.70 + 0.28 * cos(a), -1.68 + 0.28 * sin(a), 0.86), 0.07, 8)
-    corrugated_hose(p, "iron", [(-1.42, -1.86, 0.56), (-1.18, -2.02, 0.62), (-0.96, -1.88, 0.84)],
-                    0.12, segs=6, ring_step=0.11, rib_mat="rustic_steel")
-
-    # Angled twin front weathered-cream crucibles with bevelled rims & slag/molten pools.
-    for cx, yaw, molten_pool in ((-0.88, -0.14, False), (0.04, 0.14, True)):
-        p.box("rustic_enamel", (cx, -1.72, 0.88), (0.64, 0.76, 0.54), bevel=0.05, rot=(0, 0, yaw))
-        p.box("iron", (cx, -1.72, 1.14), (0.52, 0.56, 0.08), rot=(0, 0, yaw))
-        p.cyl("molten" if molten_pool else "charcoal", (cx, -1.72, 1.14), (cx, -1.72, 1.21), 0.19, 12)
-        p.box("grille", (cx, -2.10, 0.84), (0.40, 0.03, 0.26), rot=(0, 0, yaw))
-
-    # SE motor + curved iron yoke pedestals supporting canted tilting ladle N/S trunnions.
-    motor_housing(p, (PIN_POS[0], PIN_POS[1] - 0.34, PIN_POS[2]), (0.0, 1.0, 0.0), 0.15, 0.38, fins=8,
-                  body_mat="charcoal", fin_mat="rustic_steel")
-    p.box("iron", (LADLE_PIVOT[0], LADLE_PIVOT[1] + 0.50, 0.98), (0.28, 0.16, 0.58), bevel=0.02)
-    p.box("iron", (LADLE_PIVOT[0], LADLE_PIVOT[1] - 0.50, 0.98), (0.28, 0.16, 0.58), bevel=0.02)
+def _tube(p, mat, path, r, joint=False):
+    curved_pipe(p, mat, path, r, 8 if r > .08 else 6, bend_r=max(.08, r*1.75),
+                bend_steps=2, flanges=joint, flange_mat=CAST)
 
 
-def _moving_foundry(m):
-    # Pre-canted steel pouring ladle on front-east trunnions + extended molten pouring trough.
-    ladle = m.part("PourLadle", pivot=LADLE_PIVOT, axis=(0, 1, 0),
-                   motion=lambda t: (ZERO, -0.46 * (0.5 - 0.5 * cos(tau * t))))
-    lx, ly, lz = LADLE_PIVOT
-    ladle.cyl("iron", (lx + 0.08, ly, lz - 0.14), (lx - 0.06, ly, lz + 0.52), 0.44, 14)
-    ladle.cyl("rustic_steel", (lx + 0.02, ly, lz + 0.16), (lx - 0.01, ly, lz + 0.24), 0.47, 14)
-    ladle.ring("iron", (lx - 0.05, ly, lz + 0.50), (lx - 0.07, ly, lz + 0.60), 0.48, 0.38, 14)
-    ladle.cyl("molten", (lx - 0.05, ly, lz + 0.50), (lx - 0.07, ly, lz + 0.58), 0.38, 14)
-    # Iconic V-trough pouring spout & glowing molten stream arc overhanging right crucible.
-    ladle.box("rustic_steel", (lx - 0.54, ly - 0.06, lz + 0.44), (0.42, 0.28, 0.14), bevel=0.02, rot=(0, -0.22, 0))
-    ladle.box("molten", (lx - 0.58, ly - 0.06, lz + 0.50), (0.38, 0.16, 0.06), rot=(0, -0.22, 0))
-    ladle.beam("molten", (lx - 0.72, ly - 0.06, lz + 0.48), (lx - 0.88, ly - 0.16, lz + 0.08), 0.10, 0.07)
-    # Yellow N/S trunnion bail arms & cross axle along Y.
-    ladle.cyl("rustic_steel", (lx, ly - 0.54, lz), (lx, ly + 0.54, lz), 0.07, 8)
-    for sy in (-1, 1):
-        ladle.beam("rustic_yellow", (lx, ly + sy * 0.48, lz), (lx, ly + sy * 0.48, lz - 0.26), 0.10, 0.08)
-
-    # Meshing 12:24 gear drive on SE ladle bay (continuous 1: -2 turn cycle driving hearth feed).
-    pin = m.part("FoundryPinion", pivot=PIN_POS, axis=Z,
-                 motion=lambda t: (ZERO, pi / N_PIN - 2 * tau * t))
-    gear_wheel(pin, PIN_POS, Z, N_PIN, MOD, 0.07, 0.065, spokes=0,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-    pin.cyl("rustic_chrome", (PIN_POS[0], PIN_POS[1], PIN_POS[2] - 0.06),
-            (PIN_POS[0], PIN_POS[1], PIN_POS[2] + 0.10), 0.04, 8)
-
-    whl = m.part("FoundryBullGear", pivot=WHL_POS, axis=Z,
-                 motion=lambda t: (ZERO, tau * t))
-    gear_wheel(whl, WHL_POS, Z, N_WHL, MOD, 0.07, 0.18, spokes=6,
-               rim_mat="rustic_steel", face_mat="charcoal", hub_mat="iron")
-    whl.cyl("rustic_chrome", (WHL_POS[0], WHL_POS[1], WHL_POS[2] - 0.06),
-            (WHL_POS[0], WHL_POS[1], WHL_POS[2] + 0.12), 0.048, 8)
-
-    # West reciprocating cast-metal plate shuttle along steel hearth rails (2 cycles per loop).
-    plate = m.part("CastPlate",
-                   motion=lambda t: ((0.0, -0.52 * (0.5 - 0.5 * cos(2 * tau * t)), 0.0), 0.0))
-    plate.box("rustic_terracotta", (-1.52, 0.22, 0.96), (0.54, 0.56, 0.08), bevel=0.02)
-    plate.box("rustic_steel", (-1.52, 0.22, 1.01), (0.42, 0.42, 0.03))
+def _disc(p, mat, x, y, z, radius, n, tilt=0):
+    # Flush insets need only the visible top skin.
+    p.face(mat, [(x+radius*cos(a), y+radius*sin(a)*cos(tilt), z+radius*sin(a)*sin(tilt))
+                 for a in (i*tau/n for i in range(n))])
 
 
-def build():
-    m = Model("foundry", seconds=DURATION)
-    _static_foundry(m.body)
-    _moving_foundry(m)
+def _plinth(p, profile):
+    # A low hearth, raised circular curb and separate cast gearbox shoe.
+    p.cyl("iron", O, (0,0,.153), 2.32, 24)
+    p.cyl(RUST, (0,0,.153), (0,0,.586), 2.335, 24, caps=False)
+    p.cyl("black", (0,0,.586), (0,0,.612), 2.255, 24)
+    p.ring(CAST, (0,0,.573), (0,0,.736), 2.339, 2.211, 24)
+    p.cyl(COPPER, (0,0,.696), (0,0,.736), 2.346, 24, caps=False)
+    for i in range(8):
+        a = i*tau/8
+        p.box("iron", (2.348*cos(a), 2.348*sin(a), .389), (.107,.173,.52), rot=(0,0,a))
+        p.box(STEEL, (2.286*cos(a), 2.286*sin(a), .749), (.158,.082,.039), rot=(0,0,a))
+    p.box(RUST, (1.725,-1.575,.366), (1.235,1.24,.732), bevel=.119)
+    p.box("black", (1.83,-1.458,.732), (.947,1.021,.045))
+    p.box("iron", (1.841,-2.171,.374), (.58,.102,.377))
+    p.box("grille", (1.841,-2.232,.374), (.43,.026,.259))
+    # Segmented apron, blanked access covers and the small return below the
+    # trunnion. Keep the four pairs of socket planes at the original height.
+    for i in range(7):
+        a = (i-3)*.274
+        x,y = 2.324*sin(a), -2.324*cos(a)
+        p.box(CAST, (x,y,.407), (.59,.116,.45), bevel=.028, rot=(0,0,a))
+        p.box(STEEL, (x*1.03,y*1.03,.405), (.064,.044,.444), rot=(0,0,a))
+    p.pipe(COPPER, [(1.684,-1.911,.667),(1.809,-2.301,.605),
+                    (1.641,-2.381,.378),(1.343,-2.337,.391)], .062, 7)
+    # The body uses a single picture for all directions. Flush sockets on the
+    # two orthogonal axes meet the pipes even when the fluid recipe rotates.
+    for s in (-1, 1):
+        for offset in (-1, 1):
+            for face, normal in (((offset, 2.5*s), (0,s)), ((2.5*s, offset), (s,0))):
+                nx, ny = normal
+                height, _, inner, count, _ = section(profile, nx != 0)
+                x, y = face
+                p.cyl("iron", (x-.65*nx,y-.65*ny,height), (x-.249*nx,y-.249*ny,height),
+                      inner*.88, count, r2=inner*.70, caps=False)
+                coupling(p, face, normal, profile, horizontal=nx != 0, flush=True)
+
+
+def _stack(p):
+    # Tapered, riveted refractory jacket. A deep split between courses leaves
+    # a visible orange tap slot on the south side without lighting the shell.
+    x, y = -.138, -.37
+    p.cyl("iron", (x,y,.596), (x,y,.88), .763, 16, r2=.736, caps=False)
+    p.cyl(RED, (x,y,.88), (x,y,1.688), .729, 16, r2=.684, caps=False)
+    p.cyl("black", (x,y,1.688), (x,y,1.791), .638, 16, caps=False)
+    p.box("molten", (x-.073,y-.637,1.74), (.406,.052,.072))
+    p.cyl(RED, (x,y,1.791), (x,y,3.038), .695, 16, r2=.521, caps=False)
+    for z, radius in ((.872,.757), (1.674,.696), (1.79,.707), (2.32,.631), (2.94,.56)):
+        p.cyl(CAST, (x,y,z-.022), (x,y,z+.022), radius, 16)
+    for i in range(5):
+        a = tau*i/5
+        def at(r, z):
+            return x+r*cos(a), y+r*sin(a), z
+        p.beam(RUST, at(.73,.9), at(.68,1.68), .042,.037)
+        p.beam(RUST, at(.693,1.79), at(.519,3.01), .045,.037)
+        for r, z in ((.723,.997), (.698,1.593), (.684,1.872), (.621,2.335), (.555,2.842)):
+            p.box(STEEL, at(r,z), (.055,.109,.05), rot=(0,0,a))
+    p.pipe(COPPER, [(x+.807*cos(a*tau/14), y+.807*sin(a*tau/14), .937) for a in range(15)], .056, 5)
+    for s in (-1,1):
+        _tube(p, CAST, [(x+s*.8,y,.937), (x+s*.8,y,1.301), (x+s*.671,y,1.352)], .06)
+    p.cyl("iron", (x,y,2.997), (x,y,3.081), .538, 14)
+    p.ring(STEEL, (x,y,3.08), (x,y,3.15), .52,.359, 14)
+    p.cyl("molten", (x,y,3.08), (x,y,3.101), .36, 14)
+    for i in range(6):
+        a = tau*i/6
+        p.box("iron", (x+.462*cos(a),y+.462*sin(a),3.155), (.175,.04,.067),rot=(0,0,a))
+    p.box(CAST,(x-.094,y,3.158),(.39,.731,.103))
+    p.box("grille",(x-.094,y,3.204),(.29,.561,.039))
+
+
+def _feed(p):
+    # Open ore skip alongside the flue. Side plates follow the two rollers,
+    # with a curved sheet-metal hood on the outboard half.
+    p.box("iron", (.76,.332,2.677), (1.19,1.236,.312), bevel=.042)
+    for y in (-.138,.771):
+        p.cyl(CAST, (.233,y,2.869), (1.397,y,2.869), .248, 9)
+        p.cyl(RED, (1.347,y,2.869), (1.425,y,2.869), .221, 9)
+        p.cyl(STEEL, (1.41,y,2.869), (1.481,y,2.869), .084, 8)
+    p.box("black", (.731,.313,3.044), (1.112,1.002,.104))
+    for i in range(7):
+        p.box(CAST, (.718,-.11+i*.143,3.111), (1.051,.085,.044))
+    for x in (.213,1.276):
+        p.box(RED, (x,.315,3.085), (.067,1.145,.361))
+    for i in range(4):
+        for j in range(3):
+            x, y = .361+i*.146+.042*sin(j*4+i), .01+j*.253+.07*cos(i+j)
+            p.box(STEEL if i%3 else RUST, (x,y,3.189+.032*cos(j*i)), (.162,.195,.157),
+                  rot=(.38*i,.78*j,i-j))
+    p.prism(RED, [(.91,y,z) for y,z in ((-.279,3.204),(-.238,3.333),(-.134,3.396),
+            (.796,3.396),(.934,3.351),(.999,3.206),(.923,3.206),(.801,3.32),(-.097,3.32),
+            (-.208,3.204))], (.528,0,0))
+    for x in (.963,1.371):
+        p.box(CAST, (x,.332,3.401), (.032,1.005,.026))
+        for j in range(4):
+            _disc(p, BRIGHT, x, -.065+j*.257, 3.416, .024, 6)
+    _tube(p, BLUE, [(1.438,-.123,2.871),(1.483,-.267,2.844),(1.46,-.267,2.49),
+                    (.934,-.358,2.419)], .036)
+    for y in (-.211, .873):
+        p.beam(CAST, (.581,y,1.366), (1.343,y,2.619), .13,.145)
+        p.beam(STEEL, (1.494,y,1.596), (1.26,y,2.678), .069,.078)
+
+
+def _hot_blast(p):
+    # Centred exhaust cap under Zenith's plume anchor, with a sloping bypass
+    # manifold and insulated twin ascenders projecting over the charging deck.
+    x = .029
+    for y in (-.882,.593):
+        _tube(p, CAST, [(1.29,y,1.896),(1.301,y,2.543), (x,y,2.543),
+                        (x,y,3.774)], .165, True)
+        p.cyl(CREAM, (x,y,2.88), (x,y,3.562), .181, 7, r2=.155, caps=False)
+        for z in (2.848,3.267,3.571):
+            p.cyl(CAST, (x,y,z), (x,y,z+.039), .189, 7)
+    p.cyl(CREAM, (x,-.878,3.675), (x,.724,3.675), .194, 9)
+    for y in (-.822,-.155,.519,.693):
+        p.cyl(CAST, (x,y,3.675), (x,y+.061,3.675), .212, 9)
+    p.ring("iron", (x,.59,3.776), (x,.59,3.926), .153,.102, 7)
+    p.cyl("black", (x,.59,3.858), (x,.59,3.872), .104, 7)
+    # The insulated header slopes up across the charge hood, with a small
+    # copper return riding its straps.
+    a, b = (-.19,.516,3.581), (1.084,1.045,3.905)
+    p.cyl(CREAM, a, b, .17, 9)
+    p.pipe(COPPER, [(.023,.44,3.764),(.22,.599,3.885),(1.03,.95,4.067),
+                    (1.157,1.091,3.923),(1.16,1.079,3.356)], .035, 6)
+    _tube(p, COPPER, [b, (1.103,1.049,3.586), (1.104,.853,2.612)], .046)
+    for t in (.28,.79,.96):
+        collar = add(mul(a,1-t),mul(b,t))
+        p.cyl(CAST, collar, add(collar,(.046,.019,.012)), .185, 9)
+    for y in (-.867,.545):
+        p.beam(STEEL, (-.222,y,2.983),(-.222,y,3.724),.037,.046)
+        p.beam(STEEL, (-.222,y,3.724),(.202,y,3.724),.043,.044)
+    _tube(p, COPPER, [(-.211,-.856,3.71),(-.211,.46,3.838),(.249,.456,3.838),
+                      (.33,.395,3.431)], .03)
+
+
+def _rear(p):
+    # Twin service receivers carry the supply lines down to the two back ports.
+    # Keep the gap underneath the charging deck open around the cross-bracing.
+    for x in (-.661,.513):
+        y = 1.438
+        p.cyl("iron", (x,y,.581), (x,y,.784), .418, 9)
+        p.cyl(GREEN,(x,y,.784),(x,y,1.569),.382, 9, caps=False)
+        dome(p, GREEN,(x,y,1.569),.382,.231, 9,2)
+        for z in (.97,1.529):
+            p.cyl(CAST,(x,y,z),(x,y,z+.045),.409, 9)
+        p.cyl(STEEL, (x,y,1.723), (x,y,1.867), .103,8)
+        _tube(p, COPPER, [(x,y,1.832),(x,1.971,1.832),(.946*x/.638,1.965,.531)], .066)
+        p.box("iron", (x,1.83,1.235), (.253,.043,.388))
+        p.box("grille", (x,1.857,1.235), (.172,.026,.266))
+    _tube(p, CAST, [(-1.616,1.492,1.625), (-1.616,1.799,1.625),
+                    (-1.105,1.799,1.521), (-.771,1.418,1.414)], .108)
+    p.box(STEEL, (-1.656,1.512,1.191), (.764,.051,.597))
+    p.box("grille", (-1.656,1.551,1.191), (.664,.052,.489))
+    p.box("grille", (-2.242,.853,1.334), (.075,.646,.441))
+    p.box("iron", (-1.83,1.021,.478), (.761,.929,.497))
+    p.box(GREEN, (.036,.763,1.306), (.659,.565,1.444))
+    p.beam(RUST,(-.166,.886,1.907),(.35,.671,2.584),.118,.124)
+    _tube(p, COPPER, [(-.314,.772,1.639), (-.748,.801,1.677),
+                      (-.796,.831,2.033),(-.518,.07,2.455)], .049)
+
+
+def _separator(p):
+    # Caged green cyclone, a smaller sight-glass vessel and maintenance steps.
+    x, y = 1.764, 1.435
+    p.cyl("iron", (x,y,0), (x,y,.747), .476, 11)
+    p.cyl(GREEN, (x,y,.738), (x,y,2.383), .367, 11, caps=False)
+    p.cyl(GREEN, (x,y,2.383), (x,y,2.702), .364, 11,r2=.162, caps=False)
+    p.ring(CAST, (x,y,2.673), (x,y,2.811), .189,.136, 9)
+    p.cyl("black", (x,y,2.719), (x,y,2.733), .14, 9)
+    for z in (.912,1.839,2.377):
+        p.cyl(STEEL,(x,y,z-.036),(x,y,z+.036),.43, 11)
+    for i in range(6):
+        a = i*tau/6
+        pt = (x+.399*cos(a), y+.399*sin(a))
+        p.beam("iron", (*pt,.796), (*pt,2.426), .051,.059)
+        p.beam(CAST, (*pt,2.426), (x+.17*cos(a),y+.17*sin(a),2.721), .055,.061)
+    _tube(p, BLUE, [(x,y+.166,2.741), (x,y+.367,2.761), (x,y+.41,1.595)], .035)
+    _tube(p, CAST, [(x,y,1.393),(.492,y,1.393),(.492,.458,1.633)], .132)
+    p.box(GREEN, (1.531,.178,.822), (1.292,1.301,.883),bevel=.062)
+    p.cyl(CREAM, (1.959,.246,1.12), (1.959,.246,2.136), .283, 9, caps=False)
+    dome(p, CAST, (1.959,.246,2.136), .281,.139, 9,3)
+    p.box("iron", (1.95,-.031,1.7), (.125,.046,.628))
+    p.box(GREEN, (1.95,-.062,1.7), (.077,.033,.499))
+    corrugated_hose(p, CAST, [(1.959,.246,2.219), (1.883,.316,2.408),
+                              (1.629,.316,2.427), (1.412,.446,2.165)], .072, 6, .15, YELLOW)
+    for i in range(4):
+        x = 1.501+i*.221
+        p.beam(STEEL, (x,-.85,.526), (x,.066,1.603-.134*i), .089,.146)
+    p.box(RED, (1.416,-.571,1.664), (.559,.97,.189), bevel=.059,rot=(.55,0,0))
+    p.box(STEEL,(1.416,-.362,1.932),(.372,.312,.048),rot=(.55,0,0))
+    _tube(p, BLUE, [(1.436,-.355,1.933),(1.436,-.736,1.742),(1.436,-.819,1.592)], .032)
+    p.cyl(CAST, (1.289,.584,1.186), (1.289,.584,2.354), .152, 7, caps=False)
+    p.cyl(CAST, (1.306,-.858,1.489), (1.306,-.858,2.187), .139, 7)
+    p.beam(RUST, (1.211,-.362,1.101), (1.211,-.824,1.46), .091,.101)
+    _tube(p, BLUE, [(1.233,-.449,2.765),(.957,-.459,2.768),(.875,-.467,2.397),
+                    (1.057,-.488,2.117),(1.32,-.564,2.123)], .034)
+
+
+def _hearth(m):
+    p = m.body
+    # Vented, red-clad oven with a cream heat shield and exposed casting rails.
+    p.box(GREEN, (-1.639,.354,.62), (1.208,1.693,.749),bevel=.083)
+    p.box(CAST, (-1.61,.84,1.361), (1.244,1.349,1.329), bevel=.12)
+    p.box(RED, (-1.61,.824,1.947), (1.356,1.52,.459), bevel=.12)
+    p.box(CREAM, (-2.318,.256,1.782), (.318,.863,.084), rot=(0,-.546,0))
+    for x in (-2.215,-1.138):
+        p.beam(CAST, (x,.114,.85), (x,.114,1.801), .106,.117)
+        p.box(STEEL, (x,.114,1.044), (.152,.147,.089))
+    p.box("black", (-1.652,.093,1.445), (.893,.165,.551))
+    p.box("molten", (-1.652,.009,1.374), (.789,.029,.276))
+    for i in range(5):
+        p.box("iron", (-2.001+i*.174,-.016,1.425), (.052,.041,.425))
+    p.box(RED, (-1.634,.052,1.978), (1.296,.416,.234), bevel=.041,rot=(.355,0,0))
+    for i in range(6):
+        x = -1.902+i*.151
+        for j in range(2):
+            y, z = -.075+.099*j, 2.057+.037*j
+            _disc(p, 'black', x, y, z, .031, 6, .355)
+    # Injector stack, colour-coded controls and the trunk line to the furnace.
+    p.cyl(RED, (-1.682,.745,2.122), (-1.682,.745,2.275), .374, 9,r2=.31)
+    p.cyl(CAST, (-1.682,.745,2.275), (-1.682,.745,2.638), .164, 7)
+    p.cyl(STEEL, (-1.682,.745,2.605), (-1.682,.745,2.771), .132, 7)
+    _tube(p, CAST, [(-1.682,.745,2.69),(-1.691,.745,2.876),
+                    (-1.903,.745,2.873),(-2.049,.745,2.188)],.056)
+    for i, mat in enumerate((GREEN,RED,YELLOW)):
+        _tube(p, mat, [(-1.688,.539,2.234), (-2.156+i*.079,.492,2.187),(-2.158+i*.079,.074,2.157),
+                       (-2.144+i*.079,-.041,1.671)], .032)
+    p.box(GREEN,(-1.226,1.211,2.261),(.603,.597,.464),bevel=.056)
+    p.box("grille",(-1.226,1.211,2.49),(.442,.313,.035))
+    corrugated_hose(p, CAST, [(-1.084,1.129,2.319),(-.872,.856,2.248),
+                              (-.641,.347,2.053),(-.514,.048,1.943)], .168,6,.187,"iron")
+    p.box("black", (-1.514,-.365,.871), (1.058,1.087,.194))
+    for x in (-1.965,-1.065):
+        p.beam(STEEL,(x,.189,1.039),(x,-1.141,1.039),.079,.096)
+    for i in range(5):
+        y = -.073-i*.19
+        p.cyl("iron", (-1.911,y,.981), (-1.105,y,.981), .074, 8, caps=False)
+    plate = m.part("CastPlate", motion=lambda t: ((0, -.52*(.5-.5*cos(2*tau*t)), 0),0))
+    plate.box(CAST, (-1.514,-.265,1.109), (.741,.571,.087), bevel=.022)
+    plate.box(STEEL, (-1.514,-.265,1.165), (.577,.364,.074))
+
+
+def _vent(p):
+    x,y = -1.937,-1.82
+    p.box(GREEN, (-1.676,-1.147,.712), (.936,.776,.883), bevel=.139)
+    p.box("grille",(-1.667,-1.144,1.154),(.465,.303,.039))
+    _tube(p, RED, [(-1.761,-1.121,1.164),(-2.213,-1.121,1.165),
+                   (-2.314,-.441,1.107),(-2.143,-.132,1.043)], .034)
+    p.cyl(RUST,(x,y,0),(x,y,.199),.451, 11)
+    p.cyl(CREAM,(x,y,.199),(x,y,.853),.452, 11,r2=.422, caps=False)
+    p.cyl(CAST,(x,y,.824),(x,y,.897),.447, 11)
+    dome(p,CREAM,(x,y,.897),.417,.108, 11,2)
+    p.cyl(COPPER,(x,y,.975),(x,y,1.071),.183, 9)
+    for i in range(6):
+        a = i*tau/6
+        pt = (x+.115*cos(a), y+.115*sin(a))
+        _disc(p, 'black', *pt, 1.073, .037, 7)
+    corrugated_hose(p, CAST, [(x,y-.352,.545),(-1.916,-2.298,.503),(-1.643,-2.339,.518),
+                              (-1.397,-2.141,.796),(-1.067,-1.818,1.018)], .115,6,.149,"iron")
+
+
+def _moulds(m):
+    p = m.body
+    p.beam(CAST,(-.874,-1.588,.645),(.883,-2.081,.645),.165,.081)
+    p.beam(CAST,(-.798,-2.082,.645),(.818,-1.467,.645),.165,.081)
+    for x, yaw, full in ((-.819,-.28,False), (.492,.23,True)):
+        y = -1.715
+        def pos(dx,dy,z):
+            return x+dx*cos(yaw)-dy*sin(yaw), y+dx*sin(yaw)+dy*cos(yaw), z
+        rot = (0,0,yaw)
+        p.box(CAST,(x,y,.804),(.754,.748,.401),bevel=.055,rot=rot)
+        p.box(CREAM,(x,y,1.052),(.682,.661,.376),bevel=.071,rot=rot)
+        p.box("grille",pos(0,-.328,1.06),(.452,.032,.149),rot=rot)
+        p.box(CAST,(x,y,1.215),(.646,.634,.096),bevel=.042,rot=rot)
+        p.box(CREAM,(x,y,1.253),(.562,.535,.049),bevel=.018,rot=rot)
+        _disc(p, 'iron', x, y, 1.279, .23, 12)
+        _disc(p, "black", x, y, 1.282, .16, 12)
+        p.ring(STEEL, (x,y,1.278), (x,y,1.31), .207,.164, 12)
+        if full:
+            pool = m.part("FreshCasting", pivot=MOULD, motion=_fill)
+            pool.cyl("molten", (x,y,1.251), (x,y,1.272), .157, 12)
+        for sign in (-1,1):
+            p.cyl("iron",pos(.322*sign,0,1.009),pos(.409*sign,0,1.009),.179, 7)
+            p.cyl(COPPER,pos(.401*sign,0,1.009),pos(.445*sign,0,1.009),.124, 7)
+
+
+def _ramp(t, start, end):
+    f = min(1.,max(0.,(t-start)/(end-start)))
+    return f*f*(3-2*f)
+
+
+def _tilt(t):
+    # Rest upright under the feed, swing out, hold the tap, then refill.
+    return -.61 + (.61+TIP)*(_ramp(t,.09,.35)-_ramp(t,.612,.84))
+
+
+def _lip(t):
+    a = _tilt(t)
+    return add(LADLE_PIVOT, (-.719*cos(a)-.015*sin(a), 0, .015*cos(a)-.719*sin(a)))
+
+
+def _pour(t):
+    # At cut-off the tail drops into the mould before the ladle swings back.
+    return add(_lip(t), (0,0,-.259*(_ramp(t,.582,.611)-_ramp(t,.62,.66)))), 0
+
+
+def _flow(t):
+    # Extend from the lip, then thin and break off. At rest this shrinks
+    # to a positive scale inside the lip, never through a mirrored pose.
+    width = .001 + .999*(_ramp(t,.35,.374)-_ramp(t,.576,.609))
+    length = .001 + .999*(_ramp(t,.35,.377)-_ramp(t,.611,.618))
+    return width, length, width
+
+
+def _fill(t):
+    return (0,0,.032*(_ramp(t,.377,.435)-_ramp(t,.75,.924))), 0
+
+
+class _Foundry(Model):
+    """One extra glTF scale track for the changing free length of the pour."""
+    def save(self, path):
+        grid = finish.GRID
+        indices = {int(grid*u)+grid*int(grid*v) for part in self.parts
+                   for vertices,_ in part.groups.values() for _,_,(u,v) in vertices}
+        glb = GLB(tuple(sorted(indices)))
+        frames = round(self.seconds*60)
+        times = glb.array([(i*self.seconds/frames,) for i in range(frames+1)])
+        for part in self.parts:
+            glb.part(part,times,frames,part is self.body)
+            if part.name == "PourStream":
+                keys = [_flow(i/frames) for i in range(frames+1)]
+                glb.doc["nodes"][-1]["scale"] = keys[0]
+                glb.clip["channels"].append(dict(sampler=len(glb.clip["samplers"]),
+                    target=dict(node=len(glb.doc["nodes"])-1,path="scale")))
+                glb.clip["samplers"].append(dict(input=times,output=glb.array(keys),interpolation="LINEAR"))
+        glb.save(path)
+
+
+def _ladle(m):
+    p = m.body
+    x,y,z = LADLE_PIVOT
+    for s in (-1,1):
+        v = y+s*.444
+        p.beam(YELLOW, (x+.188,v,.696), (x,v,z), .124,.14)
+        p.beam(CAST, (x+.433,v,.673), (x,v,z-.185), .094,.073)
+        p.cyl("iron", (x,v-.071,z), (x,v+.071,z), .132, 7)
+        p.cyl(STEEL, (x,v-.088,z), (x,v+.088,z), .081,8)
+    _tube(p, BLUE, [(x,-2.183,z), (x+.163,-2.209,1.123), (x+.435,-2.129,.683)], .037)
+    # Hollow ribbed casting pot on a north-south trunnion. A tapered lip
+    # chases the receiving mould through a 0.46 radian forward stroke.
+    q = m.part("PourLadle", pivot=LADLE_PIVOT, axis=Y, motion=lambda t: (O, -_tilt(t)))
+    axis = (-sin(.886), 0, cos(.886))
+    def at(d):
+        return add(LADLE_PIVOT,mul(axis,d))
+    q.cyl("iron", at(-.352), at(.205), .346, 14,r2=.394)
+    q.ring(CREAM, at(.205), at(.376), .397,.307, 14)
+    q.cyl("molten", at(.201), at(.246), .306, 14)
+    for d in (-.269,-.15,-.031,.088,.171):
+        q.cyl(CAST, at(d), at(d+.045), .391+.076*d, 14)
+    q.cyl(STEEL, (x,y-.419,z), (x,y+.419,z), .073,8, caps=False)
+    q.box(CREAM, (x-.575,y,z-.027), (.297,.269,.095), bevel=.019,rot=(0,-.061,0))
+    for sign in (-1,1):
+        q.box(STEEL, (x-.576,y+sign*.115,z+.037), (.295,.036,.077), rot=(0,-.061,0))
+    # The channel is empty during refill. The hot surface rises through
+    # its floor just before the stream starts, then drains back below it.
+    def wet(t):
+        h = -.029+.051*(_ramp(t,.31,.352)-_ramp(t,.561,.59))
+        return add(LADLE_PIVOT,(-h*sin(_tilt(t)),0,h*cos(_tilt(t)))), -_tilt(t)
+    channel = m.part("LadleChannel", axis=Y, motion=wet)
+    channel.box("molten",(-.593,0,0),(.268,.139,.023),rot=(0,-.061,0))
+    stream = m.part("PourStream", motion=_pour)
+    stream.pipe("molten", [O, (-.058,-.021,-.051), (-.096,-.033,-.135),
+                           (-.116,-.045,-.258)], .048, 8)
+
+
+def _drive(m):
+    for name, pos, n, bore, spokes, speed, phase in (
+            ("FoundryPinion",PIN_POS,N_PIN,.063,3,-2,pi/N_PIN),
+            ("FoundryBullGear",WHL_POS,N_WHL,.193,6,1,0)):
+        x,y,z = pos
+        m.body.cyl("iron", (x,y,.579), (x,y,z-.024), bore*.815,10, caps=False)
+        gear = m.part(name, pivot=pos, axis=Z,
+                      motion=lambda t, rate=speed, a=phase: (O, a+rate*tau*t))
+        gear_wheel(gear,pos,Z,n,MOD,.077,bore,spokes=spokes,
+                   rim_mat=STEEL,face_mat=CAST,hub_mat="iron")
+        gear.cyl(BRIGHT, (x,y,z-.06), (x,y,z+.103), .044,8)
+
+
+def build(profile="zenith"):
+    m = _Foundry("foundry", seconds=DURATION, bake_ao=True)
+    _plinth(m.body, profile)
+    _stack(m.body)
+    _feed(m.body)
+    _hot_blast(m.body)
+    _rear(m.body)
+    _separator(m.body)
+    _hearth(m)
+    _vent(m.body)
+    _moulds(m)
+    _ladle(m)
+    _drive(m)
     return m
 
 
 def validate():
-    mesh_res = check_gear_mesh(
-        N_PIN, N_WHL, MOD, CENTRES, -2, 1, phase1=pi / N_PIN, phase2=0.0, samples=120
-    )
+    prev = _pour(0)[0]
+    for i in range(round(60*DURATION)+1):
+        t = i/(60*DURATION)
+        pos = _pour(t)[0]
+        width, length, _ = _flow(t)
+        assert min(width,length) > 0
+        assert sum((a-b)**2 for a,b in zip(pos,prev)) < .023**2
+        prev = pos
+        if .377 <= t <= .604:
+            assert pos[2]-.258*length < MOULD[2]
+            assert abs(pos[0]-.116*width-MOULD[0])+.048*width < .164
+        if t < .377:
+            assert _fill(t)[0][2] == 0
+    result = check_gear_mesh(N_PIN,N_WHL,MOD,CENTRES,-2,1,phase1=pi/N_PIN,phase2=0,samples=120)
     return {
         "gear_ratio": -N_PIN / N_WHL,
-        "min_tooth_gap": mesh_res["min_tooth_gap"],
-        "ladle_tilt_rad": 0.46,
-        "plate_stroke_tiles": 0.52,
+        "min_tooth_gap": result["min_tooth_gap"],
+        "ladle_tilt_rad": TIP + .61,
+        "plate_stroke_tiles": .52,
     }

@@ -7,6 +7,7 @@ signal confirmed(text: String, icon_name: String)
 signal deleted
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const LayeredStyle := preload("res://scripts/ui/factorio/layered_style.gd")
 
 ## The icons offered (Factorio lets you pick any signal; these are what tags usually mark).
@@ -21,6 +22,8 @@ var editing := false
 ## Opens Factorio's signal chooser: (callback(type, name)); set by factorio_ui.gd (item_picker.gd). Factorio
 ## lets a tag take any item, fluid or virtual signal; the row has the usual ones, the last slot any other.
 var choose_icon := Callable()
+## item_picker.gd, for the name's icon button (factorio_ui.gd sets it).
+var picker = null
 
 var _title: Label = null
 var _delete := Button.new()
@@ -82,8 +85,9 @@ func _ready() -> void:
 	text_field.max_length = 200
 	text_field.placeholder_text = "Tag name"
 	_style_textbox(text_field)
-	text_field.text_submitted.connect(func(_t: String) -> void: _confirm())
+	text_field.text_submitted.connect(func(_t: String) -> void: confirm())
 	text_field.gui_input.connect(_on_field_input)
+	LogicKit.icon_textbox(text_field, self, "map_tag")
 	rows.add_child(text_field)
 
 	var buttons := HBoxContainer.new()
@@ -112,7 +116,7 @@ func _ready() -> void:
 	ok.theme_type_variation = "FConfirmButton"
 	ok.text = "Confirm"
 	ok.focus_mode = Control.FOCUS_NONE
-	ok.pressed.connect(_confirm)
+	ok.pressed.connect(confirm)
 	buttons.add_child(ok)
 
 
@@ -214,7 +218,7 @@ func _pick_quietly(item: String) -> void:
 	_custom.tooltip_text = Kit.pretty(item) if other else "Choose any signal"
 
 
-func _confirm() -> void:
+func confirm() -> void:
 	if text_field.text.strip_edges() == "" and icon_name == "":
 		return  # Factorio doesn't make an empty tag either
 	confirmed.emit(text_field.text.strip_edges(), icon_name)

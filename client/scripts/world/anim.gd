@@ -22,9 +22,9 @@ extends Node
 ##   lightning rods and collectors when a strike lands on them (`lt`, strike());
 ## - hatches (ModelLibrary.HATCHES: the rocket silo's doors, cargo hatches) slide open while a
 ##   rocket or cargo pod is at the entity (movers.gd), a client-side guess; roboport hatch doors
-##   (`door_n`, `door_s`) open and its charging points (`charge`) light up while a robot flies
-##   within a few tiles, and a logistic chest's hatch (`hatch_e`, `hatch_w`) while a robot hovers
-##   over it (also guesses: the mod doesn't send door states); gate doors sink into the ground
+##   (`door_n`, `door_s`) open while a robot lands or starts and its charging points (`charge`)
+##   light up while one charges, and a logistic chest's hatch (`hatch_e`, `hatch_w`) opens while
+##   one takes or brings something (from the robots' flights, `rb`); gate doors sink into the ground
 ##   as the bridge says Factorio opens and closes them (`st`), else (no state sent) while the
 ##   character or a friendly vehicle is close (Factorio opens them for its own force).
 ##   Those near the camera are looked for here a few times a second; the shader moves them.
@@ -35,9 +35,9 @@ extends Node
 ## - the asteroid collector's arm (`reach_collector_*`) reaches for asteroid chunks, catches them
 ##   and pulls them in (collectors.gd);
 ## - worms attack what the mod says they shoot at (`en`, through creatures.gd), turned its way,
-##   and stay up a while after; they rise while the character is within their prepare range
-##   (Factorio raises them for any enemy in range, which the mod doesn't send). With a mod
-##   without `en`, they attack the character within their range.
+##   and are up while the mod says anything they would attack is within their prepare range
+##   (`mst`); not told (an older mod, --worm-rise=old), while the character is, and a while after an
+##   attack. With a mod without `en`, they attack the character within their range.
 ##
 ## `still` parts are only separate so they can stay upright (model_library.gd, UPRIGHT_PREFIX) and
 ## don't move. Belts move in the shader alone (belt_speed), and inserter arms in inserter_arms.gd.
@@ -57,7 +57,11 @@ const Probing := preload("res://scripts/debug/probing.gd")
 const MomentHold := preload("res://scripts/world/moment_hold.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const Switches := preload("res://scripts/switches.gd")
+const FactorioMotion := preload("res://scripts/world/factorio_motion.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
+const WagonDoors := preload("res://scripts/world/wagon_doors.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const RecordScan := preload("res://scripts/world/record_scan.gd")
 
 ## Entity types the mod reports working states for (ANIMATED_TYPES in the mod's registry.lua).
 ## Others (turrets, chests) count as always working for their glow.
@@ -77,14 +81,38 @@ const STATE_TYPES := {
 ## --inserter-glow=always: lit all the time, as before.
 const ARM_STATE_TYPES := {"inserter": true}
 static var arm_glow := true
-## Entity types whose glow follows their temperature (the bridge's `ht`, fluids_power.gd heat): lit from
-## Factorio's minimum_glow_temperature (the heat pipe's 350 °C; its heated pictures show from there),
-## dark below it and where no temperature is heard (past the bridge's fluids radius). FUE5's heat pipes
-## glow by their copper's emission. --heat-glow=always: lit all the time, as any glowing model without a
-## state.
+## Entity types whose glow follows their temperature (the bridge's `ht`, fluids_power.gd heat): none up to
+## Factorio's minimum_glow_temperature, whole at its max_temperature, in between by degree, as Factorio lays its
+## heated pictures on (measured on heat pipes at 500, 700 and 1000 °C, by day: 0.23, 0.52 and 1 of the whole; the
+## degrees give 0.23, 0.54 and 1), in eighths. The bridge says temperatures near the character only (its detail
+## radius): beyond it each keeps the last one heard, and one never heard is dark, unless it works on heat (a heat
+## exchanger, a burning reactor: HEAT_UNHEARD). FUE5's heat pipes glow by their copper's emission. A heat exchanger's
+## glow (HEAT_EXTRA_TYPES: a boiler the bridge sends a temperature for) follows its heat too, not its working state.
+## --heat-glow=onoff: heat pipes lit whole from the minimum, exchangers while they work, as before.
+## --heat-glow=always: heat pipes lit all the time, as any glowing model without a state.
 const HEAT_STATE_TYPES := {"heat-pipe": true}
-const HEAT_GLOW_MIN := 350
+const HEAT_EXTRA_TYPES := {"boiler": true}
+## Most prototypes' minimum_glow_temperature and max_temperature (Factorio 2.1.24; the bridge says which differ).
+const HEAT_RANGE := Vector2(350.0, 1000.0)
+## What a machine that works on heat, or makes it, is taken to have until its temperature is heard: the least a heat
+## exchanger works at (its min_working_temperature).
+const HEAT_UNHEARD := 500.0
+## Factorio's boiler run on heat; a mod's is known from its first temperature on.
+const HEAT_BOILER := "heat-exchanger"
+## anim_native.h HEAT_GUESS_BASE and HEAT_STEPS.
+const HEAT_GUESS_BASE := 32
+const HEAT_STEPS := 8.0
 static var heat_glow := true
+## Godot's OpenGL renderer keeps an instance's custom data as half floats: whole numbers to 2048 only, a fraction beside them
+## to 1/64 at best from 16 on. The flags of a timed instance (anim_native.h) then lose their lowest bits under the heat's
+## eighths (from 4096) and a machine's own speed (16 to 4080). So there heat glows whole or not at all, as with
+## --heat-glow=onoff, and machines turn at their models' own speed, as with --machine-state=old.
+static var half_data := RenderingServer.get_current_rendering_method() == "gl_compatibility"
+static var heat_whole := half_data  # (after half_data: they are worked out in this order)
+## Entity types whose glow is their activity light: lit while they have power (the bridge's `pw`, fluids_power.gd
+## unpowered), dark without. --combinator-display=off: lit all the time.
+const POWER_STATE_TYPES := {"arithmetic-combinator": true, "decider-combinator": true, "selector-combinator": true}
+static var power_glow := Switches.on("--combinator-display")
 ## `st`'s state for a belt or loader switched off by the circuit network (the mod's belt_switch.lua).
 ## What can be switched off, and an instance's custom data while its surface stands still (the model
 ## shader's BELT_OFF; a glowing model's instances say so with flag 8 of their timed data).
@@ -143,6 +171,12 @@ const DOOR_OPEN := {"door_n": DOOR_TRAVEL, "door_s": DOOR_TRAVEL, "hatch_e": 1.0
 ## A logistic chest's hatch opens for a robot this close; Factorio's robot_door is 7 frames, so
 ## it snaps open.
 const HATCH_NEAR := 1.2
+## How near its middle a robot's flight begins or ends at a roboport (its hatch; its charging points are 1.6 out
+## and more) or a chest, to be for it (movers.gd robot_at_work). --robot-doors=near: any robot within reach opens
+## the doors and lights the charging points, also one flying past, as before.
+const ROBOPORT_OWN := 1.0
+const HATCH_OWN := 0.6
+static var robot_doors_near := Switches.has("--robot-doors=near")
 const HATCH_SPEED := 6.0
 ## Roboport charging points light up and go out at this much a second.
 const CHARGE_SPEED := 4.0
@@ -226,6 +260,8 @@ const KIND_SWITCH := 7  # written when the state changes
 const KIND_HATCH := 8  # looked for pods and rockets near, written when that changes
 const KIND_ROBOPORT := 9  # looked for robots near
 const KIND_GATE := 10  # looked for the character and vehicles near
+## Loaded with this script, so shader_warmup.gd warms it with the world's shaders.
+const MachineReactiveShader := preload("res://shaders/machine_reactive.gdshader")
 ## world.prof keys for the script time each kind of group takes a frame (--stutter-probe shows them as w_<key>).
 const PROF_KEYS := {KIND_WORM: "anim_worms", KIND_TURRET: "anim_turrets", KIND_COLLECTOR: "anim_collectors",
 	KIND_HATCH: "anim_near", KIND_ROBOPORT: "anim_near", KIND_GATE: "anim_near"}
@@ -252,9 +288,18 @@ class Group:
 	var kind := -1  # KIND_*
 	var woundable := false  # true for worms (rig_mode == 4) and spawners (rig_mode == 2)
 	var epoch := -1  # the clock epoch all its instances were last written on
-	var look := 0.0  # near-checked groups: seconds to the next look (each group on its own beat)
+	var _look_host: Object = null
+	var _look_cx := 0
+	var _look_cy := 0
+	var _look_slot := -1
+	var look := 0.0:  # near-checked groups: seconds to the next look (each group on its own beat)
+		set(v):
+			look = v
+			if _look_host != null and _look_slot >= 0:
+				_look_host.call(&"_sync_group_look", _look_cx, _look_cy, _look_slot, v)
 	var clip_colors: Array[Color] = []  # shared with the native batch, avoids render-thread readback
 	var drawn: Array[Transform3D] = []  # turret heads, collectors' arms: each instance's transform as last set
+	var arms: RefCounted  # collectors' arms: what collectors.gd keeps of this group (CollectorPartsNative)
 	var _index := {}  # entity key -> instance index, or an Array of them (indices_of)
 	var _buf := PackedFloat32Array()
 	var _stride := 0
@@ -343,6 +388,8 @@ class State:
 var world: Node
 ## movers.gd, for roboports and gates; found as the world's sibling "Movers" when not set.
 var movers: Node
+## machine_reactive.gd: working machines' parts in FSR 2.2's reactive mask, made at the first frame.
+var machine_mask: RefCounted
 ## turrets.gd: turret heads turn, raise and fire from the mod's turret states (main.gd sets it).
 var turrets: Node
 ## collectors.gd: asteroid collectors' arms (main.gd sets it).
@@ -376,6 +423,11 @@ var _sweep_stage := 0
 ## every group of anim_groups and skipping the rest.
 static var tick_groups := not Switches.has("--anim-tick-groups=off")
 static var sweep_old := Switches.value("--anim-sweep") == "old"
+## Main-thread trim step 2 (`--native-main-trim=on|off`, default on): C++ chunk grid sweep & look-timer
+## gating in AnimNative. Off restores the legacy GDScript chunk grid loop.
+static var native_main_trim := Switches.on("--native-main-trim")
+var _tick_reg_chunks := {}  # Vector2i -> true: chunks registered with AnimNative
+var _tick_reg_active := false
 ## _write's per-part answers kept on the group (Group._p_*), night-perf iteration 3: a new chunk's group
 ## asked them for every instance (string searches on the model's name); `--anim-write-hoist=off` = before.
 static var write_hoist := Switches.on("--anim-write-hoist")
@@ -383,15 +435,29 @@ var _time := 0.0
 var _epoch := 0
 var _migrate: Array = []  # chunk coords whose groups still need moving onto the current clock
 var _cleanup_timer := 0.0
+## --worm-rise=old: worms rise for the character only, whatever the mod says.
+static var worm_rise := Switches.value("--worm-rise", "on") != "old"
 ## --worm-state=<0|1|2>: every worm folded, prepared or attacking (for looking at them).
 var _worm_override := -1.0
 ## (ARM_STATE_TYPES) The inserters whose hand inserter_arms.gd draws moving now (unit -> 1), and those
 ## a glowing group holds (unit -> true): only theirs are written again when a hand starts or stops.
 var arm_working := {}
 var _arm_units := {}
-## (HEAT_STATE_TYPES) The heat pipes hot enough to glow (unit -> 1), and those a glowing group holds.
+## (HEAT_STATE_TYPES) What glows by its heat: unit -> 16 + eighths of the glow (anim_native.h HEAT_STEP_BASE), or 1
+## lit whole. Also in it: the units of _power_units that have power (1).
 var heat_working := {}
-var _heat_units := {}
+## The last temperature heard of each unit, °C.
+var heat_temps := {}
+var _heat_prune_at := 4096  # with so many, the entities gone since are forgotten
+var _heat_ranges := {}  # prototype id -> its own range (`ht`'s hr)
+var heat_serial := 0  # raised with every new range
+var _heat_kinds := {}  # unit -> [its range, 1 for a boiler], ZERO when its glow isn't its heat (anim_heat_levels)
+## The units without power or not connected (unit -> true), as the last complete `pw` says; dark_changed has those
+## that went dark or lit up. (POWER_STATE_TYPES) _power_units: those a glowing group holds.
+signal dark_changed(units: Array)
+var dark := {}
+var _power_units := {}
+var _unit_sweep: Array = []  # the units of _arm_units and _power_units still to be looked for in the world (_forget_units)
 ## Live blood & bullet wounds on static creatures (worms rig_mode == 4, spawners rig_mode == 2):
 ## unit -> packed negative INSTANCE_CUSTOM.b, and unit -> Array of [WeakRef(Group), instance_idx].
 var _wounds := {}
@@ -402,6 +468,7 @@ var _nat: RefCounted = null
 const STATE_REPORTED := 1
 const STATE_ARM := 2
 const STATE_HEAT := 3
+const STATE_POWER := 4
 
 
 func _init() -> void:
@@ -422,6 +489,7 @@ func _ready() -> void:
 			arm_glow = arg.get_slice("=", 1) != "always"
 		elif arg.begins_with("--heat-glow="):
 			heat_glow = arg.get_slice("=", 1) != "always"
+			heat_whole = half_data or arg.get_slice("=", 1) == "onoff"
 	_update_clock()
 
 
@@ -438,6 +506,8 @@ static func state_source(proto_type: String) -> int:
 		return STATE_ARM
 	if heat_glow and HEAT_STATE_TYPES.has(proto_type):
 		return STATE_HEAT
+	if power_glow and POWER_STATE_TYPES.has(proto_type) and RecordScan.ready():
+		return STATE_POWER
 	return 0
 
 
@@ -451,32 +521,179 @@ func arm_moving(rec, moving: bool) -> void:
 		return
 	if moving:
 		arm_working[unit] = 1
+		SoundNotes.inserter(rec)
 	else:
 		arm_working.erase(unit)
 	if _arm_units.has(unit):
 		state_changed(rec)
 
 
-## fluids_power.gd: a complete `ht` came (unit -> °C). Heat pipes crossing HEAT_GLOW_MIN, or no longer
-## heard, ease on or off from now; only those a glowing group holds are written again.
+## fluids_power.gd: temperatures came (unit -> °C, all in range or those of the parts that arrived). Units whose glow
+## moved to another eighth ease there from now; nothing else is written again.
 func heat_changed(temperatures: Dictionary) -> void:
+	var nat := _ensure_native()
+	var old := NativeLibrary.is_old(nat, &"anim_heat_levels", "what heat makes glow is lit whole, as with --heat-glow=onoff")
+	heat_whole = heat_whole or old
+	if heat_whole:
+		heat_temps = temperatures
+	else:
+		heat_temps.merge(temperatures, true)
+		if heat_temps.size() > _heat_prune_at and world != null:
+			_prune_heat()
+	if old:
+		_lit_whole(temperatures)
+		return
+	var before := heat_working
+	if heat_whole and not _power_units.is_empty():
+		before = heat_working.duplicate()  # (without the powered ones, none of heat's: each `ht` had them written again)
+		for unit in _power_units:
+			before.erase(unit)
+	var levels: Array = nat.anim_heat_levels(temperatures, _heat_kinds, before, heat_whole)
+	var known := false
+	for unit in levels[2] as PackedInt64Array:
+		var kind: Variant = _heat_kind(unit)
+		if kind != null:
+			_heat_kinds[unit] = kind
+			known = true
+	if known:
+		levels = nat.anim_heat_levels(temperatures, _heat_kinds, before, heat_whole)
+	heat_working = levels[0]
+	if heat_whole:  # (made anew: the powered ones are none of heat's)
+		for unit in _power_units:
+			if not dark.has(unit):
+				heat_working[unit] = 1
+	_write_units(levels[1])
+
+
+## What anim_heat_levels does with `whole`, for a library without it.
+func _lit_whole(temperatures: Dictionary) -> void:
 	var now := {}
+	var changed := PackedInt64Array()
 	for unit in temperatures:
-		if int(temperatures[unit]) >= HEAT_GLOW_MIN:
+		var kind: Variant = _heat_kind(int(unit))
+		if kind is Vector3 and (kind as Vector3).y > (kind as Vector3).x and float(temperatures[unit]) >= (kind as Vector3).x:
 			now[int(unit)] = 1
-	var changed: Array = []
+			if int(heat_working.get(int(unit), 0)) != 1:
+				changed.append(int(unit))
+	for unit in _power_units:
+		if not dark.has(unit):
+			now[unit] = 1
 	for unit in heat_working:
+		if not now.has(unit):
+			changed.append(int(unit))
+	heat_working = now
+	_write_units(changed)
+
+
+## Forgets the temperatures of entities that are gone.
+func _prune_heat() -> void:
+	for table: Dictionary in [heat_temps, heat_working, _heat_kinds]:
+		for unit in table.keys():
+			if not world.entities.has(unit):
+				table.erase(unit)
+	_heat_prune_at = maxi(4096, 2 * heat_temps.size())
+
+
+## [minimum glow temperature, maximum, 1 for a boiler] of a unit whose glow is its heat, zero of any other (a reactor's
+## glowing part is its working light), null while its record hasn't come.
+func _heat_kind(unit: int) -> Variant:
+	var rec = world.entities.get(unit) if world != null else null
+	if rec == null:
+		return null
+	var proto = world.protos.entity(int(rec.proto_id)) if world.get("protos") != null else null
+	if proto == null:
+		return Vector3(HEAT_RANGE.x, HEAT_RANGE.y, 0.0)
+	var boiler: bool = HEAT_EXTRA_TYPES.has(proto.type) and not heat_whole
+	if boiler or HEAT_STATE_TYPES.has(proto.type):
+		var span := heat_range(int(rec.proto_id))
+		return Vector3(span.x, span.y, 1.0 if boiler else 0.0)
+	return Vector3.ZERO
+
+
+func _is_heat_boiler(unit: int) -> bool:
+	var rec = world.entities.get(unit) if world != null else null
+	var proto = world.protos.entity(int(rec.proto_id)) if rec != null and world.get("protos") != null else null
+	return proto != null and proto.name == HEAT_BOILER
+
+
+## `ht`'s hr: a prototype whose glow goes from another temperature to another.
+func set_heat_range(proto_id: int, span: Vector2) -> void:
+	if heat_range(proto_id) != span:
+		_heat_ranges[proto_id] = span
+		heat_serial += 1
+		_heat_kinds.clear()
+
+
+func heat_range(proto_id: int) -> Vector2:
+	return _heat_ranges.get(proto_id, HEAT_RANGE)
+
+
+## How far a temperature is between the first glow and the whole one, 0 to 1.
+static func heat_part(span: Vector2, temperature: float) -> float:
+	return clampf((temperature - span.x) / maxf(span.y - span.x, 1.0), 0.0, 1.0)
+
+
+## glow_layers.gd: whether machines show their heated pictures. Not with --heat-glow=onoff or =always (before there were
+## none).
+static func heat_shown() -> bool:
+	return heat_glow and not heat_whole
+
+
+## The glow of many units written again at once: each group of their chunks in one call.
+func _write_units(units: PackedInt64Array) -> void:
+	if world == null or units.is_empty():
+		return
+	var by_chunk := {}
+	for unit in units:
+		var rec = world.entities.get(unit)
+		if rec != null:
+			if not by_chunk.has(rec.chunk):
+				by_chunk[rec.chunk] = []
+			(by_chunk[rec.chunk] as Array).append(rec.key)
+	var working: Dictionary = world.working
+	for c in by_chunk:
+		var cv = world.chunks.get(c)
+		if cv == null:
+			continue
+		for group: Group in cv.anim_groups:
+			if group.kind != KIND_GLOW and group.kind != KIND_TIMED:
+				continue
+			var idxs := PackedInt32Array()
+			for key in by_chunk[c]:
+				idxs.append_array(PackedInt32Array(group.indices_of(key)))
+			_write_indices_native(group, idxs, working)
+
+
+## fluids_power.gd: a complete `pw` came (unit -> 0 no power, 1 low power, 2 not connected).
+func power_changed(states: Dictionary) -> void:
+	var now := {}
+	for unit in states:
+		if int(states[unit]) != 1:
+			now[int(unit)] = true
+	var changed: Array = []
+	for unit in dark:
 		if not now.has(unit):
 			changed.append(unit)
 	for unit in now:
-		if not heat_working.has(unit):
+		if not dark.has(unit):
 			changed.append(unit)
-	heat_working = now
-	if world == null:
+	if changed.is_empty():
 		return
+	dark = now
 	for unit in changed:
-		if _heat_units.has(unit):
-			state_changed(world.entities.get(unit))
+		if _power_units.has(unit):
+			_note_power(unit)
+			if world != null:
+				state_changed(world.entities.get(unit))
+	dark_changed.emit(changed)
+
+
+func _note_power(unit: int) -> void:
+	_power_units[unit] = true
+	if dark.has(unit):
+		heat_working.erase(unit)
+	else:
+		heat_working[unit] = 1
 
 
 ## A moving part's or glowing model's custom data as the parts this node turns read it: the
@@ -491,15 +708,69 @@ func reset() -> void:
 	_sweep_at = -1
 	_sweep_wounds.clear()
 	_sweep_wound_groups.clear()
+	_unit_sweep.clear()
 	_migrate.clear()
 	arm_working.clear()
 	_arm_units.clear()
 	heat_working.clear()
-	_heat_units.clear()
+	heat_temps = {}
+	_heat_prune_at = 4096
+	_heat_ranges.clear()
+	heat_serial += 1
+	_heat_kinds.clear()
+	dark.clear()
+	_power_units.clear()
 	_wounds.clear()
 	_wound_groups.clear()
+	_tick_reg_chunks.clear()
+	_tick_reg_active = false
 	if _ensure_native() != null:
 		_nat.anim_reset()
+
+
+func _sync_group_look(cx: int, cy: int, slot: int, v: float) -> void:
+	if _nat != null:
+		_nat.anim_tick_set_group_look(cx, cy, slot, v)
+
+
+func register_chunk(cv: Object) -> void:
+	if cv == null:
+		return
+	var nat := _ensure_native()
+	if nat == null:
+		return
+	var c: Vector2i = cv.coord
+	_tick_reg_chunks[c] = true
+	_tick_reg_active = true
+	var groups: Array = cv.anim_tick_groups
+	var slots: PackedInt32Array = nat.anim_tick_set_chunk(c.x, c.y, groups)
+	var ns := slots.size()
+	for i in groups.size():
+		var g: Group = groups[i]
+		if g == null:
+			continue
+		var slot := slots[i] if i < ns else -1
+		if slot >= 0:
+			g._look_host = self
+			g._look_cx = c.x
+			g._look_cy = c.y
+			g._look_slot = slot
+		else:
+			g._look_host = null
+			g._look_slot = -1
+
+
+func erase_chunk(c: Vector2i) -> void:
+	_tick_reg_chunks.erase(c)
+	if _nat != null:
+		_nat.anim_tick_erase_chunk(c.x, c.y)
+
+
+func clear_chunks() -> void:
+	_tick_reg_chunks.clear()
+	_tick_reg_active = false
+	if _nat != null:
+		_nat.anim_tick_clear_chunks()
 
 
 ## Sets live bloodiness (0..1) and bullet-hit count (0..8) on a living static creature `unit`
@@ -589,6 +860,8 @@ func now() -> float:
 ## A wildcard may match both rigid pieces and skinned meshes. They use mutually
 ## exclusive shader paths, so an incompatible mode keeps the original driver.
 static func _mode(part: ModelLibrary.AnimPart) -> String:
+	if FactorioMotion.stands_still(part.model, part.kind):
+		return "still"
 	var mode := str(part.animation.get("mode", "default"))
 	if part.kind == "baked":
 		return "default" if mode == "spin" or mode == "cycle" else mode
@@ -625,6 +898,8 @@ static func kind_of(group: Group) -> int:
 		return KIND_GLOW
 	if kind == "still" or kind == "steer_front" or kind == "turret_barrel" or kind == "turret_coax" or kind == "tread_l" or kind == "tread_r" or kind == "tread":
 		return KIND_STILL
+	if WagonDoors.KINDS.has(kind):
+		return KIND_STILL  # movers.gd moves them
 	if kind.begins_with(COLLECTOR_PREFIX):
 		return KIND_COLLECTOR
 	if kind == "gate_door" or (kind == "baked" and part.model.get_slice("@", 0) == "gate"):
@@ -744,6 +1019,20 @@ static func setup_part(part: ModelLibrary.AnimPart) -> void:
 		return
 	_shader_for_part(part, wave, amount, speed, open)
 	_part_bounds(part, minf(range_lo, range_hi), maxf(range_lo, range_hi), wave)
+
+
+## `mesh` as one timed instance with `custom` (the shader's clock data), for a part drawn on its own: the
+## Model packs preview's and a vehicle's clip. A new instance's transform is zeros, which would draw the
+## part collapsed to a point: it is set here.
+static func timed_mesh(mesh: Mesh, custom: Color) -> MultiMesh:
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = true
+	mm.mesh = mesh
+	mm.instance_count = 1
+	mm.set_instance_transform(0, Transform3D.IDENTITY)
+	mm.set_instance_custom_data(0, custom)
+	return mm
 
 
 static func _shader_for_part(part: ModelLibrary.AnimPart, wave: int, amount: float, speed: float, open: float) -> void:
@@ -1009,10 +1298,14 @@ func _place(group: Group, working: Dictionary) -> void:
 		for i in group.units.size():
 			if group.stateful[i] == STATE_ARM:
 				_arm_units[group.units[i]] = true
-	if group.stateful.has(STATE_HEAT):
+	if group.kind == KIND_GLOW and heat_glow and not heat_whole and group.stateful.has(STATE_REPORTED):
+		for unit in group.units:
+			if not heat_working.has(unit) and _is_heat_boiler(unit):
+				heat_working[unit] = HEAT_GUESS_BASE + roundi(heat_part(HEAT_RANGE, HEAT_UNHEARD) * HEAT_STEPS)
+	if group.stateful.has(STATE_POWER):
 		for i in group.units.size():
-			if group.stateful[i] == STATE_HEAT:
-				_heat_units[group.units[i]] = true
+			if group.stateful[i] == STATE_POWER:
+				_note_power(group.units[i])
 	_place_group_native(group, working)
 	write_usec += Time.get_ticks_usec() - t0
 
@@ -1061,6 +1354,7 @@ func state_changed(rec) -> void:
 	if world == null or rec == null:
 		return
 	state_serial += 1
+	SoundNotes.state_changed(rec, int(world.working.get(rec.unit, 0)))
 	var cv = world.chunks.get(rec.chunk)
 	if cv == null or cv.anim_groups.is_empty():
 		return
@@ -1081,6 +1375,30 @@ func state_changed(rec) -> void:
 	write_usec += spent
 	if Probing.on and "prof" in world:
 		world.prof["anim_states"] = int(world.prof.get("anim_states", 0)) + spent
+
+
+## How fast a machine runs, in sixteenths (world.gd `mst`), before its instances are made.
+func set_speed(unit: int, sixteenths: int) -> void:
+	if half_data:
+		return
+	var nat := _ensure_native()
+	if nat != null and nat.has_method(&"anim_set_speed"):
+		nat.anim_set_speed(unit, sixteenths)
+
+
+## The same for one that is drawn: its moving parts go on from where they are at that speed.
+func speed_changed(rec, sixteenths: int) -> void:
+	set_speed(rec.unit, sixteenths)
+	var cv = world.chunks.get(rec.chunk) if world != null and not half_data else null
+	if cv == null:
+		return
+	var t0 := Time.get_ticks_usec()
+	for group: Group in cv.anim_groups:
+		if group.kind == KIND_TIMED:
+			var idxs: Array = group.indices_of(rec.key)
+			if not idxs.is_empty():
+				_write_indices_native(group, PackedInt32Array(idxs), world.working)
+	write_usec += Time.get_ticks_usec() - t0
 
 
 ## A lightning strike landed (ui_model.gd lightning_struck): attractors there light up.
@@ -1171,50 +1489,104 @@ func _process(delta: float) -> void:
 		movers = world.get_parent().get_node_or_null("Movers")
 	if not _migrate.is_empty():
 		_migrate_some()
+	if machine_mask == null:
+		machine_mask = load("res://scripts/world/machine_reactive.gd").new()  # (it preloads this script)
+	var camera := get_viewport().get_camera_3d() if is_inside_tree() else null
+	if camera != null:
+		machine_mask.step(world.chunks, camera.global_position)
 	var focus: Vector2 = world.focus()
 	var timing := Probing.on
 	var spent := {}  # KIND_* -> microseconds this frame (world.prof, for --stutter-probe)
-	var lo := Vector2i(floori((focus.x - TURRET_RADIUS) / 32.0), floori((focus.y - TURRET_RADIUS) / 32.0))
-	var hi := Vector2i(floori((focus.x + TURRET_RADIUS) / 32.0), floori((focus.y + TURRET_RADIUS) / 32.0))
 	var bc: Variant = world.get("behind_cull")
+	var arm_groups: Array = []  # collectors' arms: moved and placed all at once, below
 	var check_behind: bool = ViewPriority.tight_cull and bc != null and is_instance_valid(bc) and bc.is_active()
-	for cy in range(lo.y, hi.y + 1):
-		for cx in range(lo.x, hi.x + 1):
-			var c := Vector2i(cx, cy)
-			if check_behind and bc.hidden(c):
-				continue
-			var cv = world.chunks.get(c)
-			if cv == null:
-				continue
-			var ticked: Array = cv.anim_tick_groups if tick_groups else cv.anim_groups
-			if ticked.is_empty():
-				continue
-			var rect := Rect2(Vector2(cx, cy) * 32.0, Vector2(32.0, 32.0))
-			var dist := focus.clamp(rect.position, rect.end).distance_to(focus)
-			if dist > TURRET_RADIUS:
-				continue
-			var near := dist <= RADIUS
-			for group: Group in ticked:
-				if not near and group.kind != KIND_TURRET and not group.silo_door:
+	var can_native_bc: bool = not check_behind or (bc is Object and ("_hidden" in bc))
+	var nat := _ensure_native() if (native_main_trim and can_native_bc) else null
+	if nat != null:
+		var bc_hidden: Dictionary = bc._hidden if check_behind else {}
+		var bc_to_hide: Dictionary = bc._to_hide if check_behind else {}
+		var bc_to_show: Dictionary = bc._to_show if check_behind else {}
+		var use_reg: bool = tick_groups and _tick_reg_active and _tick_reg_chunks.size() == int(world.chunks.size())
+		var sel: Array
+		var sel_slots := PackedInt32Array()
+		if use_reg:
+			sel = nat.anim_tick_select_registered(focus, RADIUS, TURRET_RADIUS, delta, check_behind,
+				bc_hidden, bc_to_hide, bc_to_show)
+			sel_slots = sel[2]
+		else:
+			sel = nat.anim_tick_scan_grid(world.chunks, focus, RADIUS, TURRET_RADIUS, tick_groups,
+				check_behind, bc_hidden, bc_to_hide, bc_to_show)
+		var sel_groups: Array = sel[0]
+		var sel_kinds: PackedInt32Array = sel[1]
+		for gi in sel_groups.size():
+			var group: Group = sel_groups[gi]
+			var kind := sel_kinds[gi]
+			if use_reg and sel_slots[gi] >= 0:
+				var sl := sel_slots[gi]
+				group._look_slot = -1
+				group.look = 0.0
+				group._look_slot = sl
+			var t0 := Time.get_ticks_usec() if timing else 0
+			match kind:
+				KIND_TURRET:
+					_turrets(group, delta)
+				KIND_COLLECTOR:
+					arm_groups.append(group)
+				KIND_WORM:
+					_worms(group, focus, delta)
+				KIND_HATCH:
+					_hatch(group, delta)
+				KIND_ROBOPORT:
+					_roboport(group, delta)
+				KIND_GATE:
+					_gates(group, focus, delta)
+			if timing:
+				spent[kind] = int(spent.get(kind, 0)) + Time.get_ticks_usec() - t0
+	else:
+		var lo := Vector2i(floori((focus.x - TURRET_RADIUS) / 32.0), floori((focus.y - TURRET_RADIUS) / 32.0))
+		var hi := Vector2i(floori((focus.x + TURRET_RADIUS) / 32.0), floori((focus.y + TURRET_RADIUS) / 32.0))
+		for cy in range(lo.y, hi.y + 1):
+			for cx in range(lo.x, hi.x + 1):
+				var c := Vector2i(cx, cy)
+				if check_behind and bc.hidden(c):
 					continue
-				if group.kind < KIND_WORM or group.kind == KIND_STILL or group.kind == KIND_TIMED or group.kind == KIND_LIT or group.kind == KIND_SWITCH:
+				var cv = world.chunks.get(c)
+				if cv == null:
 					continue
-				var t0 := Time.get_ticks_usec() if timing else 0
-				match group.kind:
-					KIND_TURRET:
-						_turrets(group, delta)
-					KIND_COLLECTOR:
-						_collector(group, delta)
-					KIND_WORM:
-						_worms(group, focus, delta)
-					KIND_HATCH:
-						_hatch(group, delta)
-					KIND_ROBOPORT:
-						_roboport(group, delta)
-					KIND_GATE:
-						_gates(group, focus, delta)
-				if timing:
-					spent[group.kind] = int(spent.get(group.kind, 0)) + Time.get_ticks_usec() - t0
+				var ticked: Array = cv.anim_tick_groups if tick_groups else cv.anim_groups
+				if ticked.is_empty():
+					continue
+				var rect := Rect2(Vector2(cx, cy) * 32.0, Vector2(32.0, 32.0))
+				var dist := focus.clamp(rect.position, rect.end).distance_to(focus)
+				if dist > TURRET_RADIUS:
+					continue
+				var near := dist <= RADIUS
+				for group: Group in ticked:
+					if not near and group.kind != KIND_TURRET and not group.silo_door:
+						continue
+					if group.kind < KIND_WORM or group.kind == KIND_STILL or group.kind == KIND_TIMED or group.kind == KIND_LIT or group.kind == KIND_SWITCH:
+						continue
+					var t0 := Time.get_ticks_usec() if timing else 0
+					match group.kind:
+						KIND_TURRET:
+							_turrets(group, delta)
+						KIND_COLLECTOR:
+							arm_groups.append(group)
+						KIND_WORM:
+							_worms(group, focus, delta)
+						KIND_HATCH:
+							_hatch(group, delta)
+						KIND_ROBOPORT:
+							_roboport(group, delta)
+						KIND_GATE:
+							_gates(group, focus, delta)
+					if timing:
+						spent[group.kind] = int(spent.get(group.kind, 0)) + Time.get_ticks_usec() - t0
+	if collectors != null and not arm_groups.is_empty():
+		var t1 := Time.get_ticks_usec() if timing else 0
+		collectors.step_groups(arm_groups, delta)
+		if timing:
+			spent[KIND_COLLECTOR] = int(spent.get(KIND_COLLECTOR, 0)) + Time.get_ticks_usec() - t1
 	if timing and "prof" in world:
 		for kind in spent:
 			var key: String = PROF_KEYS[kind]
@@ -1227,8 +1599,12 @@ func _process(delta: float) -> void:
 		elif _sweep_at < 0:
 			_sweep_at = 0
 			_sweep_stage = 0
+		if _unit_sweep.is_empty():
+			_unit_sweep = _arm_units.keys() + _power_units.keys()
 	if _sweep_at >= 0:
 		sweep_some(SWEEP_USEC)
+	if not _unit_sweep.is_empty():
+		_forget_units(SWEEP_USEC)
 
 
 ## Forgets every state, wound and wound group of an entity no longer in the world, in one go
@@ -1260,6 +1636,23 @@ func sweep_some(usec: int) -> bool:
 		for k in removed:
 			turrets.call("forget", int(k))
 	return going
+
+
+## For about `usec` microseconds: drops from _arm_units and _power_units (and the latter's heat_working) the
+## entities no longer in the world, so a long game's lists don't only grow and a `ht` doesn't walk the gone.
+## One that comes back is noted again as its group is made (_place).
+func _forget_units(usec: int) -> void:
+	var start := Time.get_ticks_usec()
+	var done := 0
+	while not _unit_sweep.is_empty():
+		var unit: int = _unit_sweep.pop_back()
+		if not world.entities.has(unit):
+			_arm_units.erase(unit)
+			if _power_units.erase(unit):
+				heat_working.erase(unit)
+		done += 1
+		if done % 64 == 0 and Time.get_ticks_usec() - start >= usec:
+			return
 
 
 ## How many entity states it holds (tests and probes).
@@ -1321,6 +1714,8 @@ func _hatch(group: Group, delta: float) -> void:
 		var near: bool = movers != null and not movers.pick(at, group.reach, group.types).is_empty()
 		if group.silo_door:
 			near = _silo_open(int(group.units[i]), at, near)
+		else:
+			SoundNotes.door([group.keys[i], "hatch"], int(group.units[i]), near, base.origin, "ho", "hc")
 		open_flags[i] = 1 if near else 0
 	var part := group.part
 	var mm_rid: MultiMesh = group.mm
@@ -1367,27 +1762,14 @@ func _turrets(group: Group, delta: float) -> void:
 		_draw_at(group, i, base * xf)
 
 
-## An asteroid collector's arm: its head, fingers and links where collectors.gd has them.
-func _collector(group: Group, delta: float) -> void:
-	if collectors == null:
-		return
-	if collectors.has_method(&"step_group"):
-		collectors.step_group(group, delta)
-		return
-	var part := group.part
-	for i in group.keys.size():
-		var base := group.bases[i]
-		var xf: Transform3D = collectors.call("part_transform", int(group.units[i]), part, base, delta,
-			group.customs[i])
-		_draw_at(group, i, base * xf)
-
-
-## Roboport doors and charging lights, logistic chests' hatches: open and lit while a robot is
-## near (movers.gd).
+## Roboport doors, open while a robot lands or starts, their charging lights, lit while one charges, and logistic
+## chests' hatches, open while one takes or brings (movers.gd robot_at_work).
 func _roboport(group: Group, delta: float) -> void:
 	if not _looks(group, delta):
 		return
 	var asks := movers != null and movers.has_method("robot_near")
+	var works := not robot_doors_near and movers != null and movers.has_method("robot_at_work")
+	var own := HATCH_OWN if group.part.kind.begins_with("hatch_") else ROBOPORT_OWN
 	var n := group.keys.size()
 	var near_flags := PackedByteArray()
 	near_flags.resize(n)
@@ -1395,7 +1777,14 @@ func _roboport(group: Group, delta: float) -> void:
 	looked_now.resize(n)
 	for i in n:
 		looked_now[i] = 1
-		near_flags[i] = 1 if (asks and movers.robot_near(group.bases[i].origin, group.reach)) else 0
+		if works:
+			near_flags[i] = 1 if movers.robot_at_work(group.bases[i].origin, group.reach, own, group.part.kind == "charge") else 0
+		else:
+			near_flags[i] = 1 if (asks and movers.robot_near(group.bases[i].origin, group.reach)) else 0
+		if group.part.kind == "door_n":
+			SoundNotes.door([group.keys[i], "door"], int(group.units[i]), near_flags[i] == 1, group.bases[i].origin, "op", "cl")
+		elif group.part.kind == "hatch_e":
+			SoundNotes.door([group.keys[i], "hatch"], int(group.units[i]), near_flags[i] == 1, group.bases[i].origin, "rd", "")
 	var part := group.part
 	var mm_rid: MultiMesh = group.mm
 	var working_dict: Dictionary = world.working if world != null else {}
@@ -1489,6 +1878,12 @@ func _worms(group: Group, focus: Vector2, delta: float) -> void:
 			if t != null:
 				targets[u] = t
 	var mm_rid: MultiMesh = group.mm
-	group.customs = _ensure_native().anim_step_worms(group.keys, group.units, group.bases,
+	var nat := _ensure_native()
+	if nat.has_method(&"anim_worm_states"):
+		var told: Variant = world.get("machine_state") if worm_rise and world != null else null
+		nat.anim_worm_states(told if told is Dictionary else {})
+	group.customs = nat.anim_step_worms(group.keys, group.units, group.bases,
 		group.drawn, group.customs, mm_rid, focus, float(ranges[1]), float(ranges[2]),
 		_worm_override, delta, reported, targets, _wounds)
+	for i in group.units.size():
+		SoundNotes.worm(int(group.units[i]), group.customs[i].a, group.bases[i].origin)

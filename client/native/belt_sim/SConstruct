@@ -4,6 +4,7 @@
 #   scons target=template_release        (from a shell with MSVC's vcvars64; build.bat does that)
 import atexit
 import os
+import sys
 import time
 
 # godot_cpp=<dir>: a godot-cpp built elsewhere (another worktree's copy; it is 6.5 GB built).
@@ -107,7 +108,25 @@ else:
 	lib_env.Append(CCFLAGS=["-ffp-contract=off"])
 if env["platform"] == "windows":
 	lib_env.Append(LIBS=["ws2_32"])  # UdpSocketNative (udp_socket_native.cpp)
-sources = Glob("src/*.cpp")
+elif env["platform"] == "linux":
+	# Never taken out of memory once it is loaded. godot-cpp keeps the name of every class in a static object, and each
+	# leaves its destructor with the program for the end. Unloading should take those back, but that is in a start file
+	# (crtbeginS.o) which Zig doesn't link: Godot unloaded the library, and the program then ran them where it had been
+	# and died with signal 11 after every normal end. Now they run with the library still there; Godot's StringName does
+	# nothing by then. tools/release/native_check.py refuses a Linux library without the mark. (Windows and macOS run a
+	# library's destructors when they unload it by themselves.)
+	lib_env.Append(LINKFLAGS=["-Wl,-z,nodelete"])
+# The mark of the sources, in a generated file the library keeps (register_types.cpp points at it): tools/release/native_check.py
+# refuses a library whose mark isn't that of the sources beside it, so package.py never ships an old one.
+sys.path.insert(0, os.path.join(Dir("#").abspath, "..", "..", "..", "tools", "release"))
+import native_check
+
+mark_file = os.path.join(Dir("#").abspath, "source_mark.gen.cpp")
+mark_text = 'extern "C" const char zenith_source_mark[] = "%s";\n' % native_check.source_mark(os.path.join(Dir("#").abspath, "src"))
+if not os.path.isfile(mark_file) or open(mark_file).read() != mark_text:
+	with open(mark_file, "w") as f:
+		f.write(mark_text)
+sources = Glob("src/*.cpp") + [File("source_mark.gen.cpp")]
 name = "belt_sim{}{}".format(env["suffix"], env["SHLIBSUFFIX"])
 library = lib_env.SharedLibrary("../bin/" + name, source=sources)
 Default(library)

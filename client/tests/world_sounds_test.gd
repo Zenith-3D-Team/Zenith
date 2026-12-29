@@ -113,6 +113,7 @@ func _run() -> void:
 	check(not WorldSounds.has_list and what(WorldSounds.mined_choice(tree)) == "core/sound/mining-wood",
 		"an older bridge: a tree's mined sound as before (the swing)")
 	check(what(WorldSounds.build_choice(asm, false, 0, 0, 0)) == "build_large", "a 3x3 builds large by default thresholds")
+	check(what(WorldSounds.build_choice(asm, false, 0, 0, 0, true)) == "build_animated_large", "a space platform builds it with its animation's sound")
 
 	# 2. The bridge's lists.
 	var msg := {"t": "eprops", "l": [

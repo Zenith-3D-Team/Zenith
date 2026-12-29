@@ -90,6 +90,23 @@ local function sig_id_name(sig)
   return nil
 end
 
+-- `sg`'s [type, quality? (not normal)] of a signal (its type is nil for an item).
+local function sig_kind(sig)
+  return { tostring(try_field(sig, "type") or "item"), quality_name(try_field(sig, "quality")) }
+end
+
+-- A signal's name into out[key], what else it is into out.sg[key]. True when there is one.
+local function put_signal(out, key, sig)
+  local name = sig_id_name(sig)
+  if not name then
+    return false
+  end
+  out[key] = name
+  out.sg = out.sg or {}
+  out.sg[key] = sig_kind(sig)
+  return true
+end
+
 local function invert_define(tbl)
   local out = {}
   if type(tbl) == "table" then
@@ -182,18 +199,12 @@ local function compact_cond(c)
     return nil
   end
   local out = {}
-  local fs = sig_id_name(try_field(c, "first_signal"))
-  if fs then
-    out.s1 = fs
-  end
+  put_signal(out, "s1", try_field(c, "first_signal"))
   local cmp = try_field(c, "comparator")
   if type(cmp) == "string" and cmp ~= "" then
     out.cmp = cmp
   end
-  local ss = sig_id_name(try_field(c, "second_signal"))
-  if ss then
-    out.s2 = ss
-  else
+  if not put_signal(out, "s2", try_field(c, "second_signal")) then
     local cv = try_field(c, "constant")
     if type(cv) == "number" then
       out.c = math.floor(cv)
@@ -571,22 +582,14 @@ local function fill_combinator(msg, e)
       return
     end
     local cb = { k = "a", op = tostring(try_field(p, "operation") or "+") }
-    local s1 = sig_id_name(try_field(p, "first_signal"))
-    if s1 then
-      cb.s1 = s1
-    else
+    if not put_signal(cb, "s1", try_field(p, "first_signal")) then
       cb.c1 = math.floor(tonumber(try_field(p, "first_constant")) or 0)
     end
-    local s2 = sig_id_name(try_field(p, "second_signal"))
-    if s2 then
-      cb.s2 = s2
-    else
+    if not put_signal(cb, "s2", try_field(p, "second_signal")) then
       cb.c2 = math.floor(tonumber(try_field(p, "second_constant")) or 0)
     end
     local osig = try_field(p, "output_signal")
-    local oname = sig_id_name(osig)
-    if oname then
-      cb.out = oname
+    if put_signal(cb, "out", osig) then
       local rwire = try_field(try_field(defines, "wire_connector_id"), "combinator_output_red")
       local gwire = try_field(try_field(defines, "wire_connector_id"), "combinator_output_green")
       local ov = 0
@@ -616,9 +619,7 @@ local function fill_combinator(msg, e)
     if type(outs) == "table" and #outs > 0 then
       cb.on = #outs
       local o1 = outs[1]
-      local oname = sig_id_name(try_field(o1, "signal"))
-      if oname then
-        cb.o = oname
+      if put_signal(cb, "o", try_field(o1, "signal")) then
         cb.cp = try_field(o1, "copy_count_from_input") == false and 0 or 1
       end
     end
@@ -639,16 +640,11 @@ local function fill_combinator(msg, e)
     if type(sm) == "boolean" then
       cb.max = sm and 1 or 0
     end
-    local isig = sig_id_name(try_field(p, "index_signal"))
-    if isig then
-      cb.s1 = isig
-    elseif type(try_field(p, "index_constant")) == "number" then
+    if not put_signal(cb, "s1", try_field(p, "index_signal"))
+        and type(try_field(p, "index_constant")) == "number" then
       cb.c1 = math.floor(p.index_constant)
     end
-    local csig = sig_id_name(try_field(p, "count_signal"))
-    if csig then
-      cb.out = csig
-    end
+    put_signal(cb, "out", try_field(p, "count_signal"))
     local ru = try_field(p, "random_update_interval")
     if type(ru) == "number" and ru > 0 then
       cb.c1 = math.floor(ru)
@@ -657,7 +653,7 @@ local function fill_combinator(msg, e)
   elseif etype == "constant-combinator" then
     local enabled = try_field(b, "enabled")
     local cb = { k = "c", on = (enabled == false) and 0 or 1, n = 0 }
-    local list = {}
+    local list, kinds = {}, {}
     local scount = try_field(b, "sections_count") or 0
     for si = 1, math.min(scount, 8) do
       local sec = try_call1(b, "get_section", si)
@@ -685,6 +681,7 @@ local function fill_combinator(msg, e)
                   row[3] = qn
                 end
                 list[#list + 1] = row
+                kinds[#kinds + 1] = sig_kind(val)
               end
             end
           end
@@ -693,6 +690,7 @@ local function fill_combinator(msg, e)
     end
     if #list > 0 then
       cb.s = list
+      cb.sg = { s = kinds }
     end
     msg.cb = cb
   end
@@ -712,6 +710,13 @@ end
 
 function M.fill(msg, e, proto, _caps)
   local etype = e.type
+  -- The heat of what holds heat (modules.lua's `temp`, whole degrees) in hundredths, as the window has it (gui tc).
+  if msg.temp then
+    local t = try_field(e, "temperature")
+    if type(t) == "number" then
+      msg.tc = round(t * 100)
+    end
+  end
   if etype == "assembling-machine" or etype == "furnace" then
     fill_crafter(msg, e)
   elseif etype == "rocket-silo" then
@@ -886,10 +891,7 @@ function M.fill(msg, e, proto, _caps)
     if type(txt) == "string" and txt ~= "" then
       dp.text = string.sub(txt, 1, 80)
     end
-    local icon = sig_id_name(try_field(e, "display_panel_icon"))
-    if icon then
-      dp.icon = icon
-    end
+    put_signal(dp, "icon", try_field(e, "display_panel_icon"))
     if try_field(e, "display_panel_always_show") == true then
       dp.show = 1
     end
@@ -919,10 +921,7 @@ function M.fill(msg, e, proto, _caps)
       if try_field(ap, "show_alert") == true then
         spk.show = 1
       end
-      local icon = sig_id_name(try_field(ap, "icon_signal_id"))
-      if icon then
-        spk.icon = icon
-      end
+      put_signal(spk, "icon", try_field(ap, "icon_signal_id"))
       local amsg = try_field(ap, "alert_message")
       if type(amsg) == "string" and amsg ~= "" then
         spk.msg = string.sub(amsg, 1, 60)

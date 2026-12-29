@@ -6,6 +6,7 @@
 local transport = require("scripts.transport")
 local puppet = require("scripts.puppet")
 local world = require("scripts.world")
+local teams = require("scripts.map_teams")
 
 local M = {}
 
@@ -38,24 +39,41 @@ local function armor_of(c)
   return (stack and stack.valid_for_read and stack.name) or ""
 end
 
+-- Where a player stands: their character's surface and place, else their own.
+local function whereabouts(p, c)
+  local on = (c and c.valid and c.surface) or get(p, "physical_surface") or get(p, "surface")
+  local pos = (c and c.valid and c.position) or get(p, "physical_position") or get(p, "position")
+  return on, pos
+end
+
+-- (map_teams.lua) A player of another team where the client's force can't see them.
+local function out_of_sight(p, c)
+  if not teams.on() or not teams.other(p) then
+    return false
+  end
+  local on, pos = whereabouts(p, c)
+  return not (on and pos) or teams.dark(on, pos)
+end
+
 -- [index, name, connected 0/1, r, g, b, character unit (0: none), surface name, admin 0/1,
 -- afk ticks, tag, armour] per player, and which of them the client plays (0: the bridge's own
--- character).
+-- character). Surface and armour are "" for another team's player out of sight.
 local function player_list()
   local list = {}
   for _, p in pairs(game.players) do
     local color = get(p, "color") or {}
     local c = get(p, "character")
     local surface = get(p, "physical_surface") or get(p, "surface")
+    local hidden = out_of_sight(p, c)
     list[#list + 1] = {
       p.index, p.name, p.connected and 1 or 0,
       byte(color.r or color[1]), byte(color.g or color[2]), byte(color.b or color[3]),
       (c and c.valid and c.unit_number) or 0,
-      surface and surface.name or "",
+      surface and not hidden and surface.name or "",
       get(p, "admin") and 1 or 0,
       math.floor(tonumber(get(p, "afk_time")) or 0),
       tostring(get(p, "tag") or ""),
-      armor_of(c),
+      hidden and "" or armor_of(c),
     }
   end
   local c = puppet.get()
@@ -80,12 +98,13 @@ local function tick_list()
     return
   end
   s.pl_sig, s.pl_tick = sig, game.tick
-  transport.send_now({ t = "pl", me = me, u = unit, l = list })
+  transport.send_list(transport.send_now, { t = "pl", me = me, u = unit }, list)
 end
 
 -- [index, x, y (1/256 tile), direction] of each connected player but the client's own, on the
 -- surface the client's world shows (world.surface), with that surface's index: Factorio's map and
--- minimap draw the other players where they are, however far away.
+-- minimap draw the other players where they are, however far away. Another team's only in sight, and with
+-- several teams none a script took off the map (LuaPlayer.show_on_map).
 local function positions(me)
   local surface = world.surface()
   local list = {}
@@ -95,9 +114,9 @@ local function positions(me)
   for _, p in pairs(game.players) do
     if p.connected and p.index ~= me then
       local c = get(p, "character")
-      local on = (c and c.valid and c.surface) or get(p, "physical_surface") or get(p, "surface")
-      local pos = (c and c.valid and c.position) or get(p, "physical_position") or get(p, "position")
-      if on and on.index == surface.index and pos then
+      local on, pos = whereabouts(p, c)
+      if on and on.index == surface.index and pos and not out_of_sight(p, c)
+          and not (teams.on() and get(p, "show_on_map") == false) then
         list[#list + 1] = { p.index, math.floor((pos.x or pos[1] or 0) * 256 + 0.5), math.floor((pos.y or pos[2] or 0) * 256 + 0.5),
           (c and c.valid and tonumber(get(c, "direction"))) or 0 }
       end

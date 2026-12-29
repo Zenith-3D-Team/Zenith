@@ -20,6 +20,7 @@ extends RefCounted
 const SoundBank := preload("res://scripts/fx/sound_bank.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
 const Switches := preload("res://scripts/switches.gd")
+const SoundNotes := preload("res://scripts/fx/sound_notes.gd")
 
 static var on := Switches.on("--combat-sounds-extra")
 
@@ -106,7 +107,7 @@ func stream_start(name: String, from: Vector3) -> void:
 		var start := {"small": "spitter-spit-start", "medium": "spitter-spit-start-mid", "big": "spitter-spit-start-big",
 			"behemoth": "spitter-spit-start-behemoth"}
 		_play(CREATURES + str(start[size]), from, "Enemies", 0.35)
-	elif name.begins_with("acid-stream-worm-"):
+	elif name.begins_with("acid-stream-worm-") and not SoundNotes.plays("at"):  # event_sounds.gd: as it rears
 		if _due("worm %d %d" % [roundi(from.x), roundi(from.z)], WORM_ROAR_MSEC):
 			_play(CREATURES + ("worm-roar-big" if size in ["big", "behemoth"] else "worm-roar"), from, "Enemies", 0.5, 2.0)
 

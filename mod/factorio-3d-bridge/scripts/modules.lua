@@ -16,10 +16,12 @@ local entity_ui = require("scripts.entity_ui")
 local puppet = require("scripts.puppet")
 local transport = require("scripts.transport")
 local world = require("scripts.world")
+local teams = require("scripts.map_teams")
 local alt_mode = require("scripts.alt_mode")
 local pipelines = require("scripts.pipelines")
 local perf = require("scripts.perf")
 local hover_details = require("scripts.hover_details")
+local products = require("scripts.products")
 
 local M = {}
 
@@ -106,6 +108,16 @@ local function sync_caps_epoch()
   caps_tick = tick
 end
 
+local function round(v)
+  return math.floor(v + 0.5)
+end
+
+-- Where a prototype's temperatures stand: a heat pipe, reactor or heat interface has a heat buffer, a machine that runs
+-- on heat (the heat exchanger) a heat energy source.
+local function heat_prototype(proto)
+  return proto and (try_field(proto, "heat_buffer_prototype") or try_field(proto, "heat_energy_source_prototype"))
+end
+
 local function get_proto_caps(e)
   sync_caps_epoch()
   local proto = try_field(e, "prototype")
@@ -118,7 +130,7 @@ local function get_proto_caps(e)
   local esrc = proto and try_field(proto, "electric_energy_source_prototype")
   local priority = esrc and try_field(esrc, "usage_priority") or ""
   local electric_input = esrc ~= nil and (priority:find("input", 1, true) ~= nil or priority == "lamp")
-  local heat_proto = proto and try_field(proto, "heat_buffer_prototype")
+  local heat_proto = heat_prototype(proto)
   local min_temp = heat_proto and try_field(heat_proto, "min_working_temperature") or nil
   local has_burner = (proto and try_field(proto, "burner_prototype") ~= nil) or (not electric_input)
   local caps = {
@@ -155,10 +167,6 @@ function M.effects_of(e)
   return any and out or nil
 end
 
-local function round(v)
-  return math.floor(v + 0.5)
-end
-
 -- What Factorio's entity info shows under "Consumes electricity" (H20) for something that draws
 -- power: {e (joules in its buffer), b (the buffer's size: the Electricity bar is e / b), mx (Max.
 -- consumption: the most it uses with its modules and beacons, plus its drain, in watts), mn (Min.
@@ -187,6 +195,9 @@ end
 -- hovered): [x, y, ...] in 1/256 tiles, from LuaLogisticCell.neighbours, so the game's own rule
 -- decides; nil when it has no cell.
 function M.roboport_links(e)
+  if not teams.own(e) then
+    return nil -- another team's network isn't the player's to see
+  end
   local cell = try(function() return e.logistic_cell end)
   local near = cell and try(function() return cell.neighbours end)
   if type(near) ~= "table" then
@@ -199,6 +210,23 @@ function M.roboport_links(e)
       out[#out + 1] = world.fixed(owner.position.x)
       out[#out + 1] = world.fixed(owner.position.y)
     end
+  end
+  return out
+end
+
+-- A logistic chest's network, for the coverage shown while it is hovered: its nearest roboport ([x, y, ...]
+-- as M.roboport_links), then the ones that one links to (the client follows the links from there, so a big
+-- network's cells aren't all read). nil outside any network and for another team's.
+function M.chest_roboports(e)
+  local net = teams.own(e) and try(function() return e.logistic_network end)
+  local cell = net and try(function() return net.find_cell_closest_to(e.position) end)
+  local port = cell and try(function() return cell.owner end)
+  if not (port and port.valid and port.type == "roboport") then
+    return nil
+  end
+  local out = { world.fixed(port.position.x), world.fixed(port.position.y) }
+  for _, v in ipairs(M.roboport_links(port) or {}) do
+    out[#out + 1] = v
   end
   return out
 end
@@ -696,7 +724,7 @@ local function entity_details(msg, e, caps)
   if not caps or caps.has_heat then
     local temp = try_field(e, "temperature")
     if type(temp) == "number" then
-      local hbp = proto and try_field(proto, "heat_buffer_prototype")
+      local hbp = heat_prototype(proto)
       local tmax = hbp and try_field(hbp, "max_temperature") or 0
       local row = { round(temp), math.max(0, round(type(tmax) == "number" and tmax or 0)) }
       if caps and caps.min_temp then
@@ -802,13 +830,7 @@ local function machine_progress(msg, e)
         end
         local prod = math.max(0, try(function() return e.productivity_bonus end) or 0)
         for _, p in ipairs((mp and mp.products) or {}) do
-          local amount = p.amount
-          if not amount and p.amount_min then
-            amount = (p.amount_min + (p.amount_max or p.amount_min)) / 2
-          end
-          amount = amount or 1
-          local each = amount * yield * (1 + prod) * (p.probability or 1)
-          io_o[#io_o + 1] = { p.type or "item", p.name, math.max(0, round(each * (speed / mtime) * 1000)) }
+          io_o[#io_o + 1] = products.rate(p, yield * speed / mtime, prod)
         end
         if #io_i > 0 or #io_o > 0 then
           msg.io = { i = io_i, o = io_o }
@@ -896,10 +918,11 @@ end
 
 -- What a crafting machine takes and makes a second, running flat out at its speed now (J15: Factorio's
 -- entity info lists a machine's ingredients and products per second): {i = [[type, name, thousandths
--- a second], ...], o = [...]}, nil without a recipe (a furnace's last one counts, as its Alt-mode icon).
+-- a second], ...], o = [... each with its chance as a fourth value when it isn't certain]}, nil without a recipe (a
+-- furnace's last one counts, as its Alt-mode icon).
 -- The crafting speed has its modules' and beacons' speed in it; each product gains the machine's
 -- productivity (modules, beacons, the recipe's research), up to the recipe's cap, except the part
--- ignored_by_productivity, and counts at its probability, with extra_count_fraction.
+-- ignored_by_productivity, and counts at its chance, with extra_count_fraction (products.lua).
 function M.rates(e, recipe, energy, speed)
   if not CRAFTERS[e.type] then
     return nil
@@ -928,14 +951,7 @@ function M.rates(e, recipe, energy, speed)
     i[#i + 1] = { x.type or "item", x.name, per_second(x.amount or 0) }
   end
   for _, x in ipairs(try_field(recipe, "products") or {}) do
-    local amount = x.amount
-    if not amount and x.amount_min then
-      amount = (x.amount_min + (x.amount_max or x.amount_min)) / 2
-    end
-    amount = amount or 0
-    local boosted = math.max(0, amount - (x.ignored_by_productivity or 0))
-    local each = (amount + (x.extra_count_fraction or 0) + boosted * prod) * (x.probability or 1)
-    o[#o + 1] = { x.type or "item", x.name, per_second(each) }
+    o[#o + 1] = products.rate(x, crafts, prod)
   end
   if #i == 0 and #o == 0 then
     return nil
@@ -949,7 +965,7 @@ end
 -- distribution effectivity, as 2.1.23 reports it), m? (its modules
 -- [[name, count, quality?], ...]), b? (beacons reaching a machine), n? (machines a beacon reaches),
 -- de? (a beacon's distribution effectivity, thousandths), el? (its electricity, M.electricity),
--- rn? (a roboport's links to other roboports, M.roboport_links), ln? (a roboport's or logistic
+-- rn? (a roboport's links to other roboports, M.roboport_links; a logistic chest's roboports, M.chest_roboports), ln? (a roboport's or logistic
 -- chest's logistic network, filter or active requests), inv? (what is inside,
 -- M.hover_inventories), reason? finished? last? hp? maxhp? (a crafter's status, count, last player
 -- and health), pr? ps? (its progress and rate), bn? (the burning fuel left,
@@ -1221,6 +1237,8 @@ function M.hover(cmd)
     local fcount = try_field(e, "fluids_count") or 0
     if etype == "roboport" then
       msg.rn = M.roboport_links(e)
+    elseif etype == "logistic-container" then
+      msg.rn = M.chest_roboports(e)
     elseif ROLLING_STOCK[etype] and perf.on("train_hover_all") then
       local train = try_field(e, "train")
       if train and try_field(train, "valid") then
@@ -1328,8 +1346,119 @@ local function holder(e)
   return proxy and proxy.valid and proxy or nil
 end
 
--- The insert plan as {name, quality, inventory, stack (0-based)} rows, one per item.
-local function rows_of(plans)
+-- Maps a screen inventory role to (defines.inventory index, LuaInventory or nil) for `e` (incl. ghosts).
+local ROLE_DEFINES = {
+  chest = { "chest", "hub_main", "cargo_landing_pad_main" },
+  input = { "assembling_machine_input", "furnace_source", "lab_input", "crafter_input" },
+  output = { "assembling_machine_output", "furnace_result", "crafter_output" },
+  fuel = { "fuel" },
+  burnt = { "burnt_result" },
+  turret_ammo = { "turret_ammo" },
+  car_ammo = { "car_ammo", "spider_ammo", "artillery_wagon_ammo" },
+  ammo = { "turret_ammo", "car_ammo", "spider_ammo", "artillery_wagon_ammo" },
+  trunk = { "car_trunk", "spider_trunk" },
+  cargo = { "cargo_wagon" },
+  robots = { "roboport_robot" },
+  repair = { "roboport_material" },
+  rocket = { "rocket_silo_rocket" },
+}
+
+-- The trash slots' inventory is by entity type: the numbers are each type's own (hub_trash's is a spidertron's trunk
+-- and a silo's input).
+local TRASH_DEFINES = {
+  ["space-platform-hub"] = "hub_trash", ["cargo-landing-pad"] = "cargo_landing_pad_trash",
+  ["logistic-container"] = "logistic_container_trash", ["spider-vehicle"] = "spider_trash",
+  ["rocket-silo"] = "rocket_silo_trash",
+}
+
+local function role_inventory_index(e, role, list)
+  local r = (role and role ~= "") and role or "modules"
+  local proto = e.type == "entity-ghost" and e.ghost_prototype or e.prototype
+  if r == "modules" then
+    return inventory_index(e, proto), (e.type ~= "entity-ghost" and try(function() return e.get_module_inventory() end) or nil)
+  end
+  if list then
+    for _, pair in ipairs(list) do
+      if pair[1] == r and pair[2] then
+        local idx = try(function() return pair[2].index end)
+        if idx then
+          return idx, pair[2]
+        end
+      end
+    end
+  end
+  if e.type ~= "entity-ghost" then
+    if r == "fuel" then
+      local inv = try(function() return e.get_fuel_inventory() end)
+      if inv then
+        return inv.index, inv
+      end
+    elseif r == "input" then
+      for _, name in ipairs({ "assembling_machine_input", "furnace_source", "lab_input", "crafter_input" }) do
+        local idx = try(function() return defines.inventory[name] end)
+        local inv = idx and try(function() return e.get_inventory(idx) end) or nil
+        if inv then
+          return idx, inv
+        end
+      end
+    elseif r == "chest" then
+      for _, name in ipairs({ "hub_main", "cargo_landing_pad_main", "chest" }) do
+        local idx = try(function() return defines.inventory[name] end)
+        local inv = idx and try(function() return e.get_inventory(idx) end) or nil
+        if inv then
+          return idx, inv
+        end
+      end
+    end
+  end
+  for _, name in ipairs(r == "trash" and { TRASH_DEFINES[e.type] } or ROLE_DEFINES[r] or {}) do
+    local idx = try(function() return defines.inventory[name] end)
+    if idx then
+      local inv = e.type ~= "entity-ghost" and try(function() return e.get_inventory(idx) end) or nil
+      if e.type == "entity-ghost" or inv then
+        return idx, inv
+      end
+    end
+  end
+  return nil, nil
+end
+
+local function role_refusal(role, item, proto, e)
+  if role == "modules" then
+    return refusal(item, proto, e)
+  end
+  if role == "output" or role == "burnt" then
+    return "Can't put that there" -- these slots only give, as for a move by hand (inventory.lua, READ_ONLY)
+  end
+  if role == "fuel" then
+    local fv = try(function() return item.fuel_value end) or 0
+    if fv <= 0 then
+      return "That isn't fuel"
+    end
+  elseif role == "turret_ammo" or role == "car_ammo" or role == "ammo" then
+    if item.type ~= "ammo" then
+      return "That isn't ammo"
+    end
+  elseif role == "robots" then
+    if item.type ~= "item" or not (item.place_result and (item.place_result.type == "construction-robot" or item.place_result.type == "logistic-robot")) then
+      local is_bot = try(function()
+        local pr = item.place_result
+        return pr and (pr.type == "construction-robot" or pr.type == "logistic-robot")
+      end)
+      if not is_bot then
+        return "Only robots go there"
+      end
+    end
+  elseif role == "repair" then
+    if item.type ~= "repair-tool" then
+      return "Only repair packs go there"
+    end
+  end
+  return nil
+end
+
+-- Reads insert_plan or removal_plan as {name, quality, inventory, stack (0-based), count} entries.
+local function entries_of(plans)
   local rows = {}
   for _, plan in pairs(plans or {}) do
     local id = plan.id or {}
@@ -1339,15 +1468,33 @@ local function rows_of(plans)
       quality = quality and quality.name or "normal"
     end
     for _, at in pairs(plan.items and plan.items.in_inventory or {}) do
-      for _ = 1, at.count or 1 do
-        rows[#rows + 1] = { name, quality, at.inventory, at.stack }
-      end
+      local cnt = math.max(1, math.floor(tonumber(at.count) or 1))
+      rows[#rows + 1] = { name, quality, at.inventory, at.stack, cnt }
     end
   end
   return rows
 end
 
-local function plans_of(rows)
+-- The equipment part of insert_plan or removal_plan: {name, quality, count} for each plan with a `grid_count` (what is
+-- to go into, or come out of, a vehicle's equipment grid). It has no slot, so entries_of leaves it out.
+local function grid_entries_of(plans)
+  local rows = {}
+  for _, plan in pairs(plans or {}) do
+    local count = math.floor(tonumber(plan.items and plan.items.grid_count) or 0)
+    if count > 0 then
+      local id = plan.id or {}
+      local quality = id.quality
+      if type(quality) ~= "string" then
+        quality = quality and quality.name or "normal"
+      end
+      rows[#rows + 1] = { id.name, quality, count }
+    end
+  end
+  return rows
+end
+
+-- The plans for these slot entries and, beside them, the equipment entries (grid_entries_of).
+local function plans_of(rows, grid_rows)
   local plans, by = {}, {}
   for _, r in ipairs(rows) do
     local key = r[1] .. "/" .. r[2]
@@ -1358,27 +1505,62 @@ local function plans_of(rows)
       plans[#plans + 1] = plan
     end
     local list = plan.items.in_inventory
-    list[#list + 1] = { inventory = r[3], stack = r[4], count = 1 }
+    list[#list + 1] = { inventory = r[3], stack = r[4], count = math.max(1, math.floor(tonumber(r[5]) or 1)) }
+  end
+  for _, r in ipairs(grid_rows) do
+    local key = r[1] .. "/" .. r[2]
+    local plan = by[key]
+    if not plan then
+      plan = { id = { name = r[1], quality = r[2] }, items = {} }
+      by[key] = plan
+      plans[#plans + 1] = plan
+    end
+    plan.items.grid_count = (plan.items.grid_count or 0) + r[3]
   end
   return plans
 end
 
 local function read(e)
   local h = holder(e)
-  return h and rows_of(try(function() return h.insert_plan end)) or {}
+  return h and entries_of(try(function() return h.insert_plan end)) or {}
 end
 
-local function write(c, e, rows)
+local function read_removal(e)
   local h = holder(e)
-  local plans = plans_of(rows)
+  return h and entries_of(try(function() return h.removal_plan end)) or {}
+end
+
+-- Writes the slot entries. Both plans are written whole, so the equipment still asked for (a vehicle built from a
+-- blueprint) is read here and goes back in with them: a slot's request changes nothing about it, and a proxy that
+-- waits only for equipment stays.
+local function write(c, e, ins_rows, rem_rows)
+  local h = holder(e)
+  local ins_grid = grid_entries_of(h and try(function() return h.insert_plan end))
+  local rem_grid = grid_entries_of(h and try(function() return h.removal_plan end))
+  local ins_plans = plans_of(ins_rows or {}, ins_grid)
+  local rem_plans = plans_of(rem_rows ~= nil and rem_rows or read_removal(e), rem_grid)
   if h then
-    if #plans == 0 and h ~= e then
+    if #ins_plans == 0 and #rem_plans == 0 and h ~= e then
       h.destroy()
     else
-      h.insert_plan = plans
+      -- The plan with something in it first, so the proxy never has two empty plans in between.
+      if #rem_plans > 0 then
+        pcall(function() h.removal_plan = rem_plans end)
+        h.insert_plan = ins_plans
+      else
+        h.insert_plan = ins_plans
+        pcall(function() h.removal_plan = rem_plans end)
+      end
     end
-  elseif #plans > 0 then
-    e.surface.create_entity({ name = "item-request-proxy", position = e.position, force = e.force, target = e, modules = plans })
+  elseif #ins_plans > 0 or #rem_plans > 0 then
+    local spec = { name = "item-request-proxy", position = e.position, force = e.force, target = e, modules = ins_plans }
+    if #rem_plans > 0 then
+      spec.removal_plan = rem_plans
+    end
+    local proxy = e.surface.create_entity(spec)
+    if proxy and proxy.valid and #rem_plans > 0 then
+      pcall(function() proxy.removal_plan = rem_plans end)
+    end
   end
   local sc = storage.f3d.screen
   if sc and sc.entity == e then
@@ -1407,6 +1589,48 @@ function M.slots(e)
   return any and out or nil
 end
 
+-- For the machine screen (`gui` irq / rrq): pending insert & removal plans across all roles.
+function M.all_requests(e, list)
+  local ins = read(e)
+  local rem = read_removal(e)
+  if #ins == 0 and #rem == 0 then
+    return nil, nil
+  end
+  local by_idx = {}
+  for _, pair in ipairs(list or {}) do
+    local idx = try(function() return pair[2].index end)
+    if idx then
+      by_idx[idx] = pair[1]
+    end
+  end
+  local proto = e.type == "entity-ghost" and e.ghost_prototype or e.prototype
+  local mod_idx = inventory_index(e, proto)
+  if mod_idx and not by_idx[mod_idx] then
+    by_idx[mod_idx] = "modules"
+  end
+  local irq, rrq = {}, {}
+  local any_i, any_r = false, false
+  for _, r in ipairs(ins) do
+    local role = by_idx[r[3]]
+    if role and r[4] and r[4] >= 0 then
+      local arr = irq[role] or {}
+      arr[#arr + 1] = { r[4] + 1, r[1], r[5] or 1, r[2] or "normal" }
+      irq[role] = arr
+      any_i = true
+    end
+  end
+  for _, r in ipairs(rem) do
+    local role = by_idx[r[3]]
+    if role and r[4] and r[4] >= 0 then
+      local arr = rrq[role] or {}
+      arr[#arr + 1] = { r[4] + 1, r[5] or 1 }
+      rrq[role] = arr
+      any_r = true
+    end
+  end
+  return any_i and irq or nil, any_r and rrq or nil
+end
+
 local function target(c, cmd)
   local sc = storage.f3d.screen
   if sc and sc.entity.valid and tonumber(cmd.u) == sc.unit and tonumber(cmd.u) ~= 0 then
@@ -1422,45 +1646,74 @@ function M.request(cmd)
   end
   local e = target(c, cmd)
   if not (e and e.valid) then
-    return puppet.refuse_any("Nothing there to put modules in")
+    return puppet.refuse_any("Nothing there to request into")
   end
   if e.force ~= c.force then
     return puppet.refuse_any("That belongs to another force")
   end
+  local role = (type(cmd.role) == "string" and cmd.role ~= "") and cmd.role or "modules"
   local ghost = e.type == "entity-ghost"
   local proto = ghost and e.ghost_prototype or e.prototype
-  local index = inventory_index(e, proto)
-  local n = slot_count(proto)
+  local index, inv = role_inventory_index(e, role)
+  local n = role == "modules" and slot_count(proto) or (inv and #inv or 0)
   if not index or n == 0 then
-    return puppet.refuse_any("That has no module slots")
+    return puppet.refuse_any(role == "modules" and "That has no module slots" or "That has no such inventory")
   end
   local slot = tonumber(cmd.s) and math.floor(tonumber(cmd.s)) - 1 or nil
   if slot and (slot < 0 or slot >= n) then
     return
   end
-  local rows = read(e)
+  local ins_rows = read(e)
+  local rem_rows = read_removal(e)
   if cmd.clr == 1 then
-    local kept = {}
-    for _, r in ipairs(rows) do
+    local kept_i, kept_r = {}, {}
+    for _, r in ipairs(ins_rows) do
       if not (r[3] == index and (slot == nil or r[4] == slot)) then
-        kept[#kept + 1] = r
+        kept_i[#kept_i + 1] = r
       end
     end
-    return write(c, e, kept)
+    for _, r in ipairs(rem_rows) do
+      if not (r[3] == index and (slot == nil or r[4] == slot)) then
+        kept_r[#kept_r + 1] = r
+      end
+    end
+    return write(c, e, kept_i, kept_r)
+  end
+  if cmd.rm == 1 then
+    if not inv or not slot then
+      return
+    end
+    local st = inv[slot + 1]
+    if not (st and st.valid_for_read) then
+      return
+    end
+    local kept_r, found = {}, false
+    for _, r in ipairs(rem_rows) do
+      if r[3] == index and r[4] == slot then
+        found = true
+      else
+        kept_r[#kept_r + 1] = r
+      end
+    end
+    if not found then
+      local q = try(function() return st.quality.name end) or "normal"
+      kept_r[#kept_r + 1] = { st.name, q, index, slot, st.count }
+    end
+    return write(c, e, ins_rows, kept_r)
   end
   local item = prototypes.item[tostring(cmd.item or "")]
   if not item then
     return
   end
-  local why = refusal(item, proto, e)
+  local why = role_refusal(role, item, proto, e)
   if why then
     return puppet.refuse_any(why)
   end
   local quality = type(cmd.q) == "string" and prototypes.quality[cmd.q] and cmd.q or "normal"
-  local stack = { name = item.name, count = 1, quality = quality }
-  local inv = not ghost and try(function() return e.get_module_inventory() end)
-  -- Within the character's reach, on its own surface: the module goes in from the inventory.
-  if inv and not slot and not storage.f3d.act_si and not puppet.hub(c) and e.surface == c.surface
+  local req_count = role == "modules" and 1 or math.max(1, math.min(item.stack_size or 1, math.floor(tonumber(cmd.n) or (item.stack_size or 1))))
+  local stack = { name = item.name, count = req_count, quality = quality }
+  -- Within the character's reach, on its own surface, module slot omitted: put directly from inventory.
+  if role == "modules" and inv and not slot and not storage.f3d.act_si and not puppet.hub(c) and e.surface == c.surface
       and puppet.can_reach(c, e) then
     local main = c.get_main_inventory()
     if main and main.get_item_count({ name = item.name, quality = quality }) > 0 then
@@ -1480,27 +1733,67 @@ function M.request(cmd)
   if inv then
     for i = 1, math.min(#inv, n) do
       if inv[i].valid_for_read then
-        taken[i - 1] = "module"
+        taken[i - 1] = "occupied"
       end
     end
   end
-  for _, r in ipairs(rows) do
+  for _, r in ipairs(ins_rows) do
     if r[3] == index and r[4] then
       taken[r[4]] = taken[r[4]] or "request"
     end
   end
   if slot then
-    if taken[slot] == "module" then
-      return puppet.refuse_any("That slot has a module in it")
-    end
-    -- A request already in that slot is replaced.
-    local kept = {}
-    for _, r in ipairs(rows) do
-      if not (r[3] == index and r[4] == slot) then
-        kept[#kept + 1] = r
+    if role == "modules" and taken[slot] == "occupied" and inv then
+      local cur = inv[slot + 1]
+      local cur_q = cur and cur.valid_for_read and (try(function() return cur.quality.name end) or "normal") or "normal"
+      if cur and cur.valid_for_read and cur.name == item.name and cur_q == quality then
+        return puppet.refuse_any("That slot already has that module")
+      end
+      -- Swap: mark existing module for removal in removal_plan and request the new module in insert_plan.
+      local kept_r = {}
+      for _, r in ipairs(rem_rows) do
+        if not (r[3] == index and r[4] == slot) then
+          kept_r[#kept_r + 1] = r
+        end
+      end
+      if cur and cur.valid_for_read then
+        kept_r[#kept_r + 1] = { cur.name, cur_q, index, slot, cur.count }
+      end
+      rem_rows = kept_r
+    elseif role ~= "modules" and inv and inv[slot + 1].valid_for_read then
+      -- Onto another item the old one is taken out too: without that robots never bring the new one (measured in
+      -- 2.1.28: the proxy goes, a spidertron's trunk gets it in another slot). Not into a slot that wouldn't take
+      -- it (a machine's input, by its recipe): there the old item would only be taken.
+      local cur = inv[slot + 1]
+      local cur_q = try(function() return cur.quality.name end) or "normal"
+      local other = cur.name ~= item.name or cur_q ~= quality
+      if not other or try(function() return cur.can_set_stack(stack) end) then
+        local kept_r = {}
+        for _, r in ipairs(rem_rows) do
+          if not (r[3] == index and r[4] == slot) then
+            kept_r[#kept_r + 1] = r
+          end
+        end
+        if other then
+          kept_r[#kept_r + 1] = { cur.name, cur_q, index, slot, cur.count }
+        end
+        rem_rows = kept_r
       end
     end
-    rows = kept
+    local kept_i, existing_cnt = {}, 0
+    for _, r in ipairs(ins_rows) do
+      if r[3] == index and r[4] == slot then
+        if role ~= "modules" and r[1] == item.name and r[2] == quality then
+          existing_cnt = r[5] or 0
+        end
+      else
+        kept_i[#kept_i + 1] = r
+      end
+    end
+    ins_rows = kept_i
+    if role ~= "modules" and existing_cnt > 0 then
+      req_count = math.min(item.stack_size or req_count, existing_cnt + req_count)
+    end
   else
     for i = 0, n - 1 do
       if not taken[i] then
@@ -1509,18 +1802,20 @@ function M.request(cmd)
       end
     end
     if not slot then
-      return puppet.refuse_any("The module slots are full")
+      return puppet.refuse_any(role == "modules" and "The module slots are full" or "No free slot for request")
     end
   end
-  rows[#rows + 1] = { item.name, quality, index, slot }
-  write(c, e, rows)
+  ins_rows[#ins_rows + 1] = { item.name, quality, index, slot, req_count }
+  write(c, e, ins_rows, rem_rows)
   local asked = 0
-  for _, r in ipairs(rows) do
+  for _, r in ipairs(ins_rows) do
     if r[3] == index then
       asked = asked + 1
     end
   end
-  puppet.message(string.format("Module requested: %d of %d slots", asked, n))
+  if role == "modules" then
+    puppet.message(string.format("Module requested: %d of %d slots", asked, n))
+  end
 end
 
 return M

@@ -23,6 +23,10 @@ const COVERAGE_EDGE_W := 0.35
 const COVERAGE_EDGE_W_THIN := 0.2
 
 
+## `--chest-coverage=off`: hovering a logistic chest shows no coverage.
+static var chest_coverage := Switches.on("--chest-coverage")
+
+
 static func _is_thin_edge(mode: String) -> bool:
 	return mode == "thin" or mode == "own"
 
@@ -45,6 +49,8 @@ var version: int = 0
 
 var _ports := {}  # chunk -> [[position (tiles), proto id, unit], ...]
 var _proto_ids := {}  # unique roboport proto_id -> true
+var _robo_protos_ver := -1
+var _robo_protos := {}  # proto_id -> true (cached per world.protos.version)
 var _flat_pos := PackedVector2Array()
 var _flat_lr := PackedFloat32Array()
 var _flat_cr := PackedFloat32Array()
@@ -66,6 +72,8 @@ func _init(w: WorldMirror) -> void:
 	world = w
 	if world != null and world.has_signal("entities_changed"):
 		world.entities_changed.connect(_on_entities_changed)
+		if world.has_signal("world_reset"):
+			world.world_reset.connect(clear)
 		for c in world.chunks:
 			_on_entities_changed(c)
 
@@ -73,6 +81,8 @@ func _init(w: WorldMirror) -> void:
 func clear() -> void:
 	_ports.clear()
 	_proto_ids.clear()
+	_robo_protos_ver = -1
+	_robo_protos.clear()
 	_flat_pos = PackedVector2Array()
 	_flat_lr = PackedFloat32Array()
 	_flat_cr = PackedFloat32Array()
@@ -85,13 +95,60 @@ func clear() -> void:
 	version += 1
 
 
+static func _port_less(a: Array, b: Array) -> bool:
+	var ua := int(a[2])
+	var ub := int(b[2])
+	if ua != ub:
+		return ua < ub
+	var pa: Vector2 = a[0]
+	var pb: Vector2 = b[0]
+	if pa.x != pb.x:
+		return pa.x < pb.x
+	if pa.y != pb.y:
+		return pa.y < pb.y
+	return int(a[1]) < int(b[1])
+
+
+func _sync_robo_protos() -> void:
+	if world == null or world.protos == null:
+		return
+	var ver := int(world.protos.version)
+	if ver == _robo_protos_ver:
+		return
+	_robo_protos_ver = ver
+	_robo_protos.clear()
+	for pid_v: Variant in world.protos.entities:
+		var ep: Object = world.protos.entities[pid_v]
+		if ep != null and str(ep.get("type")) == "roboport":
+			_robo_protos[int(pid_v)] = true
+
+
 func _on_entities_changed(c: Vector2i) -> void:
-	var cv = world.chunks.get(c)
+	var cv: Variant = world.chunks.get(c)
 	if cv == null:
 		if _ports.erase(c):
 			version += 1
 		return
 	var list: Array = []
+	if CursorOverlay.spike_cap:
+		_sync_robo_protos()
+		if not _robo_protos.is_empty():
+			for rec in cv.entities.values():
+				if _robo_protos.has(rec.proto_id):
+					list.append([rec.pos, rec.proto_id, rec.unit])
+					_proto_ids[rec.proto_id] = true
+		if list.is_empty():
+			if _ports.erase(c):
+				version += 1
+			return
+		if list.size() > 1:
+			list.sort_custom(Callable(self, "_port_less"))
+		var prev: Variant = _ports.get(c)
+		if prev is Array and (prev as Array) == list:
+			return
+		_ports[c] = list
+		version += 1
+		return
 	for rec in cv.entities.values():
 		# (Looked up each time: prototype ids change with the game, and the table is cleared in place.)
 		var proto = world.protos.entity(rec.proto_id)
@@ -313,6 +370,18 @@ func hover_network(unit: int, at: Vector2, lr: float, from_game: Variant = [], c
 			if pu > 0:
 				_net_cache[pu] = built
 	return built
+
+
+## The marks of the network a hovered logistic chest is in: the same as hovering the first of the
+## roboports `from_game` (its `hinfo` `rn`, the nearest first) that is loaded here. None without one.
+func hover_chest(from_game: Variant) -> Dictionary:
+	if from_game is Array:
+		for gp in from_game:
+			var found := all_ports_near(gp, 0.5) if gp is Vector2 else []
+			if not found.is_empty():
+				var p: Array = found[0]
+				return hover_network(int(p[3]), p[0], float(p[1]), from_game, float(p[2]))
+	return {"marks": [], "line_marks": []}
 
 
 ## Q2: BFS over `_ports` starting from the hovered roboport (plus any matching ports at `from_game`

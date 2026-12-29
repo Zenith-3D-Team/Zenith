@@ -1,164 +1,316 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Building and editing</title>
-<meta name="zenith-doc" content="group=Gameplay & UI; order=5; summary=How a click becomes a build: the puppet character, predicted ghosts, drag placement, blueprints, undo and refusals.">
+<meta name="zenith-doc" content="group=Playing; order=202; summary=Placing, dragging, rotating, blueprints, undo, and why a build is refused.">
 <style>
-:root{--bg:#f6f5f1;--panel:#ffffff;--fg:#1d1f22;--muted:#5d6470;--line:#d9d6cc;--accent:#c98a1b;--accent2:#2f6f9f;--ok:#3d8b4f;--warn:#b8572b;--code:#efece4;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#16181b;--panel:#1f2226;--fg:#e8e6e1;--muted:#9aa1ab;--line:#33373d;--accent:#e0a33a;--accent2:#5aa0d6;--ok:#62b874;--warn:#e07a4a;--code:#262a2f;color-scheme:dark}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1100px;margin:0 auto;padding:24px max(16px,env(safe-area-inset-left)) 64px}
-h1{font-size:28px;margin:0 0 4px}h2{font-size:20px;margin:32px 0 8px;border-bottom:1px solid var(--line);padding-bottom:4px}h3{font-size:16px;margin:20px 0 6px}
-p,li{max-width:75ch}.lead{color:var(--muted);font-size:16px}code{background:var(--code);padding:1px 5px;border-radius:4px;font:13px ui-monospace,Consolas,monospace}
-.fig{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;margin:12px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:13px;margin-top:6px}
-.fig svg,.fig canvas{max-width:100%;height:auto;display:block}
-.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}.controls button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}.controls button:hover{border-color:var(--accent)}
-table{border-collapse:collapse;width:100%;font-size:14px}th,td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600}
-.tablewrap{overflow-x:auto}.callout{border-left:3px solid var(--accent);background:var(--panel);padding:8px 12px;margin:12px 0}.tag{display:inline-block;font-size:12px;padding:1px 6px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}
-svg text{fill:var(--fg);font:12px system-ui,sans-serif}svg .box{fill:var(--panel);stroke:var(--line)}svg .a{stroke:var(--accent2);fill:none;stroke-width:1.5}
-.controls button,.controls select{min-height:34px}.controls input[type=range]{min-width:150px;min-height:28px}.controls label{display:inline-flex;gap:6px;align-items:center}svg .t2{fill:var(--muted)}svg .ok{fill:var(--ok)}svg .warn{fill:var(--warn)}svg .ac{fill:var(--accent)}svg .a2{fill:var(--accent2)}.log{font:12px ui-monospace,Consolas,monospace;background:var(--code);padding:6px 8px;border-radius:6px;min-height:3.2em;white-space:pre-wrap;overflow-wrap:anywhere}.legend span{display:inline-block;margin-right:10px;font-size:13px}.sw{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-1px;margin-right:4px}
-.fig svg{min-width:640px}
-/* phone */code{overflow-wrap:anywhere}select,.controls label{max-width:100%}@media (max-width:640px){table:not(.tablewrap table){display:block;overflow-x:auto;max-width:100%}button,select,summary,.chip{min-height:34px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
-</style></head><body>
+/* shared by every page: keep the same in all of them */
+:root{--bg:#f1f3f6;--panel:#ffffff;--fg:#161a1f;--muted:#556071;--line:#dfe3e9;--accent:#2160e0;--accent2:#c2410c;--ok:#0b7a4b;--warn:#b45309;--code:#e8ecf2;--tint:#e7eefc;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1014;--panel:#161a20;--fg:#e6e9ed;--muted:#a3acb9;--line:#2a3039;--accent:#7aa5ff;--accent2:#f5a35c;--ok:#4cc38a;--warn:#f5b83d;--code:#232931;--tint:#1b2944;color-scheme:dark}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:28px 24px 64px}
+h1{font-size:30px;line-height:1.2;margin:0 0 8px}h2{font-size:21px;line-height:1.3;margin:36px 0 10px}h3{font-size:16.5px;margin:22px 0 6px}
+p,li{max-width:70ch}p{margin:0 0 12px}ul,ol{padding-left:22px;margin:0 0 14px}li{margin:0 0 6px}a{color:var(--accent)}
+.lead{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:10px}
+.ver{font-size:13.5px;color:var(--muted);margin:0 0 20px}
+.short{background:var(--tint);border-radius:10px;padding:16px 20px;margin:0 0 8px}.short h2{font-size:16px;margin:0 0 8px}.short ul{margin:0}.short li:last-child{margin:0}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font:13.5px ui-monospace,Consolas,monospace;overflow-wrap:anywhere}
+kbd{background:var(--code);border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 7px;font:600 13.5px system-ui,"Segoe UI",sans-serif;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:15px}th,td{border-bottom:1px solid var(--line);padding:9px 12px 9px 0;text-align:left;vertical-align:top}th{color:var(--muted);font-weight:600;font-size:13.5px}td:first-child{min-width:130px}.tablewrap{overflow-x:auto;margin:0 0 14px}
+.fig{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin:14px 0;overflow-x:auto}.fig figcaption{color:var(--muted);font-size:14px;margin-top:8px;max-width:75ch}
+.fig svg,.fig canvas{max-width:100%;height:auto;display:block}.fig svg.wide{min-width:680px;max-width:none;width:100%}.fig svg text{fill:var(--fg);font-size:14px}.fig svg text.mut,.fig svg text.m{fill:var(--muted)}
+.box rect,rect.box{fill:var(--panel);stroke:var(--line);stroke-width:1.5}.ln,path.a{stroke:var(--muted);stroke-width:2;fill:none}
+.controls{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin:10px 0}button,select{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font:inherit;font-size:15px;min-height:36px;cursor:pointer}button:hover,select:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}select,.controls label{max-width:100%}
+.callout{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:12px 0}
+.tag{display:inline-block;font-size:12.5px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);color:var(--muted)}.soon{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:10px;background:var(--tint);color:var(--accent);white-space:nowrap}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:14px;color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.chip{flex:1 1 120px;min-height:48px;background:var(--panel);color:var(--fg);border:1.5px solid var(--line);border-radius:8px;padding:6px 8px;text-align:center;font:inherit;font-size:14px;cursor:pointer}.chip small{display:block;color:var(--muted);font-size:12.5px}.chip.on{border-color:var(--accent);background:var(--tint)}.chip.done{border-color:var(--ok)}
+details.tech{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:40px 0 0;padding:0 20px}details.tech>summary{cursor:pointer;font-weight:600;font-size:17px;padding:14px 0}details.tech>summary span{display:block;font-weight:400;font-size:14px;color:var(--muted)}details.tech[open]{padding-bottom:16px}details.tech h3{margin-top:20px}details.tech p,details.tech li,details.tech table{font-size:14.5px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px;margin:12px 0 18px;padding:0;list-style:none}.cards li{margin:0;max-width:none}.cards a{display:block;height:100%;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--fg);text-decoration:none}.cards a:hover{border-color:var(--accent)}.cards b{display:block}.cards span{color:var(--muted);font-size:14.5px}
+.next{margin-top:28px}
+@media (max-width:640px){main{padding:18px 14px 48px}h1{font-size:25px}.lead{font-size:16.5px}.short{padding:14px 16px}input[type=range]{min-height:30px}input[type=checkbox],input[type=radio]{min-width:22px;min-height:24px}}
+/* this page */
+.controls label{display:inline-flex;gap:6px;align-items:center}.controls input[type=range]{min-width:130px}#say{font-size:15px;min-height:26px}
+</style>
+</head>
+<body>
 <main>
 <h1>Building and editing</h1>
-<p class="lead">How a click in the 3D world becomes a belt, a wall or a pasted blueprint in Factorio, and why you see it before Factorio has confirmed it.</p>
+<p class="lead">You build in Zenith with the same clicks and keys as in Factorio, and Factorio itself does the building.</p>
+<p class="ver">Describes Zenith 0.3.4.</p>
 
-<h2>What it does and why</h2>
-<p>Factorio does all the real building; Zenith never changes the world itself. The client works out what you mean (which tile, which way it faces, whether it is a ghost), sends one small <code>build</code> message per footprint, and the bridge mod's <em>puppet</em> (the character it owns when no Factorio player is attached) places it with Factorio's own API. A <em>ghost</em> is Factorio's see-through order to build something later; a <em>preview</em> is the same picture following your cursor before you click.</p>
-<p>Waiting for the game's answer would feel slow, so the client draws a prediction at once (the "latency layer", after FFF #83, in <code>predicted.gd</code>). When the game's real entity arrives as an <code>add</code> message the prediction goes; if the game refuses, the prediction is removed and a refusal sound plays.</p>
+<div class="short"><h2>In short</h2><ul>
+<li>Left click places, right click mines, <kbd>R</kbd> rotates, <kbd>Q</kbd> picks what you point at.</li>
+<li><kbd>Shift</kbd> places a ghost: a see-through order that robots build later.</li>
+<li><kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes, <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes.</li>
+<li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> redoes too.</li>
+<li>If the game refuses a build, you hear Factorio's "cannot build" sound and a message says why.</li>
+</ul></div>
 
-<h2>Diagram</h2>
-<figure class="fig"><svg viewBox="0 0 920 270" role="img" aria-label="From click to built entity">
-<rect class="box" x="10" y="20" width="190" height="80" rx="6"/><text x="20" y="42">Your input</text><text x="20" y="60">player_input.gd</text><text x="20" y="76">drag_build.gd, cursor_overlay.gd</text>
-<rect class="box" x="250" y="20" width="200" height="80" rx="6"/><text x="260" y="42">predicted.gd</text><text x="260" y="60">draws the model at once</text><text x="260" y="76">(only if in reach, not blocked)</text>
-<rect class="box" x="250" y="150" width="200" height="80" rx="6"/><text x="260" y="172">Bridge.send {t: build}</text><text x="260" y="190">item, x, y (1/256 tile), d,</text><text x="260" y="206">ghost?, m?, q?, sf?, hs?</text>
-<rect class="box" x="500" y="150" width="200" height="80" rx="6"/><text x="510" y="172">building.lua / puppet.lua</text><text x="510" y="190">upd, fast replace or</text><text x="510" y="206">can_place_entity + create</text>
-<rect class="box" x="720" y="150" width="190" height="80" rx="6"/><text x="730" y="172">Factorio 2.1</text><text x="730" y="190">places it, raises events</text><text x="730" y="206">history.lua keeps undo</text>
-<rect class="box" x="720" y="20" width="190" height="80" rx="6"/><text x="730" y="42">add / upd / del / msg</text><text x="730" y="60">back to the client;</text><text x="730" y="76">world.gd draws the real one</text>
-<path class="a" d="M200 60H250M105 100V190H250M450 190H500M700 190H720M815 150V100M720 60H700"/>
-<text x="468" y="52" class="t2">replaced by the real entity,</text><text x="468" y="68" class="t2">or dropped if refused</text>
-</svg><figcaption>The prediction (top) and the real request (bottom) start together; the game's answer replaces the prediction.</figcaption></figure>
-
-<h2>Try it: step through one drag-build</h2>
-<p>A 24-tile line of belt, built by dragging with the left button. Each <b>Frame</b> button press is one client frame: the drag may step at most 4 tiles a frame (<code>MAX_STEPS_PER_FRAME</code> in <code>drag_build.gd</code>), each step sends a <code>build</code>, and the game's answer comes the frame after (the real delay is one game tick; the one-frame gap here is an illustration). The character reaches 10 tiles (<code>BUILD_REACH</code>, <code>player_input.gd</code>); beyond that the preview is red and the bridge refuses ("Out of reach", <code>building.lua</code>; its own check is the build distance plus 1.5 tiles, so the graphic's cut at exactly 10 is a simplification). With no items left the drag stops on the client with "You have no ..." and a refusal sound (<code>_send_at</code>).</p>
-<figure class="fig">
-<canvas id="cv" width="760" height="190"></canvas>
-<div class="controls">
-<button id="step">Frame</button><button id="auto">Auto</button><button id="reset">Reset</button>
-<label>Belts in hand <input type="range" id="items" min="0" max="30" value="30"><b id="itv">30</b></label>
-<label>Character at tile <input type="range" id="who" min="0" max="23" value="2"><b id="whv">2</b></label>
-</div>
-<div class="legend"><span><i class="sw" style="background:var(--line)"></i>untouched</span><span><i class="sw" style="background:var(--accent2);opacity:.55"></i>sent, shown as prediction</span><span><i class="sw" style="background:var(--muted)"></i>sent, no prediction (out of reach)</span><span><i class="sw" style="background:var(--ok)"></i>built by the game</span><span><i class="sw" style="background:var(--warn)"></i>refused</span></div>
-<div class="log" id="log"></div>
-<figcaption>Illustration of the real sequence: send, predict where the client's own check allows, game answers, prediction replaced or dropped. Frame timing here is simplified.</figcaption></figure>
-
-<h2>Drag, rotate, flip</h2>
-<ul>
-<li><b>Belts</b> go along the line of the held belt's way through where the drag began, each facing the held way; dragging against it builds backwards. <b>R</b> while dragging turns the line at its last belt towards the cursor (Factorio's "fast belt bending"); with Smart belt building an obstacle is jumped with an underground pair. (header of <code>drag_build.gd</code>)</li>
-<li><b>Pipes</b> follow the cursor's path and jump obstacles with pipes-to-ground; <b>walls</b> follow the cursor tile by tile in any shape; <b>poles</b> go as far apart as their wire reaches; undergrounds go in pairs at their maximum reach. Anything else is placed one footprint after another.</li>
-<li><b>Shift</b> makes the drag all ghosts; a real drag stops when the items run out. Ctrl+Shift sends <code>sf</code>: the ghost goes down even where something is in the way, and what is in the way is marked for deconstruction (<code>build_ghost</code> in <code>building.lua</code>). A blueprint placed with Ctrl+Shift is built in Factorio's super-forced mode the same way.</li>
-<li><b>H / V</b> flip what you hold (<code>m</code> in <code>build</code>), or send <code>flip</code> for the entity under the mouse; <b>R</b> sends <code>rotate</code> for a hovered entity (<code>player_input.gd</code>).</li>
-<li>A faster belt dragged over an existing line replaces it: the mod uses a fast replace when the game's <code>can_fast_replace</code> agrees (<code>docs/PROTOCOL.md</code>, Building).</li>
-</ul>
-
-<h2>Blueprints, copy and paste, undo</h2>
-<ul>
-<li>A held blueprint is drawn as one MultiMesh per model in Factorio's ghost blue, red where it cannot go (<code>blueprint_preview.gd</code>). Clicking sends <code>blueprint</code>; the mod calls <code>build_blueprint</code> so each ghost arrives as an <code>add</code>.</li>
-<li>Ctrl+C / Ctrl+X send <code>copy</code>, Ctrl+V sends <code>paste</code> with the cursor position and direction. The clipboard lives in the bridge's storage; the last 20 copies are kept (<code>/f3d-perf clip_history</code>).</li>
-<li>Held blueprints can be nudged with Shift+arrows (entities) and Ctrl+arrows (absolute grid), but only a blueprint that has absolute snapping reacts; without it the keys do nothing (<code>blueprint_nudge.gd</code>, switch <code>--blueprint-nudge=off</code>).</li>
-<li><b>Undo / redo</b>: Factorio's own undo stack cannot be written from a script, so <code>history.lua</code> keeps the bridge's own list (the last 100 entries) of blueprints placed, deconstruction and upgrade marks, pasted settings, rotations, wires and tiles; the client sends <code>undo</code> / <code>redo</code> with an id. Undoing something more than a minute old asks first (<code>undo_confirm.gd</code>).</li>
-</ul>
-
-<h2>Refusals and their sound</h2>
-<p>When an action is refused the bridge sends a <code>msg</code> (with <code>rf</code> = 1 for the generic case) and the client plays Factorio's <code>cannot_build</code> utility sound through <code>ActionSounds.refuse</code>: at most once every 100 ms (<code>REFUSE_GAP_MS</code>) and the same text at most once every 500 ms (<code>REPEAT_GAP_MS</code>), because a held command is resent every 0.15 s.</p>
-
-<h2>How it stays in step with Factorio</h2>
-<ul>
-<li>Positions go as integers in 1/256 tile; the mod snaps them to the grid, and the client aims at the footprint's centre (<code>_aim</code>) so the prediction stands where the game's entity will.</li>
-<li>A prediction is dropped when its entity is drawn, or when the game has moved on without it: 20 game ticks and at least 600 ms (<code>REFUSED_TICKS</code>, <code>REFUSED_MSEC</code>), and in any case after 4 s (<code>GIVE_UP_MSEC</code>). Underground belts, rails, rolling stock and a few others are never predicted because the mod decides their look from their surroundings (<code>NOT_PREDICTED</code>).</li>
-<li>The client spends predicted items from its own count (<code>Predicted.spend</code>) so a long drag does not send more than the hand holds.</li>
-<li>Ghosts and planner marks are ordinary entity records (<code>extra.gh</code>, <code>extra.d</code>, <code>extra.up</code>) drawn by <code>ghosts.gd</code>; a ghost is dropped when its entity is added on the same spot.</li>
-</ul>
-
-<h2>Switches and key numbers</h2>
+<h2>The keys</h2>
+<p>These are Factorio's usual keys. Zenith follows the keys you changed in Factorio, but not mouse buttons or the wheel.</p>
 <div class="tablewrap"><table>
-<tr><th>Switch</th><th>What it does</th></tr>
-<tr><td><code>--build-spend=off</code></td><td>On by default (<code>Switches.on</code>); off: the client does not count predicted spends (<code>spend_fix</code> in <code>predicted.gd</code>).</td></tr>
-<tr><td><code>--build-spend-reach=cursor</code></td><td>Reach check at the cursor instead of the bridge's reach.</td></tr>
-<tr><td><code>--wall-drag=line</code>, <code>--pipe-drag=line</code></td><td>Walls / pipes held to one straight line as before.</td></tr>
-<tr><td><code>--action-sounds=off|build</code></td><td>All action sounds off; or only building and reach refusals.</td></tr>
-<tr><td><code>--cursor-icon-world=old</code></td><td>Hide the held building's icon by the cursor when a ghost shows.</td></tr>
-<tr><td><code>--ghost-lod=off</code></td><td>Far ghosts keep full-detail meshes.</td></tr>
-<tr><td><code>--fast-edit-coalesce=off</code></td><td>No burst coalescing of repeated live edits to one chunk (35 ms).</td></tr>
-<tr><td><code>/f3d-perf clip_history</code></td><td>On: last 20 copies kept; off: one clipboard.</td></tr>
+<tr><th>Press</th><th>What happens</th></tr>
+<tr><td>Left click, or drag</td><td>Build. On a machine or chest: open it.</td></tr>
+<tr><td>Right click (hold)</td><td>Mine.</td></tr>
+<tr><td><kbd>R</kbd>, <kbd>Shift</kbd>+<kbd>R</kbd></td><td>Rotate, or rotate the other way.</td></tr>
+<tr><td><kbd>H</kbd>, <kbd>V</kbd></td><td>Flip.</td></tr>
+<tr><td><kbd>Q</kbd></td><td>Pick up the pointed-at thing as your item, or empty your hand.</td></tr>
+<tr><td><kbd>Q</kbd></td><td>Also picks floor tiles, water, ore and items on the ground. Without the item, you hold a ghost.</td></tr>
+<tr><td><kbd>Shift</kbd>+click</td><td>Place a ghost. Trees, rocks and cliffs in the way are marked for removal.</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click</td><td>Also marks buildings in the way for removal.</td></tr>
+<tr><td><kbd>Shift</kbd>+right / left click on a machine</td><td>Copy its settings / paste them.</td></tr>
+<tr><td><kbd>Ctrl</kbd>+click (left / right)</td><td>Move your stack, or half of it, in or out of a machine.</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>C</kbd>, <kbd>X</kbd>, <kbd>V</kbd></td><td>Copy, cut, paste an area.</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>B</kbd>, <kbd>D</kbd>, <kbd>U</kbd></td><td>Take a blueprint, deconstruction planner or upgrade planner.</td></tr>
+<tr><td><kbd>B</kbd></td><td>Blueprint library.</td></tr>
+<tr><td><kbd>Alt</kbd>+wheel</td><td>Change the quality of what you hold.</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>R</kbd>, <kbd>Alt</kbd>+<kbd>G</kbd>, <kbd>Alt</kbd>+<kbd>C</kbd></td><td>Take a red, a green or a copper wire.</td></tr>
+<tr><td><kbd>G</kbd></td><td>With rails in hand, switch the rail layer.</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>T</kbd>, <kbd>Alt</kbd>+<kbd>Y</kbd>, <kbd>Alt</kbd>+<kbd>A</kbd></td><td>Take the artillery, the discharge defense or the spidertron remote.</td></tr>
+<tr><td><kbd>Shift</kbd>+wheel</td><td>Turn pages in a blueprint book, or step through earlier copies while pasting.</td></tr>
 </table></div>
-<p>Numbers above are constants in the code (4 tiles a frame, reach 10, 20 ticks, 600 ms, 4 s, undo 100). None is a measurement.</p>
 
-<h2>Known limits and open items</h2>
+<h2>What you see in the game</h2>
 <ul>
-<li>The drag, ghost, preview and undo waves are headless-verified only; the window and live Factorio checks are still pending (<code>STATUS.md</code>, "Drag-placement, ghost/preview ..." and "Playtest batch 4/5").</li>
-<li>The QOL second batch (clipboard history, nudging, undo of wires and tiles) is tested with mod and headless tests, not seen in a window; its files are in the main checkout (<code>blueprint_nudge.gd</code>, <code>undo_confirm.gd</code>, <code>history.lua</code>), although <code>STATUS.md</code> still lists the batch as not merged.</li>
-<li>Factorio's own undo queue is never touched (the API cannot add or apply an item), so the bridge's list is separate.</li>
+<li><strong>Preview:</strong> what you hold follows the mouse. It turns red where it can't go.</li>
+<li><strong>Instant response:</strong> the building appears as you click, a moment before Factorio confirms it. If Factorio says no, it disappears again.</li>
+<li><strong>Dragging:</strong> belts run in a straight line and can jump obstacles with underground belts. <kbd>R</kbd> while dragging turns the line. Power poles space themselves by wire reach. Walls follow your mouse.</li>
+<li><strong>Running out:</strong> a drag that started with real items stops when they are gone.</li>
+<li><strong>Roboports:</strong> point at one, or hold one, to see the network's coverage.</li>
+<li><strong>Planners:</strong> drag a box. Hold <kbd>Shift</kbd> to cancel marks.</li>
 </ul>
+<p>Upgrade marks show the target building and its quality.</p>
+<p>Why a build was refused shows at the mouse pointer, as in Factorio.</p>
 
-<h2>Where to look</h2>
+<h2>How it works</h2>
+<ol>
+<li>Zenith works out which tile you mean and which way you face.</li>
+<li>Zenith's mod in Factorio builds it, using your character and your items.</li>
+<li>The real building replaces the preview you saw.</li>
+</ol>
+
+<h3 data-web>Try it: drag a line of belt</h3>
+<figure class="fig" data-web>
+<canvas id="cv" width="760" height="120" role="img" aria-label="A line of belt tiles showing which are built, ghosts or refused"></canvas>
+<div class="controls">
+<label><input type="checkbox" id="ghost"> Hold Shift (ghosts)</label>
+<label>Belts you carry <input type="range" id="items" min="0" max="24" value="14"></label>
+<label>Where you stand <input type="range" id="who" min="0" max="23" value="4"></label>
+</div>
+<div id="say" aria-live="polite"></div>
+<figcaption>A drag from left to right. Solid: built. Outline with a dot: ghost. Cross: out of your reach (10 tiles). Empty: not built.</figcaption></figure>
+<template data-launcher>
+<h3>Dragging a line of belt</h3>
+<figure class="fig">
+<svg class="wide" viewBox="0 0 700 236" role="img" aria-label="Two drags of 24 belts: without Shift some are built, one is out of reach and the rest are left out; with Shift all 24 are ghosts">
+<text x="2" y="14">Drag, with 14 belts</text>
+<path d="M2 32H438.3V85.1H2Z" fill="var(--accent)" opacity="0.15"/>
+<path d="M2 44H31.1V73.1H2Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M4 46H29.1V71.1H4Z" fill="var(--accent)"/>
+<path d="M31.1 44H60.2V73.1H31.1Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M33.1 46H58.2V71.1H33.1Z" fill="var(--accent)"/>
+<path d="M60.2 44H89.3V73.1H60.2Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M62.2 46H87.3V71.1H62.2Z" fill="var(--accent)"/>
+<path d="M89.3 44H118.3V73.1H89.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M91.3 46H116.3V71.1H91.3Z" fill="var(--accent)"/>
+<path d="M118.3 44H147.4V73.1H118.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M120.3 46H145.4V71.1H120.3Z" fill="var(--accent)"/>
+<path d="M147.4 44H176.5V73.1H147.4Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M149.4 46H174.5V71.1H149.4Z" fill="var(--accent)"/>
+<path d="M176.5 44H205.6V73.1H176.5Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M178.5 46H203.6V71.1H178.5Z" fill="var(--accent)"/>
+<path d="M205.6 44H234.7V73.1H205.6Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M207.6 46H232.7V71.1H207.6Z" fill="var(--accent)"/>
+<path d="M234.7 44H263.8V73.1H234.7Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M236.7 46H261.8V71.1H236.7Z" fill="var(--accent)"/>
+<path d="M263.8 44H292.8V73.1H263.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M265.8 46H290.8V71.1H265.8Z" fill="var(--accent)"/>
+<path d="M292.8 44H321.9V73.1H292.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M294.8 46H319.9V71.1H294.8Z" fill="var(--accent)"/>
+<path d="M321.9 44H351V73.1H321.9Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M323.9 46H349V71.1H323.9Z" fill="var(--accent)"/>
+<path d="M351 44H380.1V73.1H351Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M353 46H378.1V71.1H353Z" fill="var(--accent)"/>
+<path d="M380.1 44H409.2V73.1H380.1Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M382.1 46H407.2V71.1H382.1Z" fill="var(--accent)"/>
+<path d="M409.2 44H438.2V73.1H409.2ZM438.3 44H467.3V73.1H438.3ZM467.3 44H496.4V73.1H467.3ZM496.4 44H525.5V73.1H496.4ZM525.5 44H554.6V73.1H525.5ZM554.6 44H583.7V73.1H554.6ZM583.7 44H612.8V73.1H583.7ZM612.8 44H641.8V73.1H612.8ZM641.8 44H670.9V73.1H641.8ZM670.9 44H700V73.1H670.9Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<circle cx="132.9" cy="99.1" r="6" fill="var(--fg)"/>
+<text x="142.9" y="104.1">you</text>
+<text x="2" y="132">Hold Shift and drag</text>
+<path d="M2 150H438.3V203.1H2Z" fill="var(--accent)" opacity="0.15"/>
+<path d="M2 162H31.1V191.1H2Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M5 165H28.1V188.1H5Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M14.5 174.5H18.5V178.5H14.5Z" fill="var(--accent)"/>
+<path d="M31.1 162H60.2V191.1H31.1Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M34.1 165H57.2V188.1H34.1Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M43.6 174.5H47.6V178.5H43.6Z" fill="var(--accent)"/>
+<path d="M60.2 162H89.3V191.1H60.2Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M63.2 165H86.3V188.1H63.2Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M72.7 174.5H76.7V178.5H72.7Z" fill="var(--accent)"/>
+<path d="M89.3 162H118.3V191.1H89.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M92.3 165H115.3V188.1H92.3Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M101.8 174.5H105.8V178.5H101.8Z" fill="var(--accent)"/>
+<path d="M118.3 162H147.4V191.1H118.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M121.3 165H144.4V188.1H121.3Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M130.9 174.5H134.9V178.5H130.9Z" fill="var(--accent)"/>
+<path d="M147.4 162H176.5V191.1H147.4Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M150.4 165H173.5V188.1H150.4Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M160 174.5H164V178.5H160Z" fill="var(--accent)"/>
+<path d="M176.5 162H205.6V191.1H176.5Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M179.5 165H202.6V188.1H179.5Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M189 174.5H193V178.5H189Z" fill="var(--accent)"/>
+<path d="M205.6 162H234.7V191.1H205.6Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M208.6 165H231.7V188.1H208.6Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M218.1 174.5H222.1V178.5H218.1Z" fill="var(--accent)"/>
+<path d="M234.7 162H263.8V191.1H234.7Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M237.7 165H260.8V188.1H237.7Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M247.2 174.5H251.2V178.5H247.2Z" fill="var(--accent)"/>
+<path d="M263.8 162H292.8V191.1H263.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M266.8 165H289.8V188.1H266.8Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M276.3 174.5H280.3V178.5H276.3Z" fill="var(--accent)"/>
+<path d="M292.8 162H321.9V191.1H292.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M295.8 165H318.9V188.1H295.8Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M305.4 174.5H309.4V178.5H305.4Z" fill="var(--accent)"/>
+<path d="M321.9 162H351V191.1H321.9Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M324.9 165H348V188.1H324.9Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M334.5 174.5H338.5V178.5H334.5Z" fill="var(--accent)"/>
+<path d="M351 162H380.1V191.1H351Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M354 165H377.1V188.1H354Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M363.5 174.5H367.5V178.5H363.5Z" fill="var(--accent)"/>
+<path d="M380.1 162H409.2V191.1H380.1Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M383.1 165H406.2V188.1H383.1Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M392.6 174.5H396.6V178.5H392.6Z" fill="var(--accent)"/>
+<path d="M409.2 162H438.2V191.1H409.2Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M412.2 165H435.2V188.1H412.2Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M421.7 174.5H425.7V178.5H421.7Z" fill="var(--accent)"/>
+<path d="M438.3 162H467.3V191.1H438.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M441.3 165H464.3V188.1H441.3Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M450.8 174.5H454.8V178.5H450.8Z" fill="var(--accent)"/>
+<path d="M467.3 162H496.4V191.1H467.3Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M470.3 165H493.4V188.1H470.3Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M479.9 174.5H483.9V178.5H479.9Z" fill="var(--accent)"/>
+<path d="M496.4 162H525.5V191.1H496.4Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M499.4 165H522.5V188.1H499.4Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M509 174.5H513V178.5H509Z" fill="var(--accent)"/>
+<path d="M525.5 162H554.6V191.1H525.5Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M528.5 165H551.6V188.1H528.5Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M538 174.5H542V178.5H538Z" fill="var(--accent)"/>
+<path d="M554.6 162H583.7V191.1H554.6Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M557.6 165H580.7V188.1H557.6Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M567.1 174.5H571.1V178.5H567.1Z" fill="var(--accent)"/>
+<path d="M583.7 162H612.8V191.1H583.7Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M586.7 165H609.8V188.1H586.7Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M596.2 174.5H600.2V178.5H596.2Z" fill="var(--accent)"/>
+<path d="M612.8 162H641.8V191.1H612.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M615.8 165H638.8V188.1H615.8Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M625.3 174.5H629.3V178.5H625.3Z" fill="var(--accent)"/>
+<path d="M641.8 162H670.9V191.1H641.8Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M644.8 165H667.9V188.1H644.8Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M654.4 174.5H658.4V178.5H654.4Z" fill="var(--accent)"/>
+<path d="M670.9 162H700V191.1H670.9Z" fill="none" stroke="var(--line)" stroke-width="1"/>
+<path d="M673.9 165H697V188.1H673.9Z" fill="none" stroke="var(--accent)" stroke-width="2"/>
+<path d="M683.5 174.5H687.5V178.5H683.5Z" fill="var(--accent)"/>
+<circle cx="132.9" cy="217.1" r="6" fill="var(--fg)"/>
+<text x="142.9" y="222.1">you</text>
+</svg>
+<figcaption>Two drags from left to right. Solid: built, within your reach of 10 tiles (the shaded part). Cross: out of reach. Outline with a dot: ghost. Ghosts need no items and have no reach limit.</figcaption></figure>
+</template>
+
+<h2>Undo</h2>
+<p>Undo covers building, mining, blueprints and pastes. It also covers planner marks, replaced buildings, pasted settings, rotations, wires and floor tiles.</p>
+<p>A building you placed is marked for removal, and one you mined comes back as a ghost. Robots or you finish it. Undoing something more than a minute old asks you first.</p>
+
+<h2>Settings you can change</h2>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Where</th><th>What it does</th></tr>
+<tr><td><strong>Smart belt building</strong></td><td>Settings &gt; Interface</td><td>Dragged belts jump obstacles with undergrounds.</td></tr>
+<tr><td><strong>Lock belt building to straight line</strong></td><td>Settings &gt; Interface</td><td>On, as in Factorio. Off, belts follow your mouse round corners.</td></tr>
+<tr><td><strong>Pick ghost item if no items are available</strong></td><td>Settings &gt; Interface</td><td>Picking an item you don't have puts a ghost in your hand.</td></tr>
+<tr><td><strong>Quick pipette</strong></td><td>Settings &gt; Interface</td><td>A quickbar key on an empty slot picks what you point at into that slot.</td></tr>
+<tr><td><strong>Pipette also picks tiles, water, ore and items on the ground</strong></td><td>Settings &gt; Interface</td><td>Off: Q picks only buildings and vehicles.</td></tr>
+<tr><td><strong>Change quality with</strong></td><td>Settings &gt; Controls</td><td><kbd>Alt</kbd>+wheel, or <kbd>Ctrl</kbd>+wheel as before.</td></tr>
+<tr><td><strong>Refusals at the pointer</strong></td><td>Settings &gt; Interface</td><td>Off: the message shows at the top of the screen.</td></tr>
+<tr><td><strong>Keep a new blueprint in the hand</strong></td><td>Settings &gt; Interface</td><td>Off: it only goes into your inventory.</td></tr>
+<tr><td><strong>Show undo/redo confirmation dialogs</strong></td><td>Settings &gt; Interface</td><td>The question before undoing something old.</td></tr>
+<tr><td><strong>Show turret radius when blueprinting</strong></td><td>Settings &gt; Interface</td><td>Turret ranges in a held blueprint.</td></tr>
+<tr><td><strong>Show rail block visualization</strong></td><td>Settings &gt; Interface</td><td>Colours rail blocks while you hold a signal or train stop.</td></tr>
+</table></div>
+
+<h2>If something looks wrong</h2>
+<div class="tablewrap"><table>
+<tr><th>What you see</th><th>Why, and what to do</th></tr>
+<tr><td>"Out of reach"</td><td>Walk closer, or <kbd>Shift</kbd>+click to place a ghost.</td></tr>
+<tr><td>"You have no ..."</td><td>Craft or pick up more, or place ghosts.</td></tr>
+<tr><td>"Locomotive must be built on rails"</td><td>Point at a rail to place a locomotive or wagon.</td></tr>
+<tr><td>A preview appears, then vanishes</td><td>Factorio refused it. Read the message.</td></tr>
+<tr><td><kbd>Shift</kbd>+arrows or <kbd>Ctrl</kbd>+arrows don't move a held blueprint</td><td>They only work on blueprints with absolute grid snapping, as in Factorio.</td></tr>
+</table></div>
+
+<details class="tech"><summary>Technical details<span>Messages, classes, switches and files, for people working on Zenith</span></summary>
+<h3>From click to building</h3>
 <ul>
-<li><code>client/scripts/player/drag_build.gd</code>: the drag rules per entity kind.</li>
-<li><code>client/scripts/player/player_input.gd</code>: clicks, R / H / V, copy and paste, undo keys.</li>
-<li><code>client/scripts/world/predicted.gd</code>, <code>ghosts.gd</code>: prediction and ghost drawing.</li>
-<li><code>client/scripts/player/cursor_overlay.gd</code>, <code>blueprint_preview.gd</code>, <code>blueprint_nudge.gd</code>, <code>action_sounds.gd</code>.</li>
-<li><code>mod/factorio-3d-bridge/scripts/building.lua</code>, <code>puppet.lua</code>, <code>planners.lua</code>, <code>history.lua</code>.</li>
-<li><code>docs/PROTOCOL.md</code>: "Building", "Blueprints, ghosts and planners". <code>PROGRESS.md</code> anchor: qol-batch2 (and the "Drag-placement ..." line of <code>STATUS.md</code>).</li>
+<li>The client sends <code>build</code> (item, position in 1/256 tile, direction, and flags such as <code>sf</code> and <code>bm</code>), <code>blueprint</code>, <code>copy</code>, <code>paste</code>, <code>rotate</code>, <code>flip</code>, <code>undo</code> and <code>redo</code>. The mod answers with entity adds, changes and removals, or a <code>msg</code> with the reason.</li>
+<li><code>predicted.gd</code> draws the preview at once and drops it when the real entity arrives, or after 20 game ticks and 600 ms without it (<code>REFUSED_TICKS</code>, <code>REFUSED_MSEC</code>), and at the latest after 4 s (<code>GIVE_UP_MSEC</code>). Underground belts, rails and rolling stock are among those never predicted (<code>NOT_PREDICTED</code>).</li>
+<li>A drag steps at most 4 tiles a frame (<code>MAX_STEPS_PER_FRAME</code>). The client's reach is <code>BUILD_REACH</code> 10 tiles; the mod allows a little more.</li>
+<li>Blueprint clicks use Factorio's build modes: normal, forced (Shift) and superforced (Ctrl+Shift).</li>
+<li>Factorio's undo queue can't be written from a script, so <code>history.lua</code> keeps the mod's own, 100 entries. The client keeps one order over its own actions and the mod's, 50 steps long.</li>
+<li>The refusal sound plays at most every 100 ms, and the same text every 500 ms (<code>REFUSE_GAP_MS</code>, <code>REPEAT_GAP_MS</code>).</li>
 </ul>
+<h3>Switches worth knowing</h3>
+<div class="tablewrap"><table>
+<tr><th>Switch</th><th>Effect</th></tr>
+<tr><td><code>--build-spend=off</code></td><td>The client does not count items spent by previews.</td></tr>
+<tr><td><code>--wall-drag=line</code>, <code>--pipe-drag=line</code></td><td>Walls or pipes held to one straight line.</td></tr>
+<tr><td><code>--action-sounds=off|build</code></td><td>No action sounds, or a refusal sound only for building and reach.</td></tr>
+<tr><td><code>--blueprint-nudge=off</code></td><td>No blueprint nudging.</td></tr>
+<tr><td><code>--roboport-coverage=own</code></td><td>Only the pointed-at roboport's own area.</td></tr>
+</table></div>
+<p>All switches are in <code>docs/SWITCHES.md</code>; the messages are in <code>docs/PROTOCOL.md</code>.</p>
+<h3>Files</h3>
+<ul>
+<li><code>client/scripts/player/player_input.gd</code>, <code>drag_build.gd</code>, <code>blueprint_preview.gd</code></li>
+<li><code>client/scripts/world/predicted.gd</code>, <code>ghosts.gd</code>, <code>roboport_links.gd</code></li>
+<li><code>mod/factorio-3d-bridge/scripts/building.lua</code>, <code>planners.lua</code>, <code>history.lua</code></li>
+</ul>
+</details>
+
+<p class="next"><strong>Read next:</strong> <a href="ui.html">Windows and hotkeys</a> · <a href="robots.html">Robots and logistics</a> · <a href="camera.html">Camera and views</a></p>
+</main>
+<script>
+document.addEventListener('click',function(e){var a=e.target.closest&&e.target.closest('a[href]'),f=a&&a.getAttribute('href');if(!f||parent===window||!/^[a-z0-9-]+\.html$/.test(f))return;e.preventDefault();parent.postMessage({zenithDoc:f},'*')});
+</script>
 <script>
 (function(){
-var css=getComputedStyle(document.documentElement);function col(n){return css.getPropertyValue(n).trim()}
 function $(i){return document.getElementById(i)}
-var cv=$('cv'),c=cv.getContext('2d'),N=24,TW=30,X0=20,Y0=70,REACH=10,STEPS=4;
-var S;
-function reset(){S={n:0,items:+$('items').value,t:[],log:['drag starts at tile 0'],frame:0,ran:false,stop:false};for(var i=0;i<N;i++)S.t.push({s:'e',pred:false,old:0});draw()}
-function who(){return +$('who').value}
-function inReach(i){return Math.abs(i+0.5-who()-0.5)<=REACH}
-function step(){
- S.frame++;var L=['frame '+S.frame];
- // game answers last frame's sends
- for(var i=0;i<N;i++){var t=S.t[i];if(t.s==='sent'){
-   if(inReach(i)){t.s='built';t.pred=false;L.push('  add  tile '+i+' (game built it)')}
-   else{t.s='refused';t.pred=false;L.push('  msg  tile '+i+': Out of reach (cannot_build)')}}}
- var k=0;
- while(k<STEPS&&S.n<N&&!S.stop){
-   var i=S.n,t=S.t[i];
-   if(S.items<=0){if(!S.ran){S.ran=true;L.push('  client: You have no transport-belt (cannot_build); drag stops')}S.stop=true;break}
-   t.s='sent';L.push('  send build tile '+i);
-   if(inReach(i)){t.pred=true;S.items--}
-   S.n++;k++}
- if(S.n>=N&&!S.t.some(function(t){return t.s==='sent'}))L.push('  drag finished');
- S.log=L;draw()}
+function col(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+var cv=$('cv'),c=cv.getContext('2d'),N=24;
 function draw(){
- c.clearRect(0,0,cv.width,cv.height);
- var FG=col('--fg'),LN=col('--line'),B=col('--accent2'),OK=col('--ok'),W=col('--warn'),M=col('--muted'),AC=col('--accent');
- var w=who();
- c.fillStyle=AC;c.globalAlpha=.12;c.fillRect(X0+(w+.5-REACH)*TW,Y0-36,2*REACH*TW,TW+72);c.globalAlpha=1;
- c.fillStyle=FG;c.font='12px sans-serif';c.fillText('reach: '+REACH+' tiles',Math.max(4,X0+(w+.5-REACH)*TW+4),Y0-40);
- for(var i=0;i<N;i++){var t=S.t[i],x=X0+i*TW;
-  c.strokeStyle=LN;c.strokeRect(x+.5,Y0+.5,TW-1,TW-1);
-  if(t.s==='built'){c.fillStyle=OK;c.fillRect(x+4,Y0+4,TW-8,TW-8)}
-  else if(t.s==='refused'){c.fillStyle=W;c.fillRect(x+4,Y0+4,TW-8,TW-8)}
-  else if(t.s==='sent'){c.fillStyle=t.pred?B:M;c.globalAlpha=t.pred?.55:.8;c.fillRect(x+4,Y0+4,TW-8,TW-8);c.globalAlpha=1}
-  if(t.s!=='e'){c.fillStyle=FG;c.beginPath();c.moveTo(x+TW-9,Y0+TW/2);c.lineTo(x+TW-14,Y0+TW/2-3);c.lineTo(x+TW-14,Y0+TW/2+3);c.fill()}
-  if(i%4===0){c.fillStyle=M;c.fillText(i,x+3,Y0+TW+14)}}
- c.fillStyle=FG;c.beginPath();c.arc(X0+(w+.5)*TW,Y0+TW+34,7,0,6.3);c.fill();c.fillText('character',X0+(w+.5)*TW+10,Y0+TW+38);
- if(S.n<N&&!S.stop){c.strokeStyle=AC;c.lineWidth=2;c.strokeRect(X0+S.n*TW+1,Y0+1,TW-2,TW-2);c.lineWidth=1}
- c.fillStyle=FG;c.fillText('belts left in hand: '+S.items+'   tiles sent: '+S.n+' / '+N,X0,16);
- $('log').textContent=S.log.join('\n');$('itv').textContent=$('items').value;$('whv').textContent=$('who').value}
-var timer=null;
-$('step').onclick=function(){step()};
-$('auto').onclick=function(){if(timer){clearInterval(timer);timer=null;this.textContent='Auto'}else{this.textContent='Stop';timer=setInterval(function(){step();if(S.stop||(S.n>=N&&!S.t.some(function(t){return t.s==='sent'}))){clearInterval(timer);timer=null;$('auto').textContent='Auto'}},500)}};
-$('reset').onclick=function(){if(timer){clearInterval(timer);timer=null;$('auto').textContent='Auto'}reset()};
-$('items').oninput=reset;$('who').oninput=function(){reset()};
-reset();
+ var W=Math.max(300,Math.floor(cv.parentNode.clientWidth-28));if(cv.width!==W)cv.width=W;
+ var g=$('ghost').checked,items=+$('items').value,who=+$('who').value,tw=(W-4)/N,built=0,ghosts=0,far=0,left=items,y=30;
+ c.clearRect(0,0,W,120);
+ var x0=2+Math.max(0,who-10)*tw,x1=2+Math.min(N,who+11)*tw;
+ c.globalAlpha=.15;c.fillStyle=col('--accent');c.fillRect(x0,y-12,x1-x0,tw+24);c.globalAlpha=1;
+ for(var i=0;i<N;i++){var x=2+i*tw,s=Math.max(2,tw-4),k='';
+  c.strokeStyle=col('--line');c.lineWidth=1;c.strokeRect(x,y,tw,tw);
+  if(g){k='ghost';ghosts++}
+  else if(items>0&&left>0){if(Math.abs(i-who)<=10){k='built';built++;left--}else{k='far';far++}}
+  if(k==='built'){c.fillStyle=col('--accent');c.fillRect(x+2,y+2,s,s)}
+  if(k==='ghost'){c.strokeStyle=col('--accent');c.lineWidth=2;c.strokeRect(x+3,y+3,s-2,s-2);c.fillStyle=col('--accent');c.fillRect(x+tw/2-2,y+tw/2-2,4,4)}
+  if(k==='far'){c.strokeStyle=col('--warn');c.lineWidth=2;c.beginPath();c.moveTo(x+4,y+4);c.lineTo(x+tw-4,y+tw-4);c.moveTo(x+tw-4,y+4);c.lineTo(x+4,y+tw-4);c.stroke()}}
+ var mx=2+(who+.5)*tw;c.fillStyle=col('--fg');c.beginPath();c.arc(mx,y+tw+26,6,0,6.3);c.fill();c.font='13px sans-serif';
+ c.fillText('you',Math.min(W-28,mx+10),y+tw+31);
+ var t;
+ if(g)t='24 ghosts placed. Ghosts need no items and have no reach limit.';
+ else if(!items)t='You carry no belts, so nothing is built as a real belt. With none at the start, Zenith places ghosts instead.';
+ else{t=built+' built';if(far)t+=', '+far+' out of reach';if(!left&&built===items)t+='. The drag stops when your belts run out';t+='.'}
+ if(!g&&!items){for(var j=0;j<N;j++){var xx=2+j*tw;c.strokeStyle=col('--accent');c.lineWidth=2;c.strokeRect(xx+3,y+3,Math.max(2,tw-6),Math.max(2,tw-6))}t='You carry no belts, so the whole drag is ghosts.'}
+ $('say').textContent=t}
+['ghost','items','who'].forEach(function(i){$(i).oninput=draw;$(i).onchange=draw});
+window.addEventListener('resize',draw);draw();
 })();
 </script>
-
-</main>
-</body></html>
+</body>
+</html>

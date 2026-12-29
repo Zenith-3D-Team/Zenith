@@ -15,7 +15,9 @@ const MenuKit := preload("res://scripts/menu/menu_kit.gd")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const PlannerSlot := preload("res://scripts/ui/factorio/planner_slot.gd")
 const Slot := preload("res://scripts/ui/factorio/slot.gd")
+const SignalKit := preload("res://scripts/ui/factorio/signal_kit.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const Parts := preload("res://scripts/ui/factorio/planner_parts.gd")
 const BlueprintPicture := preload("res://scripts/ui/factorio/blueprint_picture.gd")
 
@@ -81,7 +83,8 @@ func _ready() -> void:
 	left_frame.add_child(_left)
 	_sub = Parts.subheader("Blueprint", func(t: String) -> void:
 		_set_label(t)
-		_show())
+		_show(), func() -> bool: return picker != null and picker.writes_into(_sub["edit"]))
+	LogicKit.icon_textbox(_sub["edit"], self, "blueprint_name")
 	_left.add_child(_sub["panel"])
 	var tools: Dictionary = Parts.header_tools(_sub["tools"], "blueprint")
 	(tools["reselect"] as Button).pressed.connect(func() -> void: reselect_requested.emit(result(), source))
@@ -138,6 +141,7 @@ func _ready() -> void:
 	_description.custom_minimum_size = Kit.pxv(LEFT_WIDTH - 32, 116)
 	_description.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	_description.text_changed.connect(func() -> void: BpString.set_description(record, _description.text))
+	LogicKit.icon_textbox(_description, self, "blueprint_description", true)
 	desc_box.add_child(_description)
 	_body.add_theme_constant_override("separation", Kit.px(4))
 	settings.add_child(_body)
@@ -190,7 +194,7 @@ func _ready() -> void:
 	save.text = "Save blueprint"
 	save.focus_mode = Control.FOCUS_NONE
 	save.custom_minimum_size = Kit.pxv(150, 36)
-	save.pressed.connect(_on_save)
+	save.pressed.connect(confirm)
 	bottom.add_child(save)
 	box.add_child(bottom)
 	get_viewport().size_changed.connect(_fit)
@@ -422,7 +426,7 @@ func _icon_clicked(i: int, button_index: int) -> void:
 		BpString.set_icons(record, icons)
 		_show()
 	elif button_index == MOUSE_BUTTON_LEFT and picker != null:
-		picker.choose(["item", "fluid", "virtual"], func(type_name: String, name: String) -> void:
+		picker.choose(SignalKit.kinds("blueprint_icon"), func(type_name: String, name: String) -> void:
 			icons[i] = [type_name, name]
 			BpString.set_icons(record, icons)
 			_show(), "Choose an icon")
@@ -446,7 +450,8 @@ func apply_upgrade(planner: Dictionary) -> int:
 	return n
 
 
-func _on_save() -> void:
+## Save blueprint.
+func confirm() -> void:
 	saved.emit(result(), source)
 	close_requested.emit()
 

@@ -15,6 +15,7 @@ const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const BpString := preload("res://scripts/ui/factorio/bp_string.gd")
 const PlannerSlot := preload("res://scripts/ui/factorio/planner_slot.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
+const LogicKit := preload("res://scripts/ui/factorio/logic_kit.gd")
 const Parts := preload("res://scripts/ui/factorio/planner_parts.gd")
 
 signal close_requested
@@ -26,13 +27,14 @@ signal copy_requested(record: Dictionary)
 signal upgrade_requested
 ## Right click on a page: open its window (index into the pages).
 signal page_open_requested(page: Dictionary, index: int)
-## Click on a page: it has left the book; the coordinator puts it in the cursor.
-signal page_taken(page: Dictionary)
+## Click on a page (its index): the coordinator puts it in the cursor, and calls take_out once it is safely there.
+signal page_taken(page: Dictionary, index: int)
 ## A click on the empty slot: the coordinator adds the held blueprint.
 signal add_held_page
 
 var record := {}
 var source := {}
+var picker  # item_picker.gd: the name's icon button
 ## "list", "grid" (small icons) or "slots" (large icons), as Factorio's toggles.
 var view := "list"
 
@@ -73,7 +75,8 @@ func _ready() -> void:
 		else:
 			b["label"] = t
 		_dirty = true
-		_show())
+		_show(), func() -> bool: return picker != null and picker.writes_into(_sub["edit"]))
+	LogicKit.icon_textbox(_sub["edit"], self, "book_name")
 	(_sub["pencil"] as Button).visible = false  # the pencil is by the name below, as in Factorio
 	top_box.add_child(_sub["panel"])
 	var tools: Dictionary = Parts.header_tools(_sub["tools"], "book")
@@ -212,7 +215,7 @@ func _show_pages() -> void:
 		_pages_box.remove_child(c)
 		c.queue_free()
 	var pages := BpString.pages(record)
-	var active := int(BpString.body(record).get("active_index", 0))
+	var active := active_at(record)
 	_owner += 1
 	_hovered_page = -1
 	var grid: GridContainer = null
@@ -265,9 +268,7 @@ func _page_list() -> Array:
 
 func _page_clicked(i: int, button_index: int) -> void:
 	if button_index == MOUSE_BUTTON_LEFT:
-		var page: Dictionary = _page_list()[i]
-		remove_page(i)
-		page_taken.emit(page)
+		page_taken.emit(_page_list()[i], i)
 	elif button_index == MOUSE_BUTTON_RIGHT:
 		page_open_requested.emit(_page_list()[i].duplicate(true), i)
 
@@ -276,19 +277,53 @@ func _page_dropped(from: int, owner: int, to: int) -> void:
 	if owner != _owner or from == to:
 		return
 	var list := _page_list()
+	var active := active_at(record)
+	var slots := slots_of(record)
 	var r = list[from]
 	list.remove_at(from)
-	list.insert(clampi(to, 0, list.size()), r)
-	BpString.set_pages(record, list)
+	var at := clampi(to, 0, list.size())
+	list.insert(at, r)
+	if from == active:
+		active = at
+	else:
+		if from < active:
+			active -= 1
+		if at <= active:
+			active += 1
+	_set_list(record, list, active, slots)
 	_changed()
 
 
 ## Adds a record to the book as its last page (the held blueprint, from the coordinator).
 func add_page(r: Dictionary) -> void:
 	var list := _page_list()
+	var active := active_at(record)
 	list.append(r)
-	BpString.set_pages(record, list)
+	_set_list(record, list, active, slots_of(record))
 	_changed()
+
+
+## Where `page` is in a list of pages, looked for at `i` first; -1 when it isn't there.
+static func page_index(list: Array, page: Dictionary, i: int) -> int:
+	if i >= 0 and i < list.size() and _same_page(list[i], page):
+		return i
+	for k in list.size():
+		if _same_page(list[k], page):
+			return k
+	return -1
+
+
+## (A page carries its place in the book as `index`, which changes as others come and go.)
+static func _same_page(a: Dictionary, b: Dictionary) -> bool:
+	return BpString.kind(a) == BpString.kind(b) and BpString.body(a) == BpString.body(b)
+
+
+## A clicked page is in the inventory now: the book loses it, and is written back at once.
+func take_out(page: Dictionary, i: int) -> void:
+	var at := page_index(_page_list(), page, i)
+	if at >= 0:
+		remove_page(at)
+		flush()
 
 
 ## Takes page i out; the active page stays the one it was (the next one if it was this).
@@ -296,30 +331,74 @@ func remove_page(i: int) -> void:
 	var list := _page_list()
 	if i < 0 or i >= list.size():
 		return
-	var b := BpString.body(record)
-	var active := int(b.get("active_index", 0))
+	var active := active_at(record)
+	var slots := slots_of(record)
 	list.remove_at(i)
+	slots.remove_at(i)
 	if i < active:
 		active -= 1
-	b["active_index"] = clampi(active, 0, maxi(list.size() - 1, 0))
-	BpString.set_pages(record, list)
+	_set_list(record, list, active, slots)
 	_changed()
 
 
 ## An upgrade planner's mappings applied to every page (kept, as every change is).
 func apply_upgrade(planner: Dictionary) -> int:
+	var active := active_at(record)
+	var slots := slots_of(record)
 	var n := BpString.upgrade(record, planner)
+	_set_list(record, BpString.pages(record).map(func(p: Array) -> Dictionary: return p[1]), active, slots)
 	_changed()
 	return n
 
 
 ## A page edited in its own window comes back.
-func set_page(i: int, r: Dictionary) -> void:
-	var list := _page_list()
-	if i >= 0 and i < list.size():
-		list[i] = r
-		BpString.set_pages(record, list)
-		_changed()
+func set_page(i: int, r: Dictionary, was: Dictionary) -> void:
+	put_page(record, i, r, was)
+	_changed()
+
+
+## A page edited in its own window goes into a book, in the place of the page it was opened from (`was`): others may
+## have been taken out or moved meanwhile. With that one gone it is added as a page, over no other.
+static func put_page(book: Dictionary, i: int, r: Dictionary, was: Dictionary) -> void:
+	var list: Array = BpString.pages(book).map(func(p: Array) -> Dictionary: return p[1])
+	var active := active_at(book)
+	var slots := slots_of(book)
+	var at := page_index(list, was, i)
+	if at < 0:
+		list.append(r)
+	else:
+		list[at] = r
+	_set_list(book, list, active, slots)
+
+
+## Where the active page is among the pages: `active_index` is the book's slot, and a book can have empty ones.
+static func active_at(book: Dictionary) -> int:
+	var active := int(BpString.body(book).get("active_index", 0))
+	var pages := BpString.pages(book)
+	for i in pages.size():
+		if int(pages[i][0]) == active:
+			return i
+	return clampi(active, 0, maxi(pages.size() - 1, 0))
+
+
+## The book's slot of each page, in the pages' order.
+static func slots_of(book: Dictionary) -> Array:
+	return BpString.pages(book).map(func(p: Array) -> int: return int(p[0]))
+
+
+## Writes the pages back into `slots` (a page more goes after the last), so the book's empty slots stay, with the one
+## at `active` as the active one.
+static func _set_list(book: Dictionary, list: Array, active: int, slots: Array) -> void:
+	BpString.set_pages(book, list)
+	var written: Array = BpString.body(book).get("blueprints", [])
+	var slot := -1
+	var chosen := 0
+	for k in written.size():
+		slot = int(slots[k]) if k < slots.size() else slot + 1
+		written[k]["index"] = slot
+		if k <= active:
+			chosen = slot
+	BpString.body(book)["active_index"] = chosen
 
 
 func _unhandled_key_input(event: InputEvent) -> void:

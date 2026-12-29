@@ -40,7 +40,7 @@ func _ready() -> void:
 	box.add_child(bar)
 	(bar.get_child(bar.get_child_count() - 1) as Button).pressed.connect(func() -> void: closed.emit())
 	var where := MenuKit.paragraph(("The mods this game runs (%s)." if read_only else
-		"The server's mods (%s). The mods turned on here are in every new game and are added to a game you load (Load game's Sync mods with save leaves them out); a loaded game keeps its own Space Age and DLC.") % Paths.server_data_dir().path_join("mods"), 560)
+		"The server's mods (%s). The mods turned on here are in every new game and are added to a game you load (Load game's Sync mods with save leaves them out, and a world with its own mods, chosen in the launcher, never gets them); a loaded game keeps its own Space Age and DLC.") % Paths.server_data_dir().path_join("mods"), 560)
 	where.add_theme_color_override("font_color", Kit.DISABLED_TEXT)
 	box.add_child(where)
 	var deep: Array = Kit.deep_scroll(Kit.pxv(560, 360))

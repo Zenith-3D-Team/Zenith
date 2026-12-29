@@ -33,7 +33,9 @@ extends RefCounted
 ## do emissive materials (furnace fire): the shader reads the activity from INSTANCE_CUSTOM.a.
 ## Belt surfaces (`belt_surface`) scroll at their tier's speed in the shader (_setup_belt).
 
+const Workers := preload("res://scripts/world/workers.gd")
 const Switches := preload("res://scripts/switches.gd")
+const VehicleKinds := preload("res://scripts/world/vehicle_kinds.gd")
 const Probing := preload("res://scripts/debug/probing.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const Wire := preload("res://scripts/util/wire.gd")
@@ -253,7 +255,12 @@ const LIT_PREFIX := "lit_"
 ## Where a hidden lit part goes: shrunk to nothing at the model's origin, inside the body.
 const HIDDEN := Transform3D(Vector3(0.001, 0.0, 0.0), Vector3(0.0, 0.001, 0.0), Vector3(0.0, 0.0, 0.001), Vector3.ZERO)
 const ANIM_PREFIX := "anim_"
+const FactorioMotion := preload("res://scripts/world/factorio_motion.gd")
 const GLOW_PREFIX := "anim_glow"
+## A mining drill model's status lamp, by its material's name (the Zenith pack's "Light", Placeholders' "lamp"): its
+## triangles are also kept as arrays on the model's mesh (lamp_of), for signal_lights.gd to light in the status colour.
+const LAMP_MATERIALS := ["light", "lamp"]
+const LAMP_META := &"f3d_lamp"
 
 
 ## A moving part of a model: everything under a node named anim_<kind>. The mesh is in model
@@ -316,6 +323,7 @@ const MaterialRows := preload("res://scripts/world/material_rows.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const OpaqueFade := preload("res://scripts/world/opaque_fade.gd")
 const ModelTextures := preload("res://scripts/world/model_textures.gd")
+const ModelFile := preload("res://scripts/world/model_file.gd")
 const ModelSkin := preload("res://scripts/world/model_skin.gd")
 const ModelRig := preload("res://scripts/world/model_rig.gd")
 const ContactShade := preload("res://scripts/world/contact_shade.gd")
@@ -324,9 +332,15 @@ const BeltCaps := preload("res://scripts/world/belt_caps.gd")
 const PipeInsides := preload("res://scripts/world/pipe_insides.gd")
 const CreatureModels := preload("res://scripts/world/creature_models.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
+const ModelTones := preload("res://scripts/world/model_tones.gd")
 const BurnerFx := preload("res://scripts/fx/burner_fx.gd")
+const MirroredModels := preload("res://scripts/world/mirrored_models.gd")
 const FactorioShader := preload("res://shaders/factorio_material.gdshader")
 const FactorioAlphaShader := preload("res://shaders/factorio_material_alpha.gdshader")
+const ThrusterPlumeShader := preload("res://shaders/thruster_plume.gdshader")
+const ThrusterSmokeShader := preload("res://shaders/thruster_smoke.gdshader")
+const THRUSTER_SMOKE_BOUNDS := AABB(Vector3(-2.6, -2.85, 10.07), Vector3(5.2, 5.2, 25.0))
+const EXHAUST_META := &"f3d_orbital_exhaust"
 ## Cut-out materials (Blender's Alpha Clip, glTF MASK): see factorio_material_clip.gdshader.
 const FactorioClipShader := preload("res://shaders/factorio_material_clip.gdshader")
 const FactorioOreShader := preload("res://shaders/factorio_material_ore.gdshader")
@@ -498,10 +512,12 @@ static var _factorio_cache := {}  # [imported material, has COLOR, UV2, CUSTOM0]
 ## from a worktree use the main checkout's, tools/test_profile.py); without it, the one above.
 const CUSTOM_MODELS_DIR := "models"
 const ModelPacks := preload("res://scripts/world/model_packs.gd")
+const ModGraphics := preload("res://scripts/world/mod_graphics.gd")
 static var _packs_version := -1  # ModelPacks.version when generation last followed it
 ## Transient runtime pack overrides requested by add-ons (family -> pack_id, e.g.
 ## "big-biter" -> "builtin:placeholders"). Consulted in _source() only when the player has no
-## explicit choice for that family; never persisted to settings.cfg.
+## explicit choice for that family and no pack of the look in use has it (Cozy's own biters with the
+## Cozy look, as ModelPacks.choice() does for default choices); never persisted to settings.cfg.
 static var addon_pack_overrides := {}
 
 
@@ -564,9 +580,12 @@ static func _configure_packs() -> void:
 	var use := ModelPacks.models_dir != "" if again else _use_folder
 	ModelPacks.configure(dir, order, off, _extra_pack, external_first, use)
 	# New packs went on top and packs gone left the list: kept so, so the next new one goes above them.
-	if _use_folder and (ModelPacks.saved_order() != order or ModelPacks.saved_off() != off):
-		settings.set_value("model_packs", "order", ModelPacks.saved_order())
-		settings.set_value("model_packs", "off", ModelPacks.saved_off())
+	var present := ModelPacks.saved_order()
+	var new_order := ModelPacks.keep_absent_addons(present, order, present)
+	var new_off := ModelPacks.keep_absent_addons(ModelPacks.saved_off(), off, present)
+	if _use_folder and (new_order != order or new_off != off):
+		settings.set_value("model_packs", "order", new_order)
+		settings.set_value("model_packs", "off", new_off)
 
 
 ## The Model packs window changed the order or a pack's switch (settings.cfg saved): the packs are
@@ -611,6 +630,22 @@ static func apply_pbr_overrides(families: Array = [], pack_id := "*") -> bool:
 	return choices_changed(families, pack_id)
 
 
+## Of an add-on's pack and another of the same name among the look's (`wanted`: pid -> true), the older leaves it: a
+## download unpacked over an older one still has models/Cozy.zip beside the Cozy add-on's own. A tie goes to the add-on.
+static func _leave_older_copies(packs: Array, wanted: Dictionary) -> void:
+	var loader := load("res://scripts/addons/addon_loader.gd") as GDScript
+	var mine: Array = packs.filter(func(p: Dictionary) -> bool: return wanted.has(str(p["id"])) and str(p["kind"]) == "addon")
+	for a: Dictionary in mine:
+		for p: Dictionary in packs:
+			var pid := str(p["id"])
+			if str(p["kind"]) == "addon" or not wanted.has(pid) or not wanted.has(str(a["id"])) \
+					or str(p.get("title", "")).nocasecmp_to(str(a.get("title", ""))) != 0:
+				continue
+			var newer: int = loader.compare_versions(str((p.get("info", {}) as Dictionary).get("version", "")),
+					str((a.get("info", {}) as Dictionary).get("version", "")))
+			wanted.erase(str(a["id"]) if newer > 0 else pid)
+
+
 static func _match_look_pack(packs: Array, target: String) -> String:
 	var needle := target.strip_edges().to_lower()
 	if needle == "":
@@ -641,6 +676,19 @@ static func _match_look_pack(packs: Array, target: String) -> String:
 	return best_zip
 
 
+## The packs' order or those off (`key`: "order", "off") as they are to be: as they are now, or, while a change
+## waits for packs being unpacked or checked (_pending_apply_packs), as it was saved. A look asked for meanwhile is
+## compared with that: compared with the packs as they are, going back to them looked like no change, and the
+## waiting one was then applied (a game starting: "factorio" first, then its own look, whose pack ended up off).
+static func wanted_packs(key: String) -> Array:
+	var now := ModelPacks.saved_order() if key == "order" else ModelPacks.saved_off()
+	if not _pending_apply_packs:
+		return now
+	var known := ModelPacks.saved_order()
+	var saved: Array = _pack_ids(load("res://scripts/menu/settings.gd"), key).map(func(id: String) -> String: return ModelPacks.canonical_id(id))
+	return saved.filter(func(id: String) -> bool: return known.has(id))
+
+
 static func _sync_would_block_packs(new_off: Array) -> bool:
 	var off_set := {}
 	for pid_v: Variant in new_off:
@@ -665,27 +713,55 @@ static func _sync_would_block_packs(new_off: Array) -> bool:
 	return not has_unpacking
 
 
+## The packs `look_id` brings (pack id -> true): those whose pack.json names it, and the one the look names.
+static func _packs_of_look(look_id: String, pack_map: Dictionary) -> Dictionary:
+	var out := {}
+	var look_l := look_id.strip_edges().to_lower()
+	for raw_p in ModelPacks.packs:
+		var p: Dictionary = raw_p
+		if ModelPacks.fixed(p) or str(p.get("kind", "")) == "arg":
+			continue
+		var info_v: Variant = p.get("info", {})
+		var info: Dictionary = info_v if info_v is Dictionary else {}
+		if look_l != "" and str(info.get("look", "")).strip_edges().to_lower() == look_l:
+			out[str(p.get("id", ""))] = true
+	var mapped_target := str(pack_map.get(look_id, "")).strip_edges()
+	if mapped_target == "":
+		for k in pack_map:
+			if str(k).strip_edges().to_lower() == look_l:
+				mapped_target = str(pack_map[k]).strip_edges()
+				break
+	if mapped_target != "":
+		var pid := _match_look_pack(ModelPacks.packs, mapped_target)
+		if pid != "":
+			out[pid] = true
+	return out
+
+
+## "Model packs follow look" is off: no pack is switched, but a look whose own pack the player has on still brings
+## its ground (ModelPacks.tiles_by_look).
+static func _look_packs_unpaired(look_id: String, pack_map: Dictionary) -> bool:
+	var own: Array[String] = []
+	own.assign(_packs_of_look(look_id, pack_map).keys())
+	if not ModelPacks.set_look_pack_ids([], own):
+		return false
+	_sources.clear()
+	return true
+
+
 ## Enables and prioritizes model packs paired with `look_id`, disables other look-paired packs,
 ## and leaves all non-look packs (such as Zenith.zip and built-in packs) untouched.
 static func sync_look_packs(look_id: String, pack_map: Dictionary, extra_known: Array = []) -> bool:
 	if not Switches.on("--look-packs"):
-		if ModelPacks.set_look_pack_ids([]):
-			_sources.clear()
-			return true
-		return false
+		return _look_packs_unpaired(look_id, pack_map)
 	var settings = load("res://scripts/menu/settings.gd")
 	if not bool(settings.get_value("graphics", "look_packs")):
-		if ModelPacks.set_look_pack_ids([]):
-			_sources.clear()
-			return true
-		return false
-	if ModelPacks.models_dir == "":
+		return _look_packs_unpaired(look_id, pack_map)
+	if ModelPacks.models_dir == "" and ModelPacks.addon_packs.is_empty():
 		return false
 
 	var packs := ModelPacks.packs
 	var managed := {}  # pid -> true
-	var info_wanted := {}  # pid -> true if pack.json declares look == look_id
-	var look_l := look_id.strip_edges().to_lower()
 
 	for raw_p in packs:
 		var p: Dictionary = raw_p
@@ -697,8 +773,6 @@ static func sync_look_packs(look_id: String, pack_map: Dictionary, extra_known: 
 		if decl_look != "":
 			var pid := str(p.get("id", ""))
 			managed[pid] = true
-			if look_l != "" and decl_look == look_l:
-				info_wanted[pid] = true
 
 	for target_v in pack_map.values():
 		var pid := _match_look_pack(packs, str(target_v))
@@ -712,20 +786,11 @@ static func sync_look_packs(look_id: String, pack_map: Dictionary, extra_known: 
 	if managed.is_empty():
 		return false
 
-	var wanted := info_wanted.duplicate()
-	var mapped_target := str(pack_map.get(look_id, "")).strip_edges()
-	if mapped_target == "":
-		for k in pack_map:
-			if str(k).strip_edges().to_lower() == look_l:
-				mapped_target = str(pack_map[k]).strip_edges()
-				break
-	if mapped_target != "":
-		var pid := _match_look_pack(packs, mapped_target)
-		if pid != "":
-			wanted[pid] = true
+	var wanted := _packs_of_look(look_id, pack_map)
+	_leave_older_copies(packs, wanted)
 
-	var cur_order := ModelPacks.saved_order()
-	var cur_off := ModelPacks.saved_off()
+	var cur_order := wanted_packs("order")
+	var cur_off := wanted_packs("off")
 	var new_order: Array = cur_order.duplicate()
 	var off_set := {}
 	for pid_v in cur_off:
@@ -764,8 +829,9 @@ static func sync_look_packs(look_id: String, pack_map: Dictionary, extra_known: 
 			_sources.clear()
 			return true
 		return false
-	settings.set_value("model_packs", "order", new_order)
-	settings.set_value("model_packs", "off", new_off)
+	var present := ModelPacks.saved_order()
+	settings.set_value("model_packs", "order", ModelPacks.keep_absent_addons(new_order, _pack_ids(settings, "order"), present))
+	settings.set_value("model_packs", "off", ModelPacks.keep_absent_addons(new_off, _pack_ids(settings, "off"), present))
 	if not ModelPacks.is_ready() and _sync_would_block_packs(new_off):
 		_pending_apply_packs = true
 		_sources.clear()
@@ -1102,9 +1168,9 @@ static func model_name(proto_name: String, proto_type: String, extra: Dictionary
 			if CLIFF_PIECES.has(str(extra.get("co", ""))):
 				return cliff_piece(proto_name, str(CLIFF_PIECES[str(extra["co"])][0]))
 		"resource":
-			if ORE_STAGES.has(proto_name) and extra.has("a"):
+			if staged_ores.has(proto_name) and extra.has("a"):
 				var amount := int(extra["a"])
-				var edges: Array = ORE_STAGES[proto_name]
+				var edges: Array = staged_ores[proto_name]
 				if amount >= int(edges[ORE_RICH_AT]):
 					return proto_name + "-rich"
 				if amount < int(edges[ORE_SPARSE_AT]):
@@ -1123,6 +1189,12 @@ const ORE_STAGES := {
 	"iron-ore": ORE_COUNTS, "copper-ore": ORE_COUNTS, "coal": ORE_COUNTS, "stone": ORE_COUNTS,
 	"uranium-ore": [10000, 6330, 3670, 1930, 870, 270, 100, 50],
 }
+## The ores drawn by stages with their eight counts: ORE_STAGES' own, and with a game's graphics list what each
+## resource's prototype says (mod_graphics.gd `looks` rs: Space Age's and mods' solid ores too).
+## --ore-stages=fixed: ORE_STAGES alone, as before.
+static var staged_ores: Dictionary = ORE_STAGES
+static var ore_stages_listed := not Switches.has("--ore-stages=fixed")
+static var _ores_list := 0  # ModGraphics.generation staged_ores was made from
 const ORE_RICH_AT := 3  # "-rich" from this stage's count (2900; uranium 1930)
 const ORE_SPARSE_AT := 5  # "-sparse" under this one's (400; uranium 270)
 
@@ -1213,7 +1285,7 @@ static func _drawing_pack_of(name: String) -> Dictionary:
 ## Ore scattered as rocks (Vasillo's single ore rocks): a pack with numbered models of an ore
 ## (`iron-ore-1.glb`, `-2`, ...: Factorio's variations) or a plain `<ore>.glb` under ORE_SMALL tiles on its
 ## larger side has each ore tile drawn as 3 to 14 of them, bigger on richer tiles (ORE_ROCKS and
-## ORE_SIZES, by the ore's own eight stages in ORE_STAGES: they hide about as much of the ground as
+## ORE_SIZES, by the ore's own eight stages in staged_ores: they hide about as much of the ground as
 ## Factorio's ore pictures, 22% to 96%), each its variant, place, turn and size from a hash of the tile
 ## and the rock (the same on every build and session), in the chunk's MultiMesh per model (chunk_view.gd).
 ## `--ore-density=classic` draws 0.2.2's 2, 4 or 6 at one size (ORE_ROCKS_CLASSIC: under the sixth stage,
@@ -1235,6 +1307,7 @@ static var ore_look := _arg_value("--ore-look=", "item")
 ## How far a rock may sit from the tile's middle (tiles): a little over the edge, as Factorio's ore pictures reach.
 const ORE_SPREAD := 0.55
 static var _ore := {}  # ore -> Array of Mesh (none: drawn as one model a tile)
+static var _ore_models := {}  # ore -> whether a pack in use has `-rich` or `-sparse` models of it
 static var _ore_names := {}  # ore -> [pack, names]
 static var _ore_packs := -1  # what the cached choices were made for (_ore_follow)
 static var _ore_generation := -1
@@ -1248,10 +1321,65 @@ static func _arg_value(prefix: String, fallback: String) -> String:
 	return fallback
 
 
+## Once a frame (world.gd): staged_ores follow the bridge's graphics list. The ores whose counts changed.
+static func follow_ores() -> Array:
+	if _ores_list == ModGraphics.generation:
+		return []
+	_ores_list = ModGraphics.generation
+	var now := ORE_STAGES.duplicate()
+	var listed: Variant = ModGraphics.looks.get("rs", {})
+	if ore_stages_listed and listed is Dictionary:
+		for name: String in listed:
+			var counts := eight_stages(Wire.array(listed[name]))
+			if not counts.is_empty():
+				now[name] = counts
+	var changed := []
+	for name: String in now.merged(staged_ores):
+		if now.get(name) != staged_ores.get(name):
+			changed.append(name)
+	if not changed.is_empty():
+		staged_ores = now
+		layout_generation += 1  # (chunk_view.gd's shapes of these ores)
+		_ore_packs = -1
+	return changed
+
+
+## A resource's stage counts as the eight ORE_ROCKS, ORE_SIZES and the stage models go by: fewer stages each stand for
+## several of them, of more than eight every so many is taken. [] when they aren't falling amounts.
+static func eight_stages(counts: Array) -> Array:
+	var n := counts.size()
+	if n < 2:
+		return []
+	for i in n:
+		if not (counts[i] is float or counts[i] is int) or i > 0 and counts[i] >= counts[i - 1]:
+			return []
+	var out := []
+	for i in 8:
+		var at := i * n / 8 if n < 8 else roundi(i * (n - 1) / 7.0)
+		out.append(0 if n < 8 and at == n - 1 else int(counts[at]))
+	return out
+
+
+## Whether ore `proto_name`'s tiles look different by their amount: rocks scattered by it, or `-rich` / `-sparse`
+## models. Main thread.
+static func ore_staged(proto_name: String) -> bool:
+	if ORE_STAGES.has(proto_name):
+		return true
+	if not staged_ores.has(proto_name):
+		return false
+	var rocks: Variant = ore_rocks(proto_name)
+	if rocks == null or not (rocks as Array).is_empty():
+		return true
+	if not _ore_models.has(proto_name):
+		_ore_models[proto_name] = ModelPacks.active().any(func(p: Dictionary) -> bool:
+			return ModelPacks.provides(p, proto_name + "-rich") or ModelPacks.provides(p, proto_name + "-sparse"))
+	return _ore_models[proto_name]
+
+
 ## The stage of a tile of ore `proto_name` with `amount` left, 0 (poorest) to 7 (richest), by that ore's
-## own counts (iron's for an ore not in ORE_STAGES).
+## own counts (iron's for an ore not in staged_ores).
 static func ore_stage(amount: int, proto_name := "") -> int:
-	var counts: Array = ORE_STAGES.get(proto_name, ORE_COUNTS)
+	var counts: Array = staged_ores.get(proto_name, ORE_COUNTS)
 	for i in counts.size() - 1:
 		if amount >= int(counts[i]):
 			return counts.size() - 1 - i
@@ -1262,7 +1390,7 @@ static func ore_stage(amount: int, proto_name := "") -> int:
 ## 2/4/6 under `--ore-density=classic`).
 static func ore_rock_count(amount: int, proto_name := "") -> int:
 	if ore_density == "classic":
-		var counts: Array = ORE_STAGES.get(proto_name, ORE_COUNTS)
+		var counts: Array = staged_ores.get(proto_name, ORE_COUNTS)
 		if amount >= int(counts[ORE_RICH_AT]):
 			return ORE_ROCKS_CLASSIC[2]
 		return ORE_ROCKS_CLASSIC[1] if amount >= int(counts[ORE_SPARSE_AT]) else ORE_ROCKS_CLASSIC[0]
@@ -1331,6 +1459,7 @@ static func _ore_follow() -> void:
 		return
 	_ore.clear()
 	_ore_names.clear()
+	_ore_models.clear()
 	_ore_packs = ModelPacks.version
 	_ore_generation = generation
 	_ore_scatter = ore_scatter
@@ -1339,7 +1468,7 @@ static func _ore_follow() -> void:
 ## The rock meshes ore `proto_name`'s tiles are scattered with: [] when each tile is one model
 ## (model_name's), null while they are being made.
 static func ore_rocks(proto_name: String) -> Variant:
-	if ore_scatter == "off" or not ORE_STAGES.has(proto_name):
+	if ore_scatter == "off" or not staged_ores.has(proto_name):
 		return []
 	if not ModelPacks.is_ready():
 		return null
@@ -1408,6 +1537,11 @@ static func wet_model(proto_name: String, proto_type: String, extra: Dictionary,
 	return name + "@" + str(from["id"])
 
 
+## The material of Placeholders' Nauvis cliff pieces (tools/models/nature/build_nauvis.py): their scree foot is seated as
+## the generated wall's (_factorio).
+const CLIFF_SCREE := "cliff-nauvis"
+
+
 ## A cliff's orientation (extra.co: it runs from the middle of one edge of its 4x4 cell to
 ## another, high ground on its left) -> [piece, direction the piece is turned to]. Each piece is
 ## modelled for its first orientation (tools/models/nature/cliffs.py); the rest are it turned
@@ -1432,6 +1566,12 @@ const ELEVATION := 4.5
 const ELEVATED_TRACK := 4.45
 static var elevated_old := Switches.has("--elevated-trains=old")
 static var cliff_pieces_old := Switches.has("--cliff-pieces=old")
+## Placeholders' cliffs are as thin as Factorio's (`cliff-<piece>-thin`, tools/model_art/nauvis_cliffs_thin.py: 1.5
+## tiles through), with a shelf that hills lift over the slope behind the face (ground_height.gdshaderinc cliff_shelf).
+## Another pack's cliffs are its own. `--cliff-pieces=wide`: the wide ones, as before (their colour: --model-tones=old).
+static var cliff_pieces_wide := Switches.has("--cliff-pieces=wide")
+static var _thin_cliffs := {}  # a wide piece's name -> whether Placeholders draws it, in the packs of _thin_version
+static var _thin_version := -1
 ## The Placeholders gate reads as a gate (dark plates in bold hazard stripes, a frame with warning
 ## lights that stays when the door is down, tools/models/railway.py); `--gate-model=old` draws the
 ## model it had before (`gate-old`: pale stripes the stone wall's colour).
@@ -1441,7 +1581,19 @@ static var gate_model_old := Switches.has("--gate-model=old")
 ## The model of cliff `proto_name`'s `piece` (CLIFF_PIECES).
 static func cliff_piece(proto_name: String, piece: String) -> String:
 	var name := proto_name + "-" + piece
-	return name + "-old" if cliff_pieces_old and proto_name == "cliff" else name
+	if proto_name != "cliff":
+		return name
+	if cliff_pieces_old:
+		return name + "-old"
+	if cliff_pieces_wide or not ModelPacks.is_ready():
+		return name
+	if _thin_version != ModelPacks.version:
+		_thin_cliffs.clear()
+		_thin_version = ModelPacks.version
+	if not _thin_cliffs.has(name):
+		_thin_cliffs[name] = str(_drawing_pack_of(name).get("id", "")) == ModelPacks.LAST_ID \
+			and ModelPacks.find_in(ModelPacks.LAST_ID, name + "-thin") != ""
+	return name + "-thin" if _thin_cliffs[name] else name
 
 
 ## Rail pieces (tools/models/rails.py) come in eight directions (0, 2, ... 14): each has a model
@@ -1543,7 +1695,10 @@ const PLACEMENT_OFFSETS := {
 ## The model's transform for an entity at `at` facing `dir`: turned by turn_dir (as
 ## Visuals.direction_yaw) and moved by its PLACEMENT_OFFSETS, if it has any. `flip` mirrors the build preview.
 static func placed(proto_name: String, proto_type: String, dir: int, extra: Dictionary, at: Vector3, flip := Basis.IDENTITY) -> Transform3D:
-	var basis := Basis(Vector3.UP, Wire.direction_yaw(turn_dir(proto_type, dir, extra, proto_name)))
+	var turned := turn_dir(proto_type, dir, extra, proto_name)
+	if MirroredModels.drawn(proto_name, extra):
+		turned = MirroredModels.turn(dir, turned)
+	var basis := Basis(Vector3.UP, Wire.direction_yaw(turned))
 	var table: Array = PLACEMENT_OFFSETS.get(proto_name, [])
 	if not table.is_empty():
 		var o: Array = table[posmod(dir, table.size())]
@@ -1608,12 +1763,13 @@ static func _commit_rig(rig: Dictionary, name: String, arm: Dictionary = {}) -> 
 	for groups: Array in rig["parts"]:
 		meshes.append(_commit_groups(groups) if not groups.is_empty() else null)
 	out["meshes"] = meshes
-	var lengths: Array = out["lengths"]
-	var closes: Array = []
-	for a in out["angles"]:
-		closes.append("-" if a == null else "%.0f" % rad_to_deg(float(a)))
-	print("[models] %s: an arm rig, shoulder %s, elbow %s, grip %s, arm %.3f + %.3f, turned %d degrees, pincers close %s degrees" % [
-		name, out["shoulder"], out["elbow"], out["grip"], lengths[0], lengths[1], roundi(rad_to_deg(float(out["turn"]))), ", ".join(closes)])
+	if not Switches.pipe_warm_complete():
+		var lengths: Array = out["lengths"]
+		var closes: Array = []
+		for a in out["angles"]:
+			closes.append("-" if a == null else "%.0f" % rad_to_deg(float(a)))
+		print("[models] %s: an arm rig, shoulder %s, elbow %s, grip %s, arm %.3f + %.3f, turned %d degrees, pincers close %s degrees" % [
+			name, out["shoulder"], out["elbow"], out["grip"], lengths[0], lengths[1], roundi(rad_to_deg(float(out["turn"]))), ", ".join(closes)])
 	return out
 
 
@@ -1770,8 +1926,14 @@ static func stack_tip_for_entity(proto_name: String, proto_type: String, extra: 
 	return Vector3(0.0, -1.0, 0.0)
 
 
+## Keep the full exhaust in the renderer's culling box. Frame the pack preview
+## and position the in-world HUD using only the machinery.
+static func body_box(mesh: Mesh) -> AABB:
+	return mesh.get_meta(EXHAUST_META) if mesh.has_meta(EXHAUST_META) else mesh.get_aabb()
+
+
 static func _model_top(mesh: Mesh, parts: Array, rig: Dictionary) -> float:
-	var hi := mesh.get_aabb().end.y if mesh != null else -INF
+	var hi := body_box(mesh).end.y if mesh != null else -INF
 	for part: AnimPart in parts:
 		if part.mesh == null:
 			continue
@@ -1790,6 +1952,16 @@ static func _model_top(mesh: Mesh, parts: Array, rig: Dictionary) -> float:
 ## True when some of the mesh's surfaces glow only while the machine works (INSTANCE_CUSTOM.a).
 static func glows(mesh: Mesh) -> bool:
 	return _glowing.has(mesh)
+
+
+## FX scans must not start a synchronous model load. A replacement model
+## with no engine exhaust keeps the original spark emitter.
+static func has_thruster_plume(extra: Dictionary) -> bool:
+	for name: String in entity_models("thruster", "thruster", extra):
+		var mesh: Mesh = _cache.get(name)
+		if mesh != null:
+			return mesh.has_meta(EXHAUST_META)
+	return false
 
 
 ## Main-thread time spent making models the first time they are asked for, and how many (for
@@ -1826,7 +1998,123 @@ static func mesh_for(name: String) -> Mesh:
 	return mesh
 
 
+static var _mirror_jobs := {}  # marked model name -> [task id, the job's result (MirroredModels.work)]
+
+
+## What MirroredModels.work needs for a model that is made: [each mesh's surfaces' arrays, each part's clip], the body
+## first, then its moving parts; [] when there is nothing to mirror. The arrays are the library's kept copies, not
+## copied again: they are only read.
+static func _mirror_input(of: String) -> Array:
+	var body := mesh_for(of) as ArrayMesh
+	if body == null:
+		return []
+	var surfaces: Array = []
+	var images: Array = []
+	for m: ArrayMesh in [body] + _mirrored_parts(of).map(func(p: AnimPart) -> Mesh: return p.mesh):
+		var kept: Array = m.get_meta(ModelLods.ARRAYS_META, [])
+		surfaces.append(kept if kept.size() == m.get_surface_count() else _surfaces_of(m))
+	for p: AnimPart in _mirrored_parts(of):
+		images.append(p.bake.get("image"))
+	return [surfaces, images]
+
+
+## A model's moving parts that a flipped building has mirrored; an upright one Factorio draws the same whatever way
+## the building stands.
+static func _mirrored_parts(of: String) -> Array:
+	return (_parts.get(of, []) as Array).filter(func(p: AnimPart) -> bool: return not p.upright and p.mesh is ArrayMesh)
+
+
+## Starts a marked model's arithmetic on a job thread, or false when there is none to do.
+static func _mirror_job(name: String) -> bool:
+	if _mirror_jobs.has(name):
+		return true
+	var input := _mirror_input(MirroredModels.plain(name))
+	if input.is_empty():
+		return false
+	var result := {}
+	_mirror_jobs[name] = [JobPool.submit(MirroredModels.work.bind(input[0], input[1], result), JobPool.NEAR, "mirrored " + name), result]
+	return true
+
+
+## Makes the mirrored models whose jobs are done (poll()), at least one and no more once `until` (a ticks_usec time)
+## has passed: each uploads a whole model; how many.
+static func _finish_mirrored(until: int) -> int:
+	var made := 0
+	for name: String in _mirror_jobs.keys():
+		if made > 0 and Time.get_ticks_usec() >= until:
+			break
+		if JobPool.is_done(_mirror_jobs[name][0]):
+			mesh_for(name)
+			made += 1
+	return made
+
+
+## A flipped building's copy of its model (mirrored_models.gd): the same name with MARK in it. From its job's result,
+## or all of it here for a caller that didn't wait for ready().
+static func _make_mirrored(name: String) -> Mesh:
+	var of := MirroredModels.plain(name)
+	var src := mesh_for(of)
+	var job: Array = _mirror_jobs.get(name, [])
+	_mirror_jobs.erase(name)
+	var result := {}
+	if not job.is_empty():
+		JobPool.finish(job[0])
+		result = job[1]
+	var movers := _mirrored_parts(of)
+	if not result.has("meshes") or (result["meshes"] as Array).size() != movers.size() + 1:
+		var input := _mirror_input(of)
+		if input.is_empty():
+			_cache[name] = src
+			_parts[name] = _parts.get(of, [])
+			return src
+		MirroredModels.work(input[0], input[1], result)
+	var meshes: Array = result["meshes"]
+	var mesh := MirroredModels.mesh_of(src as ArrayMesh, meshes[0], ModelLods.ARRAYS_META)
+	if mesh.has_meta(ContactShade.META):
+		mesh.set_meta(ContactShade.META, MirroredModels.feet(mesh.get_meta(ContactShade.META)))
+	if mesh.has_meta(ContactShade.MASK_META) and not (mesh.get_meta(ContactShade.MASK_META) as Array).is_empty():
+		var mask: Array = (mesh.get_meta(ContactShade.MASK_META) as Array).duplicate()
+		mask.append(true)  # (its atlas slot is the model's own, laid mirrored: contact_shade.gd)
+		mesh.set_meta(ContactShade.MASK_META, mask)
+	var parts: Array = []
+	var copy := func(m: Material) -> Material: return ModelLods.copy_material(m as ShaderMaterial) if m is ShaderMaterial else m
+	for p: AnimPart in _parts.get(of, []):
+		var at := movers.find(p)
+		if at < 0:
+			parts.append(p)
+			continue
+		var q := AnimPart.new()
+		q.node_name = p.node_name
+		q.silo_hole = p.silo_hole
+		q.animation = p.animation
+		q.kind = p.kind
+		q.roller = p.roller
+		q.bake = p.bake
+		q.model = p.model
+		q.source = p.source
+		q.pivot = p.pivot
+		q.axis = p.axis
+		q.upright = p.upright
+		q.slide = p.slide
+		q.lit = p.lit
+		q.top = p.top
+		q.mesh = MirroredModels.mesh_of(p.mesh as ArrayMesh, meshes[at + 1], ModelLods.ARRAYS_META, copy)
+		if glows(p.mesh):
+			_glowing[q.mesh] = true
+		MirroredModels.move_part(q, result["images"][at])
+		parts.append(q)
+	if glows(src):
+		_glowing[mesh] = true
+	_cache[name] = mesh
+	_parts[name] = parts
+	if _tops.has(of):
+		_tops[name] = _tops[of]
+	return mesh
+
+
 static func _make(name: String) -> Mesh:
+	if MirroredModels.is_marked(name):
+		return _make_mirrored(name)
 	if draws_sprite(name):
 		_cache[name] = null  # the Factorio pack comes first: its picture's card (chunk_view.gd), no model
 		_parts[name] = []
@@ -1852,6 +2140,8 @@ static func _make(name: String) -> Mesh:
 	var source := _source(name)
 	var built: Load = _built(name) if source.begins_with(GLTF_SOURCE) else null
 	if built != null and not built.ok:
+		if _other_source(name, built.path):
+			return _make(name)
 		built = null
 	var root: Node = _load_scene(source.substr(SCENE_SOURCE.length())) if source.begins_with(SCENE_SOURCE) else null
 	if root == null and built == null and MODEL_ALIASES.has(file):
@@ -1863,6 +2153,8 @@ static func _make(name: String) -> Mesh:
 			_tops[name] = _tops[other]
 		return mesh
 	var silo_done := false  # (its pit and masks done by _tail's steps)
+	var scene_lamp: Array = []  # a res:// drill's lamp pieces (a read model keeps its own: Load.lamp)
+	var own := built != null or root != null  # (not a higher tier's copy of the base, which has the base's tone)
 	if built != null:
 		_tail(name, built, 0)  # what steps haven't done yet, here (all of it with --model-make=whole)
 		mesh = built.tail["mesh"]
@@ -1871,6 +2163,8 @@ static func _make(name: String) -> Mesh:
 	elif root != null:
 		var scene_path := source.substr(SCENE_SOURCE.length())
 		var overrides := ModelPacks.animation_profile(scene_path, file)
+		if file.ends_with("mining-drill"):
+			_scene_lamp(root, Transform3D.IDENTITY, scene_lamp)
 		mesh = _flatten(root, parts, ModelPacks.pbr(scene_path), overrides.get("nodes", {}))
 		root.free()
 		mesh = _prepared(mesh, parts, file, source, null)
@@ -1897,8 +2191,10 @@ static func _make(name: String) -> Mesh:
 				if not s_feet.is_empty():
 					mesh.set_meta(ContactShade.META, s_feet)
 		var profile := built.profile if built != null else ModelPacks.animation_profile(source, file)
+		if own:
+			ModelTones.prepare(mesh, parts, _rigs.get(name, {}), source, file)
 		_setup_belt(mesh as ArrayMesh, file, profile.get("belt", {}))
-		NatureLooks.prepare(mesh, file)
+		NatureLooks.prepare(mesh, file, str(_drawing_pack_of(file).get("id", "")) == ModelPacks.LAST_ID)
 		if is_wet_rock(file):
 			_mark_wet_rock(mesh as ArrayMesh)
 		BurnerFx.prepare(mesh, file)  # a modeller's glowing burner inserter: its coals' heat
@@ -1906,9 +2202,28 @@ static func _make(name: String) -> Mesh:
 			var material := mesh.surface_get_material(i) as ShaderMaterial
 			if material == null:
 				continue
+			if material.shader == ThrusterPlumeShader:
+				var bounds := AABB()
+				var kept: Array = mesh.get_meta(ModelLods.ARRAYS_META, [])
+				for j in mesh.get_surface_count():
+					if mesh.surface_get_material(j) != material:
+						var arrays: Array = kept[j] if j < kept.size() else ModelLods.arrays_of(mesh, j)
+						var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+						for point: Vector3 in points:
+							bounds = bounds.expand(point)
+				mesh.set_meta(EXHAUST_META, bounds)
+				# The smoke extends past the authored flame, including at chunk edges.
+				mesh.custom_aabb = mesh.get_aabb().merge(THRUSTER_SMOKE_BOUNDS)
 			var rig_mode: Variant = material.get_shader_parameter("rig_mode")
 			if material.get_shader_parameter("activity_glow") or (rig_mode != null and int(rig_mode) == 2):
 				_glowing[mesh] = true
+	if mesh != null and (file in ModelLods.SEAM_MODELS or file in ModelLods.PART_MODELS) \
+			and str(_drawing_pack_of(name).get("id", "")) == "builtin:placeholders":
+		ModelLods.mark_own(file, mesh, parts)
+	if mesh != null:
+		var pieces := built.lamp if built != null else scene_lamp
+		if not pieces.is_empty():
+			mesh.set_meta(LAMP_META, _lamp_arrays(pieces))
 	_cache[name] = mesh
 	_parts[name] = parts
 	var top := _model_top(mesh, parts, _rigs.get(name, {}))
@@ -2026,6 +2341,8 @@ static func _tail(name: String, load: Load, deadline: int, at_least_one := false
 		steps += 1
 		make_step_count += 1
 		make_step_max_usec = maxi(make_step_max_usec, Time.get_ticks_usec() - t0)
+		if at != TAIL_ASSEMBLE:
+			_note_step(name, "tail %d" % at, t0)
 	return true
 
 
@@ -2168,7 +2485,9 @@ static func _tier_variant(name: String) -> Mesh:
 					if material != null:
 						# The model's own uniform: on a merged material as on any other.
 						var tinted := ModelLods.copy_material(material)
-						tinted.set_shader_parameter("model_tint", whole[1])
+						var toned: Variant = material.get_shader_parameter("model_tint")  # (the pack's tone: model_tones.gd)
+						tinted.set_shader_parameter("model_tint", ((toned as Color).srgb_to_linear() * (whole[1] as Color).srgb_to_linear()).linear_to_srgb()
+							if toned is Color and toned != Color.WHITE else whole[1])
 						out.surface_set_material(i, tinted)
 				return out
 	return null
@@ -2233,15 +2552,20 @@ static var _pruned_at := 0  # ModelTextures.cache_writes when the disk cache was
 static var _prune_task := -1  # the disk cache's trim on a worker (waited for once done)
 
 
-## Quit: the disk cache's trim, if one is still on a worker, waited for (files only: it never needs the
-## main thread).
+## Quit: the disk cache's trim, if one is still on a worker, told to stop and waited for (files only: it never needs
+## the main thread). One cut short is made again once models settle, in this start or the next that adds pictures.
 static func wait_prune() -> void:
 	ModelPacks.size_wait()
 	if _prune_task >= 0:
+		if not JobPool.is_done(_prune_task):
+			_pruned_at = -1
+		ModelTextures.prune_stop = true
 		JobPool.finish(_prune_task)
+		ModelTextures.prune_stop = false
 		_prune_task = -1
 const FrameBudget := preload("res://scripts/world/frame_budget.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const JobCrumbs := preload("res://scripts/debug/job_crumbs.gd")
 static var _sources := {}  # name -> GLTF_SOURCE + path, SCENE_SOURCE + path, or ""
 static var _jobs := {}  # name -> [task id (-1 while queued), Load]
 static var _job_order: Array[String] = []
@@ -2266,6 +2590,7 @@ class Load:
 	var ok := false
 	var groups: Array = []
 	var parts: Array = []
+	var lamp: Array = []  # [[arrays, transform]]: a drill's status lamp (LAMP_MATERIALS)
 	## On (Settings > Graphics > Merged materials): a surface per shader; off, a surface per material.
 	var combine := true
 	## From a modeller's folder (models/, --models=): its vertex colours are Blender's own unless it
@@ -2288,6 +2613,7 @@ class Load:
 		| (Mesh.ARRAY_FORMAT_CUSTOM_MASK << (Mesh.ARRAY_FORMAT_CUSTOM_BASE + 3 * Mesh.ARRAY_FORMAT_CUSTOM_BITS))
 	## A baked part's CUSTOM3 (each vertex's bones and weights, model_skin.gd pack()).
 	const CUSTOM3_FLAGS := Mesh.ARRAY_CUSTOM_RGBA_FLOAT << (Mesh.ARRAY_FORMAT_CUSTOM_BASE + 3 * Mesh.ARRAY_FORMAT_CUSTOM_BITS)
+	var _driven := false  # _walk is inside a part the vehicle's driving moves (VehicleKinds.driven)
 	## The model's baked animation, if it has one that moves (model_skin.gd).
 	var bake := {}
 	var baked_tops := {}  # part index -> ModelSkin.peak_y across the action's frames
@@ -2338,7 +2664,8 @@ class Load:
 	func run() -> void:
 		var got := read_model(path, modeller)
 		var state: GLTFState = got["state"]
-		if state != null:
+		JobCrumbs.at("its shapes")
+		if state != null and not Workers.quitting:  # (a closing program needs none of what follows)
 			if not state.get_skins().is_empty() or not state.get_animations().is_empty():
 				bake = ModelSkin.bake(path, got["read"] if read_once else {}, profile.get("clips", []))
 			got.clear()
@@ -2513,36 +2840,38 @@ class Load:
 	## {"state": the GLTFState (null when unreadable), "read": the file as read_glb read it ({}: not read
 	## once), "wired": its pictures left out of Godot's reader and put on by Zenith (own_pictures)}.
 	static func read_model(path: String, modeller: bool) -> Dictionary:
+		JobCrumbs.at("reading " + path.get_file())
 		var read: Dictionary = ModelTextures.read_glb(path) if read_once or ModelTextures.own_pictures else {}
+		if Workers.quitting:
+			return {"state": null, "read": {}, "wired": false}
+		JobCrumbs.at("Godot's glTF reader")
+		if not ModelFile.whole(path, read):
+			return {"state": null, "read": read, "wired": false}
 		var wired := ModelTextures.own_pictures and ModelTextures.can_wire(read)
 		var state := _parse(path, read, wired)
+		JobCrumbs.at("its pictures")
 		if state != null and wired and not ModelTextures.prepare(path, state, modeller, read, true):
+			if Workers.quitting:
+				return {"state": null, "read": read, "wired": false}
 			wired = false  # a picture Zenith can't decode: Godot's reader tries it
 			state = _parse(path, read, false)
 		if state != null and not wired:
 			ModelTextures.prepare(path, state, modeller, read if read_once else {})
 		return {"state": state, "read": read, "wired": wired}
 
-	## The file read by Godot's glTF reader: from `read` (read_glb) when it has it, its pictures left out
-	## when `wired` (model_textures.gd strip_pictures); null when it can't be read.
+	## The file read by Godot's glTF reader (model_file.gd append): from `read` (read_glb) when it has it, its
+	## pictures left out when `wired`; null when it can't be read.
 	static func _parse(path: String, read: Dictionary, wired: bool) -> GLTFState:
-		var doc := GLTFDocument.new()
 		var state := GLTFState.new()
-		var err := FAILED
-		if wired:
-			state.handle_binary_image = GLTFState.HANDLE_BINARY_DISCARD_TEXTURES
-			var bytes := ModelTextures.strip_pictures(read)
-			err = doc.append_from_buffer(bytes, path.get_base_dir(), state) if not bytes.is_empty() else FAILED
-		elif not read.is_empty() and read_once:
-			err = doc.append_from_buffer(read["bytes"], path.get_base_dir(), state)
-		else:
-			err = doc.append_from_file(path, state)
-		return state if err == OK else null
+		var glb := read if wired or read_once else {}
+		return state if ModelFile.append(GLTFDocument.new(), state, path, glb, not wired) == OK else null
 
 	func _walk(nodes: Array, meshes: Array, i: int, parent: Transform3D, tools: Dictionary, order: Array, in_parts: bool, glow: String) -> void:
 		var node: GLTFNode = nodes[i]
 		var xform := parent * node.xform
 		var node_name := str(node.resource_name) if str(node.resource_name) != "" else str(node.original_name)
+		if ARMOUR_SHELLS.has(node_name):
+			return
 		if in_parts and profile.has("nodes"):
 			var bindings: Dictionary = profile.nodes
 			node_name = bindings.get(node_name, bindings.get(str(node.original_name), node_name))
@@ -2553,7 +2882,9 @@ class Load:
 		elif node_name.begins_with(ANIM_PREFIX) and in_parts:
 			var part_tools := {}
 			var part_order: Array = []
+			_driven = VehicleKinds.driven(node_name)
 			_walk(nodes, meshes, i, parent, part_tools, part_order, false, glow)
+			_driven = false
 			parts.append([node_name, xform, merged(part_tools, part_order)])
 			return
 		if node.mesh >= 0 and node.mesh < meshes.size():
@@ -2569,14 +2900,17 @@ class Load:
 					material = overrides[k]
 				# A modeller's or "pbr" pack's material keeps its own look (no weathering), marked before the roller, rig
 				# and baked-split paths below can move every triangle of it into a part and skip the rest. A "pbr"
-				# pack's every non-leaf material, a picture or not: its file is the whole look (pbr-standard step 2).
+				# pack's every non-leaf material, a picture or not: its file is the whole look (pbr-standard step 2);
+				# leaves too when they have a picture of their own (Placeholders' Nauvis trees).
 				var has_part_colors := arrays[Mesh.ARRAY_CUSTOM1] != null
-				if material is BaseMaterial3D and (modeller or (pbr and not is_leaf_name((material as BaseMaterial3D).resource_name))) \
+				if in_parts and material != null and path.contains("mining-drill") and LAMP_MATERIALS.has(material.resource_name.to_lower()):
+					lamp.append([arrays.duplicate(), xform])
+				if material is BaseMaterial3D and (modeller or (pbr and own_shading(material as BaseMaterial3D))) \
 						and ((material as BaseMaterial3D).albedo_texture != null or (pbr and pbr_all and Looks.packs_shade and not has_part_colors)):
 					material.set_meta(OWN_LOOK_META, true)
 					if pbr:
 						material.set_meta(PACK_PBR_META, true)
-				if bake.get("animated", false) and bake["node_joints"].has(i):
+				if bake.get("animated", false) and not _driven and bake["node_joints"].has(i):
 					# An object the actions move (a roller): all of it a bone of its own.
 					var joint: int = bake["node_joints"][i]
 					if (bake["moving"] as PackedByteArray)[joint] == 1:
@@ -2706,7 +3040,8 @@ class Load:
 		var order: Array = []
 		for g: Array in groups:
 			# Textured and cut-out materials keep their own uniforms (textures, cutoff): never merged.
-			var v: Variant = variant(g[0][0]) if combine and not textured(g[0][0]) and variant(g[0][0]) != 3 else "alone %d" % order.size()
+			var merge: bool = combine and g[0][4] != "orbital" and not textured(g[0][0]) and variant(g[0][0]) != 3
+			var v: Variant = variant(g[0][0]) if merge else "alone %d" % order.size()
 			if not by_shader.has(v):
 				by_shader[v] = []
 				order.append(v)
@@ -2734,6 +3069,11 @@ class Load:
 	static func is_leaf_name(material_name: String) -> bool:
 		return material_name.begins_with("leafcard") or material_name.begins_with("leaf-shadow") \
 			or material_name.begins_with("leaf-0")
+
+	## Whether a "pbr" pack's material may be drawn as its file says: every one but leaves without a picture, whose
+	## colours are Zenith's own shading data.
+	static func own_shading(base: BaseMaterial3D) -> bool:
+		return base.albedo_texture != null or not is_leaf_name(base.resource_name)
 
 	## The shader a key's material is drawn with, as _factorio() picks it: 0 solid, 1 see-through,
 	## 2 the leaves' (cards, cores, solid leaves), 3 cut out (Alpha Clip).
@@ -2857,6 +3197,8 @@ static func animation_profile(name: String) -> Dictionary:
 
 
 static func _source(name: String) -> String:
+	if MirroredModels.is_marked(name):
+		return _source(MirroredModels.plain(name))
 	if _sources.has(name):
 		return _sources[name]
 	ModelPacks.wait()  # asked for before the packs' zips are unpacked (ready() waits for them)
@@ -2876,7 +3218,7 @@ static func _source(name: String) -> String:
 		var fam := ModelPacks.family(file)
 		var override_pack := str(addon_pack_overrides.get(fam, ""))
 		if override_pack != "" and ModelPacks.choice(fam) == "" and ModelPacks.choice(file_of(name)) == "" \
-				and not ModelPacks.is_item_disabled(override_pack, fam):
+				and not ModelPacks.is_item_disabled(override_pack, fam) and not ModelPacks.look_pack_draws(file):
 			path = ModelPacks.find_in(override_pack, file)
 		if path == "":
 			path = ModelPacks.find(file, true)
@@ -2890,16 +3232,33 @@ static func _source(name: String) -> String:
 	return found
 
 
+## The model file at `path` can't be read: its pack is left out for it (ModelPacks.leave_out). Main thread.
+static func leave_out(path: String) -> void:
+	if ModelPacks.leave_out(path):
+		for name: String in _sources.keys():
+			if str(_sources[name]) == GLTF_SOURCE + path:
+				_sources.erase(name)
+
+
+## Whether model `name`, whose file `path` can't be read, has another source now: the next pack's, or none.
+static func _other_source(name: String, path: String) -> bool:
+	leave_out(path)
+	return _source(name) != GLTF_SOURCE + path
+
+
 ## A model's name without the pack it is asked of ("transport-belt" for "transport-belt@builtin:fue5").
 static func file_of(name: String) -> String:
 	var at := name.find("@")
-	return name if at < 0 else name.substr(0, at)
+	var file := name if at < 0 else name.substr(0, at)
+	return file if not file.ends_with(MirroredModels.MARK) else file.trim_suffix(MirroredModels.MARK)
 
 
 ## The name a model is drawn as when it isn't its own, "" when it is: a family chosen from a pack
 ## (ModelPacks.choice) as `name@pack`, if the pack has the model or its tier's base; `name@pack`
 ## whose pack has neither as the plain name (the usual model, a chosen family's too).
 static func _alias_of(name: String) -> String:
+	if MirroredModels.is_marked(name):
+		return ""  # made from its model, whatever that is drawn as
 	var at := name.find("@")
 	if at < 0:
 		var chosen := ModelPacks.choice(name)
@@ -2943,7 +3302,7 @@ static func entity_pack(extra: Dictionary) -> String:
 ## while the packs' zips are still unpacked and the model wasn't asked for yet (nothing waits on them).
 ## The entity info's pack symbol (N8).
 static func drawing_pack(proto_name: String, proto_type: String, extra: Dictionary, dir := 0) -> Dictionary:
-	if proto_type == "resource" and ORE_STAGES.has(proto_name):
+	if proto_type == "resource" and staged_ores.has(proto_name):
 		var rocks: Variant = ore_rocks(proto_name)
 		if rocks is Array and not (rocks as Array).is_empty():
 			return ore_scatter_names(proto_name)[0]  # scattered rocks (ore_rocks)
@@ -2971,13 +3330,16 @@ static func entity_models(proto_name: String, proto_type: String, extra: Diction
 	var pack := entity_pack(extra)
 	var suffix := "@" + pack if pack != "" else ""
 	var out: Array = []
-	if not (proto_type == "resource" and ORE_STAGES.has(proto_name)):  # ores: scattered rocks, stage models
+	if not (proto_type == "resource" and staged_ores.has(proto_name)):  # ores: scattered rocks, stage models
 		var picked := pick_variant(variant + suffix, extra)
 		if picked != variant + suffix:
 			out.append(picked)
 	out.append(variant + suffix)
 	if variant != proto_name:
 		out.append(proto_name + suffix)
+	if MirroredModels.drawn(proto_name, extra):
+		for i in out.size():
+			out[i] = MirroredModels.marked(str(out[i]))
 	return out
 
 
@@ -3006,7 +3368,7 @@ static func pick_variant(name: String, extra: Dictionary) -> String:
 static func variant_count(proto_name: String, proto_type: String, extra: Dictionary, dir := 0) -> int:
 	if not model_variants or not extra.has(VARIANT_KEY) or not ModelPacks.is_ready():
 		return 0
-	if proto_type == "resource" and ORE_STAGES.has(proto_name):
+	if proto_type == "resource" and staged_ores.has(proto_name):
 		return 0
 	var pack := entity_pack(extra)
 	return variants_of(model_name(proto_name, proto_type, extra, dir) + ("@" + pack if pack != "" else "")).size()
@@ -3094,8 +3456,16 @@ static func choices_changed(families: Array, pack_id := "") -> bool:
 		if _silo_holes.erase(name):
 			silo_revision += 1
 		_rocket_side_nozzles.erase(name)
-		if not _remnant_jobs.has(name):
-			_remnant_cache.erase(name)  # its wreck, broken from the model it was (one being broken finishes as it is)
+		_remnant_cache.erase(name)  # its wreck, broken from the model it was
+	for name: String in _mirror_jobs.keys():
+		if touched.call(name):
+			JobPool.finish(_mirror_jobs[name][0])  # mirrored from a model that is let go: asked for again
+			_mirror_jobs.erase(name)
+	for name: String in _remnant_jobs.keys():
+		if touched.call(name):
+			JobPool.finish(_remnant_jobs[name][0])  # its arrays are the old model's: broken again when asked for
+			_remnant_jobs.erase(name)
+			_remnant_cache.erase(name)
 	if not forgotten_meshes.is_empty() or all:
 		var still_bodies := {}
 		var still_meshes := {}
@@ -3149,6 +3519,11 @@ static func _load_mb() -> int:
 ## goes up once it is ready.
 static func ready(name: String) -> bool:
 	if _cache.has(name):
+		return true
+	if MirroredModels.is_marked(name):
+		if not ready(MirroredModels.plain(name)) or _mirror_job(name):
+			return false  # (its arithmetic on a job thread; poll() makes it)
+		mesh_for(name)
 		return true
 	if not ModelPacks.is_ready():
 		return false  # zips still being unpacked: their models may be this one's
@@ -3208,7 +3583,7 @@ static func pending_count() -> int:
 
 ## Models still being read on worker threads or waiting to be made (full_detail.gd's settle check).
 static func busy() -> bool:
-	return not _jobs.is_empty() or not _remnant_jobs.is_empty() or not ModelPacks.is_ready()
+	return not _jobs.is_empty() or not _remnant_jobs.is_empty() or not _mirror_jobs.is_empty() or not ModelPacks.is_ready()
 
 
 ## Starts waiting jobs and makes the models whose jobs are done, within its slice. True when
@@ -3219,6 +3594,7 @@ static func poll() -> bool:
 	JobPool.pump(JobPool.pump_budget)  # (the job pool's done-queue: cancelled jobs freed here, on the main thread)
 	ModelPacks.unmeasured_bytes = load_bytes / LOAD_JOBS
 	ModelPacks.size_poll()
+	ModelPacks.left_poll()
 	Probing.add("ml_pump", t_ml)
 	t_ml = Time.get_ticks_usec()
 	NatureLooks.poll()
@@ -3267,7 +3643,7 @@ static func poll() -> bool:
 		var entry: Array = _jobs[name]
 		if int(entry[0]) >= 0 and JobPool.is_done(entry[0]):
 			done += 1
-	if done == 0 and _remnant_jobs.is_empty():
+	if done == 0 and _remnant_jobs.is_empty() and _mirror_jobs.is_empty():
 		if _prune_task >= 0 and JobPool.is_done(_prune_task):
 			JobPool.finish(_prune_task)
 			_prune_task = -1
@@ -3284,6 +3660,11 @@ static func poll() -> bool:
 			break
 		var entry: Array = _jobs.get(name, [])
 		if entry.is_empty() or int(entry[0]) < 0 or not JobPool.is_done(entry[0]):
+			continue
+		var bad: Load = entry[1]
+		if not bad.ok and _other_source(name, bad.path):
+			_built(name)  # lets its job go
+			ready(name)  # the next pack's file, read on a worker too
 			continue
 		if make_steps:
 			# Its surfaces and parts a step at a time; the rest of its make (_make) is a step of its own.
@@ -3314,6 +3695,7 @@ static func poll() -> bool:
 	Probing.add("ml_make", start)
 	if allow > 0 and (not strict_budget or Time.get_ticks_usec() - start < allow):
 		t_ml = Time.get_ticks_usec()
+		made += _finish_mirrored(start + allow)
 		made += _finish_remnants()
 		Probing.add("ml_remnants", t_ml)
 	FrameBudget.spent(&"models", Time.get_ticks_usec() - start, maxi(done, 0))
@@ -3431,9 +3813,12 @@ static func _commit_group(out: ArrayMesh, kept: Array, groups: Array, returns: A
 	for key: Array in g[0]:
 		rows.append(_factorio(key[0], key[1], key[2], key[3], key[4], key[5]))
 	var ret: Variant = returns[i] if i < returns.size() else null
-	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BeltReturn.joined(g[1], ret) if ret != null else g[1], [], {}, int(g[2]))
+	var arrays: Array = g[1]
+	if rows.size() == 1 and (rows[0] as Material).resource_name.begins_with(ModelLods.CANOPY_PREFIX):
+		arrays = ModelLods.separate_canopy(out, arrays)
+	out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, BeltReturn.joined(arrays, ret) if ret != null else arrays, [], {}, int(g[2]))
 	out.surface_set_material(out.get_surface_count() - 1, rows[0] if rows.size() == 1 else MaterialRows.make(rows))
-	kept.append(g[1])
+	kept.append(arrays)
 
 
 static func _end_groups(out: ArrayMesh, kept: Array, returns: Array) -> void:
@@ -3527,9 +3912,14 @@ static func _stage(load: Load, deadline: int, mark: bool, at_least_one := false)
 
 ## A make step over 12 ms, printed while Probing.on (--stutter-probe names the model and step).
 static func _note_step(what: String, kind: String, t0: int) -> void:
+	if not Probing.on:
+		return
 	var us := Time.get_ticks_usec() - t0
-	if Probing.on and us > 12000:
-		print("[models] slow make step %.1f ms: %s %s" % [us / 1000.0, what, kind])
+	if us > 12000:
+		Probing.stamp_count("ml_slow_make")
+		Probing.stamp_add_usec("ml_slow_make", us)
+		if not Switches.pipe_warm_complete():
+			print("[models] slow make step %.1f ms: %s %s" % [us / 1000.0, what, kind])
 
 
 ## Every surface's material changed by MaterialRows.edit (the rows `pick` chooses, or the surface's
@@ -3581,6 +3971,61 @@ static func _commit(tools: Dictionary, order: Array) -> ArrayMesh:
 	return out
 
 
+## The lamp pieces ([arrays, transform]) of a scene's model (_flatten merges them into the body).
+static func _scene_lamp(node: Node, parent: Transform3D, out: Array) -> void:
+	var node_name := str(node.name)
+	if node_name.begins_with(ANIM_PREFIX) and not node_name.begins_with(GLOW_PREFIX):
+		return  # (a moving part)
+	var xform := parent * (node as Node3D).transform if node is Node3D else parent
+	var mi := node as MeshInstance3D
+	if mi != null and mi.mesh is ArrayMesh:
+		for i in mi.mesh.get_surface_count():
+			var material := mi.get_active_material(i)
+			if material != null and LAMP_MATERIALS.has(material.resource_name.to_lower()):
+				# A renderer read, once as the model is made (as _flatten's append_from of the same surface).
+				out.append([(mi.mesh as ArrayMesh).surface_get_arrays(i), xform])
+	for child in node.get_children():
+		_scene_lamp(child, xform, out)
+
+
+## The lamp's pieces as one bare surface's arrays (places, normals, indices) in the model's space.
+static func _lamp_arrays(pieces: Array) -> Array:
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var index := PackedInt32Array()
+	for piece: Array in pieces:
+		var arrays: Array = piece[0]
+		var xform: Transform3D = piece[1]
+		var base := verts.size()
+		var own: PackedVector3Array = xform * (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array)
+		verts.append_array(own)
+		for n: Vector3 in arrays[Mesh.ARRAY_NORMAL]:
+			normals.append((xform.basis * n).normalized())
+		if arrays[Mesh.ARRAY_INDEX] == null:
+			for i in own.size():
+				index.append(base + i)
+		else:
+			for i: int in arrays[Mesh.ARRAY_INDEX]:
+				index.append(base + i)
+	var out: Array = []
+	out.resize(Mesh.ARRAY_MAX)
+	out[Mesh.ARRAY_VERTEX] = verts
+	out[Mesh.ARRAY_NORMAL] = normals
+	out[Mesh.ARRAY_INDEX] = index
+	return out
+
+
+## A drill model's status lamp as a surface's arrays, in the model's space; [] for a model without one. Kept as arrays,
+## not a mesh, so that nothing reads them back from the renderer.
+static func lamp_of(mesh: Mesh) -> Array:
+	return mesh.get_meta(LAMP_META) if mesh != null and mesh.has_meta(LAMP_META) else []
+
+
+## A character's armours, worn one at a time (character_gltf.gd): left out of the one merged mesh other players
+## are drawn with, which would wear them all at once.
+const ARMOUR_SHELLS := {"zenith_level_2_armour": true, "zenith_level_3_armour": true}
+
+
 ## `parts` collects moving parts; null inside a moving part (nested ones turn with it). `glow`
 ## is the style of the `anim_glow_*` node it is under ("on" for a plain one), "" outside one.
 static func _collect(node: Node, parent: Transform3D, tools: Dictionary, order: Array, parts, glow: String, pbr := false,
@@ -3589,6 +4034,8 @@ static func _collect(node: Node, parent: Transform3D, tools: Dictionary, order: 
 	if node is Node3D:
 		xform = parent * (node as Node3D).transform
 	var node_name := str(node.name)
+	if ARMOUR_SHELLS.has(node_name):
+		return
 	if parts != null and not bindings.is_empty():
 		node_name = bindings.get(node_name, node_name)
 	if node_name.begins_with(GLOW_PREFIX):
@@ -3612,7 +4059,7 @@ static func _collect(node: Node, parent: Transform3D, tools: Dictionary, order: 
 				var format := int(mi.mesh.surface_get_format(i))
 				var has_part_colors := (format & Mesh.ARRAY_FORMAT_CUSTOM1) != 0
 				var base_mat := mi.get_active_material(i)
-				if pbr and base_mat is BaseMaterial3D and not Load.is_leaf_name(base_mat.resource_name) \
+				if pbr and base_mat is BaseMaterial3D and Load.own_shading(base_mat as BaseMaterial3D) \
 						and ((base_mat as BaseMaterial3D).albedo_texture != null or (Load.pbr_all and Looks.packs_shade and not has_part_colors)):
 					if not base_mat.has_meta(PACK_PBR_META):
 						base_mat = (base_mat as BaseMaterial3D).duplicate()  # (scene-side: no renderer read)
@@ -3783,13 +4230,30 @@ static func _compute_rocket_side_nozzles(mesh: Mesh) -> Array:
 		if lip_pts.is_empty():
 			continue
 		var lip_center := lip_sum / float(lip_pts.size())
+		# A straight bell has a complete horizontal rim at its lowest Y. Anchor
+		# at that ring, not at the average of the inner and outer skirt rows.
+		# Canted bells only touch this plane on one edge, so keep their tilt.
+		var low := Vector2(INF, INF)
+		var high := -low
+		for lv in lip_pts:
+			if lv.y <= min_y + 0.002:
+				var xz := Vector2(lv.x, lv.z)
+				low = low.min(xz)
+				high = high.max(xz)
+		var span := high - low
+		var straight := minf(span.x, span.y) >= maxf(0.30, 0.92 * maxf(span.x, span.y))
+		if straight:
+			var center := (low + high) * 0.5
+			lip_center = Vector3(center.x, min_y, center.y)
 		var lip_horiz := Vector2(lip_center.x, lip_center.z)
 		var max_r := 0.0
 		for lv in lip_pts:
+			if straight and lv.y > min_y + 0.002:
+				continue
 			max_r = maxf(max_r, Vector2(lv.x, lv.z).distance_to(lip_horiz))
 		var nrad := clampf(max_r * 0.85, 0.24, 0.46)
 		var rad := lip_horiz.normalized()
-		var tilt := 0.28 if lip_center.y > 1.45 else 0.20
+		var tilt := 0.0 if straight else (0.28 if lip_center.y > 1.45 else 0.20)
 		var ndir := Vector3(rad.x * tilt, -sqrt(1.0 - tilt * tilt), rad.y * tilt).normalized()
 		out.append({"pos": lip_center, "dir": ndir, "radius": nrad})
 	return out
@@ -3883,7 +4347,7 @@ static func is_wet_rock(file: String) -> bool:
 	var dash := base.rfind("-")
 	if dash > 0 and base.substr(dash + 1).is_valid_int():
 		base = base.substr(0, dash)
-	return ORE_STAGES.has(base)
+	return staged_ores.has(base)
 
 
 ## Every material of a freshly made rock model marked wet_rock (once, as it loads).
@@ -3915,6 +4379,14 @@ static func _factorio(material: Material, has_color: bool, has_uv2: bool, has_vi
 	# Alpha Clip (glTF MASK, imported as alpha scissor) cuts pixels out; Alpha Blend (BLEND) is see-through.
 	var clip := clipped(base)
 	var see_through := base != null and not clip and base.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
+	if glow == "orbital" and see_through:
+		out.shader = ThrusterPlumeShader
+		out.set_shader_parameter("activity_glow", true)
+		var smoke := ShaderMaterial.new()
+		smoke.shader = ThrusterSmokeShader
+		out.next_pass = smoke
+		_factorio_cache[key] = out
+		return out
 	# A "pbr" pack's ore rocks: drawn as the same ore is on a belt (item.gdshader: Lambert diffuse, no occlusion picture).
 	var ore_rock := ore_look != "old" and not clip and not see_through and base != null and base.has_meta(PACK_PBR_META) \
 		and name.to_lower().ends_with("_ore")
@@ -3943,6 +4415,11 @@ static func _factorio(material: Material, has_color: bool, has_uv2: bool, has_vi
 	# Cliffs' rock sits on the low ground when there are hills (ground_height.gd).
 	if name.begins_with("cliff-"):
 		out.set_shader_parameter("ground_low", true)
+		# Nauvis's pieces have a low scree foot (nauvis_geology.py EDGE_PROFILE): it rides over a terrace's ramp in
+		# front of the face, as the generated wall's does (ground_lift_cliff_wall), or the ground covers it on the
+		# cliffs that face north.
+		if name == CLIFF_SCREE:
+			out.set_shader_parameter("cliff_wall", true)
 	# Cliffs' and ore's rock: wet like rough stone in the rain (weather_surface.gdshaderinc, --wet-rock=old).
 	if name.begins_with("cliff-") or ore_rock:
 		out.set_shader_parameter("wet_rock", true)
@@ -4003,6 +4480,8 @@ static func _factorio(material: Material, has_color: bool, has_uv2: bool, has_vi
 		for word in FIRE_MATERIALS:
 			if name.contains(word):
 				style = GLOW_STYLES["fire"]
+	if style.is_empty() and base != null and (base.emission_enabled or glow != ""):
+		style = GLOW_STYLES.get(FactorioMotion.glow_style(glow, name), {})
 	for param in style:
 		out.set_shader_parameter(param, style[param])
 	out.set_shader_parameter("vertex_data", 1.0 if has_color else 0.0)
@@ -4072,26 +4551,47 @@ const REMNANT_CELL := 0.6
 ## Share of the upper pieces knocked away, and of all triangles.
 const REMNANT_DROP_HIGH := 0.45
 const REMNANT_DROP := 0.12
+## A wreck is as dark as Factorio's own (data/remnant_tones.json, measured from its remnants' sprites): soot laid on the
+## model's own colours, piece by piece and most on what is bright, so that no plate or panel stays pale (wreck_soot).
+## `--wreck-tones=old`: every colour at 0.42 of itself, however bright it was.
+static var wreck_tones := not Switches.has("--wreck-tones=old")
+const REMNANT_TONES := "res://data/remnant_tones.json"
+## How much of the model's own light and dark stays (1: all, 0: one grey), and how far the soot differs from piece to
+## piece (e to the power of up to this, up and down). The sprites' brightness spreads about as widely.
+const SOOT_KEEPS := 0.35
+const SOOT_SPREAD := 0.9
+const SOOT_CELL := 0.4
+## The burnt material's grime, less than before now that the soot does the work, and what it takes on the ground
+## (factorio_material.gdshaderinc: 0.8 of it by the ground, times 0.55 + 0.6 / 2), made up for beforehand.
+const SOOT_GRIME := 0.35
+const GRIME_TAKES := 0.68
+## The sun lights tops harder than Factorio's view shows them: a colour that is to look as given there is drawn at this
+## much of itself (factorio_material.gdshaderinc part_light's tops). A wreck lies flat, so all of it goes by that, and its
+## material balances nothing itself.
+const SOOT_TOP := 0.6
+static var _remnant_tones := {}
 static var _remnant_cache := {}  # model name -> Mesh or null
 static var _remnant_jobs := {}  # model name -> [task id, the job's result]
 static var _rubble: ArrayMesh
 
 
-static func remnant_mesh(name: String) -> Mesh:
+## `building`: the entity it is the wreck of, for how dark it is; the model's name when not given.
+static func remnant_mesh(name: String, building := "") -> Mesh:
 	if _remnant_cache.has(name):
 		return _remnant_cache[name]
 	var src := mesh_for(name) as ArrayMesh
 	var t0 := Time.get_ticks_usec()
 	var out: Mesh = null
+	# A job is let go even with no model left, or _finish_remnants makes it again every frame.
+	var job: Array = _remnant_jobs.get(name, [])
+	_remnant_jobs.erase(name)
+	var result := {}
+	if not job.is_empty():
+		JobPool.finish(job[0])
+		result = job[1]
 	if src != null:
-		var job: Array = _remnant_jobs.get(name, [])
-		_remnant_jobs.erase(name)
-		var result := {}
 		if job.is_empty():
-			_broken_arrays(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result)
-		else:
-			JobPool.finish(job[0])
-			result = job[1]
+			_broken_arrays(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result, _tones_of(src, building if building != "" else name))
 		out = _broken_mesh(src, result)
 	load_usec += Time.get_ticks_usec() - t0
 	_remnant_cache[name] = out
@@ -4100,7 +4600,7 @@ static func remnant_mesh(name: String) -> Mesh:
 
 ## ready() for a remnant: true once remnant_mesh(name) answers at once; otherwise its model and then
 ## its breaking up are done on worker threads (20-30 ms a big model on the main thread before).
-static func remnant_ready(name: String) -> bool:
+static func remnant_ready(name: String, building := "") -> bool:
 	if _remnant_cache.has(name):
 		return true
 	if not ready(name):
@@ -4111,7 +4611,7 @@ static func remnant_ready(name: String) -> bool:
 		return true
 	if not _remnant_jobs.has(name):
 		var result := {}
-		var task := JobPool.submit(_broken_arrays.bind(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result), JobPool.FAR, "remnant " + name)
+		var task := JobPool.submit(_broken_arrays.bind(_surfaces_of(src), maxf(src.get_aabb().end.y, 0.1), hash(name), result, _tones_of(src, building if building != "" else name)), JobPool.FAR, "remnant " + name)
 		_remnant_jobs[name] = [task, result]
 	return false
 
@@ -4138,8 +4638,8 @@ static func _cell_rand(cell: Vector2i, seed: int, k: int) -> float:
 
 
 ## The model's surfaces broken up (pure arithmetic, run on a worker thread): `out` gets each
-## surface's index -> its new arrays, for the surfaces with anything left.
-static func _broken_arrays(surfaces: Array, top: float, seed: int, out: Dictionary) -> void:
+## surface's index -> its new arrays, for the surfaces with anything left. `tones` (_tones_of): with soot on them.
+static func _broken_arrays(surfaces: Array, top: float, seed: int, out: Dictionary, tones := {}) -> void:
 	for i in surfaces.size():
 		var arrays: Array = surfaces[i]
 		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
@@ -4181,6 +4681,65 @@ static func _broken_arrays(surfaces: Array, top: float, seed: int, out: Dictiona
 		arrays[Mesh.ARRAY_INDEX] = kept
 		arrays[Mesh.ARRAY_TANGENT] = null
 		out[i] = arrays
+	if not tones.is_empty():
+		var soot: Dictionary = _soot_native.call(&"wreck_soot", out, tones["rows"], float(tones["target"]), SOOT_KEEPS, SOOT_SPREAD, SOOT_CELL, seed)
+		for i: int in soot:
+			out[i][Mesh.ARRAY_COLOR] = soot[i]
+
+
+## How bright Factorio's wreck of a building is; the middle one of all for a mod's.
+static func remnant_tone(building: String) -> float:
+	if _remnant_tones.is_empty():
+		var read: Variant = JSON.parse_string(FileAccess.get_file_as_string(REMNANT_TONES))
+		_remnant_tones = read if read is Dictionary and (read as Dictionary).has("of") else {"of": {}, "other": 0.087}
+	return float((_remnant_tones["of"] as Dictionary).get(building, _remnant_tones["other"]))
+
+
+static var _soot_native: RefCounted = null
+
+
+## Whether wrecks get soot: switched on, and the library has it.
+static func _soots() -> bool:
+	if wreck_tones and _soot_native == null and NativeLibrary.ensure() and ClassDB.class_exists(&"ModelAssetsNative"):
+		_soot_native = ClassDB.instantiate(&"ModelAssetsNative")
+	return wreck_tones and _soot_native != null and _soot_native.has_method(&"wreck_soot")
+
+
+## What the soot must know of a model's materials (ModelAssetsNative.wreck_soot), read here on the main thread: {"target",
+## "rows"}. Of a picture the small copy kept with it (model_textures.gd), never the one on the graphics card.
+static func _tones_of(src: ArrayMesh, building: String) -> Dictionary:
+	if not _soots():
+		return {}
+	var all: Array = []
+	for i in src.get_surface_count():
+		var material := src.surface_get_material(i)
+		var merged := MaterialRows.rows(material)
+		# (The shader reads the tint from the model's own material, not from a row: ModelTones, WHOLE_TINTS.)
+		var tint: Variant = (material as ShaderMaterial).get_shader_parameter("model_tint") if material is ShaderMaterial else null
+		var tint_linear := (tint as Color).srgb_to_linear() if tint is Color else Color.WHITE
+		var out: Array = []
+		for m: Material in (merged if not merged.is_empty() else [material]):
+			var sm := m as ShaderMaterial
+			if sm == null:
+				out.append([Color.WHITE, PackedByteArray(), 0, 0, 0.0, 1.0, tint_linear])
+				continue
+			var albedo: Variant = sm.get_shader_parameter("albedo")
+			var picture: Variant = sm.get_shader_parameter("albedo_tex") if sm.get_shader_parameter("use_albedo_tex") == true else null
+			var small: Image = null
+			if picture is Texture2D and (picture as Texture2D).has_meta(ModelTextures.SMALL_META):
+				small = (picture as Texture2D).get_meta(ModelTextures.SMALL_META)
+			var seen := small != null and small.get_format() == Image.FORMAT_RGBA8
+			var part: Variant = sm.get_shader_parameter("part_data")
+			var share := float(part) if part != null and sm.get_shader_parameter("part_colors") != false else 0.0
+			var wear: Variant = sm.get_shader_parameter("part_weathering")
+			var held := 1.0  # (grime's share of `part_weathering` counts on part colours and pictures only)
+			if share > 0.0 or picture != null:
+				held = (wear as Vector4).z if wear is Vector4 else 0.6
+			out.append([(albedo as Color).srgb_to_linear() if albedo is Color else Color.WHITE,
+				small.get_data() if seen else PackedByteArray(), small.get_width() if seen else 0, small.get_height() if seen else 0,
+				share, 1.0 - SOOT_GRIME * GRIME_TAKES * held, tint_linear])
+		all.append(out)
+	return {"target": remnant_tone(building) * SOOT_TOP, "rows": all}
 
 
 ## The remnant mesh from _broken_arrays' surfaces, with burnt materials (main thread).
@@ -4214,10 +4773,16 @@ static func _burnt(material: Material) -> Material:
 		b.set_shader_parameter("activity_glow", false)
 		b.set_shader_parameter("animated", false)
 		b.set_shader_parameter("emission_energy", 0.0)
-		b.set_shader_parameter("value", 0.45)
+		var sooted := _soots()
+		b.set_shader_parameter("value", 1.0 if sooted else 0.45)
 		b.set_shader_parameter("desaturate", 0.45)
-		b.set_shader_parameter("part_light", Vector2(0.95, 0.6) * 0.42)
-		b.set_shader_parameter("grime", 1.0)
+		b.set_shader_parameter("part_light", Vector2.ONE if sooted else Vector2(0.95, 0.6) * 0.42)
+		if sooted:  # (how dark it is lies in its vertices, wreck_soot; burnt metal shines no more, nor is a pack's its own)
+			b.set_shader_parameter("modeller_tex", false)
+			b.set_shader_parameter("vertex_data", 1.0)
+			b.set_shader_parameter("roughness", 1.0)
+			b.set_shader_parameter("metallic", float(b.get_shader_parameter("metallic") if b.get_shader_parameter("metallic") != null else 0.0) * 0.2)
+		b.set_shader_parameter("grime", SOOT_GRIME if sooted else 1.0)
 		b.set_shader_parameter("grime_color", Color(0.06, 0.05, 0.045))
 		b.set_shader_parameter("ground_grime_height", 1.5)
 		b.set_shader_parameter("rust", 0.45)
@@ -4266,8 +4831,5 @@ static func rubble_mesh() -> ArrayMesh:
 	_rubble = ArrayMesh.new()
 	_rubble.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	_rubble.set_meta(ModelLods.ARRAYS_META, [arrays])
-	var m := StandardMaterial3D.new()
-	m.albedo_color = Color(0.16, 0.14, 0.12)
-	m.roughness = 0.95
-	_rubble.surface_set_material(0, m)
+	_rubble.surface_set_material(0, preload("res://scripts/world/plain_lit.gd").make(Color(0.16, 0.14, 0.12), 0.95))
 	return _rubble

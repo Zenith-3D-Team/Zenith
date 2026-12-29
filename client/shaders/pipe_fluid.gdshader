@@ -5,8 +5,9 @@ shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
 
 #include "res://shaders/ground_height.gdshaderinc"
+#include "res://shaders/lamp_light.gdshaderinc"
 
-global uniform float f3d_anim_time;
+global uniform vec2 f3d_anim_time;
 global uniform float f3d_look_model_fill;
 
 varying vec3 fluid_color;
@@ -36,7 +37,7 @@ void vertex() {
 }
 
 void fragment() {
-	float t = f3d_anim_time;
+	float t = f3d_anim_time.x;
 	float w1 = sin(flow_u * 9.0 - t * 3.2 + sin(cross_v * 4.5 + flow_u * 2.5) * 0.65);
 	float w2 = sin(flow_u * 17.0 - t * 5.1 - cross_v * 5.0);
 	float band = clamp(0.5 + 0.34 * w1 + 0.16 * w2, 0.0, 1.0);
@@ -54,4 +55,5 @@ void fragment() {
 	METALLIC = 0.0;
 	SPECULAR = 0.7;
 	EMISSION = col * f3d_look_model_fill * 0.55;
+	EMISSION += LAMP_DAY_EMISSION;
 }

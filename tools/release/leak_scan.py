@@ -1,6 +1,6 @@
 """Scan a source tree, directory, or release .zip for privacy leaks.
 
-Checks for Windows user paths and optional forbidden strings in both ASCII/UTF-8
+Checks for Windows user paths and optional forbidden strings (in any upper or lower case) in both ASCII/UTF-8
 and UTF-16-LE, recursing into nested .zip archives and scanning .pck binaries.
 Exits 0 if clean, 1 if any hits are found.
 """
@@ -26,6 +26,10 @@ WIN_USER_UTF16_RE = re.compile(
     rb"(?!\.\x00\.\x00\.\x00)(?!r\x00u\x00n\x00n\x00e\x00r\x00a\x00d\x00m\x00i\x00n\x00(?:\\\x00|/\x00))"
     rb"(?:[A-Za-z0-9_.-]\x00)+"
 )
+
+# Public names a forbidden string may be the start of: where the data goes on to spell the whole public name, that
+# is no hit (the bridge mod's name, which ships in file names, identifiers and saves).
+PUBLIC_NAMES = ("factorio-3d-bridge",)
 
 DEFAULT_SKIP_PREFIXES = (".git/", "art-src/", ".venv/", "client/.godot/")
 
@@ -87,6 +91,16 @@ def _is_private(rel: str, private_prefixes: list[str]) -> bool:
     return False
 
 
+def _found(low: bytes, needle: bytes, public: list[bytes]) -> bool:
+    """True when needle is in low (both lower-cased) somewhere that isn't the start of a public name."""
+    at = low.find(needle)
+    while at >= 0:
+        if not any(name.startswith(needle) and low.startswith(name, at) for name in public):
+            return True
+        at = low.find(needle, at + 1)
+    return False
+
+
 def _scan_bytes(data: bytes, location: str, forbidden: list[tuple[str, bytes, bytes]], hits: list[str]) -> None:
     m8 = WIN_USER_UTF8_RE.search(data)
     if m8:
@@ -94,10 +108,13 @@ def _scan_bytes(data: bytes, location: str, forbidden: list[tuple[str, bytes, by
     m16 = WIN_USER_UTF16_RE.search(data)
     if m16:
         hits.append(f"{location}: Windows user path (UTF-16-LE): {m16.group(0).decode('utf-16-le', errors='replace')}")
+    low = data.lower()  # ASCII letters only, which leaves every other byte as it is
+    public8 = [n.encode("utf-8") for n in PUBLIC_NAMES]
+    public16 = [n.encode("utf-16-le") for n in PUBLIC_NAMES]
     for label, b8, b16 in forbidden:
-        if b8 and b8 in data:
+        if b8 and _found(low, b8, public8):
             hits.append(f"{location}: forbidden string (UTF-8/ASCII): {label}")
-        if b16 and b16 in data:
+        if b16 and _found(low, b16, public16):
             hits.append(f"{location}: forbidden string (UTF-16-LE): {label}")
 
 
@@ -106,11 +123,12 @@ def _scan_bytes(data: bytes, location: str, forbidden: list[tuple[str, bytes, by
 # holds AMD's DLLs. No other platform's zip and no source archive gets any vendor file. vendor/nvidia/
 # is allowed only in a Windows x86_64 zip whose BUILD.json says its "vendor" includes nvidia
 # (package.py --ship-nvidia) AND when the scan itself is told yes (--allow-nvidia; package.py passes its
-# own --ship-nvidia): a zip's own word is never enough on its own. Then only Zenith's own Streamline build: exactly VENDOR_NVIDIA_FILES, all
-# five (Streamline's MIT license.txt with them). NVIDIA's own nvngx_dlss.dll (the player's download) and anything else there always fail.
+# own --ship-nvidia): a zip's own word is never enough on its own. Then only Zenith's own build of Streamline's
+# open part: exactly VENDOR_NVIDIA_FILES, all of them. NVIDIA's own files (sl.common.dll, sl.dlss.dll, nvngx_dlss.dll: the
+# player's download) and anything else there always fail.
 VENDOR_AMD_DLLS = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_upscaler_dx12.dll")
 VENDOR_AMD_LICENSE = "license.md"
-VENDOR_NVIDIA_FILES = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "zenith-sl-manifest.txt", "license.txt")
+VENDOR_NVIDIA_FILES = ("sl.interposer.dll", "zenith-sl-manifest.txt", "license.txt", "THIRD-PARTY-NOTICES.txt")
 _WINDOWS_ZIP_RE = re.compile(r"-windows\.zip$", re.IGNORECASE)
 
 
@@ -210,7 +228,7 @@ def scan_target(
     allow_nvidia: the scan's own yes (--allow-nvidia) to Zenith's Streamline build in a zip whose BUILD.json
     ships it. extra_strings: more forbidden strings (--local-paths' machine paths), in both encodings too."""
     raw_strings = _load_lines(strings_file) + list(extra_strings or [])
-    forbidden = [(s, s.encode("utf-8"), s.encode("utf-16-le")) for s in raw_strings]
+    forbidden = [(s, s.encode("utf-8").lower(), s.encode("utf-16-le").lower()) for s in raw_strings]
     private_prefixes = [p.replace("\\", "/").removeprefix("./") for p in _load_lines(private_paths_file)]
 
     hits: list[str] = []

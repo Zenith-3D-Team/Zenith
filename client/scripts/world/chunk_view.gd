@@ -20,6 +20,7 @@ const ContactShade := preload("res://scripts/world/contact_shade.gd")
 const PipelineWarm := preload("res://scripts/world/pipeline_warm.gd")
 const NatureLooks := preload("res://scripts/world/nature_looks.gd")
 const PipeCovers := preload("res://scripts/world/pipe_covers.gd")
+const BuildingJoins := preload("res://scripts/world/building_joins.gd")
 const ViewPriority := preload("res://scripts/world/view_priority.gd")
 const CliffWall := preload("res://scripts/world/cliff_wall.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
@@ -27,6 +28,7 @@ const Switches := preload("res://scripts/switches.gd")
 const ZoomLod := preload("res://scripts/world/zoom_lod.gd")
 const Wire := preload("res://scripts/util/wire.gd")
 const JobPool := preload("res://scripts/world/job_pool.gd")
+const RecordScan := preload("res://scripts/world/record_scan.gd")
 
 const SIZE := 32
 ## Entity types whose models get a per-entity random turn and size (see _model_transform).
@@ -76,6 +78,8 @@ static var prep_deadline := Switches.on("--build-prep-deadline")
 ## 38.6/29.6 off, two interleaved runs each): the long slices are the first build's own records, not the one more.
 ## --build-finish-slice=off: run _refresh_lists, ContactShade, FarChunks.built, and _apply_shadows in one un-sliced block.
 static var finish_slice := Switches.on("--build-finish-slice")
+## Main-thread trim step 2 (`--native-main-trim=on|off`, default on): safe-interval LOD metadata & waiting-chunk notifications.
+static var native_main_trim := Switches.on("--native-main-trim")
 static var slice_tight := Switches.on("--build-slice-tight", false)
 ## --walk-shape=off: a record the record cache doesn't hold (a chunk's first build) always resolved by _walk_rec,
 ## as before. On (perf-w4-walk), with --native-collect: a table of shape key (ChunkBuildNative.shape_key: proto
@@ -151,8 +155,14 @@ const ROW_ORE := 32
 ## tree templates, ModelLibrary.ore_rock_places in C++, the record's own model for a record with pieces, which
 ## _walk_extras then adds); the same lists, transforms bit for bit.
 static var native_walk_ext := Switches.on("--native-walk-ext")
-## --build-walk-worker (off by default until its review fixes: the snapshot unsliced, jobs freed with a world, the
-## fallback when the pool is busy): off = collect_rows' part of a build's records' pass on the main thread. On (walk-t5):
+## --native-walk-extras=off: restores legacy GDScript _walk_extras for pipe covers and belt ends, legacy shape_base_of
+## (without ignoring spr/mi/dpm or exposing allow_cb/allow_col to _note_shape), record-cache bypass for covers/belt ends/
+## open underground pipes, and legacy build deadline checks. On (default, Experimental, owner zenith, graduate 0.4.0):
+## handles covers and belt ends natively inside ChunkBuildNative.collect_rows via pre-resolved piece tables and enforces
+## frame deadlines inside ext_extras, wants assembly, and world.gd _rebuild_dirty.
+static var native_walk_extras := Switches.on("--native-walk-extras")
+## --build-walk-worker (opt-in, off by default: its review fixes landed, but paired runs measured no gain over
+## main-thread collect_rows): off = collect_rows' part of a build's records' pass on the main thread. On (walk-t5):
 ## the chunk's records read once into a ChunkWalkNative (snapshot, main), the rows made on a job thread (JobPool, NEAR)
 ## while the frame goes on, then merged into the lists slice by slice in the order collect_rows keeps (main, C++),
 ## the records it doesn't take walked by _walk_rec between as before. A record changed while the job ran (its
@@ -181,11 +191,18 @@ static func prep_job_limit() -> int:
 	return clampi(OS.get_processor_count() - 2, CHUNK_PREP_JOBS, 8)
 
 var coord := Vector2i.ZERO
+## The world's planet_looks.gd (null in a bare test chunk), and how often it changed what is drawn here.
+var looks: RefCounted = null
+var looks_rev := 0
 var tile_ids := PackedInt32Array()
 ## False until the chunk's snapshot has arrived (or the chunk doesn't exist on the server).
 var loaded := false
 ## True once both ground and initial entity visuals (or fallback timeout) are ready to reveal cleanly.
 var revealed := false
+## True while its ground shows map colours for tiles whose pictures are still being read (world.gd builds it again).
+var map_coloured := false
+## True once it has shown itself whole (world.gd square_shown): a busy base's chunk is built again all the time after.
+var whole_once := false
 var _terrain_held := false
 ## True while this chunk displays optimistic cached data ahead of server confirmation.
 var optimistic := false
@@ -206,6 +223,8 @@ var alt := {}  # key -> WorldMirror.Rec: those with an Alt-mode icon (extra.ai, 
 ## whenever an entity comes or goes. [protos count it was built with, {cell: [[rec, rect, area]]}];
 ## while being built a slice a frame, [protos count, grid so far, the records, the next one].
 var pick_grid: Array = []
+## world.gd's joins (heat joints, buffer stops), or null.
+var joins: BuildingJoins = null
 ## world.gd rail_height()'s index of the chunk's rails and ramps: [content_rev, frame built, {cell: entries}].
 var rail_grid: Array = []
 ## The snapshot being received: how many `ents` parts its header announced (-1 before any
@@ -220,11 +239,26 @@ var anim_groups: Array = []
 var anim_tick_groups: Array = []
 ## Keys of entities drawn as placeholders, whose colour shows the working state (a state
 ## change needs a rebuild; models show it through anim_groups instead).
-var placeholder_keys := {}
+## Contract: always assign a new Dictionary (never mutate in-place) so the setter keeps
+## world._placeholder_chunks in sync.
+var _wait_world: Object = null
+var placeholder_keys := {}:
+	set(v):
+		placeholder_keys = v
+		if _wait_world != null and not retired:
+			_wait_world.call(&"note_chunk_placeholders", coord, not placeholder_keys.is_empty())
 ## True when something here wasn't drawn because its model is still being made on a worker thread
 ## (ModelLibrary.ready): world.gd draws the chunk again once models become ready. Ghosts, wires and
 ## the like set it too, as they are drawn again with the chunk (entities_changed).
-var waiting_models := false
+var waiting_models := false:
+	set(v):
+		if waiting_models == v:
+			return
+		waiting_models = v
+		if _wait_world != null and not retired:
+			_wait_world.call(&"note_chunk_waiting", coord, v)
+## Its entities have been built since the chunk came (world.gd _built), whatever is in line for it now.
+var built_once := false
 ## Far from the camera, the buildings are one merged mesh (far_chunks.gd).
 var far := FarChunks.State.new()
 ## Its cliffs as one generated wall (cliff_wall.gd, --cliff-wall=on), and how many cliffs its last build read.
@@ -258,6 +292,10 @@ var _switches := {}
 var _ore_near := {}
 
 var _terrain: MeshInstance3D
+## The raised border stones along its paving's edges (TerrainMesher.borders), a child of _terrain with shadows, which
+## the ground has none of; its mesh is kept with the ground's as BORDERS_META.
+var _terrain_borders: MeshInstance3D
+const BORDERS_META := &"f3d_borders"
 ## The rings of contact shading round the buildings' feet (contact_shade.gd), or null.
 var contact_node: MultiMeshInstance3D
 ## How this chunk's things cast shadows (world.gd _update_shadow_casters): through the models'
@@ -269,6 +307,10 @@ enum { SHADOWS_NONE, SHADOWS_FAR, SHADOWS_NEAR }
 ## The shadow stand-ins' GeometryInstance3D.lod_bias in SHADOWS_NEAR chunks (_apply_shadows).
 const NEAR_SHADOW_LOD_BIAS := 4.0
 var shadow_tier := SHADOWS_NEAR
+## Only the menu's backdrop sets these (menu_background.gd _save_as_menu), 1 and 0 in a game: how many times a game's
+## error its models' levels may show, and the stand-ins' lod_bias as a share of the setting's (0: as below).
+static var levels_lighter := 1.0
+static var shadows_share := 0.0
 ## --shadow-small=old: every model casts at every tier, as before. On (default): models under
 ## FLAT_TOP tiles high cast nothing, and under FAR_SMALL_TOP nothing in SHADOWS_FAR chunks
 ## (too_low_to_cast), fewer draw calls in the sun's shadow pass (the owner's 1,353).
@@ -298,6 +340,25 @@ var _lods := {}
 var _lod_allowed := -1.0
 var _lod_generation := -1
 var _lod_fading := 0
+var _lod_safe_min := 0.0
+var _lod_safe_max := -1.0
+var _lod_safe_sig := Vector4.ZERO
+
+
+static func current_lod_sig() -> Vector4:
+	return Vector4(ModelLods.lod_threshold, ModelLods.distance_scale,
+		(1.0 if ModelLods.scale_untextured else 0.0) + (2.0 if ModelLods.heavy_lods else 0.0),
+		float(ModelLibrary.generation))
+
+
+func _notification(what: int) -> void:
+	if what == NOTIFICATION_VISIBILITY_CHANGED and _wait_world != null and not retired:
+		_wait_world.call(&"note_chunk_visible", coord, visible)
+
+
+func _notify_lod_world() -> void:
+	if _wait_world != null and not retired:
+		_wait_world.call(&"note_chunk_lod", self)
 ## Set by world.gd while it looks at a chunk just shown again (behind_cull.gd): a switch then needs
 ## no cross-fade, as nothing of the chunk was on screen to fade from.
 var lod_snap := false
@@ -399,10 +460,13 @@ class LodState:
 	## here, not by asking the renderer (get_instance_shader_parameter waits for the render thread).
 	var paint := Color(1.0, 1.0, 1.0, 0.0)
 	var paint_from := -1000.0
+	var frost := 0.0
 ## Each tile's texture slot (x + 64 * y), kept between rebuilds: it depends only on this chunk's
 ## tiles and their pictures, and neighbours arriving rebuild the terrain several times. Empty:
 ## work them out again (terrain_mesher.gd).
 var slots := PackedInt32Array()
+## Goes up with every change of tile_ids: a ground job's slots are for the tiles it was started with.
+var tiles_rev := 0
 var _instances: Array[MultiMeshInstance3D] = []
 ## The MultiMeshes drawn now by what they draw (Want.key), and the models' shadow stand-ins by
 ## model: kept from one build to the next and filled again.
@@ -442,6 +506,7 @@ func set_tiles_rle(rle: Array) -> void:
 		i += 2
 	loaded = true
 	slots = PackedInt32Array()
+	tiles_rev += 1
 	content_rev += 1
 
 
@@ -450,6 +515,7 @@ func set_tiles(ids: PackedInt32Array) -> void:
 	tile_ids = ids
 	loaded = true
 	slots = PackedInt32Array()
+	tiles_rev += 1
 	content_rev += 1
 
 
@@ -457,6 +523,7 @@ func set_tile(local: Vector2i, id: int) -> void:
 	if tile_ids.size() == SIZE * SIZE:
 		tile_ids[local.y * SIZE + local.x] = id
 		slots = PackedInt32Array()
+		tiles_rev += 1
 		content_rev += 1
 
 
@@ -524,9 +591,14 @@ func set_terrain_held(held: bool) -> void:
 		_terrain.visible = not held
 
 
+## Whether the chunk's tiles are still the ones `job` was started with.
+func terrain_current(job: TerrainMesher) -> bool:
+	return job.tiles_rev < 0 or job.tiles_rev == tiles_rev
+
+
 ## Shows the terrain a TerrainMesher job built for this chunk (on a worker thread, see world.gd).
 func apply_terrain(job: TerrainMesher) -> void:
-	slots = job.slots if job.missing.is_empty() else PackedInt32Array()
+	slots = job.slots if job.missing.is_empty() and terrain_current(job) else PackedInt32Array()
 	ground_coarse = job.coarse
 	var mesh := ArrayMesh.new()
 	var t0 := Time.get_ticks_usec() if Probing.on else 0
@@ -555,6 +627,12 @@ func apply_terrain(job: TerrainMesher) -> void:
 		add_child(_terrain)
 	_terrain.visible = not _terrain_held
 	_terrain.mesh = mesh
+	if not job.borders.is_empty():
+		var stones := ArrayMesh.new()
+		stones.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, job.borders, [], {}, TerrainMesher.BORDER_FORMAT)
+		stones.surface_set_material(0, Visuals.paving_border_material())
+		mesh.set_meta(BORDERS_META, stones)
+	_show_borders(mesh)
 	if Probing.on:
 		Probing.add("ta_mesh_set", t0)
 		t0 = Time.get_ticks_usec()
@@ -564,6 +642,24 @@ func apply_terrain(job: TerrainMesher) -> void:
 		Probing.add("ta_hold", t0)
 	if drawn_msec == 0:
 		drawn_msec = Time.get_ticks_msec()
+
+
+func _show_borders(mesh: ArrayMesh) -> void:
+	var stones: ArrayMesh = mesh.get_meta(BORDERS_META) if mesh.has_meta(BORDERS_META) else null
+	if stones == null:
+		if _terrain_borders != null:
+			FreeLater.node(_terrain_borders)
+			_terrain_borders = null
+		return
+	if _terrain_borders == null:
+		_terrain_borders = MeshInstance3D.new()
+		_terrain_borders.position = Vector3(coord.x * SIZE, 0.0, coord.y * SIZE)
+		_terrain_borders.layers = Visuals.GROUND_LAYER
+		# (The stones themselves are gone at PAVING_BORDER_FADE.y; measured from the chunk's middle here.)
+		_terrain_borders.visibility_range_end = Visuals.PAVING_BORDER_FADE.y + SIZE * 0.75
+		_terrain.add_child(_terrain_borders)
+	_terrain_borders.mesh = stones
+	GroundHeight.hold_mesh(_terrain_borders)
 
 
 ## A terrain mesh kept from an earlier build of the same ground (world.gd's terrain cache): shared,
@@ -578,6 +674,7 @@ func apply_kept_terrain(mesh: ArrayMesh, kept_slots: PackedInt32Array, coarse :=
 		add_child(_terrain)
 	_terrain.visible = not _terrain_held
 	_terrain.mesh = mesh
+	_show_borders(mesh)
 	_find_ground_surfaces(mesh)
 	GroundHeight.hold_mesh(_terrain)  # on hills, room for their lift
 	_reapply_decor_sheet()
@@ -689,6 +786,7 @@ func clear_terrain() -> void:
 	if _terrain != null:
 		FreeLater.node(_terrain)  # hidden now, freed in a later frame's slice
 		_terrain = null
+		_terrain_borders = null  # (its child)
 	_land_surface_idx = -1
 	_shore_surface_idx = -1
 	_decor_sheet_tex = null
@@ -728,6 +826,8 @@ func _apply_shadows() -> void:
 	# Round the character the stand-ins are finer still (NEAR_SHADOW_LOD_BIAS, or the Level of detail
 	# setting's own when that is finer).
 	var bias := maxf(NEAR_SHADOW_LOD_BIAS, ModelLods.lod_bias) if shadow_tier == SHADOWS_NEAR else ModelLods.lod_bias
+	if shadows_share > 0.0:
+		bias = ModelLods.lod_bias * shadows_share
 	var stood_in := {}
 	var quiet := {}  # (shadow_small) too low to cast at this tier: neither it nor its stand-in casts
 	if shadow_small and shadow_tier != SHADOWS_NONE:
@@ -898,6 +998,7 @@ var retired := false
 ## or full and met freed ones ("previously freed instance" in _apply_belt_lod, changing surface).
 func retire() -> void:
 	retired = true
+	_wait_world = null
 	_walk_end(_walk_id)  # (its coroutine never resumes: the job let go here, on the main thread)
 	_prep_pending = null
 	_held_prep = null
@@ -953,6 +1054,7 @@ class Want:
 	var starts := false
 	var paint := Color(1.0, 1.0, 1.0, 0.0)  # a train stop's colour (_painted_wants; a == 0 unpainted)
 	var paint_from := -1000.0
+	var frost := 0.0  # frozen machines' (planet_looks.gd)
 	var buf := PackedFloat32Array()
 	var stride := 12
 	var custom_off := 12
@@ -1259,7 +1361,7 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 		cliff_count = lists.cliffs
 		if not lists.wall_cells.is_empty():
 			lists.wall_cells.sort_custom(func(a: Array, b: Array) -> bool: return int(a[3]) < int(b[3]))
-		if _until > 0 and done > 16 and Time.get_ticks_usec() > _until:
+		if _until > 0 and done > (0 if native_walk_extras else 16) and Time.get_ticks_usec() > _until:
 			await _wait_for_more()  # the records are read: the MultiMeshes next time
 			if retired or my_serial != build_serial:
 				return
@@ -1270,26 +1372,45 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 	var by_model: Dictionary = side.by_model
 	var recs_by_model: Dictionary = side.recs_by_model
 	var parts_by_model: Dictionary = side.parts_by_model
+	var painted: Dictionary = side.painted
+	var frosted := {}
+	if looks != null:
+		var split: Array = looks.split_frozen(by_model, recs_by_model, parts_by_model, painted)
+		by_model = split[0]
+		recs_by_model = split[1]
+		painted = split[2]
+		frosted = split[3]
 	var belt_kinds: Dictionary = side.belt_kinds
 	var col_waiting_models: bool = lists.waiting or lists.keep.waiting or (not merged and lists.merge.waiting)
 	var col_belt_models := {}
 	var col_belt_waiting := false
 	var t_wants := Time.get_ticks_usec()
 	var wants: Array[Want] = []
+	var model_i := 0
 	for model in by_model:
+		if native_walk_extras and _until > 0 and model_i > 0 and Time.get_ticks_usec() > _until:
+			count("us_build_wants", Time.get_ticks_usec() - t_wants)
+			await _wait_for_more()
+			if retired or my_serial != build_serial:
+				return
+			t_wants = Time.get_ticks_usec()
+		model_i += 1
 		var model_recs: Array = recs_by_model[model]
 		if not model_recs.is_empty() and str(model_recs[0][1]) == "inserter" and model is Mesh:
 			_inserter_meshes[(model as Mesh).get_instance_id()] = true
 		var glows := ModelLibrary.glows(model)
 		var switches := _switches_in(model_recs, side.switchable)
-		var whole_want := _want(model, model, by_model[model], [], null, glows or not switches.is_empty(), model_recs, null, glows)
+		var places: Array = by_model[model]
+		if looks != null and not model_recs.is_empty() and str(model_recs[0][1]) == "plant":
+			places = looks.grown(places)
+		var whole_want := _want(model, model, places, [], null, glows or not switches.is_empty(), model_recs, null, glows)
 		whole_want.switches = switches
 		whole_want.starts = true
 		wants.append(whole_want)
 		var parts: Array = parts_by_model[model]
 		for i in parts.size():
 			var part: ModelLibrary.AnimPart = parts[i]
-			wants.append(_want([model, i], part.mesh, by_model[model], [], null, true, recs_by_model[model], part, true))
+			wants.append(_want([model, i], part.mesh, places, [], null, true, recs_by_model[model], part, true))
 		# A turret with no bridge colour still inherits the player's current colour.
 		if turret_color and not model_recs.is_empty() and TURRET_PAINT_TYPES.has(str(model_recs[0][1])):
 			for j in range(wants.size() - parts.size() - 1, wants.size()):
@@ -1312,8 +1433,12 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 					wants.append(mid_want)
 				elif BeltLods.coming_mid(model):
 					col_belt_waiting = true
-	for paint_key: Array in side.painted:
-		wants.append_array(_painted_wants(paint_key, side.painted[paint_key]))
+	for paint_key: Array in painted:
+		wants.append_array(_painted_wants(paint_key, painted[paint_key]))
+	for frost_key: Array in frosted:
+		for w: Want in _painted_wants(frost_key, frosted[frost_key]):
+			w.frost = 1.0
+			wants.append(w)
 	for key: Array in side.cap_parts:
 		var entry: Array = side.cap_parts[key]
 		var cap_part: ModelLibrary.AnimPart = entry[2]
@@ -1324,9 +1449,17 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 		wants.append(_want("box", Visuals.box_mesh(), side.boxes, side.box_colors, Visuals.instance_material(), false, [], null, false))
 	if not side.cones.is_empty():
 		wants.append(_want("cone", Visuals.cone_mesh(), side.cones, side.cone_colors, Visuals.instance_material(), false, [], null, false))
+	if native_walk_extras and _until > 0 and not wants.is_empty() and Time.get_ticks_usec() > _until:
+		count("us_build_wants", Time.get_ticks_usec() - t_wants)
+		await _wait_for_more()
+		if retired or my_serial != build_serial:
+			return
+		t_wants = Time.get_ticks_usec()
 	var wanted := {}
 	var total_instances := 0
 	var hold_ground := GroundHeight.holding()
+	var w_i := 0
+	var w_count := wants.size()
 	for w in wants:
 		wanted[w.key] = true
 		if w.part == null and (w.key is String or (w.key is Array and w.key[0] is String)):
@@ -1341,14 +1474,24 @@ func collect_entities(protos: ProtoDB, working: Dictionary, until_usec := 0, reu
 		w.compute_bounds = hold_ground and (ViewPriority.tight_cull or not w.group)
 		if w.compute_bounds or w.use_buf:
 			w.mesh_box = _mesh_box(w.mesh)
-		var smodel: Mesh = w.key if (w.part == null and w.key is Mesh) else (w.mesh if ModelLods.part_has_levels(w.part) else null)
+		var smodel: Mesh = w.mesh if _is_body(w) else (w.mesh if ModelLods.part_rests(w.part) else null)
+		if smodel == null and ModelLods.part_has_levels(w.part):
+			ModelLods.proxy_for(w.mesh)  # (asks for its levels; its shadow stays its own)
 		if smodel != null:
 			w.shadow_proxy = ModelLods.proxy_for(smodel)
 			if w.shadow_proxy != null:
 				w.shadow_key = w.key
 				w.shadow_box = smodel.get_aabb()
 		total_instances += w.xforms.size()
-	waiting_models = col_waiting_models
+		w_i += 1
+		if native_walk_extras and _until > 0 and w_i < w_count and (w_i & 7) == 0 and Time.get_ticks_usec() > _until:
+			count("us_build_wants", Time.get_ticks_usec() - t_wants)
+			await _wait_for_more()
+			if retired or my_serial != build_serial:
+				return
+			hold_ground = GroundHeight.holding()
+			t_wants = Time.get_ticks_usec()
+	self.waiting_models = col_waiting_models
 	belt_waiting = col_belt_waiting
 	count("us_build_wants", Time.get_ticks_usec() - t_wants)
 
@@ -1393,6 +1536,7 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 	var ctx: Array = [ModelLibrary.generation, working, PipelineWarm._seen_mesh, {}, _proto_row.bind(protos), Callable(FarChunks, &"merges")]
 	var ext_scattered: Dictionary = scattered  # (--native-walk-ext: collect_rows adds the ore rocks of the tiles it takes)
 	var ext_extras: Array = []
+	var extras_ctx: Variant = null
 	var shapes_on := _shapes_native() != null
 	if shapes_on:
 		_shape_tables(protos)
@@ -1403,16 +1547,18 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 			# table (empty until made: the ore rocks and trees wait for it), the ore rocks' list, the pieces still to add.
 			yaw_table()
 			ctx.append_array([_tree_shapes, _yaw_table, ext_scattered, ext_extras])
+			if native_walk_extras and nat.has_method(&"walk_extras"):
+				extras_ctx = [_get_dir_bases(), ModelLibrary.BELT_END_FACING, {}, _cover_row.bind(protos), {}, _belt_end_row.bind(protos)]
 		elif tree_shape and not _tree_shapes.is_empty() and not yaw_table().is_empty():
 			ctx.append_array([_tree_shapes, _yaw_table, null, null])
 		else:
 			ctx.append_array([null, null, null, null])
 	else:
 		ctx.append_array([null, null, 0, null, null, null, null])
-	ctx.append_array([build_rec_cache, whole, filter_merged, turret_color])
+	ctx.append_array([build_rec_cache, whole, filter_merged, turret_color, extras_ctx])
 
-	var kp: Array = [keep.by_model, keep.recs_by_model, keep.parts_by_model, keep.switchable, keep.belt_kinds, keep.rings, keep.belt_lo, keep.belt_hi, keep.painted]
-	var mp: Array = [mergeable.by_model, mergeable.recs_by_model, mergeable.parts_by_model, mergeable.switchable, mergeable.belt_kinds, mergeable.rings, mergeable.belt_lo, mergeable.belt_hi, mergeable.painted]
+	var kp: Array = [keep.by_model, keep.recs_by_model, keep.parts_by_model, keep.switchable, keep.belt_kinds, keep.rings, keep.belt_lo, keep.belt_hi, keep.painted, keep.cap_parts]
+	var mp: Array = [mergeable.by_model, mergeable.recs_by_model, mergeable.parts_by_model, mergeable.switchable, mergeable.belt_kinds, mergeable.rings, mergeable.belt_lo, mergeable.belt_hi, mergeable.painted, mergeable.cap_parts]
 	var fp: Array = [lists.w_off, lists.far_xf, lists.far_type, lists.far_parts, lists.far_slow]
 	var n: int = recs.size()
 	# --build-walk-worker (walk-t5): the rows made on a job thread from a snapshot of the records, merged below.
@@ -1471,6 +1617,9 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 			walk.unmark()
 			walk = null  # new models, prototypes or packs while it ran: every slice walked live, as before
 			count("walk_stale")
+	var extras_stamp: Array = []
+	if extras_ctx != null:
+		extras_stamp = [ModelLibrary.generation, ModelLibrary.layout_generation, ModelLibrary.ModelPacks.version, ModelLibrary.ModelPacks.is_ready(), PipeCovers.enabled]
 	var at := 0
 	while at < n:
 		var to := mini(at + collect_slice(), n)
@@ -1478,6 +1627,12 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 		# in a wait or in the slow records' _walk_rec since the last one.
 		if int(ctx[0]) != ModelLibrary.generation:
 			(ctx[3] as Dictionary).clear()  # proto rows (ores' rock meshes, ready state) went stale with the models
+		if extras_ctx != null:
+			var cur_extras_stamp: Array = [ModelLibrary.generation, ModelLibrary.layout_generation, ModelLibrary.ModelPacks.version, ModelLibrary.ModelPacks.is_ready(), PipeCovers.enabled]
+			if cur_extras_stamp != extras_stamp:
+				((extras_ctx as Array)[2] as Dictionary).clear()
+				((extras_ctx as Array)[4] as Dictionary).clear()
+				extras_stamp = cur_extras_stamp
 		ctx[0] = ModelLibrary.generation
 		ctx[2] = PipelineWarm._seen_mesh
 		if shapes_on:
@@ -1505,10 +1660,31 @@ func _walk_records(lists: DrawLists, protos: ProtoDB, working: Dictionary, filte
 		mergeable.belt_lo = mp[6]
 		mergeable.belt_hi = mp[7]
 		if not ext_extras.is_empty():
+			var ext_n: int = ext_extras.size()
+			var ext_k := 0
+			var ext_every := 3 if slice_tight else 15
 			for e: Array in ext_extras:
-				_walk_extras(e[0], e[1], int(e[2]) == 1, lists, protos)
-			count("walk_ext_extras", ext_extras.size())
+				var defer_mask: int = int(e[3]) if e.size() >= 4 else 15
+				_walk_extras(e[0], e[1], int(e[2]) == 1, whole, lists, protos, defer_mask)
+				ext_k += 1
+				if native_walk_extras and _until > 0 and ext_k < ext_n and (ext_k & ext_every) == 0 and Time.get_ticks_usec() > _until:
+					count("us_build_recs", Time.get_ticks_usec() - t_recs)
+					await _wait_for_more()
+					if retired or my_serial != build_serial:
+						if walk != null:
+							walk.unmark()
+						return -1
+					t_recs = Time.get_ticks_usec()
+			count("walk_ext_extras", ext_n)
 			ext_extras.clear()
+		if native_walk_extras and _until > 0 and not slow.is_empty() and Time.get_ticks_usec() > _until:
+			count("us_build_recs", Time.get_ticks_usec() - t_recs)
+			await _wait_for_more()
+			if retired or my_serial != build_serial:
+				if walk != null:
+					walk.unmark()
+				return -1
+			t_recs = Time.get_ticks_usec()
 		var k := 0
 		var every := 3 if slice_tight else 15
 		for i in slow:
@@ -1673,7 +1849,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 		rp.by_model[rmesh].append(remnant[1])
 		rp.recs_by_model[rmesh].append([rec, proto.type])
 		return
-	if proto.type == "resource" and ModelLibrary.ORE_STAGES.has(proto.name):
+	if proto.type == "resource" and ModelLibrary.ore_staged(proto.name):
 		var rocks: Variant = ModelLibrary.ore_rocks(proto.name)
 		if rocks == null:
 			lists.waiting = true
@@ -1689,7 +1865,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 	if build_rec_cache and has_rec_cache and int(rec.cache_gen) == ModelLibrary.generation and rec.cache_mesh != null \
 			and not rec.extra.has("cb") and not (rec.extra.has("fa") and proto.type == "mining-drill") \
 			and not (is_painted_type(proto.type) and rec.extra.has("col")) \
-			and rec.covers == 0 and rec.belt_ends == 0 and not under_open:
+			and ((native_walk_extras and native_walk_ext) or (rec.covers == 0 and rec.belt_ends == 0 and not under_open)):
 		var cmesh: Mesh = rec.cache_mesh
 		var cp := keep
 		if whole:
@@ -1723,8 +1899,17 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			cp.belt_kinds[cmesh] = rec.cache_belt_kind
 			cp.belt_lo = cp.belt_lo.min(rec.pos)
 			cp.belt_hi = cp.belt_hi.max(rec.pos)
+		if rec.covers != 0 or under_open:
+			if _add_covers(rec, proto, cxform, cp.by_model, cp.recs_by_model, cp.parts_by_model):
+				cp.waiting = true
+		if rec.belt_ends != 0:
+			if _add_belt_ends(rec, proto, cxform, cp.by_model, cp.recs_by_model, cp.parts_by_model, cp.cap_parts):
+				cp.waiting = true
 		if whole and cp == mergeable:  # (the far gather reads only what merges)
-			lists.far_note(cmesh, proto.type, cxform, rec.cache_parts, rec)
+			if rec.belt_ends != 0:
+				lists.far_slow.append(rec)
+			else:
+				lists.far_note(cmesh, proto.type, cxform, rec.cache_parts, rec)
 		return
 	var t_ready := Time.get_ticks_usec() if Probing.on else 0
 	var resolved := ModelLibrary.resolve_entity(proto.name, proto.type, rec.extra, rec.dir)
@@ -1753,6 +1938,10 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 		p.painted[paint_key][1].append([rec, proto.type])
 		if whole and p == mergeable:
 			lists.far_note(mesh, proto.type, pxform, resolved[2], rec)
+		if native_walk_extras and native_walk_ext and build_rec_cache and has_rec_cache \
+				and not VARIED_TYPES.has(proto.type) and not rec.extra.has(ModelLibrary.PACK_KEY) \
+				and PipelineWarm._seen_mesh.has(mesh):
+			_note_shape(rec, proto, protos, mesh, resolved[2], false, "")
 		return
 	if mesh != null:
 		var mparts: Array = resolved[2]
@@ -1782,7 +1971,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			p.belt_hi = p.belt_hi.max(rec.pos)
 		if build_rec_cache and has_rec_cache and not rec.extra.has("cb") \
 				and not (rec.extra.has("fa") and proto.type == "mining-drill") \
-				and rec.covers == 0 and rec.belt_ends == 0 and not under_open:
+				and ((native_walk_extras and native_walk_ext) or (rec.covers == 0 and rec.belt_ends == 0 and not under_open)):
 			rec.cache_gen = ModelLibrary.generation
 			rec.cache_mesh = mesh
 			rec.cache_parts = mparts
@@ -1792,15 +1981,18 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			rec.cache_rings = own_rings
 			rec.cache_row = [mesh, mparts, mxform, is_belt, belt_kind, own_rings]
 			if not VARIED_TYPES.has(proto.type) and not rec.extra.has(ModelLibrary.PACK_KEY) \
-					and not (is_painted_type(proto.type) and rec.extra.has("col")) and PipelineWarm._seen_mesh.has(mesh):
+					and ((native_walk_extras and native_walk_ext) or not (is_painted_type(proto.type) and rec.extra.has("col"))) \
+					and PipelineWarm._seen_mesh.has(mesh):
 				_note_shape(rec, proto, protos, mesh, mparts, is_belt, belt_kind)
 			elif not is_belt and not rec.extra.has(ModelLibrary.PACK_KEY) \
+					and rec.covers == 0 and rec.belt_ends == 0 and not under_open \
 					and (tree_shape and proto.type == "tree" or native_walk_ext and (proto.type == "simple-entity" \
-					or proto.type == "resource" and not ModelLibrary.ORE_STAGES.has(proto.name))) \
+					or proto.type == "resource" and not ModelLibrary.ore_staged(proto.name))) \
 					and PipelineWarm._seen_mesh.has(mesh):
 				_note_tree_shape(rec, proto, protos, mesh, mparts)
 		elif native_walk_ext and build_rec_cache and has_rec_cache and not VARIED_TYPES.has(proto.type) \
-				and not rec.extra.has(ModelLibrary.PACK_KEY) and not (is_painted_type(proto.type) and rec.extra.has("col")) \
+				and not rec.extra.has(ModelLibrary.PACK_KEY) \
+				and ((native_walk_extras and native_walk_ext) or not (is_painted_type(proto.type) and rec.extra.has("col"))) \
 				and PipelineWarm._seen_mesh.has(mesh):
 			# A record with covers, belt ends, cb, fa, or an open end: its own row's template as any (collect_rows adds its row).
 			_note_shape(rec, proto, protos, mesh, mparts, is_belt, belt_kind)
@@ -1811,7 +2003,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 			if _add_wet(rec, proto, mxform, p.by_model, p.recs_by_model, p.parts_by_model):
 				p.waiting = true
 		if rec.covers != 0 or under_open:
-			if _add_covers(rec, proto, mxform, p.by_model, p.recs_by_model, p.parts_by_model):
+			if _add_covers(rec, proto, mxform, p.by_model, p.recs_by_model, p.parts_by_model, lists if whole and p == mergeable else null):
 				p.waiting = true
 		if rec.belt_ends != 0:
 			if _add_belt_ends(rec, proto, mxform, p.by_model, p.recs_by_model, p.parts_by_model, p.cap_parts):
@@ -1833,7 +2025,7 @@ func _walk_rec(rec, lists: DrawLists, protos: ProtoDB, working: Dictionary, filt
 	if card == null and SpriteStandins.coming(proto.name, rec.dir):
 		p.waiting = true  # drawn once its picture is composed, not as a box first
 		return
-	if card != null and not PipelineWarm.mesh_ready(card):
+	if card != null and not PipelineWarm.mesh_ready(card, Switches.pipe_warm_complete()):
 		p.waiting = true
 		return
 	if card == null and proto.type != "resource" and SpriteStandins.in_use():
@@ -1896,38 +2088,112 @@ static func _note_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, mesh: 
 	var nat := _shapes_native()
 	if nat == null:
 		return
-	var base: int = nat.shape_base(rec)
+	var wx: bool = native_walk_extras and native_walk_ext and nat.has_method(&"walk_extras")
+	var allow_col: bool = wx and is_painted_type(proto.type)
+	var base: int = nat.shape_base(rec, false, true, allow_col, true) if wx else nat.shape_base(rec)
 	if base < 0:
 		return
 	_shape_tables(protos)
 	var n := ModelLibrary.variant_count(proto.name, proto.type, rec.extra, rec.dir)
-	var key: int = nat.shape_key(rec, n)
+	var key: int = nat.shape_key(rec, n, false, true, allow_col, true) if wx else nat.shape_key(rec, n)
 	if key < 0 or _shapes.has(key):
 		return
 	_shape_counts[base] = n
 	_shapes_rev += 1
-	var x0 := ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, Vector3.ZERO)
+	var x0 := _placed(proto, rec, Vector3.ZERO)
 	var rings0: Array = []
 	ContactShade.collect(rings0, proto.name, proto.type, mesh, x0, proto.box_min, proto.box_max, Vector2(proto.tile_size))
 	_shapes[key] = [mesh, parts, x0, is_belt, belt_kind, rings0]
 
 
+static var _dir_bases: Array = []
+
+
+## The 16 direction turn bases built by the engine's Basis(Vector3.UP, Wire.direction_yaw(d)) for bit-identical native pieces.
+static func _get_dir_bases() -> Array:
+	if _dir_bases.is_empty():
+		_dir_bases.resize(16)
+		for d in 16:
+			_dir_bases[d] = Basis(Vector3.UP, Wire.direction_yaw(d))
+	return _dir_bases
+
+
+## --native-walk-extras: resolves a record's pipe cover mesh for collect_rows' piece table.
+## Returns Mesh when ready and warm, null when no cover applies, or false while loading/warming (defer to _walk_extras).
+static func _cover_row(rec, pid: int, protos: ProtoDB) -> Variant:
+	var proto: ProtoDB.EntityProto = protos.entity(pid)
+	if proto == null:
+		return null
+	var name := PipeCovers.model_for(ModelLibrary.drawing_pack(proto.name, proto.type, rec.extra, rec.dir), proto.name)
+	if name == "":
+		return null
+	if not ModelLibrary.ready(name):
+		return false
+	if name.begins_with(PipeCovers.ENDING + "@") and not ModelLibrary.ready(PipeCovers.STRAIGHT + name.substr(PipeCovers.ENDING.length())):
+		return false
+	var made := PipeCovers.cover(name, func(n: String) -> Mesh: return ModelLibrary.mesh_for(n))
+	if made.is_empty():
+		return null
+	var mesh: Mesh = made[0]
+	if not PipelineWarm.mesh_ready(mesh):
+		return false
+	return mesh
+
+
+## --native-walk-extras: resolves a prototype's belt-end start/end piece meshes and moving parts for collect_rows.
+## Returns [start_state, start_mesh, start_parts, end_state, end_mesh, end_parts] (0=none, 1=ready, 2=not ready, 3=unknown).
+static func _belt_end_row(pid: int, need_mask: int, protos: ProtoDB) -> Array:
+	var proto: ProtoDB.EntityProto = protos.entity(pid)
+	if proto == null:
+		return [0, null, [], 0, null, []]
+	var family := ModelLibrary.belt_end_family(proto.name, proto.type)
+	var out: Array = [0, null, [], 0, null, []]
+	var ends: Array = [[0, 1, "-start"], [3, 2, "-end"]]
+	for item: Array in ends:
+		var base_i: int = int(item[0])
+		var bit: int = int(item[1])
+		var suffix: String = str(item[2])
+		if ModelLibrary._source("transport-belt" + suffix) == "":
+			continue
+		var piece: String = family + suffix
+		if ModelLibrary._cache.has(piece):
+			var mesh: Mesh = ModelLibrary.mesh_for(piece)
+			if mesh != null:
+				out[base_i] = 1
+				out[base_i + 1] = mesh
+				out[base_i + 2] = ModelLibrary.parts_for(piece)
+		elif (need_mask & bit) != 0:
+			if not ModelLibrary.ready(piece):
+				out[base_i] = 2
+			else:
+				var mesh: Mesh = ModelLibrary.mesh_for(piece)
+				if mesh != null:
+					out[base_i] = 1
+					out[base_i + 1] = mesh
+					out[base_i + 2] = ModelLibrary.parts_for(piece)
+		else:
+			out[base_i] = 3
+	return out
+
+
 ## --native-walk-ext: what _walk_rec adds after a record's own model for a record collect_rows took without it: the
-## pipe covers and the belt end pieces (`xform` the model's transform, `merged` the side its model is on).
-func _walk_extras(rec, xform: Transform3D, merged: bool, lists: DrawLists, protos: ProtoDB) -> void:
+## pipe covers and the belt end pieces (`xform` the model's transform, `merged` the side its model is on, `mask` the
+## deferred piece bits: 1=cb, 2=fa, 4=covers, 8=belt_ends).
+func _walk_extras(rec, xform: Transform3D, merged: bool, whole: bool, lists: DrawLists, protos: ProtoDB, mask: int = 15) -> void:
 	var proto: ProtoDB.EntityProto = protos.entity(rec.proto_id)
 	var p := lists.merge if merged else lists.keep
-	if rec.extra.has("cb"):
+	if (mask & 1) != 0 and rec.extra.has("cb"):
 		if _add_cargo_pieces(rec, xform, p.by_model, p.recs_by_model, p.parts_by_model):
 			p.waiting = true
-	if rec.extra.has("fa") and proto.type == "mining-drill":
+	if (mask & 2) != 0 and rec.extra.has("fa") and proto.type == "mining-drill":
 		if _add_wet(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model):
 			p.waiting = true
-	var under_open: bool = proto.type == "pipe-to-ground" and (int(rec.extra.get("pc", 0)) & (1 << ((int(rec.dir) >> 2) & 3))) == 0
-	if rec.covers != 0 or under_open:
-		if _add_covers(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model):
-			p.waiting = true
-	if rec.belt_ends != 0:
+	if (mask & 4) != 0:
+		var under_open: bool = proto.type == "pipe-to-ground" and (int(rec.extra.get("pc", 0)) & (1 << ((int(rec.dir) >> 2) & 3))) == 0
+		if rec.covers != 0 or under_open:
+			if _add_covers(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model, lists if whole and merged else null):
+				p.waiting = true
+	if (mask & 8) != 0 and rec.belt_ends != 0:
 		if _add_belt_ends(rec, proto, xform, p.by_model, p.recs_by_model, p.parts_by_model, p.cap_parts):
 			p.waiting = true
 
@@ -1961,7 +2227,7 @@ static func _note_tree_shape(rec, proto: ProtoDB.EntityProto, protos: ProtoDB, m
 ## --native-walk-ext: a staged ore's scattered rocks as collect_rows makes them: [rocks, stage counts, rocks a stage, sizes
 ## a stage, spread], or null (a rock not made or its pipelines compiling, no rocks, another density): _walk_rec.
 static func _ore_table(ore: String) -> Variant:
-	if ModelLibrary.ore_density != "factorio" or not ModelLibrary.ORE_STAGES.has(ore):
+	if ModelLibrary.ore_density != "factorio" or not ModelLibrary.ore_staged(ore):
 		return null
 	var rocks: Variant = ModelLibrary.ore_rocks(ore)
 	if not rocks is Array or (rocks as Array).is_empty():
@@ -1969,7 +2235,7 @@ static func _ore_table(ore: String) -> Variant:
 	for rock: Mesh in rocks:
 		if not PipelineWarm.mesh_ready(rock):
 			return null
-	var counts: Array = ModelLibrary.ORE_STAGES[ore]
+	var counts: Array = ModelLibrary.staged_ores[ore]
 	if counts.size() < 2 or ModelLibrary.ORE_ROCKS.size() < counts.size() or ModelLibrary.ORE_SIZES.size() < counts.size():
 		return null
 	return [rocks, counts, ModelLibrary.ORE_ROCKS, ModelLibrary.ORE_SIZES, ModelLibrary.ORE_SPREAD]
@@ -1982,7 +2248,7 @@ static func _proto_row(id: int, protos: ProtoDB) -> Array:
 	if proto == null or ModelLibrary.hidden(proto.name):
 		return [ROW_SKIP, ""]
 	var flags := 0
-	if proto.type == "cliff" or ModelLibrary.REMNANT_TYPES.has(proto.type) or (proto.type == "resource" and ModelLibrary.ORE_STAGES.has(proto.name)):
+	if proto.type == "cliff" or ModelLibrary.REMNANT_TYPES.has(proto.type) or (proto.type == "resource" and ModelLibrary.ore_staged(proto.name)):
 		flags |= ROW_SLOW
 		if native_walk_ext and proto.type == "resource":
 			var tab: Variant = _ore_table(proto.name)
@@ -2005,12 +2271,12 @@ func apply_prepared(job: ChunkPrepJob, working: Dictionary, anim: Anim = null, b
 	_until = until_usec
 	anim_groups.clear()
 	anim_tick_groups.clear()
-	placeholder_keys = job.placeholder_keys
+	self.placeholder_keys = job.placeholder_keys
 	_ore_near = job.ore_near
 	_belt_models = job.belt_models
 	_switches.clear()
 	pending.clear()
-	waiting_models = job.waiting_models
+	self.waiting_models = job.waiting_models
 	belt_waiting = job.belt_waiting
 	if not job.has_belts or retired:
 		BeltLods.untrack(self)
@@ -2188,6 +2454,12 @@ func _want(key, mesh: Mesh, xforms: Array, colors: Array, material: Material, cu
 	return w
 
 
+## Whether a Want draws models' bodies: keyed by the model, or by [model, colour] for painted ones (turrets, train stops),
+## which until 0.3.4 had no stand-in and cast their whole mesh's shadow.
+static func _is_body(w: Want) -> bool:
+	return w.part == null and (w.key is Mesh or (w.key is Array and w.key.size() == 2 and w.key[0] is Mesh and w.key[1] is Color))
+
+
 ## Draws a Want: into its MultiMesh from before, or a new one (taken from `budget`).
 func _apply(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
 	var mmi: MultiMeshInstance3D = _nodes.get(w.key)
@@ -2214,6 +2486,8 @@ func _apply(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
 		mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 	if not w.switches.is_empty() and not w.group:
 		_draw_switches(w, mmi.multimesh, working)
+	if w.frost > 0.0:
+		mmi.set_instance_shader_parameter("f3d_frost", w.frost)
 	count("instances", w.xforms.size())
 	var group: Anim.Group = null
 	if w.group:
@@ -2229,13 +2503,16 @@ func _apply(w: Want, working: Dictionary, anim: Anim, budget: Budget) -> void:
 		st.buffer = PackedFloat32Array()
 		st.paint = w.paint
 		st.paint_from = w.paint_from
-	if w.part == null and w.key is Mesh:
-		_shadow_proxy(w.key, w.xforms, budget)
-	elif ModelLods.part_has_levels(w.part):
+		st.frost = w.frost
+	if _is_body(w):
+		_shadow_proxy(w.mesh, w.xforms, budget, w.key)
+	elif ModelLods.part_rests(w.part):
 		# Its stand-in casts its shadow at rest, as a body's does (asking for it makes its levels too):
 		# rollers turning in a belt's shadow can't be seen, and the part's own shadow at full detail was
 		# most of the shadow pass's triangles on a base of a modeller's belts.
 		_shadow_proxy(w.mesh, w.xforms, budget, w.key)
+	elif ModelLods.part_has_levels(w.part):
+		ModelLods.proxy_for(w.mesh)
 
 
 func _fill_buffer(mm: MultiMesh, mesh: Mesh, n: int, with_colors: bool, custom: bool, buf: PackedFloat32Array, bounds := AABB()) -> void:
@@ -2330,6 +2607,8 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 			mmi.set_instance_shader_parameter("f3d_paint", w.paint)
 			mmi.set_instance_shader_parameter("f3d_paint_from", w.paint_from)
 		st_buf = w.buf
+	if w.frost > 0.0:
+		mmi.set_instance_shader_parameter("f3d_frost", w.frost)
 	count("instances", w.xforms.size())
 	Probing.add("ap_buf" if w.use_buf else "ap_fill", t_ap)
 	var st: LodState = _lods.get(mmi)
@@ -2343,6 +2622,7 @@ func _apply_prepared(w: Want, working: Dictionary, anim: Anim, budget: Budget) -
 		st.buffer = st_buf
 		st.paint = w.paint
 		st.paint_from = w.paint_from
+		st.frost = w.frost
 	if w.shadow_proxy != null:
 		_shadow_proxy_buf(w, budget)
 
@@ -2432,6 +2712,11 @@ func _drop(key) -> void:
 		if st != null:
 			_end_fade(mmi as MultiMeshInstance3D, st)
 			_lods.erase(mmi)
+			_lod_safe_max = -1.0
+			if _lods.is_empty():
+				lod_partial = false
+				lod_last_switches = 0
+			_notify_lod_world()
 		if far != null and not far.hidden.is_empty():
 			far.hidden.erase(mmi)  # far_chunks.gd's list of MultiMeshes hidden behind the merged mesh
 		mmi.free()
@@ -2467,6 +2752,8 @@ func _lod_mesh(mmi: MultiMeshInstance3D, w: Want) -> Mesh:
 		st.model = w.mesh
 		_lods[mmi] = st
 		_lod_allowed = -1.0  # look at the levels again
+		_lod_safe_max = -1.0
+		_notify_lod_world()
 	var levels := ModelLods.levels(st.model)
 	if st.level > levels.size():
 		st.level = 0
@@ -2492,6 +2779,9 @@ func update_lods(camera: Vector3, allowed_per_tile: float, allowed_flat: float, 
 			and absf(allowed - _lod_allowed) <= _lod_allowed * LOD_LOOK_AGAIN:
 		return
 	lod_partial = false
+	var calc_safe := native_main_trim
+	var safe_min := 0.0
+	var safe_max := INF
 	for mmi: MultiMeshInstance3D in _lods:
 		var st: LodState = _lods[mmi]
 		var levels := ModelLods.levels(st.model)
@@ -2499,11 +2789,25 @@ func update_lods(camera: Vector3, allowed_per_tile: float, allowed_flat: float, 
 		if level != st.level:
 			if switch_budget >= 0 and lod_last_switches >= switch_budget:
 				lod_partial = true
+				_lod_safe_max = -1.0
+				_notify_lod_world()
 				return
 			_switch_level(mmi, st, level, levels)
 			lod_last_switches += 1
+		if calc_safe:
+			if st.level > 0 and st.level <= levels.size():
+				safe_min = maxf(safe_min, ModelLods.switch_error(levels[st.level - 1]))
+			if st.level < levels.size():
+				safe_max = minf(safe_max, ModelLods.switch_error(levels[st.level]) * ModelLods.HYSTERESIS)
 	_lod_allowed = maxf(allowed, 1e-6)
 	_lod_generation = ModelLods.level_generation
+	if calc_safe:
+		_lod_safe_min = safe_min
+		_lod_safe_max = safe_max if safe_max > safe_min else -1.0
+		_lod_safe_sig = current_lod_sig()
+	else:
+		_lod_safe_max = -1.0
+	_notify_lod_world()
 
 
 ## The tiles of error allowed at the chunk's nearest point (up to LOD_HEIGHT) from `camera` (see update_lods).
@@ -2515,7 +2819,7 @@ func allowed_at(camera: Vector3, allowed_per_tile: float, allowed_flat: float) -
 	var dx := maxf(maxf(x0 - camera.x, camera.x - (x0 + SIZE)), 0.0)
 	var dz := maxf(maxf(z0 - camera.z, camera.z - (z0 + SIZE)), 0.0)
 	var dy := maxf(camera.y - LOD_HEIGHT, 0.0) if camera.y > 0.0 else -camera.y
-	return sqrt(dx * dx + dy * dy + dz * dz) * allowed_per_tile
+	return sqrt(dx * dx + dy * dy + dz * dz) * allowed_per_tile * levels_lighter
 
 
 ## The tiles of error update_lods allows here: from `camera`, and within --zoom-lod's guard round the
@@ -2630,8 +2934,10 @@ func _switch_level(mmi: MultiMeshInstance3D, st: LodState, level: int, levels: A
 		if st.paint.a > 0.0:  # as the apply set it on `mmi`
 			node.set_instance_shader_parameter(&"f3d_paint", st.paint)
 			node.set_instance_shader_parameter(&"f3d_paint_from", st.paint_from)
+		if st.frost > 0.0:
+			node.set_instance_shader_parameter(&"f3d_frost", st.frost)
 	else:  # --render-reads=old: asked from the renderer, as before
-		for param in [&"f3d_paint", &"f3d_paint_from"]:
+		for param in [&"f3d_paint", &"f3d_paint_from", &"f3d_frost"]:
 			var value: Variant = mmi.get_instance_shader_parameter(param)
 			if value != null:
 				node.set_instance_shader_parameter(param, value)
@@ -2757,6 +3063,8 @@ func _end_fade(mmi: MultiMeshInstance3D, st: LodState) -> void:
 		st.fade.free()
 	st.fade = null
 	_lod_fading -= 1
+	if _lod_fading <= 0:
+		_notify_lod_world()
 	if is_instance_valid(mmi):
 		mmi.set_instance_shader_parameter(&"f3d_lod_fade", 1.0)
 
@@ -2852,8 +3160,50 @@ func _add_wet(rec, proto: ProtoDB.EntityProto, base: Transform3D, by_model: Dict
 
 ## Pipe covers (pipe_covers.gd) on a machine's connections with nothing connected (its record's `covers`,
 ## world.gd _cover), from the pack that draws it. True while the cover is being made.
-func _add_covers(rec, proto: ProtoDB.EntityProto, base: Transform3D, by_model: Dictionary, recs_by_model: Dictionary, parts_by_model: Dictionary) -> bool:
-	var name := PipeCovers.model_for(ModelLibrary.drawing_pack(proto.name, proto.type, rec.extra, rec.dir))
+func _add_covers(rec, proto: ProtoDB.EntityProto, base: Transform3D, by_model: Dictionary, recs_by_model: Dictionary, parts_by_model: Dictionary,
+		far: DrawLists = null) -> bool:
+	var waits := false
+	if int(rec.covers) & ~BuildingJoins.FLUID_MASK != 0:
+		waits = _add_joints(rec, proto, by_model, recs_by_model, parts_by_model, far)
+		if int(rec.covers) & BuildingJoins.FLUID_MASK == 0 and proto.type != "pipe-to-ground":
+			return waits
+	return _add_pipe_covers(rec, proto, base, by_model, recs_by_model, parts_by_model) or waits
+
+
+## Its heat joints and buffer stops (building_joins.gd pieces), also into `far`'s lists when the record's own model is
+## merged far away. True while one of their models is being made.
+func _add_joints(rec, proto: ProtoDB.EntityProto, by_model: Dictionary, recs_by_model: Dictionary, parts_by_model: Dictionary,
+		far: DrawLists) -> bool:
+	if joins == null:
+		return false
+	var waits := false
+	for piece: Array in joins.pieces(rec, proto):
+		var name: String = piece[0]
+		if not ModelLibrary.ready(name):
+			waits = true
+			continue
+		var mesh := ModelLibrary.mesh_for(name)
+		if mesh == null:
+			BuildingJoins.say_missing(name)
+			continue
+		if not PipelineWarm.mesh_ready(mesh):
+			waits = true
+			continue
+		var parts := ModelLibrary.parts_for(name)
+		if not by_model.has(mesh):
+			by_model[mesh] = []
+			recs_by_model[mesh] = []
+			parts_by_model[mesh] = parts
+		by_model[mesh].append(piece[1])
+		recs_by_model[mesh].append([rec, str(piece[2])])
+		# (Never through far_note's other way out, far_slow: the record would be read, and drawn, a second time.)
+		if far != null and (not far.far_type.has(mesh) or (far.far_type[mesh] == piece[2] and far.far_parts[mesh] == parts)):
+			far.far_note(mesh, str(piece[2]), piece[1], parts, rec)
+	return waits
+
+
+func _add_pipe_covers(rec, proto: ProtoDB.EntityProto, base: Transform3D, by_model: Dictionary, recs_by_model: Dictionary, parts_by_model: Dictionary) -> bool:
+	var name := PipeCovers.model_for(ModelLibrary.drawing_pack(proto.name, proto.type, rec.extra, rec.dir), proto.name)
 	if name == "":
 		return false
 	if not ModelLibrary.ready(name):
@@ -2872,7 +3222,7 @@ func _add_covers(rec, proto: ProtoDB.EntityProto, base: Transform3D, by_model: D
 		parts_by_model[mesh] = []
 	# At the entity's position, turned by rec.dir (not base.basis, which stays north on FACING_MODELS entities).
 	var ports: Array = rec.cover_ports
-	var cover_mask := int(rec.covers)
+	var cover_mask := int(rec.covers) & BuildingJoins.FLUID_MASK
 	var at := Transform3D(Basis(Vector3.UP, Wire.direction_yaw(rec.dir)), Vector3(rec.pos.x, base.origin.y, rec.pos.y))
 	if proto.type == "pipe-to-ground":
 		ports = PipeCovers.ports_for_underground()
@@ -3018,16 +3368,23 @@ static func _bounds(box: AABB, xforms: Array) -> AABB:
 	return ChunkPrepJob.box_bounds(box, xforms)
 
 
+## The remnants many buildings leave; the bridge names a building behind them only for a mod's own.
+const SHARED_REMNANTS := {"small-remnants": true, "medium-remnants": true, "big-remnants": true}
+static var mod_wrecks := Switches.value("--mod-effects") != "off"
+
+
 ## A remnant's [mesh, transform]: the model of what died (extra.rm), broken, turned the way it
 ## faced; else rubble the size of it, turned at random. [] while the model is still being made.
 func _remnant(protos: ProtoDB, proto: ProtoDB.EntityProto, rec) -> Array:
 	var src: ProtoDB.EntityProto = protos.entity(int(rec.extra.get("rm", 0)))
 	var at := Vector3(rec.pos.x, 0.0, rec.pos.y)
+	if src != null and not mod_wrecks and SHARED_REMNANTS.has(proto.name):
+		src = null  # (--mod-effects=off: shared remnants are rubble, also a mod building's)
 	if src != null:
 		var variant := ModelLibrary.model_name(src.name, src.type, {}, rec.dir)
-		if not ModelLibrary.remnant_ready(variant):
+		if not ModelLibrary.remnant_ready(variant, src.name):
 			return []
-		var mesh := ModelLibrary.remnant_mesh(variant)
+		var mesh := ModelLibrary.remnant_mesh(variant, src.name)
 		if mesh == null:
 			if not ModelLibrary.remnant_ready(src.name):
 				return []
@@ -3040,17 +3397,32 @@ func _remnant(protos: ProtoDB, proto: ProtoDB.EntityProto, rec) -> Array:
 	return [ModelLibrary.rubble_mesh(), Transform3D(Basis(Vector3.UP, turn) * Basis.from_scale(Vector3(size.x, 1.0, size.y)), at)]
 
 
+## How deep an armed land mine sits, one's own and an enemy's (tiles; the model is 0.21 high, its foot ring 0.06 and
+## its plate the top 0.035), as Factorio's pictures of them show (mine_arming.gd). --mine-arming=off: 0.
+const MINE_ARMED := 0.06
+const MINE_ENEMY_ARMED := 0.172
+static var mine_arming := Switches.on("--mine-arming")
+
+
+static func _placed(proto: ProtoDB.EntityProto, rec, at: Vector3) -> Transform3D:
+	if mine_arming and proto.type == "land-mine" and RecordScan.ready():
+		var left := int(rec.extra.get("lm", 0))
+		at.y -= MINE_ARMED if left == 0 else (MINE_ENEMY_ARMED if left == -1 else 0.0)
+	return ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, at)
+
+
 ## Where a model instance goes. Trees, rocks and ore tiles have no meaningful direction, so
 ## each gets its own turn and size from a hash of its position (stable across rebuilds and
 ## sessions); otherwise a forest looks stamped from one mould. Richer ore tiles stand taller.
 func _model_transform(proto: ProtoDB.EntityProto, rec) -> Transform3D:
 	var at := Vector3(rec.pos.x, 0.0, rec.pos.y)
 	if not VARIED_TYPES.has(proto.type):
-		return ModelLibrary.placed(proto.name, proto.type, rec.dir, rec.extra, at)
+		return _placed(proto, rec, at)
 	var h := hash(rec.fixed)
+	var tv := int(rec.extra.get("tv", -1)) if proto.type == "tree" else -1  # (how the game draws the tree)
 	if proto.type != "resource":
 		# Nauvis's trees and rocks: Factorio's variations, sizes and fallen trees (nature_looks.gd).
-		var looks: Variant = NatureLooks.placed(proto.name, h, at)
+		var looks: Variant = NatureLooks.placed(proto.name, h, at, tv)
 		if looks != null:
 			return looks
 	var yaw := float(h & 0xffff) / 65536.0 * TAU
@@ -3059,7 +3431,7 @@ func _model_transform(proto: ProtoDB.EntityProto, rec) -> Transform3D:
 	if proto.type == "resource":
 		var amount := maxf(float(rec.extra.get("a", 1000)), 1.0)
 		height *= 0.6 + 0.6 * clampf(log(amount) / log(10000.0), 0.0, 1.0)
-	return Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(size, height, size)), at)
+	return NatureLooks.stamp(Transform3D(Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(size, height, size)), at), tv)
 
 
 func _build_group(part: ModelLibrary.AnimPart, xforms: Array, recs: Array) -> Anim.Group:

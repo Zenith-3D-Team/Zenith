@@ -24,6 +24,7 @@ const CLIMB_TILT_BY := 90.0   # tiles up the camera has finished tilting down
 const POD_FADE_AFTER := 4.5   # seconds a pod climbs off a hub before the view fades out
 const FADE_IN := 1.2
 const GROUND_WAIT := 2.0      # on a planet the ground needs a moment to stream in before the view opens
+const MAX_BLACK_SEC := 4.0    # safety cap so a stalled pod state cannot leave the screen black forever
 const DOCK_TIME := 1.3        # the pod sinks into the hub while parking
 const HUB_TOP := 3.5          # where a pod parks on a hub, above the ground (2.1.23: 3.5 tiles north)
 const JET_BELOW := -1.3       # the engine's flame under the pod's middle
@@ -109,11 +110,16 @@ func fade() -> float:
 func handle_me(msg: Dictionary) -> Dictionary:
 	var pod := int(msg.get("pod", 0))
 	var hub := int(msg.get("hub", 0))
+	if ui != null and ui.model != null:
+		ui.model.own_hub = hub
 	var at := Vector2(int(msg.get("x", 0)), int(msg.get("y", 0))) / 256.0
 	if pod == 0 and hub == 0:
 		if state != IDLE:
 			_finish(at)
 		return msg
+	if ui != null and ui.model != null and ui.get("viewing_si") != null and ui.viewing_si != 0 and ui.viewing_si != ui.model.character_si:
+		_stand_down(at, hub != 0)
+		return _held(msg, at, false)
 	if hub != 0:
 		if state != IN_HUB:
 			_dock(at)
@@ -216,6 +222,24 @@ func _dock(at: Vector2) -> void:
 	_hold = at
 	if ui != null:
 		ui.enter_hub(at)
+
+
+## The player watches another surface while the character travels: the remote view keeps the camera. The ride is
+## shown again from the leg it is on once they come back.
+func _stand_down(at: Vector2, in_hub_now: bool) -> void:
+	ui.hub_at = at if in_hub_now else Vector2.INF
+	var was := state
+	state = IN_HUB if in_hub_now else IDLE
+	if was == IDLE or was == IN_HUB:
+		return
+	_ps = ""
+	_pod.visible = false
+	if rockets != null:
+		rockets.ridden = 0
+	if rig != null:
+		rig.cinematic_end()
+	_set_fade(0.0, 3.0)
+	_lock(false)
 
 
 ## Back on the ground (out of a pod) or out of the hub some other way.
@@ -334,6 +358,8 @@ func _fly_pod() -> void:
 	_place_anchor(Vector2(_pod_at.x, _ground.y), maxf(1.0, h))
 	if state == ARRIVING and _fade_in_at >= 0.0 and _t >= _fade_in_at:
 		_fade_in_at = -1.0
+		_set_fade(0.0, FADE_IN)
+	elif _fade_goal >= 0.99 and _t >= MAX_BLACK_SEC and _ps != "surface_transition":
 		_set_fade(0.0, FADE_IN)
 	if state == LEAVING and _ps == "ascending" and _t > POD_FADE_AFTER:
 		_set_fade(1.0, 1.5)

@@ -2,8 +2,8 @@ extends RefCounted
 ## api.shaders (1.3): looks and full-screen shader passes, drawn only (docs/ADDONS.md).
 ##
 ## A look is how the world is lit, tonemapped and graded (scripts/world/looks.gd has every key):
-## an add-on adds its own, and the player picks it in Settings > Graphics > Look beside Zenith's
-## Factorio and Classic looks (or the add-on puts it on with use_look). A pass is a spatial shader
+## an add-on adds its own, and the player picks it in Settings > Graphics > Look below the
+## official Zenith and Factorio looks. A pass is a spatial shader
 ## covering the screen that reads the solid scene and draws over it (include
 ## res://shaders/look_pass.gdshaderinc); a look can carry its own, and add_pass shows one over
 ## whichever look is on. Everything goes when the add-on is switched off.
@@ -14,12 +14,13 @@ extends RefCounted
 ##       "passes": [{"shader": "shaders/grade.gdshader", "params": {"warmth": 0.3}}],
 ##   })
 
+const AddonLoader := preload("res://scripts/addons/addon_loader.gd")
 const Looks := preload("res://scripts/world/looks.gd")
 const Settings := preload("res://scripts/menu/settings.gd")
 const Switches := preload("res://scripts/switches.gd")
 
 ## Looks that may apply themselves at start where the player never chose one: the default of a new install.
-const DEFAULT_LOOKS: Array[String] = ["cinematic-shaders/cinematic"]
+const DEFAULT_LOOKS: Array[String] = [Settings.ZENITH_LOOK]
 
 var _host
 var _api
@@ -41,7 +42,12 @@ func add_look(id: String, look: Dictionary) -> bool:
 		q["shader"] = _resolve(q.get("shader"))
 		passes.append(q)
 	spec["passes"] = passes
-	return Looks.register(id, spec, _api.id)
+	spec = Looks.zenith_trial(id, spec, Switches.args())
+	var added := Looks.register(id, spec, _api.id)
+	# The saved look, off the screen while its add-on was stopped or not installed, goes back on.
+	if added and Looks.active != null and str(Settings.get_value("graphics", "look")) == id:
+		Looks.active.use_setting(id)
+	return added
 
 
 func remove_look(id: String) -> void:
@@ -54,15 +60,26 @@ func remove_look(id: String) -> void:
 			Looks.active.use("factorio")
 
 
+## True inside addon_start when the player has just switched the add-on on (in the Add-ons menu or the launcher), false
+## at every later start: use_look then shows the add-on's own look.
+func switched_on() -> bool:
+	return _host != null and _host.look_due(_api.id)
+
+
 ## Puts a look on, as if the player had picked it in Settings (it is kept for the next start). An
 ## add-on's own look remembers the one it replaced, which comes back when the add-on is switched off.
+## Works while switched_on(); at other times only for DEFAULT_LOOKS (_apply_default).
 func use_look(id: String) -> bool:
 	if not Looks.looks.has(id) or Switches.value("--look") != "":
 		return false  # --look= wins and is never written to the settings
 	var was := str(Settings.get_value("graphics", "look"))
 	if Switches.value("--look-takeover") != "old":
-		return _apply_default(id, was)
-	if _mine(id) and not _mine(was):
+		if not (switched_on() and _mine(id)):
+			return _apply_default(id, was)
+		if AddonLoader.only_kept(_api.id) and bool(Settings.get_value("graphics", "look_chosen")):
+			return false  # nobody switched this one on; the look in use was picked, by hand or by switching its add-on on
+		Settings.set_value("graphics", "look_chosen", true)  # switching it on is the player's pick
+	if _mine(id) and not _mine(was) and not AddonLoader.only_kept(was.get_slice("/", 0)):  # (that one keeps the player's)
 		Settings.set_value("graphics", "look_before", was)
 	Settings.set_value("graphics", "look", id)
 	if Looks.active != null:
@@ -126,7 +143,8 @@ func clear() -> void:
 
 ## Since 0.3.3 use_look only applies a look in DEFAULT_LOOKS (Cinematic's, the default of a new install as
 ## in 0.3.1), and only where the player never chose one (`look_chosen`) and the saved look is a built-in
-## one; every other add-on's look is only picked in Settings > Graphics > Look or with --look=
+## one; every other add-on's look goes on as the player switches the add-on on (switched_on), in Settings > Graphics >
+## Look or with --look=
 ## (--look-takeover=old: as before 0.3.3). Before that, a 0.3.2 file is put right once: its look was taken
 ## over by an add-on at every start (Cozy or Cell Shaded, not in DEFAULT_LOOKS) with the player's own kept in
 ## look_before, which comes back; "factorio" there is the default so the look is not marked chosen, anything
@@ -162,10 +180,15 @@ func _mine(id: String) -> bool:
 	return Looks.looks.has(id) and str(Looks.looks[id].get("owner", "")) == _api.id
 
 
+## The host is closing or reloading: this add-on wasn't switched off, so the saved look isn't touched.
+func _keeps_look() -> bool:
+	return _host != null and _host.keeps_look()
+
+
 ## The look the player had before this add-on's, back in Settings and on screen.
 func _go_back() -> void:
-	if Switches.value("--look") != "":
-		return  # a --look= run writes nothing to the settings
+	if Switches.value("--look") != "" or _keeps_look():
+		return  # a --look= run writes nothing to the settings; closing Zenith isn't switching the add-on off
 	Looks.choices()  # Zenith's own are listed even before a game
 	var back := str(Settings.get_value("graphics", "look_before"))
 	if not Looks.looks.has(back):

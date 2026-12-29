@@ -8,7 +8,8 @@ extends PanelContainer
 ##
 ## The ⋮ button on the right (shortcut_bar_expand_button) opens Factorio's chooser above the bar:
 ## a row per shortcut with its small icon, a checkbox that shows or hides it on the bar (kept in
-## settings: [interface] hidden_shortcuts) and its name; shortcuts that need research the force
+## settings: [interface] hidden_shortcuts) and its name; a row's handle drags it up or down, which is the
+## bar's order too ([interface] shortcut_order; none saved: Factorio's). Shortcuts that need research the force
 ## hasn't done (the remotes) are greyed out there and never on the bar. Its search button filters
 ## the rows.
 ##
@@ -16,6 +17,9 @@ extends PanelContainer
 ## the number of columns and a scale so the bar fits beside the quickbar. Toggles (Alt-mode, the
 ## equipment) show pressed while on. Factorio's last shortcut, "Toggle visibility of tall
 ## entities", isn't here: its see-through fade was taken out at the owner's word.
+##
+## Mods' own shortcuts (mod_shortcuts.gd) come after Factorio's, on the bar and in the chooser, under the
+## name "mod:<prototype>". One the mod has made unavailable is greyed out.
 
 const Kit := preload("res://scripts/ui/factorio/kit.gd")
 const GuiAssets := preload("res://scripts/ui/factorio/gui_assets.gd")
@@ -25,6 +29,8 @@ const Settings := preload("res://scripts/menu/settings.gd")
 const EntityPanels := preload("res://scripts/ui/factorio/entity_panels.gd")
 const ItemSounds := preload("res://scripts/fx/item_sounds.gd")
 const Sfx := preload("res://scripts/fx/sfx.gd")
+const ItemIcons := preload("res://scripts/world/item_icons.gd")
+const ModShortcuts := preload("res://scripts/ui/factorio/mod_shortcuts.gd")
 
 ## W4: shortcuts that make a new item in the cursor (Factorio's item_spawned), and the tools taken
 ## whose item has a pick_sound of its own (the copy and cut tools: copy-cursor, cut-cursor). The book
@@ -45,7 +51,7 @@ const SHORTCUTS := [
 	["paste", "paste", "Paste", "paste", "", "construction-robotics"],
 	["import", "import-string", "Import string", "", "", "construction-robotics"],
 	["blueprint", "new-blueprint", "Blueprint", "give_blueprint", "blue", "construction-robotics"],
-	["book", "new-blueprint-book", "Blueprint book", "", "blue", "construction-robotics"],
+	["book", "new-blueprint-book", "Blueprint book", "give_blueprint_book", "blue", "construction-robotics"],
 	["decon", "new-deconstruction-planner", "Deconstruction planner", "give_deconstruction_planner", "red", "construction-robotics"],
 	["upgrade", "new-upgrade-planner", "Upgrade planner", "give_upgrade_planner", "green", "construction-robotics"],
 	["roboport", "toggle-personal-roboport", "Toggle personal roboport", "toggle_personal_roboport", "", "personal-roboport-equipment"],
@@ -53,9 +59,9 @@ const SHORTCUTS := [
 	["copper-wire", "new-copper-wire", "Make copper wire", "give_copper_wire", "", "electronics"],
 	["green-wire", "new-green-wire", "Make green wire", "give_green_wire", "", "circuit-network"],
 	["red-wire", "new-red-wire", "Make red wire", "give_red_wire", "", "circuit-network"],
-	["artillery", "artillery-targeting-remote", "Create artillery targeting remote", "", "", "artillery"],
-	["discharge", "discharge-defense-remote", "Create discharge defense remote", "", "", "discharge-defense-equipment"],
-	["spidertron", "new-rts-tool", "Create spidertron remote", "", "", "spidertron"],
+	["artillery", "artillery-targeting-remote", "Create artillery targeting remote", "give_artillery_remote", "", "artillery"],
+	["discharge", "discharge-defense-remote", "Create discharge defense remote", "give_discharge_remote", "", "discharge-defense-equipment"],
+	["spidertron", "new-rts-tool", "Create spidertron remote", "give_spidertron_remote", "", "spidertron"],
 ]
 ## Toggles: drawn pressed while on.
 const TOGGLES := ["alt", "roboport", "exoskeleton"]
@@ -69,11 +75,20 @@ var _gaps: Array[Control] = []
 var _available := {}  # name -> false while its equipment is missing
 var _locked := {}  # name -> true while its technology (shortcuts.lua's technology_to_unlock) isn't researched
 var _hidden := {}  # name -> true: unticked in the chooser
+var _saved_order: Array = []  # names as dragged in the chooser; [] = Factorio's order
+var _dragging := ""  # the name whose handle is held
 var _expand := Button.new()
 ## The chooser above the bar.
 var chooser := PanelContainer.new()
 var _rows := {}  # name -> [row, checkbox]
 var _search := LineEdit.new()
+## SHORTCUTS, then the mods' as rows of the same kind with their mod_shortcuts.gd entry as a seventh value.
+var _list: Array = SHORTCUTS.duplicate()
+var _rows_box := VBoxContainer.new()
+var _rows_scroll := ScrollContainer.new()
+var _techs := {}
+## Zenith's toggle -> the mods' buttons that do the same.
+var _twins := {}
 
 
 func _ready() -> void:
@@ -118,35 +133,111 @@ func _ready() -> void:
 	if hidden is Array:
 		for n in hidden:
 			_hidden[str(n)] = true
+	var order = Settings.get_value("interface", "shortcut_order") if Settings.has_value("interface", "shortcut_order") else []
+	if order is Array:
+		for n in order:
+			_saved_order.append(str(n))
 	for s in SHORTCUTS:
-		var b := TipButton.new()
-		b.focus_mode = Control.FOCUS_NONE
-		b.theme_type_variation = STYLES.get(str(s[4]), "FPageButton")
-		b.custom_minimum_size = Kit.pxv(Kit.SLOT, Kit.SLOT)
-		b.toggle_mode = TOGGLES.has(s[0])
-		var icon := GuiAssets.shortcut_icon(str(s[1]))
-		if icon != null:
-			b.icon = icon
-			b.expand_icon = true
-			b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
-			b.add_theme_constant_override("icon_max_width", Kit.px(28))  # the x56 icons at half size
-			b.add_theme_constant_override("h_separation", 0)
-		else:
-			b.text = str(s[2]).substr(0, 2)
-		var keys := Controls.keys_text(str(s[3])) if str(s[3]) != "" else ""
-		b.tooltip_text = str(s[2]) + (" (%s)" % keys if keys != "" else "")
-		var name := str(s[0])
-		var on_press := func() -> void:
-			_item_sound(name)
-			pressed.emit(name)
-		b.pressed.connect(on_press)
-		_grid.add_child(b)
-		_buttons[name] = b
-		_order.append(b)
-		if str(s[5]) != "":
-			_locked[name] = true
+		_add_button(s)
 	_build_chooser()
+	_apply_order()
 	_refresh_visible()
+	if not ModShortcuts.shortcuts.is_empty():
+		update_mods()
+
+
+func _add_button(s: Array) -> void:
+	var b := TipButton.new()
+	b.focus_mode = Control.FOCUS_NONE
+	b.theme_type_variation = STYLES.get(str(s[4]), "FPageButton")
+	b.custom_minimum_size = Kit.pxv(Kit.SLOT, Kit.SLOT)
+	b.toggle_mode = TOGGLES.has(s[0])
+	_dress(b, s)
+	var keys := Controls.keys_text(str(s[3])) if str(s[3]) != "" else ""
+	b.tooltip_text = str(s[2]) + (" (%s)" % keys if keys != "" else "")
+	var name := str(s[0])
+	var does := name
+	if s.size() > 6:
+		does = s[6]["does"]
+	var on_press := func() -> void:
+		_item_sound(does)
+		pressed.emit(name)
+		if s.size() > 6 and b.toggle_mode:
+			_show_state(name, s[6])  # the click switched the button here, not the mod's shortcut
+	b.pressed.connect(on_press)
+	_grid.add_child(b)
+	_buttons[name] = b
+	_order.append(b)
+	if str(s[5]) != "":
+		_locked[name] = int(_techs.get(str(s[5]), {}).get("state", 0)) != 2
+
+
+## The button's icon, or the first letters of its name.
+func _dress(b: Button, s: Array) -> void:
+	var icon := _icon(s)
+	b.icon = icon
+	b.text = str(s[2]).substr(0, 2) if icon == null else ""
+	if icon != null:
+		b.expand_icon = true
+		b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		b.add_theme_constant_override("icon_max_width", Kit.px(28))  # the x56 icons at half size
+		b.add_theme_constant_override("h_separation", 0)
+
+
+## A mod's: its own from the graphics list when that has it, else that of the item it gives.
+static func _icon(s: Array) -> Texture2D:
+	if s.size() <= 6:
+		return GuiAssets.shortcut_icon(str(s[1]))
+	var own := ItemIcons.texture_for_kind("shortcut", s[6]["name"])
+	if own == null and s[6]["item"] != "":
+		own = Kit.item_icon(s[6]["item"])
+	return own
+
+
+## The mods' shortcuts as mod_shortcuts.gd has them now: new buttons and rows when the list is another, their
+## state (available, switched on) in any case.
+func update_mods() -> void:
+	var mods: Array = []
+	for m: Dictionary in ModShortcuts.shortcuts:
+		mods.append(["mod:" + str(m["name"]), "", ModShortcuts.title_of(m["title"], m["name"]), "", "", m["tech"], m])
+	if mods != _list.slice(SHORTCUTS.size()):
+		for s: Array in _list.slice(SHORTCUTS.size()):
+			var old: Button = _buttons[s[0]]
+			_grid.remove_child(old)
+			old.queue_free()
+			_order.erase(old)
+			_buttons.erase(s[0])
+			(_rows[s[0]][0] as Control).queue_free()
+			_rows.erase(s[0])
+			_locked.erase(s[0])
+		_list = SHORTCUTS + mods
+		_twins.clear()
+		for s: Array in mods:
+			_add_button(s)
+			_add_row(s)
+			if TOGGLES.has(s[6]["does"]):
+				_twins.get_or_add(s[6]["does"], []).append(_buttons[s[0]])
+		_apply_order()
+		_refresh_visible()
+	for s: Array in mods:
+		_show_state(s[0], s[6])
+
+
+func _show_state(name: String, m: Dictionary) -> void:
+	var b: Button = _buttons[name]
+	var does: String = m["does"]
+	var state: Array = ModShortcuts.states.get(m["name"], [true, false])
+	b.tooltip_text = ModShortcuts.tooltip(m)
+	b.disabled = not bool(state[0])
+	b.toggle_mode = TOGGLES.has(does) or bool(m["toggles"])
+	b.set_pressed_no_signal(is_on(does) if TOGGLES.has(does) else bool(state[1]))
+
+
+## The graphics list came (the mods' own pictures with it).
+func refresh_mod_icons() -> void:
+	for s: Array in _list.slice(SHORTCUTS.size()):
+		_dress(_buttons[s[0]], s)
+		(_rows[s[0]][2] as Button).icon = _icon(s)
 
 
 ## Shows a toggle shortcut on or off (Alt-mode).
@@ -166,6 +257,8 @@ func set_on(name: String, on: bool) -> void:
 	var b: Button = _buttons.get(name)
 	if b != null:
 		b.set_pressed_no_signal(on)
+	for twin: Button in _twins.get(name, []):
+		twin.set_pressed_no_signal(on)
 
 
 func is_on(name: String) -> bool:
@@ -181,11 +274,17 @@ func show_shortcut(name: String, on: bool) -> void:
 		_refresh_visible()
 
 
+## Whether a shortcut works now, also one taken off the bar in the chooser.
+func usable(name: String) -> bool:
+	return bool(_available.get(name, true)) and not bool(_locked.get(name, false))
+
+
 ## The shortcuts with a technology to unlock (shortcuts.lua's technology_to_unlock: "must be researched
 ## before this shortcut can be used") once it is researched (techs: ui_model.gd's, state 2 = researched).
 func update_unlocks(techs: Dictionary) -> void:
+	_techs = techs
 	var changed := false
-	for s in SHORTCUTS:
+	for s in _list:
 		if str(s[5]) != "":
 			var locked: bool = int(techs.get(str(s[5]), {}).get("state", 0)) != 2
 			if _locked.get(str(s[0]), false) != locked:
@@ -206,8 +305,101 @@ func choose(name: String, on: bool) -> void:
 
 
 func set_columns(n: int) -> void:
-	_columns = clampi(n, 1, SHORTCUTS.size())
+	_columns = clampi(n, 1, _list.size())
 	_arrange()
+
+
+## Every shortcut's name in the bar's and the chooser's order: the dragged one, then what it doesn't name
+## (a mod's new shortcut) as the list has them.
+func ordered_names() -> Array:
+	var all: Array = []
+	for s in _list:
+		all.append(str(s[0]))
+	var out: Array = []
+	for n: String in _saved_order:
+		if all.has(n) and not out.has(n):
+			out.append(n)
+	for n: String in all:
+		if not out.has(n):
+			out.append(n)
+	return out
+
+
+## Puts shortcut `name` at place `to` (0-based) of the order, as dragging its handle in the chooser does.
+## `save`: write it to the settings (at the drag's end).
+func move_shortcut(name: String, to: int, save := true) -> void:
+	var names := ordered_names()
+	if not names.has(name):
+		return
+	names.erase(name)
+	names.insert(clampi(to, 0, names.size()), name)
+	_saved_order = names
+	_apply_order()
+	_arrange()
+	if save:
+		_save_order()
+
+
+func _save_order() -> void:
+	# A mod's shortcut that isn't here now keeps its place at the end for when it is back.
+	var keep: Array = ordered_names()
+	for n: String in _saved_order:
+		if not keep.has(n):
+			keep.append(n)
+	_saved_order = keep
+	Settings.set_value("interface", "shortcut_order", keep)
+
+
+func _apply_order() -> void:
+	var names := ordered_names()
+	_order.clear()
+	for i in names.size():
+		var name: String = names[i]
+		_order.append(_buttons[name])
+		if _rows.has(name):
+			_rows_box.move_child(_rows[name][0], i)
+
+
+## A held handle's row goes where the mouse is: before the first other row whose middle is below it.
+func _drag_to(y: float) -> void:
+	var to := 0
+	for n: String in ordered_names():
+		if n == _dragging:
+			continue
+		var r: Control = _rows[n][0]
+		if r.visible and y < r.get_global_rect().get_center().y:
+			break
+		to += 1
+	if ordered_names().find(_dragging) != to:
+		move_shortcut(_dragging, to, false)
+
+
+func _grip_input(event: InputEvent, name: String) -> void:
+	var mb := event as InputEventMouseButton
+	if mb != null and mb.button_index == MOUSE_BUTTON_LEFT:
+		if mb.pressed:
+			_dragging = name
+		else:
+			_end_drag()
+		return
+	var mm := event as InputEventMouseMotion
+	if mm != null and _dragging == name:
+		if mm.button_mask & MOUSE_BUTTON_MASK_LEFT == 0:
+			_end_drag()  # the release went elsewhere
+		else:
+			_drag_to((_rows[name][0] as Control).get_global_mouse_position().y)
+
+
+## The handle is let go: the order it left is saved.
+func _end_drag() -> void:
+	if _dragging != "":
+		_dragging = ""
+		_save_order()
+
+
+## Every shortcut, the mods' with them.
+func count() -> int:
+	return _list.size()
 
 
 ## The number of shortcuts showing.
@@ -271,53 +463,67 @@ func _build_chooser() -> void:
 	head.add_child(close)
 	var list_frame := Kit.panel("FDeepFrame")
 	col.add_child(list_frame)
-	var list := VBoxContainer.new()
-	list.add_theme_constant_override("separation", 0)
-	list_frame.add_child(list)
+	_rows_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	_rows_scroll.focus_mode = Control.FOCUS_NONE
+	list_frame.add_child(_rows_scroll)
+	_rows_box.add_theme_constant_override("separation", 0)
+	_rows_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_rows_scroll.add_child(_rows_box)
 	for s in SHORTCUTS:
-		var name := str(s[0])
-		var r := PanelContainer.new()
-		r.theme_type_variation = "FSubheader"  # shortcut_selection_row: a dark strip with a line under it
-		var h := HBoxContainer.new()
-		h.add_theme_constant_override("separation", Kit.px(8))
-		r.add_child(h)
-		# the shortcut's small icon (x24) on a small button of its kind
-		var icon := Button.new()
-		icon.theme_type_variation = STYLES.get(str(s[4]), "FPageButton")
-		icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		icon.focus_mode = Control.FOCUS_NONE
-		icon.custom_minimum_size = Kit.pxv(20, 20)
-		icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		icon.icon = GuiAssets.data_sprite("base/graphics/icons/shortcut-toolbar/mip/%s-x24.png" % str(s[1]))
-		if icon.icon == null:
-			icon.icon = GuiAssets.shortcut_icon(str(s[1]))
-		icon.expand_icon = true
-		icon.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		for state in ["normal", "hover", "pressed", "disabled"]:
-			var kind := str(STYLES.get(str(s[4]), "FPageButton")).trim_prefix("F").to_snake_case()
-			icon.add_theme_stylebox_override(state, Kit.style_with_margins(kind, 2, 2, 2, 2))
-		h.add_child(icon)
-		var c := CheckBox.new()
-		c.text = str(s[2])
-		c.focus_mode = Control.FOCUS_NONE
-		c.button_pressed = not _hidden.has(name)
-		c.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		c.toggled.connect(func(on: bool) -> void: choose(name, on))
-		h.add_child(c)
-		var grip := Kit.panel("FDraggable")  # Factorio's reorder handle (dragging isn't copied)
-		grip.custom_minimum_size = Kit.pxv(16, 20)
-		grip.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		h.add_child(grip)
-		list.add_child(r)
-		_rows[name] = [r, c]
+		_add_row(s)
 	chooser.custom_minimum_size.x = Kit.px(490)
+
+
+func _add_row(s: Array) -> void:
+	var name := str(s[0])
+	var r := PanelContainer.new()
+	r.theme_type_variation = "FSubheader"  # shortcut_selection_row: a dark strip with a line under it
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", Kit.px(8))
+	r.add_child(h)
+	# the shortcut's small icon (x24) on a small button of its kind
+	var icon := Button.new()
+	icon.theme_type_variation = STYLES.get(str(s[4]), "FPageButton")
+	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	icon.focus_mode = Control.FOCUS_NONE
+	icon.custom_minimum_size = Kit.pxv(20, 20)
+	icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	icon.icon = GuiAssets.data_sprite("base/graphics/icons/shortcut-toolbar/mip/%s-x24.png" % str(s[1])) if s.size() <= 6 else null
+	if icon.icon == null:
+		icon.icon = _icon(s)
+	icon.expand_icon = true
+	icon.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	for state in ["normal", "hover", "pressed", "disabled"]:
+		var kind := str(STYLES.get(str(s[4]), "FPageButton")).trim_prefix("F").to_snake_case()
+		icon.add_theme_stylebox_override(state, Kit.style_with_margins(kind, 2, 2, 2, 2))
+	h.add_child(icon)
+	var c := CheckBox.new()
+	c.text = str(s[2])
+	c.focus_mode = Control.FOCUS_NONE
+	c.button_pressed = not _hidden.has(name)
+	c.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	c.toggled.connect(func(on: bool) -> void: choose(name, on))
+	h.add_child(c)
+	var grip := Kit.panel("FDraggable")  # Factorio's reorder handle
+	grip.custom_minimum_size = Kit.pxv(16, 20)
+	grip.mouse_filter = Control.MOUSE_FILTER_STOP
+	grip.mouse_default_cursor_shape = Control.CURSOR_VSIZE
+	grip.gui_input.connect(_grip_input.bind(name))
+	h.add_child(grip)
+	_rows_box.add_child(r)
+	_rows[name] = [r, c, icon]
 
 
 func open_chooser(on: bool) -> void:
 	_expand.set_pressed_no_signal(on)
 	chooser.visible = on
+	if not on:
+		_end_drag()  # closed mid-drag: no release comes
 	if on:
 		_refresh_chooser()
+		# As tall as its rows, but no taller than the room above the bar: then it scrolls.
+		var room := get_global_rect().position.y - Kit.px(70)
+		_rows_scroll.custom_minimum_size.y = minf(_rows_box.get_combined_minimum_size().y, maxf(room, Kit.px(120)))
 		chooser.reset_size()
 		_place_chooser()
 
@@ -340,7 +546,7 @@ func _place_chooser() -> void:
 
 
 func _refresh_chooser() -> void:
-	for s in SHORTCUTS:
+	for s in _list:
 		var name := str(s[0])
 		var c: CheckBox = _rows[name][1]
 		var usable: bool = not _locked.get(name, false)
@@ -351,13 +557,13 @@ func _refresh_chooser() -> void:
 
 func _filter(text: String) -> void:
 	var t := text.strip_edges().to_lower()
-	for s in SHORTCUTS:
+	for s in _list:
 		var r: Control = _rows[str(s[0])][0]
 		r.visible = t == "" or str(s[2]).to_lower().contains(t)
 
 
 func _refresh_visible() -> void:
-	for s in SHORTCUTS:
+	for s in _list:
 		var name := str(s[0])
 		var b: Button = _buttons[name]
 		b.visible = bool(_available.get(name, true)) and not _locked.get(name, false) and not _hidden.has(name)

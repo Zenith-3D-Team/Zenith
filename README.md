@@ -10,35 +10,42 @@ You need your own copy of Factorio 2.1. Space Age is supported but not required.
 
 ## Download
 
-Get a release from the [Releases page](https://github.com/Zenith-3D-Team/Zenith/releases/latest):
+1. Download the **Zenith Launcher** for Windows or Linux from the [Releases page](https://github.com/Zenith-3D-Team/Zenith/releases/latest)
+2. Unpack it and open it
+3. Press **Install** (or **Update**), then **Play**
 
-- **`Zenith-<version>-windows.zip`** or **`Zenith-<version>-linux.zip`**: The full client, bundled with the bridge mod and server scripts (`START HERE.txt` inside covers first launch). *(Dev builds also include the debug menu and performance benchmark.)*
+You need Factorio 2.1. More help: [Player's Guide](docs/USER-GUIDE.md). The launcher's source is in [its own repository](https://github.com/Zenith-3D-Team/Zenith-Launcher).
+
+The other files on that page:
+
+- **`Zenith-<version>-windows.zip`** or **`Zenith-<version>-linux.zip`**: Zenith by itself, if you'd rather not use the launcher. The full client, bundled with the bridge mod and server scripts (`START HERE.txt` inside covers first launch). *(Dev builds also include the debug menu and performance benchmark.)*
+- **macOS and ARM:** the zips with `-unsupported` in their name are built the same way but never tested. Read `UNSUPPORTED.txt` inside first.
 - **`factorio-3d-bridge_<version>.zip`**: Standalone bridge mod for dedicated servers or single-player hybrid mode.
-- **Bundled add-ons & packs:** Releases ship with all eight bundled add-ons switched on by default: **Cinematic shaders**, **Cinematic camera**, **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid), **Terrain Elevation**, **Cozy shaders**, **Cell Shaded shaders**, and **Grim Industrial** (the extra look add-ons stay inactive until selected under Look); each is its own open-source repo in the [Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization ([docs/ADDONS.md](docs/ADDONS.md#zeniths-own-add-ons)), bundled from a pinned release. Builds can also bundle Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
-- **Vendor upscalers (Windows, `vendor/` beside `Zenith.exe`):** AMD FSR 4.1 / 3.1's libraries come in downloads that include them. **NVIDIA DLSS** files are never shipped: you download `nvngx_dlss.dll` yourself from NVIDIA's [DLSS repository](https://github.com/NVIDIA/DLSS/releases#release-v310.9.16) and put it in `vendor/nvidia/`. DLSS stays off until you say yes in Settings > Graphics > Upscaling, because NVIDIA's graphics driver runs its own updater when DLSS starts ([USER-GUIDE](docs/USER-GUIDE.md)).
+- **Bundled add-ons & packs:** Releases ship with six add-ons, five of them switched on: **Cinematic shaders**, **Cinematic camera**, **Immersive Weather** (dynamic sky, rain, puddles, lightning), **Immersive Enemies** (ragdolls, gore, acid) and **Terrain Elevation**. The sixth, **Tooltips** (more details when you point at things), is off until you switch it on. Each is its own open-source repo in the [Zenith-3D-Team](https://github.com/Zenith-3D-Team) organization ([docs/ADDONS.md](docs/ADDONS.md#zeniths-own-add-ons)), bundled from a pinned release. The looks **Cozy Look**, **Grim Industrial** and **Cell Shaded shaders** are not in the download: install them in the launcher's Add-ons page, Official tab, or put the zips from their own GitHub releases in Zenith's add-ons folder ([docs/USER-GUIDE.md](docs/USER-GUIDE.md#mods-model-packs-and-add-ons)), then switch them on. The downloads also carry Vasillo's textured PBR **Zenith** model pack (`models/Zenith.zip`).
+- **Vendor upscalers (Windows, `vendor/` beside `Zenith.exe`):** AMD FSR 4.1 / 3.1's libraries come with the Windows download. **NVIDIA DLSS** needs three files that are never shipped: you download them yourself from NVIDIA's [Streamline page](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), and the launcher (**Settings**, **Get DLSS**) or you put them in `vendor/nvidia/`. DLSS stays off until you say yes, in the launcher or in Settings > Graphics > Upscaling, because NVIDIA's graphics driver runs its own updater when DLSS starts ([USER-GUIDE](docs/USER-GUIDE.md)).
 
 ## What works today
 
-- **Your own saves:** Load any save from the menu; Zenith copies it, starts headless Factorio, and takes over your save's character with its inventory, armour, quickbar, and logistic requests without modifying your original save.
+- **Your own saves:** One list has your Factorio saves and Zenith's together. Zenith starts headless Factorio and takes over your save's character with its inventory, armour, quickbar, and logistic requests. Saving goes back into the same save, so you can play on in Factorio; before its first write to a save it didn't make, Zenith asks and keeps a backup, and after that Save just saves. If you'd rather play a copy, set **Settings → Factorio install → Factorio's saves**.
 - **Factorio's interface in 3D:** Inventory, crafting, machine screens, research, map and minimap, blueprints and planners, circuit networks, train schedules, logistics, Factoriopedia, alerts, and tooltips—drawn with Factorio's own UI art and fonts from your install, matching Factorio 2.1 bindings.
-- **Full 3D entity & item coverage:** Over **800 `.glb` files** across built-in **FUE5 (Adapted)**, **Wube3DP (Adapted)**, and **Placeholders** packs (plus 198 3D item meshes, optional Vasillo PBR packs, and Factorio 2D sprite cutouts).
-- **Megabase simulation & scaling:** Client-side belt and worker-robot simulation accelerated by a native C++ GDExtension (`client/native/belt_sim/`), compact binary wire frames (`v1–10`, negotiated separately from `PROTOCOL = 1`), **Distant Horizon** 2.5D terrain/factory rendering out to 512 chunks, **AMD FSR 4.1 / 3.1 / 2.2** (and optional NVIDIA DLSS), per-pack PBR shading, and automatic **Hold 60 UPS** throttling.
+- **Full 3D entity & item coverage:** Over **950 `.glb` files** across built-in **FUE5 (Adapted)**, **Wube3DP (Adapted)**, and **Placeholders** packs (209 of them items on belts and the ground), plus optional Vasillo PBR packs and Factorio 2D sprite cutouts.
+- **Megabase simulation & scaling:** Client-side belt and worker-robot simulation accelerated by a native C++ GDExtension (`client/native/belt_sim/`), compact binary wire frames (`v1–12`, negotiated separately from `PROTOCOL = 1`), **Distant Horizon** 2.5D terrain/factory rendering out to 512 chunks, **AMD FSR 4.1 / 3.1 / 2.2** (and optional NVIDIA DLSS), per-pack PBR shading, and automatic **Hold 60 UPS** throttling.
 - **Space Age & multiplayer:** Space platforms, rocket rides, Vulcanus, Fulgora, Gleba, Aquilo, quality, spoilage, local multi-client (`1–8` players), regular Factorio `Ctrl+F9` window handoff, and LAN play via `server/relay.py`.
 
-Press **F6** at any time to snap to Factorio's 2D camera angle for comparison, **F7** for orthographic top-down mode, or **F5** for first-person mode.
+Press **F6** at any time for an orthographic view from Factorio's 2D camera angle (**F6** again to leave it), or **F5** for first-person mode.
 
 ## What still needs work
 
 - Some built-in models still differ from Factorio's sprites in shape or colour ([docs/ASSET-INVENTORY.md](docs/ASSET-INVENTORY.md)), and FUE5 models are missing a few moving parts and glow effects. Model refiners can follow [docs/MODELLERS.md](docs/MODELLERS.md).
-- Dense forests and extreme view distances remain the heaviest GPU cost; 3D ground clutter (`C14`) and last UI parity details are open.
+- Dense forests and extreme view distances remain the heaviest GPU cost; 3D ground clutter and last UI parity details are open.
 - Single-player **hybrid mode** (attaching directly to a windowed Factorio instance) works, but has had less testing than headless server mode.
-- Field-tested on Windows 11 with Factorio 2.1.23 / 2.1.24; the Linux client export has not been play-tested extensively yet.
+- Tested on Windows 11 with Factorio 2.1.23, 2.1.24 and 2.1.28; the Linux client export has not been play-tested extensively yet.
 
-Detailed tracking lives in [STATUS.md](STATUS.md) and [PROGRESS.md](PROGRESS.md).
+What comes next is in the [roadmap](docs/ROADMAP.md).
 
 ## Quick start
 
-- **Players:** [Download a release](https://github.com/Zenith-3D-Team/Zenith/releases/latest), unzip it, and launch Zenith. See [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
+- **Players:** [Download the launcher or Zenith by itself](https://github.com/Zenith-3D-Team/Zenith/releases/latest), unzip it, and start it. See [docs/USER-GUIDE.md](docs/USER-GUIDE.md).
 - **Developers from source:** Import assets once (`godot --headless --audio-driver Dummy --path client --import`), then run `godot --path client` (or press `F5` in Godot 4.8). Without Factorio, run `python3 tools/mock_server.py` first. See [docs/RUNNING.md](docs/RUNNING.md).
 
 ## Why I made this
@@ -71,9 +78,9 @@ None of it is generated blind and shipped. Every feature has to pass:
 - a mock server and protocol validator that check every message;
 - a UI test that clicks through the interface (about 2,500 checks);
 - a checker for every model's scale, origin and triangle budget;
-- a live check against a real Factorio 2.1 server (402 checks on the last full run).
+- a live check against a real Factorio 2.1 server (527 checks on the last full run).
 
-All of these run on every push.
+All of these run before a release.
 
 The art has one rule: **it should look like Factorio, not like AI art.** The models are built
 from code in Blender (the scripts are in `tools/models/`), not generated by image-to-3D, and
@@ -85,15 +92,15 @@ Hurricane and Nuke, converted to Zenith's scale and kept under their licence.
 
 - **Open source, single maintainer:** Code is GPL-3.0. Forks are welcome ([CONTRIBUTING.md](CONTRIBUTING.md)), though Zenith does not accept pull requests or feature requests; bug reports are welcome.
 - **Custom models & packs:** Built-in packs (**FUE5**, **Wube3DP**, **Placeholders**, **Factorio**) layer cleanly with custom `.zip`/folder packs (`models/` or `--models=<dir>`). Per-pack PBR shading, custom ground tiles, 3D decoratives, and sound overrides are supported.
-- **Add-ons (API 1.91):** GDScript add-ons hook the camera, keys, shaders, weather, terrain, sound, creatures, read-only world state, custom UI, per-save storage, and optional companion Factorio mods (`api.game`). See [docs/ADDONS.md](docs/ADDONS.md) and Zenith's own add-ons' repos in [Zenith-3D-Team](https://github.com/Zenith-3D-Team).
+- **Add-ons:** GDScript add-ons hook the camera, keys, shaders, weather, terrain, sound, creatures, read-only world state, custom UI, per-save storage, and optional companion Factorio mods (`api.game`). See [docs/ADDONS.md](docs/ADDONS.md) and Zenith's own add-ons' repos in [Zenith-3D-Team](https://github.com/Zenith-3D-Team).
 - **Other Factorio mods:** Mods enabled in the Mods window run in real Factorio. Zenith reads mod graphics, icons, terrain tiles, and step sounds via `gfx` so modded items/buildings appear automatically even before custom 3D models exist. See [MODDING.md](MODDING.md).
 - **Roadmap:** Six parallel priority tracks toward `1.0`: Stability, Performance, Interface, Models & Animation, Space Age, and Mods & Add-ons ([docs/ROADMAP.md](docs/ROADMAP.md)).
 
 ## Docs
 
 - **Players:** [USER-GUIDE.md](docs/USER-GUIDE.md) (setup, controls, settings, packs) · [RUNNING.md](docs/RUNNING.md) (headless, hybrid, relay) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
-- **Architecture & reference:** [ARCHITECTURE.md](ARCHITECTURE.md) · [PROTOCOL.md](docs/PROTOCOL.md) · [SWITCHES.md](docs/SWITCHES.md) · [COMMANDS-TESTS.md](docs/COMMANDS-TESTS.md) · [REPO-MAP.md](docs/REPO-MAP.md)
-- **Modding & art:** [MODDING.md](MODDING.md) · [ADDONS.md](docs/ADDONS.md) · [MODELLERS.md](docs/MODELLERS.md) · [ASSET-INVENTORY.md](docs/ASSET-INVENTORY.md)
+- **Architecture & reference:** [ARCHITECTURE.md](ARCHITECTURE.md) · [PROTOCOL.md](docs/PROTOCOL.md) · [SWITCHES.md](docs/SWITCHES.md) · [COMMANDS-TESTS.md](docs/COMMANDS-TESTS.md)
+- **Modding & art:** [MODDING.md](MODDING.md) · [ADDONS.md](docs/ADDONS.md) · [MODELLERS.md](docs/MODELLERS.md) · [MODEL-PACK-STANDARD.md](docs/MODEL-PACK-STANDARD.md) · [ASSET-INVENTORY.md](docs/ASSET-INVENTORY.md)
 - **Planning & contributor notes:** [ROADMAP.md](docs/ROADMAP.md) · [PLAN.md](docs/PLAN.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ```text

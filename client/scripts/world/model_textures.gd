@@ -40,7 +40,10 @@ extends RefCounted
 
 const BeltReturn := preload("res://scripts/world/belt_return.gd")
 const NativeLibrary := preload("res://scripts/native_library.gd")
+const SafeFile := preload("res://scripts/util/safe_file.gd")
 const Switches := preload("res://scripts/switches.gd")
+const Workers := preload("res://scripts/world/workers.gd")
+const JobCrumbs := preload("res://scripts/debug/job_crumbs.gd")
 
 static var _native_inst: RefCounted = null
 static var _native_mutex := Mutex.new()
@@ -113,6 +116,7 @@ const CACHE_BYTES := 2 << 30
 static var cache_hits := 0
 static var cache_writes := 0
 static var _cache_dir_made := false
+static var _odd_warned := false  # (_texture)
 ## The glTF material slots a texture goes in, as Godot's reader puts them (gltf_document.cpp
 ## _parse_materials): [path in the material's JSON, texture params].
 const SLOTS := [
@@ -204,10 +208,36 @@ static func prepare(path: String, state: GLTFState, modeller := false, glb := {}
 ## A .glb read once, for both Godot's reader and prepare(): {"bytes", "doc" (its JSON), "bin_at",
 ## "bin_len" (its binary chunk; bin_at -1 without one)}; {} when `path` isn't a readable .glb (a
 ## .gltf is read the old way).
+const READ_PIECE := 1 << 20
+
+
 static func read_glb(path: String) -> Dictionary:
 	if path.get_extension().to_lower() != "glb":
 		return {}
-	return parse_glb(FileAccess.get_file_as_bytes(path))
+	var bytes := read_file(path)
+	return parse_glb(bytes) if not bytes.is_empty() else {}
+
+
+## A file's bytes, read a MB at a time: a program that is closing gives up in between ([]), where a big model on a hard disk
+## busy with others would hold it for seconds.
+static func read_file(path: String) -> PackedByteArray:
+	var bytes := PackedByteArray()
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return bytes
+	var left := f.get_length()
+	while left > 0:
+		if Workers.quitting:
+			return PackedByteArray()
+		JobCrumbs.disk()
+		var piece := f.get_buffer(mini(left, READ_PIECE))
+		if piece.is_empty():
+			return PackedByteArray()
+		if bytes.is_empty() and piece.size() == left:
+			return piece
+		bytes.append_array(piece)
+		left -= piece.size()
+	return bytes
 
 
 static func parse_glb(bytes: PackedByteArray) -> Dictionary:
@@ -267,12 +297,17 @@ static func strip_pictures(glb: Dictionary) -> PackedByteArray:
 					doc.erase(key)
 				else:
 					doc[key] = kept
-	var json := JSON.stringify(doc, "", false, true).to_utf8_buffer()
-	while json.size() % 4 != 0:
-		json.append(0x20)
 	var bytes: PackedByteArray = glb["bytes"]
 	var bin_at := int(glb["bin_at"])
-	var bin_chunk := bytes.slice(bin_at - 8, bin_at + int(glb["bin_len"])) if bin_at >= 8 else PackedByteArray()
+	return glb_bytes(doc, bytes.slice(bin_at - 8, bin_at + int(glb["bin_len"])) if bin_at >= 8 else PackedByteArray())
+
+
+## A .glb file of its JSON and its binary chunk (that chunk's own 8-byte header first; empty: none).
+static func glb_bytes(doc: Dictionary, bin_chunk: PackedByteArray) -> PackedByteArray:
+	var text := SafeFile.valid_json(JSON.stringify(doc, "", false, true))
+	var json := text.to_utf8_buffer()
+	while json.size() % 4 != 0:
+		json.append(0x20)
 	var out := PackedByteArray()
 	out.resize(20)
 	out.encode_u32(0, 0x46546C67)
@@ -320,7 +355,7 @@ static func _wire(state: GLTFState, glb: Dictionary) -> bool:
 				info = (info as Dictionary).get(key) if info is Dictionary else null
 			if not info is Dictionary or not (info as Dictionary).has("index"):
 				continue
-			var ti := int(info["index"])
+			var ti := int(info["index"]) if info["index"] is float or info["index"] is int else -1
 			if ti < 0 or ti >= textures.size():
 				continue
 			var src := tex_source(textures[ti])
@@ -465,8 +500,11 @@ static func _mipmapped(tex: Texture2D, state: GLTFState, images: Dictionary, nea
 
 
 ## The mipmapped texture of a picture ([its bytes as stored, its mime type]): one made before (share),
-## else from the disk cache, else decoded; null when it can't be decoded.
+## else from the disk cache, else decoded; null when it can't be decoded, or when the program is closing: a model new to the
+## cache has many pictures to make and write (seconds, more on a slow disk), and the end waits for the read under way.
 static func _made(pic: Array, crisp: bool, is_normal := false) -> Texture2D:
+	if Workers.quitting:
+		return null
 	var bytes: PackedByteArray = pic[0]
 	var file_key := ""
 	var digest := ""
@@ -486,7 +524,7 @@ static func _made(pic: Array, crisp: bool, is_normal := false) -> Texture2D:
 		if cached != null:
 			return _keep_first(cached, file_key, file_key)
 	var img := _decode(pic)
-	if img == null or img.is_empty():
+	if img == null or img.is_empty() or Workers.quitting:
 		return null
 	if img.get_format() != Image.FORMAT_RGBA8 and img.get_format() != Image.FORMAT_RGB8:
 		img.convert(Image.FORMAT_RGBA8)
@@ -503,7 +541,7 @@ static func _made(pic: Array, crisp: bool, is_normal := false) -> Texture2D:
 	var small: Image = _nat().call(&"tex_make_small_rgba8", img, SMALL) as Image
 	if small == null or small.is_empty():
 		return null
-	var want_comp := compress_textures and not crisp and img.get_width() >= 4 and img.get_height() >= 4
+	var want_comp := compress_textures and not crisp and _whole_blocks(img.get_width(), img.get_height())
 	if want_comp:
 		var comp_img := _compress_model_image(img, float(counts[0]) < 1.0, is_normal)
 		if comp_img != null:
@@ -512,7 +550,7 @@ static func _made(pic: Array, crisp: bool, is_normal := false) -> Texture2D:
 			img.generate_mipmaps()
 	else:
 		img.generate_mipmaps()
-	if disk_cache:
+	if disk_cache and not Workers.quitting:
 		_write_cache(digest, bytes.size(), crisp, img, small, counts, is_normal)
 	return _keep_first(_texture(img, small, counts, crisp), pixel_key, file_key)
 
@@ -559,6 +597,13 @@ static func _use_native_bc() -> bool:
 	if mode == "force":
 		return _native_compressor_instance() != null
 	return not OS.has_feature("editor") and _native_compressor_instance() != null
+
+
+## Whether a picture of this size may be block-compressed: whole blocks of 4 by 4 only. Direct3D 12 on older cards (seen on
+## a GTX 1070) makes no compressed texture of any other size, and the model had no picture. (The smaller mipmaps may be of
+## any size.) Such a picture stays uncompressed, at its own size.
+static func _whole_blocks(w: int, h: int) -> bool:
+	return w >= 4 and h >= 4 and w % 4 == 0 and h % 4 == 0
 
 
 static func _compress_model_image(img: Image, has_alpha: bool, is_normal := false) -> Image:
@@ -611,6 +656,17 @@ static func _compress_model_image(img: Image, has_alpha: bool, is_normal := fals
 static func _texture(img: Image, small: Image, counts: Array, crisp: bool) -> Texture2D:
 	if img == null or img.is_empty():
 		return null
+	if img.is_compressed() and not _whole_blocks(img.get_width(), img.get_height()):
+		# Every model picture comes through here, and none should be like this (_made, _read_cache).
+		_lock.lock()
+		var first := not _odd_warned
+		_odd_warned = true
+		_lock.unlock()
+		if first:
+			push_warning("Models: a compressed picture of %d x %d isn't whole blocks of 4 pixels, which some graphics cards refuse; it is unpacked (said once)" % [
+				img.get_width(), img.get_height()])
+		if img.decompress() != OK:
+			return null
 	var out := ImageTexture.create_from_image(img)
 	if out == null:
 		return null
@@ -639,6 +695,16 @@ static func _keep_first(out: Texture2D, key: String, file_key: String) -> Textur
 	_shared[file_key] = out
 	_lock.unlock()
 	return out
+
+
+## Has `m` draw `tex` texel by texel when its file asks for it (NEAREST_META), else smoothly: `slot` "albedo", "orm" or
+## "picture", whose shader has the uniforms <slot>_nearest and <slot>_tex_nearest beside the smooth picture's.
+static func set_nearest(m: ShaderMaterial, slot: String, tex: Texture2D) -> void:
+	if tex != null and tex.has_meta(NEAREST_META):
+		m.set_shader_parameter(slot + "_tex_nearest", tex)
+		m.set_shader_parameter(slot + "_nearest", true)
+	elif m.get_shader_parameter(slot + "_nearest") == true:
+		m.set_shader_parameter(slot + "_nearest", false)
 
 
 static func _cache_path(digest: String, size: int, crisp: bool, is_normal := false) -> String:
@@ -682,7 +748,9 @@ static func _read_cache(digest: String, size: int, crisp: bool, is_normal := fal
 	var is_raw := fmt == Image.FORMAT_RGBA8 or fmt == Image.FORMAT_RGB8
 	if not is_bc and not is_raw:
 		return null
-	var want_comp := compress_textures and not crisp and w >= 4 and h >= 4 and (_use_native_bc() or OS.has_feature("editor"))
+	if is_bc and not _whole_blocks(w, h):
+		return null  # 0.3.3 and before compressed these as they were: made anew, plain
+	var want_comp := compress_textures and not crisp and _whole_blocks(w, h) and (_use_native_bc() or OS.has_feature("editor"))
 	if want_comp and is_raw:
 		return null
 	if not compress_textures and is_bc:
@@ -756,7 +824,12 @@ static func _write_cache(digest: String, size: int, crisp: bool, img: Image, sma
 
 
 ## Removes the oldest pictures of the disk cache past `limit` bytes, and half-written ones left by a
-## Zenith that stopped (model_library.gd, once the models settle).
+## Zenith that stopped (model_library.gd, once the models settle). The sizes are asked for without opening the files:
+## 1,566 of them took 20 s to open on a hard disk, and quitting waited for it. `prune_stop` (set by the main
+## thread) ends it at the next file, with nothing removed that wasn't yet: the next prune looks at them all again.
+static var prune_stop := false
+
+
 static func prune_cache(limit := CACHE_BYTES) -> void:
 	var dir := ProjectSettings.globalize_path(CACHE_DIR)
 	if not DirAccess.dir_exists_absolute(dir):
@@ -765,6 +838,8 @@ static func prune_cache(limit := CACHE_BYTES) -> void:
 	var total := 0
 	var hour_ago := int(Time.get_unix_time_from_system()) - 3600
 	for name in DirAccess.get_files_at(dir):
+		if prune_stop:
+			return
 		if not name.begins_with(CACHE_PREFIX):
 			continue
 		var path := dir.path_join(name)
@@ -772,15 +847,13 @@ static func prune_cache(limit := CACHE_BYTES) -> void:
 			if FileAccess.get_modified_time(path) < hour_ago:
 				DirAccess.remove_absolute(path)
 			continue
-		var f := FileAccess.open(path, FileAccess.READ)
-		if f == null:
+		var length := FileAccess.get_size(path)
+		if length < 0:
 			continue
-		var length := f.get_length()
-		f.close()
 		files.append([FileAccess.get_modified_time(path), name, length])
 		total += length
 	files.sort()
-	while total > limit and not files.is_empty():
+	while total > limit and not files.is_empty() and not prune_stop:
 		var oldest: Array = files.pop_front()
 		DirAccess.remove_absolute(dir.path_join(str(oldest[1])))
 		total -= int(oldest[2])

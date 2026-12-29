@@ -7,6 +7,8 @@ extends SceneTree
 ## 1. Unmasked line compaction + later full fallback rewind zero-filling UIDs (recB3).
 ## 2. EV_RELABEL under scoped_relabel where e.uids[1] lives outside the replay group:
 ##    must flag scope_escape and abort to whole-engine rewind instead of lb = -1 duplicating UIDs.
+## 3. The rewind window's memory: a tick replayed many times kept a copy of its lines per replay, and a slot of the
+##    window never gave memory back, so Zenith's grew for hours while standing in a busy base.
 
 const NativeLibrary := preload("res://scripts/native_library.gd")
 const END_DEAD := 0
@@ -25,6 +27,8 @@ func _init() -> void:
 	_test_unmasked_save_items_no_prior_save()
 	_test_unmasked_save_items_with_prior_save()
 	_test_scoped_relabel_outside_escape()
+	_test_replays_leave_no_copies()
+	_test_large_tick_gives_back()
 	print("belt_v2_scoped_undo_test: %d checks, %d failures" % [checks, fails])
 	print("belt_v2_scoped_undo_test: %s" % ("PASS" if fails == 0 else "FAIL"))
 	quit(1 if fails > 0 else 0)
@@ -196,3 +200,73 @@ func _test_scoped_relabel_outside_escape() -> void:
 		"scoped_relabel_outside_escape: hash matches un-scoped reference (%d vs %d)" % [int(got["hash"]), int(ref["hash"])])
 	_ok(got["items"] == ref["items"],
 		"scoped_relabel_outside_escape: items match un-scoped reference")
+
+
+# One line of 200 standing items (a second one far away, so replays are scoped), the window 32 ticks as in the game.
+func _setup_long_line(scoped: bool) -> RefCounted:
+	var e: RefCounted = ClassDB.instantiate("BeltLinesNative")
+	var snap := PackedInt64Array()
+	for i in 200:
+		snap.append_array([100, 64 * i, 1000 + i, 1, 1])
+	e.call("build", PackedInt64Array([
+		100, 64 * 1000, 8, -1, END_DEAD, SH_STRAIGHT,
+		200, 2560, 8, -1, END_DEAD, SH_STRAIGHT,
+	]), snap, 0)
+	e.call("set_window", 32)
+	e.call("set_sleep", true)
+	e.call("set_scoped_replay", scoped)
+	e.call("set_scoped_events", scoped)
+	e.call("set_scoped_order", scoped)
+	e.call("set_sched_order", true)
+	return e
+
+
+func _undo_bytes(e: RefCounted) -> int:
+	return int((e.call("stats") as Dictionary).get("undo_bytes", -1))
+
+
+# Per tick one item put (its line's items saved) and five puts told 20 ticks late, each of which replays those ticks.
+func _run_many_replays(scoped: bool) -> Dictionary:
+	var e: RefCounted = _setup_long_line(scoped)
+	var n := 0
+	for t in range(1, 101):
+		e.call("put", t, 100, 64 * (300 + t), 5000 + t, 1, 1)
+		e.call("step_to", t)
+		if t > 32:
+			for k in 5:
+				n += 1
+				e.call("schedule_async", PackedInt64Array([4, t - 20, 100, 64 * (420 + n), 9000 + n, 1, 1, 0]), PackedInt64Array(), false)
+				e.call("stats") # (waits for the engine's thread: a replay each)
+	return {
+		"bytes": _undo_bytes(e),
+		"replays": int((e.call("stats") as Dictionary).get("scoped_replays", 0)),
+		"hash": int(e.call("state_hash")),
+		"items": e.call("items"),
+	}
+
+
+func _test_replays_leave_no_copies() -> void:
+	var ref: Dictionary = _run_many_replays(false)
+	var got: Dictionary = _run_many_replays(true)
+	print("belt_v2_scoped_undo_test: window's records %d KB with whole replays, %d KB with %d scoped ones" % [
+		int(ref["bytes"]) / 1024, int(got["bytes"]) / 1024, int(got["replays"])])
+	_ok(int(got["replays"]) >= 300, "replays_leave_no_copies: scoped replays ran (%d)" % int(got["replays"]))
+	_ok(int(ref["bytes"]) > 0, "replays_leave_no_copies: undo_bytes is reported")
+	_ok(int(got["bytes"]) <= int(ref["bytes"]) * 4,
+		"replays_leave_no_copies: scoped replays hold at most four times what whole ones do (%d vs %d bytes)" % [int(got["bytes"]), int(ref["bytes"])])
+	_ok(int(got["hash"]) == int(ref["hash"]) and got["items"] == ref["items"], "replays_leave_no_copies: the same belts as with whole replays")
+
+
+# A tick with 400 puts on one line saves it 400 times over; two windows of quiet ticks later that memory is free.
+func _test_large_tick_gives_back() -> void:
+	var e: RefCounted = _setup_long_line(true)
+	e.call("step_to", 40)
+	for i in 400:
+		e.call("put", 41, 100, 64 * (300 + i), 5000 + i, 1, 1)
+	e.call("step_to", 41)
+	var large := _undo_bytes(e)
+	e.call("step_to", 41 + 32 * 2)
+	var after := _undo_bytes(e)
+	print("belt_v2_scoped_undo_test: a large tick held %d KB, two windows later %d KB" % [large / 1024, after / 1024])
+	_ok(large > 2 * 1024 * 1024, "large_tick_gives_back: the tick was large (%d bytes)" % large)
+	_ok(after < large / 8, "large_tick_gives_back: its memory is given back (%d of %d bytes)" % [after, large])

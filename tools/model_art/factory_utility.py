@@ -135,51 +135,6 @@ def _tapered_tube(part, mat, pts, radii, segs=8, cap_start=True, cap_end=True,
         part.face(mat, rings[-1][0])
 
 
-def _ovoid_dome(part, mat, center, rx, ry, h, segs=12, rings=4, rot_z=0.0, tilt=(0.0, 0.0)):
-    """Tilted ellipsoidal cap for organic egg-pore pads."""
-    cx, cy, cz = center
-    tx, ty = tilt
-    def xform(lx, ly, lz):
-        p = rotate((lx, ly, lz), (tx, ty, rot_z))
-        return (cx + p[0], cy + p[1], cz + p[2])
-    def nform(lx, ly, lz):
-        return unit(rotate((lx / max(rx, 1e-4), ly / max(ry, 1e-4), lz / max(h, 1e-4)), (tx, ty, rot_z)))
-    lat_pts = []
-    lat_n = []
-    for k in range(rings + 1):
-        phi = (pi * 0.5) * k / rings
-        cp, sp = cos(phi), sin(phi)
-        row_p, row_n = [], []
-        for s in range(segs):
-            th = tau * s / segs
-            lx, ly, lz = rx * cp * cos(th), ry * cp * sin(th), h * sp
-            row_p.append(xform(lx, ly, lz))
-            row_n.append(nform(lx, ly, lz))
-        lat_pts.append(row_p)
-        lat_n.append(row_n)
-    for k in range(rings - 1):
-        v0, v1 = k / rings, (k + 1) / rings
-        for s in range(segs):
-            sn = (s + 1) % segs
-            u0, u1 = s / segs, (s + 1) / segs
-            part.face(
-                mat,
-                [lat_pts[k][s], lat_pts[k][sn], lat_pts[k + 1][sn], lat_pts[k + 1][s]],
-                [(u0, v0), (u1, v0), (u1, v1), (u0, v1)],
-                [lat_n[k][s], lat_n[k][sn], lat_n[k + 1][sn], lat_n[k + 1][s]],
-            )
-    top = xform(0.0, 0.0, h)
-    top_n = nform(0.0, 0.0, h)
-    for s in range(segs):
-        sn = (s + 1) % segs
-        part.face(
-            mat,
-            [lat_pts[rings - 1][s], lat_pts[rings - 1][sn], top],
-            [(s / segs, 0.8), ((s + 1) / segs, 0.8), (0.5, 1.0)],
-            [lat_n[rings - 1][s], lat_n[rings - 1][sn], top_n],
-        )
-
-
 def _cross_bolt(part, center, arm=0.055, thick=0.022, height=0.012, mat="black", washer_mat="iron"):
     """Raised dark cross-head bolt matching loader-structure.png corner fasteners."""
     cx, cy, cz = center
@@ -531,6 +486,51 @@ def _mound_height(x, y, pores):
     return max(0.0, h)
 
 
+def _captive_pad(body, moving, pore, skin):
+    """A fixed fold cups a domed pad throughout the 0.04 tile breathing stroke."""
+    px,py,rx,ry,angle = pore
+    n = 20
+    def ring(radius, lift):
+        points = []
+        for i in range(n):
+            a = tau*i/n
+            r = radius*(1+.038*sin(3*a+angle))
+            u,v = r*rx*cos(a), r*ry*sin(a)
+            x = px+cos(angle)*u-sin(angle)*v
+            y = py+sin(angle)*u+cos(angle)*v
+            points.append((x,y,_mound_height(x,y,())+lift))
+        return points
+
+    def uv(p):
+        return (.5+.383*(p[0]-px)/rx, .5+.383*(p[1]-py)/ry)
+
+    def bands(part, profile):
+        loops = [ring(r,h) for r,h,_ in profile]
+        normals = []
+        for j,loop in enumerate(loops):
+            lower,upper = loops[max(j-1,0)],loops[min(j+1,len(loops)-1)]
+            normals.append([unit(cross(sub(loop[(i+1)%n],loop[i-1]),sub(upper[i],lower[i])))
+                            for i in range(n)])
+        for j in range(1,len(loops)):
+            for i in range(n):
+                ij = ((j-1,i-1),(j-1,i),(j,i),(j,i-1))
+                part.face(profile[j][2], [loops[k][s] for k,s in ij],
+                          uv=[uv(loops[k][s]) for k,s in ij],
+                          normals=[normals[k][s] for k,s in ij])
+        return loops[-1], normals[-1]
+
+    bands(body, ((1.18,-.088,None),(1.09,.076,"biolab_flesh"),
+                 (.963,.129,"rustic_ceramic"),(.85,.073,"brown"),
+                 (.80,-.117,"biolab_flesh_dark")))
+    top, normals = bands(moving, ((.862,-.135,None),(.864,.064,"brown"),
+                         (.783,.147,skin),(.58,.21,skin),(.32,.244,skin),(.145,.25,skin)))
+    cap = (px,py,_mound_height(px,py,())+.252)
+    up = unit(tuple(sum(v[i] for v in normals) for i in range(3)))
+    for i in range(n):
+        tri = (top[i-1],top[i],cap)
+        moving.face(skin,tri,[uv(v) for v in tri],[normals[i-1],normals[i],up])
+
+
 def build_captive_biter_spawner(profile="zenith"):
     """Factorio 2.1 captive-biter-spawner: fleshy bio-mound, 5 pads, chitin roots, cryo tanks & bellows."""
     m = Model("captive-biter-spawner", seconds=2.0)
@@ -538,23 +538,21 @@ def build_captive_biter_spawner(profile="zenith"):
 
     # 5 prominent egg-pore pads (x, y, rx, ry, rot_z) matching local-reference.png.
     pores = [
-        (-0.08, 0.36, 0.48, 0.42, 0.15),   # top center-north
-        (0.06, -0.66, 0.50, 0.43, -0.10),  # front center
-        (-1.02, -0.02, 0.46, 0.42, 0.40),  # mid-left
-        (1.06, -0.50, 0.44, 0.40, -0.35),  # front-right
-        (1.12, 0.48, 0.40, 0.36, 0.25),    # back-right
+        (.20,.18,.481,.435,.15), (.025,-1.01,.493,.457,-.10),
+        (-1.096,-.47,.512,.441,.4), (1.056,-.872,.457,.423,-.35),
+        (1.303,.121,.425,.392,.25),
     ]
 
     # 1. Sculpted organic dome mesh (radial grid with smooth OUTWARD vertex normals & CCW winding).
-    n_ang, n_rad = 40, 12
+    n_ang, n_rad = 56, 17
     def pt_at(ia, ir):
         ang = tau * ia / n_ang
         t = ir / n_rad
         lobe = 1.0 + 0.075 * cos(ang * 3.0 + 0.5) + 0.055 * sin(ang * 5.0 - 0.8) + 0.03 * cos(ang * 7.0)
         rx = 2.28 * lobe * t
-        ry = 2.20 * lobe * t - 0.04
+        ry = 2.20 * lobe * t
         x = rx * cos(ang)
-        y = ry * sin(ang)
+        y = ry * sin(ang) - .04
         z = 0.0 if ir == n_rad else _mound_height(x, y, pores)
         return (x, y, z)
 
@@ -576,15 +574,15 @@ def build_captive_biter_spawner(profile="zenith"):
         x, y, z = p
         # Tight bruised violet tissue rings right around bellows & turret sockets.
         if hypot(x - 1.18, y - 1.16) < 0.56:
-            return "rustic_flesh_dark"
+            return "biolab_flesh_dark"
         if hypot(x + 0.68, y - 1.04) < 0.38:
-            return "rustic_flesh_dark"
+            return "biolab_flesh_dark"
         # Clean organic base skirt transition without jagged mid-slope checkerboards.
         if z < 0.30:
             return "brown" if sin(atan2(y, x) * 6.0) > 0.20 else "scale"
         if z < 0.60:
-            return "rustic_terracotta"
-        return "rustic_flesh"
+            return "biolab_flesh_dark"
+        return "biolab_flesh" if z<1.48 else "rustic_ceramic"
 
     for ia in range(n_ang):
         ian = (ia + 1) % n_ang
@@ -609,21 +607,28 @@ def build_captive_biter_spawner(profile="zenith"):
     b.cyl("scale", (0.0, -0.04, 0.0), (0.0, -0.04, 0.06), 1.95, 16)
 
     # 2. Radiating chitinous root-tentacles & fleshy sinews anchored flush to z=0.0.
-    # Strictly inside r <= 2.85 (footprint <= 5.70 < 6.00 with overhang=1.0).
-    root_angles_deg = [-164, -138, -112, -88, -60, -32, -4, 24, 58, 96, 128, 158]
+    # Three long roots curl outward along the ground between the tank mounts.
+    root_angles_deg = [-162,-150,-124,-79,-63,-48,-16,13,39,96,132,155]
     for i, adeg in enumerate(root_angles_deg):
         ra = radians(adeg)
         ca, sa = cos(ra), sin(ra)
-        r_out = 2.66 if i % 3 == 0 else (2.52 if i % 2 == 0 else 2.38)
-        thick = 0.24 if i % 3 == 0 else 0.17
+        r_out = 2.56 if i%2==0 else 2.45
+        thick = .335 if i in (2,5,10) else .256
         curve_sway = 0.14 if i % 2 == 0 else -0.11
-        p0 = (1.58 * ca, 1.54 * sa, 0.56)
-        p1 = (2.06 * ca - curve_sway * sa, 2.02 * sa + curve_sway * ca, 0.34)
+        p0 = (1.52 * ca, 1.54 * sa, .683)
+        p1 = (2.06*ca-curve_sway*sa,2.02*sa+curve_sway*ca,.492)
         p2 = (2.38 * ca + curve_sway * 0.5 * sa, 2.34 * sa - curve_sway * 0.5 * ca, 0.12)
         p3 = (r_out * ca, r_out * sa, 0.025)
+        if i in (3,4):
+            p3 = (p3[0],p3[1]-.19,p3[2])
+        if i in (2,5,10):
+            p3 = {2:(-2.187,-2.524,.06), 5:(2.227,-2.466,.06), 10:(-2.12,1.87,.09)}[i]
+            p2 = (.75*p3[0], .98*p3[1], .115)
+            p1 = (1.86*ca,1.86*sa,.419)
+            b.cyl("biolab_flesh_dark",p0,_lerp(p0,p1,.43),thick*1.17,10,r2=thick*1.08)
         pts = _cubic_curve(p0, p1, p2, p3, steps=6)
-        radii = [thick * (1.0 - 0.72 * (k / 6.0) ** 1.15) for k in range(7)]
-        _tapered_tube(b, "brown" if i % 2 == 0 else "scale", pts, radii, segs=6,
+        radii = [thick * (1.0 - 0.79 * (k / 6.0) ** 1.65) for k in range(7)]
+        _tapered_tube(b, "brown" if i % 2 == 0 else "scale", pts, radii, segs=8,
                       cap_start=False, cap_end=True, clamp_z0=True)
 
     # Extra smaller curled organic tendril ridges hugging lower flanks & tank mounts.
@@ -636,29 +641,23 @@ def build_captive_biter_spawner(profile="zenith"):
             (2.26 * ca - 0.10 * sa, 2.22 * sa + 0.10 * ca, 0.08),
             steps=5,
         )
-        _tapered_tube(b, "rustic_terracotta" if i % 2 == 0 else "brown", pts,
+        _tapered_tube(b, "biolab_flesh_dark" if i % 2 == 0 else "brown", pts,
                       [0.095, 0.082, 0.072, 0.056, 0.044, 0.030], segs=5, clamp_z0=True)
 
-    # 3. Left-front / center / right-front radial cylindrical cryo/nutrient tanks!
-    # Matches local-reference.png: three tilted pale-teal/cap_steel vessels clamped along south skirt.
+    # Three tilted, banded metal vessels clamp to the southern skirt.
     # (a) Far SW compact drum with brass ribs.
-    t1_a, t1_b = (-1.78, -1.62, 0.28), (-1.28, -1.04, 0.78)
-    b.cyl("cap_steel", t1_a, t1_b, 0.24, 10)
-    b.cyl("verdigris", _lerp(t1_a, t1_b, 0.22), _lerp(t1_a, t1_b, 0.62), 0.255, 10)
+    t1_a, t1_b = (-1.91, -1.77, .315), (-1.34,-1.07,.944)
+    b.cyl("rustic_rocket_skin", t1_a, t1_b, 0.24, 10)
+    b.cyl("biolab_bellows", _lerp(t1_a, t1_b, 0.22), _lerp(t1_a, t1_b, 0.62), 0.255, 10)
     b.cyl("rustic_brass", _lerp(t1_a, t1_b, 0.26), _lerp(t1_a, t1_b, 0.56), 0.262, 8)
     b.cyl("iron", _lerp(t1_a, t1_b, 0.0), _lerp(t1_a, t1_b, 0.12), 0.265, 10)
     b.cyl("iron", _lerp(t1_a, t1_b, 0.88), _lerp(t1_a, t1_b, 1.0), 0.260, 10)
 
-    # (b) Prominent front-left cryo sight-tube tank (dark glass window + glowing cyan core strip!).
-    t2_a, t2_b = (-0.98, -2.30, 0.32), (-0.64, -1.32, 0.88)
-    b.cyl("cap_steel", t2_a, _lerp(t2_a, t2_b, 0.24), 0.30, 12)
+    # (b) Front-left sight tube with a dark glass window.
+    t2_a, t2_b = (-.98, -2.58, .334), (-.64, -1.32, .995)
+    b.cyl("rustic_rocket_skin", t2_a, _lerp(t2_a, t2_b, 0.24), 0.30, 12)
     b.cyl("glass", _lerp(t2_a, t2_b, 0.24), _lerp(t2_a, t2_b, 0.76), 0.265, 12)
-    # Visible glowing cyan cryo level strip running along the upper face of the sight tube.
-    b.beam("cyan",
-           add(_lerp(t2_a, t2_b, 0.29), (-0.02, -0.02, 0.245)),
-           add(_lerp(t2_a, t2_b, 0.71), (-0.02, -0.02, 0.245)),
-           0.078, 0.045, up=Z)
-    b.cyl("cap_steel", _lerp(t2_a, t2_b, 0.76), t2_b, 0.30, 12)
+    b.cyl("rustic_rocket_skin", _lerp(t2_a, t2_b, 0.76), t2_b, 0.30, 12)
     # Clamp rings & amber/brass locking latch.
     for tt in (0.18, 0.78):
         b.ring("iron", _lerp(t2_a, t2_b, tt - 0.03), _lerp(t2_a, t2_b, tt + 0.03), 0.325, 0.26, 12)
@@ -666,17 +665,43 @@ def build_captive_biter_spawner(profile="zenith"):
     # Armored side support rails across glass viewport.
     for ox in (-0.25, 0.25):
         b.cyl("iron", add(t2_a, (ox, 0, 0.04)), add(t2_b, (ox, 0, 0.04)), 0.028, 6)
-    b.cyl("verdigris", _lerp(t2_a, t2_b, -0.06), t2_a, 0.22, 10, r2=0.29)
+    b.cyl("biolab_bellows", _lerp(t2_a, t2_b, -0.06), t2_a, 0.22, 10, r2=0.29)
 
     # (c) Front-center-right slim injector cylinder entering flesh mound.
-    t3_a, t3_b = (-0.18, -2.38, 0.26), (-0.06, -1.36, 0.92)
-    b.cyl("verdigris", t3_a, _lerp(t3_a, t3_b, 0.68), 0.22, 10)
-    b.cyl("cap_steel", _lerp(t3_a, t3_b, 0.68), t3_b, 0.19, 10, r2=0.14)
+    t3_a, t3_b = (-.18, -2.612, .278), (-.06,-1.36,1.028)
+    b.cyl("biolab_bellows", t3_a, _lerp(t3_a, t3_b, 0.68), 0.22, 10)
+    b.cyl("rustic_rocket_skin", _lerp(t3_a, t3_b, 0.68), t3_b, 0.19, 10, r2=0.14)
     b.ring("iron", _lerp(t3_a, t3_b, 0.06), _lerp(t3_a, t3_b, 0.14), 0.245, 0.20, 10)
     b.ring("rustic_brass", _lerp(t3_a, t3_b, 0.66), _lerp(t3_a, t3_b, 0.72), 0.240, 0.19, 10)
-    b.cyl("rustic_flesh_dark", _lerp(t3_a, t3_b, 0.92), add(t3_b, (0, 0.10, -0.02)), 0.22, 8)
-    # Side vertical brass feed rod & amber pressure indicator dot.
-    b.box("lamp", (-0.15, -2.14, 0.56), (0.06, 0.06, 0.10))
+    b.cyl("biolab_flesh_dark", _lerp(t3_a, t3_b, 0.92), add(t3_b, (0, 0.10, -0.02)), 0.22, 8)
+    # Metal ferrules indent the soft sockets, with a recessed port at
+    # each outer end. The flexible tissue radiates from the socket rims.
+    for a,c,r in ((t1_a,t1_b,.24),(t2_a,t2_b,.30),(t3_a,t3_b,.22)):
+        axis = unit(sub(c,a))
+        for k in (.08,.245,.67,.81):
+            here = _lerp(a,c,k)
+            b.ring("rustic_brass",here,add(here,mul(axis,.043)),r*1.089,r*.79,12)
+        b.cyl("iron",a,add(a,mul(axis,-.074)),r*.96,12,r2=r*.65)
+        b.cyl("charcoal",add(a,mul(axis,-.075)),add(a,mul(axis,-.086)),r*.45,12)
+        b.cyl("biolab_flesh_dark",_lerp(a,c,.86),add(c,mul(axis,.109)),
+              r*1.16,12,r2=r*1.53)
+        b.ring("biolab_flesh",_lerp(a,c,.857),_lerp(a,c,.886),r*1.207,r*.95,12)
+        u,v = basis(axis)
+        for j in range(6):
+            angle = j*tau/6
+            off = add(mul(u,cos(angle)*r*.68),mul(v,sin(angle)*r*.68))
+            start = add(a,off)
+            b.cyl("rustic_steel",add(start,mul(axis,-.036)),add(start,mul(axis,-.08)),.026,5)
+    for j in range(13):
+        angle = -2.93+j*.468
+        path = []
+        for k in range(11):
+            r = .78+.128*k
+            a = angle+.067*sin(.72*k+j)
+            x,y = r*cos(a), r*sin(a)
+            path.append((x,y,max(.082,_mound_height(x,y,pores)+.004)))
+        _tapered_tube(b,"biolab_flesh_dark" if j%3 else "brown",
+                      path,[.021+.043*sin(pi*k/10) for k in range(11)],segs=6)
 
     # Armored dark charcoal hoses snaking from all 3 tanks into purple flesh sockets.
     hose_paths = [
@@ -689,22 +714,24 @@ def build_captive_biter_spawner(profile="zenith"):
     for hp in hose_paths:
         curved_pipe(b, "charcoal", hp, 0.052, n=6, bend_r=0.14, flange_mat="iron", flanges=False)
         end_p = hp[-1]
-        b.cyl("rustic_flesh_dark", add(end_p, (0, 0, -0.06)), add(end_p, (0, 0, 0.05)), 0.10, 8)
+        b.cyl("biolab_flesh_dark", add(end_p, (0, 0, -0.06)), add(end_p, (0, 0, 0.05)), 0.10, 8)
 
     # 4. Upper-left dorsal cylindrical sensor turret + left junction box + hose.
     tx, ty, tz = -0.68, 1.04, 1.24
-    b.cyl("rustic_flesh_dark", (tx, ty, tz - 0.10), (tx, ty, tz + 0.08), 0.34, 10)
-    b.cyl("cap_steel", (tx, ty, tz + 0.04), (tx, ty, tz + 0.68), 0.28, 12)
-    b.cyl("verdigris", (tx, ty, tz + 0.68), (tx, ty, tz + 0.82), 0.26, 12, r2=0.16)
+    b.cyl("biolab_flesh_dark", (tx, ty, tz - 0.10), (tx, ty, tz + 0.08), 0.34, 10)
+    b.cyl("rustic_rocket_skin", (tx, ty, tz + 0.04), (tx, ty, tz + 0.68), 0.28, 12)
+    b.cyl("biolab_bellows", (tx, ty, tz + 0.68), (tx, ty, tz + 0.82), 0.26, 12, r2=0.16)
     b.ring("rustic_brass", (tx, ty, tz + 0.56), (tx, ty, tz + 0.64), 0.30, 0.24, 12)
-    # Dark front lens port + subtle cyan optical glint.
+    # Recessed front port and concentric cap on the dorsal fitting.
     b.cyl("charcoal", (tx, ty - 0.24, tz + 0.42), (tx, ty - 0.31, tz + 0.42), 0.11, 10)
-    b.cyl("cyan", (tx, ty - 0.29, tz + 0.42), (tx, ty - 0.32, tz + 0.42), 0.062, 8)
+    b.cyl("glass", (tx,ty-.29,tz+.42),(tx,ty-.32,tz+.42),.075,8)
+    b.ring("rustic_rocket_skin", (tx,ty,tz+.805),(tx,ty,tz+.856),.218,.13,12)
+    b.cyl("rustic_brass",(tx,ty,tz+.804),(tx,ty,tz+.843),.128,12)
     # Small downward articulated sampling probe on turret right flank.
     b.beam("iron", (tx + 0.28, ty - 0.06, tz + 0.42), (tx + 0.42, ty - 0.24, tz + 0.16), 0.055, 0.055)
     b.beam("rustic_steel", (tx + 0.42, ty - 0.24, tz + 0.16), (tx + 0.36, ty - 0.30, tz - 0.06), 0.036, 0.036)
     # Left armored junction box & curved connecting hose.
-    b.box("cap_steel", (-1.82, 0.48, 0.82), (0.34, 0.48, 0.26), bevel=0.03, rot=(0.25, -0.35, 0.42))
+    b.box("rustic_rocket_skin", (-1.82, 0.48, 0.82), (0.34, 0.48, 0.26), bevel=0.03, rot=(0.25, -0.35, 0.42))
     curved_pipe(b, "charcoal",
                 [(-1.74, 0.64, 0.92), (-1.42, 0.98, 1.24), (tx - 0.24, ty + 0.02, tz + 0.36)],
                 0.048, n=6, bend_r=0.16, flanges=False)
@@ -712,9 +739,9 @@ def build_captive_biter_spawner(profile="zenith"):
     # 5. Upper-right static tracked bellows carriage & bruised socket (body).
     # Sits right beneath anim_bellows_captive at (1.85, 1.80, 1.60) in forge coords!
     sock_c = (1.16, 1.18, 1.14)
-    b.cyl("rustic_flesh_dark", (sock_c[0], sock_c[1], sock_c[2] - 0.14),
+    b.cyl("biolab_flesh_dark", (sock_c[0], sock_c[1], sock_c[2] - 0.14),
           (sock_c[0], sock_c[1], sock_c[2] + 0.10), 0.50, 12)
-    # 8 radial dark clamping claws gripping dome around socket.
+    # Eight radial clamps grip the dome around the fixed socket.
     for k in range(8):
         a = k * tau / 8
         cx_k = sock_c[0] + 0.46 * cos(a)
@@ -725,10 +752,18 @@ def build_captive_biter_spawner(profile="zenith"):
     # Sloped tracked carriage chassis on NE flank.
     c_pos = (1.96, 1.56, 0.82)
     b.box("iron", c_pos, (0.98, 0.86, 0.58), bevel=0.04, rot=(0.30, -0.34, 0.72))
-    b.box("rustic_sienna", (2.06, 1.46, 0.72), (0.82, 0.72, 0.34), bevel=0.03, rot=(0.30, -0.34, 0.72))
+    b.box("scale", (2.06, 1.46, 0.72), (0.82, 0.72, 0.34), bevel=0.03, rot=(0.30, -0.34, 0.72))
+    # Two crawler runners reach from the hanging side of the bellows
+    # carriage to its feet beside the mound.
+    for k in (-1,1):
+        x,y = 1.94+k*.206,1.56-k*.206
+        b.box("iron",(x,y,.279),(.874,.218,.558),bevel=.072,rot=(0,0,.72))
+        for j in range(5):
+            b.box("scale",(x+.135*(j-2),y+.118*(j-2),.054),(.118,.252,.102),
+                  rot=(0,0,.72))
     # Two visible cog wheels / sprockets along outer SE face of crawler.
     for ox, oy, oz in ((1.86, 1.18, 0.64), (2.26, 1.44, 0.82)):
-        b.cyl("rustic_sienna", (ox, oy, oz), (ox + 0.12, oy - 0.12, oz), 0.20, 10)
+        b.cyl("scale", (ox, oy, oz), (ox + 0.12, oy - 0.12, oz), 0.20, 10)
         b.cyl("iron", (ox + 0.02, oy - 0.02, oz), (ox + 0.14, oy - 0.14, oz), 0.08, 8)
     # Tubular grab-handle arch above rear of crawler carriage.
     handle_pts = [
@@ -743,19 +778,8 @@ def build_captive_biter_spawner(profile="zenith"):
     # anim_pads_captive: the 5 fleshy pulsing egg-pore pads (pivot at origin).
     pp_piv = _from_godot(*CAPTIVE_PIVOTS_GODOT["anim_pads_captive"])
     pads_p = m.part("anim_pads_captive", pivot=pp_piv, axis=Z, motion=None)
-    for px, py, prx, pry, rz in pores:
-        pz = _mound_height(px, py, pores) + 0.045
-        # Compute gentle outward dome normal tilt so each pad conforms to the mound slope.
-        hx = (_mound_height(px + 0.12, py, pores) - _mound_height(px - 0.12, py, pores)) / 0.24
-        hy = (_mound_height(px, py + 0.12, pores) - _mound_height(px, py - 0.12, pores)) / 0.24
-        tilt = (atan2(hy, 1.0) * 0.55, -atan2(hx, 1.0) * 0.55)
-        _ovoid_dome(pads_p, "rustic_enamel", (px, py, pz), prx * 0.80, pry * 0.80, 0.13,
-                    segs=16, rings=5, rot_z=rz, tilt=tilt)
-        # Smooth sculpted fleshy terracotta crater collar ring seating each pad cleanly!
-        pads_p.ring("rustic_terracotta", (px, py, pz - 0.04), (px, py, pz + 0.03),
-                    max(prx, pry) * 1.00, max(prx, pry) * 0.76, 16)
-        pads_p.ring("rustic_flesh", (px, py, pz - 0.01), (px, py, pz + 0.05),
-                    max(prx, pry) * 0.86, max(prx, pry) * 0.68, 12)
+    for i,pore in enumerate(pores):
+        _captive_pad(b,pads_p,pore,"brown" if i in (1,3) else "rustic_ceramic")
 
     # anim_bellows_captive: curved ribbed accordion bellows & rounded pale-teal nozzle head!
     bpiv = _from_godot(*CAPTIVE_PIVOTS_GODOT["anim_bellows_captive"])
@@ -768,16 +792,25 @@ def build_captive_biter_spawner(profile="zenith"):
         (1.30, 1.36, 1.36),
         steps=14,
     )
-    _bellows_hose(bp, "rustic_steel", b_pts, 0.34, segs=12, amp=0.13)
-    # Rounded pale-teal/verdigris nozzle cap gripping the flesh socket.
-    bp.cyl("cap_steel", (1.36, 1.40, 1.40), (1.18, 1.24, 1.20), 0.38, 12, r2=0.31)
+    _bellows_hose(bp, "rustic_rocket_skin", b_pts, .344, segs=16, amp=.12)
+    # Rounded nozzle cap gripping the flesh socket.
+    bp.cyl("rustic_rocket_skin", (1.36, 1.40, 1.40), (1.18, 1.24, 1.20), 0.38, 12, r2=0.31)
     bp.ring("rustic_brass", (1.38, 1.42, 1.42), (1.30, 1.35, 1.34), 0.405, 0.33, 12)
-    # Subtle glowing cryo vent slit ring inside nozzle skirt.
-    bp.cyl("cyan", (1.26, 1.32, 1.28), (1.20, 1.26, 1.22), 0.325, 10)
-    bp.cyl("iron", (1.24, 1.30, 1.26), (1.16, 1.22, 1.18), 0.28, 10)
+    # Dark telescoping sleeve remains inside the fixed socket on the return stroke.
+    stroke = (-.184,-.055,-.055)  # model_library.gd bellows_captive, Z-up
+    shoulder = (1.243,1.273,1.236)
+    b.ring("iron",add(shoulder,mul(stroke,2.1)),add(shoulder,mul(stroke,1.06)),.364,.228,16)
+    bp.cyl("iron",shoulder,add(shoulder,mul(stroke,1.64)),.204,16)
+    # The rear manifold rides above the fixed carriage on two short guides.
+    for side in (-1,1):
+        joint = (2.245,2.01+side*.178,1.532)
+        support = add(joint,mul(stroke,1.36))
+        b.beam("iron",(1.96,1.588+side*.178,.91),support,.101,.109)
+        b.ring("rustic_brass",add(joint,mul(stroke,1.08)),add(joint,mul(stroke,1.67)),.089,.055,10)
+        bp.cyl("iron",joint,add(joint,mul(stroke,1.89)),.049,10)
     # Rear brass collar flange & closed domed manifold cap connecting bellows to tracked carriage.
     bp.ring("rustic_brass", (2.22, 2.02, 1.78), (2.32, 2.10, 1.86), 0.39, 0.30, 12)
-    bp.cyl("cap_steel", (2.28, 2.07, 1.82), (2.42, 2.18, 1.88), 0.32, 10, r2=0.18)
+    bp.cyl("rustic_rocket_skin", (2.28, 2.07, 1.82), (2.42, 2.18, 1.88), 0.32, 10, r2=0.18)
     # Side steel actuator push-rods flanking bellows.
     for off in ((-0.26, 0.26), (0.26, -0.26)):
         a_r = (2.16 + off[0], 1.98 + off[1], 1.62)
@@ -843,140 +876,95 @@ def build_market(profile="zenith"):
     m = Model("market", seconds=2.0)
     b = m.body
 
-    # 1. Worn industrial concrete floor apron (x in [-1.36, 1.36], y in [-1.42, 1.42], z=0..0.10).
-    b.box("rustic_concrete", (0.0, 0.0, 0.05), (2.72, 2.84, 0.10), bevel=0.025)
-    b.box("iron", (0.0, -1.36, 0.055), (1.84, 0.18, 0.09))
+    # Fold the lower walls around the two forward corners. The brighter
+    # corrugations above the horizontal seam sit under the first awning.
+    wall_ring = [(-.76,-1.407), (.76,-1.407), (1.21,-1.07), (1.21,1.22),
+                 (-1.21,1.22), (-1.21,-1.07)]
+    b.prism("iron", [(x,y,0) for x,y in wall_ring], (0,0,.085))
+    b.prism("moss", [(x*.975,y*.975,.08) for x,y in wall_ring], (0,0,1.026))
+    for i,(p0,p1) in enumerate(zip(wall_ring,wall_ring[1:]+wall_ring[:1])):
+        ribs = max(6,round(hypot(p1[0]-p0[0],p1[1]-p0[1])*10))
+        if i != 3:
+            for lo,hi,mat in ((.077,.626,"rustic_scrap_green"),(.626,1.13,"green")):
+                _corrugated_sheet(b,mat,"rustic_assembly_green",
+                                  (*p0,lo),(*p1,lo),(*p1,hi),(*p0,hi),ribs=ribs,amp=.021)
+        b.beam("scale", (*p0,.085), (*p1,.085), .078,.082)
+        b.beam("moss", (*p0,.625), (*p1,.625), .046,.028)
+        b.beam("rustic_assembly_green", (*p0,.09), (*p0,1.14), .074,.075)
 
-    # 2. Chamfered moss-green corrugated lower trading bay walls (z=0.10..1.38).
-    # Silhouette matches market.png: angled front corners receding inward toward south front face.
-    wx, wyf, wyb, ch = 1.24, -1.30, 1.22, 0.44
-    wall_ring = [
-        (-wx + ch, wyf),
-        (wx - ch, wyf),
-        (wx, wyf + ch),
-        (wx, wyb),
-        (-wx, wyb),
-        (-wx, wyf + ch),
-    ]
-    # Core dark interior volume behind corrugated cladding so zero holes show from any angle.
-    b.prism("moss", [(x * 0.96, y * 0.96, 0.10) for x, y in wall_ring], (0.0, 0.0, 1.28))
-
-    # Corrugated vertical green/olive wall panels on all 6 faces (with heavy rust skirt base).
-    for i in range(6):
-        p0, p1 = wall_ring[i], wall_ring[(i + 1) % 6]
-        edge_len = hypot(p1[0] - p0[0], p1[1] - p0[1])
-        ribs = max(4, int(edge_len * 6.5))
-        _corrugated_sheet(
-            b, "rustic_green", "rustic_olive" if i % 2 == 0 else "moss",
-            (p0[0], p0[1], 0.10), (p1[0], p1[1], 0.10),
-            (p1[0], p1[1], 1.38), (p0[0], p0[1], 1.38),
-            ribs=ribs, amp=0.028,
-        )
-        # Rust weathering skirt band along floor edge.
-        b.beam("rustic_sienna", (p0[0], p0[1], 0.16), (p1[0], p1[1], 0.16), 0.08, 0.12, up=Z)
-
-    # Front south trade counter shutter recess, serving ledge & hanging warm stall lamp.
-    b.box("charcoal", (0.0, -1.24, 0.72), (1.16, 0.14, 0.64))
-    b.box("iron", (0.0, -1.22, 0.96), (1.12, 0.08, 0.18))  # rolled shutter header
-    b.box("wood", (0.0, -1.36, 0.44), (1.28, 0.24, 0.07), bevel=0.012)
-    for sx in (-0.48, 0.48):
-        b.box("iron", (sx, -1.34, 0.36), (0.06, 0.16, 0.14))
-    b.box("lamp", (0.0, -1.26, 1.08), (0.28, 0.08, 0.05))
-
-    # Side ventilation grates & small side crates/bins along lower west/east aprons.
-    for sx in (-1, 1):
-        b.box("iron", (sx * 1.25, 0.26, 0.74), (0.06, 0.78, 0.48))
-        for kz in range(4):
-            b.box("charcoal", (sx * 1.27, 0.26, 0.56 + kz * 0.11), (0.04, 0.68, 0.05))
-        b.box("wood", (sx * 1.12, -0.68, 0.24), (0.24, 0.38, 0.28), rot=(0, 0, sx * 0.15))
-
-    # 3. Stacked upper green body box behind the 4 cascading terracotta-rust roof tiers!
+    # The eaves are level over a short centre section, then slope down
+    # on either side. Each row shelters the join with the next wall.
     tier_specs = [
-        # (z_eave, z_ridge, y_eave, y_back, half_w, chamfer, mat_main, mat_patch)
-        (1.22, 1.82, -1.36, -0.45, 0.96, 0.30, "rustic_terracotta", "tarnish"),
-        (1.94, 2.52, -1.04, 0.08, 1.18, 0.38, "rustic_sienna", "rustic_terracotta"),
-        (2.64, 3.28, -0.58, 0.66, 1.26, 0.42, "rustic_terracotta", "tarnish"),
-        (3.40, 4.16, -0.08, 1.22, 1.22, 0.40, "rustic_sienna", "rustic_terracotta"),
+        (1.34, 1.78, -1.47,-.55, .92, .60, "terracotta","tarnish"),
+        (1.89, 2.32, -1.21,-.02, 1.10,.64, "oxide","terracotta"),
+        (2.43, 2.96, -.88,.58, 1.21,.60, "terracotta","tarnish"),
+        (2.96, 3.42, -.48,1.22, 1.19,.54, "oxide","terracotta"),
     ]
     for ti, (ze, zr, ye, yb, hw, ch_t, mm, mp) in enumerate(tier_specs):
-        # Solid moss-green structural wall box spanning cleanly under this tier to the back wall.
-        y_box0 = ye + (yb - ye) * 0.60
-        b.prism("moss" if ti % 2 else "rustic_green", [
-            (-hw + ch_t * 0.9 + 0.06, y_box0, max(0.10, ze - 0.50)),
-            (hw - ch_t * 0.9 - 0.06, y_box0, max(0.10, ze - 0.50)),
-            (hw - 0.10, y_box0 + ch_t * 0.45, max(0.10, ze - 0.50)),
-            (hw - 0.10, yb - 0.02, max(0.10, ze - 0.50)),
-            (-hw + 0.10, yb - 0.02, max(0.10, ze - 0.50)),
-            (-hw + 0.10, y_box0 + ch_t * 0.45, max(0.10, ze - 0.50)),
-        ], (0.0, 0.0, (zr - max(0.10, ze - 0.50)) - 0.02))
+        ridge_y = ye+(yb-ye)*.64
+        inner = hw-ch_t
+        base_z = ze-.83
+        b.box("green" if ti<2 else "moss", (0,(ridge_y+1.22)*.5,(base_z+zr)*.5),
+              (2*hw-.135,1.22-ridge_y,zr-base_z-.04))
+        # Broad sheets have rolled seams, rusted lower lips and a pair
+        # of folded wings. Give each tier its own continuous underside.
+        eave = [(-hw,ye+.029,ze-.33),(-inner,ye,ze),
+                (inner,ye,ze),(hw,ye+.029,ze-.33)]
+        ridge = [(-hw+.045,ridge_y,zr-.272),(-inner,ridge_y,zr),
+                 (inner,ridge_y,zr),(hw-.045,ridge_y,zr-.272)]
+        for j in range(3):
+            a,c = eave[j:j+2]
+            d,f = ridge[j:j+2]
+            _corrugated_sheet(b,mm,mp,a,c,f,d,ribs=6 if j==1 else 4,amp=.014)
+            b.beam("rustic_ceramic",a,c,.055,.086)
+            b.beam("rustic_sienna",add(a,(0,0,-.053)),add(c,(0,0,-.053)),.055,.052)
+            for v in (.44,.91):
+                off = (0,-.014,.019)
+                b.beam("tarnish",add(_lerp(a,d,v),off),add(_lerp(c,f,v),off),.023,.023)
+            b.beam("patina",_lerp(a,c,.5),_lerp(d,f,.5),.024,.036)
+        for edge in (0,3):
+            a,d = eave[edge],ridge[edge]
+            side = [a,d,(d[0],d[1],ze-.485),(a[0],a[1],ze-.41)]
+            b.prism("rustic_assembly_green",side, (.018 if edge==0 else -.018,0,0))
+        # Seal the backs of the stepped wings where they meet the wall.
+        b.prism("rustic_green", ridge+[(ridge[-1][0],ridge_y,ze-.4),
+                                       (ridge[0][0],ridge_y,ze-.4)], (0,-.02,0))
+    b.box("terracotta", (0,.865,3.408), (2.28,.75,.067), bevel=.014)
+    _corrugated_sheet(b, "green","moss", (1.18,1.24,.08),(-1.18,1.24,.08),
+                      (-1.18,1.24,3.4),(1.18,1.24,3.4),ribs=23,amp=.025)
 
-        # Front sloped corrugated rust awning sheet + left/right chamfered wing flaps!
-        e_fl = (-hw + ch_t, ye, ze)
-        e_fr = (hw - ch_t, ye, ze)
-        r_fl = (-hw + ch_t * 0.92, ye + (yb - ye) * 0.58, zr)
-        r_fr = (hw - ch_t * 0.92, ye + (yb - ye) * 0.58, zr)
-        _corrugated_sheet(b, mm, mp, e_fl, e_fr, r_fr, r_fl, ribs=10, amp=0.032)
-
-        # Left chamfered flap.
-        e_ol = (-hw, ye + ch_t * 0.86, ze)
-        r_ol = (-hw + 0.06, ye + (yb - ye) * 0.62 + ch_t * 0.55, zr)
-        _corrugated_sheet(b, mm, mp, e_ol, e_fl, r_fl, r_ol, ribs=4, amp=0.026)
-
-        # Right chamfered flap.
-        e_or = (hw, ye + ch_t * 0.86, ze)
-        r_or = (hw - 0.06, ye + (yb - ye) * 0.62 + ch_t * 0.55, zr)
-        _corrugated_sheet(b, mm, mp, e_fr, e_or, r_or, r_fr, ribs=4, amp=0.026)
-
-        # Side rear vertical moss closing panels (outward -X / +X winding so REAR NE views are 100% solid).
-        b.face("moss", [e_ol, r_ol, (-hw + 0.06, yb, zr), (-hw, yb, ze - 0.04)])
-        b.face("moss", [e_or, (hw, yb, ze - 0.04), (hw - 0.06, yb, zr), r_or])
-        # Horizontal dark soffit & crisp stepped shadow strip under each awning lip!
-        b.beam("charcoal", e_fl, e_fr, 0.095, 0.130, up=Z)
-        b.beam("iron", e_ol, e_fl, 0.070, 0.085, up=Z)
-        b.beam("iron", e_fr, e_or, 0.070, 0.085, up=Z)
-        # Weathered horizontal steel sheet seam strip across mid-slope (matches market.png!).
-        m_fl, m_fr = _lerp(e_fl, r_fl, 0.52), _lerp(e_fr, r_fr, 0.52)
-        b.beam("iron", add(m_fl, (0, -0.015, 0.028)), add(m_fr, (0, -0.015, 0.028)), 0.032, 0.026, up=Z)
-
-    # Top crown cap plate & rear corrugated wall closure (visible in rear 3Q views!).
-    b.box("rustic_sienna", (0.0, 0.86, 4.18), (2.28, 0.72, 0.12), bevel=0.02)
-    b.box("iron", (0.0, 0.86, 4.28), (1.76, 0.54, 0.09))
-    _corrugated_sheet(b, "moss", "rustic_green", (1.16, 1.24, 0.10), (-1.16, 1.24, 0.10),
-                      (-1.16, 1.24, 4.16), (1.16, 1.24, 4.16), ribs=14, amp=0.028)
-
-    # 4. Iconic external green-painted open steel LATTICE TRUSS gantry frame!
-    # Matches market.png: 4 corner lattice posts + mid-front & top-rear horizontal lattice beams.
+    # Open gantry with both levels braced back to the rear posts.
     lx = 1.29
-    yf_post, yb_post = -1.10, 1.28
+    yf_post, yb_post = -1.16, 1.28
     for sx in (-1, 1):
         px = sx * lx
-        # Rear tall full-height corner lattice columns (z=0.10..4.18).
+        b.beam("iron", (px,yf_post,.059), (px,yb_post,.059), .176,.118)
+        b.beam("rustic_rocket_green", (px,yf_post,2.18), (px,yb_post,2.18), .094,.106)
+        # Rear tall full-height corner lattice columns (z=0.10..3.42).
         b.box("iron", (px, yb_post, 0.14), (0.20, 0.20, 0.08))
-        _lattice_beam(b, "moss", (px, yb_post, 0.14), (px, yb_post, 4.16),
-                      width=0.14, depth=0.14, bays=7, chord_r=0.018)
-        # Front lower corner lattice columns rising to mid-crossbar (z=0.10..2.58).
+        _lattice_beam(b, "rustic_rocket_green", (px, yb_post, 0.14), (px, yb_post, 3.42),
+                      width=0.14, depth=0.14, bays=7, chord_r=0.022)
+        # Front lower corner lattice columns rising to mid-crossbar (z=0.10..2.22).
         b.box("iron", (px, yf_post, 0.14), (0.20, 0.20, 0.08))
-        _lattice_beam(b, "moss", (px, yf_post, 0.14), (px, yf_post, 2.58),
-                      width=0.14, depth=0.14, bays=5, chord_r=0.018)
-        # Upper outer truss column climbing to top gantry bar (z=2.58..4.16).
-        _lattice_beam(b, "moss", (px, -0.34, 2.58), (px, -0.34, 4.16),
-                      width=0.12, depth=0.12, bays=4, chord_r=0.016)
+        _lattice_beam(b, "rustic_rocket_green", (px, yf_post, 0.14), (px, yf_post, 2.22),
+                      width=0.14, depth=0.14, bays=5, chord_r=0.022)
+        # Upper outer truss column climbing to top gantry bar (z=2.22..3.42).
+        _lattice_beam(b, "rustic_rocket_green", (px, -.64, 2.22), (px, -.64, 3.42),
+                      width=0.12, depth=0.12, bays=4, chord_r=0.019)
         # Side diagonal brace linking front mid-column up to rear upper corner.
-        b.beam("rustic_sienna", (px, yf_post, 2.50), (px, yb_post, 3.88), 0.045, 0.045)
-        b.beam("moss", (px, yf_post, 1.98), (px, yb_post, 1.98), 0.042, 0.042)
-        b.beam("moss", (px, -0.34, 4.08), (px, yb_post, 4.08), 0.055, 0.055)
+        b.beam("rustic_sienna", (px, yf_post, 2.19), (px, yb_post, 3.40), 0.045, 0.045)
+        b.beam("rustic_rocket_green", (px, yf_post, 1.76), (px, yb_post, 1.76), 0.042, 0.042)
+        b.beam("rustic_rocket_green", (px, -.64, 3.34), (px, yb_post, 3.34), 0.055, 0.055)
 
-    # Front-mid horizontal open lattice gantry beam spanning full width (signature market.png line!).
-    _lattice_beam(b, "moss", (-lx, yf_post, 2.48), (lx, yf_post, 2.48),
-                  width=0.15, depth=0.15, bays=10, chord_r=0.018)
-    # Bolted weathered timber/steel signage header plank clearly facing south.
-    b.box("iron", (0.0, yf_post - 0.06, 2.28), (1.50, 0.04, 0.22))
-    b.box("wood", (0.0, yf_post - 0.105, 2.28), (1.40, 0.05, 0.16), bevel=0.008)
-    # Top horizontal open lattice gantry beam crowning the market!
-    _lattice_beam(b, "moss", (-lx, -0.34, 4.08), (lx, -0.34, 4.08),
-                  width=0.16, depth=0.16, bays=10, chord_r=0.018)
-    _lattice_beam(b, "moss", (-lx, yb_post, 4.08), (lx, yb_post, 4.08),
-                  width=0.15, depth=0.15, bays=10, chord_r=0.018)
+    # The lower truss crosses between the second and third awnings.
+    _lattice_beam(b, "rustic_rocket_green", (-lx, yf_post, 2.14), (lx, yf_post, 2.14),
+                  width=0.15, depth=0.15, bays=10, chord_r=0.022)
+    b.beam("rustic_scrap_green", (-lx,-1.243,2.068), (lx,-1.243,2.068), .046,.04)
+    # Upper trusses span both faces.
+    _lattice_beam(b, "rustic_rocket_green", (-lx, -.64, 3.34), (lx, -.64, 3.34),
+                  width=0.16, depth=0.16, bays=10, chord_r=0.022)
+    _lattice_beam(b, "rustic_rocket_green", (-lx, yb_post, 3.34), (lx, yb_post, 3.34),
+                  width=0.15, depth=0.15, bays=10, chord_r=0.022)
 
     return m
 
